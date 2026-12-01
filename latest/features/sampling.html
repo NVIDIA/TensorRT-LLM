@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -72,14 +72,14 @@
 
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Text Watermarking" href="watermarking.html" />
+    <link rel="next" title="Shared-Prefix Attention for n-Sample Requests (Prototype)" href="sampling-shared-prefix-attention.html" />
     <link rel="prev" title="Quantization" href="quantization.html" />
 
 
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
 <li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -881,11 +897,29 @@ alike, so <code class="docutils literal notranslate"><span class="pre">prompt_ig
 with <code class="docutils literal notranslate"><span class="pre">enable_penalty:</span> <span class="pre">true</span></code> in the speculative decoding config, because they need
 an occurrence workspace that is allocated up front. While the flag is off, a
 request that sets any of the three is rejected at admission rather than decoded
-without them. Tree speculation (a dynamic tree) is not
-supported and such requests are rejected even when the flag is on. Only the
+without them. Tree speculation (a dynamic tree), relaxed acceptance for thinking and
+suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
 target distribution is penalized; the draft model proposes from its unpenalized
 distribution, which leaves the sampled result unchanged but can lower the
 acceptance rate as the penalty grows.</p></li>
+</ul>
+</li>
+<li><p>An embedding bias (<code class="docutils literal notranslate"><span class="pre">embedding_bias</span></code>, or <code class="docutils literal notranslate"><span class="pre">logit_bias</span></code> of the OpenAI API) is added to the
+logits before the penalties, and bad words (<code class="docutils literal notranslate"><span class="pre">bad</span></code>, <code class="docutils literal notranslate"><span class="pre">bad_token_ids</span></code>) are excluded from
+sampling after them: a single-token bad word always, a longer one when the sequence
+(prompt included) ends with all of its tokens but the last.</p>
+<ul>
+<li><p>With one-model speculative decoding both must be enabled at deploy time with
+<code class="docutils literal notranslate"><span class="pre">enable_penalty:</span> <span class="pre">true</span></code> in the speculative decoding config, the flag that also enables
+the occurrence penalties; while it is off, a request that sets either is rejected at
+admission. A request may bias at most 1024 tokens and carry at most 256 bad words of
+at most 16 tokens each; a request beyond these limits is rejected at admission.
+Tree speculation (a dynamic tree), relaxed acceptance for thinking and
+SA are not supported, and such requests are rejected even when the flag is on. Both
+exact-match verification and rejection sampling verify against the edited target
+distribution, so the sampled result is the one of non-speculative decoding. The
+draft model proposes from its unedited distribution, which can lower the acceptance
+rate: a draft token that is a bad word is never accepted.</p></li>
 </ul>
 </li>
 <li><p>If <code class="docutils literal notranslate"><span class="pre">no_repeat_ngram_size</span> <span class="pre">=</span> <span class="pre">n</span></code> is specified, any token that would recreate an <code class="docutils literal notranslate"><span class="pre">n</span></code>-gram already
@@ -985,6 +1019,71 @@ request need not reproduce the token sequence it gets with <code class="docutils
 <span class="p">)</span>
 </pre></div>
 </div>
+<section id="rejection-sampling-options">
+<h3>Rejection sampling options<a class="headerlink" href="#rejection-sampling-options" title="Link to this heading">#</a></h3>
+<p>With <code class="docutils literal notranslate"><span class="pre">use_rejection_sampling=True</span></code>, a one-model speculative config verifies the drafts of a
+non-greedy batch by rejection sampling, which keeps the output distribution of the target with
+the request’s sampling parameters. The prototype option <code class="docutils literal notranslate"><span class="pre">rejection_sample_method</span></code> on
+<code class="docutils literal notranslate"><span class="pre">DecodingBaseConfig</span></code> chooses how the drafts are judged and requires <code class="docutils literal notranslate"><span class="pre">use_rejection_sampling=True</span></code>:
+<code class="docutils literal notranslate"><span class="pre">standard</span></code> (default) is token-level rejection sampling, and <code class="docutils literal notranslate"><span class="pre">block</span></code> is block verification
+(<a class="reference external" href="https://arxiv.org/abs/2403.10444">Sun et al., 2024</a>), which judges the drafted block jointly. It
+is also lossless and accepts at least as many tokens in expectation, at the cost of a few more
+kernels per verification step.</p>
+<p><code class="docutils literal notranslate"><span class="pre">block</span></code> is not supported with the dynamic tree (<code class="docutils literal notranslate"><span class="pre">use_dynamic_tree=True</span></code>), with relaxed
+thinking-phase acceptance (<code class="docutils literal notranslate"><span class="pre">use_relaxed_acceptance_for_thinking=True</span></code>, which accepts drafts
+without the rejection rule) or with DSpark confidence scheduling (which admits only greedy
+requests under rejection sampling); those combinations are rejected when the config is built.</p>
+<p>With a standalone DSpark drafter that has a Markov head, sampled drafts are drawn ancestrally
+when the deployment drops the sampling filters with
+<code class="docutils literal notranslate"><span class="pre">advanced_sampling_mode=&quot;no_topk_no_topp&quot;</span></code>: each position is sampled from the drafter’s
+distribution given the token drawn before it, so the stored proposals are the drafter’s own
+joint distribution. A fused Triton chain draws the block with three launches per position and one
+normalization at the end; on GB300 its sampler time stayed below the block sampler’s at every
+batch size measured, so the acceptance gain comes without extra per-step cost. The choice is made per deployment, not per request: under the default
+<code class="docutils literal notranslate"><span class="pre">advanced_sampling_mode=&quot;full&quot;</span></code>, a request that sets no top-k/top-p still takes the existing
+path. <code class="docutils literal notranslate"><span class="pre">DSparkDecodingConfig.use_ancestral_draft_sampling=True</span></code> (prototype, off by default) extends
+ancestral drawing to all other sampled drafts, which cost one sampler call per draft position; at
+low concurrency that outweighs the acceptance gain.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">MTPDecodingConfig</span>
+
+<span class="n">spec_config</span> <span class="o">=</span> <span class="n">MTPDecodingConfig</span><span class="p">(</span>
+    <span class="n">max_draft_len</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
+    <span class="n">use_rejection_sampling</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="n">rejection_sample_method</span><span class="o">=</span><span class="s2">"block"</span><span class="p">,</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="vocab-parallel-target-tokens-under-tensor-parallelism">
+<h3>Vocab-parallel target tokens under tensor parallelism<a class="headerlink" href="#vocab-parallel-target-tokens-under-tensor-parallelism" title="Link to this heading">#</a></h3>
+<p>With plain tensor parallelism (no attention DP, no pipeline or context
+parallelism) and an evenly vocab-sharded LM head, the one-model MTP, MTP-Eagle,
+Eagle3 (linear), draft-target, PARD and SA workers select their target tokens
+from each rank’s vocab shard of the target logits instead of gathering them:</p>
+<ul class="simple">
+<li><p>Greedy batches take the global argmax across the ranks: the same tokens as
+the gathered logits.</p></li>
+<li><p>Temperature-only batches are sampled from the gathered logits by default.
+With <code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1</span></code> (opt-in), they draw their target
+tokens by Gumbel-max on the shards instead when every sampled request sets
+only a <code class="docutils literal notranslate"><span class="pre">temperature</span></code> of at least 1e-4 (no <code class="docutils literal notranslate"><span class="pre">top_k</span></code> / <code class="docutils literal notranslate"><span class="pre">top_p</span></code> / <code class="docutils literal notranslate"><span class="pre">min_p</span></code>, no
+<code class="docutils literal notranslate"><span class="pre">seed</span></code>), the spec config enables neither rejection sampling nor penalties,
+there is no guided decoding, CUDA graphs are enabled and <code class="docutils literal notranslate"><span class="pre">watermark_config</span></code>
+is not set (with <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.sampling_variants</span></code>, only if it lists
+<code class="docutils literal notranslate"><span class="pre">temperature_only</span></code>, which it accepts for MTP-Eagle only). The tokens follow
+the same distribution, softmax(logits / temperature), as the gathered sampler
+(up to a tail below ~4e-9 probability that is never drawn), but from a
+different random stream, so an unseeded request does not reproduce the tokens
+of a run that gathers the logits. A request that sets <code class="docutils literal notranslate"><span class="pre">seed</span></code>, or a
+temperature below 1e-4, keeps the gathered sampler.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_VOCAB_PARALLEL_ARGMAX=0</span></code> gathers the logits for greedy batches too.
+The models that take the speculative fast paths (<code class="docutils literal notranslate"><span class="pre">spec_decode_fast_paths</span></code>) read
+neither variable. Their MTP-Eagle workers also gather logits when a sampled
+request has a positive temperature below 1e-4, so tied maxima retain their
+sampling probabilities. With only <code class="docutils literal notranslate"><span class="pre">[&quot;greedy&quot;,</span> <span class="pre">&quot;temperature_only&quot;]</span></code> captured,
+such batches run eagerly because they need the <code class="docutils literal notranslate"><span class="pre">advanced</span></code> variant.</p>
+</section>
 </section>
 <section id="beam-search">
 <h2>Beam search<a class="headerlink" href="#beam-search" title="Link to this heading">#</a></h2>
@@ -1093,7 +1192,7 @@ schema rather than silently reinterpreted.</p>
 <p>Logits processors allow you to modify the logits produced by the network before sampling, enabling custom generation behavior and constraints.</p>
 <p>To use a custom logits processor:</p>
 <ol class="arabic simple">
-<li><p>Create a custom class that inherits from <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/tensorrt_llm/sampling_params.py"><code class="docutils literal notranslate"><span class="pre">LogitsProcessor</span></code></a> and implements the <code class="docutils literal notranslate"><span class="pre">__call__</span></code> method</p></li>
+<li><p>Create a custom class that inherits from <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/tensorrt_llm/sampling_params.py"><code class="docutils literal notranslate"><span class="pre">LogitsProcessor</span></code></a> and implements the <code class="docutils literal notranslate"><span class="pre">__call__</span></code> method</p></li>
 <li><p>Pass an instance of this class to the <code class="docutils literal notranslate"><span class="pre">logits_processor</span></code> parameter of <code class="docutils literal notranslate"><span class="pre">SamplingParams</span></code></p></li>
 </ol>
 <p>The following example demonstrates logits processing:</p>
@@ -1121,7 +1220,7 @@ schema rather than silently reinterpreted.</p>
 <span class="n">llm</span><span class="o">.</span><span class="n">generate</span><span class="p">([</span><span class="s2">"Hello, my name is"</span><span class="p">],</span> <span class="n">sampling_params</span><span class="p">)</span>
 </pre></div>
 </div>
-<p>You can find a more detailed example on logits processors <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/examples/llm-api/llm_logits_processor.py">here</a>.</p>
+<p>You can find a more detailed example on logits processors <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/examples/llm-api/llm_logits_processor.py">here</a>.</p>
 </section>
 </section>
 
@@ -1145,11 +1244,11 @@ schema rather than silently reinterpreted.</p>
       </div>
     </a>
     <a class="right-next"
-       href="watermarking.html"
+       href="sampling-shared-prefix-attention.html"
        title="next page">
       <div class="prev-next-info">
         <p class="prev-next-subtitle">next</p>
-        <p class="prev-next-title">Text Watermarking</p>
+        <p class="prev-next-title">Shared-Prefix Attention for n-Sample Requests (Prototype)</p>
       </div>
       <i class="fa-solid fa-angle-right"></i>
     </a>
@@ -1180,7 +1279,11 @@ schema rather than silently reinterpreted.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#performance">Performance</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#advanced-sampling-mode-speculative-decoding">Advanced sampling mode (speculative decoding)</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#advanced-sampling-mode-speculative-decoding">Advanced sampling mode (speculative decoding)</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rejection-sampling-options">Rejection sampling options</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#vocab-parallel-target-tokens-under-tensor-parallelism">Vocab-parallel target tokens under tensor parallelism</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#beam-search">Beam search</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#with-disaggregated-serving">With disaggregated serving</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#over-the-openai-compatible-api">Over the OpenAI-compatible API</a></li>
@@ -1278,9 +1381,9 @@ schema rather than silently reinterpreted.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

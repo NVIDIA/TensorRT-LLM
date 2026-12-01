@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">trtllm-serve</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
 <li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -702,6 +718,7 @@
 <li><p><code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> (prototype)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> (prototype)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">/v1/chat/completions/render</span></code> and <code class="docutils literal notranslate"><span class="pre">/v1/completions/render</span></code> (prototype, enabled with <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENABLE_RENDER_ENDPOINTS=1</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">/memory_report</span></code> (prototype; served in the memory monitor’s full mode, <code class="docutils literal notranslate"><span class="pre">TLLM_MEM_MONITOR=1</span></code> or <code class="docutils literal notranslate"><span class="pre">memory_monitor_config.mode:</span> <span class="pre">full</span></code>, when <code class="docutils literal notranslate"><span class="pre">TRTLLM_RUNTIME_CONTROL_API_KEY</span></code> is set and there is a single serving frontend, with requests signed like the runtime-control endpoints and without needing sleep mode; returns every rank’s GPU memory report, see <a class="reference internal" href="../../features/memory-monitor.html"><span class="doc">GPU Memory Monitor (Prototype)</span></a> and <a class="reference internal" href="../../features/sleep-wakeup.html"><span class="doc">Runtime Memory Checkpointing (Prototype)</span></a>)</p></li>
 </ul>
 <p>The <code class="docutils literal notranslate"><span class="pre">metrics</span></code> endpoint provides runtime-iteration statistics such as GPU memory use and inflight-batching details. The <code class="docutils literal notranslate"><span class="pre">start_profile</span></code> and <code class="docutils literal notranslate"><span class="pre">stop_profile</span></code> endpoints control iteration-scoped profiling of the backend engine; see <a class="reference internal" href="#runtime-profiling-endpoints"><span class="std std-ref">Runtime Profiling Endpoints</span></a> below. The render endpoints return the prompt token ids that the server would use for a request, without running the model; see <a class="reference internal" href="render-endpoints.html"><span class="doc">Render endpoints</span></a>.</p>
 <p>For encoder-only models (BERT-style classifiers, reward models, text-embedding models), the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">embeddings</span></code> subcommand starts a server that exposes an OpenAI-compatible <code class="docutils literal notranslate"><span class="pre">/v1/embeddings</span></code> endpoint with native dynamic batching. See <a class="reference internal" href="../../features/embeddings.html"><span class="doc">Embeddings</span></a> for details.</p>
@@ -930,7 +947,7 @@ shared format. <code class="docutils literal notranslate"><span class="pre">--re
 <span class="linenos"> 19</span><span class="k">if</span> <span class="n">llm_models_root</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
 <span class="linenos"> 20</span>    <span class="c1"># These are paths on the server's own filesystem. trtllm-serve refuses</span>
 <span class="linenos"> 21</span>    <span class="c1"># local paths unless it is started with</span>
-<span class="linenos"> 22</span>    <span class="c1"># TRTLLM_MEDIA_ALLOWED_LOCAL_PATH=$LLM_MODELS_ROOT/multimodals/test_data</span>
+<span class="linenos"> 22</span>    <span class="c1"># TRTLLM_MEDIA_ALLOWED_INPUT_DIR=$LLM_MODELS_ROOT/multimodals/test_data</span>
 <span class="linenos"> 23</span>    <span class="c1"># (or another directory that contains the files).</span>
 <span class="linenos"> 24</span>    <span class="n">multimodal_test_data_path</span> <span class="o">=</span> <span class="n">llm_models_root</span> <span class="o">/</span> <span class="s2">"multimodals"</span> <span class="o">/</span> <span class="s2">"test_data"</span>
 <span class="linenos"> 25</span>    <span class="n">image_url1</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">multimodal_test_data_path</span> <span class="o">/</span> <span class="s2">"seashore.png"</span><span class="p">)</span>
@@ -1187,11 +1204,12 @@ shared format. <code class="docutils literal notranslate"><span class="pre">--re
 <p>Media URLs may be <code class="docutils literal notranslate"><span class="pre">http(s)</span></code> URLs or base64 <code class="docutils literal notranslate"><span class="pre">data:</span></code> URLs. A <code class="docutils literal notranslate"><span class="pre">file://</span></code>
 URI or a bare filesystem path is read from the server’s own filesystem, so it
 is refused unless the server is started with
-<code class="docutils literal notranslate"><span class="pre">TRTLLM_MEDIA_ALLOWED_LOCAL_PATH=&lt;directory&gt;</span></code>; then only regular files whose
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_MEDIA_ALLOWED_INPUT_DIR=&lt;directory&gt;</span></code>; then only regular files whose
 resolved path is inside that directory are read. This applies to
 <code class="docutils literal notranslate"><span class="pre">image_url</span></code>, <code class="docutils literal notranslate"><span class="pre">video_url</span></code> and <code class="docutils literal notranslate"><span class="pre">audio_url</span></code> parts. A deployment whose
 clients send local paths today must set the variable to the directory
-that holds those files.</p>
+that holds those files. VisualGen references sent with <code class="docutils literal notranslate"><span class="pre">format='path'</span></code>
+follow the same variable.</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
@@ -1207,7 +1225,7 @@ model.</p>
 <li><p>Using “image_embeds” with base64-encoded data:</p>
 <div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"role"</span><span class="p">:</span><span class="w"> </span><span class="s2">"user"</span><span class="p">,</span><span class="w"> </span><span class="nt">"content"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
 <span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"text"</span><span class="p">,</span><span class="w"> </span><span class="nt">"text"</span><span class="p">:</span><span class="w"> </span><span class="s2">"What's in this image?"</span><span class="p">},</span>
-<span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"image_embeds"</span><span class="p">,</span><span class="w"> </span><span class="nt">"image_embeds"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"{image_embeddings_base64}"</span><span class="p">}}}</span>
+<span class="w">    </span><span class="p">{</span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"image_embeds"</span><span class="p">,</span><span class="w"> </span><span class="nt">"image_embeds"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"{image_embeddings_base64}"</span><span class="p">,</span><span class="w"> </span><span class="nt">"image_grid_thw"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">68</span><span class="p">,</span><span class="w"> </span><span class="mi">120</span><span class="p">]}}</span>
 <span class="p">]}</span>
 </pre></div>
 </div>
@@ -1216,7 +1234,12 @@ model.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>The contents of <cite>image_embeddings_base64</cite> can be generated by base64-encoding
-the result of serializing a tensor via <cite>torch.save</cite>.</p>
+the result of serializing a tensor via <cite>torch.save</cite>.
+<cite>image_grid_thw</cite> is the image’s grid <cite>[1, h, w]</cite> from the model’s image
+processor (here a 1920x1080 image for Qwen3-VL). Models that use mRoPE, such as
+Qwen2.5-VL and Qwen3-VL, need it; LLaVA-NeXT ignores it. For Qwen2.5-VL and
+Qwen3-VL, an image handle from a TRT-LLM standalone encoder already has this
+grid as <cite>metadata[“image_grid_thw”]</cite>.</p>
 </div>
 <p><strong>Video</strong></p>
 <ul>
@@ -1347,6 +1370,43 @@ Each statistic is returned to only one caller, so poll the endpoint from a singl
 <span class="p">]</span>
 </pre></div>
 </div>
+<section id="queue-statistics">
+<h3>Queue statistics<a class="headerlink" href="#queue-statistics" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">numQueuedRequests</span></code> and the <code class="docutils literal notranslate"><span class="pre">numQueued*</span></code> fields of <code class="docutils literal notranslate"><span class="pre">inflightBatchingStats</span></code>
+report the requests that the row’s iteration did not schedule:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">numQueuedContextRequests</span></code> and <code class="docutils literal notranslate"><span class="pre">numQueuedCtxTokens</span></code>: requests with prompt
+tokens still to prefill, and the number of those tokens. A request that is not
+admitted yet counts its whole prompt; an admitted request counts its remaining
+context tokens.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">numQueuedGenRequests</span></code> and <code class="docutils literal notranslate"><span class="pre">numQueuedGenKvTokens</span></code>: generation-only requests
+of disaggregated serving that have not started generating, and their context
+lengths in tokens.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">numQueuedRequests</span></code>: <code class="docutils literal notranslate"><span class="pre">numQueuedContextRequests</span> <span class="pre">+</span> <span class="pre">numQueuedGenRequests</span></code>.</p></li>
+</ul>
+<p>The counts cover the request queue, the waiting queue that holds requests until
+they are admitted, and admitted requests that are not scheduled yet. Each request
+is counted once. Cancelled requests and the requests that the iteration scheduled
+or paused are not counted.</p>
+</section>
+<section id="records-without-a-forward-pass">
+<h3>Records without a forward pass<a class="headerlink" href="#records-without-a-forward-pass" title="Link to this heading">#</a></h3>
+<p>A row with <code class="docutils literal notranslate"><span class="pre">&quot;isQueueSnapshot&quot;:</span> <span class="pre">true</span></code> belongs to a record that the engine took
+without running a forward pass. It reports the queues at that time; its
+<code class="docutils literal notranslate"><span class="pre">iterLatencyMS</span></code> and step timings are <code class="docutils literal notranslate"><span class="pre">0</span></code> and are not measurements. Rows of
+measured iterations do not have the key. There are two kinds of such records:</p>
+<ul class="simple">
+<li><p>Idle heartbeat: while the engine has no work, it exports one record per second.
+A heartbeat that has not been retrieved is replaced by the next one.</p></li>
+<li><p>Queue snapshot: when an iteration schedules nothing while requests are queued,
+the engine exports the queued counts. An unchanged snapshot is exported at most
+once per second.</p></li>
+</ul>
+<p>The record that the engine exports at startup, before any request, also has
+<code class="docutils literal notranslate"><span class="pre">iterLatencyMS</span></code> <code class="docutils literal notranslate"><span class="pre">0</span></code> and is not marked.</p>
+<p>The Prometheus collector applies a marked row like any other row;
+<code class="docutils literal notranslate"><span class="pre">iteration_latency_seconds</span></code>, for example, becomes <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p>
+</section>
 <section id="attention-dp-statistics">
 <h3>Attention-DP statistics<a class="headerlink" href="#attention-dp-statistics" title="Link to this heading">#</a></h3>
 <p>With attention data parallelism enabled, <code class="docutils literal notranslate"><span class="pre">attentionDpRank</span></code> identifies the rank
@@ -1357,6 +1417,14 @@ retain cached blocks even when it schedules no requests. If a rank did not
 measure KV statistics for an iteration, its JSON row has <code class="docutils literal notranslate"><span class="pre">kvCacheStats:</span> <span class="pre">null</span></code>;
 absence does not mean an empty cache. <code class="docutils literal notranslate"><span class="pre">TLLM_METRICS_ALL_RANKS</span></code> is not required for this
 attention-DP fanout.</p>
+<p>Each row’s queued counts are those of its rank. Requests in the request queue and
+the waiting queue are not assigned to a rank yet; rank 0’s row reports them
+together with rank 0’s own admitted requests. The other rows report the requests
+assigned to their rank that are not scheduled yet. The rows of one record share
+<code class="docutils literal notranslate"><span class="pre">iter</span></code> and <code class="docutils literal notranslate"><span class="pre">timestamp</span></code>, and the sum of their queued counts is the backlog of
+the whole engine. An idle heartbeat has one row per rank. A queue snapshot has
+rows only for the ranks with scheduled or queued work. <code class="docutils literal notranslate"><span class="pre">isQueueSnapshot</span></code> and the
+timings are rank 0’s and are the same on every row of a record.</p>
 <p>The shared Prometheus collector uses <code class="docutils literal notranslate"><span class="pre">dp_rank</span></code> on KV-cache and rank-local
 inflight-batching metrics. It takes the rank from <code class="docutils literal notranslate"><span class="pre">attentionDpRank</span></code>, falls back
 to <code class="docutils literal notranslate"><span class="pre">rank</span></code> for all-rank statistics, and uses <code class="docutils literal notranslate"><span class="pre">&quot;0&quot;</span></code> for rows without either
@@ -1375,9 +1443,11 @@ Per-iteration delta counters are incremented directly and must be delivered once
 per iteration.</p>
 <p>Top-level request counts, queue, memory, iteration latency, batch configuration,
 average decoded tokens, and speculative-decoding measurements remain owned by
-rank 0 in the collector. They are not sums of rank-local measurements. The
-separate <code class="docutils literal notranslate"><span class="pre">kvCacheIterationStats</span></code> deltas retain their producer ownership and
-are attached only to rank 0 by attention-DP fanout.</p>
+rank 0 in the collector. They are not sums of rank-local measurements:
+<code class="docutils literal notranslate"><span class="pre">num_requests_waiting</span></code> is rank 0’s <code class="docutils literal notranslate"><span class="pre">numQueuedRequests</span></code>, the requests not
+assigned to a rank yet plus rank 0’s own backlog, without the backlog of the
+other ranks. The separate <code class="docutils literal notranslate"><span class="pre">kvCacheIterationStats</span></code> deltas retain their producer
+ownership and are attached only to rank 0 by attention-DP fanout.</p>
 <p>When updating dashboards, retain <code class="docutils literal notranslate"><span class="pre">dp_rank</span></code> to inspect individual ranks or
 aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
@@ -1409,7 +1479,7 @@ cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">output_dir</span></code></p></td>
 <td><p>string</p></td>
-<td><p>Directory where chrome traces are written. Defaults to <code class="docutils literal notranslate"><span class="pre">$TLLM_TORCH_PROFILER_DIR</span></code> if set, otherwise <code class="docutils literal notranslate"><span class="pre">/tmp</span></code>. One trace file per rank is written as <code class="docutils literal notranslate"><span class="pre">trtllm-trace-&lt;profile_id&gt;-rank-&lt;N&gt;.json</span></code>; <code class="docutils literal notranslate"><span class="pre">&lt;profile_id&gt;</span></code> is a timestamp + short uuid so successive cycles don’t collide.</p></td>
+<td><p>Directory where chrome traces are written. Defaults to <code class="docutils literal notranslate"><span class="pre">$TLLM_TORCH_PROFILER_DIR</span></code> if set, otherwise a temporary directory. One trace file per rank is written as <code class="docutils literal notranslate"><span class="pre">trtllm-trace-&lt;profile_id&gt;-rank-&lt;N&gt;.json</span></code>; <code class="docutils literal notranslate"><span class="pre">&lt;profile_id&gt;</span></code> is a timestamp + short uuid so successive cycles don’t collide.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">num_steps</span></code></p></td>
 <td><p>int</p></td>
@@ -1607,7 +1677,7 @@ can be used to generate a separate local preview.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-disaggregated-r">
 <span id="cmdoption-trtllm-serve-disaggregated-request_timeout"></span><span class="sig-name descname"><span class="pre">-r</span></span><span class="sig-prename descclassname"></span><span class="sig-prename descclassname"><span class="pre">,</span> </span><span class="sig-name descname"><span class="pre">--request_timeout</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;request_timeout&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-disaggregated-r" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Request timeout</p>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Request timeout in seconds. A streamed response from a worker may run longer: it times out only after this many seconds without data.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -2314,7 +2384,7 @@ wrote them.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-num_media_load_workers">
 <span class="sig-name descname"><span class="pre">--num_media_load_workers</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;num_media_load_workers&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-num_media_load_workers" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Size of the dedicated thread pool that decodes media payloads (image / video / audio) for multimodal requests.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Size of the dedicated thread pool that decodes media payloads (image / video / audio) for multimodal requests. A VisualGen server reads uploads and format=’path’ references on it.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -2347,7 +2417,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for reasoning models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3_5 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | musespark</p>
+<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3_5 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | kimi_k31 | musespark</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2414,7 +2484,7 @@ wrote them.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-media_io_kwargs">
 <span class="sig-name descname"><span class="pre">--media_io_kwargs</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;media_io_kwargs&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-media_io_kwargs" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Keyword arguments for media I/O as a JSON string. Keys are modality names (“video”, “image”, “audio”) whose values are dicts of keyword arguments forwarded to the corresponding loader. Example: ‘{“video”: {“extract_audio”: true, “num_frames”: 16}}’ to enable audio extraction from video files.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Keyword arguments for media I/O as a JSON string. Keys are modality names (“video”, “image”, “audio”) whose values are dicts of keyword arguments forwarded to the corresponding loader. The keys format and device are unsupported. Example: ‘{“video”: {“extract_audio”: true, “num_frames”: 16}}’ to enable audio extraction from video files.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -2602,6 +2672,8 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#render-endpoints">Render Endpoints</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#multi-node-serving-with-slurm">Multi-node Serving with Slurm</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#metrics-endpoint">Metrics Endpoint</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#queue-statistics">Queue statistics</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#records-without-a-forward-pass">Records without a forward pass</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-dp-statistics">Attention-DP statistics</a></li>
 </ul>
 </li>
@@ -2718,9 +2790,9 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

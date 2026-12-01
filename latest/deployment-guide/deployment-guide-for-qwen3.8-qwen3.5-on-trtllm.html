@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">Model Recipes</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -917,7 +933,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc5<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -995,6 +1011,10 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4<span class="w"> </span><span class=
 <p>Tiling applies to preprocessing batches with at least 256 tokens, at least 3,072 token/head pairs across Q/K/V (using local head counts after tensor parallelism), and <code class="docutils literal notranslate"><span class="pre">(head</span> <span class="pre">dimension,</span> <span class="pre">rotary</span> <span class="pre">dimension)</span></code> of <code class="docutils literal notranslate"><span class="pre">(128,</span> <span class="pre">128)</span></code> or <code class="docutils literal notranslate"><span class="pre">(256,</span> <span class="pre">64)</span></code>. Other workloads use the single-token path. Performance has been measured on B200 and Rubin; other GPU architectures can opt in, but their performance has not been established by those measurements.</p>
 <p>Tiling can change Q/K rounding. Changing batch size across a dispatch boundary can therefore change cached K values and generated tokens. Leave the flag unset when batch-invariant results are required.</p>
 </section>
+<section id="disabling-eager-fusions">
+<h3>Disabling Eager Fusions<a class="headerlink" href="#disabling-eager-fusions" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1</span></code> turns off the fused all-reduce and RMSNorm kernels and the FP8 copies that RMSNorm writes for static FP8 layers, which can help when bisecting a numerics issue.</p>
+</section>
 <section id="launch-the-tensorrt-llm-server">
 <h3>Launch the TensorRT LLM Server<a class="headerlink" href="#launch-the-tensorrt-llm-server" title="Link to this heading">#</a></h3>
 <p>Below is an example command to launch the TensorRT LLM server from within the container with the checkpoint that matches the configuration file you selected above.</p>
@@ -1012,6 +1032,9 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4<span class="w"> </span><span class=
 decode, enables MTP with six draft tokens on decode, and offloads the KV cache
 to host memory. The earlier Qwen3.5 general-deployment profile and the Qwen3.8
 profiles above target different workloads and checkpoints.</p>
+<p>For the newer TensorRT LLM 1.4 and Dynamo 1.8 profiles with the remote KV cache
+level, see
+<a class="reference internal" href="#qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache">Qwen3.5 GB300 NVL72 AgentX Disaggregated Serving with Remote KV Cache</a>.</p>
 <p>The serving settings come from <a class="reference external" href="https://github.com/SemiAnalysisAI/InferenceX/pull/4195">InferenceX #4195</a>
 at commit <code class="docutils literal notranslate"><span class="pre">76fde8ec76a8573c350b553f7c2583088bf6558f</span></code>. Its
 <a class="reference external" href="https://github.com/SemiAnalysisAI/InferenceX/actions/runs/39016296529">sweep</a>
@@ -1052,6 +1075,14 @@ node, plus memory for weights, loading, staging, and the operating system. The
 source system has 840 GiB of host memory per four-GPU node. A fully occupied
 four-rank node reserves 512 GiB for host KV cache. Check the remaining host-memory
 budget before increasing worker count or cache size.</p>
+<p>These profiles do not use the
+<a class="reference internal" href="../features/kvcache.html#remote-cache-level-in-donated-host-memory-prototype"><span class="std std-ref">remote KV cache level</span></a>.
+If you add it, every rank with <code class="docutils literal notranslate"><span class="pre">remote_cache_config.donor.size</span></code> also holds that
+many bytes of host memory for the life of its process, on top of its
+<code class="docutils literal notranslate"><span class="pre">host_cache_size</span></code>. For example, decode ranks that donate 100 GiB each on a full
+four-rank node with 128 GiB host caches use 912 GiB, which exceeds the 840 GiB of
+the source system. Lower <code class="docutils literal notranslate"><span class="pre">host_cache_size</span></code> or <code class="docutils literal notranslate"><span class="pre">donor.size</span></code> on the donating ranks
+so that host cache plus donation fits each node’s budget.</p>
 <p>Use a GB300 NVL72 system with working GPU peer access and NIXL/UCX transport.
 For workers spanning nodes, the hosts must share the required NVLink fabric and
 have compatible MPI, drivers, networking, and container mounts. Have reachable
@@ -1134,6 +1165,12 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-np<spa
 <span class="w">    </span>--publish-metrics
 </pre></div>
 </div>
+<p>If you also enable MTP (<code class="docutils literal notranslate"><span class="pre">speculative_config</span></code>) on the prefill worker, add
+<code class="docutils literal notranslate"><span class="pre">export</span> <span class="pre">TRTLLM_DISAGG_ROLE=context</span></code> to the prefill shell. Ranks started by
+<code class="docutils literal notranslate"><span class="pre">trtllm-llmapi-launch</span></code> do not receive a server role, so without it the prefill
+worker reserves the GDN replay-state KV region that only decode uses. With
+<code class="docutils literal notranslate"><span class="pre">pool_ratio</span></code> set, startup then fails with <code class="docutils literal notranslate"><span class="pre">initial_pool_ratio</span> <span class="pre">length</span> <span class="pre">must</span> <span class="pre">match</span> <span class="pre">number</span> <span class="pre">of</span> <span class="pre">layer</span> <span class="pre">groups</span></code>. The profile above runs MTP on decode only and needs no
+role setting.</p>
 <p>The container runs as root; omit <code class="docutils literal notranslate"><span class="pre">--allow-run-as-root</span></code> when using a non-root user.
 The rank counts must
 match <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span> <span class="pre">*</span> <span class="pre">pipeline_parallel_size</span></code> for each worker; launch a
@@ -1359,6 +1396,514 @@ sweeps, Enroot configuration, and synthetic acceptance are not required to run
 these production serving commands.</p>
 </section>
 </section>
+<section id="qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache">
+<span id="qwen35-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache"></span><h2>Qwen3.5 GB300 NVL72 AgentX Disaggregated Serving with Remote KV Cache<a class="headerlink" href="#qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache" title="Link to this heading">#</a></h2>
+<p>Use these profiles for long, multi-turn agentic <strong>text</strong> conversations with
+<code class="docutils literal notranslate"><span class="pre">nvidia/Qwen3.5-397B-A17B-NVFP4-V2</span></code> on GB300 NVL72 with TensorRT LLM 1.4 and
+Dynamo 1.8. Every profile runs TEP2 prefill workers with MTP1 and decode workers
+with MTP6. Most profiles add the
+<a class="reference internal" href="../features/kvcache.html#remote-cache-level-in-donated-host-memory-prototype"><span class="std std-ref">remote KV cache level</span></a>:
+decode ranks donate host memory they do not use, and prefill ranks keep more
+reusable conversation prefixes in it, below their own host cache.</p>
+<p>The serving settings come from <a class="reference external" href="https://github.com/SemiAnalysisAI/InferenceX/pull/5147">InferenceX #5147</a>
+(config <code class="docutils literal notranslate"><span class="pre">qwen3.5-fp4-gb300-dynamo-trt-agentic-disagg</span></code>), tested at commit
+<code class="docutils literal notranslate"><span class="pre">3735ed9e27233597c1bb62508a5e3ceb2717bd99</span></code>. Its performance jobs use synthetic
+speculative acceptance; these production commands leave acceptance to the model.
+Those throughput results do not establish production throughput with natural
+acceptance, or validate these Docker/MPI launch commands. To reproduce the
+published points exactly, use the InferenceX harness at that commit.</p>
+<section id="agentx-profiles">
+<h3>AgentX Profiles<a class="headerlink" href="#agentx-profiles" title="Link to this heading">#</a></h3>
+<p>Three profiles cover the operating range. Each has a prefill and a decode
+engine-argument file in <code class="docutils literal notranslate"><span class="pre">examples/configs/curated</span></code>:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Profile</p></th>
+<th class="head"><p>Files</p></th>
+<th class="head"><p>Prefill</p></th>
+<th class="head"><p>Decode</p></th>
+<th class="head"><p>KV cache below GPU</p></th>
+<th class="head"><p>Admission and routing</p></th>
+<th class="head text-right"><p>Four-GPU nodes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Remote-KV TEP8</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">qwen3.5-gb300-agentx-tep8-{prefill,decode}.yaml</span></code></p></td>
+<td><p>1 × TEP2</p></td>
+<td><p>1 × TEP8 (TP8, MoE TP2/EP4), batch 16</p></td>
+<td><p>Prefill: 168 GiB host per rank plus a 200 GiB remote level; decode donates 160 GiB per rank (fabric transport)</p></td>
+<td><p>Priority by predicted reply length</p></td>
+<td class="text-right"><p>3</p></td>
+</tr>
+<tr class="row-odd"><td><p>High-throughput DEP8</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">qwen3.5-gb300-agentx-dep8-{prefill,decode}.yaml</span></code></p></td>
+<td><p>4 × TEP2</p></td>
+<td><p>1 × DEP8 (attention DP, EP8), batch 48</p></td>
+<td><p>Prefill: 168 GiB host per rank plus a 160 GiB remote level; decode donates 176 GiB per rank (NIXL transport)</p></td>
+<td><p>First come, first served; least-loaded decode routing</p></td>
+<td class="text-right"><p>4</p></td>
+</tr>
+<tr class="row-even"><td><p>Low-latency TEP16</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">qwen3.5-gb300-agentx-tep16-{prefill,decode}.yaml</span></code></p></td>
+<td><p>1 × TEP2</p></td>
+<td><p>1 × TEP16 (TP16, MoE TP2/EP8), batch 1</p></td>
+<td><p>128 GiB host per rank on both roles; no remote level</p></td>
+<td><p>Priority by predicted reply length</p></td>
+<td class="text-right"><p>5</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>All prefill workers use <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size:</span> <span class="pre">2</span></code> and
+<code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">2</span></code> without attention DP, a 16384-token
+<code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, breakable prefill CUDA graphs captured from 1 through 16384
+tokens (<code class="docutils literal notranslate"><span class="pre">prefill_cuda_graph_backend:</span> <span class="pre">breakable</span></code>), <code class="docutils literal notranslate"><span class="pre">allreduce_strategy:</span> <span class="pre">TWOSHOT</span></code>,
+the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> MoE backend, NVFP4 GEMM backends restricted to <code class="docutils literal notranslate"><span class="pre">cutlass</span></code>,
+<code class="docutils literal notranslate"><span class="pre">cublaslt</span></code>, <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code>, and <code class="docutils literal notranslate"><span class="pre">cuda_core</span></code>, the <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code> capacity scheduler
+with <code class="docutils literal notranslate"><span class="pre">shortest_uncached_first</span></code> context scheduling, FP8 KV cache with 64-token
+blocks and <code class="docutils literal notranslate"><span class="pre">pool_ratio:</span> <span class="pre">[0.2,</span> <span class="pre">0.8]</span></code>, KV cache manager V2, and block reuse per
+conversation with three retained turns and branch snapshots. They disable
+generation CUDA graphs (<code class="docutils literal notranslate"><span class="pre">cuda_graph_config:</span> <span class="pre">null</span></code>) because they only run
+context requests.</p>
+<p>Decode workers keep <code class="docutils literal notranslate"><span class="pre">GUARANTEED_NO_EVICT</span></code> scheduling, padded CUDA graphs for
+every batch size up to <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> (a coarser list on DEP8),
+<code class="docutils literal notranslate"><span class="pre">stream_interval:</span> <span class="pre">20</span></code>, <code class="docutils literal notranslate"><span class="pre">replicate_embedding:</span> <span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">262148</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">kv_cache_config.avg_seq_len:</span> <span class="pre">102150</span></code>, a cache-sizing input for the source
+traffic; revisit it when your conversation lengths differ. The TEP decode
+workers use the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> MoE backend with low-precision combine and keep the
+explicit transfer budget <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.max_tokens_in_buffer:</span> <span class="pre">4194304</span></code>; without it, the generation side skips its transfer window. The DEP8
+worker uses the <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> MoE backend, LM-head TP in attention DP, and
+<code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction:</span> <span class="pre">0.85</span></code>. With priority admission
+(<code class="docutils literal notranslate"><span class="pre">waiting_queue_policy:</span> <span class="pre">priority</span></code>), a request that has waited
+<code class="docutils literal notranslate"><span class="pre">waiting_queue_max_wait_s</span></code> goes ahead of newer ones; keep that value at or below
+the prefill <code class="docutils literal notranslate"><span class="pre">kv_transfer_timeout_ms</span></code> (600 s). Those profiles also release
+finished requests’ KV cache one step later, overlapping the release with GPU work
+(<code class="docutils literal notranslate"><span class="pre">defer_generation_only_release:</span> <span class="pre">true</span></code>).</p>
+</section>
+<section id="agentx-runtime-and-host-memory-budget">
+<h3>AgentX Runtime and Host-Memory Budget<a class="headerlink" href="#agentx-runtime-and-host-memory-budget" title="Link to this heading">#</a></h3>
+<p>Use the exact versions together:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Component</p></th>
+<th class="head"><p>Version</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>TensorRT LLM container</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611170009</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ai-dynamo</span></code> and <code class="docutils literal notranslate"><span class="pre">ai-dynamo-runtime</span></code> wheels</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1.8.0.dev20261119</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>Checkpoint</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">nvidia/Qwen3.5-397B-A17B-NVFP4-V2</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The configuration files must come from your TensorRT LLM checkout; the container
+does not bundle them. Requalify the checkpoint, configuration, and transport
+together when upgrading.</p>
+<p>Host memory bounds these profiles. Each rank reserves its host cache, and each
+donating rank holds its donation for the life of its process:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Node role</p></th>
+<th class="head text-right"><p>Reservation per four-GPU node</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Two TEP2 prefill workers, 168 GiB host cache per rank</p></td>
+<td class="text-right"><p>672 GiB</p></td>
+</tr>
+<tr class="row-odd"><td><p>TEP8 decode ranks donating 160 GiB each</p></td>
+<td class="text-right"><p>640 GiB</p></td>
+</tr>
+<tr class="row-even"><td><p>DEP8 decode ranks donating 176 GiB each</p></td>
+<td class="text-right"><p>704 GiB</p></td>
+</tr>
+<tr class="row-odd"><td><p>Host-cache profile ranks, 128 GiB each</p></td>
+<td class="text-right"><p>512 GiB</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The source system allocates 898 GiB of host memory to each four-GPU node, so the
+remainder covers weights, loading, transfer staging, the frontend, and the
+operating system. A prefill rank’s remote level lives in the donors’ memory, not
+on its own node, but the donors’ published memory must cover every claim. Check
+the budget of your own nodes before raising a cache size or a donation.</p>
+<p>Use a GB300 NVL72 system with working GPU peer access and NIXL/UCX transport. The
+fabric transport needs prefill and decode nodes in the same multi-node NVLink
+domain. The DEP8 profile uses the NIXL transport (RDMA) for the remote level
+instead: on the source cluster, host-memory fabric handles exported from some
+nodes could not be imported, and its 4P1D layout has too little spare donation
+to lose one decode node’s donors. Every rank that shares a rendezvous directory
+must use the same transport. Have reachable etcd and NATS services before
+starting Dynamo; see the
+<a class="reference external" href="https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/cli/installation/install-dynamo.mdx">Dynamo CLI installation guide</a>.</p>
+<p>The remote level is a prototype. Prefill workers use tensor parallelism without
+attention DP, so if a donor process exits, the claiming prefill workers stop
+with <code class="docutils literal notranslate"><span class="pre">RemoteMemError</span></code>. Start and stop the prefill and decode workers that share
+a rendezvous directory together, without independent restarts or scale-down of
+the donating workers. See the
+<a class="reference internal" href="../features/kvcache.html#remote-cache-level-in-donated-host-memory-prototype"><span class="std std-ref">failure behavior</span></a>
+of the remote level before deploying it.</p>
+</section>
+<section id="prepare-the-agentx-container">
+<h3>Prepare the AgentX Container<a class="headerlink" href="#prepare-the-agentx-container" title="Link to this heading">#</a></h3>
+<p>Download the exact V2 checkpoint into a local directory on every node. Run the
+following from the TensorRT LLM checkout on each node, replacing <code class="docutils literal notranslate"><span class="pre">MODEL_DIR</span></code> and
+<code class="docutils literal notranslate"><span class="pre">SHARED_DIR</span></code>. <code class="docutils literal notranslate"><span class="pre">SHARED_DIR</span></code> must be a directory on a file system that every node
+sees and that only you can write:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MODEL_DIR</span><span class="o">=</span>/absolute/path/to/Qwen3.5-397B-A17B-NVFP4-V2
+<span class="nb">export</span><span class="w"> </span><span class="nv">SHARED_DIR</span><span class="o">=</span>/absolute/shared/path/qwen35-agentx
+docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--name<span class="w"> </span>qwen35-agentx<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--gpus<span class="w"> </span>all<span class="w"> </span>--network<span class="w"> </span>host<span class="w"> </span>--ipc<span class="w"> </span>host<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">memlock</span><span class="o">=</span>-1<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--mount<span class="w"> </span><span class="nv">type</span><span class="o">=</span>bind,src<span class="o">=</span><span class="s2">"</span><span class="nv">$MODEL_DIR</span><span class="s2">"</span>,dst<span class="o">=</span>/models/qwen35,readonly<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--mount<span class="w"> </span><span class="nv">type</span><span class="o">=</span>bind,src<span class="o">=</span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">"</span>,dst<span class="o">=</span>/opt/trtllm-recipes,readonly<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--mount<span class="w"> </span><span class="nv">type</span><span class="o">=</span>bind,src<span class="o">=</span><span class="s2">"</span><span class="nv">$SHARED_DIR</span><span class="s2">"</span>,dst<span class="o">=</span>/shared<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611170009<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>/bin/bash
+</pre></div>
+</div>
+<p>Inside each container, install the matching public wheels:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python3<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--pre<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--index-url<span class="w"> </span>https://pypi.org/simple<span class="w"> </span>--extra-index-url<span class="w"> </span>https://pypi.nvidia.com<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>ai-dynamo<span class="o">==</span><span class="m">1</span>.8.0.dev20261119<span class="w"> </span>ai-dynamo-runtime<span class="o">==</span><span class="m">1</span>.8.0.dev20261119
+python3<span class="w"> </span>-c<span class="w"> </span><span class="s1">'import importlib.metadata as m; print({p: m.version(p) for p in ("tensorrt-llm", "ai-dynamo", "ai-dynamo-runtime")})'</span>
+</pre></div>
+</div>
+<p>On one node, write the Dynamo router policy that the frontend and the decode
+workers of the priority-admission profiles share:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cat<span class="w"> </span>&gt;<span class="w"> </span>/shared/router-policy.yaml<span class="w"> </span><span class="s">&lt;&lt;'EOF'</span>
+<span class="s">request_classifier:</span>
+<span class="s">  type: output_length_prediction</span>
+<span class="s">EOF</span>
+</pre></div>
+</div>
+<p>With it, the Dynamo KV router predicts each request’s reply length and forwards
+it as the request’s TensorRT LLM priority, which decode workers with
+<code class="docutils literal notranslate"><span class="pre">waiting_queue_policy:</span> <span class="pre">priority</span></code> admit by.</p>
+<p>Open a shell in the container for each of the frontend, prefill, and decode
+commands below with <code class="docutils literal notranslate"><span class="pre">docker</span> <span class="pre">exec</span> <span class="pre">-it</span> <span class="pre">qwen35-agentx</span> <span class="pre">/bin/bash</span></code>. Run this setup in
+<strong>each shell</strong>, and replace the service endpoints when they run on another host:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MODEL_PATH</span><span class="o">=</span>/models/qwen35
+<span class="nb">export</span><span class="w"> </span><span class="nv">CONFIG_DIR</span><span class="o">=</span>/opt/trtllm-recipes/examples/configs/curated
+<span class="nb">export</span><span class="w"> </span><span class="nv">ETCD_ENDPOINTS</span><span class="o">=</span>http://127.0.0.1:2379
+<span class="nb">export</span><span class="w"> </span><span class="nv">NATS_SERVER</span><span class="o">=</span>nats://127.0.0.1:4222
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_NAMESPACE</span><span class="o">=</span>qwen35-agentx
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_DISCOVERY_BACKEND</span><span class="o">=</span>etcd
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_REQUEST_PLANE</span><span class="o">=</span>tcp
+<span class="nb">export</span><span class="w"> </span><span class="nv">KV_RENDEZVOUS_DIR</span><span class="o">=</span>/shared/kv-rendezvous/deployment-001
+<span class="nb">source</span><span class="w"> </span><span class="s2">"</span><span class="nv">$CONFIG_DIR</span><span class="s2">/qwen3.5-gb300-agentx.env"</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">remote_cache_config.directory</span></code> in the configuration files is
+<code class="docutils literal notranslate"><span class="pre">${KV_RENDEZVOUS_DIR}</span></code>; TensorRT LLM expands it and refuses to start when it is
+unset. Use a new directory for each deployment, shared by exactly the workers that
+start and stop together. Donor files hold memory registration keys or fabric
+handles, so TensorRT LLM creates the directory with mode 0700 and rejects one that
+another user owns or can write.</p>
+<p>The <a class="reference download internal" download="" href="../_downloads/567d3ffda2ffe673871c3779245701ea/qwen3.5-gb300-agentx.env"><span class="xref download myst">worker environment</span></a>
+sets the source profile’s allocator, CUDA launch, garbage-collection,
+weight-staging, transfer, MPI collective, and UCX polling settings. It includes
+an intentionally empty <code class="docutils literal notranslate"><span class="pre">MIMALLOC_PURGE_DELAY</span></code>. Keep the draft head and its
+precision as shipped with the V2 checkpoint. Never set
+<code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS</span></code> in production or accuracy runs.</p>
+<p>On the source nodes, GPU dma-buf registration failed because each GPU and NIC
+sat in different IOMMU groups. If NIXL fails to register GPU memory on your
+system for that reason, also export <code class="docutils literal notranslate"><span class="pre">UCX_IB_DIRECT_NIC=n</span></code> and
+<code class="docutils literal notranslate"><span class="pre">UCX_CUDA_COPY_DMABUF=no</span></code> in the worker shells, so that UCX registers GPU memory
+through <code class="docutils literal notranslate"><span class="pre">nvidia_peermem</span></code> instead. Leave them unset on systems where dma-buf
+registration works.</p>
+</section>
+<section id="start-the-agentx-frontend-and-workers">
+<h3>Start the AgentX Frontend and Workers<a class="headerlink" href="#start-the-agentx-frontend-and-workers" title="Link to this heading">#</a></h3>
+<p>The commands below start the remote-KV TEP8 profile. In the frontend shell:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">ETCD_LEASE_TTL</span><span class="o">=</span><span class="m">120</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_TOKENIZER_CACHE</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_TOKENIZER_CACHE_BYTES</span><span class="o">=</span><span class="m">8000000000</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_TOKENIZER</span><span class="o">=</span>fastokens
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_TOKEN_IDS_AS_BYTES</span><span class="o">=</span><span class="m">1</span>
+python3<span class="w"> </span>-m<span class="w"> </span>dynamo.frontend<span class="w"> </span>--http-port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--router-mode<span class="w"> </span>kv<span class="w"> </span>--router-session-affinity-ttl-secs<span class="w"> </span><span class="m">14400</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--router-policy-config<span class="w"> </span>/shared/router-policy.yaml
+</pre></div>
+</div>
+<p>The frontend builds its router plugins from its own policy at startup, so start
+it with the policy before the decode workers that advertise the classifier.</p>
+<p>In the prefill shell, on a prefill node:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">CUDA_VISIBLE_DEVICES</span><span class="o">=</span><span class="m">0</span>,1
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_SYSTEM_PORT</span><span class="o">=</span><span class="m">8081</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">TRTLLM_DISAGG_ROLE</span><span class="o">=</span>context
+<span class="nb">export</span><span class="w"> </span><span class="nv">CUDA_SCALE_LAUNCH_QUEUES</span><span class="o">=</span>4x
+<span class="nb">export</span><span class="w"> </span><span class="nv">TRTLLM_SKIP_KV_CACHE_ESTIMATION</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">NCCL_MIN_NCHANNELS</span><span class="o">=</span><span class="m">64</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">NCCL_MAX_NCHANNELS</span><span class="o">=</span><span class="m">64</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">UCX_RC_VERBS_TIMEOUT</span><span class="o">=</span>4s
+<span class="nb">export</span><span class="w"> </span><span class="nv">UCX_KEEPALIVE_INTERVAL</span><span class="o">=</span>60s
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_ENGINE_CONV_AFFINITY</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_ROUTER_MODE</span><span class="o">=</span>kv
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_ROUTER_SESSION_AFFINITY_TTL_SECS</span><span class="o">=</span><span class="m">14400</span>
+mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>--bind-to<span class="w"> </span>none<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>trtllm-llmapi-launch<span class="w"> </span>python3<span class="w"> </span>-m<span class="w"> </span>dynamo.trtllm<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--model<span class="w"> </span><span class="s2">"</span><span class="nv">$MODEL_PATH</span><span class="s2">"</span><span class="w"> </span>--disaggregation-mode<span class="w"> </span>prefill<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--extra-engine-args<span class="w"> </span><span class="s2">"</span><span class="nv">$CONFIG_DIR</span><span class="s2">/qwen3.5-gb300-agentx-tep8-prefill.yaml"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--publish-metrics
+</pre></div>
+</div>
+<p>In the decode shell, for one TEP8 worker across two decode nodes:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">DYN_SYSTEM_PORT</span><span class="o">=</span><span class="m">8082</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">UCX_RC_VERBS_TIMEOUT</span><span class="o">=</span>4s
+<span class="nb">export</span><span class="w"> </span><span class="nv">UCX_KEEPALIVE_INTERVAL</span><span class="o">=</span>60s
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_ROUTER_MODE</span><span class="o">=</span>kv
+<span class="nb">export</span><span class="w"> </span><span class="nv">DYN_ROUTER_POLICY_CONFIG</span><span class="o">=</span>/shared/router-policy.yaml
+mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-np<span class="w"> </span><span class="m">8</span><span class="w"> </span>--bind-to<span class="w"> </span>none<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>trtllm-llmapi-launch<span class="w"> </span>python3<span class="w"> </span>-m<span class="w"> </span>dynamo.trtllm<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--model<span class="w"> </span><span class="s2">"</span><span class="nv">$MODEL_PATH</span><span class="s2">"</span><span class="w"> </span>--disaggregation-mode<span class="w"> </span>decode<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--extra-engine-args<span class="w"> </span><span class="s2">"</span><span class="nv">$CONFIG_DIR</span><span class="s2">/qwen3.5-gb300-agentx-tep8-decode.yaml"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--publish-metrics
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_ROLE=context</span></code> is required on every prefill worker of these
+profiles. Ranks started by <code class="docutils literal notranslate"><span class="pre">trtllm-llmapi-launch</span></code> do not receive a server role;
+without it, a prefill worker with MTP also reserves the GDN replay-state region
+that only decode uses, and with <code class="docutils literal notranslate"><span class="pre">pool_ratio</span></code> set, startup fails with
+<code class="docutils literal notranslate"><span class="pre">initial_pool_ratio</span> <span class="pre">length</span> <span class="pre">must</span> <span class="pre">match</span> <span class="pre">number</span> <span class="pre">of</span> <span class="pre">layer</span> <span class="pre">groups</span></code>.
+<code class="docutils literal notranslate"><span class="pre">CUDA_SCALE_LAUNCH_QUEUES</span></code>, <code class="docutils literal notranslate"><span class="pre">TRTLLM_SKIP_KV_CACHE_ESTIMATION</span></code>, and the NCCL
+channel counts are prefill-only settings of the source profile.
+<code class="docutils literal notranslate"><span class="pre">DYN_ENGINE_CONV_AFFINITY=1</span></code> forces the TensorRT LLM worker’s
+conversation-affinity routing on regardless of engine-config detection. The UCX keep-alive and RC timeout settings apply to the
+remote-KV profiles; the source does not set them on the host-cache profile.</p>
+<p>The decode workers’ <code class="docutils literal notranslate"><span class="pre">DYN_ROUTER_MODE</span></code> advertises a router configuration that
+overrides the frontend’s routing for the decode worker set only; the frontend
+itself always runs with <code class="docutils literal notranslate"><span class="pre">--router-mode</span> <span class="pre">kv</span></code>. <code class="docutils literal notranslate"><span class="pre">DYN_ROUTER_POLICY_CONFIG</span></code> must match
+the frontend’s <code class="docutils literal notranslate"><span class="pre">--router-policy-config</span></code>: a decode worker set that advertises the
+classifier fails to register unless the frontend has built it too, so set both or
+neither. Start the donating decode workers
+and the claiming prefill workers together. A claimant waits up to 900 seconds
+(<code class="docutils literal notranslate"><span class="pre">level.donor_wait_timeout_s</span></code>) for the donors in <code class="docutils literal notranslate"><span class="pre">level.expected</span></code>, and fails at
+once when the reported donors cannot cover the claims.</p>
+<p>The container runs as root; omit <code class="docutils literal notranslate"><span class="pre">--allow-run-as-root</span></code> when using a non-root user.
+The rank count of each worker must match
+<code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span> <span class="pre">*</span> <span class="pre">pipeline_parallel_size</span></code>; launch a separate MPI group for
+each replica, and do not combine replicas into a single MPI group. Use disjoint
+GPU masks and distinct system ports for colocated workers. Run each TP8 worker
+across two four-GPU nodes and each TP16 worker across four, with one rank per
+GPU, and start every rank with the same mounts and environment, for example with
+a cluster launcher that propagates the environment or Open MPI’s <code class="docutils literal notranslate"><span class="pre">-x</span> <span class="pre">NAME</span></code> for
+each exported variable. Replicas share the discovery endpoints, namespace, served
+model name, and frontend.</p>
+<p>The source launcher runs each worker rank on the CPUs of its GPU’s NUMA node and
+prefers that node’s memory (<code class="docutils literal notranslate"><span class="pre">numactl</span> <span class="pre">--cpunodebind=&lt;node&gt;</span> <span class="pre">--preferred=&lt;node&gt;</span></code>),
+and keeps <code class="docutils literal notranslate"><span class="pre">TLLM_NUMA_AWARE_WORKER_AFFINITY=1</span></code>. To do the same, prefix
+<code class="docutils literal notranslate"><span class="pre">trtllm-llmapi-launch</span></code> with a per-rank wrapper that resolves the node from the
+rank’s GPU, for example:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cat<span class="w"> </span>&gt;<span class="w"> </span>/shared/numa-preferred.sh<span class="w"> </span><span class="s">&lt;&lt;'EOF'</span>
+<span class="s">#!/bin/bash</span>
+<span class="s">set -euo pipefail</span>
+<span class="s">IFS=, read -ra gpus &lt;&lt;&lt; "${CUDA_VISIBLE_DEVICES:-0,1,2,3}"</span>
+<span class="s">gpu=${gpus[${OMPI_COMM_WORLD_LOCAL_RANK:-0}]}</span>
+<span class="s">bus=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader -i "$gpu")</span>
+<span class="s">node=$(cat "/sys/bus/pci/devices/$(printf '%04x:%s' "0x${bus%%:*}" "${bus#*:}" | tr 'A-F' 'a-f')/numa_node")</span>
+<span class="s">exec numactl --cpunodebind="$node" --preferred="$node" "$@"</span>
+<span class="s">EOF</span>
+chmod<span class="w"> </span>+x<span class="w"> </span>/shared/numa-preferred.sh
+</pre></div>
+</div>
+<p>Check the NUMA topology of your system before applying that binding.</p>
+<p>Both roles use <code class="docutils literal notranslate"><span class="pre">--publish-metrics</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_iter_perf_stats:</span> <span class="pre">true</span></code>,
+<code class="docutils literal notranslate"><span class="pre">iter_perf_stats_interval:</span> <span class="pre">40</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">kv_cache_config.iteration_stats_interval:</span> <span class="pre">40</span></code>. Keep <code class="docutils literal notranslate"><span class="pre">return_perf_metrics:</span> <span class="pre">false</span></code>
+and <code class="docutils literal notranslate"><span class="pre">kv_cache_config.event_buffer_max_size:</span> <span class="pre">0</span></code>; metrics publication does not
+require KV event publication. These profiles use session affinity with KV events
+off. Send a stable <code class="docutils literal notranslate"><span class="pre">x-dynamo-session-id</span></code> for every turn of a conversation. The
+router’s idle TTL is 14400 seconds; reuse requires the retained cache entries to
+remain available.</p>
+<p>To run the other profiles, replace the configuration files and apply these
+role differences:</p>
+<ul class="simple">
+<li><p><strong>High-throughput DEP8:</strong> use <code class="docutils literal notranslate"><span class="pre">qwen3.5-gb300-agentx-dep8-{prefill,decode}.yaml</span></code>,
+start four TEP2 prefill workers, two per prefill node, and one eight-rank decode
+worker across two nodes. Start the frontend with <code class="docutils literal notranslate"><span class="pre">--router-mode</span> <span class="pre">kv</span></code> and without
+<code class="docutils literal notranslate"><span class="pre">--router-policy-config</span></code>, and set <code class="docutils literal notranslate"><span class="pre">DYN_ROUTER_MODE=least-loaded</span></code> without
+<code class="docutils literal notranslate"><span class="pre">DYN_ROUTER_POLICY_CONFIG</span></code> on the decode worker, which overrides the frontend’s
+KV routing for the decode worker set. Both roles use the 2048 MiB transfer-agent bounce buffer
+(<code class="docutils literal notranslate"><span class="pre">kv_cache_bounce_size_mb:</span> <span class="pre">2048</span></code>) with
+<code class="docutils literal notranslate"><span class="pre">agent_bounce_params.max_average_descriptor_size:</span> <span class="pre">64KB</span></code>.</p></li>
+<li><p><strong>Low-latency TEP16:</strong> use <code class="docutils literal notranslate"><span class="pre">qwen3.5-gb300-agentx-tep16-{prefill,decode}.yaml</span></code>,
+start one TEP2 prefill worker and one sixteen-rank decode worker across four
+nodes, and leave <code class="docutils literal notranslate"><span class="pre">UCX_RC_VERBS_TIMEOUT</span></code> and <code class="docutils literal notranslate"><span class="pre">UCX_KEEPALIVE_INTERVAL</span></code> unset on
+both roles. <code class="docutils literal notranslate"><span class="pre">KV_RENDEZVOUS_DIR</span></code> is not used.</p></li>
+</ul>
+</section>
+<section id="map-the-inferencex-points">
+<h3>Map the InferenceX Points<a class="headerlink" href="#map-the-inferencex-points" title="Link to this heading">#</a></h3>
+<p>InferenceX #5147 measured thirteen points. Each one uses the files of the
+profile listed below with the stated changes; unlisted settings match the
+profile’s files. “Base graphs” means CUDA graph batch sizes 1 through 16, then
+even sizes through 32, then 40, 48, 56, and 64. On remote points, set the
+prefill <code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.expected</span></code> to the job’s
+donating rank count and the total claim of all prefill ranks shown (the source
+rounded each 200 GiB claim up to 203 GiB and each 160 GiB claim to 162 GiB).</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Point (prefill × TEP2, decode workers)</p></th>
+<th class="head text-right"><p>InferenceX concurrency</p></th>
+<th class="head"><p>Profile files</p></th>
+<th class="head"><p>Decode <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> and CUDA graphs</p></th>
+<th class="head"><p>Decode admission</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">level.expected</span></code> (<code class="docutils literal notranslate"><span class="pre">num_donors</span></code>, <code class="docutils literal notranslate"><span class="pre">claim_size</span></code>)</p></th>
+<th class="head text-right"><p>Nodes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>1P1D, 1 × TEP8</p></td>
+<td class="text-right"><p>240</p></td>
+<td><p>TEP8, unchanged</p></td>
+<td><p>16, sizes 1-16</p></td>
+<td><p>Priority, 120 s cap</p></td>
+<td><p>8, 435939180544</p></td>
+<td class="text-right"><p>3</p></td>
+</tr>
+<tr class="row-odd"><td><p>1P2D, 2 × TEP8</p></td>
+<td class="text-right"><p>48</p></td>
+<td><p>TEP8</p></td>
+<td><p>4, sizes 1-4</p></td>
+<td><p>Priority, 60 s cap</p></td>
+<td><p>16, 435939180544</p></td>
+<td class="text-right"><p>5</p></td>
+</tr>
+<tr class="row-even"><td><p>1P2D, 2 × TEP8</p></td>
+<td class="text-right"><p>200</p></td>
+<td><p>TEP8</p></td>
+<td><p>5, sizes 1-5</p></td>
+<td><p>Priority, 120 s cap</p></td>
+<td><p>16, 435939180544</p></td>
+<td class="text-right"><p>5</p></td>
+</tr>
+<tr class="row-odd"><td><p>2P1D, 1 × TEP8</p></td>
+<td class="text-right"><p>192</p></td>
+<td><p>TEP8</p></td>
+<td><p>64, base graphs</p></td>
+<td><p>FCFS, least-loaded, no deferred release</p></td>
+<td><p>8, 871878361088</p></td>
+<td class="text-right"><p>3</p></td>
+</tr>
+<tr class="row-even"><td><p>2P1D, 1 × TEP8</p></td>
+<td class="text-right"><p>352</p></td>
+<td><p>TEP8</p></td>
+<td><p>64, base graphs</p></td>
+<td><p>Priority, 60 s cap, no deferred release</p></td>
+<td><p>8, 871878361088</p></td>
+<td class="text-right"><p>3</p></td>
+</tr>
+<tr class="row-odd"><td><p>2P1D, 1 × TEP8</p></td>
+<td class="text-right"><p>416</p></td>
+<td><p>TEP8</p></td>
+<td><p>64, base graphs</p></td>
+<td><p>Priority, 60 s cap, no deferred release</p></td>
+<td><p>8, 871878361088</p></td>
+<td class="text-right"><p>3</p></td>
+</tr>
+<tr class="row-even"><td><p>2P3D, 3 × TEP8</p></td>
+<td class="text-right"><p>384</p></td>
+<td><p>TEP8</p></td>
+<td><p>8, sizes 1-8</p></td>
+<td><p>Priority, 60 s cap</p></td>
+<td><p>24, 871878361088</p></td>
+<td class="text-right"><p>7</p></td>
+</tr>
+<tr class="row-odd"><td><p>3P2D, 2 × TEP8</p></td>
+<td class="text-right"><p>456</p></td>
+<td><p>TEP8</p></td>
+<td><p>64, base graphs</p></td>
+<td><p>FCFS, least-loaded, no deferred release</p></td>
+<td><p>16, 1307817541632</p></td>
+<td class="text-right"><p>6</p></td>
+</tr>
+<tr class="row-even"><td><p>3P2D, 2 × TEP8</p></td>
+<td class="text-right"><p>512</p></td>
+<td><p>TEP8</p></td>
+<td><p>32, base graphs through 32</p></td>
+<td><p>FCFS, least-loaded, no deferred release</p></td>
+<td><p>16, 1307817541632</p></td>
+<td class="text-right"><p>6</p></td>
+</tr>
+<tr class="row-odd"><td><p>4P1D, 1 × DEP8</p></td>
+<td class="text-right"><p>840</p></td>
+<td><p>DEP8, unchanged</p></td>
+<td><p>48, as in the file</p></td>
+<td><p>FCFS, least-loaded</p></td>
+<td><p>8, 1391569403904</p></td>
+<td class="text-right"><p>4</p></td>
+</tr>
+<tr class="row-even"><td><p>1P1D, 1 × TEP16</p></td>
+<td class="text-right"><p>32</p></td>
+<td><p>TEP16, unchanged</p></td>
+<td><p>1, size 1</p></td>
+<td><p>Priority, 120 s cap</p></td>
+<td><p>Not used</p></td>
+<td class="text-right"><p>5</p></td>
+</tr>
+<tr class="row-odd"><td><p>1P2D, 2 × TEP8</p></td>
+<td class="text-right"><p>96</p></td>
+<td><p>TEP8 decode, TEP16 prefill</p></td>
+<td><p>2, sizes 1-2</p></td>
+<td><p>Priority, 120 s cap</p></td>
+<td><p>Not used</p></td>
+<td class="text-right"><p>5</p></td>
+</tr>
+<tr class="row-even"><td><p>1P4D, 4 × TEP8</p></td>
+<td class="text-right"><p>96</p></td>
+<td><p>TEP8 decode, TEP16 prefill</p></td>
+<td><p>1, size 1</p></td>
+<td><p>Priority, 60 s cap</p></td>
+<td><p>Not used</p></td>
+<td class="text-right"><p>9</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>“FCFS” removes <code class="docutils literal notranslate"><span class="pre">waiting_queue_policy</span></code> and <code class="docutils literal notranslate"><span class="pre">waiting_queue_max_wait_s</span></code>; “no
+deferred release” removes <code class="docutils literal notranslate"><span class="pre">defer_generation_only_release</span></code>. On FCFS points, start
+the frontend with <code class="docutils literal notranslate"><span class="pre">--router-mode</span> <span class="pre">kv</span></code> and without <code class="docutils literal notranslate"><span class="pre">--router-policy-config</span></code>, and set
+<code class="docutils literal notranslate"><span class="pre">DYN_ROUTER_MODE=least-loaded</span></code> without <code class="docutils literal notranslate"><span class="pre">DYN_ROUTER_POLICY_CONFIG</span></code> on the decode
+workers, which overrides the frontend’s KV routing for the decode worker set. On the last two points, the decode workers replace
+<code class="docutils literal notranslate"><span class="pre">remote_cache_config</span></code> with <code class="docutils literal notranslate"><span class="pre">host_cache_size:</span> <span class="pre">137438953472</span></code> (128 GiB) and leave
+the UCX keep-alive and RC timeout variables unset, as in the TEP16 profile.
+Two TEP2 prefill workers share a node; the node counts exclude the frontend,
+which shares a decode node. Per-point engine-argument and environment files
+generated from the InferenceX recipe are proposed in
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/20788">#20788</a> (pending).</p>
+</section>
+<section id="verify-the-agentx-deployment">
+<h3>Verify the AgentX Deployment<a class="headerlink" href="#verify-the-agentx-deployment" title="Link to this heading">#</a></h3>
+<p>Wait for worker initialization and model registration. Check readiness and the
+registered model, then issue a chat request through Dynamo:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>--fail<span class="w"> </span>http://localhost:8000/health
+curl<span class="w"> </span>--fail<span class="w"> </span>http://localhost:8000/v1/models
+curl<span class="w"> </span>--fail<span class="w"> </span>http://localhost:8000/v1/chat/completions<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-H<span class="w"> </span><span class="s1">'x-dynamo-session-id: qwen35-agentx-example-session'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-d<span class="w"> </span><span class="s1">'{"model":"nvidia/Qwen3.5-397B-A17B-NVFP4-V2","messages":[{"role":"user","content":"Write a Python function that adds two integers."}],"max_tokens":256}'</span>
+curl<span class="w"> </span>--fail<span class="w"> </span>http://localhost:8081/metrics
+curl<span class="w"> </span>--fail<span class="w"> </span>http://&lt;decode-leader-node&gt;:8082/metrics
+</pre></div>
+</div>
+<p>After traffic, verify that both worker endpoints expose
+<code class="docutils literal notranslate"><span class="pre">trtllm_kv_cache_utilization</span></code> metrics. With <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=INFO</span></code>, each rank logs
+the KV cache tiers it built: decode ranks of remote profiles log their donation,
+for example <code class="docutils literal notranslate"><span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">manager</span> <span class="pre">v2</span> <span class="pre">donates</span> <span class="pre">160.00GiB</span> <span class="pre">of</span> <span class="pre">host</span> <span class="pre">memory</span> <span class="pre">to</span> <span class="pre">remote</span> <span class="pre">cache</span> <span class="pre">levels</span></code>, and prefill ranks log <code class="docutils literal notranslate"><span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">manager</span> <span class="pre">v2</span> <span class="pre">remote</span> <span class="pre">cache</span> <span class="pre">quota</span> <span class="pre">set</span> <span class="pre">to</span> <span class="pre">200.00GiB</span></code>. Send the full conversation history and the same session header on
+subsequent turns. Measure latency, throughput, host-memory use, and natural MTP
+acceptance on your own traffic before selecting a profile. InferenceX runner
+setup, benchmark-client placement, trace selection, concurrency sweeps, and
+synthetic acceptance are not required to run these production serving commands.</p>
+</section>
+</section>
 <section id="testing-api-endpoint">
 <h2>Testing API Endpoint<a class="headerlink" href="#testing-api-endpoint" title="Link to this heading">#</a></h2>
 <section id="basic-test">
@@ -1579,6 +2124,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#run-docker-container">Run Docker Container</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#recommended-performance-settings">Recommended Performance Settings</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#experimental-qkv-preprocessing-tiling">Experimental QKV Preprocessing Tiling</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#disabling-eager-fusions">Disabling Eager Fusions</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a></li>
 </ul>
 </li>
@@ -1588,6 +2134,15 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#start-the-frontend-and-workers">Start the Frontend and Workers</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#select-another-topology">Select Another Topology</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#verify-responses-and-metrics">Verify Responses and Metrics</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache">Qwen3.5 GB300 NVL72 AgentX Disaggregated Serving with Remote KV Cache</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#agentx-profiles">AgentX Profiles</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#agentx-runtime-and-host-memory-budget">AgentX Runtime and Host-Memory Budget</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#prepare-the-agentx-container">Prepare the AgentX Container</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#start-the-agentx-frontend-and-workers">Start the AgentX Frontend and Workers</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#map-the-inferencex-points">Map the InferenceX Points</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#verify-the-agentx-deployment">Verify the AgentX Deployment</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#testing-api-endpoint">Testing API Endpoint</a><ul class="nav section-nav flex-column">
@@ -1704,9 +2259,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

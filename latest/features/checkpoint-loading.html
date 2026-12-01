@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -689,9 +705,11 @@
 <li><p><a class="reference internal" href="#overview">Overview</a></p></li>
 <li><p><a class="reference internal" href="#core-components">Core Components</a></p></li>
 <li><p><a class="reference internal" href="#built-in-checkpoint-formats">Built-in Checkpoint Formats</a></p></li>
-<li><p><a class="reference internal" href="#checkpoint-i-o-policies">Checkpoint I/O Policies</a></p></li>
 <li><p><a class="reference internal" href="#using-checkpoint-loaders">Using Checkpoint Loaders</a></p></li>
 <li><p><a class="reference internal" href="#creating-custom-checkpoint-loaders">Creating Custom Checkpoint Loaders</a></p></li>
+<li><p><a class="reference internal" href="#checkpoint-i-o-policies">Checkpoint I/O Policies</a></p></li>
+<li><p><a class="reference internal" href="#releasing-the-page-cache-after-loading">Releasing the Page Cache After Loading</a></p></li>
+<li><p><a class="reference internal" href="#startup-telemetry">Startup Telemetry</a></p></li>
 </ol>
 </section>
 <section id="overview">
@@ -759,6 +777,29 @@ Likewise, if the format shares some components with an already supported framewo
 </section>
 <section id="built-in-checkpoint-formats">
 <h2>Built-in Checkpoint Formats<a class="headerlink" href="#built-in-checkpoint-formats" title="Link to this heading">#</a></h2>
+<p>Select a format with <code class="docutils literal notranslate"><span class="pre">checkpoint_format</span></code> in the LLM API or the YAML config:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">checkpoint_format</span></code></p></th>
+<th class="head"><p>Checkpoint it loads</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HF</span></code> (default)</p></td>
+<td><p>Hugging Face checkpoint</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mistral</span></code></p></td>
+<td><p>Mistral native checkpoint</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mistral_large_3</span></code></p></td>
+<td><p>Mistral Large 3 native checkpoint</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MX</span></code></p></td>
+<td><p>ModelExpress peer-to-peer (P2P) weight transfer with Hugging Face checkpoint as fallback</p></td>
+</tr>
+</tbody>
+</table>
+</div>
 <section id="huggingface-format">
 <h3>HuggingFace Format<a class="headerlink" href="#huggingface-format" title="Link to this heading">#</a></h3>
 <p>Currently, HF checkpoint loader is the primary built-in format, supporting:</p>
@@ -766,185 +807,28 @@ Likewise, if the format shares some components with an already supported framewo
 <li><p><strong>Weights loading</strong> (<code class="docutils literal notranslate"><span class="pre">.safetensors/.bin/.pth</span></code>) - Loading HF compatible weights from disk</p></li>
 <li><p><strong>Configuration parser</strong> - Parsing HF stored configuration information to TRTLLM <code class="docutils literal notranslate"><span class="pre">ModelConfig</span></code> object</p></li>
 <li><p><strong>Weights Mapping</strong> - Converting HF weights into TRTLLM compatible representation</p></li>
+<li><p><strong>Weights Streaming</strong> - Support experimental weight streaming options (see <a class="reference internal" href="#checkpoint-i-o-policies">Checkpoint I/O Policies</a>)</p></li>
 </ul>
+</section>
+<section id="mistral-native-format">
+<h3>Mistral Native Format<a class="headerlink" href="#mistral-native-format" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">checkpoint_format:</span> <span class="pre">mistral</span></code> loads checkpoints in Mistral’s own layout: a
+<code class="docutils literal notranslate"><span class="pre">params.json</span></code> config and <code class="docutils literal notranslate"><span class="pre">consolidated*.safetensors</span></code> weights.</p>
+</section>
+<section id="mistral-large-3-format">
+<h3>Mistral Large 3 Format<a class="headerlink" href="#mistral-large-3-format" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">checkpoint_format:</span> <span class="pre">mistral_large_3</span></code> reads the same layout as <code class="docutils literal notranslate"><span class="pre">mistral</span></code>. It
+uses the Mistral Large 3 weight mapper for every architecture in the
+checkpoint, including the multimodal <code class="docutils literal notranslate"><span class="pre">PixtralForConditionalGeneration</span></code>
+wrapper.</p>
 </section>
 <section id="modelexpress-mx-loading-path">
 <h3>ModelExpress (MX) Loading Path<a class="headerlink" href="#modelexpress-mx-loading-path" title="Link to this heading">#</a></h3>
-<p>The PyTorch backend can use ModelExpress (MX) for peer-to-peer weight transfer
-from a running TensorRT-LLM source instance before falling back to Hugging Face
-checkpoint loading. Selecting MX does not require an MX-specific on-disk
-checkpoint or conversion of the Hugging Face checkpoint. For installation, MX
-service deployment, and configuration details, see
-<a class="reference internal" href="model-express.html"><span class="std std-doc">ModelExpress (MX) Checkpoint Loading</span></a>.</p>
-</section>
-</section>
-<section id="checkpoint-i-o-policies">
-<span id="checkpoint-io-policies"></span><h2>Checkpoint I/O Policies<a class="headerlink" href="#checkpoint-i-o-policies" title="Link to this heading">#</a></h2>
-<p>Checkpoint format describes how weights are represented and mapped. The
-experimental <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> independently controls how file-backed
-checkpoint bytes reach host memory:</p>
-<ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> (default) selects rank-striped read-ahead for compatible built-in
-PyTorch/HF loads and selects native I/O for other configurations.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">native</span></code> always preserves the existing checkpoint loader and its synchronous
-SafeTensors prefetch when the load group is eligible.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> divides SafeTensors files into fixed extents.
-Node-local ranks issue disjoint background <code class="docutils literal notranslate"><span class="pre">pread</span></code> requests into the Linux
-page cache while the existing mapping, transformation, and H2D path runs.
-The page cache can drop those pages before materialization reads them (for
-example, when a Lustre client cancels aged DLM locks); when the node then
-takes major page faults during materialization, the readers re-read their
-extents. After the first refresh, the minimum delay from a completed refresh
-to the next refresh is 10 seconds, then 20, 40, and at most 60 seconds.
-Faults are still sampled every 5 seconds during the cooldown; a qualifying
-burst queues one refresh for when the cooldown ends. The delay limits
-refresh frequency, not the total number of refreshes. A warning is logged
-once when the delay reaches 60 seconds. Before each refresh, the reader
-rechecks available host memory against the full checkpoint size and startup
-headroom. If admission fails or the memory probe fails, the refresh remains
-pending and the check is retried on later polls. A warning is logged once
-per deferral episode. This is a conservative check, not a memory reservation:
-resident pages charged to a cgroup can cause deferral even when only a small
-part of the checkpoint is missing. Normal weight materialization continues
-while refresh is deferred. After every rank finishes
-materialization, speculative read-ahead work that is still queued or active
-can no longer improve first-token latency and is stopped.
-A worker already blocked in a synchronous <code class="docutils literal notranslate"><span class="pre">pread</span></code> must finish its
-current 8 MiB read before shutdown, so degraded storage can delay the join.</p></li>
-</ul>
-<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">checkpoint_format</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HF</span>
-<span class="nt">load_format</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">auto</span>
-<span class="nt">checkpoint_io_policy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">rank_striped_read_ahead</span>
-</pre></div>
-</div>
-<p>The optimized path currently requires identical policy configuration across
-all ranks, the automatically constructed built-in HF loader
-(<code class="docutils literal notranslate"><span class="pre">checkpoint_loader</span></code> must be unset), <code class="docutils literal notranslate"><span class="pre">load_format:</span> <span class="pre">auto</span></code>, SafeTensors, and an
-active MPI model-load communicator for distributed jobs. Static incompatibility
-such as MX, a custom or explicitly provided loader, a non-automatic
-load format, or known partial-model loading selects native I/O before any
-rank-striped communicator or reader setup. An explicit incompatible
-<code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> request emits a warning instead of failing startup;
-<code class="docutils literal notranslate"><span class="pre">auto</span></code> records the native selection at info level.</p>
-<p>Sessionless compatibility is a separate structural fallback:</p>
-<ul class="simple">
-<li><p>Direct <code class="docutils literal notranslate"><span class="pre">load_weights()</span></code> calls use native I/O because they cannot keep
-<code class="docutils literal notranslate"><span class="pre">open_weight_session()</span></code> alive through model materialization. Current callers
-include separate draft/MTP checkpoint loading and the GMS restore path; the
-primary built-in HF path remains eligible for rank-striped read-ahead. This
-structural fallback is reported at info level even for an explicit
-<code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> request.</p></li>
-</ul>
-<p>Checkpoint-dependent eligibility remains a coordinated preflight. Lazy Kimi
-loading, raw-weight caching, layer overrides, insufficient host-memory
-headroom, and <code class="docutils literal notranslate"><span class="pre">.bin</span></code>/<code class="docutils literal notranslate"><span class="pre">.pth</span></code> select native materialization before readers start
-or the model is mutated. These pre-activation runtime fallbacks log at info
-level for <code class="docutils literal notranslate"><span class="pre">auto</span></code> and warn for an explicit <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> request.
-With a valid node communicator, fallback preserves native prefetch collectives
-on that load group; if communicator setup failed or its size did not match the
-model-load mapping, native loading safely skips prefetch.
-Memory admission reserves cgroup-aware startup headroom. Reader setup failures
-also clean up and fall back before mapping; mapping, transformation, or H2D
-failure after activation never retries a partially mutated model. A later
-advisory read failure keeps successfully materialized weights.</p>
-<p>Read-ahead is intentionally not TP/PP/CP/EP-selective: each active load group
-may warm one logical checkpoint copy per node, although the work stops when
-materialization completes. The 64-reader budget is per active load group per
-node, not a host-wide arbitration mechanism across colocated independent
-TRT-LLM instances. Policy logs distinguish requested, selected, activated, and
-effective policy, so <code class="docutils literal notranslate"><span class="pre">auto</span></code> selection and native fallback remain observable;
-activation logs also report the local reader assignment.</p>
-<section id="ci-startup-experiment">
-<h3>CI startup experiment<a class="headerlink" href="#ci-startup-experiment" title="Link to this heading">#</a></h3>
-<p>Pre-merge perf-sanity runs that upload telemetry explicitly assign eligible
-built-in PyTorch/HF launches to the default <code class="docutils literal notranslate"><span class="pre">auto</span></code> policy, so merge decisions do
-not depend on an unrelated CI identifier. Post-merge telemetry runs use the
-numeric root Jenkins build number modulo 2 to assign <code class="docutils literal notranslate"><span class="pre">native</span></code> to even builds and
-<code class="docutils literal notranslate"><span class="pre">auto</span></code> to odd builds before generated server configs are written. This gives a
-50/50 assignment across consecutive root builds without adding CI stages or
-model launches; successful observations may not be evenly split. Every rank
-and node in one distributed startup receives the same concrete policy. The
-experiment version is <code class="docutils literal notranslate"><span class="pre">checkpoint-io-v4-postmerge-50-auto-50-native</span></code>, distinct
-from the previous 75/25 assignment.
-Non-telemetry runs, invalid or missing post-merge build identities,
-incompatible configurations, and purpose-built configs with an explicit
-<code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> are not assigned and retain their normal configuration,
-whose checkpoint I/O default remains <code class="docutils literal notranslate"><span class="pre">auto</span></code>.</p>
-<p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY=auto</span></code> or <code class="docutils literal notranslate"><span class="pre">native</span></code> to reproduce an
-experiment arm without bucket assignment. Uploaded rows record the experiment
-version, bucket, assigned arm, assignment source, PR number or root build
-number, actual checkpoint loader/source metadata,
-requested/selected/activated/effective policy, and a bounded fallback category
-and reason. The primary comparison is intent-to-treat across post-merge rows
-whose assignment source is <code class="docutils literal notranslate"><span class="pre">postmerge_build_number</span></code>: an <code class="docutils literal notranslate"><span class="pre">auto</span></code> assignment that
-executes native I/O remains an auto fallback, not a native control. Pre-merge
-rows use <code class="docutils literal notranslate"><span class="pre">premerge_default</span></code> and are excluded from that comparison.
-Multiple client rows can share one server startup; use
-<code class="docutils literal notranslate"><span class="pre">s_startup_observation_id</span></code> to group them and filter
-<code class="docutils literal notranslate"><span class="pre">b_startup_observation_primary_row:true</span></code> to count each startup once.</p>
-<p>To compare rank-striped loading against native loading, separately report
-confirmed effective <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> observations and native controls
-with matching runtime-image identity, GPU, model/checkpoint, and parallelism
-configuration. Keep auto fallbacks and unknown effective policies separate;
-do not infer activation from the assigned arm. Retain root build IDs when
-grouping repeated observations. This effective-policy comparison is
-observational, not a controlled head-to-head benchmark.</p>
-<p>Keep results from the old 75/25 split separate from the new 50/50 split using
-the experiment version, not bucket numbers alone. To check the split, use the
-assigned policy; to compare loading performance, use the loader that actually
-ran.</p>
-<p>Even builds use native loading, while odd builds use auto. Before comparing
-performance, check that both groups use comparable runtime images, hardware,
-CI configurations, and cache conditions—otherwise, those differences could be
-mistaken for a loader improvement.</p>
-<p>The primary model’s finalized policy is also published as
-<code class="docutils literal notranslate"><span class="pre">startup_metrics.model_loader.checkpoint_io_policy</span></code> in <code class="docutils literal notranslate"><span class="pre">/server_info</span></code>.
-This detached snapshot is captured after weight-session finalization, before a
-separate draft checkpoint can reuse the loader. It preserves activation even
-when a subsequent advisory read failure makes the effective policy native.
-HF-derived formats such as Mistral and MX also report observed native disk
-loads; this does not enable rank-striped read-ahead for those formats.
-GMS writers using the built-in HF disk path capture the native policy after
-target materialization, before draft loading; GMS readers remain unknown.
-Unsupported, preloaded, or unobserved paths report an explicit unknown (<code class="docutils literal notranslate"><span class="pre">null</span></code>),
-not an inferred native policy. The collector prefers this structured primary
-status; only older runtimes without the field use <code class="docutils literal notranslate"><span class="pre">legacy_logs</span></code> fallback.
-Draft statuses do not override the structured primary status.</p>
-<p>Use the following fields to qualify a comparison (with <code class="docutils literal notranslate"><span class="pre">ctx_</span></code> or <code class="docutils literal notranslate"><span class="pre">gen_</span></code>
-prefixes for disaggregated server roles):</p>
-<ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">s_checkpoint_io_policy_source</span></code>: <code class="docutils literal notranslate"><span class="pre">server_info</span></code>, <code class="docutils literal notranslate"><span class="pre">legacy_logs</span></code>, or <code class="docutils literal notranslate"><span class="pre">unknown</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">b_checkpoint_io_policy_complete</span></code>: every expected server provided one valid
-structured primary policy. Legacy log attribution is not considered complete.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">b_startup_metrics_timing_complete</span></code>: every expected server provided finite,
-nonnegative preparation, population, finalization, and total model-loading
-times. The existing collection-complete flag only checks successful fetches
-and server counts; it does not imply these fields were present.</p></li>
-</ul>
-<p>CI records include image provenance so startup comparisons can account for
-runtime-environment differences instead of attributing them to the loader.
-This describes the benchmark environment, not which images customers deploy.</p>
-<p>The existing <code class="docutils literal notranslate"><span class="pre">s_runtime_image</span></code>, <code class="docutils literal notranslate"><span class="pre">s_runtime_image_source</span></code>,
-<code class="docutils literal notranslate"><span class="pre">s_runtime_image_digest</span></code>, and <code class="docutils literal notranslate"><span class="pre">s_runtime_image_identity_strength</span></code> fields
-describe the original OCI/base-image reference selected for the test
-container, not the Jenkins dispatcher image. A valid digest-pinned reference
-reports <code class="docutils literal notranslate"><span class="pre">digest_pinned</span></code> for that OCI reference only; a tagged reference reports
-<code class="docutils literal notranslate"><span class="pre">reference_only</span></code> with an unknown digest. Missing provenance remains <code class="docutils literal notranslate"><span class="pre">unknown</span></code>.</p>
-<p>Enroot may launch a derived fat <code class="docutils literal notranslate"><span class="pre">.sqsh</span></code> with dependencies and TRT-LLM already
-installed. These fields do not identify or verify that derived artifact or
-the environment after package installation. A tag hash or <code class="docutils literal notranslate"><span class="pre">.sqsh</span></code> cache
-filename is not a content digest. Group comparisons by the recorded base
-reference as well as model/configuration, GPU and parallelism, but do not
-treat matching base references as proof of identical runtime environments.
-Final launch-artifact provenance remains a separate follow-up.</p>
-<p>These additions do not change loader policy or add startup collectives. Timing
-remains rank-0-based per server, and failed launches are not comprehensively
-persisted. Native counterfactual eligibility, checkpoint fingerprints,
-slowest-rank timing, and process-launch-to-first-token measurement remain
-separate follow-ups.</p>
-<p>This policy remains separate from ModelStreamer, MX, GMS, or snapshot
-integrations. Those systems may change the source or bypass raw loading without
-requiring a new combined checkpoint format.</p>
+<p>ModelExpress (MX) is a P2P weight transfer service that lets one GPU transfer
+its loaded weights to another, skipping slow weight loading on the second GPU from storage.
+This checkpoint option checks for MX service first for P2P weight transfer, and
+falls back to loading from HuggingFace checkpoint if MX is not available.
+For MX service details, see <a class="reference internal" href="model-express.html"><span class="std std-doc">ModelExpress (MX) Checkpoint Loading</span></a>.</p>
 </section>
 </section>
 <section id="using-checkpoint-loaders">
@@ -1032,6 +916,8 @@ requiring a new combined checkpoint format.</p>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">get_default_config_loader</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">BaseConfigLoader</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">CustomConfigLoader</span><span class="p">()</span>
+    
+    <span class="o">...</span>
 </pre></div>
 </div>
 </section>
@@ -1180,6 +1066,170 @@ requiring a new combined checkpoint format.</p>
 <p>By setting the model name, the registered mapper will be associated with the specific model.</p>
 </section>
 </section>
+<section id="checkpoint-i-o-policies">
+<span id="checkpoint-io-policies"></span><h2>Checkpoint I/O Policies<a class="headerlink" href="#checkpoint-i-o-policies" title="Link to this heading">#</a></h2>
+<p>The experimental <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> option controls how the built-in HF
+loader reads SafeTensors files from storage into GPU memory. It provides
+options to speed up weight loading via efficient streaming from storage.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">native</span></code>: It reads the checkpoint files into the OS page cache if there is
+enough CPU memory. It then opens each tensor via mmap and loads them to GPU.
+There could be many read contentions.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code>: It divides the checkpoint files into pieces and
+reads each piece into the OS page cache while copying tensors to GPU at the
+same time. This assumes most tensors being copied are from the OS page cache.
+It runs only when the whole checkpoint fits in the available host memory,
+minus some headroom. Otherwise it falls back to <code class="docutils literal notranslate"><span class="pre">native</span></code>. Inside a
+memory-limited cgroup, file-backed page cache charged to it, such as
+checkpoints that earlier loads left cached, counts as available, as it does
+for host memory, because the kernel reclaims it before the cgroup runs out
+of memory.
+On cgroup v2, page cache that a child of a limited cgroup protects with
+<code class="docutils literal notranslate"><span class="pre">memory.min</span></code> or <code class="docutils literal notranslate"><span class="pre">memory.low</span></code> does not count under that limit, because
+reclaim for the limit keeps it or takes it last.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> (default): use <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> when the load supports it,
+and <code class="docutils literal notranslate"><span class="pre">native</span></code> I/O otherwise.</p></li>
+</ul>
+<p>Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
+non-native I/O policy, the following must all be true:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">load_format</span></code> is <code class="docutils literal notranslate"><span class="pre">auto</span></code>.</p></li>
+<li><p>All of the model is set to be loaded (no partial model loading).</p></li>
+<li><p>The checkpoint uses SafeTensors files.</p></li>
+</ul>
+<section id="re-reads-in-rank-striped-read-ahead">
+<span id="re-reads-in-rank_striped_read_ahead"></span><h3>Re-reads in <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code><a class="headerlink" href="#re-reads-in-rank-striped-read-ahead" title="Link to this heading">#</a></h3>
+<p>The OS can drop read-ahead pages from the page cache before their tensors are
+copied to GPU, for example when a Lustre client cancels its aged DLM locks.
+When the node then takes major page faults while copying tensors to GPU, the
+reader threads read their pieces into the page cache again. Each such re-read
+is a refresh.</p>
+<ul class="simple">
+<li><p>Wait between refreshes: after the first refresh, the next refresh starts at
+least 10 seconds after the previous one completes. The wait then grows to 20
+and 40 seconds, up to 60 seconds. A warning is logged once when the wait
+reaches 60 seconds. The wait limits how often refreshes run, not how many
+refreshes run.</p></li>
+<li><p>Fault checks during the wait: the reader still checks page faults every 5
+seconds. A burst of faults queues one refresh, which starts when the wait
+ends.</p></li>
+<li><p>Memory check: before each refresh, the reader checks again that the
+available host memory can hold the full checkpoint plus the startup
+headroom. If the check fails, or the reader cannot read the memory status,
+the refresh stays queued and the reader checks again at later polls. A
+warning is logged once each time a refresh starts to wait on memory. This
+check is conservative and does not reserve memory: memory charged to a
+cgroup that is not file-backed page cache, such as process memory, can defer
+a refresh even when only a small part of the checkpoint is missing from the
+page cache.</p></li>
+<li><p>Tensor copies to GPU continue while a refresh waits.</p></li>
+</ul>
+</section>
+<section id="logs">
+<h3>Logs<a class="headerlink" href="#logs" title="Link to this heading">#</a></h3>
+<p>Each rank logs one line per checkpoint read (draft checkpoint loading has
+its own line):</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Checkpoint I/O policy: requested=auto, selected=rank_striped_read_ahead, activated=True, effective=rank_striped_read_ahead, fallback_reason=none.
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">requested</span></code>: the configured policy.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">selected</span></code>: the policy chosen by TRTLLM before loading started. Various checks like
+config incompatibility could lead to <code class="docutils literal notranslate"><span class="pre">native</span></code> fallback.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">activated</span></code>: whether the background reader threads in <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code>
+started.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">effective</span></code>: the final policy that read the checkpoint. If there is a runtime issue
+like communication error, it could fall back to <code class="docutils literal notranslate"><span class="pre">native</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fallback_reason</span></code>: why loading switched to native I/O.</p></li>
+</ul>
+<p>The <code class="docutils literal notranslate"><span class="pre">/server_info</span></code> response also reports these five fields in
+<code class="docutils literal notranslate"><span class="pre">startup_metrics.model_loader</span></code>: <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> for the target
+checkpoint read, and <code class="docutils literal notranslate"><span class="pre">draft_checkpoint_io_policy</span></code> for a separate draft
+checkpoint read. The value is <code class="docutils literal notranslate"><span class="pre">null</span></code> when the built-in HF weight loader did not
+read the checkpoint from storage, for example with preloaded weights, a custom
+weight loader, or a GMS reader.</p>
+</section>
+</section>
+<section id="releasing-the-page-cache-after-loading">
+<h2>Releasing the Page Cache After Loading<a class="headerlink" href="#releasing-the-page-cache-after-loading" title="Link to this heading">#</a></h2>
+<p>Once the weights are loaded, the checkpoint files stay in the host’s page cache
+until the kernel needs the memory or the file system drops them. A Lustre client
+drops a file’s cached pages once its lock has been idle for
+<code class="docutils literal notranslate"><span class="pre">ldlm.namespaces.*.lru_max_age</span></code>. When that is 10 minutes, the drop of a few
+hundred GB, and the kernel’s compaction of the freed memory, can land about 10
+minutes into serving, where host threads that touch pages under migration stall.</p>
+<p><code class="docutils literal notranslate"><span class="pre">TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1</span></code> (default: off) moves both into startup.
+Once every rank of the server on a node has finished loading, rank 0 of the node
+advises the kernel to drop (<code class="docutils literal notranslate"><span class="pre">POSIX_FADV_DONTNEED</span></code>) the page cache of the
+top-level files of every directory the load read checkpoint files from: the
+checkpoint (or a multimodal model’s LLM checkpoint) and a separate draft model.
+If the files total at least 1 GiB, it then waits, up to 120 s, until page
+migration (<code class="docutils literal notranslate"><span class="pre">pgmigrate_success</span></code> in <code class="docutils literal notranslate"><span class="pre">/proc/vmstat</span></code>) settles. Loads that read no checkpoint
+files, such as GMS read-only instances and ModelExpress P2P receivers, drop
+nothing. The time spent is reported as the
+<code class="docutils literal notranslate"><span class="pre">checkpoint_page_cache_release_seconds</span></code> startup metric.</p>
+<ul class="simple">
+<li><p>A later restart reads the checkpoint from storage again.</p></li>
+<li><p>Other servers on the node that read the same files are not coordinated with.</p></li>
+<li><p>The setting is ignored when MPI is disabled (<code class="docutils literal notranslate"><span class="pre">TLLM_DISABLE_MPI=1</span></code>, as under Ray).</p></li>
+</ul>
+<p>Perf-sanity turns it on for its GB300 servers on nodes whose Lustre client ages
+idle locks out within 10 minutes (<code class="docutils literal notranslate"><span class="pre">lru_max_age</span></code> of at most 600000 ms), as on
+oci-jhb and oci-aga. It sets it through <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> in the generated server
+config, which every rank applies before loading, and leaves DWDP context
+instances out. A server’s YAML <code class="docutils literal notranslate"><span class="pre">env_vars</span></code>, then the job’s environment, take
+precedence.</p>
+</section>
+<section id="startup-telemetry">
+<h2>Startup Telemetry<a class="headerlink" href="#startup-telemetry" title="Link to this heading">#</a></h2>
+<p>CI perf-sanity runs that upload telemetry record how each server loaded its
+checkpoint, so startup comparisons can account for the loader that ran.</p>
+<p>The primary model’s finalized policy is also published as
+<code class="docutils literal notranslate"><span class="pre">startup_metrics.model_loader.checkpoint_io_policy</span></code> in <code class="docutils literal notranslate"><span class="pre">/server_info</span></code>.
+This detached snapshot is captured after weight-session finalization, before a
+separate draft checkpoint can reuse the loader. It preserves activation even
+when a subsequent advisory read failure makes the effective policy native.
+HF-derived formats such as Mistral and MX also report observed native disk
+loads; this does not enable rank-striped read-ahead for those formats.
+GMS writers using the built-in HF disk path capture the native policy after
+target materialization, before draft loading; GMS readers remain unknown.
+Unsupported, preloaded, or unobserved paths report an explicit unknown (<code class="docutils literal notranslate"><span class="pre">null</span></code>),
+not an inferred native policy. The collector prefers this structured primary
+status; only older runtimes without the field use <code class="docutils literal notranslate"><span class="pre">legacy_logs</span></code> fallback.
+Draft statuses do not override the structured primary status.</p>
+<p>Use the following fields to qualify a comparison (with <code class="docutils literal notranslate"><span class="pre">ctx_</span></code> or <code class="docutils literal notranslate"><span class="pre">gen_</span></code>
+prefixes for disaggregated server roles):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">s_checkpoint_io_policy_source</span></code>: <code class="docutils literal notranslate"><span class="pre">server_info</span></code>, <code class="docutils literal notranslate"><span class="pre">legacy_logs</span></code>, or <code class="docutils literal notranslate"><span class="pre">unknown</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">b_checkpoint_io_policy_complete</span></code>: every expected server provided one valid
+structured primary policy. Legacy log attribution is not considered complete.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">b_startup_metrics_timing_complete</span></code>: every expected server provided finite,
+nonnegative preparation, population, finalization, and total model-loading
+times. The existing collection-complete flag only checks successful fetches
+and server counts; it does not imply these fields were present.</p></li>
+</ul>
+<p>CI records include image provenance so startup comparisons can account for
+runtime-environment differences instead of attributing them to the loader.
+This describes the benchmark environment, not which images customers deploy.</p>
+<p>The existing <code class="docutils literal notranslate"><span class="pre">s_runtime_image</span></code>, <code class="docutils literal notranslate"><span class="pre">s_runtime_image_source</span></code>,
+<code class="docutils literal notranslate"><span class="pre">s_runtime_image_digest</span></code>, and <code class="docutils literal notranslate"><span class="pre">s_runtime_image_identity_strength</span></code> fields
+describe the original OCI/base-image reference selected for the test
+container, not the Jenkins dispatcher image. A valid digest-pinned reference
+reports <code class="docutils literal notranslate"><span class="pre">digest_pinned</span></code> for that OCI reference only; a tagged reference reports
+<code class="docutils literal notranslate"><span class="pre">reference_only</span></code> with an unknown digest. Missing provenance remains <code class="docutils literal notranslate"><span class="pre">unknown</span></code>.</p>
+<p>Enroot may launch a derived fat <code class="docutils literal notranslate"><span class="pre">.sqsh</span></code> with dependencies and TRT-LLM already
+installed. These fields do not identify or verify that derived artifact or
+the environment after package installation. A tag hash or <code class="docutils literal notranslate"><span class="pre">.sqsh</span></code> cache
+filename is not a content digest. Group comparisons by the recorded base
+reference as well as model/configuration, GPU and parallelism, but do not
+treat matching base references as proof of identical runtime environments.
+Final launch-artifact provenance remains a separate follow-up.</p>
+<p>These additions do not change loader policy or add startup collectives. Timing
+remains rank-0-based per server, and failed launches are not comprehensively
+persisted. Native counterfactual eligibility, checkpoint fingerprints,
+slowest-rank timing, and process-launch-to-first-token measurement remain
+separate follow-ups.</p>
+</section>
 </section>
 
 
@@ -1242,11 +1292,9 @@ requiring a new combined checkpoint format.</p>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-checkpoint-formats">Built-in Checkpoint Formats</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#huggingface-format">HuggingFace Format</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mistral-native-format">Mistral Native Format</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mistral-large-3-format">Mistral Large 3 Format</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#modelexpress-mx-loading-path">ModelExpress (MX) Loading Path</a></li>
-</ul>
-</li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#checkpoint-i-o-policies">Checkpoint I/O Policies</a><ul class="nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#ci-startup-experiment">CI startup experiment</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#using-checkpoint-loaders">Using Checkpoint Loaders</a><ul class="nav section-nav flex-column">
@@ -1261,6 +1309,13 @@ requiring a new combined checkpoint format.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-4-create-the-checkpoint-weight-mapper">Step 4: Create the Checkpoint Weight Mapper</a></li>
 </ul>
 </li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#checkpoint-i-o-policies">Checkpoint I/O Policies</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#re-reads-in-rank-striped-read-ahead">Re-reads in <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#logs">Logs</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#releasing-the-page-cache-after-loading">Releasing the Page Cache After Loading</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#startup-telemetry">Startup Telemetry</a></li>
 </ul>
   </nav></div>
 
@@ -1352,9 +1407,9 @@ requiring a new combined checkpoint format.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

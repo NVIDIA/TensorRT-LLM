@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -723,7 +739,7 @@
 <span class="linenos">33</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/examples/llm-api/README.md">README</a>.</p>
+<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/examples/llm-api/README.md">README</a>.</p>
 </section>
 <section id="model-input">
 <h2>Model Input<a class="headerlink" href="#model-input" title="Link to this heading">#</a></h2>
@@ -965,10 +981,10 @@ The <code class="docutils literal notranslate"><span class="pre">py_executor.mod
 <td><p>Checkpoint finalization time for draft weights loaded as part of the model loader.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">post_load_processing_seconds</span></code></p></td>
-<td><p>Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization and memory cleanup.</p></td>
+<td><p>Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization, memory cleanup and other work.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">total_model_loading_seconds</span></code></p></td>
-<td><p>Overall model construction and loading interval measured after checkpoint configuration validation. It includes the named phases below.</p></td>
+<td><p>Overall model loading interval, from loading and validating the checkpoint configuration to the end of post-load processing. It includes the named phases above.</p></td>
 </tr>
 </tbody>
 </table>
@@ -988,6 +1004,33 @@ The <code class="docutils literal notranslate"><span class="pre">py_executor.mod
 <span class="p">}</span>
 </pre></div>
 </div>
+<section id="capturing-generation-cuda-graphs-in-one-pass-prototype">
+<h3>Capturing Generation CUDA Graphs in One Pass (Prototype)<a class="headerlink" href="#capturing-generation-cuda-graphs-in-one-pass-prototype" title="Link to this heading">#</a></h3>
+<p>By default the model engine captures its generation CUDA graphs in two passes: the warmup-only pass
+runs every graph shape once, so that shared buffers such as the attention workspace reach their
+largest size before any graph bakes in their addresses, and the capture pass then warms up and
+captures each shape. Setting <code class="docutils literal notranslate"><span class="pre">TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1</span></code> on every rank lets the final model
+engine skip the warmup-only pass:</p>
+<ul class="simple">
+<li><p>Each shape still runs one eager warmup forward right before its capture. These forwards keep the
+warmup MoE communication timeouts, each capture uses the serving ones, and the ranks line up
+before each graph’s first replay.</p></li>
+<li><p>After the last capture, every rank checks that no captured graph’s top-level attention or
+speculative-decoding metadata tensor was reallocated, and the ranks agree on the result. If one
+was on any rank, every rank discards the graphs and captures them again with both passes, so a
+fallback costs one extra capture pass and logs a warning.</p></li>
+<li><p>The check does not see other buffers, such as module buffers or tensors nested in the metadata.
+Such a buffer that a smaller shape regrows after a larger shape’s capture goes unnoticed, so
+compare a model’s outputs with and without the switch before relying on it.</p></li>
+<li><p>The switch is ignored, with a warning, for LoRA CUDA graphs, FlashInfer MXFP8 decode GEMMs that
+need autotuning, <code class="docutils literal notranslate"><span class="pre">TLLM_CUDA_GRAPH_GEMM_TUNING=1</span></code> on a single rank, encoder-decoder models, DWDP
+and pipeline parallelism, and when not every rank sets it. The KV cache estimation executor
+always uses both passes, so the KV cache size does not depend on the switch.</p></li>
+<li><p>With the switch, the final model engine’s <code class="docutils literal notranslate"><span class="pre">gen_cuda_graph_capture_seconds</span></code> includes each shape’s
+eager warmup forward and, after a fallback, the discarded pass; <code class="docutils literal notranslate"><span class="pre">gen_cuda_graph_warmup_seconds</span></code>
+then covers only a fallback’s warmup-only pass.</p></li>
+</ul>
+</section>
 </section>
 <section id="unified-cache-for-compiled-artifacts">
 <h2>Unified Cache for Compiled Artifacts<a class="headerlink" href="#unified-cache-for-compiled-artifacts" title="Link to this heading">#</a></h2>
@@ -1020,8 +1063,8 @@ configured environment variable takes precedence.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">torch_extensions</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">FLASHINFER_WORKSPACE_BASE</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">$HOME/.cache/flashinfer</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">flashinfer</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">$HOME/.cache/tensorrt_llm/flashinfer/rank-N</span></code> in MPI workers (see below), <code class="docutils literal notranslate"><span class="pre">$HOME/.cache/flashinfer</span></code> otherwise</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">flashinfer/rank-N</span></code> in MPI workers, <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> otherwise</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CUTE_DSL_CACHE_DIR</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">/tmp/$USER/cutlass_python_cache</span></code></p></td>
@@ -1032,7 +1075,7 @@ configured environment variable takes precedence.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">deep_gemm</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code></p></td>
-<td><p>Disabled</p></td>
+<td><p>Not set: <code class="docutils literal notranslate"><span class="pre">/tmp/tllm-jit-&lt;uid&gt;/&lt;launch&gt;</span></code> for a launch of several processes per node (see below)</p></td>
 <td><p>Not set (one directory per launch, see below)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_CACHE_DIR</span></code></p></td>
@@ -1054,6 +1097,17 @@ across model instances or long-term persistence, which may lead to errors
 and other unintended behavior. As such, we recommend using distinct
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> caches for different models, and invalidating them anytime
 a component in the software stack changes.</p>
+<p>TensorRT-LLM can also keep the results of <code class="docutils literal notranslate"><span class="pre">cute.compile</span></code>, which the CuTe DSL does not cache,
+so that later processes and ranks load the CuTe DSL kernels they need instead of compiling
+them again. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_CUTE_DSL_CACHE_DIR</span></code> to a directory before importing TensorRT-LLM to
+turn this on. <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> does not set it, because the cache hooks CuTe DSL internals
+and its directory only grows: nothing prunes it, and kernels whose generated names carry a
+per-process value add an entry on every launch. An entry is keyed on everything the compile
+reads: the traced kernel, the compile pipeline and options, the CuTe DSL build, the target
+architecture and the call’s TVM-FFI signature, so a changed kernel or toolchain compiles anew.
+Entries run as compiled code, so only trusted users may write to the directory. A process
+killed while it writes an entry leaves a <code class="docutils literal notranslate"><span class="pre">.tmp.&lt;pid&gt;.&lt;hex&gt;</span></code> file, which the cache never reads
+and which can be deleted.</p>
 <p>The directories are created by their respective consumers when needed.
 TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
 enabled only for the exceptions described below. The
@@ -1062,7 +1116,7 @@ configured values are forwarded to dynamically spawned MPI workers.</p>
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>, also defaults <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_JIT_DUMP_CUBIN</span></code> to <code class="docutils literal notranslate"><span class="pre">1</span></code> so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
 for details.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code> to a directory that every process of a launch can see
 (on a multi-node launch, a shared file system; use a fresh directory per
@@ -1077,6 +1131,23 @@ ignores the setting with a warning. A process waits for another process’s buil
 at most <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_WAIT_S</span></code> seconds (default 60) and then builds the kernel
 itself, as it does whenever the directory cannot be used.
 <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_LOG=1</span></code> records each kernel in <code class="docutils literal notranslate"><span class="pre">&lt;TLLM_JIT_SHARE_DIR&gt;/log</span></code>.</p>
+<p>Without <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code>, the processes of a launch that run on one node share their
+builds this way by default, through <code class="docutils literal notranslate"><span class="pre">/tmp/tllm-jit-&lt;uid&gt;/&lt;launch&gt;</span></code> on the node’s local disk.
+This applies to a launch of several processes per node that its launcher names: a PMIx
+namespace, a Slurm job step, a torchrun run (<code class="docutils literal notranslate"><span class="pre">--rdzv_id</span></code> or <code class="docutils literal notranslate"><span class="pre">--standalone</span></code>), or a DWDP
+rendezvous. That directory leaves DeepGEMM’s disk cache where it is, and launch directories
+whose processes have all exited are removed after six hours.
+<code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DEFAULT=0</span></code> turns the default directory off. Where it cannot be used (another
+user can write to <code class="docutils literal notranslate"><span class="pre">/tmp/tllm-jit-&lt;uid&gt;</span></code>, or no launcher names the launch), each process builds
+its kernels itself and logs why once.</p>
+<p>During the memory-profiling warmup, ops that opt in build their JIT kernels ahead, in
+parallel, on worker processes of each rank (KernelBuilder). The workers start only while the
+rank’s GPU keeps 8 GiB free, and stop when the warmup ends.
+<code class="docutils literal notranslate"><span class="pre">TLLM_KERNEL_BUILDER_WORKERS</span></code> caps the workers of a rank (default: its share of the CPUs, up
+to 8). A worker that does not reply to a build within <code class="docutils literal notranslate"><span class="pre">TLLM_KERNEL_BUILDER_BUILD_TIMEOUT_S</span></code>
+seconds (default 900; <code class="docutils literal notranslate"><span class="pre">0</span></code> waits without a limit) is stopped, and that kernel builds where it is
+first used. <code class="docutils literal notranslate"><span class="pre">TLLM_KERNEL_BUILDER=0</span></code> starts no worker and turns the default sharing directory off:
+every kernel then builds where it is first used.</p>
 <p>Note that, when <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> is set, the FlashInfer workspace isolation
 mechanism described below still applies. This will prevent race conditions
 during cache read/writes, at the cost of limiting cache sharing. To disable
@@ -1180,14 +1251,22 @@ Python launcher.</p>
 </section>
 <section id="flashinfer-jit-workspaces-for-mpi-workers">
 <h3>FlashInfer JIT workspaces for MPI workers<a class="headerlink" href="#flashinfer-jit-workspaces-for-mpi-workers" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">trtllm-llmapi-launch</span></code> ranks and dynamically spawned <code class="docutils literal notranslate"><span class="pre">MpiPoolSession</span></code> workers
-isolate FlashInfer JIT workspaces by default. Each process claims a locked,
+<p><code class="docutils literal notranslate"><span class="pre">trtllm-llmapi-launch</span></code> ranks and dynamically spawned <code class="docutils literal notranslate"><span class="pre">MpiPoolSession</span></code> workers,
+single-rank and single-GPU ones included, isolate FlashInfer JIT workspaces by
+default. Each process claims a locked,
 persistent cache slot under <code class="docutils literal notranslate"><span class="pre">~/.cache/tensorrt_llm/flashinfer</span></code> that holds its
 generated sources, compiled modules and downloaded FlashInfer artifacts, so
 concurrent MPI processes never write to each other’s compiler inputs while JIT
 artifacts stay warm across launches. Set
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0</span></code> before invoking the launcher or
 creating the LLM instance to disable this behavior.</p>
+<p>Workspaces outside these slots, such as FlashInfer’s default
+<code class="docutils literal notranslate"><span class="pre">~/.cache/flashinfer</span></code>, are not reused. The first launch, and each additional
+slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
+again. On a host without network access, pre-populate an explicit
+<code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code> as described below,
+or set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0</span></code> to keep using the shared
+workspace.</p>
 <p>Downloaded TRTLLM-Gen FMHA kernel cubins are the exception: FlashInfer only
 loads them and never compiles them, so ranks with persistent slots share them
 through a <code class="docutils literal notranslate"><span class="pre">cubins</span></code> directory next to the slots. A rank looks a kernel cubin up
@@ -1333,7 +1412,10 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#using-a-local-hugging-face-model">2. Using a Local Hugging Face Model</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#startup-metrics">Startup Metrics</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#startup-metrics">Startup Metrics</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#capturing-generation-cuda-graphs-in-one-pass-prototype">Capturing Generation CUDA Graphs in One Pass (Prototype)</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#unified-cache-for-compiled-artifacts">Unified Cache for Compiled Artifacts</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#launcher-process-ownership">Launcher process ownership</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#remote-mpi-shutdown-timeouts">Remote MPI shutdown timeouts</a></li>
@@ -1442,9 +1524,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       

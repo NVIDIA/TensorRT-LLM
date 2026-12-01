@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc4';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc5';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc4" />
+  <meta name="docsearch:version" content="1.4.0rc5" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -409,10 +409,13 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
@@ -436,6 +439,7 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 </ul>
 </details></li>
@@ -449,6 +453,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
@@ -497,7 +502,9 @@
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
@@ -530,6 +537,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/reranking.html">Reranking</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kvcache.html">KV Cache System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/locality-domains.html">Locality Domains</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-compression.html">KV Cache Compression</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/long-sequence.html">Long Sequences</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
@@ -539,7 +547,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/additional-outputs.html">Additional Outputs</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/post-processor-hook.html">Post-Processing Hook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/guided-decoding.html">Guided Decoding</a></li>
@@ -547,13 +557,15 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-loading.html">Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/helix.html">Helix Parallelism</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/kv-cache-connector.html">KV Cache Connector</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sparse-attention.html">Sparse Attention</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
 </ul>
@@ -577,10 +589,14 @@
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
 <li class="toctree-l1"><a class="reference internal" href="kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
 <li class="toctree-l1"><a class="reference internal" href="telemetry.html">Telemetry</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
@@ -714,8 +730,35 @@ limitations under the License.
 </section>
 <section id="ci-pipelines">
 <h2>CI pipelines<a class="headerlink" href="#ci-pipelines" title="Link to this heading">#</a></h2>
-<p>Pull requests do not start testing by themselves. Developers trigger the CI by commenting <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> (optionally with arguments) on the pull request (see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/.github/pull_request_template.md">Pull Request Template</a> for more details). That kicks off the <strong>merge-request pipeline</strong> (defined in <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code>), which runs unit tests and integration tests whose YAML entries specify <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code>. Once a pull request is merged, the <strong>post-merge pipeline</strong> runs the same <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code> as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> in its name. In both pipelines, the test stages run in child jobs defined by <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>, which maps each stage name to a test-db YAML file.</p>
+<p>Pull requests do not start testing by themselves. Developers trigger the CI by commenting <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> (optionally with arguments) on the pull request (see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/.github/pull_request_template.md">Pull Request Template</a> for more details). That kicks off the <strong>merge-request pipeline</strong> (defined in <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code>), which runs unit tests and integration tests whose YAML entries specify <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code>. Once a pull request is merged, the <strong>post-merge pipeline</strong> runs the same <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code> as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> in its name, except that a stage whose name ends in <code class="docutils literal notranslate"><span class="pre">-k_of_N</span></code> runs only on the post-merge builds whose <code class="docutils literal notranslate"><span class="pre">BUILD_NUMBER</span> <span class="pre">%</span> <span class="pre">N</span> <span class="pre">==</span> <span class="pre">k</span> <span class="pre">%</span> <span class="pre">N</span></code>. In both pipelines, the test stages run in child jobs defined by <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>, which maps each stage name to a test list: a top-level key of a test-db YAML file (usually the file’s own name; a file may hold several lists).</p>
 <p><code class="docutils literal notranslate"><span class="pre">stage</span></code> tags live in the YAML files under <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/</span></code>. Searching those files for <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code> shows exactly which tests the merge-request pipeline covers.</p>
+<section id="c-license-checks">
+<h3>C++ license checks<a class="headerlink" href="#c-license-checks" title="Link to this heading">#</a></h3>
+<p>The <strong>Release Checks</strong> GitHub Actions workflow checks C++ license headers through
+the <code class="docutils literal notranslate"><span class="pre">check-cpp-licenses</span></code> pre-commit hook, within the <strong>Pre-commit Check</strong> job. The
+hook checks changed source files under <code class="docutils literal notranslate"><span class="pre">cpp/include</span></code> and <code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm</span></code>,
+including Python helpers, subject to pre-commit’s global exclusions. It checks
+full Apache license headers using the filters and exceptions in
+<code class="docutils literal notranslate"><span class="pre">jenkins/license_cpp.json</span></code>. Jenkins Release-Check retains its Go license checker;
+the hook shares its policy configuration. All currently tracked LFS sources in
+these directories are excluded by pre-commit, so the workflow does not fetch LFS
+objects. Manual workflow runs and PRs with at least 2500 reported changed files
+retain the existing pre-commit fallback to all files.</p>
+<p>Run the checker locally without installing dependencies after materializing any
+LFS source files. With no arguments, it scans both source trees in full, including
+files excluded by pre-commit. Use <code class="docutils literal notranslate"><span class="pre">--files</span></code> to check specific files instead:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python3<span class="w"> </span>scripts/check_cpp_licenses.py
+python3<span class="w"> </span>scripts/check_cpp_licenses.py<span class="w"> </span>--files<span class="w"> </span>cpp/include/tensorrt_llm/executor/types.h
+</pre></div>
+</div>
+<p>The workflow runs on pull requests and supports manual runs against a specified
+ref. A license failure fails the same job as a pre-commit failure. Before replacing
+the Jenkins skip checks with GHA alone, make <strong>Pre-commit Check</strong> and <strong>Check Test
+List</strong> required checks in the repository ruleset, and ensure the Check Test List
+workflow has landed. The bot implementation in <code class="docutils literal notranslate"><span class="pre">trtllm-github-ci</span></code> must be updated
+separately to stop triggering Jenkins ReleaseCheck_PR; changing the Release Checks
+workflow does not change the bot’s skip behavior.</p>
+</section>
 </section>
 <section id="test-definitions">
 <h2>Test definitions<a class="headerlink" href="#test-definitions" title="Link to this heading">#</a></h2>
@@ -744,7 +787,7 @@ limitations under the License.
 <span class="w">    </span><span class="s2">"A100X-PyTorch-Post-Merge-1"</span><span class="o">:</span><span class="w"> </span><span class="o">[</span><span class="s2">"a100x"</span><span class="o">,</span><span class="w"> </span><span class="s2">"l0_a100"</span><span class="o">,</span><span class="w"> </span><span class="mi">1</span><span class="o">,</span><span class="w"> </span><span class="mi">1</span><span class="o">],</span>
 </pre></div>
 </div>
-<p>The array elements are: GPU type, YAML file (without extension), shard index, and total number of shards. Only tests with <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">post_merge</span></code> from that YAML file are selected when a <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> stage runs.</p>
+<p>The array elements are: GPU type, test list (here the YAML file name without extension), shard index, and total number of shards. Only tests with <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">post_merge</span></code> from that YAML file are selected when a <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> stage runs.</p>
 <p>Stage names are unbracketed, with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> embedded directly in the name. Copy the name exactly as it appears in the Groovy map. Jenkins <code class="docutils literal notranslate"><span class="pre">stage_list</span></code> matches names without a <code class="docutils literal notranslate"><span class="pre">*</span></code> wildcard exactly, so a stale spelling such as <code class="docutils literal notranslate"><span class="pre">A100X-Triton-[Post-Merge]-1</span></code> silently selects nothing. The mapping script’s <code class="docutils literal notranslate"><span class="pre">--stages</span></code> option is stricter: it reports unknown names and near-match suggestions on stderr.</p>
 </section>
 <section id="finding-the-stage-for-a-test">
@@ -781,200 +824,17 @@ tests in a newline‑separated text file or a YAML list and supply it with
 </section>
 <section id="waiving-tests">
 <h2>Waiving tests<a class="headerlink" href="#waiving-tests" title="Link to this heading">#</a></h2>
-<p>For known failures, add a line to <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/waives.txt</span></code> rather
-than removing the test from its YAML list. Use <code class="docutils literal notranslate"><span class="pre">&lt;test&gt;</span> <span class="pre">SKIP</span> <span class="pre">(reason)</span></code>, with an
-explicit <code class="docutils literal notranslate"><span class="pre">SKIP</span></code> and a tracking bug or brief explanation. A matching waive skips
-the test body.</p>
-<p>In PR CI, Jenkins normally merges the PR list with the latest target-branch
-list (tip of tree, or TOT), then applies exact-line removals from the PR diff.
-Pytest receives this effective list via <code class="docutils literal notranslate"><span class="pre">--waives-file</span></code>: main TOT waives can
-therefore affect PRs targeting main even when absent from the PR checkout.</p>
-<section id="writing-a-waive">
-<h3>Writing a waive<a class="headerlink" href="#writing-a-waive" title="Link to this heading">#</a></h3>
-<p>Copy the test path and command-line options, omitting <code class="docutils literal notranslate"><span class="pre">ISOLATION</span></code>, <code class="docutils literal notranslate"><span class="pre">TIMEOUT</span> <span class="pre">(N)</span></code>,
-and YAML comments. This metadata is not part of the collected node ID; leaving
-it in a waive name prevents a match. This applies to integration and <code class="docutils literal notranslate"><span class="pre">unittest/</span></code>
-entries alike:</p>
-<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales[latency] TIMEOUT (90) ISOLATION</span>
-<span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">unittest/executor/test_base_worker.py ISOLATION</span>
-</pre></div>
-</div>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales[latency] SKIP (Known issue in this test)
-unittest/executor/test_base_worker.py SKIP (Known issue in this file)
-</pre></div>
-</div>
-<p>Use one waive per line; blank lines are ignored. <code class="docutils literal notranslate"><span class="pre">#</span></code> starts a comment anywhere,
-including inside quotes or reasons. <code class="docutils literal notranslate"><span class="pre">-k</span> <span class="pre">&quot;modeling_llama&quot;</span></code> is valid, but
-<code class="docutils literal notranslate"><span class="pre">-k</span> <span class="pre">&quot;case#tag&quot;</span></code> is truncated. Use tracking URLs without fragments: a <code class="docutils literal notranslate"><span class="pre">#</span></code> can
-remove the reason’s closing parenthesis and break parsing of the whole file.
-Replace the illustrative names and reasons below with actual tests and bugs.</p>
-</section>
-<section id="matching-outer-entries-and-inner-unit-tests">
-<h3>Matching: outer entries and inner unit tests<a class="headerlink" href="#matching-outer-entries-and-inner-unit-tests" title="Link to this heading">#</a></h3>
-<p>Ordinary integration tests match exact node IDs. A <code class="docutils literal notranslate"><span class="pre">unittest/</span></code> test-db entry
-has two layers: an integration wrapper, then a separate pytest run for its
-selected unit tests. Waives apply during <code class="docutils literal notranslate"><span class="pre">pytest_collection_modifyitems</span></code> at
-each layer, before test bodies run.</p>
-<p><strong>Outer entry:</strong> <code class="docutils literal notranslate"><span class="pre">unittest/&lt;entry&gt;</span></code> becomes
-<code class="docutils literal notranslate"><span class="pre">test_unittests.py::test_unittests_v2[unittest/&lt;entry&gt;]</span></code>. The full entry includes
-options such as <code class="docutils literal notranslate"><span class="pre">-k</span></code>, <code class="docutils literal notranslate"><span class="pre">-m</span></code>, and <code class="docutils literal notranslate"><span class="pre">--ignore</span></code>: copy their order, internal spaces,
-and quotes exactly. Equivalent shell arguments are not normalized. Changing
-them requires rechecking the waive. An exact match skips the wrapper and its
-entire inner run; inner waives cannot restore it.</p>
-<p>For <code class="docutils literal notranslate"><span class="pre">unittest/_torch/modeling</span> <span class="pre">SKIP</span> <span class="pre">(Known</span> <span class="pre">modeling</span> <span class="pre">issue)</span></code>:</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>Separate test-db entry</p></th>
-<th class="head"><p>Entire entry skipped?</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">unittest/_torch/modeling</span></code></p></td>
-<td><p>Yes: exact entry.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">unittest/_torch/modeling</span> <span class="pre">-k</span> <span class="pre">&quot;modeling_llama&quot;</span></code></p></td>
-<td><p>No: the options make it a different entry.</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">unittest/_torch/modeling/test_modeling_llama.py</span></code></p></td>
-<td><p>No: the file path is a different entry.</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<p>This is not a directory-prefix match. To skip several filtered entries, list
-each complete entry with its own <code class="docutils literal notranslate"><span class="pre">SKIP</span> <span class="pre">(reason)</span></code>.</p>
-<p><strong>Inner unittest:</strong> if the wrapper runs, the matcher checks these names in order:</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>Priority</p></th>
-<th class="head"><p>Waive name (append <code class="docutils literal notranslate"><span class="pre">SKIP</span> <span class="pre">(reason)</span></code>)</p></th>
-<th class="head"><p>Scope</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p>1</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">unittest/test_example.py::TestExample::test_forward[fp16]</span></code></p></td>
-<td><p>One parameter instance.</p></td>
-</tr>
-<tr class="row-odd"><td><p>2</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">unittest/test_example.py::TestExample::test_forward</span></code></p></td>
-<td><p>All parameter instances of the method.</p></td>
-</tr>
-<tr class="row-even"><td><p>3</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">unittest/test_example.py::TestExample</span></code></p></td>
-<td><p>All collected tests in the class.</p></td>
-</tr>
-<tr class="row-odd"><td><p>4</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">unittest/test_example.py</span></code></p></td>
-<td><p>All collected tests in the file.</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<p>The first matching name wins: check the full node ID, remove the parameter
-suffix starting at <code class="docutils literal notranslate"><span class="pre">[</span></code>, then remove the last <code class="docutils literal notranslate"><span class="pre">::</span></code> component repeatedly. A
-standalone function has no class step. Matching stops at the file; the current
-inner matcher does not walk directories. A directory invocation can only be
-waived as an exact outer entry. Neither layer supports globs, regular
-expressions, or partial parameter names; ordinary integration tests do not
-inherit the inner file/class/function matching.</p>
-<p>A file waive also skips its tests when collected through another outer entry
-(for example, one with <code class="docutils literal notranslate"><span class="pre">-k</span></code>), leaving other selected files unaffected. Use a
-method or case waive to keep the rest of that file running. Use collected node
-IDs and <code class="docutils literal notranslate"><span class="pre">unittest/</span></code> paths, not repository-root <code class="docutils literal notranslate"><span class="pre">tests/unittest/</span></code> paths.</p>
-</section>
-<section id="platform-scope">
-<h3>Platform scope<a class="headerlink" href="#platform-scope" title="Link to this heading">#</a></h3>
-<p>Scope applies to runners receiving <code class="docutils literal notranslate"><span class="pre">--waives-file</span></code>, not automatically to every
-Jenkins stage or independent runner. CI passes <code class="docutils literal notranslate"><span class="pre">--test-prefix=&lt;stage-name&gt;</span></code> to
-outer pytest and <code class="docutils literal notranslate"><span class="pre">&lt;stage-name&gt;/unittest</span></code> to inner pytest. The forms below assume
-that setup. <code class="docutils literal notranslate"><span class="pre">&lt;test&gt;</span></code> can be an exact integration/outer entry or a supported
-inner unittest name; platform scope does not change its matching rules.</p>
-<div class="pst-scrollable-table-container"><table class="table">
-<thead>
-<tr class="row-odd"><th class="head"><p>Waive form (append <code class="docutils literal notranslate"><span class="pre">SKIP</span> <span class="pre">(reason)</span></code>)</p></th>
-<th class="head"><p>Scope</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">&lt;test&gt;</span></code></p></td>
-<td><p>All platforms where the test matches and the waive file is supplied. The current prefix is added if set; unprefixed integration waives also work locally without <code class="docutils literal notranslate"><span class="pre">--test-prefix</span></code>.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">full:DGX_H100/&lt;test&gt;</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">DGX_H100</span></code> stages, e.g. <code class="docutils literal notranslate"><span class="pre">DGX_H100-PyTorch-1</span></code>.</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">full:GH200/&lt;test&gt;</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">GH200</span></code> stages, e.g. <code class="docutils literal notranslate"><span class="pre">GH200-PyTorch-Post-Merge-1</span></code>.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">full:A100X/&lt;test&gt;</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">A100X</span></code> stages, e.g. <code class="docutils literal notranslate"><span class="pre">A100X-PyTorch-1</span></code>.</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">full:CPU/&lt;test&gt;</span></code></p></td>
-<td><p>Standard <code class="docutils literal notranslate"><span class="pre">CPU-Generic-x86-*</span></code> and <code class="docutils literal notranslate"><span class="pre">CPU-Generic-arm-*</span></code> stages (<code class="docutils literal notranslate"><span class="pre">l0_cpu.yml</span></code>, zero GPUs), without GPU detection.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">full:sm90/&lt;test&gt;</span></code></p></td>
-<td><p>Exact SM90 detected by the collecting pytest process; can cover both <code class="docutils literal notranslate"><span class="pre">DGX_H100</span></code> and <code class="docutils literal notranslate"><span class="pre">GH200</span></code>. See detection limits below.</p></td>
-</tr>
-</tbody>
-</table>
-</div>
-<p><code class="docutils literal notranslate"><span class="pre">full:</span></code> supplies a prefix instead of having one prepended. For a matching
-platform, the parser expands the part before the first <code class="docutils literal notranslate"><span class="pre">-</span></code> in <code class="docutils literal notranslate"><span class="pre">--test-prefix</span></code>
-to that full prefix. Names are case-sensitive: <code class="docutils literal notranslate"><span class="pre">H100</span></code> is not an alias for
-<code class="docutils literal notranslate"><span class="pre">DGX_H100</span></code>, nor is <code class="docutils literal notranslate"><span class="pre">A100</span></code> an alias for <code class="docutils literal notranslate"><span class="pre">A100X</span></code>. Copy the name from
-the actual invocation or <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/jenkins/L0_Test.groovy">stage definitions</a>,
-not the GPU model or test-db filename. A bare <code class="docutils literal notranslate"><span class="pre">DGX_H100/&lt;test&gt;</span></code> without <code class="docutils literal notranslate"><span class="pre">full:</span></code>
-gets the current prefix prepended again.</p>
-<p>For several platforms, use one line each, such as <code class="docutils literal notranslate"><span class="pre">full:A100X/&lt;test&gt;</span></code> and
-<code class="docutils literal notranslate"><span class="pre">full:DGX_H100/&lt;test&gt;</span></code>; these exclude <code class="docutils literal notranslate"><span class="pre">GH200</span></code>. Comma lists and <code class="docutils literal notranslate"><span class="pre">*</span></code> are not
-expanded. Remove any unprefixed <code class="docutils literal notranslate"><span class="pre">SKIP</span></code> for that test when narrowing its scope,
-or it will still skip on other platforms.</p>
-<p>Expansion currently replaces <strong>every occurrence</strong> of the platform/SM string.
-For example, <code class="docutils literal notranslate"><span class="pre">full:CPU/test_example.py::test_device[CPU]</span></code> also rewrites the
-parameter ID and can stop matching; repeated <code class="docutils literal notranslate"><span class="pre">smXX</span></code> strings have the same issue.</p>
-<p><strong>SM detection:</strong> <code class="docutils literal notranslate"><span class="pre">full:sm&lt;version&gt;/</span></code> expands to the current test prefix only
-when <code class="docutils literal notranslate"><span class="pre">get_sm_version()</span></code> equals that version, not a minimum version or range. It queries
-<code class="docutils literal notranslate"><span class="pre">torch.cuda.get_device_properties(0)</span></code> in the collecting pytest process and
-returns <code class="docutils literal notranslate"><span class="pre">major</span> <span class="pre">*</span> <span class="pre">10</span> <span class="pre">+</span> <span class="pre">minor</span></code>. Device 0 is that process’s first visible CUDA
-device, not every GPU in a multi-GPU stage. The inner pytest process needs its
-own visibility. Stage names, YAML conditions, <code class="docutils literal notranslate"><span class="pre">cpu_only</span></code> markers, and GPUs used
-later by model workers or remote servers do not establish the detected SM.</p>
-<ul class="simple">
-<li><p>CUDA unavailable (including CPU-only processes), or <code class="docutils literal notranslate"><span class="pre">get_device_properties(0)</span></code>
-raising <code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: the helper returns <code class="docutils literal notranslate"><span class="pre">0</span></code>, not a real GPU SM version.</p></li>
-<li><p>Other import/detection exceptions: the waive parser catches them.</p></li>
-<li><p>On mismatch or detection failure, <code class="docutils literal notranslate"><span class="pre">sm90/</span></code> stays literal under a normal platform
-prefix, so the waive does not match. There is no all-platform fallback or
-unmatched-waive error. SM detection is not guaranteed in every stage;
-use <code class="docutils literal notranslate"><span class="pre">full:CPU/</span></code> for standard CPU stages.</p></li>
-</ul>
-</section>
-<section id="choosing-and-checking-a-waive">
-<h3>Choosing and checking a waive<a class="headerlink" href="#choosing-and-checking-a-waive" title="Link to this heading">#</a></h3>
-<ul class="simple">
-<li><p>Use a case/function waive for isolated failures. For widespread unit-test
-failures, a temporary whole-entry waive can restore CI more efficiently,
-but also skips unaffected tests in that entry. Track the bugs, prioritize
-fixes, and remove the waive after verifying them to restore coverage.</p></li>
-<li><p>Verify the intended entry/case and platform against the run’s effective
-<code class="docutils literal notranslate"><span class="pre">--waives-file</span></code>, including target-branch waives. <code class="docutils literal notranslate"><span class="pre">--collect-only</span></code> helps identify
-names but does not prove skipping: check the run’s skip status and reason.</p></li>
-</ul>
-<p>Implementation references:</p>
-<ul class="simple">
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/jenkins/L0_MergeRequest.groovy">Jenkins <code class="docutils literal notranslate"><span class="pre">mergeWaiveList</span></code></a> and
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/jenkins/scripts/mergeWaiveList.py"><code class="docutils literal notranslate"><span class="pre">mergeWaiveList.py</span></code></a>: PR/TOT merging.</p></li>
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/tests/integration/defs/test_list_parser.py"><code class="docutils literal notranslate"><span class="pre">parse_test_list_lines</span></code> / <code class="docutils literal notranslate"><span class="pre">apply_waives</span></code></a>:
-parsing, prefixes, and exact outer matching.</p></li>
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/tests/integration/defs/test_unittests.py"><code class="docutils literal notranslate"><span class="pre">test_unittests_v2</span></code></a> /
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/tests/unittest/conftest.py"><code class="docutils literal notranslate"><span class="pre">apply_waives_ut</span></code></a>: inner pytest invocation,
-waive-file forwarding, and inner matching.</p></li>
-<li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/tests/integration/defs/conftest.py"><code class="docutils literal notranslate"><span class="pre">get_sm_version</span></code></a>: SM detection.</p></li>
-</ul>
-<p>When changing waive merging, matching, or prefix handling, update this section
-and <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb/tests/integration/test_lists/AGENTS.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/AGENTS.md</span></code></a>
-in the same change.</p>
-</section>
+<p>For failing tests that should be retained and fixed, add <code class="docutils literal notranslate"><span class="pre">&lt;test&gt;</span> <span class="pre">SKIP</span> <span class="pre">(reason)</span></code>
+to <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/waives.txt</span></code> and keep their YAML registrations.
+Include a tracking bug or brief explanation and remove the waive after verifying
+the fix. Choose a scope appropriate to the failure; widespread issues can justify
+a temporary whole-entry or multi-platform waive. Tests deliberately retired for
+low value or redundant coverage should be removed with their registrations and
+obsolete waives, rather than waived indefinitely.</p>
+<p>For matching rules, platform/SM prefixes, and troubleshooting, see
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/tests/integration/test_lists/README.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/README.md</span></code></a>
+(routine edit rules live in
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa/tests/integration/test_lists/AGENTS.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/AGENTS.md</span></code></a>).</p>
 </section>
 <section id="multi-gpu-tests">
 <h2>Multi-GPU Tests<a class="headerlink" href="#multi-gpu-tests" title="Link to this heading">#</a></h2>
@@ -1008,6 +868,10 @@ actor and normally removes invalid approvals. This is a best-effort resource
 governance guard, not a strict authorization boundary. The label remains in
 place when new commits are pushed and can be removed manually when the approval
 no longer applies.</p>
+<p>Post-merge perf-sanity stages (stage names containing both <code class="docutils literal notranslate"><span class="pre">PerfSanity</span></code> and
+<code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code>) run automatically only in the official post-merge pipeline. In
+any other pipeline, including a <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span> <span class="pre">--post-merge</span></code> run, such a stage runs
+only when <code class="docutils literal notranslate"><span class="pre">--stage-list</span></code> or <code class="docutils literal notranslate"><span class="pre">--extra-stage</span></code> names it.</p>
 <p>When you only need to verify a handful of post-merge tests, specify exactly
 which stages to run:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>/bot<span class="w"> </span>run<span class="w"> </span>--stage-list<span class="w"> </span><span class="s2">"stage-A,stage-B"</span>
@@ -1085,7 +949,10 @@ behavior.</p>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#table-of-contents">Table of Contents</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ci-pipelines">CI pipelines</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ci-pipelines">CI pipelines</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#c-license-checks">C++ license checks</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#test-definitions">Test definitions</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#unit-tests">Unit tests</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#jenkins-stage-names">Jenkins stage names</a></li>
@@ -1093,13 +960,7 @@ behavior.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#using-test-to-stage-mapping-py">Using <code class="docutils literal notranslate"><span class="pre">test_to_stage_mapping.py</span></code></a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#waiving-tests">Waiving tests</a><ul class="nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#writing-a-waive">Writing a waive</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#matching-outer-entries-and-inner-unit-tests">Matching: outer entries and inner unit tests</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#platform-scope">Platform scope</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#choosing-and-checking-a-waive">Choosing and checking a waive</a></li>
-</ul>
-</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#waiving-tests">Waiving tests</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#multi-gpu-tests">Multi-GPU Tests</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#triggering-ci-best-practices">Triggering CI Best Practices</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#triggering-post-merge-tests">Triggering Post-merge tests</a></li>
@@ -1197,9 +1058,9 @@ behavior.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on November 16, 2026.</p>
+  <p>Last updated on December 01, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/ab2dfeb">ab2dfeb</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d4314fa">d4314fa</a>.</p>
   
 </div></div>
       
