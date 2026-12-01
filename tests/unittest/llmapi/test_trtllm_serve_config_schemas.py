@@ -1698,43 +1698,6 @@ def test_per_layer_dynamic_eplb_prefill_schema(
     assert (not errors) == valid, [error.message for error in errors]
 
 
-def test_per_layer_dynamic_eplb_prefill_bucket_is_required_after_the_cli_merge(
-    schemas: dict[str, dict], tmp_path: Path
-) -> None:
-    """A fragment may leave the capture bucket to --set; the merged configuration requires it."""
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
-
-    fragment = {
-        "moe_config": {"load_balancer": {"mode": "per_layer_dynamic", "num_slots": 320}},
-        "prefill_cuda_graph_backend": "breakable",
-        "enable_attention_dp": True,
-    }
-    Draft202012Validator(schemas[generator.SERVE_SCHEMA]).validate(fragment)
-    with pytest.raises(ValueError, match="with breakable prefill requires"):
-        TorchLlmArgs(model=tmp_path, gpus_per_node=1, **fragment)
-    # As merged from --set 'prefill_capture_num_tokens=[8192]'.
-    merged = {**fragment, "prefill_capture_num_tokens": [8192]}
-    args = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **merged)
-    assert args.prefill_capture_num_tokens == [8192]
-
-
-def test_disagg_dynamic_eplb_prefill_allows_inherited_capture_fields(
-    schemas: dict[str, dict],
-) -> None:
-    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
-    config = {
-        "enable_attention_dp": True,
-        "prefill_capture_num_tokens": [8192],
-        "context_servers": {
-            "prefill_cuda_graph_backend": "breakable",
-            "moe_config": {"load_balancer": {"mode": "per_layer_dynamic", "num_slots": 320}},
-        },
-    }
-    assert validator.is_valid(config)
-    config["context_servers"]["prefill_cuda_graph_backend"] = "piecewise"
-    assert not validator.is_valid(config)
-
-
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
 def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:

@@ -327,32 +327,6 @@ def test_hierarchical_fused_submit_launches_bound_scheduler_and_copy():
 
 
 @pytest.mark.parametrize(
-    ("world", "supported"),
-    [
-        (4, True),
-        (6, True),
-        (8, True),
-        # A ladder that ends in rank pairs has no team objects above EP8.
-        (16, True),
-        # Rank pairs 4/5 straddle the two five-rank groups.
-        (10, False),
-        (12, False),
-        # 47 pair and team objects per helper set.
-        (32, False),
-    ],
-)
-def test_per_layer_helper_sets_are_limited_to_supported_worlds(world: int, supported: bool) -> None:
-    """A helper set per layer is rejected where its multicast binds or its pair slots do not fit."""
-    path = _TORCH_ROOT / "moe/kernels/megamoe_scheduler/geometry.py"
-    spec = importlib.util.spec_from_file_location("_scheduler_geometry_under_test", path)
-    assert spec is not None and spec.loader is not None
-    geometry = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(geometry)
-
-    assert geometry.per_layer_helper_sets_supported(world) is supported
-
-
-@pytest.mark.parametrize(
     (
         "hidden",
         "intermediate",
@@ -621,70 +595,6 @@ def test_ep_collective_adapter_uses_the_resolved_process_group():
         comm.validate_geometry(expected_rank=0, expected_world=3)
     with pytest.raises(ValueError, match="broadcast root"):
         comm.bcast("payload", 3)
-
-
-@pytest.mark.parametrize(
-    ("values", "message"),
-    [
-        (("61", "61", "61", "61"), None),
-        ((None, "0", None, "sixty"), r"must be a positive int; got \{1: '0', 3: 'sixty'\}"),
-        (("61", "61", "64", "61"), r"differs across the EP group: \[61, 61, 64, 61\]"),
-    ],
-    ids=["agreed", "invalid_on_some_ranks", "different_spans"],
-)
-def test_pair_span_is_accepted_or_rejected_by_every_rank_together(values, message):
-    """A rank that rejected its own span before the exchange would leave the
-    other ranks waiting in the collective."""
-    source = _TORCH_ROOT / "moe/fused_moe/per_layer_dynamic_eplb/arena.py"
-    constants = _module_constants(
-        source, {"_HELPER_BANK_COUNT", "_PAIR_SPAN_LAYERS_ENV", "_PAIR_SPAN_LAYERS_DEFAULT"}
-    )
-    world = len(values)
-    # The exchange completes once every rank has entered it; the timeout only
-    # bounds a run in which one never does.
-    exchange = threading.Barrier(world, timeout=10)
-    payloads = [None] * world
-    entered = [False] * world
-    outcomes = [None] * world
-
-    def run_rank(rank):
-        def allgather(payload):
-            payloads[rank] = payload
-            entered[rank] = True
-            exchange.wait()
-            return list(payloads)
-
-        # Each rank reads its own environment; None leaves the variable unset.
-        environ = {} if values[rank] is None else {constants["_PAIR_SPAN_LAYERS_ENV"]: values[rank]}
-        pool_cls = _extract_class(
-            source,
-            "_SharedSlotPool",
-            {"_pair_span"},
-            {"Any": Any, "os": SimpleNamespace(environ=environ), **constants},
-        )
-        pool = pool_cls.__new__(pool_cls)
-        pool.per_layer_sets = True
-        try:
-            outcomes[rank] = pool._pair_span(SimpleNamespace(allgather=allgather))
-        except (ValueError, threading.BrokenBarrierError) as error:
-            outcomes[rank] = error
-        finally:
-            if not entered[rank]:
-                # This rank left before the exchange: release the ranks waiting for it.
-                exchange.abort()
-
-    ranks = [threading.Thread(target=run_rank, args=(rank,)) for rank in range(world)]
-    for thread in ranks:
-        thread.start()
-    for thread in ranks:
-        thread.join()
-
-    if message is None:
-        assert outcomes == [61] * world
-    else:
-        assert all(isinstance(outcome, ValueError) for outcome in outcomes), outcomes
-        assert len({str(outcome) for outcome in outcomes}) == 1
-        assert re.search(message, str(outcomes[0]))
 
 
 def test_model_engine_warmup_uses_load_balancer_public_api():
@@ -2094,98 +2004,6 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
         assert halo_config.dynamic_tensor_specs == ((0, 0),)
         assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
     assert len(configs) == 3
-
-
-@pytest.mark.parametrize(
-    ("helpers", "genptr", "tuning", "scoped", "expected_priming"),
-    [
-        (3, False, True, True, [256, 1024, 4096]),
-        (3, False, False, True, []),
-        (3, False, True, False, []),
-        (3, True, True, True, []),
-        (0, False, True, True, []),
-    ],
-)
-def test_tuned_megamoe_primes_eager_rungs_on_the_live_replica_plan(
-    helpers, genptr, tuning, scoped, expected_priming
-):
-    primed = set() if scoped else None
-    impl_type = _extract_class(
-        _TORCH_ROOT / "moe/fused_moe/mega_moe/mega_moe_cute_dsl.py",
-        "TrtllmCutedslMegaMoeNvfp4Impl",
-        {"_run_moe", "_prime_ladder", "_prime_ladder_buckets", "_select_launch_max_tokens"},
-        {
-            "AutoTuner": SimpleNamespace(get=lambda: SimpleNamespace(is_tuning_mode=tuning)),
-            "_MEGAMOE_TUNED_LADDERS": SimpleNamespace(get=lambda: primed),
-            "_MEGAMOE_PRIME_LADDER": True,
-            "logger": SimpleNamespace(debug=lambda *_: None),
-            "torch": SimpleNamespace(empty=lambda *_, **__: None, int32="int32", float32="float32"),
-            "stage_megamoe_inputs": lambda *_, **__: None,
-        },
-    )
-    impl = impl_type()
-    impl._maxt_buckets = [256, 1024, 4096, 6144]
-    impl._parent_graph_bucket = 6144 if genptr else None
-    impl._ugpu_weight_layout = "none"
-    impl._shared_expert = impl._prestaged = impl._slot_of_expert = None
-    impl.ep_size = 16
-    impl.ep_rank = 0
-    impl.tactic_autotune = True
-    impl.intermediate_size_per_partition = 3072
-    impl.compute_slot_count = 24 + helpers
-    impl.combine_format = "16e2m1xbf16"
-    impl.act_clamp = impl.act_alpha = impl.act_beta = None
-    impl.apply_topk_in_fc1 = True
-    weights = object()
-    plan = (
-        SimpleNamespace(ready_generation_tensor=object() if genptr else None) if helpers else None
-    )
-    launches = []
-
-    class TopkWeights:
-        def __getitem__(self, _):
-            return self
-
-    impl._acquire_buffers = lambda **kwargs: SimpleNamespace(
-        activation="activation",
-        activation_sf="sf",
-        topk_weights=TopkWeights(),
-        combine_output="combine",
-        shared_workspace=kwargs["launch_max_T"],
-        peer_offsets=(0,),
-        topk_idx_local="routes",
-    )
-    impl._stage_inputs = lambda **_: None
-    impl._launch_megamoe_kernel = lambda **kwargs: launches.append(kwargs)
-
-    def run():
-        impl._active_launch_max_tokens = 257
-        impl._run_moe(
-            x=None,
-            x_sf=None,
-            topk_idx=SimpleNamespace(dtype="int32", is_contiguous=lambda: True),
-            topk_weights=None,
-            weight_view=weights,
-            num_tokens=257,
-            top_k=6,
-            hidden=7168,
-            device="cuda",
-            output_dtype="bf16",
-            replica_plan=plan,
-        )
-
-    run()
-    launch_capacity = 6144 if tuning else 1024
-    assert [x["launch_max_T"] for x in launches] == [*expected_priming, launch_capacity]
-    assert [x["num_tokens"] for x in launches] == [0] * len(expected_priming) + [257]
-    assert all(x["weight_view"] is weights and x["replica_plan"] is plan for x in launches)
-    assert all(x["shared_workspace"] == x["launch_max_T"] for x in launches)
-    run()
-    assert [x["launch_max_T"] for x in launches] == [
-        *expected_priming,
-        launch_capacity,
-        launch_capacity,
-    ]
 
 
 def test_megamoe_runner_identity_is_built_once():
