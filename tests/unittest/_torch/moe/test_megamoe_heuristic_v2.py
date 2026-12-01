@@ -201,8 +201,14 @@ def test_shortlists_offer_the_default_first_and_only_accepted_tactics(
                 [t for t in shortlist if op._unpack_tactic(t) != default]
             )
         else:
-            # Without combine dedup on SM100 / SM103 the two dedup members are dropped.
-            assert all(t[11] is False for t in tactics)
+            # SM100 / SM103 offer the two dedup members only within the Blackwell dedup rule; the
+            # default dedups only at an SM100 shape row, which keeps that rule.
+            dedup = [op._unpack_tactic(t) for t in shortlist if op._unpack_tactic(t)[11]]
+            assert len(dedup) == (2 if op._blackwell_combine_dedup_allowed(key) else 0)
+            assert [t for t in tactics[1:] if t[11]] == dedup, (sm, model, ep, capacity)
+            row = op._megamoe_shape_row_tactic(key)
+            assert default[11] is (row is not None and op._unpack_tactic(row)[11])
+            assert not default[11] or (sm == 100 and op._blackwell_combine_dedup_allowed(key))
 
 
 def test_rule_regions_follow_the_runner_key(op: types.ModuleType) -> None:
@@ -255,6 +261,135 @@ def test_rule_regions_follow_the_runner_key(op: types.ModuleType) -> None:
     )
 
 
+def test_sm100_flash_ep4_dedups_at_a_32768_cap(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM100 DeepSeek-V4.1-Flash at EP4 (96 experts per rank) dedups the combine at a 32768 cap only,
+    with and without explicit SwiGLU alpha / beta. The default keeps the Blackwell dedup rule and sizes
+    a load-balanced launch (the rule); a runner whose kernel refuses dedup (the fused shared expert)
+    runs, and the query sizes, the same tile and schedule with the epilogue warps and no dedup."""
+    flash = "deepseek_v4_1_flash"
+    row = op._SM100_DSV41_FLASH_EP4_COMBINE_DEDUP_TACTIC
+    # #22885's GB200 tactic as measured against the rule.
+    measured = (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", 3),
+        "atomic_counter",
+        "standalone_warps",
+        True,
+        1,
+        4,
+        (1, 2),
+        "expert",
+        True,
+        1,
+    )
+    assert op._unpack_tactic(row) == measured
+    rows = list(op._SM100_SHAPE_TACTICS.values())
+    assert len(rows) == 2 and all(r == (row, ((32768, 32768),)) for r in rows)
+
+    def key(capacity: int, ep: int = 4, sm: int = 100, **overrides: object) -> tuple:
+        values = dict(
+            _problem(op, sm, flash, ep, capacity), sm_version=sm, output_dtype="torch.bfloat16"
+        )
+        values.update(overrides)
+        return op._megamoe_problem_key(combine_format="bf16", **values)
+
+    for alpha, beta in ((None, None), (1.0, 0.0)):
+        k = key(32768, swiglu_alpha=alpha, swiglu_beta=beta)
+        assert op._heuristic_megamoe_tactic(k) == row
+        default = op._default_megamoe_tactic_for_key(k, num_tokens=32768)
+        assert default == measured
+        op.validate_megamoe_tactic(default, sm_version=100)
+        assert op._blackwell_combine_dedup_allowed(k) and op._megamoe_default_combine_dedup(k)
+        assert op._megamoe_launch_variant_keys(k) == (k, k[:17] + (1,))
+    # Every other cap (16384 measured slower), EP8, SM103, a load-balanced launch and one extra expert
+    # slot per rank take the rule.
+    for k in (
+        key(16384),
+        key(32767),
+        key(65536),
+        key(32768, ep=8),
+        key(32768, sm=103),
+        key(32768, helper_expert_count=1),
+        key(32768, num_experts_per_rank=97),
+    ):
+        assert op._heuristic_megamoe_tactic(k) == op._BLACKWELL_TACTIC, k
+        assert not op._megamoe_default_combine_dedup(k), k
+
+    # Without dedup the row keeps its tile and schedule with the epilogue warps (standalone_warps
+    # batches token-in flags only with dedup), before the non-bulk fallback; the SM107 dedup default
+    # keeps its standalone warps.
+    plain = op._megamoe_without_combine_dedup(row)
+    assert plain == (*measured[:5], "epi_warps", *measured[6:11], False, 1)
+    op.validate_megamoe_tactic(plain, sm_version=100)
+    candidates = op._megamoe_default_tactic_candidates(row)
+    nonbulk = op._unpack_tactic(op._MEGAMOE_NONBULK_STANDALONE_TACTIC)
+    assert plain in candidates and candidates.index(plain) < candidates.index(nonbulk)
+    sm107 = op._unpack_tactic(op._SM107_PREFILL_COMBINE_DEDUP_TACTIC)
+    assert op._megamoe_without_combine_dedup(sm107) == (*sm107[:11], False, 1)
+
+    # The query, which builds no shared expert, fits the dedup default, the load-balanced launch's
+    # rule and the no-dedup form, here the largest in both the shared workspace and the tmp buffer.
+    def plain_form(kernel: _Kernel) -> bool:
+        merged = {**kernel.problem, **kernel.implementation}
+        return not merged.get("combine_dedup") and merged.get("token_in_flag_batch") == 4
+
+    def sizes(kernel: _Kernel) -> tuple[int, int]:
+        if kernel.implementation.get("combine_dedup"):
+            return 384, 128
+        return 384, 3 * 128 if plain_form(kernel) else 2 * 128
+
+    monkeypatch.setattr(_Kernel, "get_workspace_sizes", sizes)
+    monkeypatch.setattr(
+        _Kernel,
+        "get_tmp_buffer_bytes",
+        lambda kernel: 4096 if plain_form(kernel) else 1024,
+        raising=False,
+    )
+    monkeypatch.setattr(op, "get_sm_version", lambda: 100)
+    op._MEGAMOE_OFFERED_TACTICS_CACHE.clear()
+    properties = op.query_megamoe_kernel_properties(**_problem(op, 100, flash, 4, 32768))
+    assert (properties.shared_workspace_bytes, properties.tmp_buffer_bytes) == (3 * 128, 4096)
+    # A cap without the row sizes its rule default only.
+    op._MEGAMOE_OFFERED_TACTICS_CACHE.clear()
+    properties = op.query_megamoe_kernel_properties(**_problem(op, 100, flash, 4, 16384))
+    assert (properties.shared_workspace_bytes, properties.tmp_buffer_bytes) == (2 * 128, 1024)
+
+    # A runner with the fused shared expert, whose kernel refuses dedup, offers no dedup tactic and
+    # runs the no-dedup form as its default; the runner without it keeps the dedup default.
+    init = _Kernel.__init__
+
+    def refusing_init(self: _Kernel, problem: dict, implementation: dict) -> None:
+        if problem.get("shared_intermediate_size") is not None and implementation.get(
+            "combine_dedup"
+        ):
+            raise ValueError("The fused shared expert does not support combine_dedup.")
+        init(self, problem, implementation)
+
+    warnings = []
+    monkeypatch.setattr(_Kernel, "__init__", refusing_init)
+    monkeypatch.setattr(op.logger, "warning_once", lambda msg, *, key: warnings.append(msg))
+    problem = _problem(op, 100, flash, 4, 32768)
+    inputs = [SimpleNamespace(shape=(32768, problem["hidden_size"]))]
+    fused = op.Sm100MegaMoENvfp4Runner(
+        local_rank=0,
+        output_dtype="torch.bfloat16",
+        shared_intermediate_size=2048,
+        shared_gate_up_clamp=10.0,
+        **problem,
+    )
+    offered = fused.get_valid_tactics(inputs, None)
+    assert offered[0] == plain and not any(t[11] for t in offered)
+    assert fused.fallback_tactic(inputs, None) == plain
+    assert warnings and all("does not support combine_dedup" in w for w in warnings)
+    separate = op.Sm100MegaMoENvfp4Runner(local_rank=0, output_dtype="torch.bfloat16", **problem)
+    assert separate.get_valid_tactics(inputs, None)[0] == measured
+    assert fused.unique_id() != separate.unique_id()
+
+
 def _key(op: types.ModuleType, model: str, ep: int, capacity: int, **overrides: object) -> tuple:
     values = dict(
         _problem(op, 107, model, ep, capacity), sm_version=107, output_dtype="torch.bfloat16"
@@ -276,7 +411,8 @@ def test_query_sizes_exactly_the_offered_tactics(
     """Tuning and workspace sizing share one offered list per runner configuration: the query sizes
     the maximum over exactly the tactics get_valid_tactics offers to a helper-free launch and to a
     load-balanced one (whose default differs where combine dedup needs a helper-free launch, and
-    whose SM107 candidates also take token_tile READY granularity when tuned)."""
+    whose SM107 candidates also take token_tile READY granularity when tuned), plus an SM100 / SM103
+    dedup default's no-dedup form."""
     fields = ("mma_tiler_mnk", "cluster_shape_mnk", "schedule_policy", "token_back_mode")
     fields += ("combine_dedup", "epilogue_warpgroups", "non_ubulk_fc2_store", "flag_batch")
 
@@ -291,10 +427,12 @@ def test_query_sizes_exactly_the_offered_tactics(
         (107, "glm_5_2", 4, 8192),  # dedup default at EP4
         (107, "kimi_k3_1_pro", 8, 4096),  # plain default
         (107, "glm_5_2", 16, 16384),  # shape row
-        (103, "deepseek_v4_1_flash", 4, 4096),  # Blackwell, refused dedup members dropped
+        (103, "deepseek_v4_1_flash", 4, 4096),  # Blackwell, dedup members offered
+        (100, "deepseek_v4_pro", 16, 8192),  # Blackwell past EP8, no dedup member
         (107, "deepseek_v4_1_flash", 4, 32),  # in-kernel FC2 reduce: curated non-bulk members
         (107, "deepseek_v4_pro", 4, 128),  # generation phase, no dedup: token_tile when tuned
         (103, "deepseek_v4_1_flash", 4, 256),  # helper-free shape row; the rule under load balance
+        (100, "deepseek_v4_1_flash", 4, 32768),  # SM100 dedup shape row and its no-dedup form
     )
     for sm, model, ep, capacity in cases:
         op._MEGAMOE_OFFERED_TACTICS_CACHE.clear()
@@ -328,21 +466,22 @@ def test_query_sizes_exactly_the_offered_tactics(
             ep,
             capacity,
         )
-        expected = max(sizes(runner._build_kernel_once(t))[1] for t in tactics)
+        # An SM100 / SM103 dedup default also sizes its no-dedup form, which a runner with the fused
+        # shared expert (refused dedup) runs.
+        plain = []
+        if offered[0][11] and sm in (100, 103):
+            plain = [op._megamoe_without_combine_dedup(offered[0])]
+        expected = max(sizes(runner._build_kernel_once(t))[1] for t in (*tactics, *plain))
         query = {k: v for k, v in problem.items() if k != "in_kernel_fc2_reduce"}
         query["in_kernel_fc2_reduce"] = problem["in_kernel_fc2_reduce"]
         assert (
             op.query_megamoe_kernel_properties(**query, tactic_autotune=True).shared_workspace_bytes
             == expected
         )
-        untuned = max(
-            sizes(
-                runner._build_kernel_once(
-                    op._megamoe_offered_tactics(k, build=runner._build_kernel_once)[0]
-                )
-            )[1]
-            for k in variants
-        )
+        defaults = [
+            op._megamoe_offered_tactics(k, build=runner._build_kernel_once)[0] for k in variants
+        ]
+        untuned = max(sizes(runner._build_kernel_once(t))[1] for t in (*defaults, *plain))
         assert op.query_megamoe_kernel_properties(**query).shared_workspace_bytes == untuned
 
 

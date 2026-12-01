@@ -124,8 +124,20 @@ def test_validation_rejects_tactics_dedup_cannot_run(op: types.ModuleType) -> No
     no_bulk[6], no_bulk[7] = False, None
     with pytest.raises(ValueError, match="use_bulk_fc2_store=False"):
         op.validate_megamoe_tactic(tuple(no_bulk), sm_version=107)
-    with pytest.raises(ValueError, match="SM100"):
-        op.validate_megamoe_tactic(_DEDUP, sm_version=100)
+    for sm_version in (100, 103):
+        op.validate_megamoe_tactic(_DEDUP, sm_version=sm_version)
+    with pytest.raises(ValueError, match="SM120"):
+        op.validate_megamoe_tactic(_DEDUP, sm_version=120)
+    # hybrid_warps is a dedup-only token-back mode; dedup's token comm batches token-in flags
+    # with standalone_warps too, which the plain standalone path does not.
+    hybrid = (*_DEDUP[:5], "hybrid_warps", *_DEDUP[6:])
+    op.validate_megamoe_tactic(hybrid, sm_version=100)
+    with pytest.raises(ValueError, match="hybrid_warps"):
+        op.validate_megamoe_tactic((*hybrid[:11], False, 1), sm_version=100)
+    standalone = (*_DEDUP[:5], "standalone_warps", *_DEDUP[6:8], 4, *_DEDUP[9:])
+    op.validate_megamoe_tactic(standalone, sm_version=100)
+    with pytest.raises(ValueError, match="flag_batch == 1"):
+        op.validate_megamoe_tactic((*standalone[:11], False, 1), sm_version=100)
 
 
 def test_shape_defaults_and_autotune_space_never_select_dedup(op: types.ModuleType) -> None:
@@ -399,11 +411,7 @@ def test_query_and_runner_build_the_same_kernel_option(
     assert runner._tactic_cache_key(plain[:12]) == runner._tactic_cache_key((*plain[:12], 1))
 
 
-@pytest.mark.parametrize("option", [{"combine_dedup": True}, {"epilogue_warpgroups": 2}])
-@pytest.mark.parametrize("sm_version, capacity", [(107, 256), (100, 8192)])
-def test_kernel_options_never_reach_a_kernel_without_them(
-    op: types.ModuleType, sm_version: int, capacity: int, option: dict
-) -> None:
+def _kernel_common(capacity: int, **option: object) -> dict:
     common = dict(
         static_expert_shape=(96, 6144, 7168),
         world_size=4,
@@ -433,11 +441,118 @@ def test_kernel_options_never_reach_a_kernel_without_them(
         in_kernel_fc2_reduce=False,
         fc2_tma_stages=2,
         weight_evict_first=False,
-        **option,
     )
-    # A gen-phase bucket and the Blackwell kernel would drop the undeclared option.
-    with pytest.raises(ValueError, match="SM107 generic MegaMoE kernel only"):
+    common.update(option)
+    return common
+
+
+@pytest.mark.parametrize(
+    "option, sm_version, capacity, message",
+    [
+        # The SM107 gen-phase kernel would drop the undeclared option.
+        ({"combine_dedup": True}, 107, 256, "generic MegaMoE kernels only"),
+        # A gen-phase bucket and the Blackwell kernel would drop the undeclared option.
+        ({"epilogue_warpgroups": 2}, 107, 256, "SM107 generic MegaMoE kernel only"),
+        ({"epilogue_warpgroups": 2}, 100, 8192, "SM107 generic MegaMoE kernel only"),
+    ],
+)
+def test_kernel_options_never_reach_a_kernel_without_them(
+    op: types.ModuleType, option: dict, sm_version: int, capacity: int, message: str
+) -> None:
+    common = _kernel_common(capacity, **option)
+    with pytest.raises(ValueError, match=message):
         op._construct_megamoe_kernel(sm_version=sm_version, common=common, combine_format="bf16")
+
+
+@pytest.mark.parametrize("sm_version", [100, 103])
+def test_blackwell_kernel_takes_dedup_and_hybrid_warps(
+    op: types.ModuleType, sm_version: int
+) -> None:
+    for capacity in (256, 8192):
+        for mode in ("reuse_dispatch_warps", "standalone_warps", "hybrid_warps"):
+            common = _kernel_common(capacity, combine_dedup=True, token_back_mode=mode)
+            kernel = op._construct_megamoe_kernel(
+                sm_version=sm_version, common=common, combine_format="bf16"
+            )
+            assert kernel.implementation["combine_dedup"] is True
+            assert kernel.implementation["token_back_mode"] == mode
+
+
+def _blackwell_key(op: types.ModuleType, sm_version: int, world: int, **overrides: object) -> tuple:
+    values = dict(
+        sm_version=sm_version,
+        world_size=world,
+        num_topk=6,
+        num_experts_per_rank=384 // world,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=8192,
+        output_dtype="torch.bfloat16",
+        apply_topk_in_fc1=True,
+        gate_up_clamp=10.0,
+        situ_beta=None,
+        situ_linear_beta=None,
+        in_kernel_fc2_reduce=False,
+        combine_format="bf16",
+    )
+    values.update(overrides)
+    return op._megamoe_problem_key(**values)
+
+
+@pytest.mark.parametrize("sm_version", [100, 103])
+def test_blackwell_shortlist_offers_dedup_within_the_rule(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch, sm_version: int
+) -> None:
+    def sizes(kernel: _KernelMetadata) -> tuple[int, int]:
+        rows = kernel.problem["world_size"] if kernel.implementation.get("combine_dedup") else 6
+        return 384, rows * 128
+
+    monkeypatch.setattr(_KernelMetadata, "get_workspace_sizes", sizes)
+    monkeypatch.setattr(op, "get_sm_version", lambda: sm_version)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 148 // size)
+    dedup_members = [
+        op._unpack_tactic(t) for t in op._BLACKWELL_SHORTLIST if op._unpack_tactic(t)[11]
+    ]
+    assert len(dedup_members) == 2
+    for tactic in dedup_members:
+        op.validate_megamoe_tactic(tactic, sm_version=sm_version)
+    for world in (4, 8, 16):
+        key = _blackwell_key(op, sm_version, world)
+        allowed = world <= op._MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE
+        assert op._blackwell_combine_dedup_allowed(key) is allowed
+        # Off the SM100 shape rows (test_megamoe_heuristic_v2.py) the default does not dedup.
+        default = op._default_megamoe_tactic_for_key(key, num_tokens=8192)
+        assert default == op._unpack_tactic(op._BLACKWELL_TACTIC) and default[11] is False
+        query = dict(
+            world_size=world,
+            num_topk=6,
+            num_experts_per_rank=384 // world,
+            hidden_size=7168,
+            intermediate_size_per_partition=3072,
+            expand_intermediate_size_per_partition=6144,
+            max_tokens_per_rank=8192,
+            gate_up_clamp=10.0,
+        )
+        runner = op.Sm100MegaMoENvfp4Runner(**_problem(**query, output_dtype="torch.bfloat16"))
+        assert runner.unique_id() == key
+        tactics = runner.get_valid_tactics([SimpleNamespace(shape=(8192, 7168))], None)
+        assert tactics[0] == default
+        assert [t for t in tactics if t[11]] == (dedup_members if allowed else [])
+        # Only a tuned key sizes the shared workspace for the dedup members.
+        op._MEGAMOE_OFFERED_TACTICS_CACHE.clear()
+        assert op.query_megamoe_kernel_properties(**query).shared_workspace_bytes == 6 * 128
+        tuned = op.query_megamoe_kernel_properties(**query, tactic_autotune=True)
+        assert tuned.shared_workspace_bytes == (max(world, 6) if allowed else 6) * 128
+    # Outside the rule the shortlist keeps only its plain members.
+    for overrides in (
+        dict(apply_topk_in_fc1=False),
+        dict(helper_expert_count=2),
+        dict(combine_format="32e4m3xe8m0"),
+    ):
+        key = _blackwell_key(op, sm_version, 4, **overrides)
+        assert not op._blackwell_combine_dedup_allowed(key)
+        assert not any(op._unpack_tactic(t)[11] for t in op._megamoe_shortlist_for_key(key))
 
 
 def test_default_fallbacks_try_one_warpgroup_before_the_nonbulk_tactic(
