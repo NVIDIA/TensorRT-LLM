@@ -186,6 +186,8 @@ Then, start the server with the configuration file:
    trtllm-serve Qwen/Qwen2-VL-7B-Instruct \
        --config ./config.yml
 
+For Cosmos3 Reasoner text, image and video requests, see the `Cosmos3 Reasoner serving examples <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/models/core/cosmos3>`_. Start with ``trtllm-serve <model>`` without VisualGen flags. For static-FP8 Nano and Super checkpoints, include the root ``hf_quant_config.json`` alongside the checkpoint weights.
+
 Multimodal Chat API
 ~~~~~~~~~~~~~~~~~~~
 
@@ -534,6 +536,33 @@ When updating dashboards, retain ``dp_rank`` to inspect individual ranks or
 aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
 cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.
+
+Speculative decoding counters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``trtllm_spec_decode_num_drafts_total`` counts request verification rounds that
+contain draft tokens. Together with ``trtllm_spec_decode_num_accepted_tokens_total``,
+it gives a round-weighted acceptance length, including the final target-model
+token. Use identical selectors for both counters and evaluate the ratio only
+when the verification-round rate is positive:
+
+.. code-block:: text
+
+   (
+     1 + sum(rate(trtllm_spec_decode_num_accepted_tokens_total[5m]))
+       / sum(rate(trtllm_spec_decode_num_drafts_total[5m]))
+   )
+   and (sum(rate(trtllm_spec_decode_num_drafts_total[5m])) > 0)
+
+The draft-token, accepted-token, and verification-round counter series appear
+on the first non-null rank-0 ``specDecodingStats`` report. An empty or zero-count
+report initializes all three at zero, so an interval containing only rejected
+drafts has a zero accepted-token numerator and acceptance length 1. Deployments
+that never report speculative statistics do not expose these counter series.
+
+With attention DP, the Prometheus collector updates these three counters from
+rank 0's speculative statistics. The totals and the acceptance-length ratio
+therefore describe rank 0's requests.
 
 .. _runtime-profiling-endpoints:
 

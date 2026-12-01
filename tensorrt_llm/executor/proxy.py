@@ -58,8 +58,8 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
 from .result import GenerationResult, IterationResult
 from .rpc import RPCClient
 from .rpc.rpc_common import RPCError, get_unique_ipc_addr
-from .utils import (EngineDeadError, ErrorResponse, RequestError,
-                    WorkerCommIpcAddrs, create_mpi_comm_session,
+from .utils import (EngineDeadError, ErrorResponse, PackedResponses,
+                    RequestError, WorkerCommIpcAddrs, create_mpi_comm_session,
                     get_spawn_proxy_process_env, is_llm_response,
                     multi_frontend_request_addr, multi_frontend_result_addr,
                     namespace_client_id, print_alive_threads)
@@ -954,14 +954,35 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if i is None:
                     keep_running = False
                 elif keep_running:
-                    process_res(i)
+                    if isinstance(i, PackedResponses):
+                        # result_queue.get() authenticated the message that holds it.
+                        for response in pickle.loads(i.payload):  # nosec B301
+                            process_res(response)
+                    else:
+                        process_res(i)
                 else:
-                    try:
-                        release_undelivered_response(i)
-                    except Exception as error:  # noqa: BLE001 - preserve sentinel exit and remaining cleanup
-                        logger.warning(
-                            f"Failed to release undelivered response after shutdown sentinel: {error}"
-                        )
+                    if isinstance(i, PackedResponses):
+                        try:
+                            # result_queue.get() authenticated the message that holds it.
+                            undelivered = pickle.loads(i.payload)  # nosec B301
+                            if not isinstance(undelivered, list):
+                                raise TypeError(
+                                    f"Expected packed response list, got {type(undelivered).__name__}"
+                                )
+                        except Exception as error:  # noqa: BLE001 - preserve sentinel exit and remaining cleanup
+                            logger.warning(
+                                f"Failed to unpack undelivered responses after shutdown sentinel: {error}"
+                            )
+                            continue
+                    else:
+                        undelivered = (i, )
+                    for response in undelivered:
+                        try:
+                            release_undelivered_response(response)
+                        except Exception as error:  # noqa: BLE001 - preserve sentinel exit and remaining cleanup
+                            logger.warning(
+                                f"Failed to release undelivered response after shutdown sentinel: {error}"
+                            )
         finally:
             if async_queues:
                 try:

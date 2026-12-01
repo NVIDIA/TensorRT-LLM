@@ -54,6 +54,7 @@ from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.inputs.media_io import MediaModality
+from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.kv_hints import KvHintsEnvelope
 from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
@@ -1294,9 +1295,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
     tools: Optional[List[ChatCompletionToolsParam]] = None
     tool_choice: Optional[Union[Literal["none", "auto", "required"],
                                 ChatCompletionNamedToolChoiceParam]] = "none"
-    # Standard OpenAI field, accepted for compatibility. `false` is not
-    # enforced: the engine does not restrict how many tool calls the model
-    # emits per turn, so parallel emission remains model behavior either way.
+    # Standard OpenAI field. `false` ends generation after the first tool
+    # call when the tool-call format has a text that ends one call
+    # (BaseToolParser.single_call_stops) and the request has no stops of its
+    # own that are left out of the output; otherwise it is accepted but not
+    # enforced.
     parallel_tool_calls: Optional[bool] = None
     user: Optional[str] = None
     reasoning_effort: Optional[ReasoningEffort | Literal[
@@ -1416,7 +1419,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. Per modality, request kwargs are shallow-merged "
+            "rejected. The keys `format` and `device` are unsupported. "
+            "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
             "the other from the server default so the loader's built-in "
@@ -1520,6 +1524,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
         )
         _record_sampling_params_request_fields(self, sampling_params)
         return sampling_params
+
+    @field_validator("media_io_kwargs")
+    @classmethod
+    def _check_media_io_kwargs(cls, value):
+        _validate_media_io_kwargs(value)
+        return value
 
     @model_validator(mode='before')
     @classmethod
@@ -1829,7 +1839,8 @@ class ResponsesRequest(OpenAIBaseModel):
     max_tool_calls: Optional[int] = None
     metadata: Optional[Metadata] = None
     model: str
-    parallel_tool_calls: Optional[bool] = False
+    # True unless the request says otherwise, as in the OpenAI API.
+    parallel_tool_calls: Optional[bool] = True
     previous_response_id: Optional[str] = None
     prompt: Optional[ResponsePrompt] = None
     reasoning: Optional[Reasoning] = None

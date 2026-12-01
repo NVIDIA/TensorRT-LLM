@@ -36,6 +36,7 @@ from ....autotuner import (
 from ....custom_ops.cute_dsl_custom_ops import GroupedGemmInputsHelper
 from ....cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
@@ -544,7 +545,7 @@ class CuteDslFusedMoEBF16Runner(TunableRunner):
 
 
 class CuteDslFusedMoEMxfp8Runner(TunableRunner):
-    """Autotuner runner for the MXFP8 fused FC1+FC2 MoE on Rubin (SM107).
+    """Autotuner runner for the MXFP8 fused FC1+FC2 MoE on Rubin and Blackwell.
 
     Selects the routing tile size from {128, 256} and delegates to
     ``forward_impl``, which drives the single fused FC1+FC2 CuTe DSL kernel.
@@ -563,6 +564,7 @@ class CuteDslFusedMoEMxfp8Runner(TunableRunner):
         local_expert_offset: int,
         enable_alltoall: bool = False,
         output_dtype: torch.dtype = torch.bfloat16,
+        tune_max_num_tokens: int | None = None,
     ) -> None:
         super().__init__()
         self.forward_impl = forward_impl
@@ -573,6 +575,7 @@ class CuteDslFusedMoEMxfp8Runner(TunableRunner):
         self.enable_alltoall = enable_alltoall
         assert output_dtype == torch.bfloat16
         self.output_dtype = output_dtype
+        self.tune_max_num_tokens = tune_max_num_tokens
 
     def unique_id(self) -> tuple:
         return (
@@ -582,6 +585,7 @@ class CuteDslFusedMoEMxfp8Runner(TunableRunner):
             self.local_expert_offset,
             self.enable_alltoall,
             self.output_dtype,
+            self.tune_max_num_tokens,
         )
 
     def get_valid_tactics(
@@ -606,12 +610,18 @@ class CuteDslFusedMoEMxfp8Runner(TunableRunner):
             )
             # MXFP8 inputs: [x, token_selected_experts, token_final_scales,
             #                x_sf, moe_output]
+            # ``tune_max_num_tokens`` anchors the power-of-two token buckets to
+            # the module's tuning cap instead of the warmup forward's token
+            # count, so a small warmup still profiles the larger buckets and
+            # profiling stops at the cap; the nested fused-kernel tuning runs
+            # for each bucket.
             self.__class__.tuning_config_cache[key] = TuningConfig(
                 dynamic_tensor_specs=(
                     DynamicTensorSpec(
                         0, 0, get_last_power_of_2_num_tokens_buckets, last_positive_power_of_2
                     ),
                 ),
+                tune_max_num_tokens=self.tune_max_num_tokens,
                 constraint_specs=(
                     ConstraintSpec(1, 0, helper.infer_shape_num_tokens),
                     ConstraintSpec(2, 0, helper.infer_shape_num_tokens),
@@ -652,6 +662,10 @@ class CuteDslFusedMoEMxfp8Runner(TunableRunner):
             from ....custom_ops.cute_dsl_custom_ops import Sm107Mxfp8FusedFc12MoeRunner
 
             checked_runner_types.append(Sm107Mxfp8FusedFc12MoeRunner)
+        if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+            from ....custom_ops.cute_dsl_custom_ops import Sm100Mxfp8FusedFc12MoeRunner
+
+            checked_runner_types.append(Sm100Mxfp8FusedFc12MoeRunner)
 
         return _runner_tactics_match_tile_size(
             comb,
