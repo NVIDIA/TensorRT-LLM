@@ -95,7 +95,7 @@ def _responses_client(tmp_path, request_ids=(42,), postprocessing_workers=False)
     server.await_disconnected = AsyncMock()
     server._extract_metrics = AsyncMock()
     if postprocessing_workers:
-        server.generator.args.num_postprocess_workers = 1
+        setattr(server.generator.args, "num_postprocess_workers", 1)
         # The constructor turns storage off when there are postprocessing workers.
         server.enable_store = False
     app = FastAPI()

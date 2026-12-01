@@ -552,7 +552,11 @@ class OpenAIDisaggregatedService(OpenAIService):
                     gen_response = self._output_length_priority.track(gen_response, length_ticket)
                 return gen_response
             else:
-                if reply_named:
+                if (
+                    reply_named
+                    and isinstance(request, ResponsesRequest)
+                    and request.request_id is not None
+                ):
                     # The context worker answered under the name it was sent,
                     # which a retried context request leaves behind.
                     ctx_response.id = request.request_id
