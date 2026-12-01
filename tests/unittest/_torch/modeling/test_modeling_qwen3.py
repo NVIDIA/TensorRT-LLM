@@ -147,7 +147,7 @@ def test_qwen3_tp_attention_residual_norm(monkeypatch, disabled_by):
         assert all_reduce_params.residual is inputs
         assert all_reduce_params.norm_weight is norm.weight
         assert all_reduce_params.eps == norm.variance_epsilon
-        return expected_hidden, expected_residual
+        return expected_hidden.clone(), expected_residual.clone()
 
     attention.side_effect = project
     actual_hidden, actual_residual = layer(
