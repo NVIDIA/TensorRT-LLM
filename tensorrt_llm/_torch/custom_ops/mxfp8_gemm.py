@@ -18,7 +18,6 @@ from tensorrt_llm.logger import logger
 
 from ..autotuner import (
     AutoTuner,
-    BuildStrategy,
     DistributedTuningStrategy,
     OptimizationProfile,
     TunableRunner,
@@ -307,8 +306,7 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
     # compiled by every rank that runs it.
     tuning_config = TuningConfig(
         cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
-        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
-        build_strategy=BuildStrategy.SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL_SHARED,
     )
     # Its tactics compile on their first run: loaded winners are primed before graph capture.
     primes_cached_tactics: ClassVar[bool] = True
