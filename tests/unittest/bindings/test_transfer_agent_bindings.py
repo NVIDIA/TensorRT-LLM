@@ -797,6 +797,7 @@ class TestNixlFunctionalTransfer:
                 _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
                 "agent_b_reload",
             )
+            torch.cuda.synchronize()
             status1 = agent_a.submit_transfer_requests(req1)
             assert status1.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
             assert status1.release()

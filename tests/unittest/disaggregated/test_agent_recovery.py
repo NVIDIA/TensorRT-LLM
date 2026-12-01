@@ -91,6 +91,8 @@ def submit(sender, task, generation, peer="decode11"):
 def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, released):
     sender, old = worker._sender, worker._agent
     sender._agent_failed = False
+    if not released:
+        sender._peer_disconnect_failures = {"decode11": 2}
     status = Mock(in_progress=False)
     status.wait.return_value, status.release.return_value = False, released
     status.last_status_str.return_value = "peer disconnected"
@@ -106,7 +108,11 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
     assert not sender._agent_failed
     assert sender._agent_generation == int(not released)
     assert old.shutdown.call_count == int(not released)
+    if released:
+        old.invalidate_remote_agent.assert_not_called()
+        assert not sender._deferred_remote_agents
     if not released:
+        assert not sender._peer_disconnect_failures
         replacement = transfer._create_nixl_agent.return_value
         transfer._create_nixl_agent.assert_called_once_with(
             "ctx0", rank=0, world_size=1, agent_buffer_size_mb=17, agent_bounce_params=None
@@ -456,7 +462,7 @@ def test_terminal_sets_are_built_once_per_poll(side):
     getattr(node, f"_{side}_consensus_outcome")([], [0], [1], list(range(2, count)), [])
 
 
-def _disconnect_status():
+def _disconnect_status() -> Mock:
     status = Mock(in_progress=False)
     status.wait.return_value = False
     status.release.return_value = True
@@ -464,7 +470,7 @@ def _disconnect_status():
     return status
 
 
-def _ok_status():
+def _ok_status() -> Mock:
     return Mock(in_progress=False, wait=Mock(return_value=True), release=Mock(return_value=True))
 
 
@@ -651,3 +657,17 @@ def test_same_peer_grouped_partial_success_advances_disconnect_backoff(worker, t
     assert sender._deferred_remote_agents["decode11"] == (b"peer", 4.0)
     assert sender._agent_generation == 0
     old.shutdown.assert_not_called()
+
+
+def test_stale_generation_finalizer_does_not_mutate_rebuilt_peer_state(worker, task):
+    sender = worker._sender
+    sender._agent_failed = False
+    sender._agent_generation = 1
+    sender._peer_disconnect_failures = {"decode11": 2}
+    # A sibling that completed on generation 0 finalizes after generation 1 is installed.
+    with sender._loaded_remote_agents_lock:
+        sender._clear_peer_disconnect_failures_locked({"decode11"}, 0)
+        assert sender._peer_disconnect_failures == {"decode11": 2}
+        sender._handle_peer_disconnect_locked("decode11", 0)
+        assert sender._peer_disconnect_failures == {"decode11": 2}
+        assert "decode11" not in sender._deferred_remote_agents
