@@ -157,9 +157,17 @@ def test_assert_no_cuda_sync_cleans_up_on_exception(monkeypatch):
         created_ctls.append(ctl)
         return ctl
 
+    synced_events = []
+    orig_sync = torch.cuda.Event.synchronize
+
+    def _track_sync(self):
+        synced_events.append(self)
+        return orig_sync(self)
+
     monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later",
                         _track_cancel)
     monkeypatch.setattr(util_mod, "DeviceSleepCtl", _track_ctl)
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", _track_sync)
 
     with pytest.raises(ValueError, match="boom"):
         with assert_no_cuda_sync(sync_timeout_s=0.5):
@@ -168,3 +176,4 @@ def test_assert_no_cuda_sync_cleans_up_on_exception(monkeypatch):
     assert torch.cuda.get_sync_debug_mode() == orig_mode
     assert len(cancelled_tracebacks) == 1
     assert len(created_ctls) == 1 and created_ctls[0].cancellation_requested
+    assert len(synced_events) == 1

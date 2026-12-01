@@ -19,7 +19,6 @@ import asyncio
 import os
 import secrets
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
@@ -28,12 +27,12 @@ import uuid
 from functools import wraps
 
 import openai
-import psutil
 import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import single_host_ucx_env
+from defs.trt_test_alternative import cleanup_process_tree
 
 from tensorrt_llm.logger import logger
 
@@ -466,26 +465,10 @@ def terminate(*args, show_log_lines=30):
                 pid = arg.process.pid
                 print(f"Killing process {pid}")
                 try:
-                    descendants = []
-                    try:
-                        descendants = psutil.Process(pid).children(recursive=True)
-                    except psutil.Error:
-                        pass
-                    try:
-                        # Kill the session leader's process group first, then
-                        # any descendants that created their own process group.
-                        os.killpg(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        arg.process.kill()
-                    for child in descendants:
-                        try:
-                            child.kill()
-                        except psutil.Error:
-                            pass
-                    if descendants:
-                        psutil.wait_procs(descendants, timeout=5)
+                    # Workers and disagg servers start in their own session;
+                    # session-based cleanup finds descendants even after the
+                    # launcher exits or a child moves to another process group.
+                    cleanup_process_tree(arg.process, has_session=True)
                     arg.process.wait(timeout=10)
                     arg.process = None
                     if arg.log_file:

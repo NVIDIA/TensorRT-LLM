@@ -496,6 +496,7 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                 assert len(self.gen_servers) == 1
                 server = self.gen_servers[0]  # only test on this server
                 server_state = self.gen_router._server_state[server]
+                assert isinstance(server_state, KvCacheAwareServerState)
                 await self.send_request(session, server, dummy_request)
                 # get total block pool size across all cache tiers (GPU + Host)
                 events = await self.query_kv_cache_events(session, server)
@@ -534,7 +535,6 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                                                full_blocks_per_request)
                 requests = [copy.copy(dummy_request) for _ in range(batch_size)]
                 has_evicted = False
-                matched_after_eviction = first_match
                 for i in range(0, max_flood_requests, batch_size):
                     logger.info(f"Flooding request {i} ~ {i + batch_size - 1}")
                     prompt_len = self.gen_router._tokens_per_block * blocks_per_request - 10
@@ -558,10 +558,10 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                 assert has_evicted
 
                 # the dummy request's reusable length decreases after eviction
-                logger.info(
-                    f"Matched blocks: {first_match} -> {matched_after_eviction}"
-                )
-                assert matched_after_eviction < first_match
+                _, info = await self.gen_router.get_next_server(openai_request)
+                routed_match = info["matches"][0]
+                logger.info(f"Matched blocks: {first_match} -> {routed_match}")
+                assert routed_match < first_match
         finally:
             await self.ctx_router.close()
             await self.gen_router.close()

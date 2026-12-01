@@ -20,6 +20,7 @@ pytest -sv disaggregated/test_server_start_timeout.py
 import asyncio
 import os
 import select
+import signal
 import subprocess
 import sys
 from unittest.mock import MagicMock
@@ -111,8 +112,13 @@ def test_start_etcd_rejects_foreign_health_endpoint(monkeypatch) -> None:
     owned_session.post.assert_called_once()
 
 
-def test_wait_for_disagg_server_ready_fails_fast_on_exited_process() -> None:
+def test_wait_for_disagg_server_ready_fails_fast_on_exited_process(monkeypatch) -> None:
     """wait_for_disagg_server_ready raises immediately when a worker crashes."""
+
+    async def _unexpected_poll(*_args, **_kwargs):
+        pytest.fail("status check should not be polled after a worker exited")
+
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _unexpected_poll)
     exited = MagicMock()
     exited.pid = 4242
     exited.poll.return_value = 1
@@ -124,17 +130,19 @@ def test_wait_for_disagg_server_ready_fails_fast_on_exited_process() -> None:
 
 
 def test_terminate_kills_process_group() -> None:
-    """terminate() kills descendants even when they move to a separate process group."""
+    """terminate() kills descendants in another process group even after launcher exits."""
     r_fd, w_fd = os.pipe()
     grandchild_code = (
-        "import os, sys, time; os.setpgrp(); os.write(int(sys.argv[1]), b'R'); time.sleep(60)"
+        "import os, sys, time; "
+        "os.setpgrp(); "
+        "os.write(int(sys.argv[1]), f'{os.getpid()}\\n'.encode()); "
+        "time.sleep(60)"
     )
     launcher_code = (
-        "import os, subprocess, sys, time; "
+        "import os, subprocess, sys; "
         "w = int(sys.argv[1]); "
         f"subprocess.Popen([sys.executable, '-c', {grandchild_code!r}, str(w)], pass_fds=(w,)); "
-        "os.close(w); "
-        "time.sleep(60)"
+        "os.close(w)"
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", launcher_code, str(w_fd)],
@@ -143,19 +151,33 @@ def test_terminate_kills_process_group() -> None:
     )
     os.close(w_fd)
     wrapper = ProcessWrapper(proc)
+    grandchild_pid: int | None = None
     try:
-        ready, _, _ = select.select([r_fd], [], [], 5.0)
-        assert ready, "grandchild did not signal readiness in time"
-        assert os.read(r_fd, 1) == b"R"
+        buf = b""
+        while b"\n" not in buf:
+            ready, _, _ = select.select([r_fd], [], [], 5.0)
+            assert ready, "grandchild did not signal readiness in time"
+            chunk = os.read(r_fd, 64)
+            assert chunk, "grandchild exited before publishing its PID"
+            buf += chunk
+        grandchild_pid = int(buf.split(b"\n", 1)[0])
+        # Wait for the session leader to exit first, exercising session-ID
+        # discovery when the launcher is already gone.
+        proc.wait(timeout=5)
 
         terminate(wrapper)
         assert wrapper.process is None
 
         # EOF arrives as soon as the grandchild exits, even if still unreaped.
-        eof_ready, _, _ = select.select([r_fd], [], [], 5.0)
+        eof_ready, _, _ = select.select([r_fd], [], [], 10.0)
         assert eof_ready, "grandchild pipe remained open after terminate()"
         assert os.read(r_fd, 1) == b""
     finally:
         os.close(r_fd)
         if wrapper.process is not None:
             terminate(wrapper)
+        if grandchild_pid is not None:
+            try:
+                os.kill(grandchild_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
