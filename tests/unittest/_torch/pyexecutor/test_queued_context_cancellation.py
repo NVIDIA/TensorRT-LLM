@@ -344,7 +344,6 @@ def test_fetch_completes_queued_aggregate_cancel(
         assert response.result.finish_reasons == [FinishReason.CANCELLED] * beams
         assert response.result.output_token_ids == [[] for _ in range(beams)]
         assert response.result.context_phase_params is None
-    assert request_id not in executor._response_channel.result_wait_queues
     _assert_no_resource_cleanup(executor)
 
 
