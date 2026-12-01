@@ -21,6 +21,7 @@ import numpy as np
 import PIL.Image
 import pytest
 import torch
+import yaml
 from defs.common import venv_check_call, venv_check_output
 from defs.examples.visual_gen.visual_gen_test_utils import (
     FeatureConfigState,
@@ -502,6 +503,60 @@ def test_flux3_fused_gemm_example(_visual_gen_deps, llm_root, llm_venv, variant)
         assert image.size == (256, 256), f"Unexpected FLUX 3 output size {image.size}"
         pixels = np.asarray(image.convert("RGB"), dtype=np.float32)
     assert pixels.std() > 5.0, f"FLUX 3 {variant} example produced a blank image"
+
+
+@pytest.mark.parametrize("vae_mode", ["exact", "fp8"])
+def test_flux3_vae_mode_example(_visual_gen_deps, llm_root, llm_venv, tmp_path, vae_mode):
+    """Run the FLUX 3 Klein example with a compiled VAE mode warmed at the request size.
+
+    The request must decode with the mode's compiled decoder, not the eager FP32 fallback.
+    """
+    model_path = get_checkpoint("flux-3-image-klein")
+    out_dir = os.path.join(
+        llm_venv.get_working_directory(), "visual_gen_output", f"flux3_vae_{vae_mode}"
+    )
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, f"flux3_vae_{vae_mode}_output.png")
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "flux3.py")
+    base_config = os.path.join(llm_root, "examples", "visual_gen", "configs", "flux3-fp4-1gpu.yaml")
+    with open(base_config) as f:
+        config = yaml.safe_load(f)
+    config["pipeline_config"] = {**config.get("pipeline_config", {}), "vae_mode": vae_mode}
+    config["compilation_config"] = {"resolutions": [[256, 256]]}
+    config_path = tmp_path / f"flux3-vae-{vae_mode}.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+
+    output = venv_check_output(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            str(config_path),
+            "--height",
+            "256",
+            "--width",
+            "256",
+            "--num_inference_steps",
+            "4",
+            "--seed",
+            "42",
+            "--output_path",
+            output_path,
+        ],
+        env={**os.environ, "TLLM_LOG_LEVEL": "INFO"},
+    )
+    log = output.decode() if isinstance(output, bytes) else output
+    decoder = "decode_fp8" if vae_mode == "fp8" else "decode"
+    assert f"FLUX 3 VAE ({vae_mode}): compiled {decoder} for (1, 32, 32, 32)" in log, (
+        f"FLUX 3 vae_mode={vae_mode} did not compile its decoder at 256x256"
+    )
+    assert "was not warmed" not in log, f"FLUX 3 vae_mode={vae_mode} ran the eager VAE"
+    with PIL.Image.open(output_path) as image:
+        assert image.size == (256, 256), f"Unexpected FLUX 3 output size {image.size}"
+        pixels = np.asarray(image.convert("RGB"), dtype=np.float32)
+    assert pixels.std() > 5.0, f"FLUX 3 vae_mode={vae_mode} example produced a blank image"
 
 
 def test_flux3_reference_image_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):

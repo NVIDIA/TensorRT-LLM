@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noi
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
+from .fast_vae import DEFAULT_VAE_MODE, Flux3VAE, build_flux3_vae, check_vae_mode, validate_vae_mode
 from .packed import pack
 from .transformer_flux3 import (
     IMAGE,
@@ -317,7 +318,7 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 @register_pipeline(
     "Flux3ModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein-base"],
-    defaults={"variant": None},
+    defaults={"variant": None, "vae_mode": DEFAULT_VAE_MODE},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein Base (text-to-image and reference-image generation).",
 )
@@ -335,6 +336,11 @@ class Flux3Pipeline(BasePipeline):
         super().__init__(pipeline_config)
         self.processor: Optional[Any] = None
         self._warmup_reference_keys: Set[tuple] = set()
+        # The VAE behind pipeline_config.vae_mode; self.vae stays the Diffusers module.
+        self.vae_mode: str = pipeline_config.extra_attrs.get("vae_mode", DEFAULT_VAE_MODE)
+        self.fast_vae: Optional[Flux3VAE] = None
+        # Fail before any weights load when the mode cannot run on this GPU.
+        check_vae_mode(self.vae_mode, self.device)
 
     @classmethod
     def _check_pipeline_config(cls, config: Any) -> None:
@@ -374,6 +380,7 @@ class Flux3Pipeline(BasePipeline):
                 "only supported by the Wan 2.1 T2V 14B (720P) pipeline. Remove "
                 "sparse_attention_config for FLUX 3."
             )
+        validate_vae_mode(config.extra_attrs.get("vae_mode", DEFAULT_VAE_MODE))
         quant_algo = config.quant_config.quant_algo
         if config.dynamic_weight_quant and quant_algo not in (None, *LOAD_TIME_QUANT_ALGOS):
             raise ValueError(
@@ -452,6 +459,15 @@ class Flux3Pipeline(BasePipeline):
             checkpoint_dir, variant, self.transformer.checkpoint_quantization(), self.mapping
         )
 
+    @property
+    def vae_runner(self) -> Flux3VAE:
+        """The VAE as pipeline_config.vae_mode runs it; the eager FP32 Diffusers VAE when no
+        other mode was built for the current ``self.vae``."""
+        runner = getattr(self, "fast_vae", None)
+        if runner is None or runner.vae is not self.vae:
+            runner = self.fast_vae = Flux3VAE(self.vae)
+        return runner
+
     def load_weights(self, weights: Dict[str, Any]) -> None:
         self.transformer.load_weights(weights.get(PipelineComponent.TRANSFORMER.value, weights))
         self.transformer.eval()
@@ -462,7 +478,8 @@ class Flux3Pipeline(BasePipeline):
         device: torch.device,
         skip_components: Optional[list] = None,
     ) -> None:
-        """Load the Qwen3-VL text encoder and its processor, the FP32 VAE and the scheduler."""
+        """Load the Qwen3-VL text encoder and its processor, the FP32 VAE (run as
+        pipeline_config.vae_mode) and the scheduler."""
         skip_components = skip_components or []
         if PipelineComponent.TEXT_ENCODER not in skip_components:
             logger.info("Loading FLUX 3 text encoder...")
@@ -484,6 +501,7 @@ class Flux3Pipeline(BasePipeline):
                 .to(device)
                 .eval()
             )
+            self.fast_vae = build_flux3_vae(self.vae, self.vae_mode, device)
         if PipelineComponent.SCHEDULER not in skip_components:
             self.scheduler = flux3_scheduler()
 
@@ -605,6 +623,10 @@ class Flux3Pipeline(BasePipeline):
         """
         reference = PIL.Image.new("RGB", (width, height), (128, 128, 128))
         references, _, _ = self._prepare_references([reference], height, width)
+        fast_vae = getattr(self, "fast_vae", None)
+        if fast_vae is not None:
+            # Compile the VAE decoder for this output size.
+            fast_vae.warmup([(height, width)], encode=False)
         images = [None]
         try:
             self._check_token_counts({"reference": references.num_tokens})
@@ -614,6 +636,9 @@ class Flux3Pipeline(BasePipeline):
         else:
             self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
             images.append(references)
+            if fast_vae is not None:
+                # Compile the VAE encoder for the reference sizes it encodes.
+                fast_vae.warmup([tuple(ref.shape[-2:]) for ref in references.images], decode=False)
         prompts = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
 
         def run() -> None:
@@ -879,14 +904,11 @@ class Flux3Pipeline(BasePipeline):
 
     def _encode_references(self, references: Flux3References) -> Tuple[Tensor, Tensor]:
         """Normalized packed reference tokens [N, C] and ids; references differ on the l axis."""
-        vae = self.vae
-        mean = vae.bn.running_mean.view(1, -1, 1, 1).to(self.device, vae.dtype)
-        std = torch.sqrt(vae.bn.running_var.view(1, -1, 1, 1) + vae.config.batch_norm_eps).to(
-            self.device, vae.dtype
-        )
+        vae = self.vae_runner
+        mean, std = vae.bn_mean_std(self.device, vae.dtype)
         tokens, ids = [], []
         for index, image in enumerate(references.images):
-            latents = vae.encode(image.to(self.device, vae.dtype)).latent_dist.mode()
+            latents = vae.encode(image.to(self.device, vae.dtype))
             latents = (_patchify_latents(latents) - mean) / std
             latent_height, latent_width = latents.shape[-2:]
             tokens.append(latents.flatten(2).transpose(1, 2)[0])
@@ -966,15 +988,12 @@ class Flux3Pipeline(BasePipeline):
         crop: Optional[Tuple[int, int, int, int]],
     ) -> Tensor:
         """Image tokens to uint8 [1, H, W, 3], cropped back to a single padded reference."""
-        vae = self.vae
+        vae = self.vae_runner
         latents = latents.reshape(1, height // PATCH_SIZE, width // PATCH_SIZE, -1)
         latents = latents.permute(0, 3, 1, 2)
-        mean = vae.bn.running_mean.view(1, -1, 1, 1).to(latents.device, latents.dtype)
-        std = torch.sqrt(vae.bn.running_var.view(1, -1, 1, 1) + vae.config.batch_norm_eps).to(
-            latents.device, latents.dtype
-        )
+        mean, std = vae.bn_mean_std(latents.device, latents.dtype)
         latents = _unpatchify_latents(latents * std + mean)
-        image = vae.decode(latents.to(vae.dtype), return_dict=False)[0]
+        image = vae.decode(latents.to(vae.dtype))
         if crop is not None:
             left, top, right, bottom = crop
             image = image[..., top:bottom, left:right]
@@ -985,7 +1004,7 @@ class Flux3Pipeline(BasePipeline):
 @register_pipeline(
     "Flux3DistilledModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein"],
-    defaults={"variant": None},
+    defaults={"variant": None, "vae_mode": DEFAULT_VAE_MODE},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein, step-distilled (text-to-image and reference-image "
     "generation).",
