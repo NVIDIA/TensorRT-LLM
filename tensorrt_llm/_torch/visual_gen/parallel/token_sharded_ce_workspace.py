@@ -16,7 +16,7 @@
 
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from typing import TypeVar, cast
+from typing import NamedTuple, TypeVar, cast
 
 import torch
 import torch.distributed as dist
@@ -35,6 +35,13 @@ def _is_capturing() -> bool:
 
 class CeUnavailableError(RuntimeError):
     """Collective transport recovery refused further use of the CE path."""
+
+
+class _WorkspaceCloseState(NamedTuple):
+    in_flight: bool
+    needs_recovery: bool
+    interrupted_capture: bool
+    last_capture: bool
 
 
 class CeWorkspace:
@@ -66,6 +73,8 @@ class CeWorkspace:
         self._captured = False
         self._capturing = False
         self._needs_recovery = False
+        self._interrupted_capture = False
+        self._closed = False
         self._boundary: AbstractContextManager[None] | None = None
 
     def _covers(self, slot_nbytes: int, slots: int) -> bool:
@@ -160,8 +169,9 @@ class CeWorkspace:
         try:
             boundary.__exit__(None, None, None)
             self._captured |= self._capturing
-        except Exception:
+        except BaseException:
             self._needs_recovery = True
+            self._interrupted_capture = self._capturing
             raise
         finally:
             self._in_flight[slot] = False
@@ -169,11 +179,14 @@ class CeWorkspace:
     def reset(self) -> None:
         """Mark the active boundary interrupted; recover collectively on the next eager use."""
         boundary, self._boundary = self._boundary, None
-        if boundary is not None:
-            error = RuntimeError("Interrupted token-sharded CE boundary")
-            boundary.__exit__(type(error), error, None)
-            self._needs_recovery = True
-        self._in_flight = [False] * self.slots
+        try:
+            if boundary is not None:
+                self._needs_recovery = True
+                self._interrupted_capture = self._capturing
+                error = RuntimeError("Interrupted token-sharded CE boundary")
+                boundary.__exit__(type(error), error, None)
+        finally:
+            self._in_flight = [False] * self.slots
 
     def drain(self) -> None:
         """Finish interrupted work before preparing, reallocating or releasing its storage."""
@@ -185,11 +198,51 @@ class CeWorkspace:
             if not self.ce.ready():
                 raise CeUnavailableError("shared CE transport could not recover the boundary")
             self._needs_recovery = False
+            self._interrupted_capture = False
 
+    @torch.inference_mode(False)
     def close(self) -> None:
-        self.drain()
+        """Collectively close eagerly after all graphs using the workspace are retired.
+
+        An interrupted capture must never have been replayed. Its recorded work needs no
+        recovery for shutdown; eager interruptions still require successful recovery. Every
+        rank agrees before entering either recovery or the pool-release fence.
+        """
+        if self._closed:
+            return
+        if _is_capturing():
+            raise RuntimeError("Close CE eagerly after retiring all CUDA graphs.")
+        local = _WorkspaceCloseState(
+            any(self._in_flight),
+            self._needs_recovery,
+            self._interrupted_capture,
+            self._capturing,
+        )
+        states = [local] * self.world_size
+        dist.all_gather_object(states, local, group=self.pool.group)
+        if any(state.in_flight for state in states):
+            raise RuntimeError(
+                "CE workspace has a boundary in flight; call done() or reset() first."
+            )
+        interrupted = [state for state in states if state.needs_recovery]
+        if interrupted:
+            capture_only = all(state.interrupted_capture for state in interrupted) and all(
+                state.last_capture for state in states
+            )
+            if not capture_only:
+                if len(interrupted) != self.world_size or any(
+                    state.interrupted_capture for state in interrupted
+                ):
+                    raise CeUnavailableError(
+                        "CE workspace shutdown has inconsistent interrupted boundaries; "
+                        "restart the process group."
+                    )
+                self.drain()
         self._drop_views()
         self.ce.close()
+        self._needs_recovery = False
+        self._interrupted_capture = False
+        self._closed = True
 
 
 class CeState:
