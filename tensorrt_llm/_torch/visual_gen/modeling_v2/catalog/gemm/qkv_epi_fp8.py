@@ -15,7 +15,7 @@ RoPE takes one of two forms:
   per (even, odd) pair, whatever its axes;
 * the compact per-axis table (`build_rope_compact` of the per-row cos|sin table, built once
   per request; ``rope_tab``, ``rope_idx``), the fast path for 4-axis RoPE whose 32-pair axis
-  slices repeat across rows (FLUX.3's (t, h, w, l)): a tile reads a few hundred hot entries
+  slices repeat across rows (for example (t, h, w, l) positions): a tile reads a few hundred hot entries
   instead of 128 rows x 512 B. The plain form is converted to it on device.
 
 The Q/K E4M3 scale is ``"static"`` (the epilogue's RMSNorm bound, no amax pass: valid because
@@ -196,8 +196,7 @@ class QkvEpiFp8(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_120})
 
-    # Square projections of 24 heads x 128 (3 planes of 3072, K = 3072) at the M the first
-    # caller (FLUX.3 klein) runs; the shapes are the op's, the counts the target's.
+    # Square projections of 24 heads x 128 (3 planes of 3072, K = 3072).
     CELLS: tuple[Cell, ...] = (
         Cell(why="16384 rows: every 128-row tile full", spec=dict(m=16384)),
         Cell(why="16464 rows: a partial last tile (80 extra rows)", spec=dict(m=16464)),

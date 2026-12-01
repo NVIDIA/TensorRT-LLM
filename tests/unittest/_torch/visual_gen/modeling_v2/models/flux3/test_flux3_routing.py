@@ -3,7 +3,7 @@
 """CPU tests of the FLUX.3 V1/V2 router (``modeling_v2/models/flux3/routing.py``).
 
 The claim, each decline, the ``ImportError`` fallback, V1 when the opt-in is unset, the
-``require`` errors, the V2-only attention recipe (finding 3) and the registry hook. The
+``require`` errors, the V2-only attention recipe and the registry hook. The
 device and the target import are injected, so nothing here needs a GPU or the target's
 native ops.
 """
@@ -241,7 +241,7 @@ def test_each_decline(monkeypatch, tmp_path, v1, overrides, ckpt, capability, wh
 
 
 def test_auto_with_the_v2_only_recipe_never_builds_v1(monkeypatch, checkpoint, v1) -> None:
-    """Finding 3: FLASHINFER per-tensor FP8 Q/K/V on a declined deployment raises instead of
+    """FLASHINFER per-tensor FP8 Q/K/V on a declined deployment raises instead of
     building a V1 pipeline that cannot run that recipe."""
     monkeypatch.setenv(routing.ENV_VAR, "auto")
     config = _config(**{"parallel.ulysses_size": 2})
@@ -256,7 +256,7 @@ def test_missing_variant_files_decline(monkeypatch, tmp_path, v1) -> None:
 
 
 def test_import_error_falls_back_under_auto(monkeypatch, checkpoint, v1) -> None:
-    """Finding 4: claim checks first, the target import last; its ImportError declines."""
+    """Claim checks first, the target import last; its ImportError declines."""
     calls = []
 
     def broken():
@@ -318,7 +318,7 @@ def test_registry_routes_klein_through_the_router() -> None:
 def test_args_offer_the_v2_only_recipe_only_with_the_opt_in_on_sm120(
     monkeypatch, opt_in, sm, accepted
 ) -> None:
-    """Finding 3, first half: VisualGenArgs accepts FLASHINFER (fp8, fp8, (0, 0, 0)) only with the
+    """VisualGenArgs accepts FLASHINFER (fp8, fp8, (0, 0, 0)) only with the
     opt-in on SM120 and rejects it otherwise (the router's claim decides the rest, see
     test_auto_with_the_v2_only_recipe_never_builds_v1)."""
     from tensorrt_llm.visual_gen import args as vg_args

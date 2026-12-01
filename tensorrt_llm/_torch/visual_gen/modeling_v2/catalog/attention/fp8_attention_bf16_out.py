@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FP8 self-attention of the joint image stream with a BF16 output
-(``torch.ops.vg_catalog.fp8_attention_bf16_out``), the attention of ``image.0``, the one
-FP8-rowwise mode block.
+"""Per-tensor FP8 E4M3 self-attention with a BF16 output
+(``torch.ops.vg_catalog.fp8_attention_bf16_out``), for callers that consume O in BF16.
 
 The fmha_v2 tiled flash kernel of the e4m3 / FP32-accumulator 64x64 tile at head 128 with a
 base-2 softmax, run as 3 groups of 64 Q rows per CTA over one TMA K/V ring
-(``cpp/tensorrt_llm/kernels/flux3/fmha``).
+(``cpp/tensorrt_llm/kernels/visualGen/catalog/fmha``).
 """
 
 from __future__ import annotations
@@ -37,8 +36,8 @@ class Fp8AttentionBf16Out(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
 
     CELLS: tuple[Cell, ...] = (
-        _cell("image.0 at 2048^2 (t2i and i2i): S = 16384, every KV step full", 16384),
-        _cell("image.0 at 1024^2: S = 4096 (22 CTAs per head, the last one 2 groups)", 4096),
+        _cell("S = 16384: every KV step full, several waves of CTAs", 16384),
+        _cell("S = 4096: 22 CTAs per head, the last one 2 row groups", 4096),
     )
 
     note = """

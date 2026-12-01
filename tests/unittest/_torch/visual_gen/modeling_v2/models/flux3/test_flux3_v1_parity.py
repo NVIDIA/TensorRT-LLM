@@ -7,9 +7,9 @@
   denormalize -> unpatchify -> VAE -> crop -> uint8) and the noise draw are bitwise V1's,
   driven through both pipelines' methods with one stand-in VAE.
 * The scheduler: V1's constant-shift Euler scheduler (``flux3_scheduler`` +
-  ``set_flux3_timesteps``) against the alpha-based scheduler the original V2 target used
-  (``Flux3FlowMatchScheduler(alpha)`` of the old FLUX.3 side branch, reproduced below) with
-  the klein checkpoint's ``sampler.alpha = 6.93``.
+  ``set_flux3_timesteps``) against the alpha-shift schedule
+  ``alpha * t / (1 + (alpha - 1) * t)`` over ``linspace(1, 0, N + 1)`` with the klein
+  checkpoint's ``sampler.alpha = 6.93`` (``variants/nvfp4/config.json``).
 """
 
 from types import SimpleNamespace
@@ -119,13 +119,13 @@ def test_noise_and_ids_are_bitwise_v1(size) -> None:
 
 # --- Scheduler ----------------------------------------------------------------------------------
 
-#: The klein checkpoint's variants/nvfp4/config.json sampler.alpha, which the original target's
-#: Flux3FlowMatchScheduler(alpha) read; V1 hard-codes the same value as SCHEDULER_SHIFT.
+#: The klein checkpoint's variants/nvfp4/config.json sampler.alpha; V1 hard-codes the same value
+#: as SCHEDULER_SHIFT.
 KLEIN_ALPHA = 6.93
 
 
-def _old_alpha_sigmas(steps: int, alpha: float) -> torch.Tensor:
-    """flux3_core.scheduler.build_timesteps of the old FLUX.3 side branch (0431df1aa)."""
+def _alpha_shift_sigmas(steps: int, alpha: float) -> torch.Tensor:
+    """Sigmas of the alpha-shift schedule: ``alpha * t / (1 + (alpha - 1) * t)``, t from 1 to 0."""
     t = torch.linspace(1.0, 0.0, steps + 1)
     return alpha * t / (1.0 + (alpha - 1.0) * t)
 
@@ -138,14 +138,14 @@ def test_shift_is_the_klein_alpha() -> None:
 def test_sigmas_match_the_alpha_scheduler(steps) -> None:
     scheduler = v1.flux3_scheduler()
     timesteps = v1.set_flux3_timesteps(scheduler, steps, DEVICE)
-    old = _old_alpha_sigmas(steps, KLEIN_ALPHA)
-    new = scheduler.sigmas.float()
-    assert new.shape == old.shape
+    alpha_shift = _alpha_shift_sigmas(steps, KLEIN_ALPHA)
+    v1_sigmas = scheduler.sigmas.float()
+    assert v1_sigmas.shape == alpha_shift.shape
     # The same shifted linear grid; the two compute it in float32 (torch) vs float64 -> float32
     # (numpy) and differ by at most a few float32 ulps.
-    torch.testing.assert_close(new, old, rtol=0, atol=2e-7)
-    assert new[-1] == 0.0 and new[0] == 1.0
+    torch.testing.assert_close(v1_sigmas, alpha_shift, rtol=0, atol=2e-7)
+    assert v1_sigmas[-1] == 0.0 and v1_sigmas[0] == 1.0
     # Timesteps are sigma * 1000 (V2 divides them by 1000 again, as V1's transformer call does).
-    torch.testing.assert_close(timesteps.float() / 1000, old[:-1], rtol=0, atol=2e-7)
-    # The Euler step deltas the old scheduler applied.
-    torch.testing.assert_close(new.diff(), old.diff(), rtol=0, atol=4e-7)
+    torch.testing.assert_close(timesteps.float() / 1000, alpha_shift[:-1], rtol=0, atol=2e-7)
+    # The Euler step deltas of the alpha-shift schedule.
+    torch.testing.assert_close(v1_sigmas.diff(), alpha_shift.diff(), rtol=0, atol=4e-7)

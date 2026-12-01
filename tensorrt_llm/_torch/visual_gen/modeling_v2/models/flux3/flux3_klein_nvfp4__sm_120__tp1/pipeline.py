@@ -77,7 +77,7 @@ _IMAGE, _IMAGE_COND, _TEXT = "image", "image_cond", "text"
 _ATTENTION_ROWS_MULTIPLE = 16
 #: Default steps of the step-distilled klein flow map.
 _DEFAULT_STEPS = 16
-#: The VAE mode (PR B's fast_vae) this target runs unless pipeline_config.vae_mode says otherwise.
+#: The FLUX 3 VAE mode (fast_vae) this target runs unless pipeline_config.vae_mode says otherwise.
 _VAE_MODE = "fp8"
 #: The pre-quantized transformer this target loads.
 _VARIANT_DIR = os.path.join("variants", "nvfp4")

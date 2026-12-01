@@ -9,8 +9,8 @@ scales) instead of the ``[M, 2I]`` gate_up output. The weight is prepared at loa
 (`nvfp4_weight_layout.prepare_gate_up`): rows paired as [value (up), gate] and permuted within every
 64-row group so each lane of a quad owns 8 consecutive outputs of a scale block.
 
-The block runs it on a side stream concurrently with the attention FMHA: allocate the
-outputs on the current stream before the fork (`allocate_outputs`) and pass them in.
+A caller that runs it on a side stream (for example beside an attention kernel) allocates the
+outputs on the current stream before the fork (`allocate_outputs`) and passes them in.
 """
 
 from __future__ import annotations
@@ -54,8 +54,8 @@ class GateUpSwigluNvfp4(OpWrapper):
     """``nvfp4(up * silu(gate), out_scale)`` of ``[value | gate] = alpha * (act @ weight.T)``
     as ``(fp4 [M, N/4] uint8, swizzled sf uint8)``; the SF buffer covers ``ceil128(M)`` rows.
 
-    ``act_fp4`` ``[M, K/2]`` / ``act_sf`` swizzled: the block's shared NVFP4 activation (or
-    its first M rows); ``weight`` ``[N, K/2]`` / ``weight_scale`` swizzled: gate_up from
+    ``act_fp4`` ``[M, K/2]`` / ``act_sf`` swizzled: the NVFP4 activation (or its first
+    M rows); ``weight`` ``[N, K/2]`` / ``weight_scale`` swizzled: gate_up from
     `nvfp4_weight_layout.prepare_gate_up`; ``alpha`` fp32 ``[1]``: ``input_gs * weight_gs``;
     ``out_scale`` fp32 ``[1]``: down_proj's activation global scale (its inverse input
     scale); ``out`` / ``out_sf``: optional buffers from `allocate_outputs` (written in place,
@@ -64,19 +64,17 @@ class GateUpSwigluNvfp4(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_120})
 
-    # gate_up 18432 x 3072 at the served M (single block 27 runs it on the first 16384 rows).
+    # gate_up 18432 x 3072 (MLP 9216 of hidden 3072).
     CELLS: tuple[Cell, ...] = (
-        Cell(
-            why="2048^2 mode blocks and the last single block's 16384 kept rows", spec=dict(m=16384)
-        ),
-        Cell(why="2048^2 t2i single blocks", spec=dict(m=16464)),
-        Cell(why="2048^2 i2i single blocks", spec=dict(m=32848)),
-        Cell(why="1024^2 mode blocks", spec=dict(m=4096)),
-        Cell(why="1024^2 t2i single blocks, a partial last 128-row tile", spec=dict(m=4176)),
+        Cell(why="M = 16384: every 128-row tile full", spec=dict(m=16384)),
+        Cell(why="M = 16464: a partial last tile", spec=dict(m=16464)),
+        Cell(why="M = 32848: more tiles than one wave", spec=dict(m=32848)),
+        Cell(why="M = 4096: fewer tiles than SMs", spec=dict(m=4096)),
+        Cell(why="M = 4176: small M with a partial last tile", spec=dict(m=4176)),
     )
 
     note = """
-    Metadata consumed: none. Every NVFP4 block; on its own stream beside the FMHA.
+    Metadata consumed: none.
 
     Preconditions: weight and scales from `nvfp4_weight_layout.prepare_gate_up` (an unprepared weight
     is silently a different SwiGLU pairing); N a multiple of 128 with N / 32 a multiple of
