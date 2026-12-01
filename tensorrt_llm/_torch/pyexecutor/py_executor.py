@@ -1801,12 +1801,11 @@ class PyExecutor:
             should_store_blocks=self.enable_disagg_partial_reuse_store)
 
         # Wire the transfer manager into the V2 scheduler's deadlock detector.
-        llm_scheduler = get_llm_scheduler(self.scheduler)
-        if hasattr(llm_scheduler, "set_async_transfer_manager"):
-            llm_scheduler.set_async_transfer_manager(
+        if hasattr(self.scheduler, "set_async_transfer_manager"):
+            self.scheduler.set_async_transfer_manager(
                 self.async_transfer_manager)
-        if hasattr(llm_scheduler, "set_retiring_gen_receives_probe"):
-            llm_scheduler.set_retiring_gen_receives_probe(
+        if hasattr(self.scheduler, "set_retiring_gen_receives_probe"):
+            self.scheduler.set_retiring_gen_receives_probe(
                 self._has_scheduler_transfer_holds)
 
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
@@ -1816,12 +1815,12 @@ class PyExecutor:
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
-        demote = bool(getattr(llm_scheduler, "ctx_demote_uncached_tokens", 0))
+        demote = bool(getattr(self.scheduler, "ctx_demote_uncached_tokens", 0))
         publish = getattr(router, "set_publish_uncached_estimate", None)
         if publish is not None:
             publish(demote)
         if (demote and not (self.enable_attention_dp and publish is not None)
-                and not getattr(llm_scheduler, "_ctx_demote_probe", False)):
+                and not getattr(self.scheduler, "_ctx_demote_probe", False)):
             logger.warning_once(
                 "Context demotion has no uncached prefill estimates. Use an "
                 "attention-DP conversation or work-aware router, or a non-ADP "
@@ -2202,7 +2201,7 @@ class PyExecutor:
                 and not is_gen_only_no_context_benchmark()):
             # The scheduler skips the KV allocation of generation-init requests
             # the window would defer (DisaggTransferCoordinator.admit).
-            llm_scheduler.set_disagg_transfer_admission_controller(
+            self.scheduler.set_disagg_transfer_admission_controller(
                 self._disagg_transfer_admission_controller)
         self.is_benchmark_disagg = (self.benchmark_req_queues_size > 0
                                     and self.kv_cache_transceiver is not None)
@@ -5584,8 +5583,7 @@ class PyExecutor:
         self._num_skipped_forward_ctx_chunks = 0
         self._num_dropped_ctx_chunks = 0
         self._num_reverted_ctx_tokens = 0
-        take_holds = getattr(get_llm_scheduler(self.scheduler),
-                             "take_decision_counters", None)
+        take_holds = getattr(self.scheduler, "take_decision_counters", None)
         if take_holds is not None:
             (ifb.num_gen_init_cap_holds, ifb.num_gen_init_transfer_budget_holds,
              ifb.num_ctx_decoder_hold_passes,
@@ -13433,6 +13431,7 @@ class PyExecutor:
         """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
+        assert self.scheduler is not None
         if self.kv_cache_manager is not None:
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)
@@ -13451,8 +13450,7 @@ class PyExecutor:
                 for req in held_requests
             }
             if self._is_kv_manager_v2:
-                get_llm_scheduler(
-                    self.scheduler).set_transfer_held_requests(held_requests)
+                self.scheduler.set_transfer_held_requests(held_requests)
         scheduling_requests = [
             request for request in self.active_requests
             if request.py_request_id not in excluded_model_ids
@@ -13499,9 +13497,11 @@ class PyExecutor:
                 prefill_sync.after_schedule()
             if batcher_entered and batcher is not None:
                 batcher.after_schedule()
-        # Fail requests that lost KV pages or cannot fit under GUARANTEED_NO_EVICT.
-        for request, error_msg in get_llm_scheduler(
-                self.scheduler).take_lost_kv_requests():
+        # Requests the scheduler fails alone: those whose KV pages a failed remote cache level took with it, unable
+        # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
+        # error, so neither is charged to the error budget. A wrapping scheduler (e.g. MultimodalScheduler) forwards
+        # them from the scheduler it wraps.
+        for request, error_msg in self.scheduler.take_lost_kv_requests():
             self._handle_errors(error_msg,
                                 requests=[request],
                                 charge_budget=False)
