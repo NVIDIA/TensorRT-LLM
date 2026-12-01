@@ -630,9 +630,16 @@ def test_shell_compiles_only_eligible_prefill(
         set_per_request_prefill_cuda_graph_flag(previous_flag)
 
 
+@pytest.mark.parametrize(
+    ("rows", "expected_chunk_rows"),
+    [(33, [11, 11, 11]), (35, [12, 12, 11])],
+    ids=("equal-33", "unequal-35"),
+)
 def test_compiled_prefill_routed_chunks(
     monkeypatch: pytest.MonkeyPatch,
     make_cpu_model: Callable[..., torch.nn.Module],
+    rows: int,
+    expected_chunk_rows: list[int],
 ) -> None:
     core = make_cpu_model(
         sm103_tp4, fused_projection=True, max_num_tokens=64, moe_max_num_tokens=16
@@ -666,12 +673,17 @@ def test_compiled_prefill_routed_chunks(
     with torch_compiling(True):
         for offset in (0, 7):
             hidden = (
-                torch.arange(33, dtype=torch.bfloat16)[:, None].expand(-1, core.hidden).contiguous()
+                torch.arange(rows, dtype=torch.bfloat16)[:, None]
+                .expand(-1, core.hidden)
+                .contiguous()
                 + offset
             )
             chunk_rows.clear()
             torch.testing.assert_close(compiled(hidden), hidden * 2 + hidden[:, :1])
-            assert chunk_rows == [11, 11, 11]
+            assert chunk_rows == expected_chunk_rows
+            assert sum(chunk_rows) == rows
+            if rows == 35:
+                assert len(set(chunk_rows)) > 1
     assert len(recorder.graphs) == 1
     assert recorder.ops(recorder.graphs[0]).count(_ROUTED_EXPERTS) == 1
 
