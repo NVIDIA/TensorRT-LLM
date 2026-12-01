@@ -195,7 +195,7 @@ def test_dwdp_page_pool_reads_held_pages_and_lists_failed_releases_apart(monkeyp
     assert entry.basis is Basis.PHYSICAL_BACKING
 
     monkeypatch.setattr(page_pool, "_unreleased_bytes", 3 * MB)
-    from tensorrt_llm._torch.memory.monitor.providers.misc import DwdpUnreleasedPagesProvider
+    from tensorrt_llm._torch.memory.monitor.providers import DwdpUnreleasedPagesProvider
 
     (failed,) = DwdpUnreleasedPagesProvider().collect()
     assert failed.size_bytes == 3 * MB and failed.counts_toward_total is False, (
@@ -224,6 +224,7 @@ def test_dwdp_local_weight_shards_are_weights():
     assert [e.owner for e in providers.collect_all(sources, device_index=0)] == [
         "DWDP dense shards"
     ]
+    assert [e.size_bytes for e in providers.collect_all(sources, device_index=1)] == [55 * MB]
     assert entries["DWDP expert shards"].size_bytes == 96 * MB
     assert entries["DWDP dense shards"].size_bytes == 32 * MB
     for entry in entries.values():
@@ -342,13 +343,24 @@ def test_registrations_belong_to_their_executor():
                 reg.register_component(DwdpPagePoolProvider, second_pool, 0)
             return token
 
+        class _DeepEpWrapper:
+            def __init__(self, nvl, rdma):
+                self.buffer = types.SimpleNamespace(num_nvl_bytes=nvl, num_rdma_bytes=rdma)
+
         with reg.building_executor(first), ThreadPoolExecutor(1) as workers:
             second = workers.submit(build_second).result()
             reg.register_provider(_Kv(21))
             assert kv_sizes() == [21]
             reg.register_component(DwdpPagePoolProvider, first_pool, 0)
+            deep_ep_wrapper = _DeepEpWrapper(4 * MB, 2 * MB)
+            reg.register_component(reg.DeepEpProvider, deep_ep_wrapper, 0)
         (pages,) = [p for p in reg.default_providers() if isinstance(p, DwdpPagePoolProvider)]
         assert pages.members() == [first_pool]
+        (deep_ep,) = [p for p in reg.default_providers() if isinstance(p, reg.DeepEpProvider)]
+        assert [e.size_bytes for e in reg.collect_all([deep_ep], device_index=0)] == [6 * MB]
+        assert reg.collect_all([deep_ep], device_index=1) == []
+        del deep_ep_wrapper
+        assert not deep_ep.available() and deep_ep.collect() == []
 
         pools.mark_released(["kv_cache"])
         reg.end_executor(second)

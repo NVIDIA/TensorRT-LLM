@@ -53,10 +53,12 @@ from .mnnvl import MnnvlProvider
 from .native import NativeMemoryProvider
 
 __all__ = [
+    "ComponentProvider",
     "DeepEpProvider",
-    "DwdpExpertWeightsProvider",
     "DwdpDenseWeightsProvider",
+    "DwdpExpertWeightsProvider",
     "DwdpPagePoolProvider",
+    "DwdpUnreleasedPagesProvider",
     "ExecutorToken",
     "IpcMemoryProvider",
     "McastAllReduceProvider",
@@ -68,9 +70,10 @@ __all__ = [
     "NcclWindowProvider",
     "SymmMemProvider",
     "begin_executor",
+    "building_executor",
     "clear_registered_providers",
-    "current_executor",
     "collect_all",
+    "current_executor",
     "default_providers",
     "end_executor",
     "executor_monitored",
@@ -205,14 +208,19 @@ def begin_executor() -> ExecutorToken:
 
 def current_executor() -> ExecutorToken | None:
     """The token of the executor being built, if any."""
-    return _building.get() or _current_executor
+    building = _building.get()
+    if building is not None:
+        return building
+    with _registry_lock:
+        return _current_executor
 
 
 def executor_monitored(token: ExecutorToken | None = None) -> bool:
     """Whether the monitor follows ``token``'s executor (default: the one being built)."""
-    if token is None:
-        token = current_executor()
-    return token is not None and token is _monitored
+    with _registry_lock:
+        if token is None:
+            token = current_executor()
+        return token is not None and token is _monitored
 
 
 def unmonitored_executor_current() -> bool:
@@ -223,13 +231,15 @@ def unmonitored_executor_current() -> bool:
     when no executor was begun, so code run outside an executor is
     monitored as before.
     """
-    current = current_executor()
-    return current is not None and current is not _monitored
+    with _registry_lock:
+        current = current_executor()
+        return current is not None and current is not _monitored
 
 
 def monitor_held() -> bool:
     """Whether a monitored executor is alive in this process."""
-    return _monitored is not None
+    with _registry_lock:
+        return _monitored is not None
 
 
 def end_executor(token: ExecutorToken) -> None:
@@ -245,15 +255,15 @@ def end_executor(token: ExecutorToken) -> None:
     # Imported here: both modules build on this package.
     from .. import tagging, triggers
 
-    if _current_executor is token:
-        _current_executor = None
-    if token is not _monitored:
-        return
+    with _registry_lock:
+        if _current_executor is token:
+            _current_executor = None
+        if token is not _monitored:
+            return
+        _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
+        _monitored = None
     triggers.release_oom_reporter(owner=token)
     tagging.forget_startup_of(token)
-    with _registry_lock:
-        _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
-    _monitored = None
     pools.forget_released_tags()
 
 
@@ -298,15 +308,16 @@ def clear_registered_providers() -> None:
     global _current_executor, _monitored
     with _registry_lock:
         _registered.clear()
-    _current_executor = None
-    _monitored = None
+        _current_executor = None
+        _monitored = None
 
 
 def default_providers() -> list[MonitorProvider]:
     """Providers that can find their host object without cooperation.
 
-    Includes anything handed to :func:`register_provider`, which is how
-    components that cannot be found from here get in.
+    Includes anything handed to :func:`register_provider` or
+    :func:`register_component`, which is how components that cannot be found
+    from here get in.
     """
     with _registry_lock:
         registered = [provider for _, provider in _registered]
@@ -316,7 +327,6 @@ def default_providers() -> list[MonitorProvider]:
         IpcMemoryProvider(),
         NcclWindowProvider(),
         NativeMemoryProvider(),
-        DeepEpProvider(),
         DwdpUnreleasedPagesProvider(),
         MemoryCountersProvider(),
         *registered,

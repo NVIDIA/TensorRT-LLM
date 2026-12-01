@@ -40,6 +40,7 @@ Timeline visualization (two slots, MoE layers L3, L4, L5, L6):
 from __future__ import annotations
 
 import logging
+import sys
 import traceback
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -762,9 +763,14 @@ class DWDPWeightManager:
             self._batched_copy_plans.clear()
             # Gather plans hold raw pointers into the VA just unmapped.
             self._gather_plans.clear()
-            from tensorrt_llm._torch.memory.monitor import providers
-
-            providers.unregister_providers_of(self)
+            if sys is not None:
+                monitor_providers = sys.modules.get("tensorrt_llm._torch.memory.monitor.providers")
+                if monitor_providers is not None:
+                    try:
+                        monitor_providers.unregister_providers_of(self)
+                    except Exception as exc:  # diagnostics must never break teardown
+                        if logger is not None:
+                            logger.debug(f"[DWDPWeightManager] monitor unregister failed: {exc!r}")
             self._released = True
 
     def __del__(self) -> None:

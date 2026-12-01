@@ -126,7 +126,6 @@ def test_slot_count_survives_release():
 
 def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch, pool, unreleased):
     from tensorrt_llm._torch.memory.monitor import providers
-    from tensorrt_llm._torch.memory.monitor.providers.misc import DwdpUnreleasedPagesProvider
     from tensorrt_llm._torch.memory.monitor.schema import Basis
 
     provider = next(
@@ -138,6 +137,6 @@ def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch,
     _fail_every(monkeypatch, 1)
     pool.release()
     assert provider.collect() == []
-    (failed,) = DwdpUnreleasedPagesProvider().collect()
+    (failed,) = providers.DwdpUnreleasedPagesProvider().collect()
     assert failed.size_bytes == unreleased() > 0
     assert failed.counts_toward_total is False

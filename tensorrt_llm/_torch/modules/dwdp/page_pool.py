@@ -36,6 +36,7 @@ whole reservation.
 
 from __future__ import annotations
 
+import sys
 from typing import List, Tuple
 
 from tensorrt_llm.logger import logger
@@ -398,9 +399,14 @@ class PagePool:
                 f"[PagePool] {self._num_release_failures} page handle(s) failed to "
                 "release; that memory may still be resident"
             )
-        from tensorrt_llm._torch.memory.monitor import providers
-
-        providers.unregister_providers_of(self)
+        if sys is not None:
+            monitor_providers = sys.modules.get("tensorrt_llm._torch.memory.monitor.providers")
+            if monitor_providers is not None:
+                try:
+                    monitor_providers.unregister_providers_of(self)
+                except Exception as exc:  # diagnostics must never break teardown
+                    if logger is not None:
+                        logger.debug(f"[PagePool] monitor unregister failed: {exc!r}")
         logger.debug("[PagePool] Released all page handles")
 
     def __del__(self):

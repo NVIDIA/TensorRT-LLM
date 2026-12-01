@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import enum
 import operator
+import sys
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -676,9 +677,14 @@ class DenseDWDP:
                 store.release()
             except Exception as exc:  # every teardown step runs; the first failure is raised below
                 failures.append(("release the row store", exc))
-        from tensorrt_llm._torch.memory.monitor import providers
-
-        providers.unregister_providers_of(self)
+        if sys is not None:
+            monitor_providers = sys.modules.get("tensorrt_llm._torch.memory.monitor.providers")
+            if monitor_providers is not None:
+                try:
+                    monitor_providers.unregister_providers_of(self)
+                except Exception as exc:  # diagnostics must never break teardown
+                    if logger is not None:
+                        logger.debug(f"{LOG_PREFIX} monitor unregister failed: {exc!r}")
         if failures:
             for step, exc in failures[1:]:
                 logger.error(f"{LOG_PREFIX} release: {step} also failed: {exc!r}")

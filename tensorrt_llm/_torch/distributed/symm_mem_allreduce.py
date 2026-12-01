@@ -136,7 +136,11 @@ class SymmetricMemoryAllReduce(nn.Module):
             )
             from tensorrt_llm._torch.memory.monitor import providers
 
-            providers.register_component(providers.SymmMemProvider, self.buffer, mapping.tp_rank)
+            providers.register_component(
+                providers.SymmMemProvider,
+                self.buffer,
+                device.index if device.index is not None else mapping.tp_rank,
+            )
 
             # Pass group name string
             group_name_str = str(self.group.group_name)

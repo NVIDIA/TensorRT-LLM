@@ -79,10 +79,15 @@ class VariableLengthBuffer:
                 num_nvl_bytes = max(num_nvl_bytes, self.buffer.num_nvl_bytes)
                 num_rdma_bytes = max(num_rdma_bytes, self.buffer.num_rdma_bytes)
             del self.buffer  # Destruct before Construct
+            self.buffer = None
             self.buffer = Buffer(None,
                                  num_nvl_bytes,
                                  num_rdma_bytes,
                                  comm=self.comm)
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(providers.DeepEpProvider, self,
+                                         torch.cuda.current_device())
 
     def dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
                  topk_idx: torch.Tensor, topk_weights: torch.Tensor,
@@ -156,6 +161,7 @@ class VariableLengthLowLatencyBuffer:
             # NOTES: for best performance, the QP number **must** be equal to the number of the local experts
             assert num_experts % world_size == 0
             del self.buffer  # Destruct before Construct
+            self.buffer = None
             self.buffer = Buffer(None,
                                  0,
                                  num_rdma_bytes,
@@ -165,6 +171,10 @@ class VariableLengthLowLatencyBuffer:
                                  allow_nvlink_for_low_latency_mode,
                                  comm=self.comm)
             self.num_experts = num_experts
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(providers.DeepEpProvider, self,
+                                         torch.cuda.current_device())
 
     def low_latency_dispatch(self, hidden_states: torch.Tensor,
                              topk_idx: torch.Tensor,

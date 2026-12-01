@@ -2366,6 +2366,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
             self._buf = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(
+                providers.SymmMemProvider,
+                self._buf,
+                device.index if device.index is not None else torch.cuda.current_device(),
+            )
             # Zero the symmetric buffer once at construction so peers
             # read deterministic 0 in the TMA OOB-fill region (the
             # padded per-row tail). Without this, peers see whatever

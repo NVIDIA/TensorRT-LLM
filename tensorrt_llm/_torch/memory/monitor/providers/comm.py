@@ -42,7 +42,7 @@ __all__ = ["IpcMemoryProvider", "McastAllReduceProvider", "NcclWindowProvider", 
 
 
 class SymmMemProvider(ComponentProvider[torch.Tensor]):
-    """Requested bytes of live symmetric all-reduce buffers, deduplicated by address."""
+    """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address."""
 
     name = "comm.symm_mem"
     category = Category.COMM_SYMM_MEM
@@ -60,7 +60,7 @@ class SymmMemProvider(ComponentProvider[torch.Tensor]):
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.REQUESTED,
-                owner="SymmetricMemoryAllReduce",
+                owner="SymmetricMemory",
                 note=f"{len(buffers)} buffer(s); requested size, allocator rounds up",
             )
         ]

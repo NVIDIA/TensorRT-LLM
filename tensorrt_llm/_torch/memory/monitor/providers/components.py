@@ -48,7 +48,8 @@ class ComponentProvider(Generic[T], ABC):
             return list(self._members.values())
 
     def available(self) -> bool:
-        return bool(self._members)
+        with self._lock:
+            return bool(self._members)
 
     @abstractmethod
     def collect(self) -> list[Entry]: ...

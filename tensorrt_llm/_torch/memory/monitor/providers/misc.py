@@ -41,44 +41,33 @@ __all__ = [
 ]
 
 
-class DeepEpProvider:
-    """DeepEP NVL/RDMA buffers.
+class _DeepEpBufferWrapper(Protocol):
+    buffer: object
+
+
+class DeepEpProvider(ComponentProvider[_DeepEpBufferWrapper]):
+    """DeepEP NVL/RDMA buffers registered by live buffer wrappers.
 
     Basis is :attr:`Basis.REQUESTED`: ``num_nvl_bytes``/``num_rdma_bytes`` are
     the sizes DeepEP asked for, not the NVSHMEM heap actually reserved, so a
     small positive residual against NVML is expected rather than a bug.
-
-    Only the module-level default ``buffer_pool`` is visible; callers may
-    construct their own pool, and nothing in the tree currently does.
     """
 
     name = "deep_ep"
     category = Category.COMM_DEEPEP
 
-    def available(self) -> bool:
-        # Imported on use: it pulls in the MoE communication stack, which a
-        # process without DeepEP never loads.
-        from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import deep_ep_installed
-
-        return bool(deep_ep_installed)
-
     def collect(self) -> list[Entry]:
-        if not self.available():
-            return []
-        from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import buffer_pool
-
         total = 0
-        for pool in (buffer_pool.buffers, buffer_pool.low_latency_buffers):
-            for ref in list(pool.values()):
-                wrapper = ref()  # values are weakrefs
-                if wrapper is None:
-                    continue
-                buffer = getattr(wrapper, "buffer", None)
-                if buffer is None:
-                    continue
-                total += int(buffer.num_nvl_bytes)
-                total += int(buffer.num_rdma_bytes)
-
+        has_buffer = False
+        for wrapper in self.members():
+            buffer = getattr(wrapper, "buffer", None)
+            if buffer is None:
+                continue
+            has_buffer = True
+            total += int(buffer.num_nvl_bytes)
+            total += int(buffer.num_rdma_bytes)
+        if not has_buffer:
+            return []
         return [
             Entry(
                 category=Category.COMM_DEEPEP,
