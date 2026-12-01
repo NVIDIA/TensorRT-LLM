@@ -218,6 +218,7 @@ l0_b200:
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b200.
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
   # KDA runtime state-pool coverage.
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
   # GPU KDA disagg transfer + peer-validation (cpu_only cases skipped by the
@@ -811,21 +812,3 @@ l0_b200:
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_routing_round_trip
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_public_activation_ids
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=False]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_dummy_load_format
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=False-fp8kv=False-overlap_scheduler=True]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=nvfp4-kv_cache_reuse=True-fp8kv=False-overlap_scheduler=True]
-  - unittest/_torch/attention/sparse/dsa
-  - unittest/_torch/attention/sparse/deepseek_v4 --ignore=unittest/_torch/attention/sparse/deepseek_v4/test_prims_ts_sparse_mla_fmha.py
-  - unittest/disaggregated/test_deepseek_v4_kv_transfer.py
-  - unittest/_torch/modeling/test_modeling_deepseekv41.py
-  - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
-  - unittest/_torch/modeling/test_deepseek_v41_ced.py
-  - unittest/_torch/modeling/test_deepseek_v41_encoder_replay.py
-  - unittest/_torch/speculative/test_dspark_draft_step.py
-  - unittest/_torch/speculative/test_dspark_tp1_argmax.py
-  - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
-  - unittest/_torch/moe/test_dsv4_route_quant.py
-  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
-  - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
