@@ -39,11 +39,13 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
     Qwen3VisionModelBase,
     Qwen3VLInputProcessorBase,
     Qwen3VLModel,
+    Qwen3VLModelBase,
     _triton_pos_embed_interpolate,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.model_loader import _validate_encoder_attention_backend_support
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs.multimodal import (
@@ -524,9 +526,17 @@ def test_qwen3vl_breakable_inputs_text_clears_stale_visual_features(num_levels):
         )
 
 
-def _cpu_mrope_model(monkeypatch, owner, *, disable_fuse_rope=False):
+QwenVLBase = modeling_qwen2vl.Qwen2VLModelBase | Qwen3VLModelBase
+
+
+def _cpu_mrope_model(
+    monkeypatch: pytest.MonkeyPatch, owner: type[QwenVLBase], *, disable_fuse_rope: bool = False
+) -> QwenVLBase:
     from transformers import Qwen2_5_VLConfig
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+
+    from tensorrt_llm._torch.attention.backends.interface import RopeParams
+    from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
 
     if owner is modeling_qwen2vl.Qwen2VLModelBase:
         hf = Qwen2_5_VLConfig(architectures=["Qwen2_5_VLForConditionalGeneration"])
@@ -538,13 +548,20 @@ def _cpu_mrope_model(monkeypatch, owner, *, disable_fuse_rope=False):
     config = ModelConfig(pretrained_config=hf, max_num_tokens=8)
 
     # Exercise the real wrapper and engine setup with small, deterministic CPU weights.
-    def language_model(config):
+    def language_model(config: ModelConfig) -> torch.nn.Embedding:
         llm = torch.nn.Embedding.from_pretrained(torch.ones(1, 2))
         llm.config = config.pretrained_config
         llm.infer_max_seq_len = lambda: 32
         return llm
 
-    for factory in ("zeros", "empty"):
+    def init_mrope_embedding(model: QwenVLBase, config: ModelConfig) -> None:
+        model.rotary_emb = MRotaryEmbedding(
+            RopeParams(dim=6, max_positions=config.max_num_tokens),
+            head_dim=6,
+            mrope_section=[1, 1, 1],
+        )
+
+    for factory in ("zeros", "empty", "tensor"):
         original = getattr(torch, factory)
         monkeypatch.setattr(
             torch, factory, lambda *args, op=original, **kw: op(*args, **(kw | {"device": "cpu"}))
@@ -552,17 +569,13 @@ def _cpu_mrope_model(monkeypatch, owner, *, disable_fuse_rope=False):
     module = modeling_qwen2vl if owner is modeling_qwen2vl.Qwen2VLModelBase else modeling_qwen3vl
     monkeypatch.setattr(module, "_is_mm_disagg", lambda: True)
     monkeypatch.setattr(module.AutoModelForCausalLM, "from_config", language_model)
-    monkeypatch.setattr(
-        owner,
-        "init_mrope_embedding",
-        lambda self, c: setattr(
-            self, "rotary_emb", SimpleNamespace(rotary_cos_sin=torch.zeros(1, 2))
-        ),
-    )
+    monkeypatch.setattr(owner, "init_mrope_embedding", init_mrope_embedding)
     return owner(config, disable_fuse_rope=disable_fuse_rope)
 
 
-def _mrope_engine_on_cpu(monkeypatch, owner, overlap):
+def _mrope_engine_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, owner: type[QwenVLBase], overlap: bool
+) -> ModelEngine:
     from tensorrt_llm._torch.pyexecutor import model_engine
     from tensorrt_llm.llmapi.llm_args import (
         GenPreemptionConfig,
@@ -596,30 +609,49 @@ def _mrope_engine_on_cpu(monkeypatch, owner, overlap):
     "owner", [modeling_qwen2vl.Qwen2VLModelBase, modeling_qwen3vl.Qwen3VLModelBase]
 )
 @pytest.mark.parametrize("overlap,seats", [(False, 11), (True, 19)])
-def test_mrope_cache_covers_resident_and_dummy_slots(monkeypatch, owner, overlap, seats):
+def test_mrope_cache_covers_resident_and_dummy_slots(
+    monkeypatch: pytest.MonkeyPatch, owner: type[QwenVLBase], overlap: bool, seats: int
+) -> None:
     engine = _mrope_engine_on_cpu(monkeypatch, owner, overlap)
-    cache = engine.model.mrope_position_deltas_cache
-    cache.index_fill_(0, torch.arange(seats), 7)
-    assert cache.shape == (engine.max_num_seq_slots + 1,) == (seats + 1,)
-    assert cache[seats].item() == 0
+    cache = engine.mrope_deltas
+    assert cache is not None and cache.shape == (engine.max_num_seq_slots + 1,) == (seats + 1,)
+    assert isinstance(engine.model, owner)
+    param = MultimodalParams(
+        multimodal_data={
+            "mrope_config": {"mrope_position_deltas": torch.tensor([-7], dtype=torch.int32)}
+        }
+    )
+    config = engine.model.prepare_mrope_config(
+        [param],
+        2,
+        torch.zeros(3, 1, 2, dtype=torch.int32),
+        mrope_delta_write_seq_slots=torch.tensor([seats - 1]),
+        mrope_delta_read_seq_slots=torch.tensor([seats - 1, seats]),
+    )
+    assert config["mrope_position_deltas"].tolist() == [[-7], [0]]
+    assert cache[-2:].tolist() == [-7, 0]
 
 
 @pytest.mark.cpu_only
-def test_standalone_mrope_cache_follows_model_device(monkeypatch):
-    owner = modeling_qwen3vl.Qwen3VLModelBase
-    model = _cpu_mrope_model(monkeypatch, owner)
-    cache = model.mrope_position_deltas_cache
-    assert cache is model.mrope_position_deltas_cache
-    assert cache.shape == (model.model_config.max_num_tokens + 1,)
-    assert cache.device.type == "cpu"
-    model.to_empty(device="meta")
-    assert model.mrope_position_deltas_cache.device.type == "meta"
-    unfused = _cpu_mrope_model(monkeypatch, owner, disable_fuse_rope=True)
-    assert not hasattr(unfused, "mrope_position_deltas_cache")
+def test_standalone_mrope_model_borrows_its_delta_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import bind_mrope_delta_cache
+
+    model = _cpu_mrope_model(monkeypatch, Qwen3VLModelBase)
+    assert model._mrope_deltas is None
+    positions = torch.tensor([[[0, 1]], [[0, 2]], [[0, 3]]], dtype=torch.int32)
+    config = model.prepare_mrope_config([], 0, positions)
+    cos, sin = model.rotary_emb.get_cos_sin(positions)
+    torch.testing.assert_close(
+        config["mrope_rotary_cos_sin"], torch.stack((cos, sin), dim=-1).view(1, -1), rtol=0, atol=0
+    )
+    cache = bind_mrope_delta_cache(model, 2)
+    assert cache is not None and model._mrope_deltas is cache
+    unfused = _cpu_mrope_model(monkeypatch, Qwen3VLModelBase, disable_fuse_rope=True)
+    assert bind_mrope_delta_cache(unfused, 2) is None
 
 
 @pytest.mark.cpu_only
-def test_mrope_engine_seat_count_preserves_weight_manifest(monkeypatch):
+def test_mrope_engine_seat_count_preserves_weight_manifest(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.weight_sharing.weight_manifest import (
         build_weight_manifest,
         compare_weight_manifests,
@@ -628,11 +660,12 @@ def test_mrope_engine_seat_count_preserves_weight_manifest(monkeypatch):
     owner = modeling_qwen3vl.Qwen3VLModelBase
     first, second = (_mrope_engine_on_cpu(monkeypatch, owner, overlap) for overlap in (False, True))
     assert first.max_num_seq_slots != second.max_num_seq_slots
-    first.model.mrope_position_deltas_cache[0] = 7
+    assert first.mrope_deltas is not None
+    first.mrope_deltas[0] = 7
     baseline = build_weight_manifest(first.model)
     actual = build_weight_manifest(second.model)
     assert "llm.weight" in baseline.entries_by_fqn()
-    assert "mrope_position_deltas_cache" not in baseline.entries_by_fqn()
+    assert "_mrope_deltas" not in baseline.entries_by_fqn()
     diff = compare_weight_manifests(baseline, actual)
     assert diff.is_empty, diff.describe("first", "second")
 

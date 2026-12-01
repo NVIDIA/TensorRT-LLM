@@ -60,6 +60,7 @@ from .engine.model_setup import (
 )
 from .engine.multimodal import (
     MultimodalItemScheduler,
+    bind_mrope_delta_cache,
     check_layer_registries_in_language_model,
     is_multimodal,
     keeps_text_prefill_body,
@@ -317,6 +318,7 @@ class ModelEngine:
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 
     def _init_seq_slots(self) -> None:
+        """Size the resident sequence pool and bind its M-RoPE deltas before compilation."""
         from ._util import (
             compute_max_num_sequences,
             resolved_kv_cache_manager_is_v2,
@@ -344,20 +346,7 @@ class ModelEngine:
             enable_overlap_headroom=self.enable_overlap_headroom,
             gen_preemption_headroom=self.gen_preemption_headroom,
         )
-        # The final entry is the zero delta for padding and text-only requests.
-        cache_name = "mrope_position_deltas_cache"
-        for owner in (self.model, getattr(self.model, "draft_model", None)):
-            if owner is None:
-                continue
-            workspace = getattr(owner, "mrope_rotary_cos_sin_workspace", None)
-            if workspace is None:
-                workspace = getattr(owner, cache_name, None)
-            if isinstance(workspace, torch.Tensor):
-                # A supplied model may have registered the cache as a buffer.
-                if cache_name in getattr(owner, "_buffers", {}):
-                    delattr(owner, cache_name)
-                cache = workspace.new_zeros(self.max_num_seq_slots + 1, dtype=torch.int32)
-                setattr(owner, cache_name, cache)
+        self.mrope_deltas = bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
 
     def _init_from_model(self) -> None:
         """Copy the loaded model's facts onto the engine, rewriting the requested
@@ -660,6 +649,7 @@ class ModelEngine:
             iter_states=self.iter_states,
             metrics=self._metrics,
             mm_item_scheduler=self._mm_item_scheduler,
+            mrope_deltas=self.mrope_deltas,
             **runner_kwargs,
         )
 
@@ -1074,6 +1064,7 @@ class ModelEngine:
         if self.model is not None:
             release_localized_moe_weights(self.model)
         self.model = None
+        self.mrope_deltas = None
         self.input_processor = None
         release_gc()
         self._cleanup_done = True

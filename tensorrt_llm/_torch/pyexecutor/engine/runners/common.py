@@ -285,11 +285,3 @@ def make_scheduled_inputs(
         enable_spec_decode=enable_spec_decode,
         runtime_draft_len=runtime_draft_len,
     )
-
-
-def resolve_mrope_position_deltas_cache(model: torch.nn.Module | None) -> torch.Tensor | None:
-    """The MRoPE delta cache held by the target or its draft model, if present."""
-    cache = getattr(model, "mrope_position_deltas_cache", None)
-    if cache is None:
-        cache = getattr(getattr(model, "draft_model", None), "mrope_position_deltas_cache", None)
-    return cache

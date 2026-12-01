@@ -5497,6 +5497,8 @@ def should_enable_overlap_headroom(mapping: Mapping,
     only refill the seats the previous iteration did not use, and runs at
     roughly half its batch.
 
+    Every pool indexed by ``py_seq_slot`` must cover the real slots returned by
+    ``compute_max_num_sequences`` when overlap headroom is enabled.
     Hybrid recurrent state pools can hold the active batch and its paused GEN
     residents, but have no reserve for an additional retiring batch.
     """
