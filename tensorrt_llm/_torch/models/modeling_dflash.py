@@ -2069,23 +2069,22 @@ class DFlashForCausalLM(nn.Module):
             [B * block_size, hidden_size]
         """
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
+        kv_scales = self._kv_cache_scales
+        if kv_scales is not None and self.dflash_attention_backend != "TRTLLM":
+            raise RuntimeError("FP8 draft KV cache requires the TRTLLM attention backend")
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
                 raise RuntimeError(
                     f"DFlash {self.dflash_attention_backend} requires a paged "
                     "context cache and page table."
                 )
-            if any(cache.dtype != noise_embedding.dtype for cache in ctx_kv_cache):
+            cache_dtype = noise_embedding.dtype if kv_scales is None else torch.float8_e4m3fn
+            if any(cache.dtype != cache_dtype for cache in ctx_kv_cache):
                 raise ValueError(
-                    "DFlash paged KV cache must use the draft activation dtype; "
-                    "quantized context-cache writes are not supported."
+                    f"DFlash paged KV cache must use {cache_dtype} on every layer "
+                    f"(FP8 scales {'configured' if kv_scales is not None else 'unset'})."
                 )
-            trtllm_gen_ops = self._dflash_trtllm_gen_ops
-            fa4_fwd = self._dflash_fa4_fwd
-            paged_append = self._dflash_paged_append
-        elif self.dflash_attention_backend == "VANILLA":
-            flash_attention = self._dflash_flash_attention
-        else:
+        elif self.dflash_attention_backend != "VANILLA":
             raise ValueError(
                 "DFlash attention backend must be VANILLA, TRTLLM or FA4, got "
                 f"{self.dflash_attention_backend!r}."
@@ -2127,19 +2126,8 @@ class DFlashForCausalLM(nn.Module):
         cache_seqlens_i32 = num_ctx_per_req[:B].to(torch.int32)
         cache_batch_idx_i32 = ctx_cache_batch_idx.to(torch.int32)
         seq_lens_after = cache_seqlens_i32 + block_size
-        # Per-layer scales of an FP8 context cache (TRTLLM only); None: activation dtype.
-        kv_scales = self._kv_cache_scales
-        if kv_scales is not None and (
-            self.dflash_attention_backend != "TRTLLM"
-            or ctx_kv_cache is None
-            or ctx_kv_cache[0].dtype != torch.float8_e4m3fn
-        ):
-            raise RuntimeError(
-                "the drafter's KV cache is configured as FP8, but the context cache it was "
-                f"handed is {None if ctx_kv_cache is None else ctx_kv_cache[0].dtype} on "
-                f"backend {self.dflash_attention_backend}"
-            )
-
+        paged = None
+        fp8_append = None
         if is_paged:
             max_batch_size = ctx_page_table.size(0)
             if self.dflash_attention_backend == "TRTLLM":
@@ -2169,6 +2157,7 @@ class DFlashForCausalLM(nn.Module):
                 device=hidden_states.device,
             )
             kv_last_page_len = ((seq_lens_after - 1) % page_size) + 1
+            paged = (block_tables, page_size, kv_indices, kv_indptr, kv_last_page_len)
             batch_indices = self._dflash_batch_indices
             append_batch_indices = batch_indices[:B].reshape(-1)
             append_positions = (
@@ -2186,6 +2175,7 @@ class DFlashForCausalLM(nn.Module):
                     .reshape(-1)
                 )
                 append_slots = append_positions.long() % page_size
+                fp8_append = (append_pages, append_slots)
         else:  # VANILLA
             # Slot and column that each block K/V row occupies
             self._prepare_dflash_index_buffers(
@@ -2305,6 +2295,9 @@ class DFlashForCausalLM(nn.Module):
             # Per-layer view into the pooled ctx cache.
             causal, window_size = self._resolve_block_attention(layer_idx)
             if self.dflash_attention_backend == "TRTLLM":
+                assert paged is not None
+                block_tables, page_size, kv_indices, kv_indptr, kv_last_page_len = paged
+                trtllm_gen_ops = self._dflash_trtllm_gen_ops
                 layer_cache = ctx_kv_cache[layer_idx]
                 kv_scale = None if kv_scales is None else kv_scales[layer_idx]
                 if kv_scale is None:
@@ -2326,6 +2319,8 @@ class DFlashForCausalLM(nn.Module):
                 else:
                     # FP8 pool: the block's K/V are quantized with the layer's scale and
                     # stored at the same pages and slots the paged append would use.
+                    assert fp8_append is not None
+                    append_pages, append_slots = fp8_append
                     dflash_store_fp8_kv(
                         layer_cache,
                         append_pages,
@@ -2363,7 +2358,7 @@ class DFlashForCausalLM(nn.Module):
                         layer_cache,
                         block_tables,
                         seq_lens_after,
-                        pages_per_slot * page_size,
+                        block_tables.size(1) * page_size,
                         causal,
                         window_size,
                         self._dflash_trtllm_gen_workspace,
@@ -2377,14 +2372,16 @@ class DFlashForCausalLM(nn.Module):
                         layer_cache,
                         block_tables,
                         seq_lens_after,
-                        pages_per_slot * page_size,
+                        block_tables.size(1) * page_size,
                         self._dflash_trtllm_gen_workspace,
                         self._dflash_trtllm_gen_counters,
                         out_flat,
                     )
             elif self.dflash_attention_backend == "FA4":
+                assert paged is not None
+                block_tables, page_size, kv_indices, kv_indptr, kv_last_page_len = paged
                 layer_cache = ctx_kv_cache[layer_idx]
-                paged_append(
+                self._dflash_paged_append(
                     append_key=k_noise_bshd.reshape(
                         -1, num_kv_heads_per_rank, head_dim
                     ).contiguous(),
@@ -2406,7 +2403,7 @@ class DFlashForCausalLM(nn.Module):
                 window_left, window_right = window_size
                 # pack_gqa=None lets FA4 enable packing itself whenever
                 # q_heads > kv_heads, including on windowed layers.
-                out, *_ = fa4_fwd(
+                out, *_ = self._dflash_fa4_fwd(
                     Q_bshd,
                     k_pages,
                     v_pages,
@@ -2450,7 +2447,7 @@ class DFlashForCausalLM(nn.Module):
                     )
                 else:
                     q_in = Q_bshd
-                out = flash_attention(
+                out = self._dflash_flash_attention(
                     q=q_in,
                     k_cache=layer_k_cache,
                     v_cache=layer_v_cache,

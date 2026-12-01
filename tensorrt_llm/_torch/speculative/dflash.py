@@ -3132,13 +3132,14 @@ class DFlashWorker(SpecWorkerBase):
             i for i, rid in enumerate(generation_ids) if rid not in self._private_tail_requests
         ]
         batches = []
+        managed_inputs = None
         if managed:
             managed_indices = torch.tensor(managed, dtype=torch.long, device=self._ctx_len.device)
             managed_inputs = self.prepare_1st_drafter_inputs(**kwargs, gen_indices=managed_indices)
             batches.append((managed_indices, managed_inputs))
         with self._use_private_tail():
             private_inputs = self.prepare_1st_drafter_inputs(**kwargs, gen_indices=private_indices)
-        if not managed:
+        if managed_inputs is None:
             return [(None, private_inputs)], private_inputs
         batches.append((private_indices, private_inputs))
 
