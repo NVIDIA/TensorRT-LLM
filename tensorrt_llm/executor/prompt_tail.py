@@ -47,7 +47,7 @@ def request_trim_blocker(request, tail: int) -> Optional[str]:
     if params.remote_tail_start is not None:
         return "a remote-tail request"
     if (
-        params.multimodal_positions is not None
+        params.multimodal_positions
         or params.multimodal_embedding_handles is not None
         or params.multimodal_hashes is not None
     ):

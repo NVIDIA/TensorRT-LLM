@@ -653,7 +653,7 @@ _UUID_HASH_SNAPSHOT = {
 }
 
 
-def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> None:
+def test_failed_first_prompt_does_not_disable_multimodal_hashing() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None
         reject = True
@@ -663,7 +663,7 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
             if self.reject:
                 raise ValueError("prompt too long")
             if self.concurrent_probe:
-                # A concurrent first-time probe succeeds while this fallback runs.
+                # A concurrent first-time probe succeeds while this request runs.
                 self.multimodal_hashing_supported = True
             return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
 
@@ -671,7 +671,7 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
     wrapped = create_input_processor_with_hash(processor)
     inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
     two_uuids = {**inputs, "multi_modal_uuids": {"image": ["a", "b"]}}
-    # A request both paths reject says nothing about hashing support.
+    # A request the processor rejects says nothing about hashing support.
     with pytest.raises(ValueError, match="prompt too long"):
         wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is None
@@ -679,12 +679,13 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
     _, extra = wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is True
     assert extra["multimodal_input"].multimodal_hashes
-    # Two UUIDs for one image fail the hashing path only.
+    # Two UUIDs for one image fail hashing only. That request runs without an
+    # identity, and a single prompt does not latch hashing off.
     processor.multimodal_hashing_supported = None
-    wrapped(two_uuids, None)
-    assert processor.multimodal_hashing_supported is False
+    _, extra = wrapped(two_uuids, None)
+    assert "multimodal_input" not in extra
+    assert processor.multimodal_hashing_supported is None
     # A concurrent probe's success stands.
-    processor.multimodal_hashing_supported = None
     processor.concurrent_probe = True
     wrapped(two_uuids, None)
     assert processor.multimodal_hashing_supported is True

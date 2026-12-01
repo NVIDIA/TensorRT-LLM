@@ -290,6 +290,12 @@ curl http://localhost:8000/v1/completions \
     }' -w "\n"
 ```
 
+#### Multimodal context-to-generation handoff
+
+Use `context_first` for requests that need the context worker's mRoPE state or multimodal cache identity. The router forwards the expanded prompt, the position IDs and delta for mRoPE models, and the item hashes and spans used for KV reuse. With `internal_request_auth_key` configured, the router signs the handoff and the generation worker verifies it. Upgrade the router and generation workers together before enabling the new context producer.
+
+LLM API callers can pass the context output's `disaggregated_params` with the expanded token IDs to generation. Set `request_type="generation_only"`. When calling `LLM.preprocess()` separately, supply the same parameters there. A text-only context can report empty item spans, so a literal placeholder in text keeps its ordinary token interpretation. A token-only request from an older context worker can lack this distinction.
+
 #### Responses API
 
 The disaggregated server also serves `/v1/responses`, with both `context_first` and `generation_first` scheduling, and `/v1/models`, which it answers from a context worker. A streamed response carries the generation worker's events unchanged. Unlike a single `trtllm-serve` instance, the disaggregated server keeps no response history:
