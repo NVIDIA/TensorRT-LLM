@@ -174,13 +174,14 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 #                         # SM107 generation-phase kernel only, ("decode", optional FC1 lead >= 0)
 #    work_id_mode,        # "grid_stride" | "atomic_counter"
 #    token_back_mode,     # "epi_warps" | "standalone_warps" | "reuse_dispatch_warps"
+#                         # | "hybrid_warps" (combine_dedup only)
 #    use_bulk_fc2_store,  # bool (epi -> peer UBLK; non-epi -> local TMA)
 #    fc2_tma_stages,      # optional staged-bulk depth
-#    flag_batch,          # int >= 1 (standalone_warps requires == 1)
+#    flag_batch,          # int >= 1 (standalone_warps without dedup requires == 1)
 #    epi_flag_batch,      # (int, int) fc1/fc2 done-counter publish batch
 #    token_back_ready_granularity,  # "expert" | "token_tile"
 #    combine_dedup,       # bool: one reduced FC2 row per destination rank
-#                         # (SM107 generic kernel only; never a gen-phase bucket)
+#                         # (generic kernels only; never an SM107 gen-phase bucket)
 #    epilogue_warpgroups) # 1 | 2: epilogue warpgroups sharing each accumulator tile
 #                         # (2: SM107 generic kernel, epi_warps bulk FC2, no dedup)
 #
@@ -815,8 +816,10 @@ _SM107_GENPHASE_SHORTLIST: Tuple[Tuple, ...] = (
         1,
     ),
 )
-# get_valid_tactics drops a member the op refuses for the key: the two dedup members until SM100 / SM103
-# have combine dedup, and a phase hint of 3 where the shape needs at least 4 (e.g. 896 experts, top-16).
+# The last two members dedup the combine: _megamoe_shortlist_for_key offers them only to the keys of
+# _blackwell_combine_dedup_allowed. get_valid_tactics drops a member the op refuses for the key: a
+# dedup member under the fused shared expert, and a phase hint of 3 where the shape needs at least 4
+# (e.g. 896 experts, top-16).
 _BLACKWELL_SHORTLIST: Tuple[Tuple, ...] = (
     (
         [256, 256, 256],
@@ -1233,11 +1236,45 @@ _SM103_SHAPE_TACTICS: dict[Tuple, Tuple[Tuple, Tuple[Tuple[int, int], ...]]] = {
     for experts in (384 // world_size, 384 // world_size + 1)
 }
 
+# SM100 DeepSeek-V4.1-Flash at EP4 (96 experts per rank, with and without explicit SwiGLU alpha / beta)
+# at a 32768 cap (SM100 has no fixed rung above 4096, so that capacity is the cap): combine dedup with
+# the standalone token-back warps, which measured faster than the rule on GB200 (one 4-GPU node, two
+# rounds): 0.5% on balanced full batches, 9.9% on power-law expert loads. A runner whose kernel refuses
+# dedup (the fused FP8 shared expert) runs it without dedup and with the epilogue warps
+# (_megamoe_without_combine_dedup). The other measured SM100 DSv4 EP4 entries were not faster.
+_SM100_DSV41_FLASH_EP4_COMBINE_DEDUP_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 3),
+    "atomic_counter",
+    "standalone_warps",
+    True,
+    1,
+    4,
+    (1, 2),
+    _DEFAULT_TOKEN_BACK_READY_GRANULARITY,
+    True,
+    1,
+)
+_SM100_SHAPE_TACTICS: dict[Tuple, Tuple[Tuple, Tuple[Tuple[int, int], ...]]] = {
+    # The SM107 DSv4.1-Flash key with SM100 in place of SM107.
+    _megamoe_shape_key((100,) + _sm107_dsv41_flash_problem_key(4, 0, swiglu)[1:]): (
+        _SM100_DSV41_FLASH_EP4_COMBINE_DEDUP_TACTIC,
+        ((32768, 32768),),
+    )
+    for swiglu in (None, (1.0, 0.0))
+}
+
 
 def _megamoe_shape_row_tactic(problem_key: Tuple) -> Optional[Tuple]:
-    """Exception row of ``problem_key``'s shape at its tokens per rank (SM107 prefill or SM103), or
-    None."""
-    tables = {107: _SM107_PREFILL_SHAPE_TACTICS, 103: _SM103_SHAPE_TACTICS}
+    """Exception row of ``problem_key``'s shape at its tokens per rank (SM107 prefill, SM103 or
+    SM100), or None."""
+    tables = {
+        107: _SM107_PREFILL_SHAPE_TACTICS,
+        103: _SM103_SHAPE_TACTICS,
+        100: _SM100_SHAPE_TACTICS,
+    }
     row = tables.get(problem_key[0], {}).get(_megamoe_shape_key(problem_key))
     if row is None or not _tokens_per_rank_in(row[1], problem_key[7]):
         return None
@@ -1262,6 +1299,23 @@ def _sm107_combine_dedup_allowed(problem_key: Tuple) -> bool:
         return True
     spans = _SM107_COMBINE_DEDUP_WIDE_EP_SHAPES.get(_megamoe_shape_key(problem_key))
     return spans is not None and _tokens_per_rank_in(spans, problem_key[7])
+
+
+def _blackwell_combine_dedup_allowed(problem_key: Tuple) -> bool:
+    """Whether the SM100 / SM103 shortlist offers its combine-dedup members to ``problem_key``. The
+    default dedups there only at an _SM100_SHAPE_TACTICS row, whose shapes meet this rule; the
+    members need top-k weights at FC1, the BF16 combine and no in-kernel FC2 reduce, and keep the
+    SM107 rule's limits: no helper experts and at most _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE ranks,
+    since dedup holds world_size combine rows per token and a tuned key sizes its shared workspace
+    for every member."""
+    return (
+        problem_key[0] in (100, 103)
+        and problem_key[9]
+        and not problem_key[13]
+        and problem_key[14] == "bf16"
+        and problem_key[17] == 0
+        and problem_key[1] <= _MEGAMOE_COMBINE_DEDUP_MAX_WORLD_SIZE
+    )
 
 
 def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
@@ -1352,7 +1406,9 @@ def _megamoe_shortlist_for_key(problem_key: Tuple) -> Tuple[Tuple, ...]:
     """Heuristic-v2 autotune shortlist of a BF16-combine runner key, excluding its default."""
     sm_version = problem_key[0]
     if sm_version in (100, 103):
-        return _BLACKWELL_SHORTLIST
+        if _blackwell_combine_dedup_allowed(problem_key):
+            return _BLACKWELL_SHORTLIST
+        return tuple(t for t in _BLACKWELL_SHORTLIST if not _unpack_tactic(t)[11])
     if sm_version != 107:
         return ()
     if _sm107_tactic_bucket(problem_key[7]) is not None:
@@ -1419,6 +1475,27 @@ def _default_megamoe_tactic_for_key(problem_key: Tuple, *, num_tokens: int) -> T
     )
 
 
+def _megamoe_without_combine_dedup(tactic: Tuple) -> Tuple:
+    """``tactic`` without combine dedup, keeping its tile and schedule: in its own token-back mode
+    where that mode runs without dedup, else with the epilogue warps (hybrid_warps, and
+    standalone_warps batching token-in flags, exist only with dedup). A runner whose kernel refuses
+    dedup (the fused FP8 shared expert) runs this form of a dedup default."""
+    tactic = _unpack_tactic(tactic)
+    mode = tactic[5]
+    if mode == "hybrid_warps" or (mode == "standalone_warps" and tactic[8] != 1):
+        mode = "epi_warps"
+    return (*tactic[:5], mode, *tactic[6:11], False, tactic[12])
+
+
+def _megamoe_default_combine_dedup(problem_key: Tuple) -> bool:
+    """Whether the default tactic of ``problem_key`` dedups the combine: the SM107 prefill rule, or
+    a shape row whose tactic dedups (_SM100_SHAPE_TACTICS)."""
+    if _sm107_combine_dedup_allowed(problem_key):
+        return True
+    row = _megamoe_shape_row_tactic(problem_key)
+    return row is not None and _unpack_tactic(row)[11]
+
+
 def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
     """Return the heuristic tactic followed by shape-safe fallbacks."""
     tactic = _unpack_tactic(tactic)
@@ -1437,7 +1514,7 @@ def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
         candidates.append((*tactic[:12], 1))
     if tactic[11]:
         # A dedup default the kernel refuses keeps its tile and schedule without dedup.
-        candidates.append((*tactic[:11], False, tactic[12]))
+        candidates.append(_megamoe_without_combine_dedup(tactic))
     nonbulk_tactic = _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
     if nonbulk_tactic not in candidates:
         candidates.append(nonbulk_tactic)
@@ -1567,11 +1644,11 @@ def _megamoe_offered_tactics(
 
 def _megamoe_launch_variant_keys(problem_key: Tuple, *, tuning: bool = False) -> Tuple[Tuple, ...]:
     """Runner keys one workspace serves: the helper-free key and, where helper experts may change
-    the tactics, the key of a load-balanced launch. Without tuning that is where combine dedup
-    needs a helper-free launch; a tuned load-balanced launch tunes its own list (token_tile READY
-    candidates, atomic-counter work ids on SM100 / SM103, the rule's default where a shape row is
-    helper-free only), so a tuned key always serves both."""
-    if problem_key[17] == 0 and (tuning or _sm107_combine_dedup_allowed(problem_key)):
+    the tactics, the key of a load-balanced launch. Without tuning that is where the default dedups
+    the combine, which needs a helper-free launch; a tuned load-balanced launch tunes its own list
+    (token_tile READY candidates, atomic-counter work ids on SM100 / SM103, the rule's default where a
+    shape row is helper-free only), so a tuned key always serves both."""
+    if problem_key[17] == 0 and (tuning or _megamoe_default_combine_dedup(problem_key)):
         return (problem_key, problem_key[:17] + (1,))
     return (problem_key,)
 
@@ -1797,13 +1874,14 @@ def _construct_megamoe_kernel(
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
     genphase = bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
     if common.get("combine_dedup", False):
-        # TensorRT-LLM enables dedup on the SM107 generic kernel only. ImplDesc drops undeclared
-        # keys, so the generation-phase kernel, which lacks the option, would build without it.
-        if sm_version != 107 or genphase:
-            raise ValueError("combine_dedup applies to the SM107 generic MegaMoE kernel only.")
+        # The generic kernels declare the option; ImplDesc drops undeclared keys, so the SM107
+        # generation-phase kernel, which lacks it, would build without it.
+        if sm_version not in (100, 103, 107) or genphase:
+            raise ValueError("combine_dedup applies to the generic MegaMoE kernels only.")
         impl_values["combine_dedup"] = True
     if common.get("epilogue_warpgroups", 1) == 2:
-        # Same as combine_dedup: the gen-phase and Blackwell kernels would drop the option.
+        # Only the SM107 generic kernel declares it: the gen-phase and Blackwell kernels would drop
+        # the option.
         if (
             sm_version != 107
             or genphase
@@ -2125,10 +2203,15 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
     if schedule_mode in {"phase_interleave", "decode"} and work_id_mode != "atomic_counter":
         raise ValueError(f"{schedule_mode} requires work_id_mode='atomic_counter'.")
 
-    if token_back_mode not in {"epi_warps", "standalone_warps", "reuse_dispatch_warps"}:
+    if token_back_mode not in {
+        "epi_warps",
+        "standalone_warps",
+        "reuse_dispatch_warps",
+        "hybrid_warps",
+    }:
         raise ValueError(
             f"token_back_mode must be one of 'epi_warps' / 'standalone_warps' / "
-            f"'reuse_dispatch_warps', got {token_back_mode!r}."
+            f"'reuse_dispatch_warps' / 'hybrid_warps', got {token_back_mode!r}."
         )
 
     if not isinstance(use_bulk_fc2_store, bool):
@@ -2158,9 +2241,15 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
             f"flag_batch must be an int in [1, {_FLAG_BATCH_MAX}] (kernel "
             f"TokenInPullTokenBackPush hard limit), got {flag_batch!r}."
         )
-    if token_back_mode == "standalone_warps" and flag_batch != 1:  # nosec B105
+    # The combine-dedup token comm batches the token-in flags in every token-back mode.
+    if (
+        token_back_mode == "standalone_warps"  # nosec B105 -- mode name, not a credential
+        and flag_batch != 1
+        and combine_dedup is not True
+    ):
         raise ValueError(
-            f"token_back_mode='standalone_warps' requires flag_batch == 1, got {flag_batch}."
+            f"token_back_mode='standalone_warps' requires flag_batch == 1 without combine_dedup, "
+            f"got {flag_batch}."
         )
 
     if (not isinstance(epi_flag_batch, (tuple, list))) or len(epi_flag_batch) != 2:
@@ -2196,6 +2285,7 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         if work_id_mode != "atomic_counter":
             unmet.append(f"work_id_mode={work_id_mode!r} (need 'atomic_counter')")
         if token_back_mode not in ("standalone_warps", "reuse_dispatch_warps"):
+            # hybrid_warps (dedup only) is excluded through combine_dedup's 'expert' granularity.
             unmet.append(
                 f"token_back_mode={token_back_mode!r} "
                 f"(need 'standalone_warps' or 'reuse_dispatch_warps')"
@@ -2211,15 +2301,19 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
 
     if not isinstance(combine_dedup, bool):
         raise ValueError(f"combine_dedup must be bool, got {combine_dedup!r}.")
+    if token_back_mode == "hybrid_warps" and not combine_dedup:  # nosec B105 -- mode, not a credential
+        raise ValueError("token_back_mode='hybrid_warps' exists only with combine_dedup=True.")
     if combine_dedup:
         # Tactic-local half of the kernel's combine_dedup guard; the problem-level
-        # half (top-k at FC1, BF16 combine, world size <= 32) raises at construction.
+        # half (top-k at FC1, BF16 combine, world size <= 32, no fused shared expert)
+        # raises at construction.
         unmet = []
-        if sm_version != 107:
-            unmet.append(f"SM{sm_version} (need the SM107 generic kernel)")
+        if sm_version not in (100, 103, 107):
+            unmet.append(f"SM{sm_version} (need an SM100, SM103 or SM107 generic kernel)")
         if token_back_mode == "epi_warps":  # nosec B105 -- token-back mode name, not a credential
             unmet.append(
-                "token_back_mode='epi_warps' (need 'standalone_warps' or 'reuse_dispatch_warps')"
+                "token_back_mode='epi_warps' (need 'standalone_warps', 'reuse_dispatch_warps' "
+                "or 'hybrid_warps')"
             )
         if not use_bulk_fc2_store:
             unmet.append("use_bulk_fc2_store=False (need True, FC2 staged in SMEM)")
@@ -3572,7 +3666,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         shortlist=bool(tactic_autotune),
                     )
                 offered_lists.append(offered)
-            probe = build_once(offered_lists[0][0])
+            # This query builds no fused FP8 shared expert (SM100 / SM103), under which the kernel
+            # refuses combine dedup and a dedup default runs without it, so the workspace also fits
+            # that form.
+            default = offered_lists[0][0]
+            if default[11] and sm_version in (100, 103):
+                offered_lists.append((_megamoe_without_combine_dedup(default),))
+            probe = build_once(default)
         # The probe MUST build the SAME kernel that runs (same combine_format):
         # otherwise the provider carves an undersized shared region and the
         # combine staging writes OOB (single-rank IMA; EP>1 looks like a hang).
