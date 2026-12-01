@@ -1320,6 +1320,143 @@ def test_non_vswa_trtllm_decode_graph_refresh(
         manager.shutdown()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(),
+                    reason="CUDA is required for asynchronous FlashInfer plans")
+@pytest.mark.parametrize("pending_copy", [False, True],
+                         ids=["completed-copy", "queued-copy"])
+@torch.inference_mode()
+def test_helix_window_replan_preserves_queued_schedule(
+        pending_copy: bool) -> None:
+    """Keep a real primed wrapper's schedule alive across lazy window plans."""
+    page_size, head_dim, num_heads = 32, 128, 4
+    local_histories = [4096, 32]
+    positions = [8192, 64]
+    mapping = Mapping(world_size=2,
+                      cp_size=2,
+                      rank=0,
+                      cp_config={"cp_type": CpType.HELIX})
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=32768, enable_block_reuse=False),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        tokens_per_block=page_size,
+        max_seq_len=16384,
+        max_batch_size=2,
+        mapping=mapping,
+        dtype=tensorrt_llm.bindings.DataType.BF16)
+    try:
+        assert manager.add_dummy_requests(
+            [0, 1], [position + 1 for position in positions],
+            is_gen=True) is not None
+        page_ids = manager.get_batch_cache_indices([0, 1])
+        assert set(page_ids[0]).isdisjoint(page_ids[1])
+        cache = manager.get_buffers(0, kv_layout="HND")
+        assert cache is not None
+        cache.zero_()
+        for request_id, pages in enumerate(page_ids):
+            for page_offset, page_id in enumerate(pages):
+                history_value = (
+                    1 if page_offset *
+                    page_size < 2048 else 9) if request_id == 0 else 3
+                cache[page_id, 1].fill_(history_value)
+        attention = FlashInferAttention(layer_idx=0,
+                                        num_heads=num_heads,
+                                        num_kv_heads=1,
+                                        head_dim=head_dim,
+                                        flashinfer_backend="fa2")
+        query = torch.zeros((2, num_heads * head_dim),
+                            dtype=torch.bfloat16,
+                            device="cuda")
+        key = torch.zeros((2, head_dim), dtype=torch.bfloat16, device="cuda")
+        value = torch.full_like(key, 7)
+        forward_args = AttentionForwardArgs(attention_window_size=16384)
+
+        def create_metadata() -> FlashInferAttentionMetadata:
+            return FlashInferAttentionMetadata(
+                seq_lens=torch.ones(2, dtype=torch.int32),
+                num_contexts=0,
+                request_ids=[0, 1],
+                max_num_requests=2,
+                max_num_tokens=2,
+                kv_cache_manager=manager,
+                kv_cache_params=KVCacheParams(
+                    use_cache=True, num_cached_tokens_per_seq=local_histories),
+                mapping=mapping).create_cuda_graph_metadata(2)
+
+        def prepare(metadata: FlashInferAttentionMetadata,
+                    request_ids: list[int]) -> None:
+            metadata.request_ids = request_ids
+            assert metadata.kv_cache_params is not None
+            metadata.kv_cache_params.num_cached_tokens_per_seq = [
+                local_histories[request_id] for request_id in request_ids
+            ]
+            metadata.update_helix_param(
+                [positions[request_id] for request_id in request_ids],
+                [False, False])
+            for row, request_id in enumerate(request_ids):
+                value[row].fill_(7 if request_id == 0 else 11)
+            metadata.prepare()
+
+        with model_extra_attrs({}):
+            warmup = create_metadata()
+            for request_ids in ([0, 1], [1, 0]):
+                prepare(warmup, request_ids)
+                attention.forward(query,
+                                  key,
+                                  value,
+                                  warmup,
+                                  forward_args=forward_args)
+                torch.cuda.synchronize()
+            assert len(warmup._plan_params_to_wrappers) == 1
+            window_wrapper = next(iter(
+                warmup._plan_params_to_wrappers.values())).helix_window_wrapper
+            assert window_wrapper is not None
+            del warmup
+            metadata = create_metadata()
+            prepare(metadata, [0, 1])
+            torch.cuda.synchronize()
+            gate = torch.cuda.Event()
+            if pending_copy:
+                torch.cuda._sleep(1_000_000_000)
+            gate.record()
+            with mock.patch.object(flashinfer,
+                                   "BatchPrefillWithPagedKVCacheWrapper",
+                                   return_value=window_wrapper):
+                first = attention.forward(query,
+                                          key,
+                                          value,
+                                          metadata,
+                                          forward_args=forward_args)
+            if pending_copy:
+                assert not gate.query(), "Native plan must still be queued"
+            else:
+                torch.cuda.synchronize()
+            prepare(metadata, [1, 0])
+            second = attention.forward(query,
+                                       key,
+                                       value,
+                                       metadata,
+                                       forward_args=forward_args)
+            torch.cuda.synchronize()
+            assert len(metadata._plan_params_to_wrappers) == 1
+            assert next(iter(metadata._plan_params_to_wrappers.values())
+                        ).helix_window_wrapper is window_wrapper
+            expected = [(2048 + 2048 * 9 + 7) / 4097, (32 * 3 + 11) / 33]
+            for output, reference in ((first, expected), (second,
+                                                          expected[::-1])):
+                torch.testing.assert_close(
+                    output.float(),
+                    torch.tensor(reference,
+                                 device="cuda")[:, None].expand_as(output),
+                    atol=1e-2,
+                    rtol=1e-2)
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
+
+
 @pytest.mark.cpu_only
 def test_flashinfer_rejects_swa_scratch_before_buffer_allocation() -> None:
     manager = object.__new__(KVCacheManagerV2)

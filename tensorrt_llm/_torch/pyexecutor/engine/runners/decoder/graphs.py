@@ -1120,7 +1120,16 @@ class DecoderCudaGraphs:
                         with self._dummy_requests.release_batch_context(
                             warmup_request, resource_manager
                         ) as batch:
-                            if not self._agreement.agree_capture_batch(batch, label, bs, draft_len):
+                            short_seq_len_mode = None
+                            if short_long_seq_len_threshold is not None and batch is not None:
+                                short_seq_len_mode = self.cuda_graph_runner._get_seq_len_mode(batch)
+                            if not self._agreement.agree_capture_batch(
+                                batch,
+                                label,
+                                bs,
+                                draft_len,
+                                short_seq_len_mode=short_seq_len_mode,
+                            ):
                                 continue
                             if verify_bucket is not None:
                                 self._set_warmup_ragged_windows(batch, verify_bucket, draft_len)

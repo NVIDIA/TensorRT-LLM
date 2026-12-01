@@ -403,6 +403,10 @@ and the packed split decision), through `TrtllmAttention`.
 Sparse metadata subtypes consume only `SparseMetadataParams`, not
 backend-owned `SparseParams`.
 
+Distributed generation warmup agrees on both batch availability and the sparse
+short/long sequence family before capture. A family that rank-local dummy
+capacity makes inconsistent is not captured on any rank.
+
 Runner-created graph metadata can carry `forward_scratch_buffers`. These buffers
 are valid within one forward and shared by one runner's CUDA graphs, not across
 runners or concurrent forwards. Warmup must register enough capacity; capture
@@ -433,6 +437,10 @@ pair-capacity `softmax_stats_tensor`. Without that buffer, the backend may
 compute LSE internally, but `softmax_stats` returns `None`. HELIX
 postprocessing selects the compact format with `softmax_stats_is_lse`
 rather than constructing synthetic max/sum pairs.
+
+HELIX window wrappers fence their preceding plan's asynchronous copies before
+reusing its pinned host schedule. A completed copy only needs an event query;
+other queued attention work does not need to finish before replanning.
 
 Captured TRTLLM-Gen decode plans require metadata-owned, full-capacity block
 tables. If allocation falls back to FlashInfer's per-plan table, warmup can

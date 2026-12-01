@@ -33,7 +33,7 @@ import torch
 from flashinfer.jit.core import check_cuda_arch
 from typing_extensions import Self
 
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import current_cuda_stream, nvtx_range, wait_event
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -320,6 +320,8 @@ class FlashInferWrappers:
     helix_lse: Optional[torch.Tensor] = field(default=None, repr=False)
     helix_window_wrapper: Optional[
         flashinfer.BatchPrefillWithPagedKVCacheWrapper] = None
+    helix_window_plan_event: Optional[torch.cuda.Event] = field(default=None,
+                                                                repr=False)
     # Persistent trtllm-gen decode block tables, built on the host by
     # _build_decode_block_tables().  The device buffer must keep a stable
     # address across steps so graph-captured decode kernels keep reading
@@ -2500,6 +2502,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
     def _plan_helix_window(self, plan_params: PlanParams) -> PlanParams:
         wrappers = self._plan_params_to_wrappers.setdefault(
             plan_params, FlashInferWrappers(is_planned=False))
+        if wrappers.helix_window_plan_event is not None:
+            wait_event(wrappers.helix_window_plan_event)
         if wrappers.helix_window_wrapper is None:
             wrapper_kwargs: Dict[str, Any] = {}
             if self.is_cuda_graph:
@@ -2616,6 +2620,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         )
         copy_to_device(CopySite.FLASHINFER_HELIX_WINDOW_MASK_INDPTR,
                        window_wrapper._mask_indptr_buf, mask_indptr)
+        if wrappers.helix_window_plan_event is None:
+            wrappers.helix_window_plan_event = torch.cuda.Event()
+        wrappers.helix_window_plan_event.record(current_cuda_stream())
         wrappers.is_planned = True
         return plan_params
 

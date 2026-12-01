@@ -6,6 +6,9 @@ import collections
 import contextlib
 import unittest
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -26,11 +29,12 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
     _make_single_token_context_graph_batch,
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 
 
 @pytest.mark.cpu_only
@@ -375,6 +379,113 @@ class SingleTokenContextGraphBatchTestCase(unittest.TestCase):
 
         graphs._force_lora_graph_for_capture = False
         self.assertFalse(graphs.use_lora_cuda_graph(batch))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("capacities", "threshold", "expected_modes"),
+    [
+        pytest.param((64, 128, 192, 256), 128, {True}, id="mixed-families"),
+        pytest.param((256, 256, 256, 256), 128, {False, True}, id="matching-families"),
+        pytest.param((64, None, 192, 256), 128, set(), id="missing-batch"),
+        pytest.param((64, 128, 192, 256), None, {False}, id="single-family"),
+    ],
+)
+def test_generation_capture_agrees_on_sequence_family(
+    capacities: tuple[int | None, ...], threshold: int | None, expected_modes: set[bool]
+) -> None:
+    class GatherGroup:
+        def __init__(self, world_size: int) -> None:
+            self.values = [0] * world_size
+            self.barrier = Barrier(world_size, timeout=30)
+
+        def allgather(self, rank: int, value: int) -> list[int]:
+            self.values[rank] = value
+            self.barrier.wait()
+            result = list(self.values)
+            self.barrier.wait()
+            return result
+
+    group = GatherGroup(len(capacities))
+
+    def capture_rank(rank: int) -> tuple[bool, ...]:
+        mapping = Mapping(
+            world_size=len(capacities),
+            cp_size=len(capacities),
+            rank=rank,
+            cp_config={"cp_type": CpType.HELIX},
+        )
+        cuda_runner = Mock(
+            enabled=True,
+            is_warmup_only=False,
+            short_long_seq_len_threshold=threshold,
+            spec_config=None,
+        )
+        cuda_runner._get_seq_len_mode.side_effect = partial(
+            CUDAGraphRunner._get_seq_len_mode, cuda_runner
+        )
+        cuda_runner._max_total_seq_len.side_effect = partial(
+            CUDAGraphRunner._max_total_seq_len, cuda_runner
+        )
+        cuda_runner._total_seq_lens.side_effect = partial(
+            CUDAGraphRunner._total_seq_lens, cuda_runner
+        )
+        captured_modes = []
+
+        def create_request(
+            resources: ResourceManager,
+            batch_size: int,
+            draft_len: int,
+            max_seq_len: int,
+            **kwargs: object,
+        ) -> ScheduledRequests | None:
+            capacity = capacities[rank]
+            if capacity is None:
+                return None
+            request = _create_request_with_tokens([1] * min(capacity, max_seq_len), rank)
+            batch = ScheduledRequests()
+            batch.generation_requests = [request]
+            return batch
+
+        def forward(batch: ScheduledRequests, *args: object, **kwargs: object) -> None:
+            captured_modes.append(cuda_runner._get_seq_len_mode(batch))
+
+        dummy_requests = Mock()
+        dummy_requests.create_cuda_graph_warmup_request.side_effect = create_request
+        dummy_requests.release_batch_context.side_effect = (
+            lambda request, resources: contextlib.nullcontext(request)
+        )
+        runner = decoder_graphs(
+            decoder_config(
+                max_batch_size=1,
+                max_seq_len=512,
+                cuda_graph_batch_sizes=[1],
+                enable_autotuner=False,
+            ),
+            mapping=mapping,
+            cuda_graph_runner=cuda_runner,
+            dummy_requests=dummy_requests,
+            agreement=WarmupAgreement(
+                Mock(
+                    world_size=len(capacities),
+                    rank=rank,
+                    allgather=partial(group.allgather, rank),
+                ),
+                mapping,
+            ),
+            forward_warmup=forward,
+        )
+        runner._capture_generation_cuda_graphs(Mock())
+        return tuple(captured_modes)
+
+    with (
+        patch.object(torch.cuda, "synchronize"),
+        ThreadPoolExecutor(max_workers=len(capacities)) as workers,
+    ):
+        futures = [workers.submit(capture_rank, rank) for rank in range(len(capacities))]
+        results = [future.result(timeout=60) for future in futures]
+    assert all(result == results[0] for result in results)
+    assert set(results[0]) == expected_modes
 
 
 @pytest.mark.cpu_only
