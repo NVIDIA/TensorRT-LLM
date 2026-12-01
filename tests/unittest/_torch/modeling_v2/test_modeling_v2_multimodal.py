@@ -76,9 +76,9 @@ class _TinyModel(MultimodalModelForCausalLM):
     mm_encoder_specs = {"vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))}
 
 
-def _model(cls=_TinyModel, disable=False, **tower_configs):
+def _model(cls=_TinyModel, disable=False, text_dtype=torch.float32, **tower_configs):
     config = PretrainedConfig(
-        text_config=PretrainedConfig(hidden_size=1, torch_dtype=torch.float32),
+        text_config=PretrainedConfig(hidden_size=1, torch_dtype=text_dtype),
         vision_config=PretrainedConfig(),
         **tower_configs,
     )
@@ -139,6 +139,12 @@ def test_construction_and_checkpoint_ownership(disable, monkeypatch):
     assert weights.keys() == ["model.layers.0.weight"]
     assert weights["model.layers.0.weight"] == 3
     assert weights.mark_consumed("model.layers.0") == 1
+
+
+def test_embedding_dtype_uses_configured_activations() -> None:
+    model = _model(text_dtype=torch.bfloat16)
+    assert model.text_embedding_layer.weight.dtype == torch.float32
+    assert model.embedding_dtype == torch.bfloat16
 
 
 def test_decoder_kv_layer_specs_reach_engine_config(monkeypatch: pytest.MonkeyPatch) -> None:
