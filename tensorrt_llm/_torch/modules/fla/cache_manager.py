@@ -1357,10 +1357,8 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
         gdn_mtp_replay: bool | None = None,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
-        del sparse_attention_config
         kwargs.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False

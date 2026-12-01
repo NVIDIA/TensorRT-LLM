@@ -1545,7 +1545,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         layer_specs: Sequence[KVCacheLayerSpec] | None = None,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
         """See the class docstring.
@@ -1568,10 +1567,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
                 head of latent + RoPE width) and forwards ``pretrained_config``.
             model: Built model, used to resolve KDA speculative options when
                 ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
-            sparse_attention_config: Unused by this manager; consumed before
-                forwarding to the base class.
         """
-        del sparse_attention_config
         if use_replay_state_update:
             raise ValueError("KDA replay and Mamba2 replay are mutually exclusive")
         if model_config is not None:
@@ -1579,10 +1575,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
 
             text_config = unwrap_kimi_text_config(model_config.pretrained_config)
             # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
-            if len(args) > 10:
-                args = (*args[:10], CacheTypeCpp.SELFKONLY, *args[11:])
-            else:
-                kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
             kwargs["num_kv_heads"] = 1
             kwargs["head_dim"] = text_config.kv_lora_rank + text_config.qk_rope_head_dim
             # The manager reads the MLA geometry and the per-layer KV dtype policy from the model

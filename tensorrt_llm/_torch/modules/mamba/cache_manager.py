@@ -617,14 +617,11 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         use_replay_state_update: bool | None = None,
         mamba_ssm_stochastic_rounding: bool | None = None,
         model_config: ModelConfig | None = None,
-        model: torch.nn.Module | None = None,
-        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
-        del model, sparse_attention_config
         if mamba_ssm_stochastic_rounding is None:
             if model_config is not None:
-                ssm_cache_dtype = args[8] if len(args) > 8 else kwargs.get("mamba_ssm_cache_dtype")
+                ssm_cache_dtype = kwargs.get("mamba_ssm_cache_dtype")
                 # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
                 # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
                 # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).

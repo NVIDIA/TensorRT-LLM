@@ -105,7 +105,6 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         use_replay_state_update: bool = False,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
         """Build the hybrid manager with one indexer buffer per sparse layer.
@@ -131,17 +130,11 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
                 not passed explicitly.
             model: Built model, used to resolve KDA speculative options when
                 ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
-            sparse_attention_config: Unused by this manager; consumed before
-                forwarding to the base class.
         """
-        del sparse_attention_config
         if model_config is not None:
             # The sparse MLA layers keep one head of the latent and RoPE widths.
             text_config = unwrap_glm5_next_text_config(model_config.pretrained_config)
-            if len(args) > 10:
-                args = (*args[:10], CacheTypeCpp.SELFKONLY, *args[11:])
-            else:
-                kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
             kwargs["num_kv_heads"] = 1
             kwargs["head_dim"] = int(text_config.kv_lora_rank) + int(
                 getattr(text_config, "qk_rope_head_dim", 0) or 0

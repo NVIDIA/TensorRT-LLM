@@ -1240,7 +1240,7 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
     assert allocate.call_args.kwargs["conv_state_layout"] == "q_k_v"
     # The sparse MLA layers keep one key-only head of the latent width (kv_lora_rank 512, no
     # RoPE part); an indexer row holds three fields of index_head_dim 128.
-    assert allocate.call_args.args[10] == CacheTypeCpp.SELFKONLY
+    assert allocate.call_args.kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert allocate.call_args.kwargs["num_kv_heads"] == 1
     assert allocate.call_args.kwargs["head_dim"] == 512
     assert isinstance(manager, Glm5NextCacheManager)

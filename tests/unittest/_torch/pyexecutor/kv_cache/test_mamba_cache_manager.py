@@ -491,20 +491,18 @@ def _capture_kimi_v2_manager_ctor(
 
 def test_kimi_explicit_v2_manager_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
     manager, args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
-    assert isinstance(args, tuple)
+    assert args == ()
     assert isinstance(kwargs, dict)
-    assert args[:9] == (
-        8,
-        4,
-        4,
-        4,
-        8,
-        2,
-        [True, False, True, False],
-        torch.bfloat16,
-        torch.float32,
-    )
-    assert args[10] == CacheTypeCpp.SELFKONLY
+    assert kwargs["mamba_d_state"] == 8
+    assert kwargs["mamba_d_conv"] == 4
+    assert kwargs["mamba_num_heads"] == 4
+    assert kwargs["mamba_n_groups"] == 4
+    assert kwargs["mamba_head_dim"] == 8
+    assert kwargs["mamba_num_layers"] == 2
+    assert kwargs["mamba_layer_mask"] == [True, False, True, False]
+    assert kwargs["mamba_cache_dtype"] == torch.bfloat16
+    assert kwargs["mamba_ssm_cache_dtype"] == torch.float32
+    assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert kwargs["num_layers"] == 2
     assert kwargs["layer_mask"] == [False, True, False, True]
     assert kwargs["num_kv_heads"] == 1
@@ -975,7 +973,8 @@ def test_kimi_v1_manager_receives_model_identity_for_replay_selection(
     )
     kwargs = captured["kwargs"]
     # The MLA layers keep one key-only head of the latent and RoPE widths (32 + 8).
-    assert captured["args"][10] == CacheTypeCpp.SELFKONLY
+    assert captured["args"] == ()
+    assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert kwargs["num_kv_heads"] == 1
     assert kwargs["head_dim"] == 40
     assert "vocab_size" not in kwargs
