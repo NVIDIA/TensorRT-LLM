@@ -408,16 +408,18 @@ def mode() -> Mode:
     * ``0`` (also ``off``, ``false``, ``no``) -- off: no reports are
       produced on their own.
     * ``oom`` (the default, also when unset) -- a report when the executor's
-      own error handling sees an out-of-memory error: a failed request, a
-      crashed executor loop or a failed wakeup. The PyTorch observer records allocator failures
-      after startup when snapshots are enabled; the report
-      includes component rows for a matching snapshot, without comparison with
-      warmup, which need recording during startup.
+      own error handling sees an out-of-memory error (a failed request, a
+      crashed executor loop, a failed wakeup, or a matching PyTorch allocator
+      failure escaping executor startup). The PyTorch observer captures
+      allocator failures during monitored startup and serving when snapshots
+      are enabled; the report includes component rows for a matching snapshot,
+      without comparison with warmup, which needs recording during startup.
     * ``1`` (also ``full``, ``on``, ``true``, ``yes``) -- full: also records
-      startup, reports when it completes, reports out-of-memory errors seen
-      anywhere in the process (logged errors, dying threads, PyTorch's OOM
-      observer), and enables the periodic report, stack mode, every-rank
-      gathering under MPI and ``trtllm-serve``'s ``/memory_report``.
+      startup tags and live-block Python stacks, reports when startup
+      completes, reports out-of-memory errors seen anywhere in the process
+      (logged errors, dying threads, PyTorch's OOM observer), and enables the
+      periodic report, serving stack mode, every-rank gathering under MPI and
+      ``trtllm-serve``'s ``/memory_report``.
 
     An unrecognised value falls back to the default, with one warning.
     """

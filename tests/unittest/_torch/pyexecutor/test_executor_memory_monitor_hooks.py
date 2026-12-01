@@ -566,6 +566,9 @@ def creator(monitor_state, monkeypatch):
 
     monkeypatch.setattr(creator_module.monitor_tagging, "startup_window", startup_window)
     monkeypatch.setattr(
+        creator_module.monitor_triggers, "startup_snapshot_window", contextlib.nullcontext
+    )
+    monkeypatch.setattr(
         creator_module.monitor_triggers,
         "install_oom_reporter",
         lambda **kw: seen.armed.append(kw["owner"]),

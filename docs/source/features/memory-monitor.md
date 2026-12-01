@@ -28,7 +28,7 @@ The memory monitor is a prototype and its report format may change.
 
 | Value | Mode | What it does |
 |---|---|---|
-| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- once the executor has started. PyTorch allocator failures capture a snapshot by default. |
+| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. PyTorch allocator failures capture a snapshot by default. |
 | `1` (or `full`) | full | Also records startup and reports when it finishes, compares later reports with that point, installs process-wide hooks so that errors from background threads and logged errors are reported too (see [Hooks](#hooks-installed-by-the-monitor)), and enables periodic reports and, with a runtime-control key, `GET /memory_report`. |
 | `0` (or `off`) | off | No reports are produced on their own. |
 
@@ -62,12 +62,13 @@ TLLM_MEM_MONITOR=1 trtllm-serve <model> ...
 
 Out-of-memory errors are reported whether they fail in PyTorch or in native
 code such as NCCL, cuBLAS or TensorRT-LLM's own C++ pools. Component rows require a matching PyTorch fault-time snapshot. In the default
-mode the error must reach the executor's own error handling: a request that
-fails, an executor loop that crashes, or a wakeup that cannot restore memory.
+mode the error must reach the executor's own error handling (a request that
+fails, an executor loop that crashes, or a wakeup that cannot restore memory)
+or be a matching PyTorch allocator failure escaping executor startup.
 Full mode also reports an error raised on a background thread or logged at
-ERROR level through TensorRT-LLM's Python logger. A failure that native code
-only logs itself is not reported. Errors are reported only once the executor
-has been created; see [Limitations](#limitations).
+ERROR level through TensorRT-LLM's Python logger, and keeps post-unwinding
+startup failure diagnostics when a startup failure is unmatched. A failure that
+native code only logs itself is not reported; see [Limitations](#limitations).
 
 A failure that says it is a host-memory failure (`cudaHostRegister`,
 `cuMemHostAlloc`, pinned memory, the KV cache manager's `HostOOMError`) is
@@ -96,7 +97,8 @@ them, on every rank -- the LLM API raises the level for rank 0 only.
 | `oom_report_interval_s` | minimum seconds between fault-time reports, 0 to 604800, default 60; missing-snapshot notices are throttled separately | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
 | `report_dir` | directory that also receives each startup, periodic and out-of-memory report as its own file, in every mode except `off`; reports asked for with `LLM.get_memory_report()` or `GET /memory_report` are returned, not written; see [Report files](#report-files) | `TLLM_MEM_MONITOR_DIR` | directory path |
 | `periodic_report_interval_s` | full mode only: report every this many seconds while serving, to watch memory that grows slowly; 1 to 604800 | `TLLM_MEM_MONITOR_INTERVAL` | seconds, 0 to 604800; `0` turns periodic reports off, and a value between 0 and 1 uses 1 |
-| `record_stacks` | full mode only: `true` records the allocating Python stack of every live PyTorch block, so that the "PyTorch, unattributed" row is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations; turn it on to reproduce a problem, not in production. Recording starts once startup has completed and stops when that executor shuts down. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
+| `record_stacks` | full mode only: `true` continues recording the allocating Python stack of every live PyTorch block while serving (in full mode, live startup allocations already carry Python stacks recorded during startup), so that serving-time growth in "PyTorch, unattributed" is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations while serving; turn it on to reproduce a problem, not in production. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
+| *(env only)* | fault-time PyTorch OOM snapshot capture (default on in `oom` and `full` modes) | `TLLM_MEM_MONITOR_OOM_SNAPSHOT` | `0`/`off`/`false`/`no` disables capture; `1`/`on`/`true`/`yes` or blank uses the default (enabled) |
 
 `periodic_report_interval_s` and `record_stacks` act only in full mode;
 setting them in another mode, or `record_stacks` on an allocator that drops
@@ -338,12 +340,31 @@ While parts of the runtime are released with `LLM.release()`, the rows show
 only memory that is resident, and one line lists what is released and returns
 on resume.
 
+During PyTorch executor startup, an allocator failure on the construction thread
+also retains a fault-time snapshot and names the failed allocation's Python call
+site in every enabled mode (including default `oom` mode). The report is emitted
+only when the failure matches the exception escaping startup; a successful
+sizing or warmup retry discards its snapshot when startup completes. For a
+repeated failure of the same `(device, rounded size)` within 30 seconds during
+startup, the cached snapshot is reused and labelled with its age while updating
+the newest failure's own counters.
+
+In `full` mode, the startup tagging window retains up to 1,000,000 allocate/free
+events without per-event stacks (`context="state", stacks="python"`) while
+attaching Python allocation stacks to currently live startup blocks from before
+model loading through warmup. The `record_stacks` setting controls whether stack
+recording continues during serving; post-warmup growth suggestions rank sites by
+growth above the warmup baseline so live startup blocks are not blamed for
+serving-time growth.
+
 Both default and full monitoring capture the PyTorch allocator on failure
-after the executor is armed. Set `TLLM_MEM_MONITOR_OOM_SNAPSHOT=0` before
+during monitored startup and serving. Set `TLLM_MEM_MONITOR_OOM_SNAPSHOT=0` before
 startup to disable this capture. A matching OOM report includes the failed device's live
-and reserved bytes, largest live block, and up to eight allocation sites by
-live bytes. Enable full mode and `TLLM_MEM_MONITOR_STACKS=1` to identify allocation sites;
-blocks without frames are grouped together. The same allocator snapshot
+and reserved bytes, largest live block, up to eight allocation sites by
+live bytes (each with its largest live block), and for startup OOMs the separate
+failed allocation site. Live startup blocks carry Python stacks in full mode;
+enable `TLLM_MEM_MONITOR_STACKS=1` in full mode to also identify serving-time
+allocation sites (blocks without frames are grouped together). The same allocator snapshot
 feeds weight attribution and the PyTorch pool breakdown. The observer also
 samples device/process usage, registered KV pools and native buffer ledgers
 before returning to the failing allocation. The component and driver reads
@@ -353,21 +374,29 @@ published only if the failure reaches error handling.
 
 The snapshot runs synchronously for allocator failures, including failures
 the application catches and recovers from. It temporarily uses host memory
-and can delay exception delivery. The observer retains up to eight recent device and size pairs for 30 seconds.
-An error receives a snapshot only when its reported device and rounded size identify
-one failure. Repeated indistinguishable failures withhold attribution for that key.
-If capacity is exceeded, matching pauses until evicted evidence expires.
+and can delay exception delivery. The eight-site limit bounds the output;
+collection still scans the allocator snapshot. While serving, the observer
+retains up to eight recent device and size pairs for 30 seconds: an error
+receives a snapshot only when its reported device and rounded size identify
+one failure, repeated indistinguishable failures withhold attribution for that
+key, and exceeding capacity pauses matching until evicted evidence expires.
 If there is no matching snapshot (including non-PyTorch OOMs
-and disabled capture), the report gives the error and marks the fault-time
-data unavailable. It does not substitute later component readings.
+and disabled capture), serving OOMs report the error and mark fault-time
+data unavailable without substituting later component readings, while unmatched
+startup OOMs produce no monitor report in default mode (full mode keeps its
+startup failure breakdown).
 
 ## Limitations
 
-* **Out-of-memory errors during startup are not reported in the default
-  mode.** Loading weights, sizing the KV cache, warmup and CUDA graph capture
-  deliberately run allocations until they fail and recover, so reporting is
-  armed only once the executor has been created. With `TLLM_MEM_MONITOR=1` a
-  startup that fails is reported, with the step that failed.
+* **Startup fault-time attribution covers PyTorch allocator failures on the
+  construction thread.** Unmatched startup OOMs (including non-PyTorch OOMs,
+  worker-thread OOMs, or disabled capture) produce no monitor report in default
+  mode; full mode retains its post-unwinding startup failure breakdown. If
+  another thread hits a same-size PyTorch OOM while the construction thread
+  unwinds, the startup snapshot is withheld to avoid misattribution. Recovered
+  failures produce no OOM report. With a large
+  `TLLM_RANK_CRASH_HARD_KILL_GRACE` (about 60 s or more), the symmetric-crash
+  probe can outlast the 30 s startup match window.
 * **The process total needs NVML to see this process.** In a container
   without the host PID namespace (for example `docker run` without
   `--pid=host`) NVML lists host PIDs, and the report falls back to the whole
@@ -403,10 +432,12 @@ data unavailable. It does not substitute later component readings.
 In the default `oom` mode, only a failed PyTorch allocation triggers the OOM
 observer. At the end of startup, the monitor classifies the process's memory
 pools once. This walks the Python heap (about 100 ms per million objects)
-so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`, allocation
-history is recorded during startup only. Neither mode adds work to the
-executor loop. Building one report took 10 to 32 ms on H100 serving
-Llama-3.1-8B at TP=2; `LLM.get_memory_report()` in full mode took 113 to
-264 ms, since rank 0 also gathers the other ranks' reports.
-`TLLM_MEM_MONITOR_STACKS=1` is the exception and slows every PyTorch
-allocation while it is on.
+so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`,
+allocation history and live-block Python stacks are recorded during startup
+only and stop after warmup; this adds Python stack capture overhead to startup
+PyTorch allocations. Neither mode adds work to the serving executor loop.
+Building one report took 10 to 32 ms on H100 serving Llama-3.1-8B at TP=2
+(measured before startup live-block stack recording); `LLM.get_memory_report()`
+in full mode took 113 to 264 ms, since rank 0 also gathers the other ranks'
+reports. `TLLM_MEM_MONITOR_STACKS=1` continues recording Python stacks while
+serving and slows every serving PyTorch allocation while it is on.

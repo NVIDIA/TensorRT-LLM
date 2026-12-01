@@ -24,8 +24,10 @@ The monitor follows one executor per process (see
 executor's device, and an executor that is not monitored arms nothing.
 
 In full mode startup ends with one breakdown -- tagged ``startup_failed`` if
-startup raised. After that, an out-of-memory error reports, which is the
-moment the breakdown answers a question somebody is actually asking.
+startup raised, unless :func:`startup_snapshot_window` already publishes a
+matching fault-time startup OOM report. After that, an out-of-memory error
+reports, which is the moment the breakdown answers a question somebody is
+actually asking.
 
 A captured report is published only for an out-of-memory error nobody handled. Some
 callers allocate optimistically and fall back when that fails -- KV cache
@@ -51,9 +53,11 @@ are not GPU memory and are ignored; a failure that does not say which memory
 ran out -- CUDA's generic "out of memory", NCCL's "unhandled cuda error" -- is
 taken for a GPU one only when the device is nearly full.
 
-Reporting is suspended while the monitored executor is being created
-(:func:`suspend_reporting`), since creation runs allocations into the wall on
-purpose, and the executor releases it when it shuts down
+Serving OOM reporting is suspended while the monitored executor is being
+created (:func:`suspend_reporting`), since creation runs allocations into the
+wall on purpose; :func:`startup_snapshot_window` separately retains fault-time
+snapshots on the construction thread and publishes only when the escaping error
+matches. The executor releases serving reporting when it shuts down
 (:func:`release_oom_reporter`).
 
 In full mode with ``periodic_report_interval_s`` (``TLLM_MEM_MONITOR_INTERVAL``)
@@ -90,7 +94,8 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, replace
+import traceback
+from dataclasses import dataclass, field, replace
 from typing import Iterator, Literal, overload
 
 import torch
@@ -99,6 +104,7 @@ from tensorrt_llm._startup_errors import OomKind, out_of_memory_kind
 from tensorrt_llm.logger import logger
 
 from . import providers
+from . import startup as startup_state
 from .capability import tagging_supported
 from .capture import capture, device_segments, render_capture, structured_report
 from .schema import GIB
@@ -123,18 +129,22 @@ from .settings import (
     warn_once,
 )
 from .stacks import site_of
+from .tagging import freeze_tag_map, tagging_window_active
 
 __all__ = [
     "DIR_VAR",
     "MAX_PERIODIC_FILES",
     "OOM_INTERVAL_VAR",
     "PERIODIC_INTERVAL_VAR",
+    "has_matching_startup_oom",
     "install_oom_reporter",
     "is_device_oom",
     "notify_error",
     "release_oom_reporter",
     "report_now",
     "report_log_message",
+    "report_startup_oom",
+    "startup_snapshot_window",
     "unavailable_report",
     "suspend_reporting",
     "uninstall_oom_reporter",
@@ -203,6 +213,7 @@ def _format_size(nbytes: int) -> str:
 def _allocator_snapshot_summary(device: int, segments: list[dict]) -> str:
     """Keep the failed device's largest live allocation sites before unwinding."""
     by_site: collections.Counter[str] = collections.Counter()
+    largest_by_site: dict[str, int] = {}
     live = largest = count = reserved = 0
     incomplete = False
     for segment in segments:
@@ -226,7 +237,9 @@ def _allocator_snapshot_summary(device: int, segments: list[dict]) -> str:
             count += 1
             live += size
             largest = max(largest, size)
-            by_site[site_of(block.get("frames") or []) or "no recorded stack"] += size
+            site = site_of(block.get("frames") or []) or "no recorded stack"
+            by_site[site] += size
+            largest_by_site[site] = max(largest_by_site.get(site, 0), size)
     lines = [
         f"PyTorch allocator snapshot at OOM (device {device}): {_format_size(live)} live "
         f"(blocks: {count}), {_format_size(reserved)} reserved, largest block {_format_size(largest)}."
@@ -234,7 +247,9 @@ def _allocator_snapshot_summary(device: int, segments: list[dict]) -> str:
     if incomplete:
         lines.append("Incomplete allocator fields; totals cover only known blocks and segments.")
     for site, size in by_site.most_common(8):
-        lines.append(f"    {_format_size(size)}  {site}")
+        lines.append(
+            f"    {_format_size(size)}  {site} (largest block {_format_size(largest_by_site[site])})"
+        )
     return "\n".join(lines)
 
 
@@ -627,6 +642,260 @@ def _build_oom_report(
         _finish_report_slot(produced, has_capture)
 
 
+@dataclass
+class _StartupCapture:
+    rank: int | None
+    failed: _FailedAllocation | None = None
+    #: ``(device, requested_bytes) -> (snapshot_summary, taken_at)`` kept for
+    #: the matching window so a repeated same-key failure reuses the cached
+    #: snapshot without taking a second one while still reporting the newest
+    #: failure's own counters.
+    recent: dict[tuple[int, int], tuple[str, float]] = field(default_factory=dict)
+    #: Failures observed on other threads while this startup window is open:
+    #: ``(at, device, requested_bytes)``.
+    foreign: list[tuple[float, int, int]] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def record(self, device: int, size: int, limit: int, free: int) -> None:
+        now = time.monotonic()
+        self.recent = {
+            key: entry
+            for key, entry in self.recent.items()
+            if now - entry[1] <= _FAILED_ALLOCATION_WINDOW_S
+        }
+        key = (device, size)
+        cached = self.recent.get(key)
+        if cached is not None:
+            cached_summary, taken_at = cached
+            allocation = _capture_allocation(
+                device, size, limit, free, rank=self.rank, snapshot_on_oom=False, startup=True
+            )
+            age_s = max(0.0, allocation.at - taken_at)
+            note = (
+                f"Note: allocator snapshot reused from an identical failure {age_s:.1f}s earlier."
+            )
+            summary = "\n".join(filter(None, (note, cached_summary)))
+            self.failed = replace(
+                allocation, snapshot_summary=summary, has_capture=bool(cached_summary)
+            )
+            return
+        allocation = _capture_allocation(
+            device, size, limit, free, rank=self.rank, snapshot_on_oom=True, startup=True
+        )
+        self.recent[key] = (allocation.snapshot_summary, allocation.at)
+        self.failed = allocation
+
+    def record_foreign(self, device: int, size: int) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self.foreign = [
+                entry for entry in self.foreign if now - entry[0] <= _FAILED_ALLOCATION_WINDOW_S
+            ]
+            self.foreign.append((now, device, size))
+
+    def match(self, error: BaseException) -> _FailedAllocation | None:
+        failed = self.failed
+        if failed is None:
+            return None
+        messages = tuple(_allocation_messages(error))
+        if (
+            time.monotonic() - failed.at > _FAILED_ALLOCATION_WINDOW_S
+            or not is_device_oom(error)
+            or not any(failed.is_reported_by(msg) for msg in messages)
+        ):
+            return None
+        if any(
+            device == failed.device
+            and size != failed.requested_bytes
+            and any(replace(failed, requested_bytes=size).is_reported_by(msg) for msg in messages)
+            for device, size in self.recent
+        ):
+            return None
+        with self._lock:
+            foreign = list(self.foreign)
+        if any(
+            at >= failed.at
+            and device == failed.device
+            and any(replace(failed, requested_bytes=size).is_reported_by(msg) for msg in messages)
+            for at, device, size in foreign
+        ):
+            return None
+        return failed
+
+
+# The allocator calls its observer synchronously on the thread that requested memory.
+_startup_thread = threading.local()
+# Active startup window, visible to worker threads so their OOMs cannot be
+# misattributed to an earlier construction-thread probe.
+_active_startup: _StartupCapture | None = None
+
+
+@contextlib.contextmanager
+def startup_snapshot_window() -> Iterator[None]:
+    """Retain allocator failures on the construction thread and publish on matching OOM.
+
+    Nested outside :func:`tagging.startup_window` inside ``_monitor_startup_scope``:
+    when an escaping exception matches a captured construction-thread failure,
+    ``startup_window`` skips its post-unwinding freeze/breakdown and this window
+    publishes the retained fault-time report before re-raising.
+    """
+    global _active_startup
+    if not oom_reports_enabled() or not oom_snapshot_enabled():
+        yield
+        return
+    with _arm_lock:
+        _attach_observer()
+    window = _StartupCapture(current_rank())
+    previous = _active_startup
+    _startup_thread.window = window
+    _active_startup = window
+    try:
+        yield
+    except Exception as exc:
+        report_startup_oom(exc)
+        raise
+    finally:
+        if _active_startup is window:
+            _active_startup = previous
+        del _startup_thread.window
+
+
+def has_matching_startup_oom(error: BaseException) -> bool:
+    """Whether ``error`` matches the active construction-thread startup capture.
+
+    Called by :func:`tagging.startup_window` so it can skip the post-unwinding
+    tag freeze and breakdown when :func:`startup_snapshot_window` will publish
+    the retained fault-time report for ``error``.
+    """
+    window = getattr(_startup_thread, "window", None)
+    if window is None:
+        return False
+    try:
+        return window.match(error) is not None
+    except Exception as exc:  # Diagnostic failures must preserve the startup error.
+        logger.debug(f"memory monitor: could not match startup allocation ({exc})")
+        return False
+
+
+def report_startup_oom(error: Exception) -> bool:
+    """Publish the retained startup snapshot when ``error`` matches it.
+
+    Args:
+        error: Exception escaping executor startup on the construction thread.
+
+    Returns:
+        ``True`` if a matching fault-time startup OOM report was published
+        (meaning a post-unwinding startup breakdown is unnecessary), else
+        ``False``.
+    """
+    window = getattr(_startup_thread, "window", None)
+    if window is None:
+        return False
+    try:
+        failed = window.match(error)
+        if failed is None:
+            return False
+        incident = failed.snapshot_summary
+        if full_mode(window.rank):
+            steps = startup_state.render_stage_lines(
+                startup_state.stages(), startup_state.failed_stage()
+            )
+            if steps:
+                incident = "\n".join(
+                    [
+                        incident or "No matching fault-time memory snapshot available.",
+                        "Startup stage boundary measurements:",
+                        *steps,
+                    ]
+                )
+        text = report_now(
+            tag="out_of_memory",
+            rank=window.rank,
+            headline=f"STARTUP OUT OF MEMORY: {failed.describe()}. Error: {error}",
+            incident=incident,
+        )
+        logger.error(f"memory monitor:\n{text}")
+        return True
+    except Exception as exc:  # Diagnostic failures must preserve the startup error.
+        logger.debug(f"memory monitor: could not report startup allocation ({exc})")
+        return False
+
+
+def _capture_allocation(
+    device: int,
+    requested_bytes: int,
+    pytorch_limit: int,
+    device_free: int,
+    *,
+    rank: int | None,
+    snapshot_on_oom: bool,
+    startup: bool = False,
+) -> _FailedAllocation:
+    """Read allocator counters and, when enabled, a fault-time memory snapshot."""
+    live = reserved = None
+    try:
+        live = torch.cuda.memory_allocated(device)
+        reserved = torch.cuda.memory_reserved(device)
+    except RuntimeError:
+        pass
+    summary = ""
+    has_capture = False
+    if snapshot_on_oom:
+        _reporting.active = True
+        try:
+            with torch.cuda.device(device):
+                snapshot = torch.cuda.memory._snapshot()
+                raw = snapshot["segments"]
+                segments, unknown_device = device_segments(raw, device)
+                summary = _allocator_snapshot_summary(device, segments)
+                has_capture = True
+                if unknown_device:
+                    summary += (
+                        "\nIncomplete allocator attribution: excluded segments without a device."
+                    )
+                if startup:
+                    # Observer runs synchronously on the failing thread, so its
+                    # Python stack names the failing caller in every mode without
+                    # relying on trace event size matching.
+                    stack = traceback.StackSummary.extract(
+                        traceback.walk_stack(None), lookup_lines=False
+                    )
+                    site = site_of(
+                        [{"filename": f.filename, "line": f.lineno, "name": f.name} for f in stack]
+                    )
+                    if site:
+                        summary += f"\nFailed allocation site: {site}"
+                scene = capture(
+                    tag="out_of_memory",
+                    rank=rank,
+                    device_index=device,
+                    headline=summary,
+                    force=True,
+                    segments=segments,
+                    tag_map=freeze_tag_map(snapshot)
+                    if startup and tagging_window_active()
+                    else None,
+                )
+                if scene is not None:
+                    summary = render_capture(scene)
+        except Exception as exc:  # Diagnostics must preserve the original allocator error.
+            notice = f"Fault-time memory capture incomplete ({type(exc).__name__})."
+            summary = "\n".join(filter(None, (summary, notice)))
+        finally:
+            _reporting.active = False
+    return _FailedAllocation(
+        device=device,
+        requested_bytes=requested_bytes,
+        pytorch_limit=pytorch_limit,
+        device_free=device_free,
+        live_bytes=live,
+        reserved_bytes=reserved,
+        at=time.monotonic(),
+        snapshot_summary=summary,
+        has_capture=has_capture,
+    )
+
+
 def _on_out_of_memory(
     device: int, requested_bytes: int, pytorch_limit: int, device_free: int
 ) -> None:
@@ -636,9 +905,19 @@ def _on_out_of_memory(
     limit when one is set.
 
     torch calls it before the caller can catch the error; whether the error
-    is a failure is decided later, when it reaches :func:`notify_error`.
+    is a failure is decided later, when it reaches :func:`notify_error` (or
+    :func:`report_startup_oom` during startup).
     """
     global _overflow_until
+    window = getattr(_startup_thread, "window", None)
+    if window is not None:
+        if not getattr(_reporting, "active", False):
+            window.record(device, requested_bytes, pytorch_limit, device_free)
+        return
+    active_startup = _active_startup
+    if active_startup is not None and not getattr(_reporting, "active", False):
+        active_startup.record_foreign(device, requested_bytes)
+        return
     armed = _armed
     if (
         armed is None
@@ -665,49 +944,22 @@ def _on_out_of_memory(
             device, requested_bytes, pytorch_limit, device_free, None, None, now, ambiguous=True
         )
         _recent_failures[key] = pending
-    live = reserved = None
-    try:
-        live = torch.cuda.memory_allocated(device)
-        reserved = torch.cuda.memory_reserved(device)
-    except RuntimeError:
-        pass
-    summary = ""
-    has_capture = False
-    if armed.snapshot_on_oom and device == armed.device:
-        _reporting.active = True
-        try:
-            with torch.cuda.device(device):
-                raw = torch.cuda.memory._snapshot()["segments"]
-                segments, unknown_device = device_segments(raw, device)
-                summary = _allocator_snapshot_summary(device, segments)
-                has_capture = True
-                if unknown_device:
-                    summary += (
-                        "\nIncomplete allocator attribution: excluded segments without a device."
-                    )
-                scene = capture(
-                    tag="out_of_memory",
-                    rank=armed.rank,
-                    device_index=device,
-                    headline=summary,
-                    force=True,
-                    segments=segments,
-                )
-                if scene is not None:
-                    summary = render_capture(scene)
-        except Exception as exc:  # Diagnostics must preserve the original allocator error.
-            notice = f"Fault-time memory capture incomplete ({type(exc).__name__})."
-            summary = "\n".join(filter(None, (summary, notice)))
-        finally:
-            _reporting.active = False
+    allocation = _capture_allocation(
+        device,
+        requested_bytes,
+        pytorch_limit,
+        device_free,
+        rank=armed.rank,
+        snapshot_on_oom=armed.snapshot_on_oom and device == armed.device,
+    )
     with _arm_lock:
         if _armed is armed and _recent_failures.get(key) is pending:
             _recent_failures[key] = replace(
                 pending,
-                live_bytes=live,
-                reserved_bytes=reserved,
-                snapshot_summary=summary,
-                has_capture=has_capture,
+                live_bytes=allocation.live_bytes,
+                reserved_bytes=allocation.reserved_bytes,
+                snapshot_summary=allocation.snapshot_summary,
+                has_capture=allocation.has_capture,
                 ambiguous=False,
             )
 
@@ -949,12 +1201,14 @@ def _start_periodic(rank: int | None, device: int | None) -> None:
 
 @contextlib.contextmanager
 def suspend_reporting() -> Iterator[None]:
-    """No OOM report while this is open, in any thread, if it creates the monitored executor.
+    """Suspend serving OOM reports while the monitored executor is being created.
 
     Opened around executor creation, which deliberately runs allocations
-    out of memory and catches the error. Creating an executor the monitor
-    does not follow suspends nothing: the monitored executor may be serving
-    meanwhile, and the new executor's own errors are not reported anyway.
+    out of memory and catches the error. Startup OOM capture and publication
+    are handled separately by :func:`startup_snapshot_window`. Creating an
+    executor the monitor does not follow suspends nothing: the monitored
+    executor may be serving meanwhile, and the new executor's own errors are
+    not reported anyway.
     """
     global _suspended
     if providers.unmonitored_executor_current():

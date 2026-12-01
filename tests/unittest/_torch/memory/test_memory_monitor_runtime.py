@@ -298,10 +298,14 @@ def test_worker_thread_allocation_is_named_after_the_running_step(monkeypatch):
             )
             worker.start()
             worker.join()
+            # Freeze while the tag is still open (as a fault-time snapshot does)
+            # and verify worker-thread allocations inside the open interval are attributed.
+            in_flight = tagging.freeze_tag_map()
         after = torch.empty(16 * MB, dtype=torch.uint8, device="cuda")
         frozen = tagging.freeze_tag_map()
     finally:
         tagging.stop_tagging_window()
+    assert tagging.live_bytes_by_tag(in_flight).get("model", 0) >= 64 * MB
     by_tag = tagging.live_bytes_by_tag(frozen)
     # The thread carried no tag of its own; the step's window names it.
     assert by_tag.get("model", 0) >= 64 * MB

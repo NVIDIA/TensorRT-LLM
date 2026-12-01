@@ -27,7 +27,7 @@ import threading
 
 import pytest
 import torch
-from memory_monitor_test_utils import MB, FakeKvManager, capture_warnings, kv_stats
+from memory_monitor_test_utils import GIB, MB, FakeKvManager, capture_warnings, kv_stats
 
 from tensorrt_llm._torch.memory.monitor import providers, settings, startup
 from tensorrt_llm._torch.memory.monitor.providers import collect_all, register_provider
@@ -694,21 +694,195 @@ def test_report_now(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_failed_startup_is_labelled(monkeypatch):
+    import contextlib
+
+    import tensorrt_llm._torch.memory.monitor.triggers as mod
     from tensorrt_llm._torch.memory.monitor import tagging
 
     monkeypatch.setenv("TLLM_MEM_MONITOR", "1")
     monkeypatch.setattr(tagging, "tagging_supported", lambda: False)
-    import tensorrt_llm._torch.memory.monitor.triggers as mod
+    monkeypatch.setattr(mod, "_attached", True)
 
     reports = []
-    monkeypatch.setattr(mod, "report_now", lambda **kw: reports.append(kw["tag"]))
+    monkeypatch.setattr(mod, "report_now", lambda **kw: reports.append(kw) or "report")
 
     with pytest.raises(torch.OutOfMemoryError):
         with tagging.startup_window():
             raise torch.OutOfMemoryError("loading weights")
     # An unhandled OOM during load is the startup failure people most
     # need a breakdown for, so it is reported, and named for what it is.
-    assert reports == ["startup_failed"]
+    assert [r["tag"] for r in reports] == ["startup_failed"]
+
+    # Direct _capture_allocation startup path: names the caller via observer stack
+    # and reports per-site largest block.
+    def _synthetic_warmup_caller():
+        return mod._capture_allocation(
+            0, 20 * MB, 80 * GIB, 4 * MB, rank=0, snapshot_on_oom=True, startup=True
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+        m.setattr(torch.cuda, "memory_allocated", lambda _d: 40 * MB)
+        m.setattr(torch.cuda, "memory_reserved", lambda _d: 64 * MB)
+        m.setattr(
+            torch.cuda.memory,
+            "_snapshot",
+            lambda: {
+                "segments": [
+                    {
+                        "device": 0,
+                        "total_size": 64 * MB,
+                        "blocks": [
+                            {
+                                "state": "active_allocated",
+                                "size": 30 * MB,
+                                "frames": [
+                                    {
+                                        "filename": "/repo/tensorrt_llm/_torch/autotuner.py",
+                                        "name": "profile",
+                                    }
+                                ],
+                            },
+                            {
+                                "state": "active_allocated",
+                                "size": 10 * MB,
+                                "frames": [
+                                    {
+                                        "filename": "/repo/tensorrt_llm/_torch/autotuner.py",
+                                        "name": "profile",
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ],
+                "device_traces": [],
+            },
+        )
+        m.setattr(mod, "capture", lambda **kw: None)
+        captured = _synthetic_warmup_caller()
+    assert "Failed allocation site:" in captured.snapshot_summary
+    assert "_synthetic_warmup_caller" in captured.snapshot_summary
+    assert "(largest block 30.00 MiB)" in captured.snapshot_summary
+
+    # Startup snapshot matching: full mode, default mode, recovered probe,
+    # repeated same-size reuse, cross-size ambiguity, expiry, worker-thread
+    # foreign OOM withholding, watchdog kill interaction, and opt-out.
+    clock = [1000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    capture_calls = []
+
+    def _stub_capture(device, size, limit, free, *, rank, snapshot_on_oom, startup=False):
+        capture_calls.append((device, size, snapshot_on_oom))
+        return mod._FailedAllocation(
+            device=device,
+            requested_bytes=size,
+            pytorch_limit=limit,
+            device_free=free,
+            live_bytes=40 * MB,
+            reserved_bytes=64 * MB,
+            at=clock[0],
+            snapshot_summary=f"snap-{len(capture_calls)}" if snapshot_on_oom else "",
+            has_capture=snapshot_on_oom,
+        )
+
+    monkeypatch.setattr(mod, "_capture_allocation", _stub_capture)
+
+    # Full-mode matched startup OOM includes stage lines and skips startup_failed.
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            startup.set_stage_advice({"model": "Model", "kv_cache": "KV cache"}, {})
+            startup.record_stage("model", 80 * GIB, 70 * GIB)
+            startup.record_failed_stage("kv_cache", 70 * GIB)
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert [r["tag"] for r in reports] == ["out_of_memory"]
+    assert "STARTUP OUT OF MEMORY:" in reports[0]["headline"]
+    assert "Startup stage boundary measurements:" in reports[0]["incident"]
+    assert "Model" in reports[0]["incident"] and "FAILED      KV cache" in reports[0]["incident"]
+
+    # Pending watchdog kill: matched startup OOM still publishes; unmatched
+    # full-mode failure skips freeze_tag_map and breakdown.
+    with monkeypatch.context() as m:
+        freeze_calls = []
+        m.setattr(tagging, "_crash_kill_pending", lambda: True)
+        m.setattr(tagging, "start_tagging_window", lambda: True)
+        m.setattr(tagging, "stop_tagging_window", lambda: None)
+        m.setattr(tagging, "freeze_tag_map", lambda *a, **k: freeze_calls.append(1))
+        reports.clear()
+        with pytest.raises(torch.OutOfMemoryError):
+            with mod.startup_snapshot_window(), tagging.startup_window():
+                mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+                raise torch.OutOfMemoryError(_TORCH_OOM)
+        assert [r["tag"] for r in reports] == ["out_of_memory"] and freeze_calls == []
+        reports.clear()
+        with pytest.raises(torch.OutOfMemoryError):
+            with mod.startup_snapshot_window(), tagging.startup_window():
+                raise torch.OutOfMemoryError("unmatched")
+        assert reports == [] and freeze_calls == []
+
+    # Default oom mode: recovered probe is silent; repeated same-size reuses cached
+    # snapshot with second failure's counters; foreign thread OOM withholds; expiry
+    # and opt-out withhold.
+    monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
+    reports.clear()
+    with mod.startup_snapshot_window(), tagging.startup_window():
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+    assert reports == [], "recovered probe"
+
+    capture_calls.clear()
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            clock[0] += 5.0
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 128 * MB)
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert [c[2] for c in capture_calls] == [True, False], "repeat reuses snapshot"
+    assert [r["tag"] for r in reports] == ["out_of_memory"]
+    assert "device free 128.00 MiB" in reports[0]["headline"]
+    assert "reused from an identical failure 5.0s earlier" in reports[0]["incident"]
+
+    # Foreign worker-thread OOM of the same rounded size withholds publication.
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            clock[0] += 1.0
+            worker = threading.Thread(
+                target=mod._on_out_of_memory, args=(0, 1 << 30, 80 * GIB, 64 * MB)
+            )
+            worker.start()
+            worker.join()
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert reports == [], "worker-thread OOM must not publish construction-thread probe"
+
+    # Cross-size ambiguity and 30s expiry withhold publication.
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            mod._on_out_of_memory(0, (1 << 30) + 512, 80 * GIB, 512 * MB)
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert reports == [], "ambiguous rounded sizes"
+
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            clock[0] += mod._FAILED_ALLOCATION_WINDOW_S + 1.0
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert reports == [], "expired startup capture"
+
+    # TLLM_MEM_MONITOR_OOM_SNAPSHOT=0 disables startup snapshot capture.
+    monkeypatch.setenv("TLLM_MEM_MONITOR_OOM_SNAPSHOT", "0")
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert reports == []
 
 
 @pytest.mark.cpu_only

@@ -252,14 +252,17 @@ def test_frozen_label_does_not_follow_a_reused_address(window):
     address = freed.untyped_storage().data_ptr()
     frozen = freeze_tag_map()
     assert live_bytes_by_tag(frozen).get("SAMPLER", 0) >= 64 * MB, "labelled while it lives"
+    # Stop recording before the successor allocates so it carries no frames and
+    # exercises the frameless branch of owner_of() at the same address and size.
+    stop_tagging_window()
     del freed
     torch.cuda.synchronize()
-    successor = torch.empty(32 * MB, dtype=torch.uint8, device="cuda")
+    successor = torch.empty(64 * MB, dtype=torch.uint8, device="cuda")
     try:
         assert successor.untyped_storage().data_ptr() == address, "the address is reused"
         totals = live_bytes_by_tag(frozen)
         assert totals.get("SAMPLER", 0) == 0, "a block at a freed owner's address is not its owner"
-        assert totals[UNTAGGED] >= 32 * MB
+        assert totals[UNTAGGED] >= 64 * MB
     finally:
         del successor
 
@@ -359,13 +362,32 @@ def test_startup_window(monkeypatch):
             assert recording is False
         assert len(reports) == 1 and reports[0]["tag"] == "startup_complete"
 
-    # Stacks make each snapshot cost seconds; the tag survives without them.
+    # Full-mode startup keeps the 1M-entry trace without per-event stacks while
+    # attaching Python stacks to live startup blocks.
     with monkeypatch.context() as m:
         calls = []
         m.setattr(tagging, "tagging_supported", lambda: True)
         m.setattr(torch.cuda.memory, "_record_memory_history", lambda *a, **k: calls.append((a, k)))
         assert tagging.start_tagging_window()
-        assert calls[0][1].get("context", "all") is None, "recorded without stacks"
+        assert calls[0][1].get("enabled") == "all"
+        assert calls[0][1].get("context") == "state"
+        assert calls[0][1].get("stacks") == "python"
+        assert calls[0][1].get("max_entries") == tagging._DEFAULT_MAX_ENTRIES
+        # Freezing while a tag is still open attributes worker-thread allocations
+        # inside that interval (no user_metadata on the event).
+        m.setattr(torch.cuda.memory, "_get_memory_metadata", lambda: "")
+        m.setattr(torch.cuda.memory, "_set_memory_metadata", lambda _v: None)
+        with tagging.tag("model"):
+            now_us = tagging.time.time() * 1e6
+            frozen = tagging.freeze_tag_map(
+                {
+                    "device_traces": [
+                        [{"action": "alloc", "addr": 0x1000, "size": 64, "time_us": now_us}]
+                    ],
+                    "segments": [],
+                }
+            )
+        assert frozen.owner_of(0x1000, 64) == "model"
         tagging.stop_tagging_window()
 
     # Recording stops before the report is built.

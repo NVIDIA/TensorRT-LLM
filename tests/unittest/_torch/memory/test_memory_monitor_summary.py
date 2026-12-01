@@ -265,7 +265,7 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
 
     advice = {Group.TORCH_UNATTRIBUTED: "reduce max_num_tokens"}
 
-    def summary(unattributed, activation, headline=""):
+    def summary(unattributed, activation, headline="", sites=None, baseline_sites=None):
         frame = _typical(
             process=20 * GIB + unattributed,
             reserved=2 * GIB + unattributed,
@@ -276,9 +276,11 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
                 frame,
                 group_totals(frame),
                 baseline=_baseline(),
+                baseline_sites=baseline_sites,
                 advice=advice,
                 headline=headline,
                 startup_report=StartupReport(MemoryPlan(8 * GIB, activation), None, None),
+                unattributed_sites=sites,
             )
         )
 
@@ -290,6 +292,27 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
     text = summary(10 * GIB, activation=4 * GIB, headline="OUT OF MEMORY")
     assert "6.00 GiB more than the profiled forward pass allocated (4.00 GiB)" in text, "excess"
     assert "TLLM_MEM_MONITOR_STACKS=1" in text
+
+    # A startup site unchanged since baseline must not be blamed for post-warmup growth.
+    text = summary(
+        10 * GIB,
+        activation=4 * GIB,
+        headline="OUT OF MEMORY",
+        sites={"startup.py:init": 2 * GIB},
+        baseline_sites={"startup.py:init": 2 * GIB},
+    )
+    assert "startup.py:init" not in text.split("Suggestion:")[1]
+    assert "TLLM_MEM_MONITOR_STACKS=1" in text
+
+    text = summary(
+        10 * GIB,
+        activation=4 * GIB,
+        headline="OUT OF MEMORY",
+        sites={"startup.py:init": 2 * GIB, "serving.py:leak": 7 * GIB},
+        baseline_sites={"startup.py:init": 2 * GIB},
+    )
+    assert "serving.py:leak" in text.split("Suggestion:")[1]
+    assert "TLLM_MEM_MONITOR_STACKS=1" not in text
 
     # Without a failure, growth is named only when the part beyond the
     # activations is large.
