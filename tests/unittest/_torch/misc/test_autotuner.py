@@ -47,7 +47,6 @@ from tensorrt_llm._torch.autotuner import (AutoTuner, DistributedTuningStrategy,
                                            OptimizationProfile, StaticDim,
                                            TunableRunner, TuningConfig,
                                            autotune)
-from tensorrt_llm._torch.build_pool import BuildStrategy
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.utils import (deep_gemm_jit_warmup_buckets,
                                        get_power_of_2_num_tokens_buckets,
@@ -1079,7 +1078,7 @@ def _distributed_worker_function(world_size, strategy):
     w = torch.randn(32, 64, device='cuda')
     inputs = [x, w]
 
-    if strategy == DistributedTuningStrategy.PARALLEL:
+    if strategy.tunes_in_parallel:
         # All ranks get the same set of tactics
         prefer_tactics = [0, 1, 2, 3]
     else:
@@ -1147,8 +1146,9 @@ def _distributed_worker_function(world_size, strategy):
     assert has_op_in_section(cache_data[f'rank_{rank}'], 'test_distributed_normal_gemm'), \
         f"rank {rank} should have test_distributed_normal_gemm"
 
-    if strategy == DistributedTuningStrategy.INDEPENDENT:
-        # Both ops use INDEPENDENT strategy, so no shared section
+    if strategy.tunes_independently:
+        # Both ops tune independently (INDEPENDENT_SHARED shares only its builds), so no shared
+        # section
         assert 'shared' not in cache_data or len(cache_data.get('shared', {})) == 0, \
             "shared should not be present or be empty for INDEPENDENT strategy"
         # Each rank should have 2 entries (the parameterized op + normal_gemm)
@@ -1180,13 +1180,13 @@ def _distributed_worker_function(world_size, strategy):
     if strategy == DistributedTuningStrategy.BROADCAST:
         # All ranks should select tactic 0
         assert best_tactic == 0, f"Rank {rank} with {strategy} should select tactic 0, got {best_tactic}"
-    elif strategy == DistributedTuningStrategy.INDEPENDENT:
+    elif strategy.tunes_independently:
         # Each rank should select the tactic it prefers
         assert best_tactic == rank, f"Rank {rank} with {strategy} should select tactic {rank}, got {best_tactic}"
     elif strategy == DistributedTuningStrategy.MERGE:
         # Because tactic 0 is slower, two ranks should always select tactic 1
         assert best_tactic == 1, f"Rank {rank} with {strategy} should select tactic 1, got {best_tactic}"
-    elif strategy == DistributedTuningStrategy.PARALLEL:
+    elif strategy.tunes_in_parallel:
         # Tactic 1 or 3 should be selected since they are faster.
         # TODO: This might not cover the case that rank1 tunes nothing
         assert best_tactic % 2 == 1, f"Rank {rank} with {strategy} should select tactic 1, got {best_tactic}"
@@ -1204,8 +1204,10 @@ def _distributed_worker_function(world_size, strategy):
     [
         DistributedTuningStrategy.BROADCAST,
         DistributedTuningStrategy.INDEPENDENT,
+        DistributedTuningStrategy.INDEPENDENT_SHARED,
         DistributedTuningStrategy.MERGE,
         DistributedTuningStrategy.PARALLEL,
+        DistributedTuningStrategy.PARALLEL_SHARED,
     ],
 )
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
@@ -3241,8 +3243,11 @@ def test_parallel_search_cache_picks_fastest_runner():
         GemmRunnerWithAttributes(block_size=128, num_warps=4)
     ]
     shapes = (torch.Size([M, 64]), torch.Size([64, 128]))
-    for strategy, expected in ((DistributedTuningStrategy.PARALLEL, 1),
-                               (DistributedTuningStrategy.INDEPENDENT, 0)):
+    for strategy, expected in (
+        (DistributedTuningStrategy.PARALLEL, 1),
+        (DistributedTuningStrategy.PARALLEL_SHARED, 1),
+        (DistributedTuningStrategy.INDEPENDENT, 0),
+    ):
         config = TuningConfig(distributed_tuning_strategy=strategy)
         cache = autotuner.AutoTunerProfilingCache()
         for runner, tactic, ms in ((runners[0], 0, 2.0), (runners[1], 1, 1.0)):
@@ -3293,7 +3298,8 @@ def test_shared_builds_set_aside_profiles_built_elsewhere(
     op = "autotuner_test::shared_builds"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4, 8)), ),
-                          build_strategy=BuildStrategy.SHARED)
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED)
     real_claim = jit_share.SharedSweep.claim
     # Another rank holds the claim on the last profile (M = 8) and has run it.
     monkeypatch.setattr(jit_share.SharedSweep, "claim",
@@ -3352,7 +3358,8 @@ def test_shared_builds_set_aside_a_timed_profile_whose_kernel_is_busy(
     op = "autotuner_test::shared_builds_timed_busy"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4)), ),
-                          build_strategy=BuildStrategy.SHARED)
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED)
     runners = [MixedTacticsRunner()]
     with autotune():
         tuner.choose_one(op, runners, config,
@@ -3744,7 +3751,7 @@ def test_tuning_in_a_build_pass_shares_through_the_pool_store_not_a_refused_dir(
 def test_build_across_ranks_runs_only_claimed_builds(monkeypatch, tmp_path,
                                                      tune_mode_workers,
                                                      workers_on, shared_kernel):
-    """With several tactics under INDEPENDENT tuning, a build pass runs each distinct build
+    """With several tactics under INDEPENDENT_SHARED tuning, a build pass runs each distinct build
     (``TunableRunner.build_key``) this process claims once, before profiling, on the first
     profile that needs it, and leaves the builds other processes claimed to them; profiling
     then times every pair. A runner that cannot go to the worker processes (a local class)
@@ -3797,7 +3804,8 @@ def test_build_across_ranks_runs_only_claimed_builds(monkeypatch, tmp_path,
     tuner.clear_cache()
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(0, 0,
                                                                   (2, 4)), ),
-                          build_strategy=BuildStrategy.SHARED,
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED,
                           use_build_pool_in_warmup=workers_on)
     with tune_mode_workers.pass_scope(), autotune():
         tuner.choose_one(op, [runner], config,
@@ -3835,9 +3843,10 @@ def test_build_across_ranks_splits_the_builds_of_profiles_ranks_share(
     # One rank tunes M = 2, 4, the next M = 4, 8 (each also tunes its input's rows).
     for buckets in ((2, 4), (4, 8)):
         x = torch.zeros(buckets[-1], 64, device="cuda")
-        config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
-            0, 0, buckets), ),
-                              build_strategy=BuildStrategy.SHARED)
+        config = TuningConfig(
+            dynamic_tensor_specs=(DynamicTensorSpec(0, 0, buckets), ),
+            distributed_tuning_strategy=DistributedTuningStrategy.
+            INDEPENDENT_SHARED)
         tuner._build_across_ranks("autotuner_test::ranks_share_profiles",
                                   [runner],
                                   tuner._optimization_profiles(config, [x]),
@@ -4093,7 +4102,7 @@ def test_default_parallel_jit_warmup_threads(monkeypatch, host_cpus, affinity,
 @pytest.mark.parametrize("sharing", [False, True])
 def test_the_warmup_pool_runs_the_profiles_this_process_claims(
         monkeypatch, tmp_path, sharing):
-    """An op with both parallel_jit_warmup and the SHARED build strategy runs
+    """An op with both parallel_jit_warmup and INDEPENDENT_SHARED tuning runs
     its sweep on the warmup pool. When the processes share their JIT builds,
     the pool runs only the profiles this process claims; the profiling then
     runs every profile on the calling thread, a profile another process claimed
@@ -4114,7 +4123,8 @@ def test_the_warmup_pool_runs_the_profiles_this_process_claims(
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, buckets), ),
                           parallel_jit_warmup=4,
-                          build_strategy=BuildStrategy.SHARED)
+                          distributed_tuning_strategy=DistributedTuningStrategy.
+                          INDEPENDENT_SHARED)
     x = torch.randn(128, 64, device="cuda")
     w = torch.randn(64, 128, device="cuda")
     caller = threading.get_ident()
@@ -4225,7 +4235,8 @@ def test_tune_mode_builds_each_kernel_once_and_leaves_claimed_ones_to_their_rank
     open(theirs.claim, "w").close()
     config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
-        build_strategy=BuildStrategy.SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.
+        INDEPENDENT_SHARED,
         use_build_pool_in_warmup=True,
     )
     with tune_mode_workers.pass_scope(), autotune():

@@ -35,10 +35,9 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.utils import fp8_quantize
 
-from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
-                         DistributedTuningStrategy, DynamicTensorSpec,
-                         OptimizationProfile, TunableRunner, TuningConfig,
-                         autotune)
+from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
+                         DynamicTensorSpec, OptimizationProfile, TunableRunner,
+                         TuningConfig, autotune)
 from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
@@ -837,12 +836,16 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
     builds_from_shapes = True
 
     # In a rehearsal, FlashInfer's CUTLASS MXFP8 module, which build() compiles,
-    # builds on the build pool (prebuild_flashinfer_mxfp8_gemm).
+    # builds on the build pool (prebuild_flashinfer_mxfp8_gemm). The module lands
+    # in FlashInfer's JIT directory, which every process loads, so the ranks that
+    # share JIT builds split the builds.
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(
             0, 0, get_power_of_2_num_tokens_buckets,
             next_positive_power_of_2), ),
         constraint_specs=(ConstraintSpec(1, 0, _mxfp8_scale_infer_shape), ),
+        distributed_tuning_strategy=DistributedTuningStrategy.
+        INDEPENDENT_SHARED,
         use_build_pool_in_rehearsal=True,
     )
 
@@ -2356,7 +2359,7 @@ class fp8SwapABGemmRunner(TunableRunner):
     # and inference falls back to a slower uncompiled path.
     # `exclude_from_cache=True` keeps the in-process cache working but
     # ensures the tuning (and the JIT warmup it triggers) repeats on
-    # every process startup. `build_strategy=BuildStrategy.SHARED` lets the
+    # every process startup. `DistributedTuningStrategy.INDEPENDENT_SHARED` lets the
     # ranks split those builds, instead of each running them on its thread
     # pool, when they share JIT builds (TLLM_JIT_SHARE_DIR, or by default the
     # launch's directory on each node).
@@ -2365,7 +2368,8 @@ class fp8SwapABGemmRunner(TunableRunner):
             0, 0, deep_gemm_jit_warmup_buckets), ),
         exclude_from_cache=True,
         parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
-        build_strategy=BuildStrategy.SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.
+        INDEPENDENT_SHARED,
     )
 
     def __init__(self, output_dtype: torch.dtype, disable_ue8m0_cast: bool,
@@ -2421,7 +2425,8 @@ class Fp8PrequantizedSwapABGemmRunner(TunableRunner):
             1, 0, lambda input_shapes: input_shapes[0][0]), ),
         exclude_from_cache=True,
         parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
-        build_strategy=BuildStrategy.SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.
+        INDEPENDENT_SHARED,
     )
 
     def __init__(self, output_dtype: torch.dtype,

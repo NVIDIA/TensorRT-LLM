@@ -43,8 +43,7 @@ from cuda.bindings import driver
 import tensorrt_llm
 from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm._torch.build_pool import (BUILT, CLAIMED, FAILED, PRESENT,
-                                            REFUSED, Build, BuildPool,
-                                            BuildStrategy, Claim)
+                                            REFUSED, Build, BuildPool, Claim)
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.modules.multi_stream_utils import no_eager_forks
 from tensorrt_llm._torch.nccl_window_graph import (
@@ -167,17 +166,47 @@ class DistributedTuningStrategy(enum.Enum):
     Args:
         BROADCAST: One rank (rank 0) tunes and broadcasts results to others
         INDEPENDENT: Each rank tunes independently (default for non-comm ops)
+        INDEPENDENT_SHARED: Each rank tunes independently, and the ranks that share JIT builds
+            (tensorrt_llm._jit_share) split the op's kernel builds before they profile: each
+            kernel is built by the rank that claims it and loaded by the others. For DeepGEMM
+            kernels and CuTe DSL kernels kept in the runner class's ``kernel_cache`` (or in a
+            library's cache its ``share_library_kernel_caches()`` shares).
         MERGE: All ranks participate in tuning and reach merge
         PARALLEL: All ranks participate in tuning. One plan of the (profile, runner, tactic)
             items of every profile a call tunes, or in a tuning pass of every call the pass
             defers (``AutoTuner.tuning_pass``), gives each rank its share to time
             (:func:`plan_parallel_items`), and the merge keeps the fastest. A rank times every
             pair of a profile that some other rank of the group does not tune.
+        PARALLEL_SHARED: PARALLEL, and the ranks that share JIT builds share the kernels they
+            compile, as under INDEPENDENT_SHARED.
     """
     BROADCAST = "broadcast"
     INDEPENDENT = "independent"
+    INDEPENDENT_SHARED = "independent_shared"
     MERGE = "merge"
     PARALLEL = "parallel"
+    PARALLEL_SHARED = "parallel_shared"
+
+    @property
+    def tunes_independently(self) -> bool:
+        """Whether each rank tunes on its own, with no collective call, and keeps its own cache
+        entries (INDEPENDENT, INDEPENDENT_SHARED)."""
+        return self in (DistributedTuningStrategy.INDEPENDENT,
+                        DistributedTuningStrategy.INDEPENDENT_SHARED)
+
+    @property
+    def tunes_in_parallel(self) -> bool:
+        """Whether the ranks of a tuning group split the op's timing (PARALLEL,
+        PARALLEL_SHARED)."""
+        return self in (DistributedTuningStrategy.PARALLEL,
+                        DistributedTuningStrategy.PARALLEL_SHARED)
+
+    @property
+    def shares_builds(self) -> bool:
+        """Whether the ranks that share JIT builds share the op's kernels (INDEPENDENT_SHARED,
+        PARALLEL_SHARED)."""
+        return self in (DistributedTuningStrategy.INDEPENDENT_SHARED,
+                        DistributedTuningStrategy.PARALLEL_SHARED)
 
 
 @dataclass(slots=True, unsafe_hash=True)
@@ -275,11 +304,6 @@ class TuningConfig:
             rank is pinned to a subset, up to 32: neighbouring sweep points often select
             the same kernel and compile it twice, so more threads keep paying off.
             TLLM_AUTOTUNER_PARALLEL_JIT_WARMUP overrides the thread count.
-        build_strategy (BuildStrategy): How the ranks split the op's kernel builds. PER_RANK:
-            each rank builds every kernel it needs. SHARED: when the ranks share JIT builds
-            (tensorrt_llm._jit_share), each kernel is built by the rank that claims it and loaded
-            by the others. For DeepGEMM kernels and CuTe DSL kernels kept in the runner class's
-            ``kernel_cache`` (or in a library's cache its ``share_library_kernel_caches()`` shares).
         cold_l2_flush_bytes (int): When > 0, every timed repeat first reads a buffer of this many
             bytes (evicting the operands, weights included, from L2) and each repeat is timed alone
             with %globaltimer stamps inside one CUDA graph; the median repeat is the tactic's time.
@@ -304,7 +328,6 @@ class TuningConfig:
     distributed_tuning_strategy: DistributedTuningStrategy = DistributedTuningStrategy.INDEPENDENT
     exclude_from_cache: bool = False
     parallel_jit_warmup: int = 0
-    build_strategy: BuildStrategy = BuildStrategy.PER_RANK
     cold_l2_flush_bytes: int = 0
     use_build_pool_in_warmup: bool = False
     use_build_pool_in_rehearsal: bool = False
@@ -954,12 +977,13 @@ class AutoTunerProfilingCache:
         - JSON format provides human-readable output and cross-platform compatibility
 
     Cache organization:
-        - Ops with INDEPENDENT strategy are stored per-rank (rank_0, rank_1, ...)
-        - Ops with non-INDEPENDENT strategy (BROADCAST, MERGE, PARALLEL) are stored
+        - Ops that tune independently (INDEPENDENT, INDEPENDENT_SHARED) are stored per-rank
+          (rank_0, rank_1, ...)
+        - The other ops (BROADCAST, MERGE, PARALLEL, PARALLEL_SHARED) are stored
           in a shared dict since all ranks share the same tuning results
     """
 
-    # Key for shared cache entries (non-INDEPENDENT ops)
+    # Key for shared cache entries (ops that do not tune independently)
     SHARED_CACHE_KEY = "shared"
 
     def __init__(self):
@@ -1025,8 +1049,7 @@ class AutoTunerProfilingCache:
         # (runner, tactic) pairs and records its own fastest, so after the
         # merge a shape can hold one entry per runner: the winner is the
         # fastest of them, not the first runner in the list.
-        parallel = (tuning_config.distributed_tuning_strategy ==
-                    DistributedTuningStrategy.PARALLEL)
+        parallel = tuning_config.distributed_tuning_strategy.tunes_in_parallel
         found = None
         for idx, r in enumerate(runners):
             if (cache_key := self.get_cache_key(
@@ -1076,7 +1099,7 @@ class AutoTunerProfilingCache:
 
     def add_independent_op(self, custom_op: str,
                            strategy: DistributedTuningStrategy) -> None:
-        if strategy != DistributedTuningStrategy.INDEPENDENT:
+        if not strategy.tunes_independently:
             self.independent_op.add(custom_op)
 
     def add_excluded_op(self, custom_op: str) -> None:
@@ -1098,8 +1121,8 @@ class AutoTunerProfilingCache:
 
         Returns:
             A tuple of (shared_cache, rank_cache) where:
-            - shared_cache: entries for non-INDEPENDENT ops (BROADCAST, MERGE, PARALLEL)
-            - rank_cache: entries for INDEPENDENT ops
+            - shared_cache: entries for BROADCAST, MERGE, PARALLEL and PARALLEL_SHARED ops
+            - rank_cache: entries for INDEPENDENT and INDEPENDENT_SHARED ops
             Entries belonging to `self.excluded_op` are dropped from both
             partitions so they never reach disk.
         """
@@ -1121,8 +1144,8 @@ class AutoTunerProfilingCache:
         """Save the profiling cache to disk in JSON format.
 
         Cache entries are organized based on distributed strategy:
-        - INDEPENDENT ops are saved per-rank (rank_0, rank_1, ...)
-        - Non-INDEPENDENT ops (BROADCAST, MERGE, PARALLEL) are saved in a shared dict
+        - INDEPENDENT and INDEPENDENT_SHARED ops are saved per-rank (rank_0, rank_1, ...)
+        - BROADCAST, MERGE, PARALLEL and PARALLEL_SHARED ops are saved in a shared dict
         - Ops marked `exclude_from_cache=True` are dropped entirely.
 
         Args:
@@ -1168,13 +1191,13 @@ class AutoTunerProfilingCache:
             with _exclusive_cache_lock(lock_path):
                 current_cache = self._read_existing_cache(file_path)
 
-                # Merge shared cache entries (non-INDEPENDENT ops)
+                # Merge shared cache entries (ops that do not tune independently)
                 if self.SHARED_CACHE_KEY not in current_cache:
                     current_cache[self.SHARED_CACHE_KEY] = {}
                 current_cache[self.SHARED_CACHE_KEY].update(
                     serialized_shared_cache)
 
-                # Merge rank-specific cache entries (INDEPENDENT ops).
+                # Merge rank-specific cache entries (ops that tune independently).
                 # MUST be a merge (not assignment): a concurrent writer
                 # that committed its rank_{rank} contribution between
                 # this writer's load_cache and save_cache would otherwise
@@ -1229,8 +1252,8 @@ class AutoTunerProfilingCache:
     def load_cache(self, file_path: Union[str, Path], rank: int) -> None:
         """Load the profiling cache from disk in JSON format.
 
-        Loads both shared cache entries (non-INDEPENDENT ops) and rank-specific
-        entries (INDEPENDENT ops) and merges them into the current cache.
+        Loads both shared cache entries (ops that do not tune independently) and rank-specific
+        entries (ops that tune independently) and merges them into the current cache.
 
         Args:
             file_path: Path to the cache file
@@ -1834,8 +1857,7 @@ class AutoTuner:
             # PARALLEL: this rank's share of each profile, from one plan of the whole call.
             planned = (self._plan_parallel_call(
                 custom_op, runners, profiles, inputs, tuning_config, is_pending,
-                undealt, **kwargs)
-                       if strategy == DistributedTuningStrategy.PARALLEL
+                undealt, **kwargs) if strategy.tunes_in_parallel
                        and self._is_distributed() else None)
 
             def profile_one(p: OptimizationProfile) -> None:
@@ -1860,8 +1882,7 @@ class AutoTuner:
                         **kwargs)
                 new_tuning_failure_occurred = new_tuning_failure_occurred or has_tuning_failure_occurred
 
-            share_builds = (tuning_config.build_strategy is BuildStrategy.SHARED
-                            and jit_share.enabled())
+            share_builds = (strategy.shares_builds and jit_share.enabled())
             built_in_pool = False
             if self._builds_in_pool(tuning_config):
                 jit_share.share_kernel_caches(runners)
@@ -1886,8 +1907,7 @@ class AutoTuner:
                                               tuning_config,
                                               shared_pending=is_pending,
                                               **kwargs)
-                elif (tuning_config.distributed_tuning_strategy ==
-                      DistributedTuningStrategy.INDEPENDENT):
+                elif strategy is DistributedTuningStrategy.INDEPENDENT_SHARED:
                     self._build_across_ranks(custom_op, runners, profiles,
                                              inputs, tuning_config, is_pending,
                                              **kwargs)
@@ -2051,8 +2071,7 @@ class AutoTuner:
     def _defers(self, tuning_config: TuningConfig) -> bool:
         """Whether a tune-mode call of ``tuning_config``'s op is left to the tuning pass's end."""
         return (self._tuning_pass is not None
-                and tuning_config.distributed_tuning_strategy
-                == DistributedTuningStrategy.PARALLEL
+                and tuning_config.distributed_tuning_strategy.tunes_in_parallel
                 and not tuning_config.exclude_from_cache
                 and not self._profiling_depth and self._is_distributed()
                 and not self.mapping.has_pp())
@@ -2160,7 +2179,7 @@ class AutoTuner:
             profiling_begin = time.perf_counter()
             failed = set()
             shared = any(
-                call.tuning_config.build_strategy is BuildStrategy.SHARED
+                call.tuning_config.distributed_tuning_strategy.shares_builds
                 for call in deferred.calls)
             with self._shared_profile_graph_pool(), (
                     jit_share.wait_until(time.time() +
@@ -2236,7 +2255,7 @@ class AutoTuner:
             custom_op, strategy=tuning_config.distributed_tuning_strategy)
         self.stats.tuned_op_profiled_configs.setdefault(custom_op, 0)
         self.stats.failed_profiling_count.setdefault(custom_op, set())
-        if tuning_config.build_strategy is BuildStrategy.SHARED and jit_share.enabled(
+        if tuning_config.distributed_tuning_strategy.shares_builds and jit_share.enabled(
         ):
             jit_share.share_kernel_caches(runners)
 
@@ -2257,9 +2276,8 @@ class AutoTuner:
         """Whether the op profiles one (runner, tactic) per profile, judged on its first
         profile not yet tuned: the single-pair shortcut, where profiling a profile is the
         call that builds its kernel."""
-        if tuning_config.distributed_tuning_strategy in (
-                DistributedTuningStrategy.MERGE,
-                DistributedTuningStrategy.PARALLEL):
+        strategy = tuning_config.distributed_tuning_strategy
+        if strategy is DistributedTuningStrategy.MERGE or strategy.tunes_in_parallel:
             return False
         first = next((p for p in profiles if is_pending(p)), None)
         if first is None:
@@ -2407,7 +2425,7 @@ class AutoTuner:
         ]
         if not pending:
             return
-        share_builds = (tuning_config.build_strategy is BuildStrategy.SHARED
+        share_builds = (tuning_config.distributed_tuning_strategy.shares_builds
                         and jit_share.enabled())
         with torch.inference_mode():
             listed = self._pool_builds(custom_op, runners, pending, inputs,
@@ -2702,11 +2720,10 @@ class AutoTuner:
         from a plan of the call or of the tuning pass; None to time every pair."""
         # PARALLEL ranks profile different tactics, so window requests here would diverge the
         # per-rank pools and let a later request register a window collectively on some ranks only.
-        window_guard = (nccl_window_allocation_suppressed()
-                        if tuning_config.distributed_tuning_strategy
-                        == DistributedTuningStrategy.PARALLEL
-                        and self._is_distributed() else
-                        contextlib.nullcontext())
+        window_guard = (
+            nccl_window_allocation_suppressed()
+            if tuning_config.distributed_tuning_strategy.tunes_in_parallel
+            and self._is_distributed() else contextlib.nullcontext())
         with window_guard, nccl_window_tensor_scope(input_tensors) as scope:
             scope.escape(input_tensors)
             if tuning_config.inputs_pre_hook is not None:
@@ -2774,9 +2791,9 @@ class AutoTuner:
         # tactics has only one entry we must still time it — the shortcut
         # would record min_time=0.0, which collides with peer ranks' 0.0
         # in the tie-break and silently drops slower tactics on the floor.
-        if total_pairs == 1 and tuning_config.distributed_tuning_strategy not in (
-                DistributedTuningStrategy.MERGE,
-                DistributedTuningStrategy.PARALLEL):
+        strategy = tuning_config.distributed_tuning_strategy
+        if (total_pairs == 1 and strategy is not DistributedTuningStrategy.MERGE
+                and not strategy.tunes_in_parallel):
             # Single-pair shortcut. There is nothing to compare against, so
             # the timed warmup + profile-repeat loop is pure overhead. We
             # fire one forward call on every rank to drive any JIT side
@@ -3746,8 +3763,8 @@ class AutoTuner:
         under BROADCAST rank 0 profiles alone, so a collective there never
         completes.
         """
-        return (strategy != DistributedTuningStrategy.INDEPENDENT
-                and self._is_distributed() and not self._profiling_depth)
+        return (not strategy.tunes_independently and self._is_distributed()
+                and not self._profiling_depth)
 
     def _hit_on_all_ranks(self, is_cache_hit: bool) -> bool:
         """Whether ``is_cache_hit`` holds on every rank (host all-gather)."""
@@ -3779,11 +3796,11 @@ class AutoTuner:
 
         if strategy == DistributedTuningStrategy.BROADCAST:
             self._broadcast_cache_data(custom_op)
-        elif strategy == DistributedTuningStrategy.INDEPENDENT:
+        elif strategy.tunes_independently:
             return
         elif strategy == DistributedTuningStrategy.MERGE:
             self._merge_cache_data(custom_op)
-        elif strategy == DistributedTuningStrategy.PARALLEL:
+        elif strategy.tunes_in_parallel:
             self._merge_cache_data(custom_op)
         else:
             logger.error(
@@ -3843,8 +3860,10 @@ class AutoTuner:
             return self._tuning_group()[1] == 0
         elif strategy in {
                 DistributedTuningStrategy.INDEPENDENT,
+                DistributedTuningStrategy.INDEPENDENT_SHARED,
                 DistributedTuningStrategy.MERGE,
                 DistributedTuningStrategy.PARALLEL,
+                DistributedTuningStrategy.PARALLEL_SHARED,
         }:
             # All ranks tune independently
             return True

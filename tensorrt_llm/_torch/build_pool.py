@@ -115,8 +115,9 @@ _CacheInfo = collections.namedtuple("CacheInfo", ["hits", "misses", "maxsize", "
 
 
 class BuildStrategy(enum.Enum):
-    """How the processes of a launch split an op's kernel builds (the autotuner's
-    ``TuningConfig.build_strategy``, KernelBuilder's ``BuildConfig.strategy``).
+    """How the processes of a launch split an op's kernel builds (KernelBuilder's
+    ``BuildConfig.strategy``; the autotuner's ``DistributedTuningStrategy.INDEPENDENT_SHARED``
+    and ``PARALLEL_SHARED`` share builds as ``SHARED`` does).
 
     * ``PER_RANK``: each process builds every kernel it needs.
     * ``SHARED``: the processes that share their JIT builds (``TLLM_JIT_SHARE_DIR``, or by
