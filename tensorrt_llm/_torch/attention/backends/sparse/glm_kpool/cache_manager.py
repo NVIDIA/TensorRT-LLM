@@ -96,7 +96,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
     @override
     def __init__(
         self,
-        *args,
+        *,
         sparse_layer_ids: Sequence[int] | None = None,
         index_state_dim: int | None = None,
         kda_replay_num_spec: int | None = None,
@@ -105,7 +105,8 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         use_replay_state_update: bool = False,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        **kwargs,
+        sparse_attention_config: object = None,
+        **pool_args,
     ) -> None:
         """Build the hybrid manager with one indexer buffer per sparse layer.
 
@@ -131,12 +132,13 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             model: Built model, used to resolve KDA speculative options when
                 ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
         """
+        del sparse_attention_config
         if model_config is not None:
             # The sparse MLA layers keep one head of the latent and RoPE widths.
             text_config = unwrap_glm5_next_text_config(model_config.pretrained_config)
-            kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
-            kwargs["num_kv_heads"] = 1
-            kwargs["head_dim"] = int(text_config.kv_lora_rank) + int(
+            pool_args["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            pool_args["num_kv_heads"] = 1
+            pool_args["head_dim"] = int(text_config.kv_lora_rank) + int(
                 getattr(text_config, "qk_rope_head_dim", 0) or 0
             )
             if index_state_dim is None:
@@ -146,7 +148,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         # Set before super().__init__: the base _build_base_config calls
         # _extra_buffers_per_layer, which reads both of these.
         if sparse_layer_ids is None:
-            layer_mask = kwargs.get("layer_mask")
+            layer_mask = pool_args.get("layer_mask")
             if layer_mask is None:
                 raise ValueError(
                     "Glm5NextCacheManager needs layer_mask or sparse_layer_ids "
@@ -163,20 +165,20 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         if use_replay_state_update:
             raise ValueError("GLM KDA does not support Mamba2 replay")
         kda_draft_records, kda_mtp_replay = resolve_kda_spec_options(
-            kwargs.get("spec_config"),
+            pool_args.get("spec_config"),
             model,
             kda_draft_records=kda_draft_records,
             kda_mtp_replay=kda_mtp_replay,
         )
-        self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
-        self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
+        self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(**pool_args)
 
     @override
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:

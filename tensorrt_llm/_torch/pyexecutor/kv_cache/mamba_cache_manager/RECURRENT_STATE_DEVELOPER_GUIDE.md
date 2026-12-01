@@ -178,11 +178,12 @@ Everything lives in the family's model file and family module.
 ### Construction
 
 `_create_kv_cache_manager` builds the recurrent manager of every family in one branch, which it
-enters when the model class declares recurrent state. The branch writes the state geometry, the
-layer masks and the arguments common to the families once, and passes `model_config`, `model`
-and `sparse_attention_config` to a V2 manager's `__init__`. Each V2 family manager subclass
-resolves its own attention geometry and family options inside `__init__` before calling
-`super().__init__`:
+enters when the model class declares recurrent state. For V2 managers, the branch passes
+`mamba_params` (`MambaKVCacheParams`), the resolved layer masks, the shared KV-cache arguments, and
+`model_config`, `model`, and `sparse_attention_config` as keyword arguments. `MambaHybridCacheManagerV2`
+and every V2 family manager subclass have keyword-only constructors; each subclass resolves its own
+attention geometry and family options inside `__init__`, stops family-specific arguments at the
+child, and forwards `**pool_args` to `super().__init__`:
 
 - **Attention geometry**: `MambaHybridCacheManagerV2` receives the config's plain attention KV
   geometry (`SELF`, `num_kv_heads`, `head_dim`). Families whose attention layers store an
@@ -191,14 +192,13 @@ resolves its own attention geometry and family options inside `__init__` before 
 - **Model- and config-derived options**: convolution section layout (`conv_state_layout`),
   `pretrained_config`, `mamba_ssm_stochastic_rounding` (Nemotron), `gdn_fused_verify` and
   `gdn_mtp_replay` (GDN), `inforward_snapshot_min_main` and QSA config (Qwen4Exp),
-  `kda_draft_records` and `kda_mtp_replay` (KDA), and `index_state_dim` (GLM5Next). `model` is
-  `None` when a manager is built without one, as the manager of a separate draft cache is.
-  Pre-allocation cost estimation (`_per_manager_cache_cost`) passes `model` to
-  `get_cache_size_per_token` as well, so each family's estimate resolves model-dependent replay
-  modes (`gdn_mtp_replay`, `kda_mtp_replay`) the same way its `__init__` does.
-- **Model-specific overrides**: a manager class that adds arguments for its model (such as a
-  `modeling_v2` family's hybrid manager) may also define `extra_init_kwargs(model_config)`,
-  which `_create_kv_cache_manager` merges before calling the constructor on both V2 and V1 paths.
+  `kda_draft_records` and `kda_mtp_replay` (KDA), `index_state_dim` (GLM5Next), and
+  model-specific target options read from `model_config` (such as Kimi K3.1 DSA / Rubin
+  cache managers). `model` is `None` when a manager is built without one, as the manager of a
+  separate draft cache is. Pre-allocation cost estimation (`_per_manager_cache_cost`) passes
+  `model` to `get_cache_size_per_token` as well, so each family's estimate resolves
+  model-dependent replay modes (`gdn_mtp_replay`, `kda_mtp_replay`) the same way its `__init__`
+  does.
 
 A manager that lays out the attention layers of an NVFP4 MLA model together with the recurrent
 state lists `Fp4MlaLayoutHooks` in its bases (see `../REGIONS_DEVELOPER_GUIDE.md`), as Kimi K3's

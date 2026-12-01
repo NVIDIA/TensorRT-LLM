@@ -493,17 +493,19 @@ def test_kimi_explicit_v2_manager_geometry(monkeypatch: pytest.MonkeyPatch) -> N
     manager, args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
     assert args == ()
     assert isinstance(kwargs, dict)
-    assert kwargs["mamba_d_state"] == 8
-    assert kwargs["mamba_d_conv"] == 4
-    assert kwargs["mamba_num_heads"] == 4
-    assert kwargs["mamba_n_groups"] == 4
-    assert kwargs["mamba_head_dim"] == 8
-    assert kwargs["mamba_num_layers"] == 2
+    mamba_params = kwargs["mamba_params"]
+    assert isinstance(mamba_params, MambaKVCacheParams)
+    assert mamba_params.state_size == 8
+    assert mamba_params.conv_kernel == 4
+    assert mamba_params.num_heads == 4
+    assert mamba_params.n_groups == 4
+    assert mamba_params.head_dim == 8
+    assert mamba_params.num_mamba_layers == 2
+    assert mamba_params.mamba_layer_mask == [True, False, True, False]
+    assert mamba_params.dtype == torch.bfloat16
+    assert mamba_params.mamba_ssm_cache_dtype == torch.float32
     assert kwargs["mamba_layer_mask"] == [True, False, True, False]
-    assert kwargs["mamba_cache_dtype"] == torch.bfloat16
-    assert kwargs["mamba_ssm_cache_dtype"] == torch.float32
     assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
-    assert kwargs["num_layers"] == 2
     assert kwargs["layer_mask"] == [False, True, False, True]
     assert kwargs["num_kv_heads"] == 1
     assert kwargs["head_dim"] == 40
@@ -817,78 +819,6 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
     assert kda_with_model != kda_without_model
 
 
-@pytest.mark.parametrize(
-    "base_cls, use_v2, overridden_key, untouched_key, untouched_value",
-    [
-        (KimiK3HybridCacheManager, True, "pretrained_config", "conv_state_layout", "q_k_v"),
-        (CppMambaHybridCacheManager, False, "model_type", "model_type", None),
-    ],
-    ids=["v2", "cpp_v1"],
-)
-def test_recurrent_manager_merges_extra_init_kwargs(
-    monkeypatch: pytest.MonkeyPatch,
-    base_cls: type,
-    use_v2: bool,
-    overridden_key: str,
-    untouched_key: str,
-    untouched_value: object,
-) -> None:
-    """A manager subclass defining ``extra_init_kwargs`` (e.g. a modeling_v2 hybrid manager)
-    merges its arguments after the shared/legacy arguments on both V2 and V1 paths."""
-    captured: dict[str, object] = {}
-    override_sentinel = object()
-
-    if use_v2:
-        monkeypatch.setattr(
-            MambaHybridCacheManagerV2,
-            "__init__",
-            lambda self, *args, **kwargs: captured.update(base_kwargs=kwargs),
-        )
-
-    class SubclassManager(base_cls):
-        @classmethod
-        def extra_init_kwargs(cls, model_config) -> dict[str, object]:
-            return {
-                overridden_key: override_sentinel,
-                "sparse_attention_config": model_config.sparse_attention_config,
-                "custom_flag": "from-subclass",
-            }
-
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            captured["kwargs"] = dict(kwargs)
-            if use_v2:
-                super().__init__(*args, **kwargs)
-
-    sentinel_sparse = SimpleNamespace(algorithm="dsa")
-    model_config = _kimi_model_config()
-    model_config.sparse_attention_config = sentinel_sparse
-
-    _create_kv_cache_manager(
-        model_engine=None,
-        kv_cache_manager_cls=SubclassManager,
-        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
-        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=use_v2),
-        tokens_per_block=64,
-        max_seq_len=2048,
-        max_batch_size=4,
-        spec_config=None,
-        sparse_attention_config=sentinel_sparse,
-        max_num_tokens=256,
-        max_beam_width=1,
-        kv_connector_manager=None,
-        model_config=model_config,
-        dtype=torch.bfloat16,
-        is_draft=False,
-    )
-
-    kwargs = captured["base_kwargs"] if use_v2 else captured["kwargs"]
-    assert kwargs[overridden_key] is override_sentinel
-    if untouched_value is not None:
-        assert kwargs[untouched_key] == untouched_value
-    assert captured["kwargs"]["sparse_attention_config"] is sentinel_sparse
-    assert kwargs["custom_flag"] == "from-subclass"
-
-
 @pytest.mark.parametrize("max_draft_len, replay_enabled", [(7, True), (8, False)])
 def test_kimi_kda_replay_respects_fused_verify_draft_limit(
     monkeypatch: pytest.MonkeyPatch, max_draft_len: int, replay_enabled: bool
@@ -989,18 +919,21 @@ def test_v2_manager_rejects_model_type_kwarg() -> None:
     **kwargs is how the TRTLLM-15216 wrong-layout bug went unnoticed."""
     with pytest.raises(TypeError, match="conv_state_layout"):
         MambaHybridCacheManagerV2(
-            16,  # mamba_d_state
-            4,  # mamba_d_conv
-            8,  # mamba_num_heads
-            1,  # mamba_n_groups
-            16,  # mamba_head_dim
-            2,  # mamba_num_layers
-            [True, True],  # mamba_layer_mask
-            torch.float16,
-            torch.float16,
-            KvCacheConfig(),
-            CacheTypeCpp.SELF,
-            num_layers=0,
+            mamba_params=MambaKVCacheParams(
+                state_size=16,
+                conv_kernel=4,
+                num_heads=8,
+                n_groups=1,
+                head_dim=16,
+                mamba_layer_mask=[True, True],
+                target_full_attention_layer_mask=[False, False],
+                num_mamba_layers=2,
+                num_draft_layers=0,
+                dtype=torch.float16,
+                mamba_ssm_cache_dtype=torch.float16,
+            ),
+            kv_cache_config=KvCacheConfig(),
+            kv_cache_type=CacheTypeCpp.SELF,
             num_kv_heads=1,
             head_dim=16,
             tokens_per_block=32,
@@ -3328,15 +3261,19 @@ def _build_v2_hybrid_fp4_mla(
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.delenv(KIMI_K3_FP8_KV_LAYERS_ENV, raising=False)
     return KimiK3HybridCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=8,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False],
-        mamba_cache_dtype=torch.float16,
-        mamba_ssm_cache_dtype=torch.float16,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=torch.float16,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=1024,
             dtype="nvfp4",
@@ -3349,7 +3286,6 @@ def _build_v2_hybrid_fp4_mla(
             ),
         ),
         kv_cache_type=CacheTypeCpp.SELFKONLY,
-        num_layers=1,
         num_kv_heads=1,
         head_dim=96,
         tokens_per_block=FP4_MLA_TOKENS_PER_BLOCK,
@@ -4514,18 +4450,21 @@ def _build_v2_hybrid_with_mamba_layer(
 
     manager_cls = ModelStateManager
     return manager_cls(
-        mamba_d_state=mamba_d_state,
-        mamba_d_conv=mamba_d_conv,
-        mamba_num_heads=mamba_num_heads,
-        mamba_n_groups=mamba_n_groups,
-        mamba_head_dim=mamba_head_dim,
-        mamba_num_layers=num_mamba_layers,
-        mamba_layer_mask=mamba_mask,
-        mamba_cache_dtype=torch.float16,
-        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
+        mamba_params=MambaKVCacheParams(
+            state_size=mamba_d_state,
+            conv_kernel=mamba_d_conv,
+            num_heads=mamba_num_heads,
+            n_groups=mamba_n_groups,
+            head_dim=mamba_head_dim,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_mamba_layers,
+            num_draft_layers=0,
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
+        ),
         kv_cache_config=kv_cache_config,
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=num_attention_layers + num_draft_layers,
         num_kv_heads=num_kv_heads,
         head_dim=64,
         tokens_per_block=32,
@@ -7079,23 +7018,28 @@ def _v2_kda_replay_manager_with_large_slots(manager_cls=KimiK3HybridCacheManager
     than the replay region's fixed slot count, and runs out before the attention pages do. max_util_for_resume 1.0
     lets resume admit caches until the pool is full."""
     num_mamba_layers = 6
+    mamba_mask = [True] * num_mamba_layers + [False]
+    attn_mask = [False] * num_mamba_layers + [True]
     if manager_cls is Glm5NextCacheManager:
         kwargs.setdefault("index_state_dim", 16)
     return manager_cls(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=6,
-        mamba_n_groups=6,
-        mamba_head_dim=128,
-        mamba_num_layers=num_mamba_layers,
-        mamba_layer_mask=[True] * num_mamba_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=6,
+            n_groups=6,
+            head_dim=128,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_mamba_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -7104,7 +7048,7 @@ def _v2_kda_replay_manager_with_large_slots(manager_cls=KimiK3HybridCacheManager
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=2),
-        layer_mask=[False] * num_mamba_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_replay_num_spec=2,
@@ -7809,21 +7753,26 @@ def _v2_mamba2_replay_manager_with_large_slots():
     grain, so the SSM pool holds a handful of slots, fewer than the replay region's fixed slot count, and runs out
     before the attention pages do. max_util_for_resume 1.0 lets resume admit caches until the pool is full."""
     num_mamba_layers = 6
+    mamba_mask = [True] * num_mamba_layers + [False]
+    attn_mask = [False] * num_mamba_layers + [True]
     return NemotronHybridCacheManager(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=16,
-        mamba_n_groups=1,
-        mamba_head_dim=64,
-        mamba_num_layers=num_mamba_layers,
-        mamba_layer_mask=[True] * num_mamba_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=16,
+            n_groups=1,
+            head_dim=64,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_mamba_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -7832,7 +7781,7 @@ def _v2_mamba2_replay_manager_with_large_slots():
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=2),
-        layer_mask=[False] * num_mamba_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         use_replay_state_update=True,
     )
@@ -10356,21 +10305,28 @@ def _v2_gdn_replay_manager_with_large_slots(
     than the living caches allow, and runs out before the attention pages do. max_util_for_resume 1.0 lets resume
     admit caches until the pool is full."""
     num_gdn_layers = 6
+    mamba_mask = [True] * num_gdn_layers + [False]
+    attn_mask = [False] * num_gdn_layers + [True]
     return manager_cls(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=16,
-        mamba_n_groups=4,
-        mamba_head_dim=128,
-        mamba_num_layers=num_gdn_layers,
-        mamba_layer_mask=[True] * num_gdn_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.bfloat16 if flashinfer_ring or bf16_states else torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=16,
+            n_groups=4,
+            head_dim=128,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_gdn_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.bfloat16
+            if flashinfer_ring or bf16_states
+            else torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -10379,7 +10335,7 @@ def _v2_gdn_replay_manager_with_large_slots(
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=3),
-        layer_mask=[False] * num_gdn_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         use_replay_state_update=True,
         gdn_mtp_replay=gdn_mtp_replay,
@@ -10887,18 +10843,21 @@ def test_v2_gdn_mtp_replay_is_selected_when_supported(
     monkeypatch.setattr(gdn_cache_manager, "get_sm_version", lambda: sm)
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", cute_dsl)
     mgr = Qwen35HybridCacheManager(
-        mamba_d_state=head_dim,
-        mamba_d_conv=4,
-        mamba_num_heads=16,
-        mamba_n_groups=4,
-        mamba_head_dim=head_dim,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True, False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=ssm_dtype,
+        mamba_params=MambaKVCacheParams(
+            state_size=head_dim,
+            conv_kernel=4,
+            num_heads=16,
+            n_groups=4,
+            head_dim=head_dim,
+            mamba_layer_mask=[True, True, False],
+            target_full_attention_layer_mask=[False, False, True],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=ssm_dtype,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=4096, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,

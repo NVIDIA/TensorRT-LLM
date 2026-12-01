@@ -1537,7 +1537,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     @override
     def __init__(
         self,
-        *args,
+        *,
         kda_replay_num_spec: int | None = None,
         kda_draft_records: bool | None = None,
         kda_mtp_replay: bool | None = None,
@@ -1545,7 +1545,8 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         layer_specs: Sequence[KVCacheLayerSpec] | None = None,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        **kwargs,
+        sparse_attention_config: object = None,
+        **pool_args,
     ) -> None:
         """See the class docstring.
 
@@ -1568,6 +1569,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             model: Built model, used to resolve KDA speculative options when
                 ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
         """
+        del sparse_attention_config
         if use_replay_state_update:
             raise ValueError("KDA replay and Mamba2 replay are mutually exclusive")
         if model_config is not None:
@@ -1575,28 +1577,28 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
 
             text_config = unwrap_kimi_text_config(model_config.pretrained_config)
             # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
-            kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
-            kwargs["num_kv_heads"] = 1
-            kwargs["head_dim"] = text_config.kv_lora_rank + text_config.qk_rope_head_dim
+            pool_args["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            pool_args["num_kv_heads"] = 1
+            pool_args["head_dim"] = text_config.kv_lora_rank + text_config.qk_rope_head_dim
             # The manager reads the MLA geometry and the per-layer KV dtype policy from the model
             # config when it composes the FP4 MLA cache layout.
-            kwargs.setdefault("pretrained_config", model_config.pretrained_config)
+            pool_args.setdefault("pretrained_config", model_config.pretrained_config)
         kda_draft_records, kda_mtp_replay = resolve_kda_spec_options(
-            kwargs.get("spec_config"),
+            pool_args.get("spec_config"),
             model,
             kda_draft_records=kda_draft_records,
             kda_mtp_replay=kda_mtp_replay,
         )
         self._draft_layer_specs = tuple(layer_specs or ())
-        self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
-        self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
+        self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(**pool_args)
 
     @staticmethod
     def _append_draft_layers(

@@ -1351,31 +1351,33 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
     @override
     def __init__(
         self,
-        *args,
+        *,
         use_replay_state_update: bool | None = None,
         gdn_fused_verify: bool | None = None,
         gdn_mtp_replay: bool | None = None,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        **kwargs,
+        sparse_attention_config: object = None,
+        **pool_args,
     ) -> None:
-        kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        del sparse_attention_config
+        pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
         if gdn_mtp_replay is None:
             gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
         if model_config is not None:
             # The manager tells its draft layers apart by the model's layer count.
-            kwargs.setdefault("pretrained_config", model_config.pretrained_config)
+            pool_args.setdefault("pretrained_config", model_config.pretrained_config)
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         self._inforward_snapshots = InforwardSnapshots()
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(**pool_args)
 
     def get_replay_dummy_request_mask(self) -> torch.Tensor | None:
         """The batch-ordered dummy-request mask of the last state-index setup.

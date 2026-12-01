@@ -250,7 +250,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     @override
     def __init__(
         self,
-        *args,
+        *,
         sparse_attention_config=None,
         pretrained_config=None,
         layer_mask=None,
@@ -261,9 +261,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         inforward_snapshot_min_main: int | None = None,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
-        **kwargs,
+        **pool_args,
     ) -> None:
-        kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
         if gdn_mtp_replay is None:
@@ -285,7 +285,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         # The model implements the in-forward snapshot split (GDN and PLE state at P) and opts in
         # by naming its fewest chunk tokens before P; 0 leaves the path off.
@@ -314,9 +314,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                 params.index_kv_heads,
             )
             self.qsa_sparse_layer_ids = [i for i, active in enumerate(layer_mask) if active]
-        self._is_ple_draft = kwargs.get("is_draft", False)
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, layer_mask=layer_mask, **kwargs)
+        self._is_ple_draft = pool_args.get("is_draft", False)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(layer_mask=layer_mask, **pool_args)
 
     @cached_property
     def qsa_local_sparse_layer_ids(self) -> list[int]:

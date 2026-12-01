@@ -173,6 +173,7 @@ def _make_deepseek_v4_manager(spec_config=None, fp8_ds_mla=False):
 
 def _make_hybrid_manager():
     """Nemotron-H shaped, few layers: Mamba2 state at layers 0, 2 and 4, attention at layer 3."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
@@ -185,22 +186,25 @@ def _make_hybrid_manager():
     mamba_mask = [c == "M" for c in pattern]
     attn_mask = [c == "*" for c in pattern]
     return MambaHybridCacheManagerV2(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=128,
-        mamba_n_groups=8,
-        mamba_head_dim=80,
-        mamba_num_layers=sum(mamba_mask),
-        mamba_layer_mask=mamba_mask,
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=128,
+            n_groups=8,
+            head_dim=80,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=sum(mamba_mask),
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=2048,
             enable_block_reuse=True,
             mamba_state_config=MambaStateConfig(periodic_snapshot_interval=256),
         ),
         kv_cache_type=CacheType.SELF,
-        num_layers=sum(attn_mask),
         num_kv_heads=8,
         head_dim=128,
         tokens_per_block=32,

@@ -5059,22 +5059,36 @@ def _create_kv_cache_manager(
                 spec_config,
                 is_draft,
             ))
-        num_mamba_layers = (0 if is_draft and mamba_params.num_draft_layers > 0
-                            else mamba_params.num_mamba_layers)
         model = model_engine.model if model_engine is not None else None
-        # V2 family managers derive their own attention geometry and options in
-        # __init__ from model_config, model and sparse_attention_config; V1
-        # hybrid managers resolve them in legacy.py.
+        # V2 family managers take MambaKVCacheParams and derive their own
+        # attention geometry and options in __init__ from model_config, model
+        # and sparse_attention_config; V1 hybrid managers resolve them in
+        # legacy.py.
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            attention_cache_type = (
-                tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF)
-            attention_num_kv_heads = per_layer_num_kv_heads
-            attention_head_dim = head_dim
-            family_kwargs = {
-                "model_config": _model_config,
-                "model": model,
-                "sparse_attention_config": sparse_attention_config,
-            }
+            kv_cache_manager = kv_cache_manager_cls(
+                mamba_params=mamba_params,
+                mamba_layer_mask=mamba_layer_mask,
+                kv_cache_config=kv_cache_config,
+                kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
+                CacheType.SELF,
+                layer_mask=full_attention_layer_mask,
+                num_kv_heads=per_layer_num_kv_heads,
+                head_dim=head_dim,
+                tokens_per_block=tokens_per_block,
+                max_seq_len=max_seq_len,
+                max_num_tokens=max_num_tokens,
+                is_draft=is_draft,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=kv_cache_dtype,
+                spec_config=spec_config,
+                is_estimating_kv_cache=estimating_kv_cache,
+                execution_stream=execution_stream,
+                model_config=_model_config,
+                model=model,
+                sparse_attention_config=sparse_attention_config,
+                **manager_extra_kwargs,
+            )
         else:
             from .kv_cache.mamba_cache_manager.legacy import \
                 legacy_recurrent_manager_arguments
@@ -5087,46 +5101,40 @@ def _create_kv_cache_manager(
                  model,
                  num_kv_heads=per_layer_num_kv_heads,
                  head_dim=head_dim)
-        # Constructor arguments a manager class adds for its model (a
-        # modeling_v2 family's own hybrid manager).
-        extra_init_kwargs = getattr(kv_cache_manager_cls, "extra_init_kwargs",
-                                    None)
-        if extra_init_kwargs is not None:
-            family_kwargs = {
+            num_mamba_layers = (0 if is_draft
+                                and mamba_params.num_draft_layers > 0 else
+                                mamba_params.num_mamba_layers)
+            kv_cache_manager = kv_cache_manager_cls(
+                # recurrent-state parameters
+                mamba_d_state=mamba_params.state_size,
+                mamba_d_conv=mamba_params.conv_kernel,
+                mamba_num_heads=mamba_params.num_heads,
+                mamba_n_groups=mamba_params.n_groups,
+                mamba_head_dim=mamba_params.head_dim,
+                mamba_num_layers=num_mamba_layers,
+                mamba_layer_mask=mamba_layer_mask,
+                mamba_cache_dtype=mamba_params.dtype,
+                mamba_ssm_cache_dtype=mamba_params.mamba_ssm_cache_dtype,
+                # kv cache parameters
+                kv_cache_config=kv_cache_config,
+                kv_cache_type=attention_cache_type,
+                num_layers=sum(full_attention_layer_mask),
+                layer_mask=full_attention_layer_mask,
+                num_kv_heads=attention_num_kv_heads,
+                head_dim=attention_head_dim,
+                tokens_per_block=tokens_per_block,
+                max_seq_len=max_seq_len,
+                max_num_tokens=max_num_tokens,
+                is_draft=is_draft,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=kv_cache_dtype,
+                spec_config=spec_config,
+                is_estimating_kv_cache=estimating_kv_cache,
+                execution_stream=execution_stream,
                 **family_kwargs,
-                **extra_init_kwargs(_model_config),
-            }
-        kv_cache_manager = kv_cache_manager_cls(
-            # recurrent-state parameters
-            mamba_d_state=mamba_params.state_size,
-            mamba_d_conv=mamba_params.conv_kernel,
-            mamba_num_heads=mamba_params.num_heads,
-            mamba_n_groups=mamba_params.n_groups,
-            mamba_head_dim=mamba_params.head_dim,
-            mamba_num_layers=num_mamba_layers,
-            mamba_layer_mask=mamba_layer_mask,
-            mamba_cache_dtype=mamba_params.dtype,
-            mamba_ssm_cache_dtype=mamba_params.mamba_ssm_cache_dtype,
-            # kv cache parameters
-            kv_cache_config=kv_cache_config,
-            kv_cache_type=attention_cache_type,
-            num_layers=sum(full_attention_layer_mask),
-            layer_mask=full_attention_layer_mask,
-            num_kv_heads=attention_num_kv_heads,
-            head_dim=attention_head_dim,
-            tokens_per_block=tokens_per_block,
-            max_seq_len=max_seq_len,
-            max_num_tokens=max_num_tokens,
-            is_draft=is_draft,
-            max_batch_size=max_batch_size,
-            mapping=mapping,
-            dtype=kv_cache_dtype,
-            spec_config=spec_config,
-            is_estimating_kv_cache=estimating_kv_cache,
-            execution_stream=execution_stream,
-            **family_kwargs,
-            **manager_extra_kwargs,
-        )
+                **manager_extra_kwargs,
+            )
     elif (getattr(sparse_attention_config, "algorithm", None) == "csa2"
           or is_mla(config)):
         if getattr(sparse_attention_config, "algorithm", None) == "csa2":
