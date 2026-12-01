@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 import transformers
+from PIL import Image
 from test_modeling_multimodal import llm_models_root
 from test_modeling_nemotron_h import extract_decode_logprobs
 
@@ -440,6 +441,33 @@ def test_nemotron_nano_v2_vl_input_processor(data_dict_fixture, condition, modal
     )
     assert pixel_values_shape == ref_pixel_values_shape, f"{pixel_values_shape=} is not expected."
     assert num_patches == ref_num_patches, f"{num_patches=} is not expected."
+
+
+@pytest.mark.cpu_only
+def test_tokenized_image_and_video_preserve_prompt_order():
+    tokenizer = transformers.AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    process = create_input_processor_with_hash(
+        create_input_processor(MODEL_PATH, tokenizer=tokenizer)
+    )
+    prompt = "First <video> then <image>."
+    frame = Image.new("RGB", (64, 64))
+    inputs = {
+        "multi_modal_data": {
+            "image": [frame],
+            "video": [VideoData([frame], {"fps": 1.0, "frames_indices": [0]})],
+        },
+    }
+    order = [{"modality": "video", "index": 0}, {"modality": "image", "index": 0}]
+    ids, extra = process({"prompt": prompt, "mm_item_order": order, **inputs}, None)
+    tokens = tokenizer.encode(prompt, add_special_tokens=False)
+    expanded, token_extra = process({"prompt_token_ids": tokens, **inputs}, None)
+    assert expanded == ids
+    identity = token_extra["multimodal_input"]
+    assert identity == extra["multimodal_input"]
+    assert len(identity.multimodal_hashes) == 2
+    assert identity.multimodal_hashes[0] != identity.multimodal_hashes[1]
+    with pytest.raises(ValueError, match="prompt item order"):
+        process({"prompt_token_ids": tokens, "mm_item_order": order[::-1], **inputs}, None)
 
 
 @pytest.mark.threadleak(enabled=False)
