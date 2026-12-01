@@ -297,6 +297,17 @@ def test_decoder_layers_descends_into_language_model() -> None:
     assert _decoder_layers(_Holder(language_model=_Holder(model=_Holder(layers=layers)))) is layers
 
 
+def test_decoder_layers_skips_unimplemented_language_model() -> None:
+    class _VisionLanguageWrapper(_Holder):
+        @property
+        def language_model(self):
+            raise NotImplementedError
+
+    layers = [_Layer()]
+    wrapper = _VisionLanguageWrapper(llm=_Holder(model=_Holder(layers=layers)))
+    assert _decoder_layers(wrapper) is layers
+
+
 @pytest.mark.parametrize("wrapper", ["llm", "language_model"])
 def test_decoder_layers_searches_past_an_empty_model_branch(wrapper: str) -> None:
     """An empty higher-priority branch must not hide another decoder stack."""
@@ -432,6 +443,19 @@ def test_decoder_layers_skips_an_empty_candidate_for_a_real_one() -> None:
     """An architecture may define the name and leave it empty."""
     layers = [_Layer()]
     assert _decoder_layers(_Holder(model=_Holder(layers=[], blocks=layers))) is layers
+
+
+def test_decoder_layers_skips_a_candidate_that_rejects_integer_indexing() -> None:
+    class _NonIndexableLayers:
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index: int):
+            raise TypeError("integer indexing is unavailable")
+
+    layers = [_Layer()]
+    wrapper = _Holder(layers=_NonIndexableLayers(), blocks=layers)
+    assert _decoder_layers(wrapper) is layers
 
 
 def test_decoder_layers_names_the_type_it_could_not_resolve() -> None:

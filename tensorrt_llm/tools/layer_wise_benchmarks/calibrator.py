@@ -95,7 +95,13 @@ def _decoder_layers(model):
         ancestors = ancestors | {id(obj)}
         # Reverse the push order so the first wrapper name is searched first.
         for attr in reversed(_INNER_MODEL_ATTRS):
-            inner = getattr(obj, attr, None)
+            try:
+                inner = getattr(obj, attr, None)
+            except NotImplementedError:
+                if attr != "language_model":
+                    raise
+                # The multimodal mixin allows this property to be unimplemented.
+                continue
             if inner is not None:
                 pending.append((inner, depth + 1, ancestors))
     raise NoDecoderLayers(
