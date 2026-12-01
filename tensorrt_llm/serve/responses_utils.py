@@ -1580,6 +1580,7 @@ async def _create_input_tokens(
     processor: AutoProcessor,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    media_processor: Any = None,
 ) -> PromptInputs:
     """Create the model input for a Responses request.
 
@@ -1617,7 +1618,10 @@ async def _create_input_tokens(
     messages = _render_developer_as_system(messages, tokenizer, processor,
                                            flat_tool_dicts, chat_template)
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages,
+        model_config,
+        multimodal_server_config,
+        processor=media_processor)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1724,6 +1728,7 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, SamplingParams]:
 
     sampling_params = request.to_sampling_params(
@@ -1773,6 +1778,7 @@ async def request_preprocess(
             tokenizer=tokenizer,
             model_config=model_config,
             processor=processor,
+            media_processor=media_processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
         )

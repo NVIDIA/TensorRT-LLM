@@ -11,7 +11,7 @@ import sys
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 from io import BytesIO
 from pathlib import Path
 from typing import (Any, Collection, Coroutine, Dict, List, NamedTuple,
@@ -32,7 +32,7 @@ from tensorrt_llm.inputs.content_format import (ContentFormat,
                                                 detect_content_format)
 from tensorrt_llm.inputs.data import prompt_inputs
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          VideoMediaIO,
+                                          VideoFrameSelector, VideoMediaIO,
                                           _decode_base64_with_limit,
                                           _load_and_convert_image,
                                           _normalize_file_uri,
@@ -43,7 +43,9 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
-from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
+from tensorrt_llm.inputs.registry import (INPUT_PROCESSOR_REGISTRY,
+                                          MULTIMODAL_PLACEHOLDER_REGISTRY,
+                                          BaseMultimodalInputProcessor,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
 from tensorrt_llm.metrics.perf_utils import _time_input_processing
@@ -649,13 +651,19 @@ def load_base64_video(video: str) -> BytesIO:
     return _decode_base64_with_limit(data)
 
 
-def load_video(video: str,
-               num_frames: int = 10,
-               fps: int = 30,
-               format: str = "np",
-               device: str = "cpu",
-               extract_audio: bool = False) -> VideoData:
+def load_video(
+        video: str,
+        num_frames: int = 10,
+        fps: int = 30,
+        format: str = "np",
+        device: str = "cpu",
+        extract_audio: bool = False,
+        select_video_frames: Optional[VideoFrameSelector] = None) -> VideoData:
     """Load video frames with the shared source-byte cache identity.
+
+    The default selection is uniform and model-independent. A model-aware
+    caller can supply its registered selector to choose source indices within
+    the same frame count and rate limits.
 
     Encoded video inputs share the serving loader's size limit. Local files
     are read fully into memory during decoding. Local-file I/O failures raise
@@ -668,7 +676,8 @@ def load_video(video: str,
                             fps=fps,
                             format=format,
                             device=device,
-                            extract_audio=extract_audio)
+                            extract_audio=extract_audio,
+                            select_video_frames=select_video_frames)
     parsed_url = urlparse(video)
     if parsed_url.scheme in ["http", "https"]:
         resp = _safe_request_get(video, stream=False)
@@ -684,12 +693,14 @@ def load_video(video: str,
         raise ValueError(f"Unsupported video scheme: {parsed_url.scheme}")
 
 
-async def async_load_video(video: str,
-                           num_frames: int = 10,
-                           fps: int = 30,
-                           format: str = "np",
-                           device: str = "cpu",
-                           extract_audio: bool = False) -> VideoData:
+async def async_load_video(
+        video: str,
+        num_frames: int = 10,
+        fps: int = 30,
+        format: str = "np",
+        device: str = "cpu",
+        extract_audio: bool = False,
+        select_video_frames: Optional[VideoFrameSelector] = None) -> VideoData:
     """Load video frames without blocking the event loop.
 
     Encoded video inputs share the serving loader's size limit. Local files
@@ -704,7 +715,8 @@ async def async_load_video(video: str,
                             fps=fps,
                             format=format,
                             device=device,
-                            extract_audio=extract_audio)
+                            extract_audio=extract_audio,
+                            select_video_frames=select_video_frames)
     parsed_url = urlparse(video)
     if parsed_url.scheme in ["http", "https"]:
         video_data = await _safe_aiohttp_get(video)
@@ -874,6 +886,8 @@ class MultimodalDataTracker:
         model_type: str,
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
         request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
+        processor: Any = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
     ):
         self._model_type = model_type
         self._data = defaultdict[str, list](list)
@@ -893,6 +907,21 @@ class MultimodalDataTracker:
         # Per-request override merged with the server default at media-load
         # time; see `BaseMediaIO.merge_kwargs` in `inputs/media_io.py`.
         self._request_media_io_kwargs = request_media_io_kwargs
+        self._processor = processor
+        self._mm_processor_kwargs = mm_processor_kwargs
+
+    @cached_property
+    def video_media_io_kwargs(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Resolve sampling options when the request contains a video."""
+        selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
+            self._processor, self._mm_processor_kwargs)
+        if selector is None:
+            return self._request_media_io_kwargs
+        request = dict(self._request_media_io_kwargs or {})
+        request["video"] = {
+            **request.get("video", {}), "select_video_frames": selector
+        }
+        return request
 
     @property
     def request_media_io_kwargs(self) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -1625,6 +1654,8 @@ async def async_build_multimodal_prompt(
     chat_template: Optional[str] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
     media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
+    mm_processor_kwargs: Optional[Dict[str, Any]] = None,
+    input_processor: Optional[BaseMultimodalInputProcessor] = None,
 ) -> Dict[str, Any]:
     """Package one text prompt plus media URLs into engine inputs.
 
@@ -1642,6 +1673,8 @@ async def async_build_multimodal_prompt(
         prompt: The user's text, without any placeholder tokens.
         media: URLs, `data:` URIs or local paths, one per item.
         modality: Registered media modality, e.g. `"image"`.
+        input_processor: The LLM's registered input processor. Pass this for
+            video to apply its frame selection rule before decoding.
 
     Returns:
         A `TextPrompt` carrying `multi_modal_data`, ready for
@@ -1651,9 +1684,15 @@ async def async_build_multimodal_prompt(
     if media_io_cls is None:
         raise ValueError(f"Unsupported modality {modality!r}. "
                          f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
+    mm_data_tracker = MultimodalDataTracker(
+        model_type,
+        request_media_io_kwargs=media_io_kwargs,
+        processor=input_processor,
+        mm_processor_kwargs=mm_processor_kwargs)
+    if modality == "video":
+        media_io_kwargs = mm_data_tracker.video_media_io_kwargs
     media_io = media_io_cls.create((media_io_kwargs or {}).get(modality), None)
 
-    mm_data_tracker = MultimodalDataTracker(model_type)
     content_parts: List[Union[str, Dict[str, Any]]] = []
     for index, item in enumerate(media):
         # `add_data` takes the un-awaited fetch; they run concurrently below.
@@ -1682,6 +1721,8 @@ async def async_build_multimodal_prompt(
     )
 
     inputs = prompt_inputs(rendered)
+    if mm_processor_kwargs:
+        inputs["mm_processor_kwargs"] = mm_processor_kwargs
     if mm_data:
         inputs["multi_modal_data"] = mm_data
         inputs["chat_template_applied"] = True
@@ -1706,6 +1747,7 @@ def default_multimodal_input_loader(
     device: str = "cpu",
     extract_audio: bool = False,
     trust_remote_code: bool = True,
+    mm_processor_kwargs: Optional[Dict[str, Any]] = None,
 ) -> List[dict[str, Union[str, torch.Tensor]]]:
 
     format_kwargs = {
@@ -1748,6 +1790,7 @@ def default_multimodal_input_loader(
                                     num_frames,
                                     device=device,
                                     extract_audio=extract_audio,
+                                    select_video_frames=video_selector,
                                     **format_kwargs),
                     is_embedding=False,
                 ) for i in media
@@ -1831,10 +1874,32 @@ def default_multimodal_input_loader(
             model_dir, trust_remote_code=trust_remote_code, use_fast=True)
 
     processor = None
+    video_selector = None
     if not is_passthrough and model_type not in NATIVE_MISTRAL_MODEL_TYPES:
-        processor = AutoProcessor.from_pretrained(
-            model_dir, use_fast=True, trust_remote_code=trust_remote_code)
+        if modality == "video":
+            from tensorrt_llm._torch.model_config import hf_remote_code_lock
+            from tensorrt_llm._torch.pyexecutor.config_utils import \
+                load_pretrained_config
 
+            config = load_pretrained_config(model_dir,
+                                            trust_remote_code=trust_remote_code)
+            _, processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
+                config)
+            if (processor_cls is not None
+                    and issubclass(processor_cls, BaseMultimodalInputProcessor)
+                    and processor_cls.select_video_frames is not None):
+                with hf_remote_code_lock():
+                    input_processor = processor_cls(
+                        model_dir,
+                        config,
+                        tokenizer,
+                        trust_remote_code=trust_remote_code)
+                processor = input_processor.processor
+                video_selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
+                    input_processor, mm_processor_kwargs)
+        if processor is None:
+            processor = AutoProcessor.from_pretrained(
+                model_dir, use_fast=True, trust_remote_code=trust_remote_code)
     inputs = []
     for prompt_idx, (prompt,
                      media) in enumerate(zip(prompts, media_or_embeddings)):
@@ -1899,6 +1964,8 @@ def default_multimodal_input_loader(
             mm_placeholder_counts=[mm_placeholder_counts],
             mm_data=native_mm_data)
         input = prompt_inputs(prompt)
+        if mm_processor_kwargs:
+            input["mm_processor_kwargs"] = mm_processor_kwargs
 
         if mm_placeholder_counts:
             input["chat_template_applied"] = True

@@ -54,6 +54,24 @@ def test_np_format_returns_stacked_uint8_ndarray(sample_video_path: str) -> None
     assert video.frames.flags["C_CONTIGUOUS"]
 
 
+@pytest.mark.parametrize(
+    ("source_fps", "error"),
+    [(float("nan"), "FPS"), (0.0, "FPS"), (1e20, "FPS"), (1e-20, "duration")],
+)
+def test_invalid_container_clock_is_rejected_before_decode(
+    sample_video_path: str, source_fps: float, error: str
+) -> None:
+    capture = cv2.VideoCapture(sample_video_path)
+    forged = Mock(wraps=capture)
+    forged.get.side_effect = lambda key: source_fps if key == cv2.CAP_PROP_FPS else capture.get(key)
+    with (
+        patch.object(cv2, "VideoCapture", return_value=forged),
+        pytest.raises(ValueError, match=error),
+    ):
+        _load_video_by_cv2(sample_video_path)
+    forged.grab.assert_not_called()
+
+
 def test_offline_video_default_and_explicit_tensor(sample_video_path: str) -> None:
     kwargs = dict(
         tokenizer=None,
@@ -184,6 +202,7 @@ def test_decode_releases_reservation_after_allocation_failure(sample_video_path:
 
 
 def test_truncated_numpy_video_owns_only_the_counted_frames(sample_video_path: str) -> None:
+    full = _load_video_by_cv2(sample_video_path, num_frames=-1, fps=-1)
     capture = cv2.VideoCapture(sample_video_path)
     get = capture.get
     committed = []
@@ -201,16 +220,29 @@ def test_truncated_numpy_video_owns_only_the_counted_frames(sample_video_path: s
     # Container metadata overstates the number of frames that actually decode.
     truncated = Mock(wraps=capture)
     truncated.get.side_effect = lambda key: 50 if key == cv2.CAP_PROP_FRAME_COUNT else get(key)
-    with patch.object(cv2, "VideoCapture", return_value=truncated):
-        video = _load_video_by_cv2(
-            sample_video_path,
-            num_frames=10,
-            fps=-1,
-            format="np",
-            decoded_memory_reserver=lambda _peak, _retained: _Reservation(),
-        )
 
-    assert 0 < len(video.frames) < 10
+    def select_frames(source_count: int, source_fps: float, frame_budget: int) -> list[int]:
+        truncated.grab.assert_not_called()
+        assert (source_count, source_fps, frame_budget) == (50, 30, 5)
+        return [2, 6, 6, 19, 33]
+
+    with patch.object(cv2, "VideoCapture", return_value=truncated):
+        video = VideoMediaIO(
+            num_frames=10,
+            fps=3,
+            select_video_frames=select_frames,
+            decoded_memory_reserver=lambda _peak, _retained: _Reservation(),
+        ).load_file(sample_video_path)
+
+    assert truncated.retrieve.call_count == 3
+    assert video.metadata == {
+        "total_num_frames": 50,
+        "fps": 30,
+        "duration": 50 / 30,
+        "video_backend": "opencv",
+        "frames_indices": [2, 6, 6, 19],
+    }
+    np.testing.assert_array_equal(video.frames, full.frames[[2, 6, 6, 19]])
     assert video.frames.base is None
     assert committed == [video.frames.nbytes]
 
