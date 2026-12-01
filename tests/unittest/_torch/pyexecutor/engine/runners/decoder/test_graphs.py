@@ -601,7 +601,6 @@ def test_generation_capture_agrees_on_backend_readiness(
                 return ready[rank]
 
         metadata = BackendMetadata(
-            seq_lens=torch.ones(1, dtype=torch.int32),
             num_contexts=0,
             max_num_requests=1,
             max_num_tokens=1,
