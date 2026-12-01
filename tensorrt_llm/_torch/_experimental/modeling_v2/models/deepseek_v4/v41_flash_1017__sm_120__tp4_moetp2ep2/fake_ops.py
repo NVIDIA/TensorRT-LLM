@@ -76,3 +76,24 @@ def _(o, positions, cos_sin, w, wsc, groups, head_dim, nope_dim, warps, cluster_
 def _(q, kv_cache, indices, extra_kv_cache, extra_indices, attn_sink, output, out_lse, mid_out, mid_lse,
       decode_body, chunks_per_block, sm_scale, pdl, merge_trigger_first, body_trigger_entry):
     return None
+
+
+# --- czie ports (PORTING_CZIE.md): fakes of ops a library may not carry yet -------------------------------------
+# Each group is imported only when the loaded library defines its ops, so a library built before these csrc files
+# still loads (the loader fails a fake whose op the library lacks).
+def _has_ops(*names: str) -> bool:
+    namespace = getattr(torch.ops, _NS)
+    for name in names:
+        try:
+            getattr(namespace, name)
+        except (AttributeError, RuntimeError):
+            return False
+    return True
+
+
+if _has_ops("ipc_all_reduce_f32", "ipc_sum_bf16", "ipc_all_gather_bytes", "ipc_sum_bf16_pr"):
+    from .ops.comm import fakes as _ipc_comm_fakes  # noqa: F401,E402  (IPC collective data ops)
+if _has_ops("czie_moe_mx_w13", "czie_moe_mx_w2_chunk", "czie_moe_mx_prepare"):
+    from .ops.moe import prefill_fakes as _moe_prefill_fakes  # noqa: F401,E402  (czie_moe_mx_* fakes)
+if _has_ops("dsv41_index_select"):
+    from .ops.indexer import fakes as _indexer_fakes  # noqa: F401,E402  (dsv41_index_select fake)

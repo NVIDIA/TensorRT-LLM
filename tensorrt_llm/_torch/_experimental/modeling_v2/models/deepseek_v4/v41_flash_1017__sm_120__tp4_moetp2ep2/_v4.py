@@ -31,6 +31,7 @@
 import copy
 import math
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 if TYPE_CHECKING:
@@ -100,6 +101,9 @@ from tensorrt_llm._torch.models.modeling_utils import (
     layerwise_moe_quant_config,
 )
 from .native import native_ops  # target-owned C++ ops
+from .ops.comm.ipc import ipc_combine
+from .ops.moe import weights_raw_scales
+from .ops.moe.prefill import prepare_routed_moe_prefill, routed_moe_prefill, warmup_routed_moe_prefill
 
 # Decode MoE all-reduce early trigger (idea 208). At decode M <= 8 the MoE output all-reduce
 # (DeepseekV4MoE.forward -> self.allreduce) triggers its PDL dependents right after its own
@@ -1837,6 +1841,18 @@ class DeepseekV4MoE(nn.Module):
     # Decode block split: None = not decided yet (needs loaded weights), False = off,
     # else a dict with the kernel operands.
     _shared_decode_split = False
+    # czie decode MoE (ops/moe/INTEGRATION.md): routed experts + router + shared-expert TP split for
+    # 9 <= T <= 128 decode-sized calls (the c16 / c32 / c128 graphs). T <= 8 keeps the tuned c1..c8 path
+    # (K1 fold, fused router + route, FlashInfer chain, block-split shared expert). Set by prepare_czie_decode.
+    _CZIE_DECODE_MIN_T = 9
+    _CZIE_DECODE_MAX_T = 128
+    _czie = None
+    # ops.linear's shared expert at M 9..128 (ops/linear/INTEGRATION.md call site 4), built eagerly.
+    _linear_shared = None
+    _linear_shared_built = False
+    # L2 prefetch sites (ops/prefetch): the model's L2PrefetchSites and this layer's index, set at load.
+    _l2pf = None
+    _l2pf_layer = -1
 
     def __init__(
         self,
@@ -2090,6 +2106,168 @@ class DeepseekV4MoE(nn.Module):
             shared_output.record_stream(torch.cuda.current_stream())
         join_event.wait()
         return routed_output, shared_output
+
+    def _czie_backend(self):
+        backend = getattr(self.experts, "backend", None)
+        if backend is None or type(backend).__name__ != "TrtllmCutlassW4a8Mxfp4Mxfp8Impl":
+            return None
+        return backend
+
+    def ensure_czie_weights_transformed(self) -> None:
+        """Run the routed backend's and the shared expert's transform_weights now (each is idempotent and
+        guarded by its own flag), so the czie preparation below reads the final weight / scale storage. The
+        model's post_load_weights runs before its submodules' own post_load_weights in the loader's walk."""
+        backend = self._czie_backend()
+        if backend is not None:
+            backend.transform_weights()
+        se = self.shared_experts
+        if type(se) is GatedMLP:
+            for lin in (se.gate_up_proj, se.down_proj):
+                if hasattr(lin, "transform_weights"):
+                    lin.transform_weights()
+
+    def prepare_czie_prefill(self, warm: bool = False) -> bool:
+        """Raw routed-expert scale copy (shared with the decode path) + native TMA descriptors; eager, before the
+        KV-cache budget and any capture (ops/moe/INTEGRATION_PREFILL.md). ``warm``: compile the prefill buckets."""
+        if self.use_dp or torch.cuda.is_current_stream_capturing():
+            return False
+        weights_raw_scales.invalidate(getattr(self.experts, "backend", self.experts))
+        ready = prepare_routed_moe_prefill(self.experts) is not None
+        if ready and warm:
+            warmup_routed_moe_prefill(self.experts)
+        return ready
+
+    def prepare_czie_decode(self, token_counts=(16, 32, 128)) -> None:
+        """Eager, after load_weights, before KV sizing / warm-up / capture. token_counts: the CUDA-graph batch
+        sizes this layer will be captured at, within [_CZIE_DECODE_MIN_T, _CZIE_DECODE_MAX_T]."""
+        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+        from .ops.moe import decode as czdec
+        from .ops.moe import weights as czw
+
+        self._czie = None
+        backend = self._czie_backend()
+        se = self.shared_experts
+        if (
+            not is_sm_120f()
+            or self.use_dp
+            or self.mapping.tp_size != 4
+            or backend is None
+            or backend._fi_decode_layer_reason()
+            or type(se) is not GatedMLP
+            or not (se.gate_up_proj.has_fp8_block_scales and se.down_proj.has_fp8_block_scales)
+            or self._per_layer_dynamic_eplb_enabled
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        limit = backend._fi_swiglu_limit()
+        if limit is False:  # per-expert clamps differ
+            return
+        routed = czw.RoutedExpertWeights.from_module(backend, swiglu_limit=limit)
+        if routed is None:
+            return
+        parts, index, shard = shared_expert_row_split_layout(
+            self.mapping.tp_rank, self.mapping.tp_size, se.down_proj.tp_size
+        )
+        assert se.down_proj.tp_rank == shard, (se.down_proj.tp_rank, shard)
+        shared = czw.SharedTPWeights.from_gated_mlp(
+            se.gate_up_proj.weight,
+            se.gate_up_proj.weight_scale,
+            se.down_proj.weight,
+            se.down_proj.weight_scale,
+            part_index=index,
+            parts=parts,
+            swiglu_limit=se.swiglu_limit,
+        )
+        enable_pdl = bool(get_env_enable_pdl())
+        gate = self.gate
+        counts = [t for t in token_counts if self._CZIE_DECODE_MIN_T <= t <= self._CZIE_DECODE_MAX_T]
+        czdec.warmup(
+            routed,
+            topk=self.top_k,
+            token_counts=counts,
+            enable_pdl=enable_pdl,
+            gate_weight=None if gate.is_hashed else gate.weight,
+            gate_bias=None if gate.is_hashed else gate.e_score_correction_bias,
+            route_scale=float(gate.routed_scaling_factor),
+            shared=shared,
+        )
+        self._czie = SimpleNamespace(routed=routed, shared=shared, enable_pdl=enable_pdl)
+
+    def _czie_decode_partial(self, x, hidden_states_fp4, input_ids, do_finalize, image_mask):
+        """This rank's FP32 routed + shared-slice partial of a czie-served decode-sized step, or None."""
+        cz = self._czie
+        if (
+            cz is None
+            or not do_finalize
+            or hidden_states_fp4 is not None
+            or image_mask is not None
+            or x.dim() != 2
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or not self._CZIE_DECODE_MIN_T <= x.shape[0] <= self._CZIE_DECODE_MAX_T
+            or getattr(self, "_k1_fold", None) is not None
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        from .ops.moe import decode as czdec
+        from .ops.moe import router as czr
+        from .ops.moe import shared_tp as czs
+
+        if czdec.available(x, self.top_k, cz.routed) is None or not czs.supported(x, cz.shared):
+            return None
+        gate, routing, r = self.gate, None, None
+        if not gate.is_hashed:
+            args = (x, gate.weight, gate.e_score_correction_bias, self.top_k, float(gate.routed_scaling_factor))
+            r = czr.gate_route(*args, e0=cz.routed.e0, n_local=cz.routed.num_local, enable_pdl=cz.enable_pdl)
+            if r is not None:
+                weights, ids, routing = r
+            else:
+                r = czr.gate_bf16(*args, enable_pdl=cz.enable_pdl)
+                if r is not None:
+                    weights, ids = r
+        if r is None:  # hashed layer / unsupported router shape: TensorRT-LLM's routing
+            ids, weights = gate.routing_method.apply(gate(x), input_ids)
+        if self._l2pf is not None:
+            self._l2pf.note_routing(self._l2pf_layer, ids)
+
+        def _routed():
+            return czdec.routed_moe_decode(
+                x, ids, weights, cz.routed, enable_pdl=cz.enable_pdl, routing=routing
+            )
+
+        def _shared():
+            return czs.shared_tp_partial(x, cz.shared)
+
+        y, part = maybe_execute_in_parallel(
+            _routed,
+            _shared,
+            self.event_dict[EventType.Main],
+            self.event_dict[EventType.MoeShared],
+            self.aux_stream,
+        )
+        assert y is not None and part is not None  # available() / supported() were checked above
+        # The engine's ``y += part``: one FP32 add of this rank's shared-expert slice (czie branch 174).
+        return y.add_(part)
+
+    def _linear_shared_expert(self):
+        """ops.linear's M 9..128 shared expert (unscaled output), built eagerly on first use."""
+        if not self._linear_shared_built and not torch.cuda.is_current_stream_capturing():
+            from .ops.linear.api import build_shared_expert
+
+            ok = (
+                is_sm_120f()
+                and not self.use_dp
+                and type(self.shared_experts) is GatedMLP
+                and not self._per_layer_dynamic_eplb_enabled
+            )
+            self._linear_shared = build_shared_expert(self.shared_experts) if ok else None
+            self._linear_shared_built = True
+        return self._linear_shared
+
+    def _l2pf_site_m(self) -> None:
+        if self._l2pf is not None:
+            self._l2pf.site_m(self._l2pf_layer)
 
     def _setup_shared_decode_split(self) -> None:
         """Gate the decode shared-expert block split (see SHARED_DECODE_SPLIT_MAX_TOKENS).
@@ -2418,16 +2596,27 @@ class DeepseekV4MoE(nn.Module):
         # do the substitution here. Replacing router_logits in this wrapper
         # would duplicate the work and use the wrong ep_rank/routing_method.
 
-        routed_output = self.experts(
-            hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states,
-            router_logits,
-            input_ids=input_ids,
-            do_finalize=do_finalize,
-            output_dtype=hidden_states.dtype,
-            all_rank_num_tokens=all_rank_num_tokens,
-            use_dp_padding=use_dp_padding,
-            routing_aux=image_mask,
-        )
+        routed_output = None
+        if (
+            hidden_states_fp4 is None
+            and image_mask is None
+            and not use_dp_padding
+            and not self.use_dp
+            and do_finalize
+        ):
+            # czie fp4_grouped_mx for T * top_k > 2048 (ops/moe/INTEGRATION_PREFILL.md); None -> CUTLASS below.
+            routed_output = routed_moe_prefill(self.experts, hidden_states, router_logits, input_ids)
+        if routed_output is None:
+            routed_output = self.experts(
+                hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states,
+                router_logits,
+                input_ids=input_ids,
+                do_finalize=do_finalize,
+                output_dtype=hidden_states.dtype,
+                all_rank_num_tokens=all_rank_num_tokens,
+                use_dp_padding=use_dp_padding,
+                routing_aux=image_mask,
+            )
 
         return routed_output
 
@@ -2443,6 +2632,14 @@ class DeepseekV4MoE(nn.Module):
     ) -> torch.Tensor:
         if not do_finalize:
             assert not self.use_dp
+
+        czie = self._czie_decode_partial(
+            hidden_states, hidden_states_fp4, input_ids, do_finalize, image_mask
+        )
+        if czie is not None:
+            # czie decode MoE: ``czie`` is this rank's FP32 routed + shared-slice partial.
+            self._l2pf_site_m()
+            return self._combine_partial(czie, final_all_reduce_params)
 
         # Eager prefill (M >= SHARED_ROW_SPLIT_MIN_TOKENS, never under CUDA-graph
         # capture): this rank computes the shared expert for its row part only,
@@ -2470,7 +2667,10 @@ class DeepseekV4MoE(nn.Module):
                 shared_in = k1_fold.run_copy()
                 if use_decode_split:
                     return self._shared_decode_split_output(shared_in)
-                shared_output = self.shared_experts(shared_in)
+                fast = self._linear_shared_expert() if shared_in.shape[0] > 8 else None
+                shared_output = fast(shared_in) if fast is not None else None
+                if shared_output is None:
+                    shared_output = self.shared_experts(shared_in)
                 if self.shared_output_scale is not None:
                     shared_output *= self.shared_output_scale
                 return shared_output
@@ -2486,9 +2686,17 @@ class DeepseekV4MoE(nn.Module):
             if hidden_states.shape[0] == 0:
                 # Shared experts have no collectives and need no empty GEMMs.
                 return torch.empty_like(hidden_states)
-            shared_output = self.shared_experts(
-                hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states
+            # ops.linear at M 9..128 (unscaled, like GatedMLP); M <= 8 and FP4 input keep GatedMLP.
+            fast = (
+                self._linear_shared_expert()
+                if hidden_states_fp4 is None and hidden_states.shape[0] > 8
+                else None
             )
+            shared_output = fast(hidden_states) if fast is not None else None
+            if shared_output is None:
+                shared_output = self.shared_experts(
+                    hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states
+                )
             if self.shared_output_scale is not None:
                 shared_output *= self.shared_output_scale
             return shared_output
@@ -2568,12 +2776,35 @@ class DeepseekV4MoE(nn.Module):
                 assert shared_output.size() == routed_output.size(), "unmatched tensor shape"
                 final_hidden_states = shared_output + routed_output
 
-            if not self.use_dp and self.mapping.tp_size > 1:
-                final_hidden_states = self.allreduce(
-                    final_hidden_states, all_reduce_params=final_all_reduce_params
-                )
+            self._l2pf_site_m()
+            return self._combine_partial(final_hidden_states, final_all_reduce_params)
 
-            return final_hidden_states
+    def _combine_partial(self, partial, final_all_reduce_params):
+        """The TP sum of this rank's MoE partial (BF16, or the czie decode path's FP32).
+
+        Decode graphs at 9..128 rows: the IPC combine (ops/comm, ``"moe"``: an FP32 partial is rounded once to
+        BF16 per rank and summed in FP32 rank order, czie branch 327). Otherwise, and whenever it returns None,
+        TensorRT-LLM's all-reduce with ``final_all_reduce_params`` on the BF16 partial, as before."""
+        p = final_all_reduce_params
+        if self.use_dp or self.mapping.tp_size <= 1:
+            return partial if partial.dtype != torch.float32 else self._partial_to_bf16(partial)
+        reduced = None
+        if partial.dim() == 2 and partial.shape[0] > 8 and (
+            p is None or (p.enable_allreduce and p.fusion_op == AllReduceFusionOp.NONE)
+        ):
+            reduced = ipc_combine(partial, "moe")
+        if reduced is not None:
+            return reduced
+        if partial.dtype == torch.float32:
+            partial = self._partial_to_bf16(partial)
+        return self.allreduce(partial, all_reduce_params=p)
+
+    @staticmethod
+    def _partial_to_bf16(partial):
+        from .ops.moe.combine import partials_to_bf16
+
+        out = partials_to_bf16(partial)
+        return out if out is not None else partial.to(torch.bfloat16)
 
 
 class DeepseekV4DecoderLayer(DecoderLayer):

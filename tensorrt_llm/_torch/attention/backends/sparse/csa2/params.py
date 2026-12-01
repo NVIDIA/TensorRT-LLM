@@ -176,6 +176,11 @@ class CSA2Params(SparseParams):
     # kernels or the geometry are unavailable, and is moot while the candidate
     # pool covers every admitted position.
     use_sparse_candidate_logits: bool = True
+    # Model-owned indexer routes (default None: the stock indexer). A model may set an object with
+    # ``decode(q, q_scale, weights, **geometry)`` / ``prefill(q, q_scale, weights, **tile)`` entry points that
+    # return None when they do not apply, and ``mark_row_sharded(t)`` / ``is_row_sharded(t)`` for candidates
+    # published only for this rank's decode rows. CSA2 never imports model code; it only calls this object.
+    indexer_override: object | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.fuse_packed_output_rope and not self.use_packed_sparse_attention:

@@ -28,6 +28,31 @@ kv_cache_config: {enable_block_reuse: true, free_gpu_memory_fraction: 0.5, token
 trust_remote_code: true
 ```
 
+For c8 / c32 / c128 (the cz-inference-engine ports, `PORTING_CZIE.md`), serve the same block with the larger
+batch and graph sizes; everything else is unchanged:
+
+```yaml
+modeling_v2: require
+tensor_parallel_size: 4
+moe_tensor_parallel_size: 2
+moe_expert_parallel_size: 2
+allreduce_strategy: LOWPRECISION
+enable_tokenization_cache: true
+enable_attention_dp: false
+enable_chunked_prefill: true
+max_batch_size: 128
+max_num_tokens: 8192
+max_seq_len: 36864
+cuda_graph_config: {batch_sizes: [1, 2, 4, 8, 16, 32, 128], enable_padding: true}
+kv_cache_config: {enable_block_reuse: true, free_gpu_memory_fraction: 0.5, tokens_per_block: 128}
+trust_remote_code: true
+```
+
+The ported decode paths serve 9..128 rows (batch 1..8 keeps the c1/c2/c4 kernels) and are warmed at the
+configured graph sizes before capture. `PORTING_CZIE.md` maps what came from czie, where it is wired, its
+numerics class, its memory cost (about 4 GiB per rank for the raw expert-scale copy) and what is still owed
+(nothing of it has run on a GPU yet).
+
 No environment variables are needed. Importing the target sets the shared-kernel opt-ins it was
 measured with (`__init__.py`, see `NATIVE_OPS.md`); an explicit setting in the environment wins.
 
@@ -62,6 +87,7 @@ the FA2 prefill K/V alias (`chenghao/fa2-prefill-kv-alias`), the batched BF16 sp
 | `ops/fp8_shared_decode.py`, `ops/small_n_gemv.py` | `_torch/modules/` | shared-expert decode chain, small-N GEMV |
 | `native.py`, `fake_ops.py`, `csrc/` | `cpp/` | target C++ ops (`NATIVE_OPS.md`) |
 | `attention/cake_decode_plan.py` | FlashInfer `cake_dsv41_mixed.py` (planner) | Cake decode split planner for the target's widths |
+| `ops/{comm,moe,linear,indexer,engram,prefetch,common}/`, `ops/mhc/czie_*` | cz-inference-engine 04989526 | c8 / c32 / c128 ports (`PORTING_CZIE.md`) |
 
 The built-in `modeling_deepseekv4.py`, `modeling_deepseekv41.py` and `modules/mhc/` are upstream
 again: `modeling_v2: off` builds the stock model.

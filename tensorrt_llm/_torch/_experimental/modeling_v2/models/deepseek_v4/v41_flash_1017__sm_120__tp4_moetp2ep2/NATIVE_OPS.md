@@ -26,6 +26,37 @@ Run call sites below are at the run's final main (local ref `ascent/dsv41-1017-f
 The run registered fakes for these in `custom_ops/cpp_custom_ops.py:613-656`,
 `csa2/low_m_gemm.py:237-258` and `csa2/b12x_wo.py:532-540` (now `attention/lowm_wo.py`); drop those, `fake_ops.py` replaces them.
 
+## czie ports (PORTING_CZIE.md)
+
+Ops added by the cz-inference-engine port. `fake_ops.py` registers their fakes only when the loaded library
+defines them (`_has_ops`), and every Python caller checks for the op and keeps its existing path without it, so a
+library built before these sources still loads and serves.
+
+| Op | Schema | Source | Python caller |
+|---|---|---|---|
+| `ipc_comm_slab_alloc` | `(int nbytes) -> int` | `csrc/ipcCommOp.cpp` (setup, catch-all; no fake) | `ops/comm/ipc.py` |
+| `ipc_comm_slab_free` | `(int ptr, bool opened) -> ()` | same | same |
+| `ipc_comm_slab_handle` | `(int ptr) -> Tensor` | same | same |
+| `ipc_comm_slab_open` | `(Tensor handle) -> int` | same | same |
+| `ipc_comm_flags_bytes` | `(int kind) -> int` | same | same |
+| `ipc_comm_create` | `(int kind, int[] slabs, int rank, int region, int grid, int threads, float timeout_s) -> int` | same | same |
+| `ipc_comm_destroy` | `(int id) -> ()` | same | same |
+| `ipc_comm_capacity` | `(int id) -> int[]` | same | same |
+| `ipc_comm_seed_epoch` | `(int id, int value) -> ()` | same | same |
+| `ipc_comm_preload` | `(int world) -> ()` | same | same |
+| `ipc_all_reduce_f32` | `(int id, Tensor x, Tensor(a!) out, int mode, bool pdl=False, bool trigger_early=False) -> ()` | `csrc/ipcCommF32.cu`, `csrc/ipcProto.cuh`, `csrc/ipcComm.h`, `csrc/ipcCommOp.cpp` (czie `ipc_ar.cu` modes 0-2) | `ops/comm/ipc.py` (`ipc_combine(..., "f32")`) |
+| `ipc_sum_bf16` | `(int id, Tensor x, Tensor? add, Tensor(a!) out, int mode, bool pdl=False, bool trigger_early=False) -> ()` | `csrc/ipcCommBf16.cu` (czie `ipc_bf16.cu`) | `ops/comm/ipc.py` (`"attn"`, `"moe"`, one-owner sum) |
+| `ipc_all_gather_bytes` | `(int id, Tensor x, Tensor(a!) out, bool pdl=False, bool trigger_early=False) -> ()` | same | `ops/comm/ipc.py` (`ipc_all_gather_rows`) |
+| `ipc_sum_bf16_pr` | `(int id, Tensor c, Tensor pos, int ktop, Tensor? pre, Tensor(a!) out, int mode, bool pdl=False, bool trigger_early=False) -> ()` | same | `ops/comm/ipc.py` (`ipc_moe_pair_combine`) |
+| `czie_moe_mx_w13` | `(Tensor xq, Tensor xs, Tensor rows, Tensor tiles, int n_tiles, Tensor w1, Tensor s1, Tensor w3, Tensor s3, Tensor wsel, Tensor(a!) hq, Tensor(b!) hs, float limit) -> ()` | `csrc/czieMoeMxPrefill*.{h,cu,cpp}` (czie `moe_fp4_native_ws.cu`) | `ops/moe/prefill_native.py` |
+| `czie_moe_mx_w2_chunk` | `(Tensor hq, Tensor hs, Tensor tiles, int n_tiles, Tensor w2, Tensor s2, Tensor(a!) out, int nb0, int nbc) -> ()` | same (czie `moe_fp4_native_w2.cu`) | same |
+| `czie_moe_mx_prepare` | `(Tensor w1, Tensor w3, Tensor w2) -> ()` (builds the layer's TMA descriptors) | same | same |
+| `dsv41_index_select` | `(Tensor score, Tensor(a!) out, Tensor? lens=None, Tensor? positions=None, int pos_row0=0, int cluster=1, int threads=512, bool pdl=False) -> ()` | `csrc/dsv41IndexSelect*.{h,cu,cpp}` (czie `index_select.cu`) | `ops/indexer/select.py` |
+
+Build notes: no CMake change (the `*.cu *.cpp` glob picks them up). Never add `ipcComm*.cu` or
+`czieMoeMxPrefill.cu` to the `--use_fast_math` list: their bitwise claims need IEEE FP32 (the MoE file stops the
+build with `#error` under fast math).
+
 ## Shared native changes that stay in `torch.ops.trtllm`
 
 These extend stock ops and kernels that other code also uses, so they stay in place (separate

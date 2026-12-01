@@ -612,6 +612,36 @@ class CSA2Indexer(Indexer):
                     )
                 )
             return output_indices.fill_(-1)
+        override = getattr(self.options, "indexer_override", None)
+        if (
+            override is not None
+            and is_prefill
+            and shared_columns
+            and sparse_indices is None
+            and logical_positions is not None
+            and q_scale is not None
+            and gvr_prior_indices is None
+            and not (
+                self.options.skip_indexer_for_short_seqs
+                and candidate_columns is None
+                and score_hook is None
+                and logical_positions.shape[1] <= self.index_topk
+            )
+        ):
+            done = override.prefill(
+                q_data,
+                q_scale,
+                weights,
+                k_data=k_data,
+                k_scale=k_scale,
+                logical_positions=logical_positions,
+                visible=visible_lengths,
+                out=output_indices,
+                score_hook=score_hook,
+                candidate_columns=candidate_columns,
+            )
+            if done is not None:
+                return output_indices
         if candidate_columns is not None and score_hook is None and sparse_indices is None:
             return self._select_candidate_columns(
                 q_data,
@@ -1539,10 +1569,17 @@ class CSA2Indexer(Indexer):
                 else 0,
             )
         )
+        override = getattr(self.options, "indexer_override", None)
+        # A model-owned row-parallel decode publishes candidates only for this rank's decode rows; its
+        # consumers must take the same route, never a path that reads every row's candidates.
+        row_sharded = (
+            override is not None and candidates is not None and override.is_row_sharded(candidates)
+        )
         if (
             self.options.skip_indexer_for_short_seqs
             and score_hook is None
             and short_bound <= self.index_topk
+            and not row_sharded
         ):
             positions = (
                 candidates
@@ -1687,8 +1724,47 @@ class CSA2Indexer(Indexer):
         split_width = 0
         if paged is None and decode_start < count:
             split_width = candidates.shape[1] if candidates is not None else max_positions
+        rowpar_decode = False
+        if (
+            override is not None
+            and split_width > 0
+            and prior is None
+            and q_scale is not None
+            and self._plain_exact_decode_topk()
+            and fused_keys() is not None
+        ):
+            pages, table, page_size, owner_positions = fused_keys()
+            rowpar_decode = (
+                override.decode(
+                    q_fp8,
+                    q_scale,
+                    weights,
+                    pages=pages,
+                    table=table,
+                    requests=metadata.csa2_token_requests,
+                    visible=visible,
+                    page_size=page_size,
+                    max_positions=owner_positions,
+                    top_k=self.index_topk,
+                    row_start=decode_start,
+                    row_end=count,
+                    mapping=metadata.mapping,
+                    candidates=candidates,
+                    score_hook=score_hook,
+                    out=logical,
+                )
+                is not None
+            )
+            if rowpar_decode and score_hook is not None:
+                override.mark_row_sharded(metadata.csa2_candidates[self.layer_idx])
+        if row_sharded and split_width > 0 and not rowpar_decode:
+            raise RuntimeError(
+                "CSA2 candidates were published for this rank's decode rows only, "
+                "but this consumer layer did not take the same row-parallel route"
+            )
         split_decode = (
-            split_width > 0
+            not rowpar_decode
+            and split_width > 0
             and (candidates is None or candidates.dtype in (torch.int32, torch.int64))
             and (split_width > self.index_topk or not self.options.skip_indexer_for_short_seqs)
             and self._split_decode_supported(q_fp8, q_scale)
@@ -1723,7 +1799,7 @@ class CSA2Indexer(Indexer):
                         )
                     )
                     continue
-                if not is_prefill and (paged is not None or split_decode):
+                if not is_prefill and (paged is not None or split_decode or rowpar_decode):
                     continue
                 if (
                     is_prefill
@@ -1771,7 +1847,7 @@ class CSA2Indexer(Indexer):
                     )
                 )
                 continue
-            if not is_prefill and (paged is not None or split_decode):
+            if not is_prefill and (paged is not None or split_decode or rowpar_decode):
                 continue
             chunk_size = metadata.indexer_max_chunk_size
             for start in range(begin, end, chunk_size):

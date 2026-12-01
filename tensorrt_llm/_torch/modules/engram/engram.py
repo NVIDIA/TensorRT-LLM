@@ -362,7 +362,14 @@ class EngramHashProvider:
         # In each Engram layer
         precomputed = engram_layer.precompute(hash_cache[layer_id])
         output = engram_layer(hidden_states, precomputed=precomputed)
+
+    ``decode_hash_hook`` (default None: the per-layer launches) lets a model replace the decode
+    per-layer hash launches with its own kernel. It is called as ``hook(provider, cached, input_ids,
+    position_ids, row_map, token_mask, num_tokens, aliased_rows)`` and returns True when it wrote every
+    layer's ``cached`` output (and the history), False to keep the per-layer launches.
     """
+
+    decode_hash_hook: Optional[Callable[..., bool]] = None
 
     def __init__(self, config: EngramConfig):
         self.config = config
@@ -793,6 +800,19 @@ class EngramHashProvider:
                 for layer_id in self.config.layer_ids
             }
             self._cached_hashes_store[shape_key] = cached
+        hook = self.decode_hash_hook
+        if hook is not None and hook(
+            self,
+            cached,
+            input_ids,
+            position_ids,
+            row_map,
+            None if aliased_rows else token_mask,
+            num_tokens,
+            aliased_rows,
+        ):
+            self._cached_hashes = cached
+            return cached
         for index, layer_id in enumerate(self.config.layer_ids):
             _decode_hash_kernel[(num_output_tokens,)](
                 input_ids,

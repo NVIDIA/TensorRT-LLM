@@ -35,6 +35,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..ops.linear.api import linear_bf16_decode
 from ..ops.small_n_gemv import small_n_linear
 from .low_m_gemm import low_m_mm, qnorm_chain_applies, qnorm_chain_warmup, qnorm_mm
 from .sparse_output import project_sparse_attn_output
@@ -254,6 +255,10 @@ class DeepseekV41Attention(nn.Module):
         self._o_a_proj_block_scale = None
         self._lowm_wo = None
         self._lowm_wo_built = False
+        # czie M 9..128 projections (ops/linear/INTEGRATION.md), built from the loaded weights eagerly
+        # (DeepseekV41ForCausalLM.post_load_weights, or the first eager forward).
+        self._linear_proj = None
+        self._linear_proj_built = False
         self.o_a_proj_dequant = None
         self.register_buffer("o_a_proj_scale", None)
         self.register_buffer("_fp8_alpha", torch.ones(1, dtype=torch.float32), persistent=False)
@@ -428,6 +433,15 @@ class DeepseekV41Attention(nn.Module):
         )
         return weight, weight_scale, n_split
 
+    def _linear_projections(self):
+        """ops.linear's M 9..128 projections, built from the loaded weights on the first eager call."""
+        if not self._linear_proj_built and not torch.cuda.is_current_stream_capturing():
+            from ..ops.linear.api import build_attention_projections
+
+            self._linear_proj = build_attention_projections(self)
+            self._linear_proj_built = True
+        return self._linear_proj
+
     def _project_inputs(self, hidden_states: torch.Tensor):
         """Return ``(qr, q [tokens, heads*dim], swa, index_query or None)``.
 
@@ -437,6 +451,16 @@ class DeepseekV41Attention(nn.Module):
         if not self._shared_mxfp8_active(hidden_states):
             qr = self.q_norm(self.wq_a(hidden_states))
             return qr, self.wq_b(qr), self.wkv(hidden_states), None
+        if hidden_states.shape[0] > 8:
+            # czie split-K / mid-M projections at M 9..128 (ops/linear); M <= 8 keeps the low-M chain below.
+            proj = self._linear_projections()
+            if proj is not None:
+                want_index = hasattr(self, "index_wq_b") and not (
+                    self._fuse_index_q and hidden_states.shape[0] <= 16
+                )
+                outs = proj.project_inputs(hidden_states, want_index)
+                if outs is not None:
+                    return outs
         q_rank = self.wq_a.weight.shape[0]
         chain = self._qb_fused_route(hidden_states)
         rows = None
@@ -528,7 +552,9 @@ class DeepseekV41Attention(nn.Module):
                 latent = self.compressor(global_input, compression)
                 # The index-K norm and both RoPEs run inside the cache writes
                 # (see ``global_transforms``); the rows stay untransformed here.
-                index_k = small_n_linear(self.index_wk, latent)
+                index_k = linear_bf16_decode(latent, self.index_wk.weight)  # czie M 9..16, else None
+                if index_k is None:
+                    index_k = small_n_linear(self.index_wk, latent)
                 main_kv = latent
                 if self.rotary_emb.is_neox:
                     if index_k.shape[0]:
@@ -592,7 +618,9 @@ class DeepseekV41Attention(nn.Module):
         )
         index_weights = None
         if self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX):
-            projected = small_n_linear(self.index_weights_proj, hidden_states)
+            projected = linear_bf16_decode(hidden_states, self.index_weights_proj.weight)  # czie M 9..16
+            if projected is None:
+                projected = small_n_linear(self.index_weights_proj, hidden_states)
             # One launch for ``(projected * scale).float()``, bit for bit.
             index_weights = torch.mul(
                 projected,
@@ -666,6 +694,12 @@ class DeepseekV41Attention(nn.Module):
             lowm_wo = self._lowm_wo
             if lowm_wo is not None and lowm_wo.accepts(output):
                 return lowm_wo(output, positions)
+            # czie wo_a / wo_b at M 9..128 (ops/linear); None leaves ``output`` untouched.
+            proj = self._linear_projections()
+            if proj is not None:
+                result = proj.project_output(output, positions)
+                if result is not None:
+                    return result
         if self._o_a_fp8_block128:
             # Preserve the existing inverse-RoPE/quantization/BMM path when
             # its 128-block contract fits; the packed reducer does not rotate.

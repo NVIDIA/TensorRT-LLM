@@ -15,6 +15,7 @@ MoE routing, n-gram hashing and collapsed-logit processing reuse the shared code
 """
 
 import copy
+import dataclasses
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, cast
@@ -53,6 +54,12 @@ from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, AllReduc
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.engram import Engram, ShardedFp8MultiHeadEmbedding, engram_gate
 from tensorrt_llm._torch.modules.engram.projection import EngramFp8Projection
+from .ops.comm.ipc import init_ipc_collectives, ipc_combine, ipc_combine_ready, note_forward
+from .ops.engram.engram_gate import engram_gate_onepass
+from .ops.engram.engram_hash import AllLayersDecodeHashHook
+from .ops.indexer.rowpar import RowParIndexerOverride
+from .ops.mhc import czie_boundary as _czb
+from .ops.mhc import czie_stream as _czs
 from .ops.mhc.hyper_connection import HCState, mHC
 from .ops.mhc.mhc_final_collapse import final_collapse_supported, mhc_final_collapse
 from tensorrt_llm._torch.speculative import SpecMetadata
@@ -71,6 +78,41 @@ from ._v4 import (
     _remap_deepseek_v4_checkpoint_keys,
     weight_dequant,
 )
+
+# cz-inference-engine ports (PORTING_CZIE.md): they serve decode-sized calls of 9..128 rows (the c16 / c32 / c128
+# graphs); every M <= 8 path stays on the tuned TensorRT-LLM kernels. Module constants, not environment variables.
+_CZIE_MIN_ROWS = 9
+_CZIE_MAX_ROWS = 128
+_CZIE_BOUNDARY = True  # mHC boundary: czie post/collapse/norm on the main stream, coefficients on MhcCoeffs
+_CZIE_ENGRAM_GATE = True  # Engram gate: czie "onepass" (reordered vs this target's kernel)
+# CUDA-graph batch sizes warmed when the engine does not list them (PORTING_CZIE.md serving config).
+_CZIE_DEFAULT_GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 128)
+_ROWPAR_INDEXER: Dict[tuple, RowParIndexerOverride] = {}
+
+
+def _czie_rows(rows: int) -> bool:
+    return _CZIE_MIN_ROWS <= rows <= _CZIE_MAX_ROWS
+
+
+def _czie_graph_sizes(model_config: ModelConfig) -> Tuple[int, ...]:
+    """The configured CUDA-graph batch sizes (ModelConfig.cuda_graph_batch_sizes), or the served default."""
+    sizes = tuple(int(b) for b in (getattr(model_config, "cuda_graph_batch_sizes", None) or ()))
+    return sizes or _CZIE_DEFAULT_GRAPH_SIZES
+
+
+def _rowpar_indexer_override(model_config: ModelConfig) -> Optional[RowParIndexerOverride]:
+    """One row-parallel indexer override per model geometry (ops/indexer, SM120 only)."""
+    mapping = model_config.mapping
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        return None
+    if mapping.enable_attention_dp:
+        return None
+    key = (mapping.tp_size, _czie_graph_sizes(model_config))
+    override = _ROWPAR_INDEXER.get(key)
+    if override is None:
+        override = _ROWPAR_INDEXER[key] = RowParIndexerOverride(key[1], key[0])
+    return override
+
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -130,6 +172,11 @@ class DeepseekV41Attention(CSA2Attention):
         if sparse_config is None:
             raise ValueError("DeepSeek-V4.1 requires CSA2 sparse attention configuration")
         params = sparse_config.to_sparse_params(pretrained_config=config)
+        # czie row-parallel decode indexer + BF16-score prefill select (ops/indexer/INTEGRATION.md); the shared
+        # CSA2 indexer only calls this object, other models keep the default None.
+        override = _rowpar_indexer_override(model_config)
+        if override is not None:
+            params = dataclasses.replace(params, indexer_override=override)
         positional = _deepseek_v41_pos_embd_params(config, model_config, layer_idx)
         super().__init__(
             params.layout,
@@ -545,15 +592,27 @@ class DeepseekV41Engram(Engram):
             kv = self._project_kv(embeddings)
         else:
             kv = precomputed_kv
-        output = engram_gate(
-            hidden_states,
-            kv,
-            self.query_norm_weight,
-            self.key_norm_weight,
-            self.norm_eps,
-            add_residual=add_residual,
-            norm_weight_product=self._gate_norm_product,
-        )
+        output = None
+        if _CZIE_ENGRAM_GATE and self._gate_norm_product is None and _czie_rows(hidden_states.shape[0]):
+            # czie onepass gate (ops/engram/INTEGRATION_CZIE.md); None keeps this target's kernel.
+            output = engram_gate_onepass(
+                hidden_states,
+                kv,
+                self.query_norm_weight,
+                self.key_norm_weight,
+                self.norm_eps,
+                add_residual=add_residual,
+            )
+        if output is None:
+            output = engram_gate(
+                hidden_states,
+                kv,
+                self.query_norm_weight,
+                self.key_norm_weight,
+                self.norm_eps,
+                add_residual=add_residual,
+                norm_weight_product=self._gate_norm_product,
+            )
         if token_mask is not None:
             # Image positions receive no Engram delta.
             output = torch.where(
@@ -681,6 +740,26 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             )
             if split is not None:
                 return split
+        m = residual.numel() // (mhc.mult * mhc.hidden_size)
+        if _CZIE_BOUNDARY and _czie_rows(m) and not defer_k1:
+            # czie boundary (ops/mhc/INTEGRATION_CZIE.md): post update + collapse + RMSNorm on this stream,
+            # the coefficients of the new stream on the MhcCoeffs side stream, joined where the split joins.
+            hit = _czb.lagged_boundary(
+                mhc,
+                x_prev,
+                residual,
+                post_mix,
+                comb_mix,
+                pre,
+                norm.weight,
+                norm.variance_epsilon,
+                aux_stream=self._mhc_split_stream,
+                events=self._mhc_split_events[which] if self._mhc_split_events is not None else None,
+                # czie ships the split form's entry trigger at the attention boundary (idea 208's analogue).
+                trigger_first=which == 0,
+            )
+            if hit is not None:
+                return hit
         outputs = mhc.fused_hc_lagged(
             x_prev,
             residual,
@@ -691,6 +770,20 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             norm_eps=norm.variance_epsilon,
         )
         return outputs, None
+
+    def _split_attn_combine(self, o_b, rows: int) -> bool:
+        """Whether this decode step reduces the wo_b partial outside o_b_proj: the IPC combine can serve it,
+        or the L2 prefetch sites need the window between the GEMM and the all-reduce (9..128 rows only)."""
+        if (
+            self.disable_attn_allreduce
+            or not _czie_rows(rows)
+            or not o_b.reduce_output
+            or o_b.all_reduce is None
+            or getattr(o_b, "use_fused_gemm_allreduce", False)
+        ):
+            return False
+        l2pf = getattr(self.mlp, "_l2pf", None)
+        return ipc_combine_ready("attn", rows) or (l2pf is not None and l2pf.active)
 
     def _k1_fold_eligible(self, x_attn: torch.Tensor, image_mask) -> bool:
         """K1 fold at the hc_ffn boundary: decode M <= 4, no image mask, no attention DP, and an MoE whose fused
@@ -839,12 +932,28 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 self.input_layernorm,
             )
         else:
-            attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
-                residual,
-                pre_mix,
-                norm_weight=self.input_layernorm.weight,
-                norm_eps=self.input_layernorm.variance_epsilon,
-            )
+            hit = None
+            if _CZIE_BOUNDARY and _czie_rows(residual.shape[0]):
+                # czie resolved entry (layer 0, after Engram or a DSpark capture): norm here, coefficients
+                # on the MhcCoeffs side stream, joined after self_attn like a deferred boundary.
+                hit = _czb.lagged_pre(
+                    self.hc_attn,
+                    residual,
+                    pre_mix,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    aux_stream=self._mhc_split_stream,
+                    events=self._mhc_split_events[0] if self._mhc_split_events is not None else None,
+                )
+            if hit is not None:
+                (attn_pre, post_mix, comb_mix, layer_input), attn_join = hit
+            else:
+                attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
+                    residual,
+                    pre_mix,
+                    norm_weight=self.input_layernorm.weight,
+                    norm_eps=self.input_layernorm.variance_epsilon,
+                )
         # Prefill AR pipeline, attention side: o_b_proj returns its partial sum and the hc_ffn boundary
         # below reduces it in row chunks (mhc/ar_pipeline.py).
         attn_bounds = None
@@ -869,6 +978,33 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 )
             finally:
                 o_b.reduce_output = True
+        elif self._split_attn_combine(o_b, layer_input.shape[0]):
+            # Decode graph at 9..128 rows: o_b_proj returns its BF16 partial; L2 prefetch site A runs beside the
+            # combine, then the IPC BF16-wire combine (ops/comm, bitwise bf16 of the FP32 rank-order sum), or
+            # o_b_proj's own all-reduce when it declines. Same toggle as the prefill AR pipeline above.
+            o_b.reduce_output = False
+            try:
+                x_attn = self.self_attn(
+                    position_ids=position_ids,
+                    hidden_states=layer_input,
+                    attn_metadata=attn_metadata,
+                    all_reduce_params=AllReduceParams(enable_allreduce=False),
+                    **kwargs,
+                )
+            finally:
+                o_b.reduce_output = True
+            l2pf = getattr(self.mlp, "_l2pf", None)
+            if l2pf is not None:
+                rows = x_attn.shape[0]
+                czie_moe = getattr(self.mlp, "_czie", None)
+                l2pf.site_a(
+                    self.layer_idx,
+                    rows,
+                    e0=czie_moe.routed.e0 if czie_moe is not None else 0,
+                    shared_slice=czie_moe is not None and _czie_rows(rows),
+                )
+            reduced = ipc_combine(x_attn, "attn")
+            x_attn = reduced if reduced is not None else o_b.all_reduce(x_attn)
         else:
             x_attn = self.self_attn(
                 position_ids=position_ids,
@@ -1021,6 +1157,12 @@ class DeepseekV41Model(DeepseekV4Model):
                 "bounded_replay_on_generation requires supported decoder bounded replay"
             )
         self.disagg_remote_tail_replay = bounded_replay_on_generation
+        # czie L2 prefetch sites (ops/prefetch), built by DeepseekV41ForCausalLM.post_load_weights.
+        self._czie_l2pf = None
+        # czie all-layer decode Engram hash (ops/engram/engram_hash.py): one launch for every Engram layer.
+        provider = getattr(self, "engram_hash_provider", None)
+        if provider is not None:
+            provider.decode_hash_hook = AllLayersDecodeHashHook()
         self.disagg_context_only = disagg_context_decoder_skipping_enabled(
             bounded_replay_on_generation
         )
@@ -1057,6 +1199,8 @@ class DeepseekV41Model(DeepseekV4Model):
     def forward(self, attn_metadata, *args, **kwargs):
         from tensorrt_llm._torch.pyexecutor.ced_replay import uses_private_decoder_cache
 
+        # IPC collectives serve only the stream of a capturing decode-graph forward (ops/comm); every rank.
+        note_forward()
         attn_metadata.begin_model_forward()
         spec_metadata = kwargs.get("spec_metadata")
         if isinstance(spec_metadata, DSparkSpecMetadata):
@@ -1079,7 +1223,17 @@ class DeepseekV41Model(DeepseekV4Model):
         ):
             kwargs.pop("context_requests", None)
             requests = None
-        output = super().forward(attn_metadata, *args, **kwargs)
+        l2pf = self._czie_l2pf
+        if l2pf is not None:
+            input_ids = kwargs.get("input_ids")
+            rows = input_ids.numel() if input_ids is not None else attn_metadata.num_tokens
+            # Captured pure-decode steps of 9..128 rows only (begin() also checks capture and TP > 1).
+            l2pf.begin(rows, attn_metadata.num_contexts == 0 and _czie_rows(rows))
+        try:
+            output = super().forward(attn_metadata, *args, **kwargs)
+        finally:
+            if l2pf is not None:
+                l2pf.join()  # the capture stream waits for the prefetch stream once, at the forward's end
         if isinstance(spec_metadata, DSparkSpecMetadata):
             spec_metadata.context_capture_lens = attn_metadata.csa2_decoder_capture_lens
         if requests and self.encoder_replay_enabled:
@@ -1502,12 +1656,29 @@ class DeepseekV41Model(DeepseekV4Model):
         ``[N, hidden]``; ``DeepseekV4LogitsProcessor`` then applies ``norm`` and
         the head, matching ``head(norm(h))``.
         """
+        rows = hc_state.residual.shape[0]
+        if hc_state.is_deferred and _czie_rows(rows):
+            # czie post_collapse (ops/mhc): the deferred post update and the collapse in one launch, bitwise
+            # post_mapping + mHC.collapse. Only reached when the last layer defers its post update.
+            hit = _czs.post_collapse(
+                hc_state.reduced_x_prev().reshape(rows, -1),
+                hc_state.residual,
+                hc_state.post_mix.reshape(rows, 4),
+                hc_state.comb_mix.reshape(rows, 4, 4),
+                hc_state.pre_mix.reshape(rows, 4),
+            )
+            if hit is not None:
+                return hit[1]
         hc_state = self._resolve_hc_state(hc_state)
         # Decode shapes (M <= 8, mult 4, contiguous bf16, fp32 pre): one exact Triton launch instead of
         # mHC.collapse's 12 ATen launches (bitwise equal). The gate is shape-based, so every caller
         # (including _enter_remote_tail_boundary's 'source' path) stays exact.
         if final_collapse_supported(hc_state.residual, hc_state.pre_mix):
             return mhc_final_collapse(hc_state.residual, hc_state.pre_mix)
+        if _czie_rows(rows):
+            out = _czs.final_collapse(hc_state.residual, hc_state.pre_mix)  # czie: any M, bitwise mHC.collapse
+            if out is not None:
+                return out
         return mHC.collapse(hc_state.residual, hc_state.pre_mix)
 
     # The descriptor fields a *constructed* layer observably owns. Everything
@@ -2672,6 +2843,118 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 layer._v41_ar_pipe = pipe
                 layer._v41_ar_pipe_attn = True
                 layer._v41_ar_pipe_moe = bool(layer._v41_defer_post_mapping and idx + 1 < split)
+        self._prepare_czie_ports()
+
+    def _prepare_czie_ports(self) -> None:
+        """Prepare and warm the cz-inference-engine ports (PORTING_CZIE.md) eagerly, before the KV-cache budget and
+        any CUDA-graph capture. The loader calls this model's post_load_weights before its submodules' own, so the
+        weight transforms the preparations read are run first (each is idempotent). Order:
+
+        1. IPC collectives (collective over TP, with an eager self-check), before anything that captures;
+        2. routed-expert / shared-expert weight transforms;
+        3. routed-MoE prefill: the raw expert-scale copy (shared with the decode path) + TMA descriptors per layer,
+           then one prefill warmup (the compiled kernels are shared by every layer);
+        4. ops/linear: attention projections and shared expert per layer (each warms itself), BF16 indexer GEMVs;
+        5. routed-MoE decode + router + shared-expert TP split per layer, warmed at the graph sizes in 9..128
+           (shared_tp runs ops/linear's kernels, hence after 4);
+        6. mHC: per-layer coefficient weight split, boundary forms and hc_mixes at the graph sizes in 9..128;
+        7. L2 prefetch tables (after 3, they list the raw expert scales).
+        The row-parallel indexer warms itself on its first eager decode call per index-page owner
+        (RowParIndexerOverride), which the CUDA-graph runner's eager warmup makes before each capture."""
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return
+        from ._v4 import DeepseekV4MoE
+
+        layers = [
+            layer for layer in self._post_load_decoder_layers() if isinstance(layer, DeepseekV41DecoderLayer)
+        ]
+        if not layers:
+            return
+        mapping = self.model_config.mapping
+        hidden = self.config.hidden_size
+        decode_sizes = tuple(b for b in _czie_graph_sizes(self.model_config) if _czie_rows(b))
+        # 1. IPC collectives: one FP32 and one BF16-wire slab per rank, opened by every TP peer (idempotent).
+        if mapping.tp_size > 1 and not mapping.enable_attention_dp:
+            self._ipc_route = init_ipc_collectives(mapping, hidden=hidden)
+        if torch.cuda.get_device_capability()[0] != 12:
+            return
+        moes = [layer.mlp for layer in layers if isinstance(layer.mlp, DeepseekV4MoE)]
+        # 2. The final routed-expert scales and shared-expert FP8 storage.
+        for moe in moes:
+            moe.ensure_czie_weights_transformed()
+        # 3. Routed-MoE prefill (ops/moe/INTEGRATION_PREFILL.md): +101.25 MiB per layer and rank (raw scales).
+        warmed = False
+        for moe in moes:
+            warmed = moe.prepare_czie_prefill(warm=not warmed) or warmed
+        # 4. Dense linears at M 9..128 (ops/linear/INTEGRATION.md).
+        device = layers[0].hc_attn.fn.device
+        for layer in layers:
+            # (Re)build from the live weights: a weight reload calls post_load_weights again.
+            projections = getattr(layer.self_attn, "_linear_projections", None)
+            if projections is not None:
+                layer.self_attn._linear_proj_built = False
+                projections()
+            if isinstance(layer.mlp, DeepseekV4MoE):
+                layer.mlp._linear_shared_built = False
+                layer.mlp._linear_shared_expert()
+        from .ops.linear import linear_bf16_smallm
+
+        linear_bf16_smallm.warm(device)
+        # 5. Decode MoE, router and shared-expert split (ops/moe/INTEGRATION.md).
+        # 128 also covers tail_moe_graph's 128-row prefill window, which the decode MoE hook serves too.
+        moe_sizes = tuple(sorted(set(decode_sizes) | {_CZIE_MAX_ROWS}))
+        for moe in moes:
+            moe.prepare_czie_decode(token_counts=moe_sizes)
+        # 6. mHC boundaries (ops/mhc/INTEGRATION_CZIE.md): [3, 20480, 32] BF16 per weight (~0.31 GB for 40 layers).
+        from .ops.mhc import czie_hc_mixes as _czm
+
+        _czm.clear_cache()
+        for layer in layers:
+            _czm.prepare(layer.hc_attn.fn)
+            _czm.prepare(layer.hc_ffn.fn)
+        _czb.warm(device, hidden, self.config.rms_norm_eps)
+        _czb.warm_hc_mixes(device, hidden, sizes=decode_sizes or (16,))
+        # 7. L2 prefetch sites (ops/prefetch/INTEGRATION_CZIE.md).
+        self._build_czie_l2_prefetch(layers, moes, device)
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+
+    def _build_czie_l2_prefetch(self, layers, moes, device) -> None:
+        from .ops.prefetch import l2_prefetch as _pf
+        from .ops.prefetch.sites import L2PrefetchSites
+
+        mapping = self.model_config.mapping
+        self.model._czie_l2pf = None
+        if mapping.tp_size <= 1 or mapping.enable_attention_dp or not moes:
+            return
+        attn, gate, gate_shared, experts = {}, {}, {}, {}
+        for layer in layers:
+            idx = layer.layer_idx
+            table = []
+            engram = getattr(layer, "engram", None)
+            if engram is not None:
+                # Never the host tables; the WKV projection runs off the main stream already.
+                table += [engram.query_norm_weight, engram.key_norm_weight]
+            table += _pf.first_use_tensors(layer.self_attn, exclude=("rotary", "backend"))
+            attn[idx] = table
+            moe = layer.mlp
+            if moe not in moes:
+                continue
+            g = [moe.gate.weight]
+            if moe.gate.e_score_correction_bias is not None:
+                g.append(moe.gate.e_score_correction_bias)
+            gate[idx] = g
+            cz = moe._czie
+            if cz is not None:
+                gate_shared[idx] = g + list(cz.shared.slices())
+                experts[idx] = [cz.routed.w13, cz.routed.s13]
+        sites = L2PrefetchSites(device, mapping.tp_size, moes[0].top_k)
+        sites.build(attn, gate, gate_shared or None, n_layers=max(attn) + 1, experts=experts or None)
+        for layer in layers:
+            if layer.mlp in moes:
+                layer.mlp._l2pf = sites
+                layer.mlp._l2pf_layer = layer.layer_idx
+        self.model._czie_l2pf = sites
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         # Both of these are refusals rather than silent degradations: each one

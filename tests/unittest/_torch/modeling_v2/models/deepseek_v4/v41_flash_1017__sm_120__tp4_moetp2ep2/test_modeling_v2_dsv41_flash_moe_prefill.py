@@ -1,0 +1,274 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The czie routed-MoE prefill port (ops/moe/prefill_mx.py, prefill_native.py, csrc/czieMoeMxPrefill*) against a
+plain-torch reference, mirroring czie's tests/deepseek_v41/check_ops.py MoE checks:
+
+* the raw-scale helper inverts TRT-LLM's 128x4 scale swizzle (CPU) and matches ``block_scale_interleave`` (GPU);
+* ``quant_act`` codes x 2^(e - 127) are bitwise the reference qdq_fp8; the GEMMs' E2M1 -> E4M3 widening is exact;
+* every bucket (small / mid / large / xlarge) is within REL_L2_MAX of the reference (summation order only);
+* the native kernels are bitwise the Triton tiles (czie's "on == off" checks), runs are repeat-bitwise, the chunked
+  w2 + reduce is bitwise the one-launch pair, and row-slice views of a fused w3_w1 stack (this target's weights)
+  give bitwise the result of contiguous w1 / w3 stacks.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+_T = "tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2"
+
+REL_L2_MAX = 1e-3  # czie's bound: accumulation order only; an occasional BF16 / FP8 rounding flip
+
+# One moe_tp2 x moe_ep2 rank's expert shapes, with fewer experts: D = 5120 hidden, I = 1152 inter per rank.
+# 8 local experts of 16 routed (this rank holds global ids 8..15), top-6, SwiGLU limit 10. Buckets follow
+# T * 6 / 16 rows per routed expert: small < 20 <= mid < 48 <= large < 96 <= xlarge.
+_D, _I, _E, _NR, _E0, _TOPK, _LIMIT = 5120, 1152, 8, 16, 8, 6, 10.0
+_BUCKET_T = {"small": 40, "mid": 64, "large": 160, "xlarge": 300}
+
+_needs_sm120 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+    reason="the prefill MoE kernels use the SM120 block-scaled MMA",
+)
+_needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _wrs():
+    import importlib
+
+    return importlib.import_module(f"{_T}.ops.moe.weights_raw_scales")
+
+
+def _mx():
+    import importlib
+
+    return importlib.import_module(f"{_T}.ops.moe.prefill_mx")
+
+
+def _native_available() -> bool:
+    import importlib
+
+    return importlib.import_module(f"{_T}.ops.moe.prefill_native").available()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# raw scales (CPU)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rows, cols", [(256, 40), (2304, 160), (200, 38)])
+def test_unswizzle_inverts_the_128x4_swizzle(rows, cols):
+    wrs = _wrs()
+    g = torch.Generator().manual_seed(rows + cols)
+    raw = torch.randint(0, 256, (3, rows, cols), generator=g, dtype=torch.uint8)
+    sw = wrs.swizzle_128x4(raw)
+    r = torch.arange(rows).view(-1, 1).expand(rows, cols)
+    c = torch.arange(cols).view(1, -1).expand(rows, cols)
+    off = wrs.swizzled_offset(r, c, cols)
+    for b in range(3):
+        assert torch.equal(sw[b][off], raw[b])
+    assert torch.equal(wrs.unswizzle_128x4(sw, 3, rows, cols), raw)
+
+
+def _fake_moe_module(e=2, inter=128, hidden=256, slot_start=2, device="cpu"):
+    wrs = _wrs()
+    g = torch.Generator(device=device).manual_seed(7)
+    w13 = torch.randint(0, 256, (e, 2 * inter, hidden // 2), generator=g, dtype=torch.uint8, device=device)
+    w2 = torch.randint(0, 256, (e, hidden, inter // 2), generator=g, dtype=torch.uint8, device=device)
+    s13 = torch.randint(110, 130, (e, 2 * inter, hidden // 32), generator=g, dtype=torch.uint8, device=device)
+    s2 = torch.randint(110, 130, (e, hidden, inter // 32), generator=g, dtype=torch.uint8, device=device)
+    mod = SimpleNamespace(
+        expert_size_per_partition=e, intermediate_size_per_partition=inter, hidden_size=hidden,
+        slot_start=slot_start,
+        w3_w1_weight=w13.view(torch.int64), w2_weight=w2.view(torch.int64),
+        w3_w1_weight_scale=wrs.swizzle_128x4(s13).view(torch.int32).reshape(e, 2 * inter, hidden // 128),
+        w2_weight_scale=wrs.swizzle_128x4(s2).view(torch.int32).reshape(e, hidden, inter // 128))
+    return mod, w13, w2, s13, s2
+
+
+def test_moe_fp4_weights_views_and_raw_scales():
+    wrs = _wrs()
+    mod, w13, w2, s13, s2 = _fake_moe_module()
+    w = wrs.moe_fp4_weights(mod)
+    inter = mod.intermediate_size_per_partition
+    # weights are views of the module's storage: w3 rows first, then w1 (gate)
+    assert w.w1.data_ptr() == mod.w3_w1_weight.data_ptr() + inter * w13.shape[2]
+    assert w.w3.data_ptr() == mod.w3_w1_weight.data_ptr() and w.w2.data_ptr() == mod.w2_weight.data_ptr()
+    assert torch.equal(w.w1, w13[:, inter:]) and torch.equal(w.w3, w13[:, :inter]) and torch.equal(w.w2, w2)
+    assert torch.equal(w.s1, s13[:, inter:]) and torch.equal(w.s3, s13[:, :inter]) and torch.equal(w.s2, s2)
+    assert w.e0 == 2 and w.n_local == 2 and w.extra_bytes == s13.numel() + s2.numel()
+    assert wrs.moe_fp4_weights(mod) is w  # cached
+    wrs.invalidate(mod)
+    assert wrs.moe_fp4_weights(mod, create=False) is None
+
+
+@_needs_cuda
+def test_swizzle_matches_block_scale_interleave():
+    if not hasattr(torch.ops.trtllm, "block_scale_interleave"):
+        pytest.skip("torch.ops.trtllm.block_scale_interleave not built")
+    from tensorrt_llm.quantization.utils.fp4_utils import float4_sf_dtype
+
+    wrs = _wrs()
+    g = torch.Generator(device="cuda").manual_seed(3)
+    raw = torch.randint(100, 140, (4, 2304, 160), generator=g, dtype=torch.uint8, device="cuda")
+    ref = torch.ops.trtllm.block_scale_interleave(raw.view(float4_sf_dtype)).view(torch.uint8).reshape(-1)
+    assert torch.equal(wrs.swizzle_128x4(raw).reshape(-1), ref)
+    assert torch.equal(wrs.unswizzle_128x4(ref, 4, 2304, 160), raw)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# quant and widening (GPU)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@_needs_sm120
+@pytest.mark.parametrize("t", [1, 37, 512])
+def test_quant_act_is_bitwise_qdq_fp8(t):
+    mx = _mx()
+    g = torch.Generator(device="cuda").manual_seed(t)
+    x = (torch.randn(t, _D, generator=g, device="cuda") * 0.5).to(torch.bfloat16)
+    x[0, :64] = 0  # an all-zero block takes the 1e-4 clamp
+    q, e = mx.quant_act(x)
+    dq = (q.float().view(t, _D // 32, 32) * torch.exp2(e.float() - 127)[..., None]).view(t, _D)
+    assert torch.equal(dq, mx.qdq_fp8_ref(x))
+
+
+@_needs_sm120
+def test_e2m1_widening_is_exact():
+    mx = _mx()
+    n, k = 256, 512
+    codes = torch.arange(n * k // 2, device="cuda", dtype=torch.int64) % 256
+    w = codes.to(torch.uint8).view(n, k // 2)  # every byte (both nibbles) many times
+    s = (torch.arange(n * k // 32, device="cuda") % 249).to(torch.uint8).view(n, k // 32)  # scale bytes 0..248
+    assert torch.equal(mx.decode_mx_test(w, s), mx.dequant_fp4(w, s))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the routed MoE (GPU)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _layer(seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    w13 = torch.randint(0, 256, (_E, 2 * _I, _D // 2), generator=g, device="cuda", dtype=torch.uint8)
+    s13 = torch.randint(118, 124, (_E, 2 * _I, _D // 32), generator=g, device="cuda", dtype=torch.uint8)
+    w2 = torch.randint(0, 256, (_E, _D, _I // 2), generator=g, device="cuda", dtype=torch.uint8)
+    s2 = torch.randint(118, 124, (_E, _D, _I // 32), generator=g, device="cuda", dtype=torch.uint8)
+    # TRT-LLM's fused stack: w3 (up) rows [0, I), w1 (gate) rows [I, 2I) -> row-slice views (expert stride 2I)
+    return dict(w1=w13[:, _I:], s1=s13[:, _I:], w3=w13[:, :_I], s3=s13[:, :_I], w2=w2, s2=s2)
+
+
+def _inputs(t, seed=1):
+    g = torch.Generator(device="cuda").manual_seed(seed + t)
+    x = (torch.randn(t, _D, generator=g, device="cuda") * 0.5).to(torch.bfloat16)
+    idx = torch.rand(t, _NR, generator=g, device="cuda").argsort(dim=1)[:, :_TOPK].to(torch.int32)
+    wts = torch.rand(t, _TOPK, generator=g, device="cuda")
+    return x, wts, idx
+
+
+def _run(x, wts, idx, lw, native=True):
+    mx = _mx()
+    return mx.moe_prefill_mx(x, wts, idx, _E0, lw["w1"], lw["s1"], lw["w3"], lw["s3"], lw["w2"], lw["s2"], _LIMIT,
+                             n_routed=_NR, partial_fp32=True, y_dtype=torch.bfloat16, native=native)
+
+
+def _rel_l2(a, b):
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm().clamp_min(1e-300))
+
+
+@_needs_sm120
+@pytest.mark.parametrize("bucket", ["small", "mid", "large", "xlarge"])
+def test_prefill_moe_matches_reference(bucket):
+    mx = _mx()
+    t = _BUCKET_T[bucket]
+    assert mx.mx_bucket_name(t * _TOPK / _NR) == ("large" if bucket == "xlarge" else bucket)
+    lw = _layer()
+    x, wts, idx = _inputs(t)
+    ref = mx.moe_prefill_reference(x, wts, idx, _E0, lw["w1"], lw["s1"], lw["w3"], lw["s3"], lw["w2"], lw["s2"],
+                                   _LIMIT, partial_fp32=True)
+    y = _run(x, wts, idx, lw, native=_native_available())
+    assert y.dtype == torch.bfloat16 and y.shape == (t, _D)
+    assert _rel_l2(y, ref) <= REL_L2_MAX
+    assert torch.equal(y, _run(x, wts, idx, lw, native=_native_available()))  # repeat-bitwise
+    # tokens with no local expert are exactly 0
+    none_local = ((idx >= _E0) & (idx < _E0 + _E)).sum(dim=1) == 0
+    assert torch.all(y[none_local] == 0)
+
+
+@_needs_sm120
+@pytest.mark.parametrize("bucket", ["small", "mid", "large", "xlarge"])
+def test_fused_w3_w1_views_are_bitwise_contiguous_stacks(bucket):
+    t = _BUCKET_T[bucket]
+    lw = _layer()
+    cont = {k: v.contiguous() for k, v in lw.items()}
+    x, wts, idx = _inputs(t)
+    native = _native_available()
+    assert torch.equal(_run(x, wts, idx, lw, native=native), _run(x, wts, idx, cont, native=native))
+
+
+@_needs_sm120
+@pytest.mark.parametrize("bucket", ["large", "xlarge"])
+def test_native_kernels_are_bitwise_triton(bucket):
+    if not _native_available():
+        pytest.skip("czie_moe_mx native ops not built")
+    import importlib
+
+    mx = _mx()
+    nat = importlib.import_module(f"{_T}.ops.moe.prefill_native")
+    t = _BUCKET_T[bucket]
+    lw = _layer()
+    x, wts, idx = _inputs(t)
+    # the whole call: native w13 + native w2 chunks == Triton everywhere (czie DSV41_MX_NATIVE13*/NATIVE2 on == off)
+    assert torch.equal(_run(x, wts, idx, lw, native=True), _run(x, wts, idx, lw, native=False))
+    # w13 alone: hq / hs codes and exponents
+    rpe = t * _TOPK / _NR
+    bm13, c13, bm2, _ = mx.mx_bucket(rpe)
+    _, rows, wsel, _, t13, mt13, _, _, _ = mx.route_device(idx, wts, _E0, _E, bm13, bm2)
+    xq, xs = mx.quant_act(x)
+    hq_n, hs_n = nat.w13_native_ws(xq, xs, rows, t13, mt13, lw["w1"], lw["s1"], lw["w3"], lw["s3"], wsel, _LIMIT)
+    hq_t, hs_t = mx.mx_grouped_gemm(xq, xs, rows, t13, mt13, lw["w1"], lw["s1"], lw["w3"], lw["s3"], bm=bm13,
+                                    cfg=c13, wsel=wsel, limit=_LIMIT)
+    n_pairs = int(((idx >= _E0) & (idx < _E0 + _E)).sum())  # rows past n_pairs are never written
+    assert torch.equal(hq_n[:n_pairs].view(torch.uint8), hq_t[:n_pairs].view(torch.uint8))
+    assert torch.equal(hs_n[:n_pairs], hs_t[:n_pairs])
+
+
+@_needs_sm120
+def test_chunked_w2_is_bitwise_one_launch():
+    """'mid' (Triton TMA chunks, NC 5): chunked w2 + chunk reduces == one w2 launch + one reduce, FP32 partials."""
+    import triton
+
+    mx = _mx()
+    t = _BUCKET_T["mid"]
+    lw = _layer()
+    x, wts, idx = _inputs(t)
+    rpe = t * _TOPK / _NR
+    bm13, c13, bm2, c2 = mx.mx_bucket(rpe)
+    _, rows, wsel, pos, t13, mt13, t2, mt2, _ = mx.route_device(idx, wts, _E0, _E, bm13, bm2)
+    xq, xs = mx.quant_act(x)
+    hq, hs = mx.mx_grouped_gemm(xq, xs, rows, t13, mt13, lw["w1"], lw["s1"], lw["w3"], lw["s3"], bm=bm13, cfg=c13,
+                                wsel=wsel, limit=_LIMIT)
+    nc, cfg2 = mx.w2_chunk_plan(rpe, c2, _D, _I, torch.float32)
+    assert nc == 5
+    y_chunk = torch.empty(t, _D, dtype=torch.float32, device="cuda")
+    mx.mx_w2_chunked(hq, hs, t2, mt2, lw["w2"], lw["s2"], pos, _TOPK, y_chunk, bm2, cfg2, nc, n_routed=_NR)
+    c = mx.mx_grouped_gemm(hq, hs, None, t2, mt2, lw["w2"], lw["s2"], bm=bm2, cfg=cfg2, out_dtype=torch.float32)
+    y_one = torch.empty(t, _D, dtype=torch.float32, device="cuda")
+    mx._pair_reduce_kernel[(t, triton.cdiv(_D, 1024))](pos, c, y_one, _D, KTOP=_TOPK, KP=8, BD=1024, num_warps=4)
+    assert torch.equal(y_chunk, y_one)
+
+
+def test_served_plan_at_target_shapes():
+    """czie main's plan at this target's per-rank shapes (D 5120, I 1152, 384 routed experts, top-6)."""
+    mx = _mx()
+    plans = {}
+    for t in (342, 1279, 1280, 3071, 3072, 6143, 6144, 8192):
+        rpe = t * 6 / 384
+        bm13, c13, bm2, c2 = mx.mx_bucket(rpe)
+        nc, cfg2 = mx.w2_chunk_plan(rpe, c2, 5120, 1152, torch.float32)
+        plans[t] = (mx.mx_bucket_name(rpe), bm13, bm2, nc, mx.tile_fallback(cfg2, 5120, 1152)["BN"])
+    assert plans[342] == ("small", 16, 16, 1, 64) and plans[1279][0] == "small"
+    assert plans[1280] == ("mid", 32, 32, 5, 128) and plans[3071][0] == "mid"
+    assert plans[3072] == ("large", 64, 64, 5, 256) and plans[6143][3] == 5
+    assert plans[6144] == ("large", 64, 64, 10, 128) and plans[8192][3] == 10
