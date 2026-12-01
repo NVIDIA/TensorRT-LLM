@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import weakref
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import triton
@@ -34,7 +35,9 @@ _DECODE_SCORE_BYTES = 1 << 30
 class _Layout:
     """The physical index-key views and K/V page addressing for one cache manager."""
 
-    def __init__(self, manager, md, layers: list[int], index_dim: int, nvfp4_kv: bool):
+    def __init__(
+        self, manager: Any, md: Any, layers: list[int], index_dim: int, nvfp4_kv: bool
+    ) -> None:
         self.manager = weakref.ref(manager)
         self.views = {}
         self.nvfp4_planes = {}
@@ -94,7 +97,7 @@ class IndexPlan:
         *,
         verify_width: int = 1,
         batch_invariant: bool = False,
-    ):
+    ) -> None:
         self.layout = layout
         self.offsets = offsets
         self.requests = requests
@@ -176,7 +179,14 @@ class IndexPlan:
             )
         return indices[:n] if out is None else out
 
-    def attend_nvfp4(self, layer, qkv, index_q, kv_scales, inv_kv_scales):
+    def attend_nvfp4(
+        self,
+        layer: int,
+        qkv: torch.Tensor,
+        index_q: torch.Tensor,
+        kv_scales: torch.Tensor,
+        inv_kv_scales: torch.Tensor,
+    ) -> torch.Tensor:
         """Append K/V to their packed pages and attend to the selected tokens in those pages."""
         k_data, v_data, k_scales, v_scales = self.layout.nvfp4_planes[layer]
         _, kv_heads, page_size, packed_dim = k_data.shape
@@ -248,7 +258,7 @@ class IndexState:
         index_dim: int,
         batch_invariant: bool = False,
         nvfp4_kv: bool = False,
-    ):
+    ) -> None:
         if topk <= 0 or topk % 4:
             raise ValueError("Token-sparse attention requires a positive top-k divisible by four")
         self.topk = topk
@@ -262,7 +272,7 @@ class IndexState:
         self._width = 0
         self._buffers: _DecodeBuffers | None = None
 
-    def bind(self, md, device: torch.device) -> None:
+    def bind(self, md: Any, device: torch.device) -> None:
         """Allocate decode buffers during profiling so KV-cache sizing accounts for the memory."""
         rows = md.max_num_sequences * (1 + (md.max_total_draft_tokens or 0))
         width = md.kv_cache_manager.mixed_precision_max_seq_len
@@ -289,7 +299,7 @@ class IndexState:
             ],
         )
 
-    def _cache_layout(self, md) -> _Layout:
+    def _cache_layout(self, md: Any) -> _Layout:
         manager = md.kv_cache_manager
         layout = self._layouts.get(manager)
         if layout is None:
@@ -328,7 +338,7 @@ class IndexState:
             first = end
         return passes
 
-    def prefill_plan(self, md, n_rows: int) -> IndexPlan:
+    def prefill_plan(self, md: Any, n_rows: int) -> IndexPlan:
         """Build an eager plan including cached prefixes, chunks and mixed generation rows."""
         layout = self._cache_layout(md)
         seq = md.seq_lens_cuda[: md.num_seqs]
@@ -361,12 +371,12 @@ class IndexState:
             batch_invariant=self.batch_invariant,
         )
 
-    def plan(self, md, n_rows: int) -> IndexPlan:
+    def plan(self, md: Any, n_rows: int) -> IndexPlan:
         if md.num_contexts:
             return self.prefill_plan(md, n_rows)
         return self.decode_plan(md, n_rows)
 
-    def decode_plan(self, md, n_rows: int) -> IndexPlan:
+    def decode_plan(self, md: Any, n_rows: int) -> IndexPlan:
         """Build a graph-capturable generation plan using device-resident runtime lengths."""
         if self._rows is None:
             raise RuntimeError("IndexState.bind must run before decoding")

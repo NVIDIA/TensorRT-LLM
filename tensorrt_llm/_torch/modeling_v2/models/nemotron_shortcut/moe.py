@@ -2,11 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Expert selection and ungated BF16 or block-scaled routed experts."""
 
+from __future__ import annotations
+
+from typing import Any
+
 import torch
 from torch.nn import functional as F
 
 
-def routing_weights(logits, bias, topk, scale):
+def routing_weights(
+    logits: torch.Tensor, bias: torch.Tensor, topk: int, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Select on corrected logits and weight the selected experts by their unbiased scores."""
     ids = torch.topk(logits + bias, topk, dim=-1, sorted=False).indices
     weights = torch.sigmoid(logits).gather(1, ids)
@@ -15,12 +21,20 @@ def routing_weights(logits, bias, topk, scale):
     return weights * scale, ids.int()
 
 
-def clamped_relu2(x, clamp):
+def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
     limited = (clamp * torch.tanh(x.float() / clamp)).to(x.dtype)
     return limited.relu().square()
 
 
-def grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp):
+def grouped_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
     """Apply the routing weight before the down projection and sum slots in FP32."""
     num_local = up.shape[0]
     local = expert_ids.flatten() - ep_rank * num_local
@@ -42,7 +56,15 @@ def grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp):
     return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).float().sum(1)
 
 
-def grouped_quantized_experts(x, expert_ids, scores, up, down, ep_rank, clamp):
+def grouped_quantized_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: Any,
+    down: Any,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
     """Run two block-scaled projections around the slot-weighted expert activation."""
     ntokens, topk = expert_ids.shape
     if ntokens == 0:

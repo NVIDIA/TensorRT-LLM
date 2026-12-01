@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native FP8 projections and NVFP4 projections with per-expert calibration."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import torch
@@ -20,7 +22,7 @@ class Fp8Projection:
     input_scale: torch.Tensor
     weight_scale: torch.Tensor
 
-    def apply(self, x):
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.weight.shape[0]))
         packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
@@ -48,14 +50,16 @@ class Nvfp4Projection:
     # Online placement replaces raw calibration in the same slots as the matrices.
     live_scales: tuple[torch.Tensor, torch.Tensor] | None = None
 
-    def apply(self, x):
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.out_features))
         packed, scales = fp4_quantize(x.contiguous(), self.inverse_input_scale, 16)
         out = nvfp4_gemm(packed, self.weight, scales, self.block_scales, self.alpha, x.dtype)
         return out[:, : self.out_features]
 
-    def apply_experts(self, x, counts, start, end):
+    def apply_experts(
+        self, x: torch.Tensor, counts: torch.Tensor, start: int, end: int
+    ) -> torch.Tensor:
         from flashinfer.gemm import grouped_gemm_nt_masked
         from flashinfer.quantization.fp4_quantization import scaled_fp4_grouped_quantize
 

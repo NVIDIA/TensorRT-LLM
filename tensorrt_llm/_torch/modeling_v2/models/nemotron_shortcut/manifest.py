@@ -2,32 +2,41 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rank-local tensor windows shared by the text decoder weight loaders."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any
+
+import torch
+
 _PREFIX = "model.language_model."
 _MTP_PREFIX = _PREFIX + "mtp.layers.0."
 
 
-def excluded_prefixes(mtp_enabled):
+def excluded_prefixes(mtp_enabled: bool) -> tuple[str, ...]:
     prefixes = ("model.vision_tower.", "model.multi_modal_projector.")
     return prefixes if mtp_enabled else (*prefixes, _PREFIX + "mtp.")
 
 
-def _fp32(tensor):
+def _fp32(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.float()
 
 
-def _squeeze_conv(tensor):
+def _squeeze_conv(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.squeeze(1)
 
 
-def row_window(start, width):
+def row_window(start: int, width: int) -> tuple[slice]:
     return (slice(start, start + width),)
 
 
-def col_window(start, width):
+def col_window(start: int, width: int) -> tuple[slice, slice]:
     return (slice(None), slice(start, start + width))
 
 
-def block_columns(window, elements_per_block):
+def block_columns(
+    window: tuple[Any, ...], elements_per_block: int
+) -> tuple[Any, ...]:
     """Map a row or column shard to the equivalent window in a packed matrix."""
     if not window or len(window) == 1:
         return window
@@ -41,7 +50,7 @@ def block_columns(window, elements_per_block):
     return rows, slice(start, stop)
 
 
-def output_head_entry(core, head):
+def output_head_entry(core: Any, head: torch.Tensor) -> list[tuple[Any, ...]]:
     local_vocab = head.shape[0]
     if local_vocab * core.tp_size != core.w["embed"].shape[0]:
         raise ValueError("The vocabulary must divide evenly across the output projection ranks.")
@@ -55,7 +64,9 @@ def output_head_entry(core, head):
     ]
 
 
-def check_checkpoint_keys(weights, expected, *, mtp_enabled):
+def check_checkpoint_keys(
+    weights: Mapping[str, Any], expected: set[str], *, mtp_enabled: bool
+) -> None:
     ignored = excluded_prefixes(mtp_enabled)
     provided = {key for key in weights if not key.startswith(ignored)}
     if expected != provided:
@@ -63,7 +74,7 @@ def check_checkpoint_keys(weights, expected, *, mtp_enabled):
         raise ValueError(f"Checkpoint manifest mismatch: missing {missing[:8]}, extra {extra[:8]}")
 
 
-def copy_checked(target, source, key):
+def copy_checked(target: torch.Tensor, source: torch.Tensor, key: str) -> None:
     if source.shape != target.shape or source.dtype != target.dtype:
         raise ValueError(
             f"{key}: expected {target.shape} {target.dtype}, got {source.shape} {source.dtype}"
@@ -71,7 +82,7 @@ def copy_checked(target, source, key):
     target.copy_(source, non_blocking=True)
 
 
-def dynamic_placements(core):
+def dynamic_placements(core: Any) -> Iterator[tuple[str, Any]]:
     return (
         (prefix, placement)
         for prefix, placement in core.expert_placements.items()
@@ -79,7 +90,7 @@ def dynamic_placements(core):
     )
 
 
-def pad_expert_weight(weight, shape):
+def pad_expert_weight(weight: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
     """Keep the checkpoint mapping when the native layout already fits."""
     if tuple(weight.shape[-2:]) == tuple(shape):
         return weight
@@ -89,11 +100,13 @@ def pad_expert_weight(weight, shape):
     return padded
 
 
-def expert_ids(selection):
+def expert_ids(selection: slice | Iterable[int]) -> Iterable[int]:
     return range(selection.start, selection.stop) if isinstance(selection, slice) else selection
 
 
-def load_unquantized(target, entries, weights):
+def load_unquantized(
+    target: torch.Tensor, entries: Sequence[tuple[Any, ...]], weights: Mapping[str, Any]
+) -> None:
     for key, window, rows, transform in entries:
         if window and isinstance(window[0], list):
             for slot, expert in enumerate(window[0]):
@@ -105,7 +118,7 @@ def load_unquantized(target, entries, weights):
         copy_checked(target if rows is None else target[rows], source, key)
 
 
-def build_manifest(core):
+def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
     """Map parameters to checkpoint keys, source windows, destination rows and transforms."""
     r = core.slices["tp_rank"]
     expert_rank = core.slices["moe_ep_rank"]
@@ -119,7 +132,11 @@ def build_manifest(core):
     conv_sections = core.gdp_conv_sections
     projection_sections = [hv_l, *conv_sections, *([nh] * (core.m + 1))]
 
-    def segment_windows(key, widths, transform=None):
+    def segment_windows(
+        key: str,
+        widths: Sequence[int],
+        transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> list[tuple[Any, ...]]:
         windows = []
         offset = 0
         for width in widths:

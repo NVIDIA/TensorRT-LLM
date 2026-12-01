@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare merge-ordered image patches and placeholder blocks for the Shortcut vision encoder."""
 
+from __future__ import annotations
+
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -194,14 +196,16 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return {"video": {"num_frames": _MAX_VIDEO_FRAMES, "fps": _DEFAULT_VIDEO_FPS}}
 
     @cached_property
-    def _video_prompt_processor(self):
+    def _video_prompt_processor(self) -> Any:
         # The first load publishes the checkpoint's remote code into the shared HF module cache.
         with hf_remote_code_lock():
             return AutoProcessor.from_pretrained(
                 self.model_path, trust_remote_code=self._trust_remote_code
             )
 
-    def _video_layout(self, frames, metadata):
+    def _video_layout(
+        self, frames: Sequence[Any], metadata: Mapping[str, Any] | None
+    ) -> tuple[Sequence[Any], tuple[int, int], str, list[int], int]:
         fps = (metadata or {}).get("fps")
         if fps is None or not math.isfinite(fps) or fps <= 0:
             raise ValueError("Video timestamps require a positive source FPS.")
@@ -238,10 +242,18 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             count,
         )
 
-    def get_num_tokens_per_video(self, *, video, video_metadata=None, **kwargs) -> int:
+    def get_num_tokens_per_video(
+        self,
+        *,
+        video: Sequence[Any],
+        video_metadata: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> int:
         return self._video_layout(video, video_metadata)[-1]
 
-    def _prepare_videos(self, prompt, videos, sampling_params):
+    def _prepare_videos(
+        self, prompt: str, videos: Sequence[Any], sampling_params: SamplingParams
+    ) -> tuple[list[int], ExtraProcessedInputs]:
         pieces = prompt.split(_VIDEO_PLACEHOLDER)
         if len(pieces) != len(videos) + 1 or self.image_token in prompt:
             raise ValueError("Each video requires one video placeholder and no image placeholders.")
@@ -272,7 +284,14 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             )
         }
 
-    def _video_payload(self, patches, sizes, templates, costs, outputs):
+    def _video_payload(
+        self,
+        patches: torch.Tensor,
+        sizes: list[tuple[int, int]],
+        templates: list[list[int]],
+        costs: list[int],
+        outputs: list[int],
+    ) -> dict[str, Any]:
         metadata = MultimodalItemMetadata(
             [("video", i) for i in range(len(sizes))],
             encoder_token_lengths=costs,
@@ -399,7 +418,9 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             raise ValueError("The tokenized prompt must retain all image embedding positions.")
         return ids, {"multimodal_data": payload}
 
-    def _encode_media_prompt(self, pieces, sampling_params):
+    def _encode_media_prompt(
+        self, pieces: Sequence[str], sampling_params: SamplingParams
+    ) -> list[int]:
         return tokenize_prompt(
             self.tokenizer,
             "".join(pieces),

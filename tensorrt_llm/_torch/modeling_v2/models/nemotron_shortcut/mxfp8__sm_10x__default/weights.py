@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load logical E4M3 and UE8M0 tensor windows before interleaving rank-local scales."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import torch
 
 from ..manifest import (
@@ -16,7 +21,13 @@ from ..manifest import (
 )
 
 
-def _load_projection(weights, entries, target, scales, shape):
+def _load_projection(
+    weights: Mapping[str, Any],
+    entries: Sequence[Any],
+    target: torch.Tensor,
+    scales: torch.Tensor,
+    shape: tuple[int, int],
+) -> None:
     rows, cols = shape
     padded_n, padded_k = target.shape[-2:]
     target[..., rows:, :].zero_()
@@ -48,7 +59,7 @@ def _load_projection(weights, entries, target, scales, shape):
 
 
 @torch.no_grad()
-def load(model, weights):
+def load(model: Any, weights: Mapping[str, Any]) -> None:
     core = model.model
     manifest = core.weight_manifest
     head = model.lm_head.weight

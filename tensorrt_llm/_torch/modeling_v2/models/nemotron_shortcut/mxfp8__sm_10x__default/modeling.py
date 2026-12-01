@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Text generation with block-scaled E4M3 projections and expert banks."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
 import torch
 
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM
@@ -12,13 +17,19 @@ from .weights import load
 
 
 class Mxfp8Decoder(ShortcutDecoder):
-    def __init__(self, model_config):
+    def __init__(self, model_config: Any) -> None:
         self.quant_config = model_config.quant_config
         self.weight_manifest = None
         self.mxfp8_shapes = {}
         super().__init__(model_config)
 
-    def _declare_matrix(self, weights, name, shape, P):
+    def _declare_matrix(
+        self,
+        weights: dict[str, torch.nn.Parameter],
+        name: str,
+        shape: tuple[int, ...],
+        P: Callable[..., torch.nn.Parameter],
+    ) -> None:
         if self.weight_manifest is None:
             self.weight_manifest = build_manifest(self)
         sources = {key for key, *_ in self.weight_manifest[name]}
@@ -44,7 +55,7 @@ class Mxfp8Decoder(ShortcutDecoder):
         weights[name] = P(*bank, padded_n, padded_k, dtype=torch.float8_e4m3fn)
         weights[name + "_scale"] = P(*bank, padded_n * (padded_k // 32), dtype=torch.uint8)
 
-    def _matrix_view(self, name):
+    def _matrix_view(self, name: str) -> Any:
         if name in self.mxfp8_shapes:
             return Mxfp8Projection(
                 self.w[name], self.w[name + "_scale"], self.mxfp8_shapes[name][0]
@@ -52,7 +63,9 @@ class Mxfp8Decoder(ShortcutDecoder):
         return super()._matrix_view(name)
 
     @staticmethod
-    def _project(x, weight, *, out_dtype=None):
+    def _project(
+        x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         if isinstance(weight, Mxfp8Projection):
             return weight.apply(x)
         return ShortcutDecoder._project(x, weight, out_dtype=out_dtype)

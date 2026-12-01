@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Block-scaled E4M3 projections with dynamic MXFP8 activations."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +19,7 @@ class Mxfp8Projection:
     block_scales: torch.Tensor
     out_features: int
 
-    def apply(self, x):
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.out_features))
         act, act_scales = mxfp8_quantize(x.contiguous(), swizzled_layout=True, alignment=128)
@@ -26,7 +28,9 @@ class Mxfp8Projection:
         )
         return out[:, : self.out_features]
 
-    def apply_experts(self, x, counts, start, end):
+    def apply_experts(
+        self, x: torch.Tensor, counts: torch.Tensor, start: int, end: int
+    ) -> torch.Tensor:
         from flashinfer.gemm import grouped_gemm_nt_masked
         from flashinfer.quantization.fp8_quantization import mxfp8_grouped_quantize
 

@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed text decoder with wide residual connections, GDP and shortcut MoE."""
 
+from __future__ import annotations
+
 import os
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from typing import Any
 
 import torch
 from torch import nn
@@ -93,13 +97,19 @@ _CONNECTIONS = {
 }
 
 
-def rms_norm(x, weight, eps):
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     wide = x.float()
     normalized = wide * torch.rsqrt(wide.square().mean(-1, keepdim=True) + eps)
     return normalized.to(x.dtype) * weight
 
 
-def _apply_candidate_rows(num_ctx, width, op, x, *args):
+def _apply_candidate_rows(
+    num_ctx: int,
+    width: int,
+    op: Callable[..., torch.Tensor],
+    x: torch.Tensor,
+    *args: Any,
+) -> torch.Tensor:
     """Run a row-local operation at ordinary decode batch size for each MTP position."""
     candidates = x[num_ctx:].unflatten(0, (-1, width)).unbind(1)
     rows = torch.stack([op(group, *args) for group in candidates], dim=1).flatten(0, 1)
@@ -111,7 +121,7 @@ class ShortcutDecoder(DecoderModel):
     supports_prefill_cuda_graph = False
     nvfp4_kv = False
 
-    def __init__(self, model_config):
+    def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -225,7 +235,7 @@ class ShortcutDecoder(DecoderModel):
             tp_rank=tp_rank, moe_ep_rank=mapping.moe_ep_rank, moe_tp_rank=mapping.moe_tp_rank
         )
 
-        def P(*shape, dtype=dt):
+        def P(*shape: int, dtype: torch.dtype = dt) -> nn.Parameter:
             return nn.Parameter(torch.empty(*shape, dtype=dtype), requires_grad=False)
 
         H, f32 = self.hidden, torch.float32
@@ -289,21 +299,31 @@ class ShortcutDecoder(DecoderModel):
         self._layers = None
         self._kv_layer = {}
 
-    def _declare_matrix(self, weights, name, shape, P):
+    def _declare_matrix(
+        self,
+        weights: nn.ParameterDict,
+        name: str,
+        shape: tuple[int, ...],
+        P: Callable[..., nn.Parameter],
+    ) -> None:
         weights[name] = P(*shape)
 
-    def _matrix_view(self, name):
+    def _matrix_view(self, name: str) -> Any:
         weight = self.w[name]
         return weight.t() if weight.ndim == 2 else weight
 
-    def _declare_attention(self, w: nn.ParameterDict, prefix: str, P) -> None:
+    def _declare_attention(
+        self, w: nn.ParameterDict, prefix: str, P: Callable[..., nn.Parameter]
+    ) -> None:
         qkv_rows = (self.heads_q + 2 * self.heads_kv) * self.head_dim
         self._declare_matrix(w, f"{prefix}qkv", (qkv_rows, self.hidden), P)
         self._declare_matrix(w, f"{prefix}o", (self.hidden, self.heads_q * self.head_dim), P)
         if self.index_topk is not None:
             self._declare_matrix(w, f"{prefix}idx", (2 * self.index_dim, self.hidden), P)
 
-    def _declare_moe(self, w: nn.ParameterDict, prefix: str, P) -> None:
+    def _declare_moe(
+        self, w: nn.ParameterDict, prefix: str, P: Callable[..., nn.Parameter]
+    ) -> None:
         """The post-mixer norm, router and latent / shared experts."""
         placement = self.expert_placements.get(prefix)
         slots = len(placement.initial_local_expert_ids) if placement else self.local_experts
@@ -382,7 +402,7 @@ class ShortcutDecoder(DecoderModel):
             views[name] = w[f"{prefix}{name}"]
         return views
 
-    def _bind_cache_layout(self, md) -> None:
+    def _bind_cache_layout(self, md: Any) -> None:
         """Record where each attention block's KV lives in the pool, once.
 
         The hybrid cache manager is built after the model, so the layer
@@ -409,12 +429,16 @@ class ShortcutDecoder(DecoderModel):
             self.index.bind(md, self.w["final_norm"].device)
 
     @staticmethod
-    def _project(x, weight, *, out_dtype=None):
+    def _project(
+        x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, weight.shape[1]), dtype=out_dtype or x.dtype)
         return cublas_mm(x, weight, out_dtype=out_dtype)
 
-    def _apply_rows(self, op, x, *args, **kwargs):
+    def _apply_rows(
+        self, op: Callable[..., torch.Tensor], x: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
         if not self.batch_invariant or x.shape[0] == 0:
             return op(x, *args, **kwargs)
         # GEMM and RMS reductions both change their reduction tree with M.
@@ -428,15 +452,17 @@ class ShortcutDecoder(DecoderModel):
             outputs.append(op(chunk.contiguous(), *args, **kwargs)[:count])
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
-    def mm(self, x, weight, *, out_dtype=None):
+    def mm(
+        self, x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         return self._apply_rows(self._project, x, weight, out_dtype=out_dtype)
 
-    def _norm(self, x, weight):
+    def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return self._apply_rows(rms_norm, x, weight, self.eps)
 
     _grouped_experts = staticmethod(grouped_experts)
 
-    def tp_reduce(self, x):
+    def tp_reduce(self, x: torch.Tensor) -> torch.Tensor:
         if self.tp_size == 1:
             return x
         x = x.contiguous()
@@ -461,7 +487,14 @@ class ShortcutDecoder(DecoderModel):
             **self.allreduce_args,
         )
 
-    def _adapted_mm(self, x, weight, name, layer, lora_params):
+    def _adapted_mm(
+        self,
+        x: torch.Tensor,
+        weight: Any,
+        name: str,
+        layer: int | None,
+        lora_params: Any,
+    ) -> torch.Tensor:
         if not lora_params:
             return self.mm(x, weight)
         return LoraLayer.forward_with_base(
@@ -471,14 +504,14 @@ class ShortcutDecoder(DecoderModel):
     def attention(
         self,
         local_layer: int,
-        p: dict,
+        p: dict[str, Any],
         x: torch.Tensor,
-        step: dict,
-        md,
-        tp_reduce,
-        plan=None,
-        layer=None,
-        lora_params=None,
+        step: dict[str, Any],
+        md: Any,
+        tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+        plan: Any = None,
+        layer: int | None = None,
+        lora_params: Any = None,
     ) -> torch.Tensor:
         """Store every index key and use the selected causal keys on sparse steps."""
         qkv = self.mm(x, p["qkv"])
@@ -517,11 +550,19 @@ class ShortcutDecoder(DecoderModel):
                 thop_attention(q=qkv, output=out, **args)
         return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
 
-    def _mlp(self, x, up, down, tp_reduce, layer=None, lora_params=None):
+    def _mlp(
+        self,
+        x: torch.Tensor,
+        up: Any,
+        down: Any,
+        tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+        layer: int | None = None,
+        lora_params: Any = None,
+    ) -> torch.Tensor:
         h = clamped_relu2(self._adapted_mm(x, up, "up", layer, lora_params), self.clamp)
         return tp_reduce(self._adapted_mm(h, down, "down", layer, lora_params))
 
-    def _dp_sizes(self, all_rank_num_tokens, rows: int) -> list[int] | None:
+    def _dp_sizes(self, all_rank_num_tokens: Sequence[int], rows: int) -> list[int] | None:
         """Per-rank token counts for the attention-DP exchange, or None when
         uniform. The engine publishes them as host ints identical on every
         rank; a decode graph is captured and replayed at one batch size on
@@ -532,7 +573,14 @@ class ShortcutDecoder(DecoderModel):
         )
         return None if len(set(sizes)) == 1 else sizes
 
-    def moe(self, p, routed_in, shared_in, all_rank_num_tokens, tp_reduce):
+    def moe(
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        shared_in: torch.Tensor,
+        all_rank_num_tokens: Sequence[int] | None,
+        tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
         logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
         weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
         latent = self.mm(routed_in, p["fc1_latent"])
@@ -563,10 +611,18 @@ class ShortcutDecoder(DecoderModel):
         routed = self.mm(self._norm(mixed.to(latent.dtype), p["fc2_norm"]), p["fc2_latent"])
         return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
 
-    def _read_streams(self, streams, factors, weight):
+    def _read_streams(
+        self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
         return self._norm(torch.matmul(factors, streams).to(weight.dtype), weight)
 
-    def _norm_reads(self, streams, pending, reads, read_streams):
+    def _norm_reads(
+        self,
+        streams: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        reads: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        read_streams: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if pending is not None:
             update, write, retain = pending
             streams = torch.addcmul(
@@ -576,13 +632,13 @@ class ShortcutDecoder(DecoderModel):
 
     def forward(
         self,
-        attn_metadata,
-        input_ids=None,
-        position_ids=None,
-        inputs_embeds=None,
-        spec_metadata=None,
-        lora_params=None,
-    ):
+        attn_metadata: Any,
+        input_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        spec_metadata: Any = None,
+        lora_params: Any = None,
+    ) -> torch.Tensor:
         if spec_metadata is not None:
             raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
         md = attn_metadata
@@ -662,14 +718,14 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     resets_recurrent_state_in_context = True
 
     @classmethod
-    def get_preferred_kv_cache_manager_version(cls, pretrained_config=None):
+    def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> str:
         return "V2"
 
     @classmethod
-    def requires_kv_cache_manager_v2(cls, pretrained_config=None):
+    def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         return True
 
-    def __init__(self, model_config):
+    def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
         super().__init__(
             self.decoder_cls(model_config),
@@ -701,20 +757,20 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(spec),
             )
 
-    def set_guided_decoder(self, guided_decoder) -> bool:
+    def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)
 
     def forward(
         self,
-        attn_metadata,
-        input_ids=None,
-        position_ids=None,
-        inputs_embeds=None,
-        return_context_logits=False,
-        spec_metadata=None,
-        lora_params=None,
-        **kwargs,
-    ):
+        attn_metadata: Any,
+        input_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        return_context_logits: bool = False,
+        spec_metadata: Any = None,
+        lora_params: Any = None,
+        **kwargs: Any,
+    ) -> Any:
         if self.spec_worker is None:
             return super().forward(
                 attn_metadata,
@@ -749,9 +805,9 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             resource_manager=kwargs.get("resource_manager"),
         )
 
-    def load_weights(self, weights, *args, **kwargs):
+    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)
 
-    def cache_derived_state(self):
+    def cache_derived_state(self) -> None:
         super().cache_derived_state()
         self.model.build_layer_views()

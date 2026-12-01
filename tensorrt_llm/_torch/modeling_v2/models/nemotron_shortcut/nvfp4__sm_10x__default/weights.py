@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load a mixed ModelOpt recipe using logical, rank-local decoder windows."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -29,18 +33,20 @@ class Projection:
     online: bool = False
 
     @property
-    def is_bank(self):
+    def is_bank(self) -> bool:
         return len(self.shape) == 3
 
     @property
-    def suffixes(self):
+    def suffixes(self) -> tuple[str, ...]:
         if self.algorithm == "BF16":
             return ("weight",)
         if self.algorithm == "NVFP4":
             return ("weight", "weight_scale", "input_scale", "weight_scale_2")
         return ("weight", "weight_scale", "input_scale")
 
-    def declare(self, weights, P):
+    def declare(
+        self, weights: dict[str, torch.nn.Parameter], P: Callable[..., torch.nn.Parameter]
+    ) -> None:
         if self.algorithm == "BF16":
             weights[self.name] = P(*self.shape)
             return
@@ -59,7 +65,7 @@ class Projection:
         weights[self.name + "_weight_scale"] = P(*bank, padded * (cols // 16), dtype=torch.uint8)
         weights[self.name + "_weight_scale_2"] = P(*scalars, dtype=torch.float32)
 
-    def view(self, w):
+    def view(self, w: Mapping[str, torch.nn.Parameter]) -> Any:
         if self.algorithm == "BF16":
             return w[self.name]
         scale = w[self.name + "_input_scale"]
@@ -75,14 +81,20 @@ class Projection:
             (scale, w[self.name + "_weight_scale_2"]) if self.online else None,
         )
 
-    def module(self, expert=None):
+    def module(self, expert: int | None = None) -> str:
         if not self.is_bank:
             return self.source.removesuffix(".weight")
         group, proj = self.source.rsplit(".", 1)
         return f"{group}.{expert}.{proj}"
 
 
-def projection_parts(name, shape, entries, recipe, is_excluded=None):
+def projection_parts(
+    name: str,
+    shape: tuple[int, ...],
+    entries: Sequence[tuple[Any, ...]],
+    recipe: Mapping[str, Any],
+    is_excluded: Callable[[str], bool] | None = None,
+) -> list[Projection]:
     """Separate Q/K/V and index Q/K because their calibrated scales can differ."""
     sources = {}
     for key, window, dest, _ in entries:
@@ -127,13 +139,15 @@ def projection_parts(name, shape, entries, recipe, is_excluded=None):
     return parts
 
 
-def _copy_scalar(weights, key, target):
+def _copy_scalar(weights: Mapping[str, Any], key: str, target: torch.Tensor) -> None:
     # The checkpoint stores zero-dimensional scales. A lazy safetensors
     # slice accepts an empty index tuple for a scalar, whereas [:] is invalid.
     copy_checked(target.reshape(()), weights[key][()], key)
 
 
-def _load_projection(part, w, weights):
+def _load_projection(
+    part: Projection, w: Mapping[str, torch.nn.Parameter], weights: Mapping[str, Any]
+) -> None:
     if part.is_bank:
         ((window, _),) = part.windows
         local = expert_ids(window[0])
@@ -180,7 +194,7 @@ def _load_projection(part, w, weights):
             scale.copy_(swizzled.reshape(-1).view(torch.uint8))
 
 
-def _bind_expert_banks(core, weights):
+def _bind_expert_banks(core: Any, weights: Mapping[str, Any]) -> None:
     for prefix, placement in dynamic_placements(core):
         host = {}
         for plane in ("up", "down"):
@@ -204,7 +218,9 @@ def _bind_expert_banks(core, weights):
         placement.bind_weights(core.w, prefix, host)
 
 
-def _kv_scale_keys(entries, weights, *, required):
+def _kv_scale_keys(
+    entries: Sequence[tuple[Any, ...]], weights: Mapping[str, Any], *, required: bool
+) -> tuple[str, ...]:
     # Cache calibration can be present even when the K/V projection weights are excluded.
     pair = tuple(
         entry[0].removesuffix(".weight") + f".{axis}_scale"
@@ -218,14 +234,19 @@ def _kv_scale_keys(entries, weights, *, required):
     return pair
 
 
-def _load_kv_scales(scales, inverse, keys, weights):
+def _load_kv_scales(
+    scales: torch.Tensor,
+    inverse: torch.Tensor,
+    keys: Sequence[str],
+    weights: Mapping[str, Any],
+) -> None:
     scales.fill_(1)
     for i, key in enumerate(keys, start=1):
         copy_checked(scales[i], weights[key][...].reshape(()), key)
     torch.reciprocal(scales, out=inverse)
 
 
-def _check_keys(core, weights):
+def _check_keys(core: Any, weights: Mapping[str, Any]) -> dict[str, list[str]]:
     # The checkpoint dictionary describes every rank. Validate the full set of
     # expert keys without ever opening an off-rank expert.
     keys = {"lm_head." + k for k in ("weight", "weight_scale", "input_scale")}
@@ -247,7 +268,7 @@ def _check_keys(core, weights):
     return kv_scale_keys
 
 
-def check_expert_bank_formats(projections):
+def check_expert_bank_formats(projections: Mapping[str, Sequence[Projection]]) -> None:
     """Require each MoE layer's up and down expert banks to use the same format."""
     for name, parts in projections.items():
         if not name.endswith("experts_up"):
@@ -264,7 +285,7 @@ def check_expert_bank_formats(projections):
 
 
 @torch.no_grad()
-def load(model, weights):
+def load(model: Any, weights: Mapping[str, Any]) -> None:
     core = model.model
     check_expert_bank_formats(core.projections)
     kv_scale_keys = _check_keys(core, weights)

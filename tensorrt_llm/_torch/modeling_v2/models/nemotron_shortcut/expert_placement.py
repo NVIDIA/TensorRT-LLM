@@ -2,11 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind Shortcut's expert banks to the executor's standard expert load balancer."""
 
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any
+
+import torch
+
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import get_moe_load_balancer
 
 
 class ExpertPlacement:
-    def __init__(self, config, manager, layer_idx, num_experts, topk):
+    def __init__(
+        self,
+        config: Any,
+        manager: Any,
+        layer_idx: int,
+        num_experts: int,
+        topk: int,
+    ) -> None:
         placement = config.get_layer_initial_global_assignments(layer_idx)
         if placement is None:
             resident = num_experts // config.ep_size
@@ -23,14 +37,21 @@ class ExpertPlacement:
         self.layer_load_balancer = manager.add_layer(num_experts, topk, config.num_local_slots)
         self.layer_load_balancer.set_initial_weight_assignments(placement)
 
-    def bind_weights(self, parameters, prefix, weights_for_host):
+    def bind_weights(
+        self,
+        parameters: Mapping[str, torch.nn.Parameter],
+        prefix: str,
+        weights_for_host: Mapping[str, Any],
+    ) -> None:
         layer = self.layer_load_balancer
         for name, bank in weights_for_host.items():
             key = f"{prefix}experts_{name}"
             layer.register_local_host_weights(name, bank, parameters[key])
             layer.add_to_migrate_weight_fn(self._bind_device_slots, (name, parameters, key))
 
-    def _bind_device_slots(self, name, parameters, key):
+    def _bind_device_slots(
+        self, name: str, parameters: Mapping[str, torch.nn.Parameter], key: str
+    ) -> None:
         # The loader can replace a parameter when it moves the model to CUDA.
         parameter = parameters[key]
         slots = parameter.detach()
@@ -42,7 +63,7 @@ class ExpertPlacement:
         for slot_id, weight in enumerate(slots.unbind()):
             layer.register_weight_slot(slot_id, name, weight)
 
-    def route(self, ids):
+    def route(self, ids: torch.Tensor) -> torch.Tensor:
         layer = self.layer_load_balancer
         if layer.is_dynamic_routing():
             layer.start_wait_gpu_stage()
@@ -51,14 +72,20 @@ class ExpertPlacement:
             layer.update_statistic_with_global_ids(ids, is_first_stage=True, is_last_stage=True)
         return layer.route(ids, offset_by_ep_rank=False)
 
-    def finish(self):
+    def finish(self) -> None:
         layer = self.layer_load_balancer
         if layer.is_dynamic_routing():
             layer.start_set_cpu_stage()
             layer.done_set_cpu_stage()
 
 
-def create_placements(model_config, kinds, moe_kinds, num_experts, topk):
+def create_placements(
+    model_config: Any,
+    kinds: Sequence[str],
+    moe_kinds: Collection[str],
+    num_experts: int,
+    topk: int,
+) -> dict[str, ExpertPlacement]:
     config = model_config.moe_load_balancer
     manager = get_moe_load_balancer()
     if manager is None:

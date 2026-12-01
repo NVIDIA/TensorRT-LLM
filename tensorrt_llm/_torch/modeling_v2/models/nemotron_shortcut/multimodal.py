@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fuse projected visual rows into the shared text decoder."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import torch
 from torch.nn import functional as F
 
@@ -13,14 +18,14 @@ from .vision import ShortcutVisionFrontend, axial_cos_sin_table
 
 
 class _TokenEmbeddings:
-    def __init__(self, decoder):
+    def __init__(self, decoder: Any) -> None:
         self.decoder = decoder
 
     @property
-    def num_embeddings(self):
+    def num_embeddings(self) -> int:
         return self.decoder.w["embed"].shape[0]
 
-    def __call__(self, ids):
+    def __call__(self, ids: torch.Tensor) -> torch.Tensor:
         return F.embedding(ids.long(), self.decoder.w["embed"])
 
 
@@ -32,7 +37,7 @@ class ShortcutMedia:
     supports_mm_encoder_item_scheduling = False
     multimodal_data_device_paths = ("image.patches", "video.patches")
 
-    def __init__(self, model_config):
+    def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
         media = model_config.pretrained_config.get_media_config()
         self.vision = ShortcutVisionFrontend(model_config.copy_with(pretrained_config=media))
@@ -41,29 +46,29 @@ class ShortcutMedia:
         self._image_token_ids = torch.tensor([media.image_token_id], dtype=torch.int, device="cpu")
 
     @property
-    def multimodal_token_ids(self):
+    def multimodal_token_ids(self) -> torch.Tensor:
         return self._image_token_ids
 
     @property
-    def text_embedding_layer(self):
+    def text_embedding_layer(self) -> _TokenEmbeddings:
         return self._token_embeddings
 
     @property
-    def embedding_dim(self):
+    def embedding_dim(self) -> int:
         return self.model.hidden
 
     @property
-    def embedding_dtype(self):
+    def embedding_dtype(self) -> torch.dtype:
         return self.dtype
 
-    def encode_multimodal_inputs(self, multimodal_params):
+    def encode_multimodal_inputs(self, multimodal_params: Sequence[Any]) -> list[torch.Tensor]:
         return self.vision(multimodal_params, self.text_embedding_layer)
 
-    def load_weights(self, weights, *args, **kwargs):
+    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         super().load_weights(weights, *args, **kwargs)
         self.vision.load_weights(weights)
 
-    def cache_derived_state(self):
+    def cache_derived_state(self) -> None:
         super().cache_derived_state()
         with torch.device(self.vision.w["patch"].device):
             self.vision.rotary_table = axial_cos_sin_table(
@@ -72,15 +77,15 @@ class ShortcutMedia:
 
     def forward(
         self,
-        attn_metadata,
-        input_ids=None,
-        position_ids=None,
-        inputs_embeds=None,
-        return_context_logits=False,
-        spec_metadata=None,
-        lora_params=None,
-        **kwargs,
-    ):
+        attn_metadata: Any,
+        input_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        return_context_logits: bool = False,
+        spec_metadata: Any = None,
+        lora_params: Any = None,
+        **kwargs: Any,
+    ) -> Any:
         params = kwargs.pop("multimodal_params", None)
         if params:
             prepared = self.prepare_multimodal_inputs(

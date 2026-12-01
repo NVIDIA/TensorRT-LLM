@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rank-local BF16 weight loader for the text decoder."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
 import torch
 
 from ..manifest import (
@@ -14,7 +19,7 @@ from ..manifest import (
 
 
 @torch.no_grad()
-def load(model, weights):
+def load(model: Any, weights: Mapping[str, Any]) -> None:
     """Load only the local shards and check both checkpoint and destination coverage."""
     core = model.model
     manifest = build_manifest(core)

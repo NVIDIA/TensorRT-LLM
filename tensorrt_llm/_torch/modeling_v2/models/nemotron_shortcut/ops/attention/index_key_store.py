@@ -102,7 +102,15 @@ class IndexKeyStore(OpWrapper):
             D=d,
         )
 
-    def reference(self, keys, cache, k_offsets, slot_scale, row_req, row_pos) -> torch.Tensor:
+    def reference(
+        self,
+        keys: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_pos: torch.Tensor,
+    ) -> torch.Tensor:
         """The cache after the writes; nothing is mutated."""
         out = cache.clone()
         tpb = cache.shape[1]
@@ -111,7 +119,15 @@ class IndexKeyStore(OpWrapper):
             out[slot, pos % tpb, 0] = keys[r]
         return out
 
-    def is_valid(self, keys, cache, k_offsets, slot_scale, row_req, row_pos) -> None:
+    def is_valid(
+        self,
+        keys: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_pos: torch.Tensor,
+    ) -> None:
         assert (
             keys.dim() == 2
             and keys.stride(1) == 1

@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Nemotron Shortcut GDP state and sparse-attention index pages for the hybrid executor."""
 
+from __future__ import annotations
+
+from typing import Any
+
 import torch
 
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
@@ -20,7 +24,9 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig
 
 
-def get_nemotron_shortcut_cache_params(config, *, spec_config=None, quant_config=None):
+def get_nemotron_shortcut_cache_params(
+    config: Any, *, spec_config: Any = None, quant_config: Any = None
+) -> Any:
     """Express the packed Householder histories and one [head, V, K] state per GDP block."""
     config = getattr(config, "text_config", None) or config
     attention, recurrent = get_nemotron_shortcut_layer_masks(config)
@@ -48,7 +54,9 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
 
     _supports_mixed_precision_kv = False
 
-    def __init__(self, *args, pretrained_config, dtype, **kwargs):
+    def __init__(
+        self, *args: Any, pretrained_config: Any, dtype: DataType, **kwargs: Any
+    ) -> None:
         config = getattr(pretrained_config, "text_config", None) or pretrained_config
         if dtype not in (DataType.BF16, DataType.NVFP4):
             raise ValueError("Nemotron Shortcut supports BF16 and NVFP4 attention KV caches")
@@ -61,13 +69,15 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             **kwargs,
         )
 
-    def _initialize_spec_state(self):
+    def _initialize_spec_state(self) -> Mamba2State | None:
         # GDP records a complete convolution window and recurrent state per
         # candidate. The executor promotes the accepted pair for each request.
         return Mamba2State() if self.spec_config is not None else None
 
     @classmethod
-    def _estimate_attention_cache_cost(cls, model_config, mapping, **kwargs):
+    def _estimate_attention_cache_cost(
+        cls, model_config: Any, mapping: Any, **kwargs: Any
+    ) -> tuple[int, int, int]:
         config = model_config.pretrained_config
         config = getattr(config, "text_config", None) or config
         _, _, layer_count = _get_local_mamba_cache_layout(
@@ -110,7 +120,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         )
         return data, scales
 
-    def _extra_buffers_per_layer(self, *, tokens_per_block):
+    def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, list[BufferConfig]]:
         if not self.index_key_dim:
             return {}
         size = self.index_key_dim * torch.bfloat16.itemsize * tokens_per_block
@@ -120,7 +130,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             if not self._is_local_mamba_layer(local)
         }
 
-    def get_layer_bytes_per_token(self, local_layer_idx, data_role):
+    def get_layer_bytes_per_token(self, local_layer_idx: int, data_role: Role) -> int:
         index_bytes = (
             0
             if self._is_local_mamba_layer(local_layer_idx)
@@ -131,7 +141,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         base = super().get_layer_bytes_per_token(local_layer_idx, data_role)
         return base + index_bytes if data_role == Role.ALL else base
 
-    def _attention_cache_bytes_per_token(self):
+    def _attention_cache_bytes_per_token(self) -> int:
         return sum(
             self.get_layer_bytes_per_token(i, Role.ALL) for i in range(self.num_local_layers)
         )

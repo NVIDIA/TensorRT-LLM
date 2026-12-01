@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Select the default text generation target for the checkpoint precision and mapping."""
 
+from __future__ import annotations
+
 import os
+from typing import Any
 
 import torch
 
@@ -38,7 +41,7 @@ _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
 
 
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
-def route(model_config, llm_args, compute_capability):
+def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
 
     cfg = model_config.pretrained_config
@@ -223,7 +226,7 @@ def route(model_config, llm_args, compute_capability):
 
 
 @input_processor_for(NemotronShortcutTextConfig.causal_lm_architecture)
-def input_processor(config):
+def input_processor(config: Any) -> type | None:
     if not config.media_config:
         return None
     # Importing the module registers the image and video placeholders.
@@ -233,14 +236,14 @@ def input_processor(config):
 
 
 @input_processor_for(NemotronShortcutTextConfig.causal_lm_architecture, text_only=True)
-def text_input_processor(config):
+def text_input_processor(config: Any) -> type:
     from .input_processor import ShortcutTextInputProcessor
 
     return ShortcutTextInputProcessor
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)
-def recurrent_state_spec(config, *, quant_config=None):
+def recurrent_state_spec(config: Any, *, quant_config: Any = None) -> Any:
     from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
         get_nemotron_shortcut_cache_params,
     )

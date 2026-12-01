@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """The repeated prediction layer and shared vocabulary used by the one-model MTP worker."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
 import torch
 from torch.nn import functional as F
 
@@ -10,20 +15,20 @@ from .decoder import rms_norm
 
 
 class DraftLayer:
-    def __init__(self, core, logits_processor):
+    def __init__(self, core: Any, logits_processor: Any) -> None:
         self.core = core
         self.shared_head = logits_processor
 
     def __call__(
         self,
         *,
-        embed_tokens,
-        all_rank_num_tokens,
-        input_ids,
-        hidden_states,
-        attn_metadata,
-        **kwargs,
-    ):
+        embed_tokens: torch.Tensor,
+        all_rank_num_tokens: Sequence[int] | None,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attn_metadata: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         core = self.core
         weights = core.mtp
         if hidden_states.shape[0] == 0:
@@ -68,11 +73,11 @@ class DraftLayer:
 class DraftModel:
     """Expose the repeated layer and the target's embedding and head to MTPEagleWorker."""
 
-    def __init__(self, core, lm_head, logits_processor):
+    def __init__(self, core: Any, lm_head: Any, logits_processor: Any) -> None:
         self.core = core
         self.lm_head = lm_head
         self.mtp_layers = [DraftLayer(core, logits_processor)]
 
     @property
-    def embed_tokens(self):
+    def embed_tokens(self) -> torch.Tensor:
         return self.core.w["embed"]

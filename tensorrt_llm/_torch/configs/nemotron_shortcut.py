@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoint configuration for the Nemotron Shortcut decoder."""
 
+from __future__ import annotations
+
+from typing import Any
+
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.pixtral.configuration_pixtral import PixtralVisionConfig
 
@@ -44,7 +48,7 @@ class NemotronShortcutTextConfig(PretrainedConfig):
     causal_lm_architecture = "NemotronShortcutForCausalLM"
     media_config: dict | None = None
 
-    def get_media_config(self):
+    def get_media_config(self) -> NemotronShortcutConfig | None:
         if not self.media_config:
             return None
         return NemotronShortcutConfig(text_config=self, dtype=self.dtype, **self.media_config)
@@ -87,7 +91,7 @@ class NemotronShortcutTextConfig(PretrainedConfig):
     wide_residual_learned_retention: bool = True
     wide_residual_retention_max_forget: float = 0.1
 
-    def __post_init__(self, **kwargs):
+    def __post_init__(self, **kwargs: Any) -> None:
         # The serialized in-tree config carries both block order and the mixer
         # vocabulary Transformers uses for layer validation and cache dispatch.
         raw = self.block_types if self.block_types is not None else self.layer_types
@@ -141,7 +145,7 @@ class NemotronShortcutConfig(PretrainedConfig):
     vision_config: dict | PixtralVisionConfig | None = None
     tie_word_embeddings: bool = False
 
-    def __post_init__(self, **kwargs):
+    def __post_init__(self, **kwargs: Any) -> None:
         if self.text_config is None:
             self.text_config = NemotronShortcutTextConfig()
         elif isinstance(self.text_config, dict):

@@ -161,17 +161,17 @@ class IndexScores(OpWrapper):
 
     def reference(
         self,
-        q,
-        cache,
-        k_offsets,
-        slot_scale,
-        row_req,
-        row_len,
-        tile_row0,
-        tile_rows,
-        logits,
-        splits=1,
-        block_m=16,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        logits: torch.Tensor,
+        splits: int = 1,
+        block_m: int = 16,
     ) -> torch.Tensor:
         out = logits.clone()
         tpb = cache.shape[1]
@@ -184,17 +184,17 @@ class IndexScores(OpWrapper):
 
     def is_valid(
         self,
-        q,
-        cache,
-        k_offsets,
-        slot_scale,
-        row_req,
-        row_len,
-        tile_row0,
-        tile_rows,
-        logits,
-        splits=1,
-        block_m=16,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        logits: torch.Tensor,
+        splits: int = 1,
+        block_m: int = 16,
     ) -> None:
         tpb = cache.shape[1]
         assert (

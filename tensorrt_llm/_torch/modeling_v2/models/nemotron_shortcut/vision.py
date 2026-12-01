@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replicated Pixtral image tower and learned spatial projector."""
 
-from collections.abc import Mapping, Sequence
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -35,7 +38,14 @@ def _apply_rotary_pos_emb(
     return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
 
 
-def fuse_video_template(projected, grid, merge_size, rate, template, text_embedding):
+def fuse_video_template(
+    projected: torch.Tensor,
+    grid: tuple[int, int, int],
+    merge_size: int,
+    rate: float,
+    template: Sequence[int],
+    text_embedding: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
     """Keep row ends and timestamp text in their true positions after spatial pruning."""
     mask = compute_retention_mask(projected, grid, merge_size, rate)
     ids = torch.tensor(template, device=projected.device)
@@ -84,7 +94,7 @@ def _flatten_patch_conv(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(t.shape[0], -1)
 
 
-def _merge_patch_major(merge: int):
+def _merge_patch_major(merge: int) -> Callable[[torch.Tensor], torch.Tensor]:
     """Merge weight `[H, H * s * s]` with inputs `(channel, patch)` -> `(patch, channel)`."""
 
     def transform(t: torch.Tensor) -> torch.Tensor:
@@ -174,7 +184,7 @@ class ShortcutVisionFrontend(nn.Module):
         self.act = ACT2FN[cfg.projector_hidden_act]
         text_width = cfg.text_config.hidden_size
 
-        def parameter(*shape):
+        def parameter(*shape: int) -> nn.Parameter:
             return nn.Parameter(torch.empty(*shape, dtype=torch.bfloat16), requires_grad=False)
 
         self.w = nn.ParameterDict(
@@ -214,7 +224,9 @@ class ShortcutVisionFrontend(nn.Module):
         for name, tensors in entries.items():
             load_unquantized(self.w[name], tensors, weights)
 
-    def _attention(self, x, prefix, cosine, sine):
+    def _attention(
+        self, x: torch.Tensor, prefix: str, cosine: torch.Tensor, sine: torch.Tensor
+    ) -> torch.Tensor:
         packed = F.linear(x, self.w[prefix + "qkv"])
         q, k, v = (
             t.reshape(-1, self.num_heads, self.head_dim).transpose(0, 1)[None]
@@ -242,7 +254,9 @@ class ShortcutVisionFrontend(nn.Module):
         features = F.conv2d(image, kernel, stride=p).flatten(2).transpose(1, 2)
         return features.squeeze(0).contiguous()
 
-    def _block(self, x, i, cosine, sine):
+    def _block(
+        self, x: torch.Tensor, i: int, cosine: torch.Tensor, sine: torch.Tensor
+    ) -> torch.Tensor:
         prefix = f"l{i}_"
         normalized = rms_norm(x, self.w[prefix + "attn_norm"], _PIXTRAL_EPS)
         x = x + self._attention(normalized, prefix, cosine, sine)
@@ -250,7 +264,7 @@ class ShortcutVisionFrontend(nn.Module):
         gate, up = F.linear(normalized, self.w[prefix + "gate_up"]).chunk(2, dim=-1)
         return x + F.linear(F.silu(gate) * up, self.w[prefix + "down"])
 
-    def encode_tower(self, patches, size):
+    def encode_tower(self, patches: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
         """Return pre-projector features in merge order for one image."""
         h, w = (edge // self.patch for edge in size)
         if (
@@ -274,13 +288,20 @@ class ShortcutVisionFrontend(nn.Module):
             x = self._block(x, i, cosine, sine)
         return x[raster.argsort()]
 
-    def project(self, features):
+    def project(self, features: torch.Tensor) -> torch.Tensor:
         normalized = rms_norm(features, self.w["proj_norm"], self.proj_eps)
         merged = normalized.reshape(len(features) // self.merge_size**2, -1)
         hidden = F.linear(merged, self.w["merge"])
         return F.linear(self.act(F.linear(hidden, self.w["proj_1"])), self.w["proj_2"])
 
-    def _video_rows(self, patches, size, template, rate, text_embedding):
+    def _video_rows(
+        self,
+        patches: torch.Tensor,
+        size: tuple[int, int],
+        template: Sequence[int],
+        rate: float,
+        text_embedding: Callable[[torch.Tensor], torch.Tensor] | None,
+    ) -> torch.Tensor:
         height, width = (edge // self.patch for edge in size)
         frames = patches.split(height * width)
         projected = torch.cat([self.project(self.encode_tower(frame, size)) for frame in frames])
@@ -290,7 +311,11 @@ class ShortcutVisionFrontend(nn.Module):
             projected, (len(frames), height, width), self.merge_size, rate, template, text_embedding
         )
 
-    def forward(self, params: Sequence[MultimodalParams], text_embedding=None) -> torch.Tensor:
+    def forward(
+        self,
+        params: Sequence[MultimodalParams],
+        text_embedding: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         rows = []
         for request in params:
             metadata = request.item_metadata

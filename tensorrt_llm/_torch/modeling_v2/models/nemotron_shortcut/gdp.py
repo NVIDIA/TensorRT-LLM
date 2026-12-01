@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """GDP with packed prefill substeps and indexed per-request decode state."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -68,7 +73,14 @@ def _decode_update(
         tl.store(OUT + token_head * DV + v_row, value, mask=v_row < DV)
 
 
-def _verify_conv(raw, weight, cache, slots, intermediate_rows, width):
+def _verify_conv(
+    raw: torch.Tensor,
+    weight: torch.Tensor,
+    cache: Any,
+    slots: torch.Tensor,
+    intermediate_rows: torch.Tensor,
+    width: int,
+) -> torch.Tensor:
     """Keep the committed window intact until the executor selects an accepted candidate."""
     batch, channels = slots.numel(), raw.shape[-1]
     windows = cache.conv.index_select(0, slots.clamp_min(0).long())
@@ -88,7 +100,17 @@ def _verify_conv(raw, weight, cache, slots, intermediate_rows, width):
     return torch.stack(outputs, dim=1).flatten(0, 1)
 
 
-def _prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds):
+def _prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_decay: torch.Tensor,
+    beta: torch.Tensor,
+    pool: torch.Tensor,
+    slots: torch.Tensor,
+    resumed: torch.Tensor,
+    bounds: torch.Tensor,
+) -> torch.Tensor:
     tokens, heads, key_dim = q.shape
     steps = v.shape[1]
     queries = q.new_zeros(tokens, steps, heads, key_dim)
@@ -118,7 +140,13 @@ def _prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds):
     return output.squeeze(0).unflatten(0, (tokens, steps))[:, -1]
 
 
-def gdp_mixer(core, layer, x, md, layer_idx):
+def gdp_mixer(
+    core: Any,
+    layer: Mapping[str, Any],
+    x: torch.Tensor,
+    md: Any,
+    layer_idx: int,
+) -> torch.Tensor:
     if x.shape[0] == 0:
         return x.new_empty((0, core.gdp_v))
     projection = core.mm(x, layer["gdp_in"])

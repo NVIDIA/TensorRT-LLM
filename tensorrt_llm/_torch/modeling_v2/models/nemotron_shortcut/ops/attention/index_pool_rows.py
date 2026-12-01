@@ -105,7 +105,13 @@ class IndexPoolRows(OpWrapper):
         return out
 
     def reference(
-        self, indices, row_req, offsets, layer_in_pool, tokens_per_block, out=None
+        self,
+        indices: torch.Tensor,
+        row_req: torch.Tensor,
+        offsets: torch.Tensor,
+        layer_in_pool: int,
+        tokens_per_block: int,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         n, topk = indices.shape
         res = torch.full((1, n, 2, topk), -1, dtype=torch.int32, device=indices.device)
@@ -121,7 +127,13 @@ class IndexPoolRows(OpWrapper):
         return res
 
     def is_valid(
-        self, indices, row_req, offsets, layer_in_pool, tokens_per_block, out=None
+        self,
+        indices: torch.Tensor,
+        row_req: torch.Tensor,
+        offsets: torch.Tensor,
+        layer_in_pool: int,
+        tokens_per_block: int,
+        out: torch.Tensor | None = None,
     ) -> None:
         topk = indices.shape[1]
         assert (

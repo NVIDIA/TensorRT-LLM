@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mixed-precision text-generation target for Blackwell."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
 import torch
 
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM
@@ -11,7 +16,7 @@ from .weights import check_expert_bank_formats, load, projection_parts
 
 
 class Nvfp4Decoder(ShortcutDecoder):
-    def __init__(self, model_config):
+    def __init__(self, model_config: Any) -> None:
         self.recipe = model_config.quant_config_dict or {}
         self.quant_config = model_config.quant_config
         self.nvfp4_kv = self.quant_config.quant_mode.has_fp4_kv_cache()
@@ -30,7 +35,13 @@ class Nvfp4Decoder(ShortcutDecoder):
         if extra:
             raise ValueError(f"Unexpected ModelOpt text projection rules: {sorted(extra)[:8]}")
 
-    def _declare_matrix(self, weights, name, shape, P):
+    def _declare_matrix(
+        self,
+        weights: dict[str, torch.nn.Parameter],
+        name: str,
+        shape: tuple[int, ...],
+        P: Callable[..., torch.nn.Parameter],
+    ) -> None:
         if self.weight_manifest is None:
             self.weight_manifest = build_manifest(self)
         parts = projection_parts(
@@ -47,19 +58,24 @@ class Nvfp4Decoder(ShortcutDecoder):
         for part in parts:
             part.declare(weights, P)
 
-    def _matrix_view(self, name):
+    def _matrix_view(self, name: str) -> Any:
         if name not in self.projections:
             return super()._matrix_view(name)
         parts = [part.view(self.w) for part in self.projections[name]]
         return parts[0] if len(parts) == 1 else parts
 
-    def _declare_attention(self, w, prefix, P):
+    def _declare_attention(
+        self,
+        w: dict[str, torch.nn.Parameter],
+        prefix: str,
+        P: Callable[..., torch.nn.Parameter],
+    ) -> None:
         super()._declare_attention(w, prefix, P)
         if self.nvfp4_kv:
             w[prefix + "kv_scales"] = P(3, dtype=torch.float32)
             w[prefix + "inv_kv_scales"] = P(3, dtype=torch.float32)
 
-    def _attention_views(self, prefix):
+    def _attention_views(self, prefix: str) -> dict[str, Any]:
         views = super()._attention_views(prefix)
         if self.nvfp4_kv:
             views["kv_scales"] = self.w[prefix + "kv_scales"]
@@ -67,7 +83,9 @@ class Nvfp4Decoder(ShortcutDecoder):
         return views
 
     @staticmethod
-    def _project(x, weight, *, out_dtype=None):
+    def _project(
+        x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         if isinstance(weight, torch.Tensor):
             return ShortcutDecoder._project(x, weight, out_dtype=out_dtype)
         if isinstance(weight, list):
