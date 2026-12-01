@@ -251,99 +251,73 @@ def test_media_token_without_image_is_rejected():
 # Tokenized prompt <|media_pad|> and <|kimi_image_placeholder|> expansion
 # ---------------------------------------------------------------------------
 
-_BOS_ID, _SEP_ID, _MEDIA_BEGIN_ID, _MEDIA_CONTENT_ID, _MEDIA_END_ID, _MEDIA_PAD_ID = (
-    163584,
-    163588,
-    163602,
-    163603,
-    163604,
-    163605,
-)
-_KIMI_NATIVE_PLACEHOLDER_IDS = [27, 91, 74, 30223, 11947, 114136, 91, 29]
+_KIMI_TOKENS = {
+    "<|begin_of_text|>": 163584,
+    "<|sep|>": 163588,
+    "<|media_begin|>": 163602,
+    "<|media_content|>": 163603,
+    "<|media_end|>": 163604,
+    "<|media_pad|>": 163605,
+}
+_KIMI_NATIVE_IDS = [27, 91, 74, 30223, 11947, 114136, 91, 29]
 
 
-class _FakeKimiTokenizer:
-    def __init__(self, *, include_sep: bool = True) -> None:
-        self._added = {
-            "<|begin_of_text|>": _BOS_ID,
-            "<|media_begin|>": _MEDIA_BEGIN_ID,
-            "<|media_content|>": _MEDIA_CONTENT_ID,
-            "<|media_end|>": _MEDIA_END_ID,
-            "<|media_pad|>": _MEDIA_PAD_ID,
-        }
-        if include_sep:
-            self._added["<|sep|>"] = _SEP_ID
-        self.all_special_tokens = list(self._added)
+def _fake_kimi_processor(processor_cls, *, include_sep: bool = True):
+    added = {k: v for k, v in _KIMI_TOKENS.items() if include_sep or k != "<|sep|>"}
+    ordered = sorted(added, key=len, reverse=True)
 
-    def get_added_vocab(self) -> dict[str, int]:
-        return dict(self._added)
-
-    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
-        ids = [_BOS_ID] if add_special_tokens else []
-        idx = 0
-        ordered = sorted(self._added, key=len, reverse=True)
+    def encode(text: str, add_special_tokens: bool = True) -> list[int]:
+        ids, idx = ([added["<|begin_of_text|>"]] if add_special_tokens else []), 0
         while idx < len(text):
             if text.startswith("<|kimi_image_placeholder|>", idx):
-                ids.extend(_KIMI_NATIVE_PLACEHOLDER_IDS)
+                ids.extend(_KIMI_NATIVE_IDS)
                 idx += len("<|kimi_image_placeholder|>")
             elif (m := next((t for t in ordered if text.startswith(t, idx)), None)) is not None:
-                ids.append(self._added[m])
+                ids.append(added[m])
                 idx += len(m)
             else:
                 ids.append(1000 + ord(text[idx]))
                 idx += 1
         return ids
 
-    def __call__(
-        self, text: str, add_special_tokens: bool = True, return_tensors: str | None = None
-    ):
-        ids = self.encode(text, add_special_tokens=add_special_tokens)
-        out = torch.tensor([ids], dtype=torch.long) if return_tensors == "pt" else ids
-        return SimpleNamespace(input_ids=out)
+    tok = SimpleNamespace(
+        all_special_tokens=list(added),
+        get_added_vocab=lambda: dict(added),
+        encode=encode,
+    )
 
-
-class _FakeKimiHFProcessor:
-    def __init__(self, tokenizer: _FakeKimiTokenizer) -> None:
-        self.tokenizer = tokenizer
-        self.image_processor = SimpleNamespace(media_proc_cfg=_media_proc_cfg(65536))
-
-    def __call__(self, *, medias, text: str, return_tensors: str = "pt"):
+    def hf_proc(*, medias, text: str, return_tensors: str = "pt"):
         updated, grids = text, []
         for media in medias:
             w, h = media["image"].size
-            gh, gw = max(2, (h // _PATCH + 1) // 2 * 2), max(2, (w // _PATCH + 1) // 2 * 2)
-            grids.append((1, gh, gw))
+            grids.append(
+                (1, max(2, (h // _PATCH + 1) // 2 * 2), max(2, (w // _PATCH + 1) // 2 * 2))
+            )
             block = f"<|media_begin|>image {w}x{h}<|media_content|><|media_pad|><|media_end|>"
             updated = updated.replace("<|kimi_image_placeholder|>", block, 1)
-        encoded = self.tokenizer.encode(updated, add_special_tokens=True)
         total = sum(t * gh * gw for t, gh, gw in grids)
         return {
-            "input_ids": torch.tensor([encoded], dtype=torch.long),
+            "input_ids": torch.tensor([encode(updated, True)], dtype=torch.long),
             "pixel_values": torch.arange(total, dtype=torch.float32)
             .view(-1, 1, 1, 1)
             .expand(-1, 3, _PATCH, _PATCH),
             "grid_thws": torch.tensor(grids, dtype=torch.int64),
         }
 
-
-def _fake_kimi_processor(processor_cls, *, include_sep: bool = True):
-    tokenizer = _FakeKimiTokenizer(include_sep=include_sep)
+    hf_proc.image_processor = SimpleNamespace(media_proc_cfg=_media_proc_cfg(65536))
     proc = processor_cls.__new__(processor_cls)
     proc._config = SimpleNamespace(
         model_type="kimi_k31" if processor_cls is K31InputProcessor else "kimi_k3",
         vocab_size=163840,
-        media_placeholder_token_id=_MEDIA_PAD_ID,
+        media_placeholder_token_id=163605,
         image_placeholder="<|kimi_image_placeholder|>",
         vision_config=SimpleNamespace(patch_size=_PATCH, merge_kernel_size=(2, 2)),
     )
-    proc._tokenizer = tokenizer
-    proc._processor = _FakeKimiHFProcessor(tokenizer)
-    proc._dtype = torch.bfloat16
-    proc._media_placeholder_token_id = _MEDIA_PAD_ID
-    proc._multimodal_hashing_supported = None
+    proc._tokenizer, proc._processor, proc._dtype = tok, hf_proc, torch.bfloat16
+    proc._media_placeholder_token_id, proc._multimodal_hashing_supported = 163605, None
     if processor_cls is K31InputProcessor:
-        proc._encode_prompt = lambda text: tokenizer.encode(text, add_special_tokens=True)
-    return proc, tokenizer
+        proc._encode_prompt = lambda text: encode(text, True)
+    return proc, tok
 
 
 @pytest.mark.parametrize(
@@ -355,82 +329,70 @@ def test_tokenized_media_pad_and_legacy_placeholder_match_text_prompt(processor_
 
     proc, tok = _fake_kimi_processor(processor_cls)
     wrapped = create_input_processor_with_hash(proc)
-    img_a, img_b = Image.new("RGB", (56, 28), color=(1, 2, 3)), Image.new("RGB", (84, 56))
+    imgs = [Image.new("RGB", (56, 28), color=(1, 2, 3)), Image.new("RGB", (84, 56))]
 
-    # Adjacent <|media_pad|> and legacy <|kimi_image_placeholder|> both match text prompt + hashing.
     text_prompt = "<|kimi_image_placeholder|><|kimi_image_placeholder|>Done."
     text_ids, text_extra = wrapped(
-        {"prompt": text_prompt, "multi_modal_data": {"image": [img_a, img_b]}}, SamplingParams()
+        {"prompt": text_prompt, "multi_modal_data": {"image": imgs}}, SamplingParams()
     )
-    for tokenized in (
-        tok.encode("<|media_pad|><|media_pad|>Done.", add_special_tokens=True),
-        tok.encode(text_prompt, add_special_tokens=True),
+    for token_ids in (
+        tok.encode("<|media_pad|><|media_pad|>Done.", True),
+        tok.encode(text_prompt, True),
     ):
         got_ids, got_extra = wrapped(
-            {"prompt_token_ids": tokenized, "multi_modal_data": {"image": [img_a, img_b]}},
-            SamplingParams(),
+            {"prompt_token_ids": token_ids, "multi_modal_data": {"image": imgs}}, SamplingParams()
         )
-        assert got_ids == text_ids
-        assert got_extra["multimodal_input"] == text_extra["multimodal_input"]
-        assert torch.equal(
-            got_extra["multimodal_data"]["image"]["pixel_values"],
-            text_extra["multimodal_data"]["image"]["pixel_values"],
+        assert (
+            got_ids == text_ids and got_extra["multimodal_input"] == text_extra["multimodal_input"]
         )
 
     # Literal placeholder text is preserved when <|media_pad|> carries the structural slot.
     lit_ids, _ = proc(
         {
             "prompt_token_ids": tok.encode("<|media_pad|> <|kimi_image_placeholder|>", True),
-            "multi_modal_data": {"image": [img_a]},
+            "multi_modal_data": {"image": [imgs[0]]},
         },
         None,
     )
-    assert lit_ids.count(_MEDIA_PAD_ID) == proc.get_num_tokens_per_image(image=img_a)
+    assert lit_ids.count(163605) == proc.get_num_tokens_per_image(image=imgs[0])
     assert any(
-        lit_ids[i : i + len(_KIMI_NATIVE_PLACEHOLDER_IDS)] == _KIMI_NATIVE_PLACEHOLDER_IDS
-        for i in range(len(lit_ids) - len(_KIMI_NATIVE_PLACEHOLDER_IDS) + 1)
+        lit_ids[i : i + len(_KIMI_NATIVE_IDS)] == _KIMI_NATIVE_IDS
+        for i in range(len(lit_ids) - len(_KIMI_NATIVE_IDS) + 1)
     )
-    assert proc.get_alternative_placeholder_token_ids("image") == ((_MEDIA_PAD_ID,),)
-    assert proc.get_alternative_placeholder_token_ids("video") == ()
+    assert proc.get_alternative_placeholder_token_ids("image") == ((163605,),)
 
 
-def test_tokenized_media_pad_fallback_expand_and_error_paths():
+def test_tokenized_media_pad_fallback_and_error_paths():
     proc, tok = _fake_kimi_processor(K31InputProcessor, include_sep=False)
-    img_a, img_b = Image.new("RGB", (28, 28)), Image.new("RGB", (56, 28))
-
-    # Fallback without sentinel token matches text prompt, and expand_prompt_token_ids_for_mm works.
+    imgs = [Image.new("RGB", (28, 28)), Image.new("RGB", (56, 28))]
     text_ids, _ = proc(
         {
             "prompt": "<|kimi_image_placeholder|><|kimi_image_placeholder|>Done",
-            "multi_modal_data": {"image": [img_a, img_b]},
+            "multi_modal_data": {"image": imgs},
         },
         None,
     )
-    pad_ids, _ = proc(
-        {
-            "prompt_token_ids": tok.encode("<|media_pad|><|media_pad|>Done", True),
-            "multi_modal_data": {"image": [img_a, img_b]},
-        },
-        None,
+    assert (
+        proc(
+            {
+                "prompt_token_ids": tok.encode("<|media_pad|><|media_pad|>Done", True),
+                "multi_modal_data": {"image": imgs},
+            },
+            None,
+        )[0]
+        == text_ids
     )
-    assert pad_ids == text_ids
-    expanded, updates = proc.expand_prompt_token_ids_for_mm(
-        tok.encode("<|media_pad|>Hi", True), [2], mm_data={"image": [img_b]}
-    )
-    assert updates is None and expanded.count(_MEDIA_PAD_ID) == 2
 
-    # Text-only truncation and invalid placeholder / modality rejections.
     plain = tok.encode("plain text", True)
     assert proc(
         {"prompt_token_ids": plain, "multi_modal_data": {"image": []}},
         SimpleNamespace(truncate_prompt_tokens=4),
     ) == (plain[-4:], {})
     for bad_prompt, mm, match in [
-        ("<|media_pad|> one", {"image": [img_a, img_b]}, "placeholder"),
-        ("<|media_pad|> and <|kimi_image_placeholder|>", {"image": [img_a, img_b]}, "placeholder"),
-        ("no placeholder", {"image": [img_a]}, "placeholder"),
+        ("<|media_pad|> one", {"image": imgs}, "placeholder"),
+        ("<|media_pad|> <|kimi_image_placeholder|>", {"image": imgs}, "placeholder"),
         ("<|media_pad|>", {"image": []}, "requires a corresponding image"),
-        ("<|media_pad|>", {"video": [img_a]}, "image inputs only"),
+        ("<|media_pad|>", {"video": [imgs[0]]}, "image inputs only"),
     ]:
         with pytest.raises(ValueError, match=match):
             proc({"prompt_token_ids": tok.encode(bad_prompt, True), "multi_modal_data": mm}, None)

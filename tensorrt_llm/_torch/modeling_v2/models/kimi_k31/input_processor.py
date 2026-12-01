@@ -31,15 +31,8 @@ import torch
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
+from tensorrt_llm._torch.models.kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from tensorrt_llm._torch.models.kimi_k3_processor_utils import as_pil_image as _as_pil_image
-from tensorrt_llm._torch.models.kimi_k3_processor_utils import (
-    kimi_k3_call_with_token_ids,
-    kimi_k3_expand_prompt_token_ids_for_mm,
-    kimi_k3_text_with_mm_placeholders,
-)
-from tensorrt_llm._torch.models.kimi_k3_processor_utils import (
-    resolve_merge_kernel_size as _resolve_merge_kernel_size,
-)
 from tensorrt_llm.inputs import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
@@ -185,7 +178,9 @@ def moonvit_max_image_grid(
 # ---------------------------------------------------------------------------
 
 
-class K31InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
+class K31InputProcessor(
+    KimiK3TokenIdExpansionMixin, BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder
+):
     """The Kimi K3 / K3.1 image input processor.
 
     The checkpoint's ``AutoProcessor`` (``KimiK3Processor``, loaded via ``trust_remote_code``) tiles each image and
@@ -202,7 +197,7 @@ class K31InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsB
         trust_remote_code: Whether to allow custom code from the model repo.
     """
 
-    supports_token_id_mm_expansion: ClassVar[bool] = True
+    _kimi_model_name: ClassVar[str] = "Kimi K3.1"
 
     def __init__(
         self,
@@ -279,53 +274,6 @@ class K31InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsB
         """
         return torch.tensor([self._media_placeholder_token_id], dtype=torch.int32)
 
-    def get_alternative_placeholder_token_ids(self, modality: str) -> Tuple[Tuple[int, ...], ...]:
-        """Accept canonical single-token ``<|media_pad|>`` placeholders on tokenized image prompts."""
-        if modality == "image":
-            return ((self._media_placeholder_token_id,),)
-        return ()
-
-    def get_text_with_mm_placeholders(self, mm_counts: Dict[str, int]) -> str:
-        """Build minimal placeholder text for Kimi K3.1 image inputs."""
-        return kimi_k3_text_with_mm_placeholders(self._config, mm_counts, model_name="Kimi K3.1")
-
-    def expand_prompt_token_ids_for_mm(
-        self,
-        prompt_token_ids: List[int],
-        num_mm_tokens_per_placeholder: List[int],
-        *,
-        hf_processor_mm_kwargs: Optional[Dict[str, Any]] = None,
-        mm_data: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[List[int], Optional[Dict[str, Dict[str, Any]]]]:
-        """Expand ``<|media_pad|>`` or ``<|kimi_image_placeholder|>`` spans into native image blocks."""
-        return kimi_k3_expand_prompt_token_ids_for_mm(
-            prompt_token_ids=prompt_token_ids,
-            num_mm_tokens_per_placeholder=num_mm_tokens_per_placeholder,
-            config=self._config,
-            tokenizer=getattr(self, "_tokenizer", None),
-            processor=self._processor,
-            media_placeholder_token_id=self._media_placeholder_token_id,
-            mm_data=mm_data,
-            model_name="Kimi K3.1",
-        )
-
-    @torch.inference_mode()
-    def call_with_token_ids(
-        self,
-        inputs: TextPrompt,
-        sampling_params: SamplingParams,
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        """Process pre-tokenized prompts with ``<|media_pad|>`` or ``<|kimi_image_placeholder|>`` markers."""
-        return kimi_k3_call_with_token_ids(
-            inputs=inputs,
-            sampling_params=sampling_params,
-            config=self._config,
-            tokenizer=getattr(self, "_tokenizer", None),
-            processor=self._processor,
-            media_placeholder_token_id=self._media_placeholder_token_id,
-            model_name="Kimi K3.1",
-        )
-
     def get_num_tokens_per_image(self, *, image: Union[Image.Image, torch.Tensor], **kwargs) -> int:
         """Calculate the number of tokens for a single image.
 
@@ -369,7 +317,17 @@ class K31InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsB
 
     def _merge_kernel_size(self) -> Tuple[int, int]:
         """Return the encoder patch-merger kernel ``(kh, kw)`` from the vision config."""
-        return _resolve_merge_kernel_size(self._config)
+        vision_cfg = getattr(self._config, "vision_config", self._config)
+        if isinstance(vision_cfg, dict):
+            merge_kernel_size = vision_cfg.get("merge_kernel_size")
+        else:
+            merge_kernel_size = getattr(vision_cfg, "merge_kernel_size", None)
+        if merge_kernel_size is None:
+            return 2, 2
+        if isinstance(merge_kernel_size, int):
+            return merge_kernel_size, merge_kernel_size
+        kernel_h, kernel_w = merge_kernel_size
+        return int(kernel_h), int(kernel_w)
 
     def _moonvit_geometry(self) -> _MoonViTGeometry:
         """Read the grid limits from the loaded HF image processor's ``media_proc_cfg``."""

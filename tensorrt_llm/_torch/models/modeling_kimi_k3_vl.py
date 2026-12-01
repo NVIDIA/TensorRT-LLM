@@ -37,32 +37,25 @@ reuses everything numerically identical from the K2.5 implementation:
 """
 
 import copy
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from transformers import PretrainedConfig, PreTrainedModel
 
 from ...inputs import (
-    ExtraProcessedInputs,
     MultimodalPlaceholderMetadata,
     MultimodalPlaceholderPlacement,
-    TextPrompt,
     register_input_processor,
 )
 from ...logger import logger  # noqa: E402
-from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.utils import get_attention_backend
 from ..model_config import ModelConfig
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
 from ..pyexecutor.config_utils import resolve_hf_torch_dtype
-from .kimi_k3_processor_utils import (
-    kimi_k3_call_with_token_ids,
-    kimi_k3_expand_prompt_token_ids_for_mm,
-    kimi_k3_text_with_mm_placeholders,
-)
+from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
     DISAGG,
@@ -429,7 +422,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
 # ---------------------------------------------------------------------------
 
 
-class KimiK3InputProcessor(KimiK25InputProcessor):
+class KimiK3InputProcessor(KimiK3TokenIdExpansionMixin, KimiK25InputProcessor):
     """Image-only input processor for Kimi K3.
 
     Reuses the K2.5 processor: the K3 ``AutoProcessor`` (``KimiK3Processor``,
@@ -444,55 +437,6 @@ class KimiK3InputProcessor(KimiK25InputProcessor):
     ``<|media_pad|>`` placeholders or tokenized ``<|kimi_image_placeholder|>``
     sequences via ``call_with_token_ids``.
     """
-
-    supports_token_id_mm_expansion: ClassVar[bool] = True
-
-    def get_alternative_placeholder_token_ids(self, modality: str) -> Tuple[Tuple[int, ...], ...]:
-        """Accept canonical single-token ``<|media_pad|>`` placeholders on tokenized image prompts."""
-        if modality == "image":
-            return ((self._media_placeholder_token_id,),)
-        return ()
-
-    def get_text_with_mm_placeholders(self, mm_counts: Dict[str, int]) -> str:
-        """Build minimal placeholder text for Kimi K3 image inputs."""
-        return kimi_k3_text_with_mm_placeholders(self._config, mm_counts, model_name="Kimi K3")
-
-    def expand_prompt_token_ids_for_mm(
-        self,
-        prompt_token_ids: List[int],
-        num_mm_tokens_per_placeholder: List[int],
-        *,
-        hf_processor_mm_kwargs: Optional[Dict[str, Any]] = None,
-        mm_data: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[List[int], Optional[Dict[str, Dict[str, Any]]]]:
-        """Expand ``<|media_pad|>`` or ``<|kimi_image_placeholder|>`` spans into native image blocks."""
-        return kimi_k3_expand_prompt_token_ids_for_mm(
-            prompt_token_ids=prompt_token_ids,
-            num_mm_tokens_per_placeholder=num_mm_tokens_per_placeholder,
-            config=self._config,
-            tokenizer=getattr(self, "_tokenizer", None),
-            processor=self._processor,
-            media_placeholder_token_id=self._media_placeholder_token_id,
-            mm_data=mm_data,
-            model_name="Kimi K3",
-        )
-
-    @torch.inference_mode()
-    def call_with_token_ids(
-        self,
-        inputs: TextPrompt,
-        sampling_params: SamplingParams,
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        """Process pre-tokenized prompts with ``<|media_pad|>`` or ``<|kimi_image_placeholder|>`` markers."""
-        return kimi_k3_call_with_token_ids(
-            inputs=inputs,
-            sampling_params=sampling_params,
-            config=self._config,
-            tokenizer=getattr(self, "_tokenizer", None),
-            processor=self._processor,
-            media_placeholder_token_id=self._media_placeholder_token_id,
-            model_name="Kimi K3",
-        )
 
 
 # ---------------------------------------------------------------------------
