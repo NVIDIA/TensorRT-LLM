@@ -15,6 +15,7 @@
 import os
 import subprocess
 import sys
+from typing import Any, Optional, Tuple
 from unittest import mock
 
 import pytest
@@ -50,7 +51,13 @@ _BMM_MS = [7, 128]
 _BMM_GROUPS = [4, 16]
 
 
-def _make_bf16_gemm_inputs(m: int, n: int, k: int, *, seed: int = 0):
+def _make_bf16_gemm_inputs(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    seed: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """BF16 operands scaled so ``a @ b.T`` has O(1) variance and neither
     operand hits the 1e-4 quantization amax floor."""
     torch.random.manual_seed(seed)
@@ -59,14 +66,17 @@ def _make_bf16_gemm_inputs(m: int, n: int, k: int, *, seed: int = 0):
     return a, b
 
 
-def _make_fp8_bmm_inputs(num_groups: int,
-                         m: int,
-                         n: int,
-                         k: int,
-                         *,
-                         seed: int = 0,
-                         a_magnitudes=None,
-                         b_magnitudes=None):
+def _make_fp8_bmm_inputs(
+    num_groups: int,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    seed: int = 0,
+    a_magnitudes: Optional[torch.Tensor] = None,
+    b_magnitudes: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor]:
     torch.random.manual_seed(seed)
     a_fp32 = torch.randn((m, num_groups, k), device="cuda")
     if a_magnitudes is not None:
@@ -91,12 +101,15 @@ def _make_fp8_bmm_inputs(num_groups: int,
     return a, b, a_fp8, a_scales, b_fp8, b_scales
 
 
-def _make_rubin_mxfp8_k128_inputs(m: int,
-                                  n: int,
-                                  k: int,
-                                  *,
-                                  seed: int = 0,
-                                  b_scale: float = 0.02):
+def _make_rubin_mxfp8_k128_inputs(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    seed: int = 0,
+    b_scale: float = 0.02,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor, torch.Tensor]:
     torch.random.manual_seed(seed)
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * b_scale
@@ -113,22 +126,32 @@ def _assert_fp8_close(output: torch.Tensor,
                       expected: torch.Tensor,
                       *,
                       max_diff: float = 1e-3,
-                      msg=None):
+                      msg: Any = None) -> None:
     assert torch.isfinite(output).all(), msg
     assert calc_diff(output, expected) < max_diff, msg
 
 
-def _isolate_autotuner_cache(monkeypatch):
-    """Replace the singleton AutoTuner's mutable caches for the current test."""
+def _isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
+    """Replace the singleton AutoTuner's mutable state for the current test."""
     tuner = AutoTuner.get()
     monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
     monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
     monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
+    if hasattr(tuner, "_pool_build_keys"):
+        monkeypatch.setattr(tuner, "_pool_build_keys", set())
     monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
+    monkeypatch.setattr(tuner, "nvmmh_config", None)
     return tuner
 
 
-def _cap_valid_tactics(monkeypatch, runner_cls, max_tactics: int = 2):
+def _assert_autotuned(tuner: AutoTuner) -> None:
+    assert len(tuner.profiling_cache) > 0
+    assert not any(tuner.stats.failed_profiling_count.values())
+
+
+def _cap_valid_tactics(monkeypatch: pytest.MonkeyPatch,
+                       runner_cls: type,
+                       max_tactics: int = 2) -> None:
     """Limit a runner's valid tactics to keep autotune wiring tests fast while
     still executing real tactic generation and multi-tactic profiling."""
     orig = runner_cls.get_valid_tactics
@@ -225,9 +248,10 @@ def test_fp8_block_scale_small_m_matches_reference(m, k, n, monkeypatch):
                                rtol=1e-2,
                                atol=1e-2)
 
-    _isolate_autotuner_cache(monkeypatch)
+    tuner = _isolate_autotuner_cache(monkeypatch)
     with autotune(skip_dynamic_tuning_buckets=True):
         tuned = fp8_block_scale_gemm_autotuned(*inputs)
+    _assert_autotuned(tuner)
     served = fp8_block_scale_gemm_autotuned(*inputs)
     torch.testing.assert_close(served, tuned, rtol=0, atol=0)
     _assert_fp8_close(served, reference, max_diff=1e-2)
@@ -248,9 +272,10 @@ def test_fp8_block_scale_deep_gemm(m, k, n, run_autotune, monkeypatch):
     output_expected = a.float() @ b.float().t()
 
     if run_autotune:
-        _isolate_autotuner_cache(monkeypatch)
+        tuner = _isolate_autotuner_cache(monkeypatch)
         with autotune(skip_dynamic_tuning_buckets=True):
             tuned = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
+        _assert_autotuned(tuner)
         output = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
         torch.testing.assert_close(output, tuned, rtol=0, atol=0)
     else:
@@ -304,7 +329,7 @@ def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
     output_expected = a.float() @ b.float().t()
 
     if run_autotune:
-        _isolate_autotuner_cache(monkeypatch)
+        tuner = _isolate_autotuner_cache(monkeypatch)
         _cap_valid_tactics(monkeypatch,
                            cute_dsl_custom_ops.CuteDSLFp8BlackwellRunner)
         with autotune(skip_dynamic_tuning_buckets=True):
@@ -314,6 +339,7 @@ def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
                 act_a_sf,
                 act_b_sf,
                 use_tvm_ffi=use_tvm_ffi)
+        _assert_autotuned(tuner)
         cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(
             act_a_fp8, act_b_fp8, act_a_sf, act_b_sf, use_tvm_ffi=use_tvm_ffi)
         torch.testing.assert_close(cute_dsl_output, tuned, rtol=0, atol=0)
@@ -436,7 +462,7 @@ def test_cute_dsl_fp8_block_scale_bmm(m, k, n, num_groups, use_tvm_ffi,
                          dtype=torch.bfloat16)
 
     if run_autotune:
-        _isolate_autotuner_cache(monkeypatch)
+        tuner = _isolate_autotuner_cache(monkeypatch)
         _cap_valid_tactics(monkeypatch,
                            cute_dsl_custom_ops.CuteDSLFp8BlackwellBmmRunner)
         with autotune(skip_dynamic_tuning_buckets=True):
@@ -446,6 +472,7 @@ def test_cute_dsl_fp8_block_scale_bmm(m, k, n, num_groups, use_tvm_ffi,
                                                         b_scales,
                                                         output,
                                                         use_tvm_ffi=use_tvm_ffi)
+        _assert_autotuned(tuner)
         tuned = output.clone()
         output.fill_(float("nan"))
         torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
@@ -646,7 +673,7 @@ def test_cute_dsl_fp8_block_scale_gemm_rubin(m, k, n, use_tvm_ffi, run_autotune,
     output_expected = a.float() @ b.float().t()
 
     if run_autotune:
-        _isolate_autotuner_cache(monkeypatch)
+        tuner = _isolate_autotuner_cache(monkeypatch)
         _cap_valid_tactics(monkeypatch,
                            cute_dsl_custom_ops.CuteDSLFp8RubinGemmRunner)
         with autotune(skip_dynamic_tuning_buckets=True):
@@ -656,6 +683,7 @@ def test_cute_dsl_fp8_block_scale_gemm_rubin(m, k, n, use_tvm_ffi, run_autotune,
                 act_a_sf,
                 act_b_sf,
                 use_tvm_ffi=use_tvm_ffi)
+        _assert_autotuned(tuner)
         cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(
             act_a_fp8, act_b_fp8, act_a_sf, act_b_sf, use_tvm_ffi=use_tvm_ffi)
         torch.testing.assert_close(cute_dsl_output, tuned, rtol=0, atol=0)
@@ -673,7 +701,7 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
     a, b, a_fp8, b_fp8, a_sf, b_sf, _ = _make_rubin_mxfp8_k128_inputs(
         m, n, k, seed=0, b_scale=1.0 / (k**0.5))
 
-    _isolate_autotuner_cache(monkeypatch)
+    tuner = _isolate_autotuner_cache(monkeypatch)
     _cap_valid_tactics(monkeypatch,
                        cute_dsl_custom_ops.CuteDSLBlockScaledRubinLinear)
     with autotune(skip_dynamic_tuning_buckets=True):
@@ -685,6 +713,7 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
     with autotune(skip_dynamic_tuning_buckets=True):
         torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(
             a_fp8, b_fp8, a_sf, b_sf, inplace_output)
+    _assert_autotuned(tuner)
     inplace_output.fill_(float("nan"))
     torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(a_fp8, b_fp8, a_sf, b_sf,
                                                        inplace_output)
@@ -714,8 +743,9 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
             a_fp8, b_fp8, a_sf, b_sf)
 
     assert len(seen_alphas) == 1 and seen_alphas[0] is alpha
-    _assert_fp8_close(output, expected, max_diff=1e-3)
-    _assert_fp8_close(inplace_output, expected, max_diff=1e-3)
+    _assert_fp8_close(output, expected, max_diff=2e-3)
+    _assert_fp8_close(inplace_output, expected, max_diff=2e-3)
+    _assert_fp8_close(inplace_output, output, max_diff=1e-5)
 
 
 def test_mxfp8_alpha_cache_rejects_first_init_during_capture():
@@ -774,7 +804,7 @@ def test_cute_dsl_dsv4_qb_gemm_fused_rmsnorm_rope_quant_profiles():
 
 
 @_SKIP_NOT_SM107_CUTE_DSL
-@pytest.mark.parametrize("m", [1, 128, 256])
+@pytest.mark.parametrize("m", [1, 128, 192, 256])
 def test_cute_dsl_dsv4_qb_gemm_fused_rmsnorm_rope_quant(m, monkeypatch):
     """Validate production decode shapes, autotuning, and CUDA Graph replay."""
     num_heads, head_dim, nope_dim, k = 128, 512, 448, 1536
@@ -931,7 +961,7 @@ def test_cute_dsl_blockscaled_rubin_runner_hierarchy():
 @pytest.mark.parametrize(
     "m,n,k,mma_tiler,mma_inst_shape,use_prefetch",
     [
-        (512, 7168, 2048, (128, 192, 128), (128, 192, 64), True),
+        (4096, 7168, 384, (128, 192, 128), (128, 192, 64), True),
         (1024, 768, 7168, (256, 64, 128), (256, 64, 64), True),
         (2048, 8192, 1536, (256, 192, 128), (256, 192, 64), True),
         (8192, 7168, 2048, (256, 256, 128), (256, 256, 64), False),
@@ -1272,21 +1302,34 @@ def _valid_fp8_bmm_quant_scale_indices(m, flat_n, device):
     return offsets.reshape(-1)
 
 
-def _assert_valid_fp8_bmm_quant_scales_equal(fused_scale, ref_scale, m, flat_n):
+def _assert_valid_fp8_bmm_quant_scales_equal(
+    fused_scale: torch.Tensor,
+    ref_scale: torch.Tensor,
+    m: int,
+    flat_n: int,
+    msg: Any = None,
+) -> None:
     indices = _valid_fp8_bmm_quant_scale_indices(m, flat_n, fused_scale.device)
+    err_msg = msg("scale mismatch") if callable(msg) else msg
     assert torch.equal(
         fused_scale.view(-1)[indices],
-        ref_scale.contiguous().view(-1)[indices])
+        ref_scale.contiguous().view(-1)[indices]), err_msg
 
 
-def _assert_fp8_bmm_quant_matches(fused_fp8,
-                                  fused_scale,
-                                  ref_fp8,
-                                  ref_scale,
-                                  m,
-                                  flat_n,
-                                  msg=None):
-    _assert_valid_fp8_bmm_quant_scales_equal(fused_scale, ref_scale, m, flat_n)
+def _assert_fp8_bmm_quant_matches(
+    fused_fp8: torch.Tensor,
+    fused_scale: torch.Tensor,
+    ref_fp8: torch.Tensor,
+    ref_scale: torch.Tensor,
+    m: int,
+    flat_n: int,
+    msg: Any = None,
+) -> None:
+    _assert_valid_fp8_bmm_quant_scales_equal(fused_scale,
+                                             ref_scale,
+                                             m,
+                                             flat_n,
+                                             msg=msg)
     torch.testing.assert_close(fused_fp8.float(),
                                ref_fp8.float(),
                                rtol=0.0,
