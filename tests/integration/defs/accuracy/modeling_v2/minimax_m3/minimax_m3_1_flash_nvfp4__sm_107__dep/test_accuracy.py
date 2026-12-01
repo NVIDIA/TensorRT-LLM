@@ -36,6 +36,6 @@ class TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep(_MiniMaxM31Target):
     )
 
     @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
+    @pytest.mark.skip_less_mpi_world_size(8)
     def test_dspark_gsm8k_and_acceptance(self):
         self._dspark_gsm8k_and_acceptance()
