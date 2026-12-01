@@ -360,25 +360,29 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, test_name=None):
 
 
 def single_node_disagg_hardware(config, benchmark_mode, hardware_config):
-    """Layout for an e2e disagg config whose workers all fit on one node.
+    """Layout for a disagg config that opts into one node with hardware.single_node.
 
     Such a job is one node and one pytest task: with DISAGG_SERVING_TYPE unset,
     test_perf_sanity.py starts the ctx and gen workers on disjoint GPUs of that
-    node, the disagg server and the benchmark itself. Returns None when the
-    config needs the per-role Slurm launch (gen_only modes, DWDP, or more GPUs
-    than one node has).
+    node, the disagg server and the benchmark itself. Returns None for configs
+    without the flag, which keep the per-role Slurm launch.
     """
+    if not (config.get("hardware") or {}).get("single_node", False):
+        return None
     if benchmark_mode != "e2e" or is_gen_only_no_context(benchmark_mode, config):
-        return None
+        raise ValueError(f"hardware.single_node supports the e2e mode only, not {benchmark_mode!r}")
     if hardware_config.get("dwdp_size"):
-        return None
+        raise ValueError("hardware.single_node does not support DWDP context servers")
     gpus_per_node = hardware_config["gpus_per_node"]
     worker_gpus = (
         hardware_config["num_ctx_servers"] * hardware_config["gpus_per_ctx_server"]
         + hardware_config["num_gen_servers"] * hardware_config["gpus_per_gen_server"]
     )
     if worker_gpus > gpus_per_node:
-        return None
+        raise ValueError(
+            f"hardware.single_node: the workers need {worker_gpus} GPUs but "
+            f"gpus_per_node is {gpus_per_node}"
+        )
     return {
         "gpus_per_node": gpus_per_node,
         "gpus_per_server": worker_gpus,

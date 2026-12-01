@@ -3551,8 +3551,9 @@ class DisaggTestCmds(NamedTuple):
     perf_metrics_output_dir: str = ""
     # DWDP group size of the ctx side, 0 when the ctx servers are separate sruns.
     dwdp_size: int = 0
-    # True when no launcher assigned this process a role (DISAGG_SERVING_TYPE
-    # unset): run_ex then starts every role on this node through run_local().
+    # True for a hardware.single_node config that no launcher assigned a role
+    # (DISAGG_SERVING_TYPE unset): run_ex then starts every role on this node
+    # through run_local().
     local_launch: bool = False
     # Extra env for this role's worker process, e.g. its local GPU slice.
     role_env: Dict[str, str] = {}
@@ -5733,7 +5734,9 @@ class PerfSanityTestConfig:
         """Get commands for disaggregated server."""
         server_cmds = []
         client_cmds = {}
-        local_launch = "DISAGG_SERVING_TYPE" not in os.environ
+        local_launch = "DISAGG_SERVING_TYPE" not in os.environ and bool(
+            self.server_configs[0][2].hardware.get("single_node", False)
+        )
 
         for server_idx, (ctx_config, gen_config, disagg_config) in enumerate(self.server_configs):
             numa_bind = disagg_config.numa_bind

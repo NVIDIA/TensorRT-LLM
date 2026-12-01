@@ -21,6 +21,7 @@ benchmark:
   dataset_file: <dataset_file>
 hardware:
   gpus_per_node: 4
+  single_node: true
   num_ctx_servers: 1
   num_gen_servers: 1
 environment:

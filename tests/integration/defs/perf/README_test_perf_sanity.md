@@ -597,7 +597,7 @@ All four srun steps share the same `srunArgs` array, but `--mpi=pmix` is added *
 
 ### Single-node runs
 
-When `DISAGG_SERVING_TYPE` is not set (for example a plain `pytest` run on one node, as in the QA single-node lists), an e2e disagg test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. The test is skipped when the node has fewer GPUs than the workers need. gen_only, ctx_only and DWDP configs still need the SLURM launcher.
+A disagg config with `hardware.single_node: true` runs all of its workers on one node. `jenkins/scripts/perf/local/submit.py` then requests one node and one pytest task without `DISAGG_SERVING_TYPE`, and the test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. A plain `pytest` run on one node takes the same path. The test is skipped when the node has fewer GPUs than the workers need. Only e2e without DWDP is supported. Configs without the flag keep the per-role SLURM launch, even when their workers would fit on one node.
 
 ## Quick Reference for AI Agents
 
