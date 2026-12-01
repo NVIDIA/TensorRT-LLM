@@ -130,7 +130,11 @@ def _target_core(llm: LLM):
     worker = llm._executor
     assert isinstance(worker, BaseWorker)
     assert worker.engine is not None
-    return worker.engine.model_engine.model.language_model.model
+    model = worker.engine.model_engine.model
+    assert isinstance(
+        model, target_modeling.Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2
+    )
+    return model.language_model.model
 
 
 def _count_prefill_graph_replays(monkeypatch: pytest.MonkeyPatch) -> dict[int, int]:

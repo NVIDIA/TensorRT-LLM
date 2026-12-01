@@ -176,6 +176,7 @@ def _qwen_vision_batch(
     for modality, pixel_key in (("image", "pixel_values"),
                                 ("video", "pixel_values_videos")):
         for param in multimodal_params:
+            assert param.multimodal_data is not None
             bucket = param.multimodal_data.get(modality)
             if bucket is None:
                 continue
