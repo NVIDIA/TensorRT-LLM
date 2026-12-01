@@ -38,7 +38,8 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import (MultimodalInput, MultimodalParams,
                                             _compute_mm_masks)
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+                                          InputProcessor)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -411,6 +412,8 @@ class PreprocessedInputs:
 class BaseLLM:
     """The base class for all LLM classes.
     """
+
+    input_processor: InputProcessor | BaseMultimodalInputProcessor
 
     def __init__(self,
                  model: Union[str, Path],
@@ -1186,9 +1189,6 @@ class BaseLLM:
         # and BaseMultimodalInputProcessor.attach_multimodal_embeddings, gated
         # on the `supports_token_id_mm_expansion` class flag.
 
-        is_mm_disagg = (disaggregated_params is not None
-                        and disaggregated_params.multimodal_embedding_handles
-                        is not None)
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
         is_gen_only = (disaggregated_params is not None and
@@ -1199,7 +1199,8 @@ class BaseLLM:
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
-        if is_mm_disagg:
+        if (disaggregated_params is not None and
+                disaggregated_params.multimodal_embedding_handles is not None):
             if not getattr(self.input_processor, "support_mm_disagg", False):
                 raise ValueError(
                     "Multimodal disaggregated inference is not supported for this model"
@@ -1209,12 +1210,13 @@ class BaseLLM:
             if disaggregated_params.multimodal_input_layout is not None:
                 layout_kwargs[
                     "encoder_inputs"] = disaggregated_params.multimodal_input_layout
-            prompt_token_ids, multimodal_params = (
-                self.input_processor.build_disagg_prefill_multimodal_inputs(
-                    inputs,
-                    mm_handles,
-                    mm_hashes=disaggregated_params.multimodal_hashes,
-                    **layout_kwargs))
+            build_prefill_inputs = getattr(
+                self.input_processor, "build_disagg_prefill_multimodal_inputs")
+            prompt_token_ids, multimodal_params = build_prefill_inputs(
+                inputs,
+                mm_handles,
+                mm_hashes=disaggregated_params.multimodal_hashes,
+                **layout_kwargs)
             if not isinstance(multimodal_params, MultimodalParams):
                 raise TypeError(
                     "build_disagg_prefill_multimodal_inputs must return "
@@ -1274,7 +1276,7 @@ class BaseLLM:
                     "mrope_position_deltas"] = disaggregated_params.mrope_position_deltas_handle
                 multimodal_data["mrope_config"] = mrope_config
             multimodal_input = None
-            if (is_gen_only
+            if (is_gen_only and disaggregated_params is not None
                     and disaggregated_params.multimodal_input is not None):
                 multimodal_input = MultimodalInput(
                     **disaggregated_params.multimodal_input)
@@ -1331,7 +1333,8 @@ class BaseLLM:
                 if not multimodal_params.has_content():
                     multimodal_params = None
                 else:
-                    if disaggregated_params is not None:
+                    if (disaggregated_params is not None
+                            and multimodal_params.multimodal_data is not None):
                         mrope_config = multimodal_params.multimodal_data.get(
                             "mrope_config", {})
                         mrope_position_ids = mrope_config.get(

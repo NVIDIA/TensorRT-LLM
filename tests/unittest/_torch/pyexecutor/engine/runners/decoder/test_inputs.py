@@ -450,6 +450,7 @@ def test_context_only_mrope_is_exported_once_on_last_chunk() -> None:
 
     # Prefetched tensors can already be staged before the first chunk. Meta
     # tensors exercise that path on CPU-only CI and cannot be copied back.
+    assert request.py_multimodal_params is not None
     request.py_multimodal_params.to_device("multimodal_data", "meta")
     with (
         patch.object(MultimodalParams, "to_device"),
