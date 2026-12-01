@@ -189,6 +189,15 @@ class BatchedLogitsProcessor(ABC):
 EmbeddingBias: TypeAlias = tuple[tuple[int, float], ...]
 
 
+def _declares_eos(generation_config) -> bool:
+    """Whether generation_config.json names EOS token ids, which then take the model config's place.
+
+    Hugging Face derives a generation config from the model config only when the checkpoint ships
+    none.
+    """
+    return generation_config is not None and generation_config.eos_token_id is not None
+
+
 @dataclass(slots=True, kw_only=True)
 class SamplingParams:
     """Sampling parameters for text generation.
@@ -603,52 +612,8 @@ class SamplingParams:
             self.end_id = tokenizer.eos_token_id
             self.pad_id = tokenizer.pad_token_id
 
-            # Fall back to the model config's eos_token_id. Checkpoints with
-            # multi-part chat formats have no single terminator, so they list
-            # their control tokens under `extra_special_tokens` /
-            # `additional_special_tokens` and leave `tokenizer.eos_token_id`
-            # empty; they also tend to ship no generation_config.json. Without
-            # this fallback nothing terminates a request and every generation
-            # runs to `max_tokens`.
-            if self.end_id is None:
-                # Multimodal configs often declare it only in their text
-                # config, as `_get_decoder_start_token_id` in llm.py also
-                # allows for.
-                config_eos = None
-                for config in (hf_model_config, getattr(hf_model_config, "text_config", None)):
-                    config_eos = getattr(config, "eos_token_id", None)
-                    if config_eos is not None:
-                        break
-                if isinstance(config_eos, (list, tuple)):
-                    # Mirror the generation_config handling: first entry becomes
-                    # end_id, any remaining ones become additional stop tokens.
-                    config_eos = list(config_eos)
-                    if config_eos:
-                        self.end_id = config_eos[0]
-                        for stop_token in config_eos[1:]:
-                            # Skip the primary EOS: a config that lists it twice
-                            # would otherwise put it in both end_id and
-                            # stop_token_ids. Same condition as the
-                            # generation_config path below.
-                            if stop_token == self.end_id:
-                                continue
-                            if self.stop_token_ids is None:
-                                self.stop_token_ids = []
-                            if stop_token not in self.stop_token_ids:
-                                self.stop_token_ids.append(stop_token)
-                elif config_eos is not None:
-                    self.end_id = config_eos
-
-            if self.end_id is None:
-                # Not fatal (an explicit stop or max_tokens may still bound the
-                # request), but worth surfacing rather than silently generating
-                # to the token limit every time.
-                logger.warning(
-                    "Could not resolve an end-of-generation token: the tokenizer has no "
-                    "eos_token_id and the model config has no eos_token_id. Generation will "
-                    "not stop on EOS; requests will run until max_tokens or an explicit stop "
-                    "condition. Pass SamplingParams(end_id=...) to set one explicitly."
-                )
+            if self.end_id is None and not _declares_eos(generation_config):
+                self._set_end_id_from_model_config(hf_model_config)
 
             if self.pad_id is None:
                 self.pad_id = self.end_id
@@ -661,16 +626,48 @@ class SamplingParams:
             if isinstance(generation_config.eos_token_id, int):
                 generation_config.eos_token_id = [generation_config.eos_token_id]
             # else is always List[int]
+            self._add_stop_token_ids(generation_config.eos_token_id)
 
-            if not self.stop_token_ids:
-                self.stop_token_ids = []
-            for stop_token in generation_config.eos_token_id:
-                if stop_token != self.end_id and stop_token not in self.stop_token_ids:
-                    self.stop_token_ids.append(stop_token)
-            if not self.stop_token_ids:
-                self.stop_token_ids = None
+        if self.end_id is None and not self.stop_token_ids and not self.ignore_eos:
+            # Not fatal: max_tokens or a stop condition of the request still ends it.
+            logger.warning_once(
+                "Could not resolve an end-of-generation token: neither the tokenizer, the model "
+                "config nor generation_config.json declares an EOS token id, so requests stop only "
+                "at max_tokens or a stop condition they set. Declare the EOS token in the "
+                "checkpoint, or set end_id in the LLM API's SamplingParams.",
+                key="sampling_params_no_eos",
+            )
 
         return self
+
+    def _set_end_id_from_model_config(self, hf_model_config) -> None:
+        """Take end_id from the model config's eos_token_id.
+
+        Checkpoints with multi-part chat formats may have no single terminator: their tokenizer
+        lists its control tokens as additional special tokens and declares no EOS token, and they
+        may ship no generation_config.json. Their config.json can still name the EOS token id,
+        possibly only in the text config of a multimodal model, as `_get_decoder_start_token_id`
+        in llm.py also allows for. A list's first entry becomes end_id and the others stop tokens.
+        """
+        config_eos = None
+        for config in (hf_model_config, getattr(hf_model_config, "text_config", None)):
+            config_eos = getattr(config, "eos_token_id", None)
+            if config_eos is not None:
+                break
+        if isinstance(config_eos, (list, tuple)):
+            if config_eos:
+                self.end_id = config_eos[0]
+                self._add_stop_token_ids(config_eos[1:])
+        elif config_eos is not None:
+            self.end_id = config_eos
+
+    def _add_stop_token_ids(self, token_ids) -> None:
+        """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""
+        stop_token_ids = list(self.stop_token_ids or [])
+        for token_id in token_ids:
+            if token_id != self.end_id and token_id not in stop_token_ids:
+                stop_token_ids.append(token_id)
+        self.stop_token_ids = stop_token_ids or None
 
     def _setup_word_ids(self, tokenizer, add_special_tokens: bool = False) -> None:
         """Tokenize the ``stop`` and ``bad`` strings into the token sequences the engine matches.

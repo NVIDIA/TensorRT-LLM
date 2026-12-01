@@ -18,7 +18,7 @@ import json
 import pickle
 from dataclasses import fields
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 import torch
@@ -625,11 +625,11 @@ class _WordTokenizer:
 
 
 def _prepare_sampling_params(
-    sampling_params: SamplingParams, tokenizer, generation_config=None
+    sampling_params: SamplingParams, tokenizer, generation_config=None, hf_model_config=None
 ) -> SamplingParams:
     llm = _TestLLM()
     llm._tokenizer = tokenizer
-    llm._hf_model_config = None
+    llm._hf_model_config = hf_model_config
     llm._generation_config = generation_config
     llm._generation_config_explicit_values = {}
     return llm._prepare_sampling_params(sampling_params)
@@ -693,109 +693,114 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
         assert sampling_params.stop_token_ids is None
 
 
-class _FakeTokenizer:
-    """Minimal tokenizer stand-in for SamplingParams._setup."""
-
-    def __init__(self, eos_token_id=None, pad_token_id=None):
-        self.eos_token_id = eos_token_id
-        self.pad_token_id = pad_token_id
-
-    def encode(self, text, add_special_tokens=False):
-        return [ord(c) for c in text]
+def _tokenizer_with_eos(eos_token_id: Optional[int]) -> _WordTokenizer:
+    tokenizer = _WordTokenizer()
+    tokenizer.eos_token_id = eos_token_id
+    return tokenizer
 
 
-class _FakeConfig:
-    def __init__(self, eos_token_id=None):
-        self.eos_token_id = eos_token_id
+@pytest.mark.parametrize(
+    "tokenizer_eos, hf_model_config, generation_eos, end_id, stop_token_ids",
+    [
+        (2, SimpleNamespace(eos_token_id=200006), None, 2, None),
+        (None, SimpleNamespace(eos_token_id=200006), None, 200006, None),
+        (
+            None,
+            SimpleNamespace(
+                eos_token_id=None, text_config=SimpleNamespace(eos_token_id=[200006, 200010])
+            ),
+            None,
+            200006,
+            [200010],
+        ),
+        (
+            None,
+            SimpleNamespace(eos_token_id=7, text_config=SimpleNamespace(eos_token_id=8)),
+            None,
+            7,
+            None,
+        ),
+        (None, SimpleNamespace(eos_token_id=[7, 7, 8, 9]), None, 7, [8, 9]),
+        (None, SimpleNamespace(eos_token_id=7), [9, 10], None, [9, 10]),
+        (None, None, None, None, None),
+    ],
+    ids=[
+        "tokenizer_first",
+        "model_config",
+        "text_config_list",
+        "top_level_before_text_config",
+        "list_without_a_repeated_end_id",
+        "generation_config_instead",
+        "none",
+    ],
+)
+def test_prepare_sampling_params_resolves_the_end_of_generation(
+    tokenizer_eos, hf_model_config, generation_eos, end_id, stop_token_ids
+):
+    """Without an EOS in the tokenizer, the model config names it, unless generation_config does.
 
-
-def test_setup_prefers_tokenizer_eos_over_model_config():
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=2), _FakeConfig(eos_token_id=200006), None)
-    assert params.end_id == 2
-
-
-def test_setup_falls_back_to_model_config_eos():
-    """A checkpoint may declare eos_token_id ONLY in config.json.
-
-    Multi-part chat formats have no single terminator, so they register their
-    control tokens under extra_special_tokens / additional_special_tokens, which
-    leaves tokenizer.eos_token_id unset. Without the config.json fallback end_id
-    stays None and every request runs to max_tokens instead of stopping on EOS.
+    Multi-part chat formats may have no single terminator: the tokenizer then declares no EOS,
+    and a checkpoint without generation_config.json names it only in config.json. A list's first
+    entry becomes end_id, the others stop tokens; Hugging Face reads the model config only for a
+    checkpoint without generation_config.json.
     """
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), _FakeConfig(eos_token_id=200006), None)
-    assert params.end_id == 200006
-    assert params.pad_id == 200006
-
-
-def test_setup_falls_back_to_the_text_configs_eos():
-    """A multimodal config may declare eos_token_id only in its text config."""
-    config = _FakeConfig(eos_token_id=None)
-    config.text_config = _FakeConfig(eos_token_id=[200006, 200010])
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), config, None)
-    assert params.end_id == 200006
-    assert params.stop_token_ids == [200010]
-    # When both declare one, the top-level value wins.
-    config.eos_token_id = 7
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), config, None)
-    assert params.end_id == 7
-
-
-def test_setup_model_config_eos_list_sets_end_id_and_stop_tokens():
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), _FakeConfig(eos_token_id=[7, 8, 9]), None)
-    assert params.end_id == 7
-    assert params.stop_token_ids == [8, 9]
-
-
-def test_setup_model_config_eos_list_excludes_a_repeated_primary_eos():
-    """A config listing the primary EOS twice must not put it in both places.
-
-    eos_token_id=[7, 7, 8] made 7 both end_id and a stop token. The
-    generation_config path already skipped self.end_id; this one did not.
-    """
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), _FakeConfig(eos_token_id=[7, 7, 8]), None)
-    assert params.end_id == 7
-    assert params.stop_token_ids == [8]
-
-
-def test_setup_model_config_eos_list_of_one_leaves_no_stop_tokens():
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), _FakeConfig(eos_token_id=[7]), None)
-    assert params.end_id == 7
-    assert not params.stop_token_ids
-
-
-def test_setup_merges_both_eos_lists_into_existing_stop_tokens():
-    """The request's stop tokens stay first; each EOS list adds only the tokens not there yet."""
-    params = SamplingParams(stop_token_ids=[8, 42])
-    params._setup(
-        _FakeTokenizer(eos_token_id=None),
-        _FakeConfig(eos_token_id=[7, 8, 9, 9]),
-        SimpleNamespace(eos_token_id=[9, 10]),
+    generation_config = (
+        None if generation_eos is None else SimpleNamespace(eos_token_id=generation_eos)
     )
-    assert params.end_id == 7
-    assert params.stop_token_ids == [8, 42, 9, 10]
-    assert params._get_stop_words() == [[8], [42], [9], [10]]
+    params = _prepare_sampling_params(
+        SamplingParams(), _tokenizer_with_eos(tokenizer_eos), generation_config, hf_model_config
+    )
+    assert params.end_id == end_id
+    assert params.pad_id == end_id
+    assert params.stop_token_ids == stop_token_ids
 
 
-def test_setup_explicit_end_id_is_not_overridden():
-    params = SamplingParams(end_id=42)
-    params._setup(_FakeTokenizer(eos_token_id=2), _FakeConfig(eos_token_id=200006), None)
+@pytest.mark.parametrize(
+    "hf_model_config, generation_config, expected",
+    [
+        (SimpleNamespace(eos_token_id=[7, 8, 9, 9]), None, [8, 42, 9]),
+        (None, SimpleNamespace(eos_token_id=[9, 42, 10]), [8, 42, 9, 10]),
+    ],
+    ids=["model_config", "generation_config"],
+)
+def test_prepare_sampling_params_appends_eos_ids_to_a_copy_of_the_requests_stop_tokens(
+    hf_model_config, generation_config, expected
+):
+    """The request's stop tokens stay first, and the list the request passed is not changed."""
+    request_stop_token_ids = [8, 42]
+    params = _prepare_sampling_params(
+        SamplingParams(stop_token_ids=request_stop_token_ids),
+        _tokenizer_with_eos(None),
+        generation_config,
+        hf_model_config,
+    )
+    assert params.stop_token_ids == expected
+    assert params._get_stop_words()[-len(expected) :] == [[i] for i in expected]
+    assert request_stop_token_ids == [8, 42]
+
+
+@pytest.mark.parametrize(
+    "generation_config, ignore_eos, warned",
+    [(None, False, True), (SimpleNamespace(eos_token_id=[9]), False, False), (None, True, False)],
+    ids=["nothing_ends_generation", "generation_config_stop_tokens", "ignore_eos"],
+)
+def test_prepare_sampling_params_warns_only_when_nothing_ends_generation(
+    monkeypatch, generation_config, ignore_eos, warned
+):
+    import tensorrt_llm.sampling_params as sampling_params_module
+
+    keys = []
+    monkeypatch.setattr(
+        sampling_params_module.logger, "warning_once", lambda *msg, key: keys.append(key)
+    )
+    _prepare_sampling_params(
+        SamplingParams(ignore_eos=ignore_eos), _tokenizer_with_eos(None), generation_config
+    )
+    assert keys == (["sampling_params_no_eos"] if warned else [])
+
+
+def test_prepare_sampling_params_explicit_end_id_is_not_overridden():
+    params = _prepare_sampling_params(
+        SamplingParams(end_id=42), _tokenizer_with_eos(2), None, SimpleNamespace(eos_token_id=7)
+    )
     assert params.end_id == 42
-
-
-def test_setup_without_any_eos_leaves_end_id_none():
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), _FakeConfig(eos_token_id=None), None)
-    assert params.end_id is None
-
-
-def test_setup_tolerates_missing_model_config():
-    params = SamplingParams()
-    params._setup(_FakeTokenizer(eos_token_id=None), None, None)
-    assert params.end_id is None
