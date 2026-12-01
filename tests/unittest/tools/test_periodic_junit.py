@@ -230,6 +230,7 @@ def test_hang_dump_reaches_stderr_when_sidecar_fails(
     make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
 ) -> None:
     reporter = make_reporter()
+    assert reporter._hang_file is not None
     reporter._hang_file.close()
     reporter._dump_hang("pkg/test_x.py::test_y")
     stderr = capfd.readouterr().err
