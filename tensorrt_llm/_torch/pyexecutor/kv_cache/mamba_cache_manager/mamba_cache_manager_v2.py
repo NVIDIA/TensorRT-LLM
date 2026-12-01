@@ -1599,7 +1599,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         should_block_reuse = (
             self.enable_block_reuse and not self.is_draft and not request.is_dummy_request
         )
-        if not should_block_reuse:
+        if not should_block_reuse or getattr(request, "py_unkeyed_generation", False) is True:
             return
 
         if kv_cache is None:

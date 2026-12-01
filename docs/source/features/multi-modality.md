@@ -19,11 +19,12 @@ Multimodal LLMs typically handle non-text inputs by combining a multimodal encod
 
 ## Mixing image and video representations
 
-Use a common scale for images and video frames in a request. PIL images,
-NumPy `uint8` arrays, and PyTorch `uint8` tensors can be combined, including
-the default combination of PIL images and NumPy video frames. Combining any
-of these with floating-point images or frames raises `ValueError` with KV
-block reuse enabled or disabled. Individual models still determine which
+Images and videos in the same request can use different scales. For example,
+you can pass a floating-point image with a video decoded as `uint8`.
+For multiple images or multiple videos, mixing floating-point items with
+PIL images or `uint8` items in the same modality raises `ValueError`
+regardless of KV block reuse. For videos supplied as frame lists, the check
+uses each video's first frame. Individual models still determine which
 containers and channel layouts they accept.
 
 The Qwen-VL fast image processor chooses rescaling per image by default. Set

@@ -721,8 +721,7 @@ class BaseMultimodalInputProcessor(ABC):
             ]
             media = {**media, "video": decoded}
             inputs = {**inputs, "multi_modal_data": media}
-        if MultimodalHasher.record_decoded_media(media):
-            _validate_media_scales(media)
+        MultimodalHasher.record_decoded_media(media)
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("multi_modal_data") is not None
                 and inputs.get("prompt") is None):
@@ -1610,35 +1609,35 @@ class _InputProcessorCallable(Protocol):
         ...
 
 
-def _validate_media_scales(media: dict) -> None:
+def _validate_media_representations(modality: str, items: list | tuple) -> None:
     from .multimodal_data import VideoData
 
-    float_kind = byte_kind = None
-    for modality in ("image", "video"):
-        items = media.get(modality)
-        if items is None:
-            continue
-        items = items if isinstance(items, (list, tuple)) else [items]
-        for item in items:
-            frames = item.frames if isinstance(item, VideoData) else item
-            frames = frames if isinstance(frames, (list, tuple)) else [frames]
-            for frame in frames:
-                if isinstance(frame, Image.Image):
-                    byte_kind = "PIL image"
-                elif isinstance(frame, torch.Tensor):
-                    if frame.is_floating_point():
-                        float_kind = "float tensor"
-                    elif frame.dtype == torch.uint8:
-                        byte_kind = "uint8 tensor"
-                elif isinstance(frame, np.ndarray):
-                    if np.issubdtype(frame.dtype, np.floating):
-                        float_kind = "float array"
-                    elif frame.dtype == np.uint8:
-                        byte_kind = "uint8 array"
-                if float_kind and byte_kind:
-                    raise ValueError(
-                        "A request cannot mix floating-point and byte-range media "
-                        f"(got {float_kind} and {byte_kind})")
+    float_kind = None
+    byte_kind = None
+    for item in items:
+        if isinstance(item, _DecodedMedia):
+            item = item.value
+        if modality == "video":
+            if isinstance(item, VideoData):
+                item = item.frames
+            if isinstance(item, list) and item:
+                item = item[0]
+        if isinstance(item, Image.Image):
+            byte_kind = "PIL image"
+        elif isinstance(item, torch.Tensor):
+            if item.is_floating_point():
+                float_kind = "float tensor"
+            elif item.dtype == torch.uint8:
+                byte_kind = "uint8 tensor"
+        elif isinstance(item, np.ndarray):
+            if np.issubdtype(item.dtype, np.floating):
+                float_kind = "float array"
+            elif item.dtype == np.uint8:
+                byte_kind = "uint8 array"
+        if float_kind and byte_kind:
+            raise ValueError(
+                f"{modality} inputs in one request must use one representation; "
+                f"got {float_kind} and {byte_kind}")
 
 
 def create_input_processor_with_hash(
@@ -1670,6 +1669,10 @@ def create_input_processor_with_hash(
             for m, items in (inputs.get("multi_modal_data") or {}).items()
             if m in MEDIA_MODALITIES and items is not None
         }
+        for modality in ("image", "video"):
+            items = media.get(modality)
+            if isinstance(items, (list, tuple)) and len(items) > 1:
+                _validate_media_representations(modality, items)
         decoded = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
@@ -1711,7 +1714,6 @@ def create_input_processor_with_hash(
                 }
             }
         decoded_media = inputs.get("multi_modal_data") or {}
-        _validate_media_scales(decoded_media)
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
             return input_processor(inputs, sampling_params)
         with MultimodalHasher.capture_settings(decoded_media) as settings:
