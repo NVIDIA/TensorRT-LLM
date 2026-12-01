@@ -35,6 +35,11 @@ converge towards a balanced placement, and a round on unchanged traffic moves al
 With ``min_round_gain`` a round whose plan lowers the planner's estimate (slowest rank over the
 mean, averaged over layers) by fewer percentage points moves nothing. With ``decay < 1`` the
 counters are scaled by it after every round, moved or not, so later rounds follow recent traffic.
+By default the planner also runs online drift-aware load tracking on rank 0
+(``OnlineDriftConfig``): per-check-interval counter increments are exponentially smoothed
+(``step_ema``) and extrapolated along their round-to-round distribution delta (``drift_alpha``),
+requiring zero offline calibration files. Optional post-freeze re-adaptation (``max_readapts > 0``)
+watches EP-wide live-row shifts after freeze and re-opens bounded placement rounds when load shifts.
 With a large ``max_migrations``, no ``deadline_step`` and ``min_pos >= 2`` (a request's first
 decode step never counts) the placement follows the served decode traffic for the whole run;
 ``count_every_steps`` then counts one forward in that many, to keep the per-step host work of the
@@ -137,6 +142,152 @@ class RouteCounters(NamedTuple):
     row_offset: int  # the launch's first row in the forward
 
 
+@dataclasses.dataclass(frozen=True)
+class OnlineDriftConfig:
+    """Typed parameters for online drift-aware load tracking and optional post-freeze re-adaptation.
+
+    ``step_ema`` exponentially averages per-check-interval counter increments on rank 0 (``0.0``
+    disables EMA and uses the raw counters directly). ``drift_alpha`` extrapolates each layer's
+    normalized routing distribution one step along its round-to-round delta (``0.0`` disables
+    extrapolation). ``max_readapts > 0`` monitors post-freeze EP-wide live-row shifts and re-opens
+    bounded placement rounds when load moves outside ``(readapt_ratio_low, readapt_ratio_high)``.
+    """
+
+    step_ema: float = 0.5
+    drift_alpha: float = 0.4
+    max_readapts: int = 0
+    readapt_cooldown_steps: int = 48
+    readapt_check_interval: int = 32
+    readapt_ratio_high: float = 1.4
+    readapt_ratio_low: float = 0.7
+    readapt_min_window_steps: int = 96
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.step_ema) and 0.0 <= self.step_ema < 1.0):
+            raise ValueError(f"{_LOG} step_ema must be in [0, 1), got {self.step_ema}")
+        if not (math.isfinite(self.drift_alpha) and self.drift_alpha >= 0.0):
+            raise ValueError(f"{_LOG} drift_alpha must be >= 0, got {self.drift_alpha}")
+        if self.max_readapts < 0:
+            raise ValueError(f"{_LOG} max_readapts must be >= 0, got {self.max_readapts}")
+        if self.readapt_cooldown_steps < 1:
+            raise ValueError(
+                f"{_LOG} readapt_cooldown_steps must be >= 1, got {self.readapt_cooldown_steps}"
+            )
+        if self.readapt_check_interval < 1:
+            raise ValueError(
+                f"{_LOG} readapt_check_interval must be >= 1, got {self.readapt_check_interval}"
+            )
+        if not (math.isfinite(self.readapt_ratio_high) and self.readapt_ratio_high > 1.0):
+            raise ValueError(
+                f"{_LOG} readapt_ratio_high must be > 1, got {self.readapt_ratio_high}"
+            )
+        if not (math.isfinite(self.readapt_ratio_low) and 0.0 < self.readapt_ratio_low < 1.0):
+            raise ValueError(
+                f"{_LOG} readapt_ratio_low must be in (0, 1), got {self.readapt_ratio_low}"
+            )
+        if self.readapt_min_window_steps < 1:
+            raise ValueError(
+                f"{_LOG} readapt_min_window_steps must be >= 1, got {self.readapt_min_window_steps}"
+            )
+
+    @property
+    def uses_ema(self) -> bool:
+        return self.step_ema > 0.0
+
+    @property
+    def uses_drift(self) -> bool:
+        return self.drift_alpha > 0.0
+
+
+def predict_drifted_load(
+    load: np.ndarray,
+    prev_prob: Optional[np.ndarray],
+    drift_alpha: float,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Extrapolate ``load`` one step along its normalized distribution drift.
+
+    Returns ``(predicted_load, cur_prob)`` where ``predicted_load`` is non-negative and preserves
+    the total mass of ``load``. Deterministic in float64.
+    """
+    arr = np.asarray(load, dtype=np.float64)
+    total = float(arr.sum())
+    if not (math.isfinite(total) and total > 0.0):
+        return arr, None
+    cur_prob = arr / total
+    if drift_alpha <= 0.0 or prev_prob is None or prev_prob.shape != cur_prob.shape:
+        return arr, cur_prob
+    pred = np.maximum(cur_prob + drift_alpha * (cur_prob - prev_prob), 0.0)
+    pred_sum = float(pred.sum())
+    if not (math.isfinite(pred_sum) and pred_sum > 0.0):
+        return arr, cur_prob
+    return (pred / pred_sum) * total, cur_prob
+
+
+class _OnlineLoadTracker:
+    """Rank-0 online EMA and drift-extrapolation tracker over global routing histograms."""
+
+    def __init__(self, config: OnlineDriftConfig) -> None:
+        self.config = config
+        self._ema: Optional[np.ndarray] = None
+        self._prev_glob: Optional[np.ndarray] = None
+        self._prev_prob: Dict[int, np.ndarray] = {}
+
+    @property
+    def uses_ema(self) -> bool:
+        return self.config.uses_ema
+
+    @property
+    def uses_drift(self) -> bool:
+        return self.config.uses_drift
+
+    def reset(self) -> None:
+        self._ema = None
+        self._prev_glob = None
+        self._prev_prob.clear()
+
+    def observe(self, glob: np.ndarray) -> None:
+        """Fold the newly counted routes since the previous check into the per-layer EMA."""
+        if not self.uses_ema:
+            return
+        if self._prev_glob is None:
+            delta = glob.astype(np.float64)
+        else:
+            delta = np.maximum(glob - self._prev_glob, 0).astype(np.float64)
+        self._prev_glob = glob.copy()
+        if delta.any():
+            if self._ema is None:
+                self._ema = delta
+            else:
+                self._ema = self.config.step_ema * self._ema + delta
+
+    def layer_load(
+        self, layer_index: int, num_experts: int, glob: np.ndarray
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Return ``(effective_load, cur_prob)`` for planning ``layer_index``."""
+        if self.uses_ema and self._ema is not None:
+            ema_row = self._ema[layer_index, :num_experts]
+            raw = ema_row if ema_row.any() else glob[layer_index, :num_experts].astype(np.float64)
+        else:
+            raw = glob[layer_index, :num_experts].astype(np.float64)
+        if not raw.any():
+            return raw, None
+        return predict_drifted_load(raw, self._prev_prob.get(layer_index), self.config.drift_alpha)
+
+    def on_counters_decayed(self, decayed_glob: Optional[np.ndarray], decay: float = 1.0) -> None:
+        """Synchronize the baseline snapshot and EMA weight with the post-decay counters."""
+        if not self.uses_ema:
+            return
+        if decayed_glob is not None:
+            self._prev_glob = decayed_glob
+        if decay < 1.0 and self._ema is not None:
+            self._ema = self._ema * decay
+
+    def commit_probs(self, next_prob: Dict[int, np.ndarray]) -> None:
+        """Record the normalized distributions observed in a completed planning round."""
+        if self.uses_drift and next_prob:
+            self._prev_prob.update(next_prob)
+
+
 # ----------------------------------------------------------------------------------- schedule
 
 NONE, CHECK, LAST = 0, 1, 2
@@ -237,6 +388,12 @@ def transfer_groups(
     return groups
 
 
+def is_bijective_placement(slot_expert: Sequence[int], num_experts: int) -> bool:
+    """A one-copy placement that maps every expert 0..num_experts-1 to a unique slot."""
+    se = list(slot_expert)
+    return len(se) == num_experts and set(se) == set(range(num_experts))
+
+
 def is_replicated_cover(
     slot_expert: Sequence[int], num_experts: int, slots_per_rank: int, ep_size: int
 ) -> bool:
@@ -250,6 +407,16 @@ def is_replicated_cover(
         len(set(se[r * slots_per_rank : (r + 1) * slots_per_rank])) == slots_per_rank
         for r in range(ep_size)
     )
+
+
+def is_valid_placement(
+    slot_expert: Sequence[int], num_experts: int, slots_per_rank: int, ep_size: int
+) -> bool:
+    """Whether ``slot_expert`` is a valid one-copy bijection or replicated cover."""
+    total_slots = slots_per_rank * ep_size
+    if total_slots == num_experts:
+        return is_bijective_placement(slot_expert, num_experts)
+    return is_replicated_cover(slot_expert, num_experts, slots_per_rank, ep_size)
 
 
 def copy_transfers(
@@ -351,7 +518,6 @@ def plan_layer_copy_moves(
     holds[rank_of, se] = True
     per_copy = np.asarray(weight(lam / np.maximum(copies, 1)), dtype=np.float64)
     loads = np.bincount(rank_of, weights=per_copy[se], minlength=ranks)
-    rank_ids = np.arange(ranks)
     moves = 0
     while moves < max_moves:
         donors = np.flatnonzero(copies[se] > target[se])
@@ -363,21 +529,23 @@ def plan_layer_copy_moves(
         don_new = np.asarray(weight(lam[dex] / (copies[dex] - 1)), dtype=np.float64)
         # Rank load changes [receiver, donor slot, rank]: the receiver's copies get lighter, the
         # donor expert's other copies heavier, and the donor slot's rank swaps one copy for another.
-        own = rank_ids[None, :] == drank[:, None]
         rec_holds = holds[:, rec].T
-        don_holds = holds[:, dex].T & ~own
-        delta = (rec_holds * (rec_new - per_copy[rec])[:, None])[:, None, :] + (
-            don_holds * (don_new - per_copy[dex])[:, None]
-        )[None, :, :]
-        delta += own[None, :, :] * (rec_new[:, None] - per_copy[dex][None, :])[:, :, None]
-        new_loads = loads + delta
+        don_holds = holds[:, dex].T.copy()
+        d_idx = np.arange(donors.size)
+        don_holds[d_idx, drank] = False
+        base_rec = loads + rec_holds * (rec_new - per_copy[rec])[:, None]
+        don_delta = don_holds * (don_new - per_copy[dex])[:, None]
+        new_loads = base_rec[:, None, :] + don_delta[None, :, :]
+        new_loads[:, d_idx, drank] += rec_new[:, None] - per_copy[dex][None, :]
         peak = new_loads.max(axis=2)
         ok = ~holds[drank[None, :], rec[:, None]] & (peak <= loads.max())
         if not ok.any():
             break
-        sq = (new_loads**2).sum(axis=2)
-        flat = np.lexsort((sq[ok], peak[ok]))[0]
-        i, j = (int(x[flat]) for x in np.nonzero(ok))
+        best_peak = peak[ok].min()
+        tied = ok & (peak == best_peak)
+        tied_loads = new_loads[tied]
+        best = int(np.argmin(np.einsum("ij,ij->i", tied_loads, tied_loads)))
+        i, j = (int(x[best]) for x in np.nonzero(tied))
         s, e, d, r = int(donors[j]), int(rec[i]), int(dex[j]), int(drank[j])
         se[s] = e
         copies[d] -= 1
@@ -405,9 +573,15 @@ def plan_layer_swaps(
     experts = np.asarray(slot_expert, dtype=np.int64).reshape(-1, slots_per_rank).copy()
     weight = np.asarray(slot_weight, dtype=np.float64).reshape(-1, slots_per_rank).copy()
     ranks = experts.shape[0]
-    copies = np.bincount(experts.reshape(-1)).max(initial=1) > 1
+    counts = np.bincount(experts.reshape(-1))
+    copies = counts.max(initial=1) > 1
+    holds: Optional[np.ndarray] = None
+    if copies:
+        holds = np.zeros((ranks, counts.size), dtype=bool)
+        holds[np.arange(ranks)[:, None], experts] = True
     loads = weight.sum(axis=1)
     mean = float(loads.mean())
+    thr = min_gain * mean
     swaps = 0
     while swaps < max_swaps and mean > 0:
         order = np.argsort(-loads, kind="stable")
@@ -416,7 +590,7 @@ def plan_layer_swaps(
         # A swap relieves the heavier rank by at most half their load gap: closer pairs (less a
         # rounding margin) cannot pass min_gain.
         gap = loads[heavy][:, None] - loads[light][None, :]
-        need = 2.0 * min_gain * mean - 1e-9 * loads[heavy][:, None]
+        need = 2.0 * thr - 1e-9 * loads[heavy][:, None]
         pair_hi, pair_lo = np.nonzero((gap > 0) & (gap >= need))
         if pair_hi.size == 0:
             break
@@ -424,21 +598,23 @@ def plan_layer_swaps(
         # shift[p, i, j]: load moving from rank his[p] to rank los[p] by swapping slots i and j; the
         # first best pair in (heavy, light, i, j) order wins.
         shift = weight[his][:, :, None] - weight[los][:, None, :]
-        load_hi = loads[his][:, None, None]
-        load_lo = loads[los][:, None, None]
-        drop = 2.0 * shift * ((load_hi - load_lo) - shift)
-        relief = load_hi - np.maximum(load_hi - shift, load_lo + shift)
-        ok = relief > min_gain * mean
-        if copies:
+        rem = gap[pair_hi, pair_lo][:, None, None] - shift
+        ok = (shift > thr) & (rem > thr)
+        if holds is not None:
             # A copy may not join a rank that already holds its expert.
-            same = experts[his][:, :, None] == experts[los][:, None, :]
-            ok &= ~same.any(axis=2)[:, :, None] & ~same.any(axis=1)[:, None, :]
-        drop = np.where(ok, drop, -np.inf)
+            ok &= (~holds[los[:, None], experts[his]])[:, :, None] & (
+                ~holds[his[:, None], experts[los]]
+            )[:, None, :]
+        drop = np.where(ok, shift * rem, -np.inf)
         p, i, j = np.unravel_index(int(np.argmax(drop)), drop.shape)
         if not np.isfinite(drop[p, i, j]):
             break
         hi, lo, i, j = int(his[p]), int(los[p]), int(i), int(j)
-        experts[hi, i], experts[lo, j] = experts[lo, j], experts[hi, i]
+        e_hi, e_lo = int(experts[hi, i]), int(experts[lo, j])
+        experts[hi, i], experts[lo, j] = e_lo, e_hi
+        if holds is not None:
+            holds[hi, e_hi], holds[hi, e_lo] = False, True
+            holds[lo, e_lo], holds[lo, e_hi] = False, True
         weight[hi, i], weight[lo, j] = weight[lo, j], weight[hi, i]
         loads[hi] = weight[hi].sum()
         loads[lo] = weight[lo].sum()
@@ -470,10 +646,13 @@ try:
         ROWS: tl.constexpr,
         ROW_MASK: tl.constexpr,
     ):
+        if tl.load(flag_ptr) == 0:
+            return
         bound = tl.load(bound_ptr)
         limit = tl.where(bound >= 0, tl.minimum(bound - row_offset, num_rows), num_rows)
-        limit = tl.where(tl.load(flag_ptr) != 0, limit, 0)
         row0 = tl.program_id(0) * ROWS
+        if row0 >= limit:
+            return
         offs_e = tl.arange(0, BLOCK_E)
         for i in tl.static_range(ROWS):
             row = row0 + i
@@ -482,17 +661,17 @@ try:
                 if ROW_MASK:
                     g = row + row_offset
                     live = (g < mask_len) & (tl.load(mask_ptr + g, mask=g < mask_len, other=0) != 0)
-                lg = tl.load(
-                    logits_ptr + row * logit_stride + offs_e,
-                    mask=offs_e < NUM_EXPERTS,
-                    other=0.0,
-                )
-                live = live & (tl.max(tl.abs(lg.to(tl.float32)), axis=0) > 0.0)
                 if live:
-                    for k in tl.static_range(TOP_K):
-                        e = tl.load(ids_ptr + row * TOP_K + k)
-                        if (e >= 0) & (e < NUM_EXPERTS):
-                            tl.atomic_add(hist_ptr + e, 1)
+                    lg = tl.load(
+                        logits_ptr + row * logit_stride + offs_e,
+                        mask=offs_e < NUM_EXPERTS,
+                        other=0.0,
+                    )
+                    if tl.max(tl.abs(lg.to(tl.float32)), axis=0) > 0.0:
+                        for k in tl.static_range(TOP_K):
+                            e = tl.load(ids_ptr + row * TOP_K + k)
+                            if (e >= 0) & (e < NUM_EXPERTS):
+                                tl.atomic_add(hist_ptr + e, 1)
 
 except ImportError:  # pragma: no cover - CPU-only environments
     triton = None
@@ -507,14 +686,14 @@ def count_routing(
     is below the live-row bound, its mask byte is set (with a mask) and its logits are not all zero.
     One launch; inside a CUDA graph it exits after one load once the flag is cleared."""
     rows, top_k = expert_ids.shape
-    if rows == 0:
-        return
     num_experts = counters.hist.numel()
+    if rows == 0 or num_experts == 0:
+        return
     ids = expert_ids
     if ids.dtype != torch.int32 or not ids.is_contiguous():
         ids = ids.to(torch.int32).contiguous()
     mask = counters.mask
-    rows_per_prog = 16
+    rows_per_prog = 1 if rows <= 2048 else 4
     _count_kernel[(triton.cdiv(rows, rows_per_prog),)](
         ids,
         router_logits,
@@ -574,8 +753,10 @@ class WarmupPlacementController:
         ep_rank: int,
         ep_size: int,
         num_target_layers: Optional[int] = None,
+        drift_config: Optional[OnlineDriftConfig] = None,
     ) -> None:
         self.settings = settings
+        self.drift_config = drift_config if drift_config is not None else OnlineDriftConfig()
         self.ep_rank = ep_rank
         self.ep_size = ep_size
         self.num_target_layers = num_target_layers
@@ -604,7 +785,13 @@ class WarmupPlacementController:
         self._live_rows: Dict[int, collections.deque] = {0: collections.deque(maxlen=32)}
         self._rows_at_last_round = 0
         self._next_check = settings.start_step + settings.interval_steps
-        logger.info(f"{_LOG} enabled: {settings}")
+        self._tracker = _OnlineLoadTracker(self.drift_config)
+        self._readapt_deadline: Optional[int] = None
+        self._next_readapt_check: Optional[int] = None
+        self._frozen_ep_rows: float = 0.0
+        self._post_freeze_rows: collections.deque[int] = collections.deque(maxlen=16)
+        self._readapt_count = 0
+        logger.info(f"{_LOG} enabled: {settings}, drift={self.drift_config}")
 
     # ------------------------------------------------------------------ registration
     def register_layer(
@@ -638,9 +825,9 @@ class WarmupPlacementController:
                 f"route other rows than the main pass"
             )
             return None
-        one_copy = slots_per_rank * self.ep_size == num_experts and sorted(
-            initial_assignments
-        ) == list(range(num_experts))
+        one_copy = slots_per_rank * self.ep_size == num_experts and is_bijective_placement(
+            initial_assignments, num_experts
+        )
         replicated = not one_copy and is_replicated_cover(
             initial_assignments, num_experts, slots_per_rank, self.ep_size
         )
@@ -771,6 +958,12 @@ class WarmupPlacementController:
     def _counting(self) -> bool:
         return self._hist is not None and not self.frozen
 
+    def _can_readapt(self) -> bool:
+        return (
+            self.drift_config.max_readapts > 0
+            and self._readapt_count < self.drift_config.max_readapts
+        )
+
     def route_counters(self, index: int, row_offset: int) -> Optional[RouteCounters]:
         """Layer ``index``'s counters for a routing kernel that counts its own picks, for the whole
         run once finalized (the flag stops it at the freeze, so it keeps one compiled variant)."""
@@ -793,7 +986,7 @@ class WarmupPlacementController:
     @property
     def active(self) -> bool:
         """Whether the per-step live-row inputs are still needed."""
-        return self._finalized and self._counting()
+        return self._finalized and (self._counting() or (self.frozen and self._can_readapt()))
 
     def set_live_rows(self, requests: ScheduledRequests, draft_len: int) -> None:
         """Every pass's live-row bound and, with ``min_pos``, row mask for the next forward. Main
@@ -803,6 +996,8 @@ class WarmupPlacementController:
         rows and the rows of generation requests with fewer than ``min_pos`` generated tokens are
         masked out. The masks go up through a pinned ring on the current stream."""
         if not self._counting():
+            if self.frozen and self._can_readapt():
+                self._post_freeze_rows.append(real_rows_of(requests, draft_len))
             return
         if self._step % self.settings.count_every_steps:
             for bound in self._bounds:
@@ -849,15 +1044,85 @@ class WarmupPlacementController:
         self._mask_slot = (self._mask_slot + 1) % len(self._mask_ring)
 
     # ------------------------------------------------------------------ schedule
+    def _next_action(self, step: int) -> int:
+        if self._readapt_deadline is not None:
+            if step >= self._readapt_deadline:
+                return LAST
+            if step >= self._next_check:
+                anchor = self._counting_since if self._counting_since is not None else step
+                k = (step - anchor) // self.settings.interval_steps + 1
+                self._next_check = anchor + k * self.settings.interval_steps
+                return CHECK
+            return NONE
+        action, self._next_check = schedule_action(self.settings, step, self._next_check)
+        return action
+
+    def _maybe_readapt(self, step: int) -> None:
+        """Re-open placement rounds when EP-wide live rows shift past the configured bounds."""
+        if (
+            not self._can_readapt()
+            or self._next_readapt_check is None
+            or step < self._next_readapt_check
+        ):
+            return
+        from mpi4py import MPI
+
+        interval = self.drift_config.readapt_check_interval
+        k = (step - self._next_readapt_check) // interval + 1
+        self._next_readapt_check += k * interval
+        cur_local = float(np.mean(self._post_freeze_rows)) if self._post_freeze_rows else 0.0
+        cur_tot = self._comm.reduce(cur_local, op=MPI.SUM, root=0)
+        trigger = False
+        ratio = 0.0
+        if (
+            self.ep_rank == 0
+            and self._frozen_ep_rows > 0.0
+            and cur_tot is not None
+            and cur_tot > 0.0
+        ):
+            ratio = float(cur_tot) / self._frozen_ep_rows
+            trigger = (
+                ratio >= self.drift_config.readapt_ratio_high
+                or ratio <= self.drift_config.readapt_ratio_low
+            )
+        if not self._comm.bcast(trigger, root=0):
+            return
+        self._readapt_count += 1
+        self.frozen = False
+        self.migrations_done = 0
+        self._hist.zero_()
+        self._flag.fill_(1)
+        self._counting_since = step
+        self._rows_at_last_round = 0
+        self._tracker.reset()
+        for rows in self._live_rows.values():
+            rows.clear()
+        self._post_freeze_rows.clear()
+        self._next_check = step + self.settings.interval_steps
+        self._readapt_deadline = step + max(
+            self.drift_config.readapt_min_window_steps, 3 * self.settings.interval_steps
+        )
+        self._next_readapt_check = None
+        if self.ep_rank == 0:
+            logger.info(
+                f"{_LOG} concurrency shift detected at step {step} "
+                f"(EP rows {self._frozen_ep_rows:.0f} -> {float(cur_tot):.0f}, ratio={ratio:.2f}x): "
+                f"re-adapting placement (readapt #{self._readapt_count}, "
+                f"deadline={self._readapt_deadline})"
+            )
+
     def on_step(self, step: int) -> None:
         self._step = step
-        if not self._finalized or self.frozen:
+        if not self._finalized:
+            return
+        if self.frozen:
+            self._maybe_readapt(step)
             return
         if self._counting_since is None and step >= self.settings.start_step:
             self._flag.fill_(1)
             self._counting_since = step
             logger.info(f"{_LOG} counters on at step {step}")
-        action, self._next_check = schedule_action(self.settings, step, self._next_check)
+        action = self._next_action(step)
         if action != NONE:
             # Weights made in inference mode can only be updated in place inside it.
             with torch.inference_mode():
@@ -868,7 +1133,13 @@ class WarmupPlacementController:
     def reset_schedule(self) -> None:
         """Restart the schedule and the counters at executor step 0 (the executor rebound its
         resources); the placement and the rounds done stay."""
-        if not self._finalized or self.frozen:
+        if not self._finalized:
+            return
+        self._step = -1
+        if self.frozen:
+            if self._can_readapt() and self._next_readapt_check is not None:
+                self._next_readapt_check = self.drift_config.readapt_cooldown_steps
+                self._post_freeze_rows.clear()
             return
         self._flag.fill_(0)
         self._hist.zero_()
@@ -876,10 +1147,11 @@ class WarmupPlacementController:
             bound.fill_(-1)
         self._counting_since = None
         self._next_check = self.settings.start_step + self.settings.interval_steps
+        self._readapt_deadline = None
         self._rows_at_last_round = 0
+        self._tracker.reset()
         for rows in self._live_rows.values():
             rows.clear()
-        self._step = -1
 
     # ------------------------------------------------------------------ one round
     def _round(self, step: int, last: bool = False) -> None:
@@ -891,6 +1163,8 @@ class WarmupPlacementController:
         local = self._hist.cpu().numpy().astype(np.int64)
         glob = np.empty_like(local)
         self._comm.Allreduce(local, glob, op=MPI.SUM)
+        if self.ep_rank == 0:
+            self._tracker.observe(glob)
         first = self.layers[0]
         rows = int(glob[0, : first.num_experts].sum()) // max(1, first.top_k)
         fresh = rows - self._rows_at_last_round
@@ -912,14 +1186,19 @@ class WarmupPlacementController:
         self._check_movable(step)
         cost = self._cost_inputs(step, glob) if self.settings.planner == "cost" else None
         plan, note = None, ""
+        next_prob: Dict[int, np.ndarray] = {}
         if self.ep_rank == 0:
             plan, before, after = [], 0.0, 0.0
             for layer in self.layers:
-                load = glob[layer.index, : layer.num_experts].astype(np.float64)
-                if not layer.movable or not load.any():
+                if not layer.movable:
+                    plan.append(None)
+                    continue
+                load, cur_prob = self._tracker.layer_load(layer.index, layer.num_experts, glob)
+                if cur_prob is None:
                     # Without counts every expert ties, and the copies would go to the lowest ids.
                     plan.append(None)
                     continue
+                next_prob[layer.index] = cur_prob
                 spr = layer.slots_per_rank
                 if layer.replicated:
                     lam, weight = _replica_inputs(load, layer.top_k, cost, layer.row_space)
@@ -962,7 +1241,10 @@ class WarmupPlacementController:
                 plan = None
         plan = self._comm.bcast(plan, root=0)
         if plan is None:
-            self._decay_counters(rows, glob, local)
+            decayed_glob = self._decay_counters(rows, glob, local)
+            if self.ep_rank == 0:
+                self._tracker.on_counters_decayed(decayed_glob, decay=self.settings.decay)
+                self._tracker.commit_probs(next_prob)
             logger.info(
                 f"{_LOG} step {step}: the plan gains less than {self.settings.min_round_gain} "
                 f"points; the placement stays, {(time.perf_counter() - t0) * 1e3:.0f} ms{note}"
@@ -976,7 +1258,10 @@ class WarmupPlacementController:
         if applied is None:
             return  # skipped on every rank: the next boundary or the deadline tries again
         moved, nbytes = applied
-        self._decay_counters(rows, glob, local)
+        decayed_glob = self._decay_counters(rows, glob, local)
+        if self.ep_rank == 0:
+            self._tracker.on_counters_decayed(decayed_glob, decay=self.settings.decay)
+            self._tracker.commit_probs(next_prob)
         self.migrations_done += 1
         logger.info(
             f"{_LOG} round {self.migrations_done}/{self.settings.max_migrations} at step {step}"
@@ -988,10 +1273,15 @@ class WarmupPlacementController:
         if self.migrations_done >= self.settings.max_migrations:
             self._freeze(step)
 
-    def _decay_counters(self, rows: int, glob: np.ndarray, local: np.ndarray) -> None:
+    def _decay_counters(
+        self, rows: int, glob: np.ndarray, local: np.ndarray
+    ) -> Optional[np.ndarray]:
         """Every counter keeps ``decay`` of its value, so later rounds follow recent traffic; the
         next round's fresh rows count from here. A counter near the int32 limit on any rank halves
-        them all (the planners use only their ratios). Collective on the EP group."""
+        them all (the planners use only their ratios). Collective on the EP group.
+
+        When EMA tracking is active and ``decay < 1``, returns the exact post-decay global counter
+        matrix on rank 0 (None on other ranks) so per-rank floor rounding never drops counts."""
         from mpi4py import MPI
 
         first = self.layers[0]
@@ -1000,10 +1290,17 @@ class WarmupPlacementController:
         if peak * decay >= _COUNTER_HALVING_AT:
             decay = min(decay, 0.5)
         self._rows_at_last_round = rows
-        if decay < 1.0:
-            self._hist.copy_(torch.floor(self._hist.double() * decay).to(torch.int32))
-            kept = np.floor(glob[0, : first.num_experts] * decay).sum()
-            self._rows_at_last_round = int(kept) // max(1, first.top_k)
+        if decay >= 1.0:
+            return None
+        self._hist.copy_(torch.floor(self._hist.double() * decay).to(torch.int32))
+        kept = np.floor(glob[0, : first.num_experts] * decay).sum()
+        self._rows_at_last_round = int(kept) // max(1, first.top_k)
+        if not self._tracker.uses_ema:
+            return None
+        decayed_local = np.floor(local.astype(np.float64) * decay).astype(np.int64)
+        decayed_glob = np.empty_like(decayed_local) if self.ep_rank == 0 else None
+        self._comm.Reduce(decayed_local, decayed_glob, op=MPI.SUM, root=0)
+        return decayed_glob
 
     def _max_swaps(self, layer: _Layer) -> int:
         return int(self.settings.max_moved_fraction * len(layer.assign)) // 2
@@ -1073,8 +1370,20 @@ class WarmupPlacementController:
         bytes received), or None when a rank fails to prepare and the plan is skipped everywhere."""
         from mpi4py import MPI
 
+        if len(plan) != len(self.layers):
+            raise ValueError(
+                f"{_LOG} plan length {len(plan)} does not match layer count {len(self.layers)}"
+            )
         if any(new is not None and not layer.movable for layer, new in zip(self.layers, plan)):
             raise ValueError(f"{_LOG} the plan moves a layer that cannot move")
+        for layer, new in zip(self.layers, plan):
+            if new is not None and not is_valid_placement(
+                new, layer.num_experts, layer.slots_per_rank, self.ep_size
+            ):
+                raise ValueError(
+                    f"{_LOG} layer {layer.index}: invalid placement for {layer.num_experts} "
+                    f"experts across {self.ep_size} x {layer.slots_per_rank} slots"
+                )
         ok = 1
         try:
             self._prepare_local(plan)
@@ -1106,6 +1415,18 @@ class WarmupPlacementController:
             bound.fill_(-1)
         torch.cuda.synchronize()
         self.frozen = True
+        self._readapt_deadline = None
+        if self._can_readapt() and self._comm is not None:
+            from mpi4py import MPI
+
+            local_r = float(np.mean(self._live_rows[0])) if self._live_rows[0] else 0.0
+            tot_r = self._comm.reduce(local_r, op=MPI.SUM, root=0)
+            if self.ep_rank == 0:
+                self._frozen_ep_rows = float(tot_r)
+            self._next_readapt_check = step + self.drift_config.readapt_cooldown_steps
+            self._post_freeze_rows.clear()
+        else:
+            self._next_readapt_check = None
         logger.info(f"{_LOG} frozen at step {step} after {self.migrations_done} round(s)")
 
     # ------------------------------------------------------------------ migration
