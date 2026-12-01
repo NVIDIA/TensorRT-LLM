@@ -23,6 +23,8 @@ except ImportError:
 from tensorrt_llm._utils import CUASSERT, customized_gc_thresholds, nvtx_range, release_gc
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.executor.utils import check_prompt_capacity
+from tensorrt_llm.inputs.multimodal import validate_multimodal_output_lengths
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.llmapi.utils import _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import host_profiler_context
@@ -654,7 +656,7 @@ class ScheduledEncoderExecutor:
             else:
                 try:
                     self._check_admissible(item)
-                except ValueError as error:
+                except (TypeError, ValueError) as error:
                     rejected.append((item, str(error)))
                 else:
                     self._waiting_queue.add_request(item)
@@ -669,14 +671,16 @@ class ScheduledEncoderExecutor:
 
     @nvtx_range("_check_admissible")
     def _check_admissible(self, item: RequestQueueItem) -> None:
-        """Raise ValueError if one forward cannot run this request."""
+        """Check that one forward can run this request and export its outputs."""
         request = item.request
+        mm_data = getattr(request, "py_multimodal_data", None)
         if not self._completion.accepts_multimodal_inputs and (
-            getattr(request, "py_multimodal_data", None) is not None
-            or request.mrope_config is not None
+            mm_data is not None or request.mrope_config is not None
         ):
             raise ValueError(_MULTIMODAL_INPUT_ERROR)
         check_prompt_capacity(request.num_input_tokens, min(self.max_seq_len, self.max_num_tokens))
+        if mm_data and any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
+            validate_multimodal_output_lengths(mm_data)
         rows, tokens = prompt_cost(item)
         if rows > self.max_batch_size or tokens > self.max_num_tokens:
             raise ValueError(

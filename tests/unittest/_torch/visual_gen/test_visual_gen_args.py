@@ -165,6 +165,7 @@ class TestAttentionConfigQuantValidation:
             (100, QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")),
             (103, QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")),
             (103, QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")),
+            (107, QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")),
         ],
     )
     def test_supported_quant_config_trtllm(self, sm_ver, recipe):
@@ -662,6 +663,20 @@ class TestAttentionConfigQuantValidation:
                     backend="TRTLLM",
                     quant_attention_config=QuantAttentionConfig(qk_dtype="nvfp4"),
                 )
+
+    @pytest.mark.parametrize(
+        "recipe",
+        [
+            QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+            SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4),
+            SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4),
+        ],
+    )
+    def test_unsupported_quant_config_trtllm_sm107(self, recipe):
+        """On SM107 TRTLLM accepts only the per-tensor FP8 recipe."""
+        with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=107):
+            with pytest.raises(ValidationError, match="Unsupported quant_attention_config"):
+                AttentionConfig(backend="TRTLLM", quant_attention_config=recipe)
 
     def test_supported_quant_config_cudnn_fp8(self):
         attention = AttentionConfig(

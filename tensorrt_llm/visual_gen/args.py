@@ -414,6 +414,12 @@ class AttentionConfig(StrictBaseModel):
                 ("fp8", "fp8"),
             },
         }
+        # trtllm-gen dense FP8 context attention serves the per-tensor FP8 recipe on Rubin.
+        DENSE_FP8_RECIPES = {
+            107: {
+                ("fp8", "fp8", "per_tensor"),
+            },
+        }
         # Other recipes verify the hardware at corresponding backend implementations.
         CUDNN_RECIPES = {
             ("fp8", "fp8", "per_tensor"),
@@ -499,13 +505,15 @@ class AttentionConfig(StrictBaseModel):
         recipe = (q_config.qk_dtype, q_config.v_dtype, q_config.v_scale_granularity)
         if self.backend == "TRTLLM":
             sm_version = get_sm_version()
-            recipes = PRIMSTS_RECIPES.get(sm_version, set())
+            recipes = PRIMSTS_RECIPES.get(sm_version, set()) | DENSE_FP8_RECIPES.get(
+                sm_version, set()
+            )
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM' on SM{sm_version}. Supported PrimTS recipes on "
-                    f"this device: {sorted(recipes)}; PrimTS runs on "
-                    f"SM{sorted(PRIMSTS_RECIPES)}."
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported PrimTS and dense FP8 "
+                    f"recipes on this device: {sorted(recipes)}; they run on "
+                    f"SM{sorted(PRIMSTS_RECIPES.keys() | DENSE_FP8_RECIPES.keys())}."
                 )
         elif self.backend == "CUTEDSL":
             if recipe not in CUTEDSL_RECIPES:

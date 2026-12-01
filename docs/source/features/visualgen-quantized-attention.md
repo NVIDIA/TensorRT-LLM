@@ -34,6 +34,7 @@ A recipe names its algorithm and the Q/K and V formats; the fields column lists 
 | `TRTLLM` | `fp8` | `fp8` | `(q_block_size, k_block_size)`: `(1, 1)`, `(1, 4)`, `(1, 16)` | SageAttention (FP8 QK) for Blackwell (`algorithm: sage_attention`) |
 | `TRTLLM` | `bf16` | `fp8` | — | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | — | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `fp8` | `fp8` | — | trtllm-gen dense FP8 for Rubin (SM107), no environment variable needed |
 | `TRTLLM` | `bf16` | `fp8` | `repair_budget`: `[0, 1)` | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | `repair_budget`: `[0, 1)` | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `CUDNN` | `fp8` | `fp8` | — | cuDNN FP8 |
@@ -47,7 +48,7 @@ A recipe names its algorithm and the Q/K and V formats; the fields column lists 
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
 
-A dash marks a recipe that takes nothing beyond `algorithm`, `qk_dtype` and `v_dtype`. On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularities as part of the recipe, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
+A dash marks a recipe that takes nothing beyond `algorithm`, `qk_dtype` and `v_dtype`. On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. On SM107, the per-tensor FP8 recipe's self-attention runs on the trtllm-gen dense FP8 kernels instead, with no FMHA library to enable. Those kernels serve self-attention only and return no LSE, so the cross-attention layers and context-parallel (Attention2D, Ring) layers run the same recipe on the `CUDNN` backend, and cross-attention calls that pass a key padding mask run unquantized on `VANILLA`. Sparse attention (for example SkipSoftmax) is not supported with this recipe on SM107. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularities as part of the recipe, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
 ### Choosing and Tuning a Recipe
 
@@ -219,7 +220,7 @@ Omit `quant_attention_config` to use the same backend for unquantized FP16 or BF
 
 **Requirements and behavior.**
 
-- Quantized cuDNN attention requires an SM100 or SM103 Blackwell GPU.
+- Quantized cuDNN attention requires an SM100, SM103 or SM107 GPU.
 - The cuDNN backend requires cuDNN 9.1 or later. MXFP8 additionally requires cuDNN 9.21 or later.
 - Quantized attention supports head dimensions of 32, 64, 96, and 128.
 - Self-attention, cross-attention, MHA, GQA, MQA, full attention, and causal attention are supported. Key padding masks are not supported.

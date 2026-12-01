@@ -84,7 +84,7 @@ Modeling V2 draws a clear line through the stack.
 
 <div align="center">
 <figure>
-  <img src="../media/tech_blog34_architecture.svg" width="900">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog34_architecture.svg" width="900">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 1: The Modeling V2 architecture. Modeling code sits above the line. In Modeling V2, each ModelCore has its own attention, MoE and linear modules and shares none of them with another ModelCore. Modeling V1 models, in contrast, share these modules. Below the line, every model uses the same TensorRT LLM runtime through the <code>DecoderModel</code> / <code>DecoderModelForCausalLM</code> interface.</em></sub></p>
@@ -281,7 +281,7 @@ Figure 2 shows the result on GB300. At about 185 tok/s/user, throughput per GPU 
 
 <div align="center">
 <figure>
-  <img src="../media/tech_blog34_k31_pareto.svg" width="900">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog34_k31_pareto.svg" width="900">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 2: Kimi K3.1 Pro on GB300 with disaggregated serving. The Day 0 line runs K3.1 on the Modeling V1 Kimi K3 implementation with the K3 drafter. The Modeling V2 line runs the K3.1 ModelCores with the DFlash2 drafter. Each marker is one measured configuration, labeled by concurrency.</em></sub></p>
@@ -294,7 +294,7 @@ Figure 3 shows how fast the Pareto frontier moved on VR200. In one week, from 10
 
 <div align="center">
 <figure>
-  <img src="../media/tech_blog34_m31_pareto.svg" width="900">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog34_m31_pareto.svg" width="900">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 3: MiniMax M3.1 NVFP4 on VR200. The 10/23 line is an estimate of the day-0 performance. The 10/30 line adds the Rubin megakernels, with aggregated serving at the high-throughput points. The 11/10 line uses disaggregated serving with DEP, TP2, TP4 and TP8 generation servers.</em></sub></p>
@@ -327,7 +327,7 @@ Figure 4 compares the Modeling V2 ModelCores with the Modeling V1 implementation
 
 <div align="center">
 <figure>
-  <img src="../media/tech_blog34_glm53_pareto.svg" width="900">
+  <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog34_glm53_pareto.svg" width="900">
 </figure>
 </div>
 <p align="center"><sub><em>Figure 4: GLM-5.3-Flash NVFP4 on four GB300 GPUs with TP4 and MTP (three draft tokens). The Modeling V1 line is the built-in implementation before the standalone engine work began; the Modeling V2 line runs the NVFP4 TP4 ModelCore. Each line is the Pareto frontier of the layouts measured for it, labeled by layout and concurrency.</em></sub></p>
