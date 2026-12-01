@@ -1984,8 +1984,8 @@ class TestKVCacheFailuresCtx:
             mgr.probe_context_reuse.assert_not_called()
             mgr.note_context_fork.assert_not_called()
 
-    def test_paired_context_logits_short_circuits_probes_and_fork_hint(self) -> None:
-        """A context-logits request caps reuse to 0 before probing either pool,
+    def test_paired_prompt_logprobs_short_circuits_probes_and_fork_hint(self) -> None:
+        """A prompt-logprobs request caps reuse to 0 before probing either pool,
         avoiding redundant radix probes and branch-snapshot fork hints."""
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_joint_kv_cache_reuse=True)
         draft_mgr = make_kv_cache_manager(tokens_per_block=64)
@@ -1995,6 +1995,7 @@ class TestKVCacheFailuresCtx:
         req.context_chunk_size = 600
         req.is_dummy = False
         req.py_return_context_logits = True
+        req.py_prompt_logprobs = 0
 
         sched = make_scheduler(mgr, max_num_tokens=2000, draft_kv_cache_manager=draft_mgr)
         out = sched.schedule_request([req], set())
@@ -5645,29 +5646,31 @@ class TestPrefixAwareSkip:
         assert ids(out.context_requests) in ([1], [])
 
     def test_zero_claim_limit_request_is_neither_deferred_nor_a_prefix_contributor(self):
-        """A request whose reuse claim is capped to 0 (e.g. context logits) cannot
+        """A request whose reuse claim is capped to 0 (e.g. prompt logprobs) cannot
         benefit from waiting for a duplicate prefix, and recomputes from token 0
         so its first uncached block may sit chunks ahead under warm caches. It is
         therefore excluded from both prefix-skip deferral and contributor tracking."""
         mgr = self._keyed_manager({0: b"blockA", 1: b"blockA", 2: b"blockA"})
         sched = make_scheduler(mgr, max_num_tokens=10000)
 
-        # Case 1: normal req0 contributes blockA; context-logits req1 is not deferred
+        # Case 1: normal req0 contributes blockA; prompt-logprobs req1 is not deferred
         # and is not probed (only req0 and normal req2 would probe).
         req0 = make_ctx_request(0, 500)
         req1 = make_ctx_request(1, 500)
         req1.py_return_context_logits = True
+        req1.py_prompt_logprobs = 0
         req2 = make_ctx_request(2, 500)
         out = sched.schedule_request([req0, req1, req2], set())
         assert ids(out.context_requests) == [0, 1]
         assert all(c.args[0] is not req1 for c in mgr.probe_first_new_block_key.call_args_list)
 
-        # Case 2: context-logits req1 ahead of a lone normal req2 does not register
+        # Case 2: prompt-logprobs req1 ahead of a lone normal req2 does not register
         # blockA or defer req2, and issues no probes.
         mgr2 = self._keyed_manager({1: b"blockA", 2: b"blockA"})
         sched2 = make_scheduler(mgr2, max_num_tokens=10000)
         req1b = make_ctx_request(1, 500)
         req1b.py_return_context_logits = True
+        req1b.py_prompt_logprobs = 0
         req2b = make_ctx_request(2, 500)
         out2 = sched2.schedule_request([req1b, req2b], set())
         assert ids(out2.context_requests) == [1, 2]
@@ -5679,17 +5682,20 @@ class TestPrefixAwareSkip:
         sched3 = make_scheduler(mgr3, max_num_tokens=10000)
         inflight_cl = make_ctx_request(5, 100, is_first_context_chunk=False)
         inflight_cl.py_return_context_logits = True
+        inflight_cl.py_prompt_logprobs = 0
         req2c = make_ctx_request(2, 500)
         out3 = sched3.schedule_request([req2c, inflight_cl], {5})
         assert ids(out3.context_requests) == [2]
         mgr3.probe_first_new_block_key.assert_not_called()
 
-        # Case 4: only context-logits requests -> none can be deferred, no probes issued.
+        # Case 4: only prompt-logprobs requests -> none can be deferred, no probes issued.
         mgr4 = self._keyed_manager({0: b"blockA", 1: b"blockA"})
         sched4 = make_scheduler(mgr4, max_num_tokens=10000)
         cl0, cl1 = make_ctx_request(0, 500), make_ctx_request(1, 500)
         cl0.py_return_context_logits = True
+        cl0.py_prompt_logprobs = 0
         cl1.py_return_context_logits = True
+        cl1.py_prompt_logprobs = 0
         out4 = sched4.schedule_request([cl0, cl1], set())
         assert ids(out4.context_requests) == [0, 1]
         mgr4.probe_first_new_block_key.assert_not_called()
@@ -6068,15 +6074,25 @@ class TestLongContextDemotionExact:
         assert mgr.probe_context_reuse.call_count == 2
 
     def test_probe_respects_context_reuse_claim_limit(self):
-        """A context-logits request over a cached prefix cannot claim reuse, so
-        exact demotion keeps its uncached estimate at the full prompt length."""
+        """A prompt-logprobs request over a cached prefix cannot claim reuse, so
+        exact demotion keeps its uncached estimate at the full prompt length
+        and classifies it as long before preparation."""
         sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 10_000})
         normal_short = self._req(0, 200, 200)
         cl_over_cached = self._req(1, 10_000, 10_000)
         cl_over_cached.py_return_context_logits = True
+        cl_over_cached.py_prompt_logprobs = 0
+        # Verify exact demotion classifies cl_over_cached as long on the probe
+        # itself (before prepare_context / held-cache deferral could repair it).
+        assert sched._is_long_context(cl_over_cached) is True
+        assert cl_over_cached.py_uncached_prefill_tokens == 10_000
         out = sched.schedule_request([cl_over_cached, normal_short], set())
         assert ids(out.context_requests) == [0, 1]
         assert cl_over_cached.py_uncached_prefill_tokens == 10_000
+        # Because it was already demoted at probe time, it was prepared once
+        # without an extra speculative prepare + free_resources deferral cycle.
+        assert mgr.prepare_context.call_count == 2
+        mgr.free_resources.assert_not_called()
 
     def test_held_cache_is_judged_by_its_exact_remainder(self):
         """A continuing turn whose prefix was evicted: the router estimates 256,

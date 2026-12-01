@@ -1132,7 +1132,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # would pay a create/suspend cycle. Chunk continuations are probed
                 # too -- they cannot be deferred, but they do contribute a block, so
                 # they register once scheduled. Requests whose reuse claim is capped
-                # to 0 (e.g. context logits) recompute from token 0, so
+                # to 0 (e.g. prompt logprobs) recompute from token 0, so
                 # probe_first_new_block_key's uncached block may sit chunks ahead
                 # and must not be probed or registered as a contributor.
                 first_new_block = None
@@ -1492,7 +1492,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         Only first-chunk context requests whose reuse claim is not capped to 0:
         a request already mid-prefill cannot be skipped, a request that cannot
-        claim any prefix reuse (such as one computing context logits or a full
+        claim any prefix reuse (such as one computing prompt logprobs or a full
         re-prefill tail) cannot benefit from waiting for another request to
         commit a block, and an encoder request contributes to the cross pool,
         which the skip deliberately leaves alone.
