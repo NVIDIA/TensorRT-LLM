@@ -966,6 +966,14 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
+    # Read-only property exposed by the native base class.
+    if TYPE_CHECKING:
+
+        @property
+        def kv_cache_retention_config(
+                self) -> "tllm_executor.KvCacheRetentionConfig | None":
+            ...
+
     def __init__(
             self,
             *args,
@@ -1231,7 +1239,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         beam_width_array asks for. The two counters are equal wherever the C++
         side reads the width -- the micro-batch scheduler runs before the
         sampler advances ``py_decoding_iter`` -- so the clamping formula still
-        agrees with llmRequest.cpp; test_vbws_cpp_formula_matches_past_array_end
+        agrees with llmRequest.cpp; test_vbws_beam_width_by_iter_follows_array
         pins that with the counters held in sync.
 
         The C++ implementation used to clamp with the global
