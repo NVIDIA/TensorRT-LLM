@@ -332,6 +332,8 @@ l0_b200:
   - unittest/_torch/speculative/test_watermark_spec.py
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_dspark_slot_reset_no_sync.py
+  # SM100 numerics of the DSpark attention kernel; B300 runs the file on its SM103 path.
+  - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py::test_fused_dsv4_dspark_attention_matches_reference[64-5-128]
   - unittest/_torch/speculative/test_dspark_cute_dsl_rmsnorm_rope.py
   # Fused strict acceptance and DFlash paged-latent drafter bookkeeping vs
   # their eager paths.
