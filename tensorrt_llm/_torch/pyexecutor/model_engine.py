@@ -324,6 +324,9 @@ class ModelEngine:
         )
         from .scheduler.gen_preemption import headroom_for_args
 
+        assert self.model is not None
+        model_config = self.model.model_config
+        assert hasattr(model_config, "pretrained_config")
         self.enable_overlap_headroom = should_enable_overlap_headroom(
             self.mapping,
             self.llm_args.disable_overlap_scheduler,
@@ -331,7 +334,7 @@ class ModelEngine:
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
             ),
-            is_hybrid=declares_recurrent_state(self.model.model_config.pretrained_config),
+            is_hybrid=declares_recurrent_state(model_config.pretrained_config),
         )
         self.gen_preemption_headroom = headroom_for_args(self.batch_size, self.llm_args)
         self.max_num_seq_slots = compute_max_num_sequences(
@@ -342,17 +345,19 @@ class ModelEngine:
             gen_preemption_headroom=self.gen_preemption_headroom,
         )
         # The final entry is the zero delta for padding and text-only requests.
+        cache_name = "mrope_position_deltas_cache"
         for owner in (self.model, getattr(self.model, "draft_model", None)):
+            if owner is None:
+                continue
             workspace = getattr(owner, "mrope_rotary_cos_sin_workspace", None)
             if workspace is None:
-                workspace = getattr(owner, "mrope_position_deltas_cache", None)
+                workspace = getattr(owner, cache_name, None)
             if isinstance(workspace, torch.Tensor):
                 # A supplied model may have registered the cache as a buffer.
-                if "mrope_position_deltas_cache" in getattr(owner, "_buffers", {}):
-                    del owner.mrope_position_deltas_cache
-                owner.mrope_position_deltas_cache = workspace.new_zeros(
-                    self.max_num_seq_slots + 1, dtype=torch.int32
-                )
+                if cache_name in getattr(owner, "_buffers", {}):
+                    delattr(owner, cache_name)
+                cache = workspace.new_zeros(self.max_num_seq_slots + 1, dtype=torch.int32)
+                setattr(owner, cache_name, cache)
 
     def _init_from_model(self) -> None:
         """Copy the loaded model's facts onto the engine, rewriting the requested

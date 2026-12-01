@@ -526,11 +526,13 @@ def test_qwen3vl_breakable_inputs_text_clears_stale_visual_features(num_levels):
 
 def _cpu_mrope_model(monkeypatch, owner, *, disable_fuse_rope=False):
     from transformers import Qwen2_5_VLConfig
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 
     if owner is modeling_qwen2vl.Qwen2VLModelBase:
         hf = Qwen2_5_VLConfig(architectures=["Qwen2_5_VLForConditionalGeneration"])
     else:
         hf = Qwen3VLConfig.from_dict(copy.deepcopy(QWEN3_VL_8B_CONFIG))
+        assert isinstance(hf.vision_config, Qwen3VLVisionConfig)
         hf.vision_config.deepstack_visual_indexes = []
     hf._attn_implementation = "eager"
     config = ModelConfig(pretrained_config=hf, max_num_tokens=8)
