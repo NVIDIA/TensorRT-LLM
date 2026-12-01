@@ -17,15 +17,17 @@
 They read repository files only.
 """
 
+from pathlib import Path
+from types import ModuleType
+
 import pytest
 
 pytestmark = pytest.mark.cpu_only
 
 
-def _stage_kv_generator():
+def _stage_kv_generator() -> ModuleType:
     """scripts/trtllm_gen_fmha_stage_kv/gen_stage_kv_cubins.py as a module (stdlib imports only at module level)."""
     import importlib.util
-    from pathlib import Path
 
     path = (
         Path(__file__).resolve().parents[3]
@@ -40,7 +42,7 @@ def _stage_kv_generator():
     return module
 
 
-def test_stage_kv_cubins_match_the_kernel_inputs_they_were_built_against():
+def test_stage_kv_cubins_match_the_kernel_inputs_they_were_built_against() -> None:
     """The kernel inputs hash recorded in every header block matches the current inputs.
 
     The stage-KV cubins are compiled against the trtllm-gen kernel headers and launched with parameters the
@@ -66,7 +68,9 @@ def test_stage_kv_cubins_match_the_kernel_inputs_they_were_built_against():
 
 
 @pytest.mark.parametrize("touched", ["KernelTraits.h", "FmhaOptions.h", "trtllm/dev/Utils.h"])
-def test_stage_kv_kernel_inputs_hash_covers_the_parameter_setup(tmp_path, touched):
+def test_stage_kv_kernel_inputs_hash_covers_the_parameter_setup(
+    tmp_path: Path, touched: str
+) -> None:
     """Editing KernelTraits.h, FmhaOptions.h or a device header changes the recorded hash (not only KernelParams)."""
     import shutil
 
@@ -86,8 +90,8 @@ def test_stage_kv_kernel_inputs_hash_covers_the_parameter_setup(tmp_path, touche
 
 
 def test_stage_kv_regeneration_keeps_other_page_sizes_and_drops_stale_archives(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A regeneration replaces only its own header blocks and drops the archives no entry references.
 
     A regeneration for one page size replaces only that configuration's header blocks of its SM, and deletes
@@ -100,7 +104,7 @@ def test_stage_kv_regeneration_keeps_other_page_sizes_and_drops_stale_archives(
     monkeypatch.setattr(gen, "META_HEADER", cubin / "kernelMetaInfoStageKv.h")
     monkeypatch.setattr(gen, "kernel_inputs_sha256", lambda: "0" * 64)
 
-    def kernel(sm, page, sched):
+    def kernel(sm: int, page: int, sched: str) -> tuple[str, str, str]:
         stem = (
             f"FmhaSm{sm}aKernel_QkvE4m3OBfloat16H256PagedKvCausalP{page}{sched}ContextStageKv256E4"
         )
