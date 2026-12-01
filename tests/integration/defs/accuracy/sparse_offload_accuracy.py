@@ -4,6 +4,7 @@
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # One complete short-split document per LongBench v2 domain. Selection uses prompt
@@ -145,6 +146,26 @@ def expected_gated_schedule(output_lengths: list[int]) -> list[int]:
         batch_sizes.extend([len(decode_steps) - completed] * (step - previous_step))
         previous_step = step
     return batch_sizes
+
+
+def wait_for_generation_stats(
+    read_stats: Callable[[float], list[dict]], *, expected_requests: int
+) -> list[dict]:
+    """Collect a whole wave's stats by passing a monotonic deadline to each read."""
+    deadline = time.monotonic() + 10
+    stats = []
+    completed = 0
+    while completed < expected_requests and time.monotonic() < deadline:
+        batch = read_stats(deadline)
+        stats.extend(batch)
+        completed += sum(stat.get("numCompletedRequests", 0) for stat in batch)
+        remaining = deadline - time.monotonic()
+        if completed < expected_requests and remaining > 0:
+            time.sleep(min(0.1, remaining))
+    assert completed == expected_requests, (
+        f"Generation stats cover {completed}/{expected_requests} requests"
+    )
+    return stats
 
 
 def assert_concurrent_decode(

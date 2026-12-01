@@ -64,7 +64,8 @@ from .sparse_offload_accuracy import (LONGBENCH_CASES, assert_concurrent_decode,
                                       assert_host_fetches, assert_token_parity,
                                       expected_gated_schedule,
                                       make_boundary_prompts, read_fetch_events,
-                                      wait_for_fetch_events)
+                                      wait_for_fetch_events,
+                                      wait_for_generation_stats)
 
 
 class Result(GenerationResultBase):
@@ -111,7 +112,10 @@ def pick_distinct_free_ports(count: int) -> List[int]:
             sock.close()
 
 
-def _get_disagg_generation_stats(serve_url: str) -> list[dict[str, Any]]:
+def _get_disagg_generation_stats(
+        serve_url: str,
+        *,
+        deadline: float | None = None) -> list[dict[str, Any]]:
     """Read the generation workers' iteration stats.
 
     The disaggregated server does not proxy ``/metrics``, so the workers are
@@ -124,9 +128,20 @@ def _get_disagg_generation_stats(serve_url: str) -> list[dict[str, Any]]:
     generation workers so the engine's stats buffer does not silently drop the
     earlier part of a long run. When the server metrics collector is enabled,
     ``iter_stats_max_iterations: -1`` must also be set for its snapshot buffer.
+    A monotonic ``deadline`` caps the timeout of each HTTP read.
     """
-    info = requests.get(f"{serve_url}/cluster_info", timeout=10)
-    info.raise_for_status()
+
+    def get(url: str, timeout: float) -> requests.Response:
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError(
+                    "Deadline expired while reading generation stats")
+        response = requests.get(url, timeout=timeout)
+        response.raise_for_status()
+        return response
+
+    info = get(f"{serve_url}/cluster_info", timeout=10)
     workers = info.json().get("current_workers", {})
     gen_workers = workers.get("generation_servers", [])
     assert gen_workers, f"No generation workers registered: {workers}"
@@ -135,9 +150,8 @@ def _get_disagg_generation_stats(serve_url: str) -> list[dict[str, Any]]:
     for worker in gen_workers:
         # /metrics drains the buffer. Read it before a workload to discard
         # startup statistics, then after the workload to collect its iterations.
-        response = requests.get(
-            f"http://{worker['host']}:{worker['port']}/metrics", timeout=60)
-        response.raise_for_status()
+        response = get(f"http://{worker['host']}:{worker['port']}/metrics",
+                       timeout=60)
         stats.extend(response.json())
     return stats
 
@@ -1080,7 +1094,11 @@ def _test_sparse_offload_long_context(
                             f"Native offload evidence: {len(group)} requests, {world_size} ranks, "
                             f"minimum batch-counter miss delta={min(e['misses'] for e in current)}"
                         )
-                stats = _get_disagg_generation_stats(llm.serve_url)
+                # Final responses can arrive before their iteration stats.
+                stats = wait_for_generation_stats(
+                    lambda deadline: _get_disagg_generation_stats(
+                        llm.serve_url, deadline=deadline),
+                    expected_requests=len(indices))
                 if concurrent:
                     trace = assert_concurrent_decode(
                         stats,

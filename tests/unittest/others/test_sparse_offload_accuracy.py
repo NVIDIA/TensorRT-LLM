@@ -22,6 +22,7 @@ assert_host_fetches = _HELPERS["assert_host_fetches"]
 assert_concurrent_decode = _HELPERS["assert_concurrent_decode"]
 expected_gated_schedule = _HELPERS["expected_gated_schedule"]
 make_boundary_prompts = _HELPERS["make_boundary_prompts"]
+wait_for_generation_stats = _HELPERS["wait_for_generation_stats"]
 DecodeBatchGate = _HELPERS["DecodeBatchGate"]
 
 
@@ -133,6 +134,39 @@ def test_concurrency_gate_requires_the_full_decode_schedule(
     stats.insert(12, {"inflightBatchingStats": {"numGenRequests": 1}})
     with pytest.raises(AssertionError, match="Expected decode batch sizes"):
         assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+
+@pytest.mark.parametrize("output_lengths", [[256, 256], [256, 512]], ids=["equal", "mixed"])
+def test_generation_stats_include_late_final_decode_step(
+    monkeypatch: pytest.MonkeyPatch, output_lengths: list[int]
+) -> None:
+    expected = expected_gated_schedule(output_lengths)
+    steps = [
+        {
+            "inflightBatchingStats": {"numGenRequests": count},
+            "numCompletedRequests": output_lengths.count(generated),
+        }
+        for generated, count in enumerate(expected, start=2)
+    ]
+    batches = iter([steps[:-1], [], steps[-1:]])
+    monkeypatch.setattr(_HELPERS["time"], "sleep", lambda _: None)
+
+    stats = wait_for_generation_stats(lambda deadline: next(batches), expected_requests=2)
+
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+
+def test_generation_stats_reject_incomplete_wave(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def read_stats(deadline: float) -> list[dict]:
+        nonlocal now
+        now = deadline
+        return [{"numCompletedRequests": 1}]
+
+    monkeypatch.setattr(_HELPERS["time"], "monotonic", lambda: now)
+    with pytest.raises(AssertionError, match="Generation stats cover 1/2 requests"):
+        wait_for_generation_stats(read_stats, expected_requests=2)
 
 
 def test_decode_gate_waits_orders_and_allows_retirement() -> None:
