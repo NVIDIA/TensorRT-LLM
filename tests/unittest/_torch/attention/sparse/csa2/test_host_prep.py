@@ -1,0 +1,690 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for native CSA2 host preparation bindings and Python wrappers."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import host_prep
+
+pytestmark = pytest.mark.cpu_only
+
+BAD_PAGE = -1
+I64_MIN = np.iinfo(np.int64).min
+I64_MAX = np.iinfo(np.int64).max
+
+
+def _require_native():
+    assert host_prep.available(), "tensorrt_llm.bindings.internal.csa2_host_prep must be built"
+    assert host_prep.ctx_prep_available()
+    from tensorrt_llm.bindings.internal import csa2_host_prep
+
+    return csa2_host_prep
+
+
+def _ref_page_check(
+    starts,
+    lengths,
+    floors,
+    allocated,
+    owner_starts,
+    owner_ends,
+    ratios,
+    group_pools,
+    group_of,
+    batch_rows,
+    host,
+    page_count,
+    block,
+    bad,
+) -> bool:
+    starts = np.asarray(starts, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
+    floors = np.asarray(floors, dtype=np.int64)
+    allocated = np.asarray(allocated, dtype=np.int64)
+    owner_starts = np.asarray(owner_starts, dtype=np.int64)
+    owner_ends = np.asarray(owner_ends, dtype=np.int64)
+    batch_rows = np.asarray(batch_rows, dtype=np.int64)
+    if np.any(lengths < 0):
+        return False
+    clipped = np.minimum(lengths, np.maximum(0, allocated - starts))
+    active = clipped > 0
+    begin = starts // block
+    end = (starts + clipped - 1) // block + 1
+    if np.any(active & ((starts < np.maximum(0, floors)) | (end > page_count))):
+        return False
+    groups = [(begin, np.where(active, end - begin, 0))]
+    has_ratio_two = False
+    for ratio in ratios:
+        ratio_i = int(ratio)
+        has_ratio_two = has_ratio_two or ratio_i == 2
+        page_size = block // ratio_i
+        g_starts = owner_starts // ratio_i
+        g_ends = np.minimum(owner_ends // ratio_i, -(-allocated // ratio_i))
+        g_first = g_starts // page_size
+        g_counts = np.where(g_ends > g_starts, (g_ends - 1) // page_size + 1 - g_first, 0)
+        groups.append((g_first, g_counts))
+    if has_ratio_two:
+        s_first = (owner_starts - owner_starts % 2) // block
+        s_last = np.minimum((np.minimum(owner_ends, allocated) - 1) // block + 1, page_count)
+        s_counts = np.where(owner_ends > owner_starts, np.maximum(s_last - s_first, 0), 0)
+        groups.append((s_first, s_counts))
+
+    limit = min(page_count, host.shape[3])
+    for pool, g_idx in zip(group_pools, group_of):
+        g_begin, g_counts = groups[int(g_idx)]
+        for r in range(starts.size):
+            for c in range(int(g_begin[r]), int(g_begin[r] + g_counts[r])):
+                if c >= limit or host[int(pool), int(batch_rows[r]), 0, c] == bad:
+                    return False
+    return True
+
+
+def test_page_check_parity_and_boundaries() -> None:
+    _require_native()
+    block = 128
+    page_count = 16
+    host = np.arange(4 * 6 * 1 * page_count, dtype=np.int32).reshape(4, 6, 1, page_count)
+    ratios = np.array([2, 4], dtype=np.int64)
+    # Groups: 0=SWA, 1=ratio-2 GLOBAL, 2=ratio-4 GLOBAL, 3=ratio-2 compressor state.
+    group_pools = np.array([0, 1, 2, 3], dtype=np.int64)
+    group_of = np.array([0, 1, 2, 3], dtype=np.int64)
+    batch_rows = [4, 1, 5]
+    starts = [10, 128, 300]
+    lengths = [200, 64, 0]
+    floors = [0, 64, 0]
+    allocated = [512, 384, 512]
+    owner_starts = [0, 64, 100]
+    owner_ends = [256, 320, 100]
+
+    args = (
+        starts,
+        lengths,
+        floors,
+        allocated,
+        owner_starts,
+        owner_ends,
+        ratios,
+        group_pools,
+        group_of,
+        batch_rows,
+        host,
+        page_count,
+        block,
+        BAD_PAGE,
+    )
+    assert host_prep.page_check(*args) == int(_ref_page_check(*args)) == 1
+
+    # Unmapping one page in each group must flip result to 0.
+    for pool, row, col in [(0, 4, 1), (1, 1, 1), (2, 4, 0), (3, 1, 2)]:
+        mutated = host.copy()
+        mutated[pool, row, 0, col] = BAD_PAGE
+        mut_args = (*args[:10], mutated, *args[11:])
+        assert host_prep.page_check(*mut_args) == int(_ref_page_check(*mut_args)) == 0
+
+    # Empty batch succeeds; invalid layouts/shapes/overflows decline cleanly to 0.
+    empty = np.empty(0, dtype=np.int64)
+    assert (
+        host_prep.page_check(
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            ratios,
+            group_pools,
+            group_of,
+            empty,
+            host,
+            page_count,
+            block,
+            BAD_PAGE,
+        )
+        == 1
+    )
+    zero_beams = np.empty((4, 6, 0, page_count), dtype=np.int32)
+    assert host_prep.page_check(*args[:10], zero_beams, *args[11:]) == 0
+    assert host_prep.page_check(*args[:10], host[::-1], *args[11:]) == 0
+    assert (
+        host_prep.page_check(
+            [I64_MIN],
+            [1],
+            [0],
+            [I64_MAX],
+            [0],
+            [1],
+            ratios,
+            group_pools,
+            group_of,
+            [0],
+            host,
+            page_count,
+            block,
+            BAD_PAGE,
+        )
+        == 0
+    )
+
+
+def test_mirror_uploads_parity_and_boundaries() -> None:
+    _require_native()
+    rng = np.random.default_rng(7)
+    host = rng.integers(0, 1000, size=(3, 8, 1, 12), dtype=np.int32)
+    pools = np.array([2, 0], dtype=np.int64)
+    # Row 5 appears non-stale at idx 0, then stale twice at idx 2 and 4 -> idx 2 must win.
+    rows = np.array([5, 1, 5, 3, 5, 1], dtype=np.int64)
+    epochs = np.array([10, 20, 30, 40, 50, 60], dtype=np.int64)
+    versions = np.array([1, 2, 3, 4, 5, 6], dtype=np.int64)
+    live = np.array([4, 3, 7, 2, 9, 5], dtype=np.int64)
+    stale = np.array([False, True, True, False, True, False], dtype=bool)
+    owner = SimpleNamespace()
+    # Shrink initial scratch data buffer to exercise the (-2, needed_words) retry path.
+    host_prep.scratch(owner).data = np.empty(4, dtype=np.int32)
+
+    result = host_prep.mirror_uploads(owner, rows, epochs, versions, live, stale, 8, pools, host)
+    assert result is not None
+    upload_rows, data, meta, records = result
+    assert np.array_equal(upload_rows, np.array([1, 0, 1, -1, 1, 0], dtype=np.int64))
+    assert records is not None
+    assert np.array_equal(records[0], np.array([1, 5], dtype=np.int64))
+    assert np.array_equal(records[1], np.array([20, 30], dtype=np.int64))
+    assert np.array_equal(records[2], np.array([2, 3], dtype=np.int64))
+    assert np.array_equal(records[3], np.array([3, 7], dtype=np.int64))
+    assert np.array_equal(meta, np.array([[1, 3, 0], [5, 7, 6]], dtype=np.int32))
+    expected_data = np.concatenate(
+        [host[2, 1, 0, :3], host[0, 1, 0, :3], host[2, 5, 0, :7], host[0, 5, 0, :7]]
+    )
+    assert np.array_equal(data, expected_data)
+
+    # Zero stale rows fast path and large mirror_size (binary-search path, no O(mirror_size) alloc).
+    no_stale = np.zeros_like(stale)
+    res_none = host_prep.mirror_uploads(
+        owner, rows, epochs, versions, live, no_stale, 8, pools, host
+    )
+    assert res_none is not None and res_none[1] is None
+    assert np.array_equal(res_none[0], np.full(rows.size, -1, dtype=np.int64))
+
+    sparse_host = np.arange(4100 * 2, dtype=np.int32).reshape(1, 4100, 1, 2)
+    sparse_rows = np.array([4099, 5, 4099], dtype=np.int64)
+    sparse_stale = np.array([False, True, True], dtype=bool)
+    res_sparse = host_prep.mirror_uploads(
+        owner,
+        sparse_rows,
+        np.array([1, 2, 3], dtype=np.int64),
+        np.array([1, 2, 3], dtype=np.int64),
+        np.array([2, 2, 2], dtype=np.int64),
+        sparse_stale,
+        1 << 40,
+        np.array([0], dtype=np.int64),
+        sparse_host,
+    )
+    assert res_sparse is not None
+    assert np.array_equal(res_sparse[0], np.array([1, 0, 1], dtype=np.int64))
+    assert np.array_equal(
+        res_sparse[1], np.concatenate([sparse_host[0, 5, 0, :2], sparse_host[0, 4099, 0, :2]])
+    )
+
+    # Boundary & fail-closed checks: empty batch, negative mirror_size, zero beams, non-contiguous.
+    empty_i64 = np.empty(0, dtype=np.int64)
+    empty_bool = np.empty(0, dtype=bool)
+    res_empty = host_prep.mirror_uploads(
+        owner, empty_i64, empty_i64, empty_i64, empty_i64, empty_bool, 0, pools, host
+    )
+    assert res_empty is not None and res_empty[0].size == 0 and res_empty[1:] == (None, None, None)
+    assert (
+        host_prep.mirror_uploads(
+            owner, empty_i64, empty_i64, empty_i64, empty_i64, empty_bool, -1, pools, host
+        )
+        is None
+    )
+    zero_beams = np.empty((3, 8, 0, 12), dtype=np.int32)
+    assert (
+        host_prep.mirror_uploads(owner, rows, epochs, versions, live, stale, 8, pools, zero_beams)
+        is None
+    )
+    assert (
+        host_prep.mirror_uploads(owner, rows[::-1], epochs, versions, live, stale, 8, pools, host)
+        is None
+    )
+
+
+def test_row_changes_tasks_parity_and_boundaries() -> None:
+    _require_native()
+    owner = SimpleNamespace()
+    records = SimpleNamespace(
+        epoch=np.array([1, 2, 3, 4, 5], dtype=np.int64),
+        version=np.array([10, 20, 30, 40, 50], dtype=np.int64),
+        live=np.array([4, 6, 8, 5, 0], dtype=np.int64),
+    )
+    # count=3: row 0 unchanged, row 1 version changed, row 2 live shrunk, row 3 cleared, row 4 idle.
+    epochs = np.array([1, 2, 3], dtype=np.int64)
+    versions = np.array([10, 21, 30], dtype=np.int64)
+    live = np.array([4, 9, 3], dtype=np.int64)
+    mirror_rows = np.array([11, 12, 13], dtype=np.int64)
+    upload_rows = np.array([-1, 0, -1], dtype=np.int64)
+
+    tasks = host_prep.row_changes_tasks(
+        owner, "k", records, 3, epochs, versions, live, mirror_rows, upload_rows
+    )
+    expected = np.array(
+        [
+            [1, 12, 9, 9, 0],
+            [2, 13, 8, 3, -1],
+            [3, 0, 5, 0, -1],
+        ],
+        dtype=np.int32,
+    )
+    assert tasks is not None and np.array_equal(tasks, expected)
+
+    # Empty batch with live tail rows must decline atomically (matches NumPy IndexError path).
+    empty = np.empty(0, dtype=np.int64)
+    assert (
+        host_prep.row_changes_tasks(owner, "k", records, 0, empty, empty, empty, empty, empty)
+        is None
+    )
+    # Value overflowing int32 must decline.
+    big_live = np.array([4, 1 << 40, 3], dtype=np.int64)
+    assert (
+        host_prep.row_changes_tasks(
+            owner, "k", records, 3, epochs, versions, big_live, mirror_rows, upload_rows
+        )
+        is None
+    )
+
+
+def test_pack_launch_parity_and_bounds() -> None:
+    native = _require_native()
+    header = np.arange(16, dtype=np.int64) + 100
+    tables = np.arange(3 * 4, dtype=np.int64).reshape(3, 4)
+    order = np.array([2, 0, 1], dtype=np.int64)
+    lanes = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    tasks = np.array([[1, 2, 3, 4, 5]], dtype=np.int32)
+    uploads = np.array([[7, 2, 0]], dtype=np.int32)
+    data = np.array([42, 43], dtype=np.int32)
+
+    tables_at = header.size * 2
+    lanes_at = tables_at + tables.size * 2
+    tasks_at = lanes_at + lanes.size
+    uploads_at = tasks_at + tasks.size
+    data_at = uploads_at + uploads.size
+    words = data_at + data.size
+
+    out = np.full(words, -99, dtype=np.int32)
+    ok = native.pack_launch(
+        out,
+        header,
+        tables,
+        order,
+        lanes,
+        tasks,
+        uploads,
+        data,
+        tables_at,
+        lanes_at,
+        tasks_at,
+        uploads_at,
+        data_at,
+        words,
+    )
+    assert ok == 1
+    expected = np.concatenate(
+        [
+            header.view(np.int32),
+            tables[order].reshape(-1).view(np.int32),
+            lanes.reshape(-1),
+            tasks.reshape(-1),
+            uploads.reshape(-1),
+            data,
+        ]
+    )
+    assert np.array_equal(out, expected)
+
+    # Bounds and atomicity checks: bad order, truncated words, uploads/data mismatch.
+    sentinel = np.full(words, 777, dtype=np.int32)
+    bad_order = np.array([0, 3, 1], dtype=np.int64)
+    assert (
+        native.pack_launch(
+            sentinel,
+            header,
+            tables,
+            bad_order,
+            lanes,
+            tasks,
+            uploads,
+            data,
+            tables_at,
+            lanes_at,
+            tasks_at,
+            uploads_at,
+            data_at,
+            words,
+        )
+        == 0
+    )
+    assert np.all(sentinel == 777)
+    assert (
+        native.pack_launch(
+            sentinel,
+            header,
+            tables,
+            order,
+            lanes,
+            tasks,
+            uploads,
+            data,
+            tables_at,
+            lanes_at,
+            tasks_at,
+            uploads_at,
+            data_at,
+            words - 1,
+        )
+        == 0
+    )
+    assert (
+        native.pack_launch(
+            sentinel,
+            header,
+            tables,
+            order,
+            lanes,
+            tasks,
+            None,
+            data,
+            tables_at,
+            lanes_at,
+            tasks_at,
+            uploads_at,
+            uploads_at,
+            uploads_at,
+        )
+        == 0
+    )
+    assert np.all(sentinel == 777)
+
+    # Exercise host_prep.pack_page_table_writes wrapper end-to-end.
+    stub_kernel = SimpleNamespace(
+        FUSED_HEADER_WORDS=16,
+        _fused_lanes=lambda _tables: (order, lanes),
+        pack_page_table_writes=lambda *a, **kw: ("fallback",),
+    )
+    stub_mirror = SimpleNamespace(
+        shape=(2, 4),
+        data_ptr=lambda: 0x1000,
+        stride=lambda dim: 8 if dim == 0 else 2,
+    )
+    wrapped = host_prep.pack_page_table_writes(
+        stub_kernel, stub_mirror, tables, tasks, uploads, data, BAD_PAGE, out=None
+    )
+    assert wrapped is not None
+    packed_buf, grid = wrapped
+    assert grid == (1, lanes.shape[0] + stub_mirror.shape[0])
+    assert np.array_equal(packed_buf[tables_at:], expected[tables_at:])
+
+
+def test_host_lengths_parity_and_boundaries() -> None:
+    _require_native()
+    prompt_lens = [128, 512, 1, 1, 1]
+    cached = [64, 0, 1024, 2048, 300]
+    seq_kv = np.array([64, 512, 6, 6, 1], dtype=np.int32)
+    num_contexts = 2
+    extra = 3
+    n = len(prompt_lens)
+
+    out_prompt = np.empty(n + 2, dtype=np.int32)
+    out_kv = np.empty(n + 2, dtype=np.int32)
+    out_host_kv = np.empty(n + 2, dtype=np.int32)
+    out_totals = np.empty(2, dtype=np.int32)
+    out_types = np.empty(n + 2, dtype=np.int32)
+
+    max_kv = host_prep.host_lengths(
+        prompt_lens,
+        cached,
+        seq_kv,
+        num_contexts,
+        extra,
+        out_prompt,
+        out_kv,
+        out_host_kv,
+        out_totals,
+        out_types,
+    )
+    kv_ref = np.asarray(cached, dtype=np.int32) + seq_kv
+    host_kv_ref = kv_ref + np.int32(extra)
+    assert max_kv == int(host_kv_ref.max())
+    assert np.array_equal(out_prompt[:n], np.asarray(prompt_lens, dtype=np.int32))
+    assert np.array_equal(out_kv[:n], kv_ref)
+    assert np.array_equal(out_host_kv[:n], host_kv_ref)
+    assert int(out_totals[0]) == int(kv_ref[:num_contexts].sum())
+    assert int(out_totals[1]) == int(kv_ref[num_contexts:].sum())
+    assert np.array_equal(out_types[:n], np.array([0, 0, 1, 1, 1], dtype=np.int32))
+
+    # Negative-stride slice input via sequence path still produces exact results.
+    rev_prompt = np.array(prompt_lens, dtype=np.int64)[::-1]
+    max_rev = host_prep.host_lengths(
+        rev_prompt,
+        tuple(cached),
+        seq_kv,
+        num_contexts,
+        extra,
+        out_prompt,
+        out_kv,
+        out_host_kv,
+        out_totals,
+        out_types,
+    )
+    assert max_rev == int(host_kv_ref.max())
+    assert np.array_equal(out_prompt[:n], np.asarray(prompt_lens[::-1], dtype=np.int32))
+
+    # Reject empty batch, bytes input, and int32 total overflow atomically (outputs untouched).
+    guard = np.full(n, -5, dtype=np.int32)
+    totals_guard = np.full(2, -5, dtype=np.int32)
+    assert (
+        host_prep.host_lengths(
+            [], [], np.empty(0, dtype=np.int32), 0, 0, guard, guard, guard, totals_guard, guard
+        )
+        is None
+    )
+    assert (
+        host_prep.host_lengths(
+            b"\x01\x02",
+            [1, 2],
+            np.array([1, 2], dtype=np.int32),
+            1,
+            0,
+            guard,
+            guard,
+            guard,
+            totals_guard,
+            guard,
+        )
+        is None
+    )
+    big = [1 << 30, 1 << 30]
+    assert (
+        host_prep.host_lengths(
+            [1, 1],
+            big,
+            np.array([1 << 29, 1 << 29], dtype=np.int32),
+            2,
+            0,
+            guard,
+            guard,
+            guard,
+            totals_guard,
+            guard,
+        )
+        is None
+    )
+    assert np.all(guard == -5) and np.all(totals_guard == -5)
+
+
+def test_rng_offsets_parity_and_boundaries() -> None:
+    _require_native()
+    counts = [3, 0, 5, 1]
+    rows = 6
+    base = (1 << 62) + 17
+    step = 11
+    window = (1 << 61) + 9
+    span = 13
+    mirror = np.full(32, -1, dtype=np.int64)
+
+    end = host_prep.rng_offsets(counts, mirror, rows, base, step, window, span)
+    counts_arr = np.array(counts, dtype=np.int64)
+    with np.errstate(over="ignore"):
+        req_ref = np.int64(base) + (
+            np.int64(step) + np.arange(counts_arr.size, dtype=np.int64)
+        ) * np.int64(window)
+        row_in_req = np.arange(int(counts_arr.sum()), dtype=np.int64) - np.repeat(
+            np.cumsum(counts_arr) - counts_arr, counts_arr
+        )
+        flat_ref = np.repeat(req_ref, counts_arr) + row_in_req * np.int64(span)
+    assert end == rows + flat_ref.size
+    assert np.array_equal(mirror[: counts_arr.size], req_ref)
+    assert np.array_equal(mirror[rows:end], flat_ref)
+
+    # Empty batch succeeds; negative count or insufficient capacity declines atomically.
+    sentinel = np.full(8, 99, dtype=np.int64)
+    assert host_prep.rng_offsets([], sentinel, 4, 0, 0, 1, 1) == 4
+    assert host_prep.rng_offsets([2, -1], sentinel, 4, 0, 0, 1, 1) is None
+    assert host_prep.rng_offsets([3, 3], sentinel, 4, 0, 0, 1, 1) is None
+    assert np.all(sentinel == 99)
+
+
+def _ref_logits_block_splits(rows, positions, widths, ratio: int, num_sms: int) -> tuple[int, int]:
+    rows_a = np.asarray(rows, dtype=np.int64)
+    pos_a = np.asarray(positions, dtype=np.int64)
+    wid_a = np.asarray(widths, dtype=np.int64)
+    row_starts = np.concatenate(([0], np.cumsum(rows_a)[:-1]))
+    key_offsets = np.concatenate(([0], np.cumsum(wid_a)[:-1]))
+    count = int(rows_a.sum())
+    nblocks = -(-count // 4)
+    blocks = np.arange(nblocks, dtype=np.int64)
+    first = blocks * 4
+    last = np.minimum(first + 3, count - 1)
+    if rows_a.size == 1:
+        begin = 0
+        end = np.minimum(wid_a[0], (pos_a[0] + last + 1) // ratio)
+    else:
+        fp = np.searchsorted(row_starts, first, side="right") - 1
+        lp = np.searchsorted(row_starts, last, side="right") - 1
+        begin = key_offsets[fp] // 4 * 4
+        visible_last = (pos_a[lp] + (last - row_starts[lp]) + 1) // ratio
+        end = key_offsets[lp] + np.minimum(wid_a[lp], visible_last)
+    splits = np.where(end > begin, -(-(end - begin) // 256), 0)
+    per_sm = np.pad(splits, (0, -nblocks % num_sms)).reshape(-1, num_sms).sum(axis=0)
+    return int(per_sm.max()), int(splits.sum())
+
+
+def test_logits_block_splits_parity_and_boundaries() -> None:
+    _require_native()
+    cases = [
+        ([17], [1024], [600], 2, 148),
+        ([0, 7, 0, 29, 5], [0, 512, 0, 4096, 128], [16, 300, 32, 2048, 90], 2, 8),
+        ([100, 100], [8192, 0], [4096, 1024], 4, 160),
+    ]
+    for rows, positions, widths, ratio, num_sms in cases:
+        assert host_prep.logits_block_splits(
+            rows, positions, widths, ratio, num_sms
+        ) == _ref_logits_block_splits(rows, positions, widths, ratio, num_sms)
+
+    # Boundary & overflow rejections (including INT64_MIN which must not trigger llabs UB).
+    assert host_prep.logits_block_splits([], [], [], 2, 148) is None
+    assert host_prep.logits_block_splits([0, 0], [0, 0], [10, 10], 2, 148) is None
+    assert host_prep.logits_block_splits([4], [I64_MIN], [10], 2, 148) is None
+    assert host_prep.logits_block_splits([4, I64_MAX], [0, 0], [10, 10], 2, 148) is None
+    assert host_prep.logits_block_splits([4], [0], [10], 0, 148) is None
+
+
+def test_intervals_mapped_parity_and_boundaries() -> None:
+    _require_native()
+    host = np.arange(3 * 4 * 1 * 8, dtype=np.int32).reshape(3, 4, 1, 8)
+    host[1, 2, 0, 3] = BAD_PAGE
+    host[1, 2, 0, 4] = BAD_PAGE
+    batch_rows = np.array([2, 0, 3], dtype=np.int64)
+    host_pools = np.array([0, 1], dtype=np.int64)
+    scratch_pools = np.array([0, 1], dtype=np.int64)
+    row_ids = np.array([0, 1, 2], dtype=np.int64)
+    begin = np.array([1, 0, 2], dtype=np.int64)
+    counts = np.array([5, 4, 3], dtype=np.int64)
+
+    # Without scratch, hole at pool 1 row 2 cols [3, 5) is unmapped.
+    assert not host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, row_ids, begin, counts, 8, BAD_PAGE, None
+    )
+
+    # SWA scratch covering [3, 5) makes row 0 mapped; leaving col 4 uncovered keeps it unmapped.
+    scratch = np.zeros((2, 3, 2), dtype=np.int32)
+    scratch[1, 0] = [3, 5]
+    assert host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, row_ids, begin, counts, 8, BAD_PAGE, scratch
+    )
+    scratch[1, 0] = [3, 4]
+    assert not host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, row_ids, begin, counts, 8, BAD_PAGE, scratch
+    )
+    # Scratch covering columns >= limit passes; inverted scratch [5, 3) is empty and fails.
+    scratch[1, 0] = [3, 10]
+    scratch[0, 0] = [8, 10]
+    assert host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, [0], [1], [9], 8, BAD_PAGE, scratch
+    )
+    scratch[1, 0] = [5, 3]
+    assert not host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, [0], [1], [5], 8, BAD_PAGE, scratch
+    )
+
+    # Safety boundaries: empty intervals, zero dims, bad scratch width, int64 overflow, huge count.
+    assert host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, [0], [0], [0], 8, BAD_PAGE, None
+    )
+    assert not host_prep.intervals_mapped(
+        np.empty((3, 4, 1, 0), dtype=np.int32),
+        host_pools,
+        scratch_pools,
+        batch_rows,
+        [0],
+        [0],
+        [1],
+        8,
+        BAD_PAGE,
+        None,
+    )
+    assert not host_prep.intervals_mapped(
+        np.empty((3, 4, 0, 8), dtype=np.int32),
+        host_pools,
+        scratch_pools,
+        batch_rows,
+        [0],
+        [0],
+        [1],
+        8,
+        BAD_PAGE,
+        None,
+    )
+    assert not host_prep.intervals_mapped(
+        host,
+        host_pools,
+        scratch_pools,
+        batch_rows,
+        [0],
+        [0],
+        [1],
+        8,
+        BAD_PAGE,
+        np.zeros((2, 3, 1), dtype=np.int32),
+    )
+    assert not host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, [0], [I64_MAX - 1], [10], 8, BAD_PAGE, None
+    )
+    assert not host_prep.intervals_mapped(
+        host, host_pools, scratch_pools, batch_rows, [0], [0], [10**15], 8, BAD_PAGE, None
+    )
+    assert not host_prep.intervals_mapped(
+        host[::-1], host_pools, scratch_pools, batch_rows, [0], [0], [1], 8, BAD_PAGE, None
+    )
