@@ -364,7 +364,7 @@ def test_a_receive_waits_for_the_one_admission_event():
 END_ID = 151674
 
 
-def _gen_request(rid, max_new_tokens, first_token, state):
+def _gen_request(rid, max_new_tokens, first_token, state, *, num_return_sequences=1):
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
     from tensorrt_llm.bindings import executor as tllme
 
@@ -372,7 +372,7 @@ def _gen_request(rid, max_new_tokens, first_token, state):
         request_id=rid,
         max_new_tokens=max_new_tokens,
         input_tokens=list(range(1, 18)),
-        sampling_config=tllme.SamplingConfig(),
+        sampling_config=tllme.SamplingConfig(1, num_return_sequences=num_return_sequences),
         is_streaming=False,
         end_id=END_ID,
         # As the LLM API sends it: responses carry generated tokens only.
@@ -459,6 +459,43 @@ def test_a_pending_receive_is_aborted_without_a_decode_once_safe_to_free():
     assert response.result.output_token_ids == [[]], "the aborted request decoded"
     assert response.result.finish_reasons == [tllme.FinishReason.CANCELLED]
     assert failures == []
+
+
+def test_cancelled_child_receive_delivers_once_to_parent_with_context_usage():
+    from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+    from tensorrt_llm.bindings import executor as tllme
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    parent = _gen_request(1, 16, 77, LlmRequestState.DISAGG_GENERATION_INIT, num_return_sequences=2)
+    parent.create_child_request(9)
+    (child,) = parent.child_requests
+    child.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    usage = {"prompt_tokens": 17, "prompt_tokens_details": {"cached_tokens": 5}}
+    child.py_disaggregated_params = DisaggregatedParams(ctx_usage=usage)
+    child.py_ctx_computed_tokens = 12
+    transceiver = _Transceiver(drained=())
+    executor, failures = _executor([child], transceiver, canceled=[1])
+    channel = ResponseChannel()
+    executor._enqueue_responses = channel.publish
+    terminated = []
+    executor._terminate_request = terminated.append
+
+    executor._cancel_pending_gen_receives()
+    executor._flush_pending_transfer_responses()
+    assert not channel.responses and not terminated
+    transceiver.drained.add(9)
+    for _ in range(2):
+        executor._cancel_pending_gen_receives()
+        executor._flush_pending_transfer_responses()
+
+    assert list(channel.responses) == [1] and terminated == [child] and not failures
+    (response,) = channel.responses[1]
+    response.result.deserialize()
+    assert response.request_id == 1
+    assert response.result.finish_reasons == [tllme.FinishReason.CANCELLED]
+    assert response.result.ctx_computed_tokens == 12
+    assert response.result.ctx_usage == usage
+    assert response.result.ctx_usage["prompt_tokens_details"] is not usage["prompt_tokens_details"]
 
 
 def test_only_an_inflight_receive_can_fail_its_transfer_deadline():
