@@ -284,6 +284,26 @@ spec_config = MTPDecodingConfig(
 )
 ```
 
+### Target logprobs with one-model speculative decoding
+
+One-model speculative decoding (MTP, Eagle3, DraftTarget, DFlash, DSpark) returns the target model's logprob of
+every token a step emits: accepted drafts, the token that replaces a rejected draft, and the bonus token. Request
+it through the LLM API with `SamplingParams(logprobs=0, logprobs_simple_format=True)`; the result is one
+`float` per generated token in `output.logprobs`.
+
+* `logprobs_mode="raw"` (the default) returns the logprob under the unscaled target logits.
+  `logprobs_mode="processed"` returns it under the request's temperature, and is accepted only for requests that
+  sample with a temperature alone (no top-k, top-p or min-p) and set no penalties, bias or bad words.
+* The scores are computed on the GPU by one fused kernel after the verification, work with CUDA graphs, tensor
+  parallelism and attention DP. A batch in which no request asks pays at most a kernel launch that skips every row. A batch with a request that
+  asks never takes the `greedy` or `temperature_only` CUDA graph variants (see
+  [CUDA graph sampling variants](speculative-decoding.md#cuda-graph-sampling-variants)).
+* Not supported, and refused at admission: more than the sampled token's logprob (`logprobs > 0` or the dict
+  format), a dynamic tree, relaxed acceptance for thinking, suffix automaton, DSpark confidence scheduling
+  (ragged verification windows), disaggregated serving, and models whose speculative step does not run through
+  `SpecWorkerBase.forward` or whose target logits are not readable by the scorer.
+* `trtllm-serve` does not set `logprobs_simple_format`, so the feature is available through the LLM API only.
+
 ### Rejection sampling options
 
 With `use_rejection_sampling=True`, a one-model speculative config verifies the drafts of a

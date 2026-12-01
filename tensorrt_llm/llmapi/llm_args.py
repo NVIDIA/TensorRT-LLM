@@ -280,7 +280,7 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
             description=
             "Sampling variants captured as CUDA graphs with one-engine speculative "
             "decoding. 'greedy' serves decode batches whose requests all decode "
-            "greedily; 'advanced' serves batches with a sampled request, one whose "
+            "greedily and none asks for target logprobs; 'advanced' serves batches with a sampled request, one whose "
             "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
             "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
             "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "

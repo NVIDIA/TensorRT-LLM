@@ -1123,6 +1123,12 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                                   sf.view(fp4.shape[0], -1),
                                   is_sf_swizzled=False), fp8
 
+    @property
+    def needs_allreduce(self) -> bool:
+        """Whether the layer must all-reduce this block's output: under attention DP the experts are sharded by
+        the MoE layer itself and nothing is left to reduce."""
+        return not self.enable_attention_dp and self.mapping.tp_size > 1
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1337,10 +1343,15 @@ class _DenseMlpAdapter(nn.Module):
         super().__init__()
         self.mlp = mlp
         self.mapping = mapping
-        self.enable_attention_dp = mapping.enable_attention_dp
         # Provide a dummy `experts` attribute so that
         # `self.mlp.experts.has_nvfp4` checks in decoder forward don't crash.
         self.experts = SimpleNamespace(has_nvfp4=False)
+
+    @property
+    def needs_allreduce(self) -> bool:
+        """Whether the layer must all-reduce this MLP's output: only when the MLP itself is tensor parallel (it is
+        not under attention DP, see ``_create_mlp``)."""
+        return self.mlp.down_proj.tp_size > 1
 
     def forward(
         self,
@@ -1564,7 +1575,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             attn_metadata,
             all_reduce_params=AllReduceParams(enable_allreduce=not (
                 self.fusion_config.POST_MOE_FUSION or self.mapping.tp_size == 1
-                or self.enable_attention_dp)),
+                or not self.mlp.needs_allreduce)),
             do_finalize=do_finalize,
             lora_params=lora_params,
             defer_shared_expert_finalize=defer_shared_expert_finalize,

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Each request gets exactly the target logprobs of the tokens it emitted, in order."""
 
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SampleStateTensorsSpec,
     SpecSampler,
 )
-from tensorrt_llm._torch.speculative.target_logprobs import OUTPUT_KEY
+from tensorrt_llm._torch.speculative.target_logprobs import OUTPUT_KEY, UNAVAILABLE_KEY
 
 pytestmark = pytest.mark.cpu_only
 
@@ -56,7 +57,10 @@ def test_scores_follow_their_request_not_the_batch_order(monkeypatch):
 
     # The forward scored four rows; the first belongs to a request still in the middle of its prefill (skipped).
     scores = -(torch.arange(4 * WIDTH, dtype=torch.float32).reshape(4, WIDTH) + 1) / 10
-    host_scores = sampler._copy_target_logprobs_to_host({OUTPUT_KEY: scores}, sampling_requests, 1)
+    host_scores, unscored = sampler._copy_target_logprobs_to_host(
+        {OUTPUT_KEY: scores}, sampling_requests, 1
+    )
+    assert unscored is None
     assert torch.equal(host_scores, scores[1:4])
 
     new_tokens = torch.zeros(WIDTH, SLOTS, 1, dtype=torch.int32)
@@ -77,11 +81,26 @@ def test_scores_follow_their_request_not_the_batch_order(monkeypatch):
         sampler_event=SimpleNamespace(synchronize=lambda: None),
         runtime_draft_len=DRAFT_LEN,
         draft_lens=[DRAFT_LEN] * 3,
-        target_logprobs=host_scores,
     )
+    host.log_probs = host_scores
+    # Under pipeline parallelism only the host tensors cross the ring: a pipeline stage that did not sample
+    # appends from the copy it received.
+    host = pickle.loads(pickle.dumps(host))
+    state.host = host
     sampler.update_requests(state)
 
     assert prefill_done.py_result.log_probs == [scores[1, :1].tolist()]
     # The stop token ends the loop after two tokens: two scores, not four.
     assert decode.py_result.log_probs == [scores[2, :2].tolist()]
     assert silent.py_result.log_probs is None
+
+
+def test_a_step_without_scores_ends_only_the_requests_that_asked(monkeypatch):
+    """When the forward published no scores, the requests that asked are ended with the reason logged, the
+    others (and the sample state) are unaffected, and nothing raises out of sample_async."""
+    sampler = SpecSampler.__new__(SpecSampler)
+    asking, silent = _request(1, slot=0, logprobs=True), _request(2, slot=1, logprobs=False)
+    scores, unscored = sampler._copy_target_logprobs_to_host(
+        {UNAVAILABLE_KEY: "ragged verification windows are not supported"}, [asking, silent], 0
+    )
+    assert scores is None and unscored == [1]

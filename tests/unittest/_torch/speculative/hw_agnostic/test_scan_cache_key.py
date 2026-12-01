@@ -39,11 +39,15 @@ def test_scan_cache_key_tells_requests_with_the_same_id_apart():
 
 
 @pytest.mark.cpu_only
-def test_scan_cache_key_ignores_the_address_of_a_freed_request():
-    """A freed request's address can go to the next request created; the key must still tell them apart."""
+def test_scan_cache_key_ignores_the_address_of_a_freed_request(monkeypatch):
+    """A freed request's address can go to the next request created. Every request reports the same address
+    here, so a key built from ``id(request)`` would be equal and the test fails."""
+    from tensorrt_llm._torch.speculative import interface
+
+    monkeypatch.setattr(interface, "id", lambda obj: 0x1000, raising=False)
     metadata = _metadata()
-    warmup = _request()
+    warmup, real = _request(), _request()
     warmup_key = _sampling_scan_cache_key(metadata, [warmup])
-    del warmup
-    real = _request()  # typically allocated where ``warmup`` was
-    assert _sampling_scan_cache_key(metadata, [real]) != warmup_key
+    real_key = _sampling_scan_cache_key(metadata, [real])
+    assert warmup_key is not None and real_key is not None
+    assert warmup_key != real_key

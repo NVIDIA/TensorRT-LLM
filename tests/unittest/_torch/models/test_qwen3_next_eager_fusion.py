@@ -29,6 +29,7 @@ from tensorrt_llm._torch.models.modeling_qwen3_next import (
     Qwen3NextSparseMoeBlock,
     _attach_norm_fp8_scales,
     _DeferredSharedExpertFinalize,
+    _DenseMlpAdapter,
     _eager_fusion_enabled,
     _Fp8HiddenStates,
     _Qwen3NextDecoderLayerBase,
@@ -588,7 +589,7 @@ def test_attention_dp_post_moe_chain_takes_the_norm_fold(monkeypatch, fold) -> N
         next_layer_layernorm=next_layer_norm,
         fusion_config=SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False),
         disable_attn_allreduce=True,
-        mlp=MagicMock(side_effect=mlp_forward),
+        mlp=MagicMock(side_effect=mlp_forward, needs_allreduce=False),
         mapping=SimpleNamespace(tp_size=4),
         enable_attention_dp=True,
     )
@@ -611,14 +612,16 @@ def test_attention_dp_post_moe_chain_takes_the_norm_fold(monkeypatch, fold) -> N
         next_layer_norm.assert_called_once()
 
 
-def _kept_rows_layer(rows, hidden, norm_fold=False):
+def _kept_rows_layer(rows, hidden, norm_fold=False, attention_dp=False):
     """A decoder layer stub whose MLP is row-wise (its kept rows equal the full pass's rows) and records its input.
-    ``norm_fold``: the MLP defers its shared-expert finalize to the post-MoE norm fold (attention DP)."""
+    ``norm_fold``: the MLP defers its shared-expert finalize to the post-MoE norm fold. ``attention_dp``: two ranks
+    under attention DP, whose MLP is not tensor parallel; off, two tensor-parallel ranks (the control)."""
     seen = {}
 
     def mlp_forward(hidden_states, attn_metadata, **kwargs):
         seen["rows"] = hidden_states.shape[0]
         seen["counts"] = attn_metadata.all_rank_num_tokens
+        seen["allreduce"] = kwargs["all_reduce_params"].enable_allreduce
         if kwargs["defer_shared_expert_finalize"]:
             return _DeferredSharedExpertFinalize(
                 hidden_states * 2, hidden_states - 1, hidden_states * 0.5
@@ -628,6 +631,7 @@ def _kept_rows_layer(rows, hidden, norm_fold=False):
     mlp = MagicMock(side_effect=mlp_forward)
     mlp.can_defer_finalize = False
     mlp.has_shared_expert = False
+    mlp.needs_allreduce = not attention_dp
     layer = SimpleNamespace(
         layer_idx=0,
         hidden_size=hidden,
@@ -638,21 +642,24 @@ def _kept_rows_layer(rows, hidden, norm_fold=False):
         fusion_config=SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False),
         disable_attn_allreduce=True,
         mlp=mlp,
-        mapping=SimpleNamespace(tp_size=1),
-        enable_attention_dp=False,
+        mapping=SimpleNamespace(tp_size=2),
+        enable_attention_dp=attention_dp,
         post_moe_norm_fold=norm_fold,
     )
     return layer, seen
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the row gather is a Triton kernel")
+@pytest.mark.parametrize("attention_dp", [False, True], ids=["tp", "attention_dp"])
 @pytest.mark.parametrize("norm_fold", [False, True], ids=["norm", "norm_fold"])
 @pytest.mark.parametrize("counts", [None, [3, 2]])
 @torch.no_grad()
-def test_kept_rows_run_the_mlp_tail_on_those_rows_only(monkeypatch, counts, norm_fold) -> None:
-    """With ``kept_rows`` the layer runs its MLP and tail on the kept rows (under attention DP with every rank's
-    kept-row count installed), also through the post-MoE norm fold: the result is the full pass's rows at those
-    ids."""
+def test_kept_rows_run_the_mlp_tail_on_those_rows_only(
+    monkeypatch, counts, norm_fold, attention_dp
+) -> None:
+    """With ``kept_rows`` the layer runs its MLP and tail on the kept rows (with every rank's kept-row count
+    installed), also through the post-MoE norm fold: the result is the full pass's rows at those ids. The MLP is
+    asked to all-reduce only when it is tensor parallel, i.e. not under attention DP."""
     from tensorrt_llm._torch.models import modeling_qwen3_next as m
     from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows
 
@@ -671,7 +678,7 @@ def test_kept_rows_run_the_mlp_tail_on_those_rows_only(monkeypatch, counts, norm
     ids = torch.tensor([6, 2, 3], device="cuda")
 
     def run(kept_rows):
-        layer, seen = _kept_rows_layer(rows, hidden, norm_fold)
+        layer, seen = _kept_rows_layer(rows, hidden, norm_fold, attention_dp)
         md = SimpleNamespace(all_rank_num_tokens=[rows, rows])
         out = _Qwen3NextDecoderLayerBase.forward(
             layer,
@@ -685,6 +692,7 @@ def test_kept_rows_run_the_mlp_tail_on_those_rows_only(monkeypatch, counts, norm
 
     (full_h, full_r), full_seen = run(None)
     (kept_h, kept_r), kept_seen = run(DraftKeptRows(ids, counts, compact=True))
+    assert full_seen["allreduce"] is kept_seen["allreduce"] is (not attention_dp)
     assert full_seen["rows"] == rows and kept_seen["rows"] == ids.numel()
     assert kept_seen["counts"] == (counts if counts is not None else [rows, rows])
     assert torch.equal(kept_h, full_h[ids]) and torch.equal(kept_r, full_r[ids])
@@ -1035,3 +1043,21 @@ def test_moe_block_with_dp_padding_feeds_bf16_to_shared_expert(monkeypatch) -> N
     assert shared_input.dtype == torch.bfloat16
     torch.testing.assert_close(shared_input, bf16, atol=0.0, rtol=0.0)
     assert out.shape == bf16.shape
+
+
+@pytest.mark.parametrize("mlp_tp, expected", [(1, False), (4, True)])
+def test_the_layer_all_reduces_a_dense_mlp_only_when_it_is_tensor_parallel(
+    mlp_tp, expected
+) -> None:
+    dense = SimpleNamespace(mlp=SimpleNamespace(down_proj=SimpleNamespace(tp_size=mlp_tp)))
+    assert _DenseMlpAdapter.needs_allreduce.fget(dense) is expected
+
+
+@pytest.mark.parametrize(
+    "attention_dp, tp, expected", [(True, 4, False), (False, 1, False), (False, 4, True)]
+)
+def test_the_layer_all_reduces_a_moe_block_unless_attention_dp_or_single_rank(
+    attention_dp, tp, expected
+) -> None:
+    block = SimpleNamespace(enable_attention_dp=attention_dp, mapping=SimpleNamespace(tp_size=tp))
+    assert Qwen3NextSparseMoeBlock.needs_allreduce.fget(block) is expected

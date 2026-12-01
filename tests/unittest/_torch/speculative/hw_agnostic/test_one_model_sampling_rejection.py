@@ -34,12 +34,17 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     PENALTY_RELAXED_ACCEPTANCE_MSG,
     PENALTY_TREE_MSG,
     UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG,
+    UNSUPPORTED_LOGPROBS_DISAGGREGATED_MSG,
+    UNSUPPORTED_LOGPROBS_FORMAT_MSG,
+    UNSUPPORTED_LOGPROBS_MODEL_MSG,
     UNSUPPORTED_MIN_LENGTH_MSG,
     UNSUPPORTED_MIN_P_MSG,
     UNSUPPORTED_NO_REPEAT_NGRAM_MSG,
+    UNSUPPORTED_PROCESSED_LOGPROBS_MSG,
     UNSUPPORTED_TOP_P_DECAY_MSG,
     SpecSampler,
     logit_edits_unsupported_reason,
+    model_target_logprobs_unsupported_reason,
     one_model_sampling_rejection_reason,
     penalty_unsupported_reason,
     verifies_through_edit_pass,
@@ -96,9 +101,12 @@ class _ArgsOnlyLLM:
         )
 
 
-def _check_arguments(spec_config, sampling_params):
+def _check_arguments(spec_config, sampling_params, is_disaggregated=False):
     _ArgsOnlyLLM(spec_config)._check_arguments(
-        prompt_len=8, sampling_params=sampling_params, is_gen_only=False
+        prompt_len=8,
+        sampling_params=sampling_params,
+        is_gen_only=False,
+        is_disaggregated=is_disaggregated,
     )
 
 
@@ -526,3 +534,139 @@ def test_slot_tables_admit_edits_at_their_capacity():
     words = [list(range(logit_edits.MAX_BAD_WORD_LEN))] * logit_edits.MAX_BAD_WORDS
     assert logit_edits.rejection_reason(bias, words) is None
     assert logit_edits.rejection_reason(None, None) is None
+
+
+# Target logprobs: the LLM API refuses before the stream opens, the executor refuses what bypasses it, and both
+# give the same message.
+LOGPROBS_CASES = [
+    ("full_logprobs", dict(logprobs=3), UNSUPPORTED_LOGPROBS_FORMAT_MSG),
+    ("no_simple_format", dict(logprobs=0), UNSUPPORTED_LOGPROBS_FORMAT_MSG),
+    (
+        "processed_with_top_p",
+        dict(
+            logprobs=0,
+            logprobs_simple_format=True,
+            logprobs_mode="processed",
+            temperature=0.8,
+            top_p=0.9,
+        ),
+        UNSUPPORTED_PROCESSED_LOGPROBS_MSG,
+    ),
+]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("name,kwargs,expected", LOGPROBS_CASES, ids=[c[0] for c in LOGPROBS_CASES])
+def test_logprob_requests_are_refused_at_admission(name, kwargs, expected):
+    spec_config = MTPDecodingConfig(max_draft_len=3)
+    with pytest.raises(RequestError) as excinfo:
+        _check_arguments(spec_config, SamplingParams(**kwargs))
+    assert str(excinfo.value) == expected
+
+
+@pytest.mark.cpu_only
+def test_supported_logprob_requests_are_admitted():
+    spec_config = MTPDecodingConfig(max_draft_len=3)
+    _check_arguments(spec_config, SamplingParams(logprobs=0, logprobs_simple_format=True))
+    _check_arguments(
+        spec_config,
+        SamplingParams(
+            logprobs=0, logprobs_simple_format=True, logprobs_mode="processed", temperature=0.8
+        ),
+    )
+
+
+@pytest.mark.cpu_only
+def test_disaggregated_logprob_requests_are_refused_at_admission():
+    spec_config = MTPDecodingConfig(max_draft_len=3)
+    params = SamplingParams(logprobs=0, logprobs_simple_format=True)
+    _check_arguments(spec_config, params)
+    with pytest.raises(RequestError) as excinfo:
+        _check_arguments(spec_config, params, is_disaggregated=True)
+    assert str(excinfo.value) == UNSUPPORTED_LOGPROBS_DISAGGREGATED_MSG
+
+
+def _logprob_request(**fields):
+    request = _executor_request(seed=None)
+    request.py_num_logprobs = 0
+    request.py_logprobs_simple_format = True
+    request.py_logprobs_mode = fields.pop("mode", "raw")
+    request.py_spec_sampling_params = None
+    request.is_context_only_request = False
+    request.is_generation_only_request = False
+    request.py_logits_post_processors = None
+    request.py_return_log_probs = True
+    for name, value in fields.items():
+        setattr(request, name, value)
+    return request
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        (dict(is_context_only_request=True), UNSUPPORTED_LOGPROBS_DISAGGREGATED_MSG),
+        (dict(is_generation_only_request=True), UNSUPPORTED_LOGPROBS_DISAGGREGATED_MSG),
+        (dict(py_num_logprobs=2), UNSUPPORTED_LOGPROBS_FORMAT_MSG),
+        (dict(py_logprobs_simple_format=False), UNSUPPORTED_LOGPROBS_FORMAT_MSG),
+    ],
+    ids=["context_only", "generation_only", "full_logprobs", "dict_format"],
+)
+def test_executor_side_check_refuses_logprob_requests_it_cannot_serve(overrides, expected):
+    request = _logprob_request(**overrides)
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(
+            request, _target_logprobs_unsupported=None, _model_logprobs_reason=lambda: None
+        )
+    assert str(excinfo.value) == expected
+
+
+@pytest.mark.cpu_only
+def test_executor_side_check_asks_the_model_whether_it_can_score():
+    request = _logprob_request()
+    _validate_on_executor(
+        request, _target_logprobs_unsupported=None, _model_logprobs_reason=lambda: None
+    )
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(
+            request,
+            _target_logprobs_unsupported=None,
+            _model_logprobs_reason=lambda: UNSUPPORTED_LOGPROBS_MODEL_MSG,
+        )
+    assert str(excinfo.value) == UNSUPPORTED_LOGPROBS_MODEL_MSG
+
+
+@pytest.mark.cpu_only
+def test_a_model_is_asked_through_its_wrappers_for_a_worker_that_scores():
+    """A model scores its speculative step only through a SpecWorkerBase: one that runs the step itself, or that
+    declares its logits unreadable, refuses; a worker is found behind ``language_model`` and ``llm``."""
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+
+    class Scoring(SpecWorkerBase):
+        max_draft_len = 3
+
+        def _forward_impl(self, *args, **kwargs):
+            pass
+
+    class Declining(Scoring):
+        def target_logprobs_unsupported_reason(self):
+            return "declined"
+
+    scoring, declining = object.__new__(Scoring), object.__new__(Declining)
+    assert (
+        model_target_logprobs_unsupported_reason(types.SimpleNamespace(spec_worker=scoring)) is None
+    )
+    wrapped = types.SimpleNamespace(
+        language_model=types.SimpleNamespace(llm=types.SimpleNamespace(spec_worker=scoring))
+    )
+    assert model_target_logprobs_unsupported_reason(wrapped) is None
+    assert (
+        model_target_logprobs_unsupported_reason(types.SimpleNamespace(spec_worker=declining))
+        == "declined"
+    )
+    # Its step runs elsewhere (spec_worker is None) or no worker can be found.
+    assert (
+        model_target_logprobs_unsupported_reason(types.SimpleNamespace(spec_worker=None))
+        == UNSUPPORTED_LOGPROBS_MODEL_MSG
+    )
+    assert model_target_logprobs_unsupported_reason(object()) == UNSUPPORTED_LOGPROBS_MODEL_MSG

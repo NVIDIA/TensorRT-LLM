@@ -29,6 +29,11 @@ def test_confidence_scheduling_refuses_logprobs_at_admission():
     "kwargs,expected",
     [
         (dict(temperature=0.8), True),
+        # Unset fields resolve to the greedy defaults or to no filter, as the executor reads them.
+        (dict(), False),
+        (dict(top_p=1.0), True),
+        (dict(temperature=0.8, top_p=1.0), True),
+        (dict(temperature=0.8, top_k=2**31 - 1), True),
         (dict(temperature=0.8, top_p=0.9), False),
         (dict(temperature=0.8, top_k=5), False),
         (dict(temperature=0.8, min_p=0.1), False),
