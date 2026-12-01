@@ -32,6 +32,7 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 
 from .....autotuner import AutoTuner
 from .....cute_dsl_utils import MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS
@@ -64,7 +65,11 @@ from ...impl_contract import (
 from ...impl_environment import MoEDep
 from ...impl_identity import MoEImplDescriptor, MoEImplId, register_moe_impl
 from ...interface import MoESchedulerKind, _reject
-from ...quantization import MoEWeightLoadingMode, MXFP8CuteDslFusedMoEMethod
+from ...quantization import (
+    FusedMoEQuantScalesMXFP8,
+    MoEWeightLoadingMode,
+    MXFP8CuteDslFusedMoEMethod,
+)
 from ...routing import BaseMoeRoutingMethod
 from ..identity import KERNEL_FUSED_FC12, PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL
 from ..kernel_inputs import finalize_routing_scales
@@ -83,6 +88,13 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
     # The fused kernel takes per-tile expert ranges, so EP need not divide the
     # expert count.
     _supports_non_divisible_ep: bool = True
+
+    # Set on the module at construction (apply_moe_impl_construction_state,
+    # create_weights, the quant method's setup_quant_scales); declared so type
+    # checkers see these types instead of nn.Module's attribute fallback.
+    mapping: Mapping
+    quant_method: MXFP8CuteDslFusedMoEMethod
+    quant_scales: FusedMoEQuantScalesMXFP8
 
     # (per-expert alpha, FC1 norm const), built on first use per device. A
     # class-level default, so a leaf built without ``__init__`` reads None.
@@ -331,7 +343,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         logger.warning_once(f"{type(self).__name__}: {reason}", key=reason)
         return PartitionPlan(enabled=False, reason_if_disabled=reason)
 
-    def _get_quant_method(self) -> object:
+    def _get_quant_method(self) -> MXFP8CuteDslFusedMoEMethod:
         # Cutlass MXFP8 storage/swizzle + the gate/up interleave the fused FC12
         # kernel expects.
         return MXFP8CuteDslFusedMoEMethod()
@@ -823,6 +835,9 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         num_p = self._locality_domain_plan.num_partitions
         if num_p != 2:
             raise ValueError(f"MXFP8 locality domain MoE supports two partitions, got {num_p}")
+        # Built whenever the plan is enabled, which is the only time the split runs.
+        runtime = self._locality_domain_runtime
+        assert runtime is not None
         sf_vec = self.quant_method.BLOCK_SIZE
         hidden = self.w2_weight.size(1)
         inner = self.w2_weight.size(2)
@@ -870,7 +885,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
                 "fc31_weight_block_scale": fc1_shard_scale,
                 "fc2_weight_block_scale": fc2_shard_scale,
             }
-            with self._locality_domain_runtime.partition_weight_context(pid):
+            with runtime.partition_weight_context(pid):
                 old = previous[pid] if previous is not None else None
                 if old is not None and all(
                     old[name].shape == src.shape and old[name].dtype == src.dtype
