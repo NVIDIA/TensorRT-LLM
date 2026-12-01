@@ -1206,13 +1206,14 @@ class PyExecutor:
 
         self._response_channel = ResponseChannel()
         # If the event-loop thread (PyExecutor._event_loop_wrapper) raises
-        # an exception (e.g. KV cache OOM), it is stashed here and read by
-        # two local consumers so they can surface it instead of hanging:
+        # an exception (e.g. KV cache OOM), it is stashed here so the
+        # response paths can surface it instead of hanging:
         #   - _await_single_response re-raises it as a RuntimeError, and
         #   - BaseWorker.AwaitResponseHelper (the bridge between this
         #     engine and per-request GenerationResult queues) reads it to
         #     broadcast an ErrorResponse to every pending request, waking
         #     callers parked in queue.get() / aqueue.get().
+        #   - RPC workers read execution_error to fail requests on the stream.
         self._event_loop_error: Optional[BaseException] = None
         # Set once the stashed error has been surfaced to a client. Gates the
         # rank-crash hard kill: if the failure is already reportable, killing
@@ -3334,6 +3335,11 @@ class PyExecutor:
 
     def wait_shutdown(self):
         self.shutdown_event.wait()
+
+    @property
+    def execution_error(self) -> BaseException | None:
+        """Return the terminal error, which may be known before response publication ends."""
+        return self._event_loop_error if self._event_loop_error is not None else self._fatal_error
 
     def enqueue_request(
             self,
@@ -8472,6 +8478,9 @@ class PyExecutor:
         defer_kv_close = self._defer_generation_only_release
         if defer_kv_close:
             self.kv_cache_manager.enable_deferred_close(True)
+        # The events' optional per-iteration call (ExecutorEvents).
+        on_iteration = (getattr(self._executor_events, "on_iteration", None)
+                        if self._executor_events is not None else None)
         with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector:
             iter_start_time = time.time()
@@ -8482,6 +8491,8 @@ class PyExecutor:
                 self.hang_detector.checkpoint()
                 profile_step()
                 self._stage_begin()
+                if on_iteration is not None:
+                    on_iteration(self.iter_counter)
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
                 self._start_response_staging_iteration()
@@ -9223,6 +9234,19 @@ class PyExecutor:
             if not 0 <= retention.decode_retention_priority <= 100:
                 raise ValueError(
                     "Decode retention priority must be between 0 and 100")
+            has_retention_duration = (
+                retention.decode_duration_ms is not None
+                or any(r.duration_ms is not None
+                       for r in retention.token_range_retention_configs))
+            if (has_retention_duration
+                    and self.kv_cache_manager.enable_block_reuse
+                    and self.dist.mapping.has_cp_helix()
+                    and self.kv_cache_transceiver is None):
+                raise ValueError(
+                    "KV cache retention duration_ms is not supported with "
+                    "block reuse under aggregated helix context parallelism: "
+                    "each CP rank would expire it on its own clock. Use "
+                    "retention priorities without a duration.")
             if (self._kv_connector_moves_kv
                     and self.kv_cache_manager.num_pools > 1):
                 raise ValueError(
