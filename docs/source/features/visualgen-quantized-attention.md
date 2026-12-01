@@ -14,6 +14,7 @@ This feature is in **beta** stage. APIs, supported models, and optimization opti
 - [FP8 and MXFP8 in the cuDNN Backend](#fp8-and-mxfp8-in-the-cudnn-backend)
 - [MXFP8 and NVFP4 in the `CUTEDSL` and `FlashInfer` backends](#mxfp8-and-nvfp4-in-the-cutedsl-and-flashinfer-backends)
 - [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend)
+- [Layer and step exclusions](#layer-and-step-exclusions)
 - [Interaction With Other Features](#interaction-with-other-features)
 
 ## Overview
@@ -33,6 +34,7 @@ A recipe is the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_
 | `TRTLLM` | `fp8` | `fp8` | `(1, 1, 1)`, `(1, 4, 1)`, `(1, 16, 1)` | SageAttention (FP8 QK) for Blackwell |
 | `TRTLLM` | `bf16` | `fp8` | `(0, 0, 0)` | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | `(0, 0, 0)` | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `fp8` | `fp8` | `(0, 0, 0)` | trtllm-gen dense FP8 for Rubin (SM107), no environment variable needed |
 | `TRTLLM` | `bf16` | `fp8` | `(0, 0, 1)` | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`vc_attention: true`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `TRTLLM` | `fp8` | `fp8` | `(128, 128, 1)` | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`vc_attention: true`, `TLLM_FMHA_LIBS=+prims_ts`) |
 | `CUDNN` | `fp8` | `fp8` | `(0, 0, 0)` | cuDNN FP8 |
@@ -46,7 +48,7 @@ A recipe is the tuple `(qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_
 | `FLASHINFER` | `nvfp4` | `fp8` | `(0, 0, 0)` | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | `(0, 0, 0)` | NVFP4 Attention |
 
-The `TRTLLM` backend picks the kernel from the block sizes: SageAttention quantizes per block, and the `(0, 0, 0)` per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. VC-Attention fixes its block sizes to the recipe's scaling granularity; leave them at `0` and the validator sets them, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
+The `TRTLLM` backend picks the kernel from the block sizes: SageAttention quantizes per block, and the `(0, 0, 0)` per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. On SM107, the per-tensor FP8 recipe's self-attention runs on the trtllm-gen dense FP8 kernels instead, with no FMHA library to enable. Those kernels serve self-attention only and return no LSE, so the cross-attention layers and context-parallel (Attention2D, Ring) layers run the same recipe on the `CUDNN` backend, and cross-attention calls that pass a key padding mask run unquantized on `VANILLA`. Sparse attention (for example SkipSoftmax) is not supported with this recipe on SM107. VC-Attention fixes its block sizes to the recipe's scaling granularity; leave them at `0` and the validator sets them, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
 ### Choosing and Tuning a Recipe
 
@@ -79,6 +81,8 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `vc_attention` | bool | `false` | Run the recipe as VC-Attention on the `TRTLLM` backend. See [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend). |
 | `vc_repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `vc_attention` only. |
 | `deco_attention` | bool | `false` | Run the recipe as DeCo-Attention on the `CUTEDSL` backend. See [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend). |
+| `ignore` | list of strings | `[]` | Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. |
+| `ignore_steps` | list of integers ≥ 0 | `[]` | Steps that use the selected backend's native BF16/FP16 attention for every layer. Step 0 is the first denoising step. |
 
 Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, or `DeCoAttention` when `deco_attention` is set.
 
@@ -224,7 +228,7 @@ Omit `quant_attention_config` to use the same backend for unquantized FP16 or BF
 
 **Requirements and behavior.**
 
-- Quantized cuDNN attention requires an SM100 or SM103 Blackwell GPU.
+- Quantized cuDNN attention requires an SM100, SM103 or SM107 GPU.
 - The cuDNN backend requires cuDNN 9.1 or later. MXFP8 additionally requires cuDNN 9.21 or later.
 - Quantized attention supports head dimensions of 32, 64, 96, and 128.
 - Self-attention, cross-attention, MHA, GQA, MQA, full attention, and causal attention are supported. Key padding masks are not supported.
@@ -386,6 +390,50 @@ attention_config:
 ```
 
 For NVFP4 PV, set `v_dtype` to `nvfp4`.
+
+## Layer and step exclusions
+
+Use `ignore` for layer exclusions or `ignore_steps` for step exclusions under
+`attention_config.quant_attention_config` to exclude attention kernels from quantization.
+Excluded attention uses the selected backend's native BF16/FP16 path.
+Nonempty layer and step exclusion lists are mutually exclusive across Linear and
+attention configurations. For Linear settings, see
+[Linear exclusions](../models/visual-generation.md#layer-and-step-exclusions).
+
+**By layer.** `ignore` accepts module paths, `*` wildcard patterns, or
+`re:`-prefixed regular expressions.
+
+```yaml
+attention_config:
+  backend: CUTEDSL
+  quant_attention_config:
+    qk_dtype: nvfp4
+    v_dtype: fp8
+    ignore:
+      - "transformer_blocks.1.attn"
+      - "transformer_blocks.3.attn"
+      - "transformer_blocks.4.attn"
+```
+
+**By step.** In this example, attention uses the backend's native BF16/FP16 path
+at steps 0 and 2 and remains quantized at the other steps. Step 0 is the first
+denoising step.
+In two-stage generation, numbering continues across stages: with 8 steps in
+Stage 1, `ignore_steps: [9]` selects Stage 2's second step. Each new generation
+starts at 0; indices outside the actual total step count raise an error.
+
+```yaml
+attention_config:
+  backend: CUTEDSL
+  quant_attention_config:
+    qk_dtype: nvfp4
+    v_dtype: fp8
+    ignore_steps: [0, 2]
+```
+
+- Step exclusions cannot be combined with diffusion caching.
+- Attention exclusions preserve sparse-attention settings: an excluded step
+  may still use BF16 sparse attention rather than dense attention.
 
 ## Interaction With Other Features
 

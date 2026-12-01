@@ -105,6 +105,7 @@ from ..speculative.utils import get_static_draft_len, update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
+from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
 from .config_utils import is_decode_only
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
@@ -791,6 +792,9 @@ class PyExecutor:
     # Set on a rank that reports completions while requests its first-token
     # check finished, which run no batch, wait for an iteration-stats record.
     _has_close_outs_pending_iter_stats = False
+    # Turns the responses a rank gathers to the leader into what the leader's
+    # consumer forwards. Set to the same callable on every rank, or on none.
+    peer_response_packer: Optional[Callable[[Iterable], list]] = None
 
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -1206,13 +1210,14 @@ class PyExecutor:
 
         self._response_channel = ResponseChannel()
         # If the event-loop thread (PyExecutor._event_loop_wrapper) raises
-        # an exception (e.g. KV cache OOM), it is stashed here and read by
-        # two local consumers so they can surface it instead of hanging:
+        # an exception (e.g. KV cache OOM), it is stashed here so the
+        # response paths can surface it instead of hanging:
         #   - _await_single_response re-raises it as a RuntimeError, and
         #   - BaseWorker.AwaitResponseHelper (the bridge between this
         #     engine and per-request GenerationResult queues) reads it to
         #     broadcast an ErrorResponse to every pending request, waking
         #     callers parked in queue.get() / aqueue.get().
+        #   - RPC workers read execution_error to fail requests on the stream.
         self._event_loop_error: Optional[BaseException] = None
         # Set once the stashed error has been surfaced to a client. Gates the
         # rank-crash hard kill: if the failure is already reportable, killing
@@ -2562,7 +2567,7 @@ class PyExecutor:
         self._rank_reporter = RankReporter(mpi_comm().Dup(), self.dist.rank,
                                            self.dist.world_size, self.device_id)
 
-    def gather_memory_reports(self) -> list[str]:
+    def gather_memory_reports(self) -> list[dict]:
         """GPU memory reports of ranks 1..N-1, gathered by rank 0.
 
         Only rank 0 answers report requests under MPI. Without the monitor's
@@ -2578,26 +2583,30 @@ class PyExecutor:
             return []
         if self._memory_monitor_released:
             return [
-                f"rank {rank}: {RankReporter.SHUTTING_DOWN}"
+                monitor_triggers.unavailable_report(rank,
+                                                    RankReporter.SHUTTING_DOWN)
                 for rank in range(1, dist.world_size)
             ]
         token = self._memory_monitor_token
         if token is not None and not token.monitored:
             return [
-                f"rank {rank}: {monitor_providers.NOT_MONITORED}"
+                monitor_triggers.unavailable_report(
+                    rank, monitor_providers.NOT_MONITORED)
                 for rank in range(1, dist.world_size)
             ]
         if monitor_settings.full_mode_in(self.llm_args.memory_monitor_config):
             # Full mode with no reporter: _rank_reports_wanted declined it.
             return [
-                f"rank {rank}: not gathered; MPI does not provide "
-                "MPI_THREAD_MULTIPLE, which the ranks' report listeners need"
-                for rank in range(1, dist.world_size)
+                monitor_triggers.unavailable_report(
+                    rank,
+                    "not gathered; MPI does not provide MPI_THREAD_MULTIPLE, which the ranks' report listeners need"
+                ) for rank in range(1, dist.world_size)
             ]
         return [
-            f"rank {rank}: not gathered; run with memory_monitor_config.mode='full' "
-            "(or TLLM_MEM_MONITOR=1) to get every rank's report"
-            for rank in range(1, dist.world_size)
+            monitor_triggers.unavailable_report(
+                rank,
+                "not gathered; run with memory_monitor_config.mode='full' (or TLLM_MEM_MONITOR=1) to get every rank's report"
+            ) for rank in range(1, dist.world_size)
         ]
 
     def _release_memory_monitor(self) -> None:
@@ -3334,6 +3343,11 @@ class PyExecutor:
 
     def wait_shutdown(self):
         self.shutdown_event.wait()
+
+    @property
+    def execution_error(self) -> BaseException | None:
+        """Return the terminal error, which may be known before response publication ends."""
+        return self._event_loop_error if self._event_loop_error is not None else self._fatal_error
 
     def enqueue_request(
             self,
@@ -8472,6 +8486,9 @@ class PyExecutor:
         defer_kv_close = self._defer_generation_only_release
         if defer_kv_close:
             self.kv_cache_manager.enable_deferred_close(True)
+        # The events' optional per-iteration call (ExecutorEvents).
+        on_iteration = (getattr(self._executor_events, "on_iteration", None)
+                        if self._executor_events is not None else None)
         with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector:
             iter_start_time = time.time()
@@ -8482,6 +8499,8 @@ class PyExecutor:
                 self.hang_detector.checkpoint()
                 profile_step()
                 self._stage_begin()
+                if on_iteration is not None:
+                    on_iteration(self.iter_counter)
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
                 self._start_response_staging_iteration()
@@ -9223,6 +9242,19 @@ class PyExecutor:
             if not 0 <= retention.decode_retention_priority <= 100:
                 raise ValueError(
                     "Decode retention priority must be between 0 and 100")
+            has_retention_duration = (
+                retention.decode_duration_ms is not None
+                or any(r.duration_ms is not None
+                       for r in retention.token_range_retention_configs))
+            if (has_retention_duration
+                    and self.kv_cache_manager.enable_block_reuse
+                    and self.dist.mapping.has_cp_helix()
+                    and self.kv_cache_transceiver is None):
+                raise ValueError(
+                    "KV cache retention duration_ms is not supported with "
+                    "block reuse under aggregated helix context parallelism: "
+                    "each CP rank would expire it on its own clock. Use "
+                    "retention priorities without a duration.")
             if (self._kv_connector_moves_kv
                     and self.kv_cache_manager.num_pools > 1):
                 raise ValueError(
@@ -12738,6 +12770,9 @@ class PyExecutor:
                 self._scheduler_progress_since_vote = True
 
             return outputs
+        except SegmentReplayError:
+            # The rank-crash watchdog releases peers waiting for this rank's generation.
+            raise
         except Exception as e:
             self._maybe_record_hang_diagnostic_phase("forward_error",
                                                      scheduled_requests)
@@ -13875,6 +13910,10 @@ class PyExecutor:
 
         if self.enable_attention_dp and self.dist.world_size != 1:
             if not self.gather_all_responses:
+                # vars(): worker_main sets the hook on the instance, which a Mock stand-in is not.
+                packer = vars(self).get("peer_response_packer")
+                if packer and self.dist.rank != 0 and responses:
+                    responses = packer(responses)
                 responses_list = self.dist.tp_gather(responses)
             else:
                 responses_list = self.dist.allgather(responses)
