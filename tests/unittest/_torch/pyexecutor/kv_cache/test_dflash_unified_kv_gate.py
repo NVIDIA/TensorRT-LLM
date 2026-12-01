@@ -199,13 +199,14 @@ def test_swa_scratch_stays_on_the_target_only(monkeypatch: pytest.MonkeyPatch) -
     creator = _creator(is_disagg=False, target=layout, draft=layout)
     creator._kv_cache_config = KvCacheConfig(enable_swa_scratch_reuse=True)
     config = creator._kv_cache_config
-    assert "enable_swa_scratch_reuse" in creator._private_draft_kv_reason()
+    assert "enable_swa_scratch_reuse" in creator._private_draft_kv_reason
     assert creator._build_unified_dflash_layer_specs(config) == ()
     draft_config = creator._get_one_model_draft_kv_cache_config(config, creator._max_seq_len)
     assert not draft_config.enable_swa_scratch_reuse
     assert config.enable_swa_scratch_reuse
 
-    creator._is_disagg = True
+    creator = _creator(is_disagg=True, target=layout, draft=layout)
+    creator._kv_cache_config = config
     for setting in ("auto", "1"):
         monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, setting)
         with pytest.raises(ValueError, match="enable_swa_scratch_reuse"):
@@ -251,7 +252,15 @@ def test_beam_draft_pool_ratio_across_estimation_and_allocation(
         assert config.pool_ratio == live_ratio
 
     if not expected:
-        creator._is_disagg = True
+        creator = _creator(
+            is_disagg=True,
+            target=target,
+            draft=_model_config(kv_heads=8, head_dim=128),
+            draft_windows=[draft_window],
+        )
+        creator._max_seq_len = creator._unification_max_seq_len = 69632
+        creator._pool_ratio_in = ratio
+        creator._kv_cache_config.pool_ratio = ratio
         monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "auto")
         with pytest.raises(ValueError, match=r"pool_ratio has 2 entries.*3.*draft"):
             creator._should_unify_dflash_kv_cache()
@@ -1060,20 +1069,26 @@ def test_independent_workers_with_schedule_only_on_generation(monkeypatch):
     target = _model_config(kv_heads=8, head_dim=128)
     draft = _model_config(kv_heads=8, head_dim=128)
     draft.pretrained_config.sliding_window = 128
-    ctx, gen = (
-        _creator(is_disagg=True, target=target, draft=draft, draft_windows=[128]) for _ in range(2)
-    )
-    for worker in (ctx, gen):
-        worker._kv_cache_manager_cls = HostingManager
-        worker._kv_cache_config.max_attention_window = [1024]
-        worker._sparse_attention_config = None
-    gen._speculative_config.draft_len_schedule = {1: 7, 8: 3}
+
+    def workers():
+        ctx, gen = (
+            _creator(is_disagg=True, target=target, draft=draft, draft_windows=[128])
+            for _ in range(2)
+        )
+        for worker in (ctx, gen):
+            worker._kv_cache_manager_cls = HostingManager
+            worker._kv_cache_config.max_attention_window = [1024]
+            worker._sparse_attention_config = None
+        gen._speculative_config.draft_len_schedule = {1: 7, 8: 3}
+        return ctx, gen
+
+    ctx, gen = workers()
     ctx._check_shared_draft_kv_request()
     assert ctx._should_unify_dflash_kv_cache()
     with pytest.raises(ValueError, match="draft_len_schedule.*TRTLLM_DISAGG_SHARED_DRAFT_KV=0"):
         gen._check_shared_draft_kv_request()
     monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0")
-    for worker in (ctx, gen):
+    for worker in workers():
         worker._check_shared_draft_kv_request()
         assert not worker._should_unify_dflash_kv_cache()
 
@@ -1155,3 +1170,101 @@ def test_dflash_drafter_reads_managed_pages_only_at_trtllm_gen_page_sizes(
     # GQA DSpark drafters inherit this; at 128-token pages they keep their own pool.
     drafter = SimpleNamespace(dflash_attention_backend=backend)
     assert DFlashForCausalLM.reads_managed_ctx_pages(drafter, tokens_per_block) is reads
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["target_only", "dedicated", "shared", "shared_view", "backend_view", "registered_target"],
+)
+def test_draft_request_cleanup_and_forward_view(layout):
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import (
+        DummyRequestFactory,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType as Kind
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase, draft_uses_target_offsets
+    from tensorrt_llm._torch.speculative.utils import get_draft_kv_for_metadata
+
+    target = SimpleNamespace(
+        free_resources=Mock(),
+        holds_draft_layers=layout in ("shared", "shared_view", "registered_target"),
+    )
+    private = SimpleNamespace(free_resources=Mock()) if layout == "dedicated" else None
+    # A distinct forward view can delegate cleanup to the target. A second free is observable.
+    view = SimpleNamespace(free_resources=target.free_resources)
+    target_view = {
+        "shared": target,
+        "registered_target": target,
+        "shared_view": view,
+        "backend_view": view,
+    }.get(layout)
+    target.get_draft_kv_cache_view = lambda: target_view
+    managers = {
+        Kind.KV_CACHE_MANAGER: target,
+        Kind.DRAFT_KV_CACHE_MANAGER: target if layout == "registered_target" else private,
+    }
+    registry = SimpleNamespace(get_resource_manager=managers.get)
+    spec = SimpleNamespace(spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
+    worker = SimpleNamespace(use_separate_draft_kv_cache=True)
+    forward = SpecWorkerBase.get_draft_kv_cache_manager(worker, registry)
+    assert forward is (private or target_view)
+    metadata = SimpleNamespace(kv_cache_manager=target, draft_kv_cache_manager=private)
+    if layout == "shared_view":
+        # Forward accessors may return a fresh adapter each time.
+        target.get_draft_kv_cache_view = lambda: SimpleNamespace(
+            free_resources=target.free_resources
+        )
+    assert draft_uses_target_offsets(metadata, forward) is target.holds_draft_layers
+    assert get_draft_kv_for_metadata(spec, registry) is (
+        view if layout == "backend_view" else private
+    )
+
+    factory = object.__new__(DummyRequestFactory)
+    factory._config = SimpleNamespace(spec_config=spec)
+    factory._release_request_state = None
+    request = object()
+    factory._free_requests([request], registry)
+    target.free_resources.assert_called_once_with(request)
+    if private is not None:
+        private.free_resources.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_dflash_sizing_and_build_use_one_ownership_decision(monkeypatch, shared):
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "1" if shared else "0")
+    layout = _model_config(kv_heads=8, head_dim=128)
+    layout.is_generation = True
+    creator = _creator(is_disagg=True, target=layout, draft=layout)
+    _configure_manager_creation(creator, monkeypatch)
+    spec = creator._speculative_config
+    spec.max_draft_len = 2
+    spec._use_shared_kv_cache = False
+    spec.spec_dec_mode.use_one_engine = lambda: True
+    spec.spec_dec_mode.is_sa = lambda: False
+
+    class RecordingManager(KVCacheManagerV2):
+        get_cache_size_per_token = Mock(return_value=(1, 0))
+
+    creator._per_manager_cache_cost(RecordingManager, layout)
+    sizing = RecordingManager.get_cache_size_per_token.call_args.kwargs
+    assert creator._should_create_separate_draft_kv_cache() is (not shared)
+    # An already sized deployment must keep its ownership decision through construction.
+    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0" if shared else "auto")
+    create_manager = Mock(return_value=SimpleNamespace(max_seq_len=4096))
+    monkeypatch.setattr(_util, "_create_kv_cache_manager", create_manager)
+    creator._create_kv_cache_manager()
+    allocated = create_manager.call_args.kwargs
+    assert sizing.get("layer_specs") == allocated["layer_specs"]
+    assert sizing.get("shared_draft_block_width") == allocated["shared_draft_block_width"]
+    if shared:
+        assert [s.owner.name for s in allocated["layer_specs"]] == [
+            "TARGET",
+            "TARGET",
+            "DRAFT",
+            "DRAFT",
+        ]
+        assert allocated["layer_mask"] is None
+    else:
+        assert allocated["layer_specs"] is None
+        assert allocated["layer_mask"] == [True, True]

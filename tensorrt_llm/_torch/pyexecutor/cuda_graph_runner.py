@@ -30,7 +30,7 @@ from ..nccl_window_graph import (nccl_window_graph_capture,
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative.interface import SpecMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
-from ..speculative.utils import get_draft_kv_cache_manager
+from ..speculative.utils import get_draft_request_manager
 from ..utils import decode_stream_priority, make_weak_ref, piecewise_cuda_graph
 from . import device_copy, step_inputs
 from .device_copy import CopySite
@@ -1879,7 +1879,7 @@ class CUDAGraphRunner:
                 cross_kv_cache_manager)
 
         # Get draft KV cache manager only for one-model speculative decoding.
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self.spec_config, resource_manager)
 
         max_draft_len = _padding_dummy_draft_token_capacity(
@@ -1953,7 +1953,7 @@ class CUDAGraphRunner:
         candidates = [
             resource_manager.get_resource_manager(
                 ResourceManagerType.KV_CACHE_MANAGER),
-            get_draft_kv_cache_manager(self.spec_config, resource_manager),
+            get_draft_request_manager(self.spec_config, resource_manager),
             resource_manager.get_resource_manager(
                 ResourceManagerType.SPEC_RESOURCE_MANAGER),
         ]

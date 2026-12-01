@@ -255,7 +255,7 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
         draft_layer_ids=draft_layer_ids,
         hosts_unified_draft_layers=hosts,
     )
-    manager.get_draft_kv_cache_view = lambda: manager if shares_draft_layers else None
+    manager.holds_draft_layers = shares_draft_layers
     # The drafter declares an FP8 pool (draft_kv_dtype); the target keeps HALF.
     manager.get_layer_dtype = lambda layer_id: bindings.DataType.FP8
 

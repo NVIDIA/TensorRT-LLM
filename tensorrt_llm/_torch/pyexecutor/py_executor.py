@@ -101,7 +101,9 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (get_static_draft_len,
+                                 prepare_disagg_generation_request,
+                                 update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -12467,14 +12469,8 @@ class PyExecutor:
             _import_first_gen_tokens(req, beam_width)
 
             for engine in (self.model_engine, self.draft_model_engine):
-                model = getattr(engine, "model", None)
-                prepare = getattr(model, "prepare_disagg_generation_request",
-                                  None)
-                if prepare is not None:
-                    prepare(req)
-                worker = getattr(model, "spec_worker", None)
-                if getattr(worker, "generic_disagg_handoff_enabled", False):
-                    worker.prepare_generic_disagg_generation(req)
+                prepare_disagg_generation_request(
+                    getattr(engine, "model", None), req)
 
             self._maybe_prepend_logprobs_and_logits(req, beam_width)
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:

@@ -46,7 +46,6 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
-from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
@@ -73,6 +72,7 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
 from ..speculative.spec_sampler_base import SpecSampler
+from ..speculative.utils import get_disagg_handoff_kwargs
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            extract_mamba_kv_cache_params,
@@ -2743,7 +2743,7 @@ class KvCacheCreator:
         shared_draft_block_width = None
         is_dflash = (self._speculative_config is not None
                      and self._speculative_config.spec_dec_mode.is_dflash())
-        private_reason = self._private_draft_kv_reason()
+        private_reason = self._private_draft_kv_reason
         if private_reason is None:
             unified_layer_specs = self._build_unified_dflash_layer_specs(
                 kv_cache_config)
@@ -2938,8 +2938,9 @@ class KvCacheCreator:
                 else "DFlash")
 
     def _should_unify_dflash_kv_cache(self) -> bool:
-        return self._private_draft_kv_reason() is None
+        return self._private_draft_kv_reason is None
 
+    @functools.cached_property
     def _private_draft_kv_reason(self) -> Optional[str]:
         """Return None for a unified layout or the reason for a private draft cache.
 
@@ -3394,7 +3395,6 @@ class KvCacheCreator:
                 buffer_roles=kv_cache_buffer_roles(target_dtype,
                                                    k_only=target_k_only),
                 sliding_window_size=window,
-                reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(target_local_ids, target_windows)
         ]
         return (*specs, *draft_specs)
@@ -3428,7 +3428,6 @@ class KvCacheCreator:
                 buffer_roles=kv_cache_buffer_roles(draft_dtype,
                                                    k_only=draft_k_only),
                 sliding_window_size=window,
-                reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(draft_local_ids, draft_windows))
 
     @functools.cached_property
@@ -6110,50 +6109,8 @@ def create_py_executor_resources(
     if isinstance(kv_cache_manager, BaseMambaCacheManager):
         mamba_cache_manager = kv_cache_manager
 
-    # A model that declares a disaggregated handoff contributes its semantic cache
-    # identity and the record it freezes for each finished context request. If that
-    # handoff includes draft KV, the target manager must own those pages.
-    # Generic unified DFlash uses the auxiliary record to attest the draft store.
-    transfer_kwargs = {}
-    cache_identity_fn = getattr(model_engine.model, "disagg_cache_identity",
-                                None)
-    if (cache_identity_fn is not None and cache_transceiver_config is not None
-            and cache_transceiver_config.backend is not None):
-        transfer_kwargs["cache_identity"] = cache_identity_fn()
-        transfer_kwargs["context_state_exporter"] = getattr(
-            model_engine.model, "export_disagg_context_request", None)
-        transfer_kwargs["context_state_validator"] = getattr(
-            model_engine.model, "validate_disagg_generation_request", None)
-        # The drafter's context travels only in draft layers the target's KV cache
-        # manager owns; they move with the target's pages.
-        get_draft_view = getattr(kv_cache_manager, "get_draft_kv_cache_view",
-                                 None)
-        if (getattr(model_engine.model, "transfers_draft_kv_cache", False)
-                and (get_draft_view is None
-                     or get_draft_view() is not kv_cache_manager)):
-            raise ValueError(
-                "the model's disaggregated handoff carries the drafter's context, "
-                "which needs the drafter's KV layers in the target's KV cache "
-                "manager; this engine keeps a separate draft KV cache. Run DFlash "
-                "with attention_backend TRTLLM and without "
-                "TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on both workers.")
-    elif (cache_transceiver_config is not None
-          and cache_transceiver_config.backend is not None
-          and cache_transceiver_config.transceiver_runtime == "PYTHON"
-          and model_engine.spec_config is not None
-          and model_engine.spec_config.spec_dec_mode.is_dflash()):
-        from ..speculative.dflash import DFlashWorker
-
-        worker = getattr(model_engine.model, "spec_worker", None)
-        get_draft_view = getattr(kv_cache_manager, "get_draft_kv_cache_view",
-                                 None)
-        if (isinstance(worker, DFlashWorker) and get_draft_view is not None
-                and get_draft_view() is kv_cache_manager):
-            worker.generic_disagg_handoff_enabled = True
-            transfer_kwargs["context_state_exporter"] = (
-                worker.export_generic_disagg_context)
-            transfer_kwargs["context_state_validator"] = (
-                worker.validate_generic_disagg_context)
+    transfer_kwargs = get_disagg_handoff_kwargs(model_engine, kv_cache_manager,
+                                                cache_transceiver_config)
 
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
     # no size exposed to Python; the memory monitor names them by measuring.

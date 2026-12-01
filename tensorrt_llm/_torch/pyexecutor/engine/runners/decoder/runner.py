@@ -67,7 +67,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
-from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_for_metadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.interface import one_model_sampling_mode
 from tensorrt_llm._torch.utils import (
@@ -777,7 +777,7 @@ class DecoderRunner(ScheduledModelRunner):
         scheduled_requests = self._graphs.attention_dp_execution_batch(
             scheduled_requests, runtime_draft_len
         )
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_kv_for_metadata(
             self._config.spec_config, resource_manager
         )
 

@@ -141,8 +141,7 @@ class RankInfo:
         )
         # Explicit draft layers (layer specs) ride the target's pages and
         # requests; folded MTP/Eagle layers travel as ordinary layers.
-        get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
-        shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
+        shares_draft_layers = getattr(kvm, "holds_draft_layers", False) is True
         draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
         draft_kv_dtype = None
         if draft_layer_ids:

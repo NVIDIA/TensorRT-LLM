@@ -44,7 +44,7 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
-from .interface import SpecMetadata, SpecWorkerBase
+from .interface import SpecMetadata, SpecWorkerBase, draft_uses_target_offsets
 from .spec_tail_kernels import (
     DraftBlockPlacement,
     decode_draft_block_table,
@@ -1601,9 +1601,7 @@ class DFlashWorker(SpecWorkerBase):
         addressed through its block offsets (``kv_cache_block_offsets``): the draft KV cache manager
         is the target's. A subclass whose drafter keeps its own block tables there says no.
         """
-        return draft_kv_cache_manager is not None and draft_kv_cache_manager is getattr(
-            attn_metadata, "kv_cache_manager", None
-        )
+        return draft_uses_target_offsets(attn_metadata, draft_kv_cache_manager)
 
     def _lazy_init_ctx_buffers(
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
@@ -3016,8 +3014,7 @@ class DFlashWorker(SpecWorkerBase):
         """Return the first request length at which a managed graph is unsafe."""
         if not self.spec_config.spec_dec_mode.is_dflash() or manager is None:
             return None
-        get_view = getattr(manager, "get_draft_kv_cache_view", None)
-        if get_view is None or get_view() is not manager:
+        if getattr(manager, "holds_draft_layers", False) is not True:
             return None
         bound = self._ctx_buf_inited and self._ctx_kv_manager is manager
         if bound:

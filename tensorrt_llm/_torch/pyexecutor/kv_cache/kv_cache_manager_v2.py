@@ -1124,6 +1124,10 @@ def _estimate_swa_cache_size(
     return size_per_token, size_per_request
 
 
+def _has_draft_layers(layer_specs: Optional[Sequence[KVCacheLayerSpec]]) -> bool:
+    return any(layer.owner is KVCacheLayerOwner.DRAFT for layer in layer_specs or ())
+
+
 def _get_shared_draft_block_width(
     spec_config, layer_specs, shared_draft_block_width: Optional[int] = None
 ) -> int:
@@ -1133,9 +1137,7 @@ def _get_shared_draft_block_width(
     """
     from tensorrt_llm._torch.speculative import get_draft_block_width
 
-    if layer_specs is not None and any(
-        layer.owner is KVCacheLayerOwner.DRAFT for layer in layer_specs
-    ):
+    if _has_draft_layers(layer_specs):
         if shared_draft_block_width is not None:
             return shared_draft_block_width
         return get_draft_block_width(spec_config)
@@ -2730,7 +2732,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self.enable_swa_scratch_reuse = (
             kv_cache_config.enable_swa_scratch_reuse
             and not self.is_draft
-            and not any(layer.owner is KVCacheLayerOwner.DRAFT for layer in draft_layer_specs or ())
+            and not _has_draft_layers(draft_layer_specs)
         )
         block_reuse_config = kv_cache_config.block_reuse_config
         self.block_reuse_policy = BlockReusePolicy(block_reuse_config.policy)
@@ -5066,90 +5068,73 @@ class KVCacheManagerV2(BaseResourceManager):
                             )
                         )
 
-        initial_pool_ratio = kv_cache_config.pool_ratio
-        if self.layer_specs is not None:
-            # Subclass buffers beyond K/V/scales (e.g. MiniMax-M3's index-K) follow the spec-built ones.
-            extra_buffers_per_layer = (
-                self._extra_buffers_per_layer(tokens_per_block=tokens_per_block) or {}
-            )
-            layer_configs = [
-                self._explicit_layer_config(
-                    local_layer_id,
-                    layer,
-                    tokens_per_block,
-                    extra_buffers=extra_buffers_per_layer.get(local_layer_id, ()),
+        extra_buffers_per_layer = (
+            self._extra_buffers_per_layer(tokens_per_block=tokens_per_block) or {}
+        )
+        layer_configs: List[AttentionLayerConfig] = []
+        for layer_id in typed_range(LayerId(self.num_local_layers)):
+            spec = self._explicit_layer_spec(int(layer_id))
+            if spec is not None:
+                # A hybrid manager's auxiliary target buffers do not belong to appended draft layers.
+                extras = (
+                    extra_buffers_per_layer.get(int(layer_id), ())
+                    if self.layer_specs is not None
+                    else ()
                 )
-                for local_layer_id, layer in enumerate(self.layer_specs)
+                layer_configs.append(
+                    self._explicit_layer_config(int(layer_id), spec, tokens_per_block, extras)
+                )
+                continue
+            buffer_type = self._get_buffer_roles_for_layer(layer_id)
+            buffers = [
+                BufferConfig(
+                    role=role,
+                    size=self.get_layer_bytes_per_token(local_layer_idx=layer_id, data_role=role)
+                    * tokens_per_block,
+                )
+                for role in buffer_type
             ]
-            # Only a manager hosting draft layers sizes their windowed lifecycle itself; other
-            # layer-spec managers keep the backend's split.
-            if (
-                self.hosts_unified_draft_layers
-                and initial_pool_ratio is None
-                and typical_step is None
-            ):
-                initial_pool_ratio = self._windowed_draft_pool_ratio(
-                    layer_configs,
-                    cache_tiers[0].quota,
-                    tokens_per_block,
-                    kv_cache_config.max_util_for_resume,
+            for extra in extra_buffers_per_layer.get(int(layer_id), ()):
+                assert extra.role not in buffer_type, (
+                    f"extra buffer role {extra.role!r} for layer "
+                    f"{int(layer_id)} duplicates a standard K/V/scale role"
                 )
-                if initial_pool_ratio is not None:
-                    # Allocation rounds the ratio's byte target; this floor keeps one fresh
-                    # context chunk admissible in every lifecycle.
-                    constraints.append(
-                        BatchDesc(
-                            [
-                                KVCacheDesc(
-                                    capacity=self.max_num_tokens + self._kv_alloc_extra_tokens,
-                                    history_length=0,
-                                )
-                            ]
-                        )
-                    )
-        else:
-            # Subclasses (e.g. MiniMax-M3 sparse cache) can register additional
-            # per-layer BufferConfig entries — for example a sparse index-K
-            # buffer — without overriding the K/V/NVFP4 scale wiring above.
-            # The dict maps local layer id -> list of extra BufferConfig. Each
-            # extra buffer's role must be unique within the layer (asserted by
-            # AttentionLayerConfig.__post_init__) and its size must be in bytes
-            # per block (= bytes_per_token * tokens_per_block).
-            extra_buffers_per_layer = (
-                self._extra_buffers_per_layer(tokens_per_block=tokens_per_block) or {}
+                buffers.append(extra)
+            layer_configs.append(
+                AttentionLayerConfig(
+                    layer_id=layer_id,
+                    buffers=buffers,
+                    sliding_window_size=self.max_attention_window_vec[layer_id],
+                    num_sink_tokens=None,
+                )
             )
 
-            layer_configs: List[AttentionLayerConfig] = []
-            for layer_id in typed_range(LayerId(self.num_local_layers)):
-                appended_layer = self._appended_draft_layer_specs.get(int(layer_id))
-                if appended_layer is not None:
-                    layer_configs.append(
-                        self._explicit_layer_config(int(layer_id), appended_layer, tokens_per_block)
-                    )
-                    continue
-                buffer_type = self._get_buffer_roles_for_layer(layer_id)
-                buffers = [
-                    BufferConfig(
-                        role=role,
-                        size=self.get_layer_bytes_per_token(
-                            local_layer_idx=layer_id, data_role=role
-                        )
-                        * tokens_per_block,
-                    )
-                    for role in buffer_type
-                ]
-                for extra in extra_buffers_per_layer.get(int(layer_id), ()):
-                    assert extra.role not in buffer_type, (
-                        f"extra buffer role {extra.role!r} for layer "
-                        f"{int(layer_id)} duplicates a standard K/V/scale role"
-                    )
-                    buffers.append(extra)
-                layer_configs.append(
-                    AttentionLayerConfig(
-                        layer_id=layer_id,
-                        buffers=buffers,
-                        sliding_window_size=self.max_attention_window_vec[layer_id],
-                        num_sink_tokens=None,
+        initial_pool_ratio = kv_cache_config.pool_ratio
+        # Only a manager hosting draft layers sizes their windowed lifecycle itself; other
+        # layer-spec managers keep the backend's split.
+        if (
+            self.layer_specs is not None
+            and self.hosts_unified_draft_layers
+            and initial_pool_ratio is None
+            and typical_step is None
+        ):
+            initial_pool_ratio = self._windowed_draft_pool_ratio(
+                layer_configs,
+                cache_tiers[0].quota,
+                tokens_per_block,
+                kv_cache_config.max_util_for_resume,
+            )
+            if initial_pool_ratio is not None:
+                # Allocation rounds the ratio's byte target; this floor keeps one fresh
+                # context chunk admissible in every lifecycle.
+                constraints.append(
+                    BatchDesc(
+                        [
+                            KVCacheDesc(
+                                capacity=self.max_num_tokens + self._kv_alloc_extra_tokens,
+                                history_length=0,
+                            )
+                        ]
                     )
                 )
 
@@ -6310,13 +6295,14 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.get_layer_owner(layer_id) is KVCacheLayerOwner.DRAFT
         )
 
+    @cached_property
+    def holds_draft_layers(self) -> bool:
+        """Whether explicit draft layers share this manager's request timeline."""
+        return bool(self._appended_draft_layer_specs) or _has_draft_layers(self.layer_specs)
+
     def get_draft_kv_cache_view(self) -> Optional["KVCacheManagerV2"]:
-        """Return this manager when explicit draft layers share its request timeline."""
-        if self._appended_draft_layer_specs:
-            return self
-        if self.layer_specs is None or not self.draft_layer_ids:
-            return None
-        return self
+        """Cache access for the draft forward, which may be a backend-specific view."""
+        return self if self.holds_draft_layers else None
 
     @property
     def draft_prompt_lookahead(self) -> int:
