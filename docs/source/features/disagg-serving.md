@@ -279,9 +279,10 @@ The disaggregated server also serves `/v1/responses`, with both `context_first` 
 
 A reply's `id` is `resp_<disagg_request_id>_<16 hex digits>`. Its first part is the [disaggregated request ID](#unique-global-request-id) the server gives the request, which the server's per-request perf metrics record as `disagg_request_id`, so the two can be matched. If a context request is retried under a new disaggregated request ID, which the perf metrics then record, the reply is renamed after the new one; only that part of the id changes. A `request_id` set by the client is used as the reply id unchanged.
 
-One limitation applies to `/v1/responses` on every server, disaggregated or not:
+Two limitations apply to `/v1/responses` on every server, disaggregated or not:
 
-- `parallel_tool_calls: false`, and a `tool_choice` other than `auto` or `none` on non-Harmony models, are accepted but not enforced. The server logs a warning once.
+- A `tool_choice` other than `auto` or `none` on non-Harmony models is accepted but not enforced. The server logs a warning once.
+- `parallel_tool_calls: false` ends generation after the first tool call only when the tool parser declares the text that ends one call, as the DeepSeek DSML parsers (`deepseek_v32`, `deepseek_v4`, `deepseek_v41`) do. With other tool parsers, and on Harmony models, it is accepted but not enforced, and the server logs a warning once.
 
 #### Launching disaggregated servers on SLURM clusters
 
