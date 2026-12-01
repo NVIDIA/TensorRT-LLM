@@ -17,8 +17,8 @@
 # =============================================================================
 # find_plc_build.py
 #
-# Finds a completed /LLM/helpers/PLCScanningSetup pre-merge source-code-scan
-# build that already ran against a given commit hash, mirroring the cache
+# Finds a completed /LLM/helpers/PLCScanningSetup source-code-scan build that
+# already ran against a given commit hash and scan mode, mirroring the cache
 # lookup in findCachedPLCSourceScanResult() (jenkins/L0_MergeRequest.groovy).
 # Useful for checking from the command line whether a rerun at a given commit
 # should be able to reuse a prior PLC scan result.
@@ -32,7 +32,10 @@ import sys
 import urllib.error
 import urllib.request
 
-REUSABLE_RESULTS = ("SUCCESS", "UNSTABLE")
+REUSABLE_RESULTS_BY_SCAN_MODE = {
+    "pre_merge": ("SUCCESS", "UNSTABLE"),
+    "release": ("SUCCESS",),
+}
 REQUEST_TIMEOUT_SECONDS = 120
 
 
@@ -58,6 +61,10 @@ def build_parameters(build_info):
 def find_plc_build(
     jenkins_base, commit, scan_mode="pre_merge", run_source_code_scanning=True, max_builds=1000
 ):
+    reusable_results = REUSABLE_RESULTS_BY_SCAN_MODE.get(scan_mode)
+    if reusable_results is None:
+        raise ValueError(f"Unsupported scan_mode: {scan_mode!r}")
+
     # The job's default "builds" field is truncated to Jenkins' recent-builds
     # list. "allBuilds" is needed to walk the full history like
     # plcJob.getBuilds() does in findCachedPLCSourceScanResult(), bounded by
@@ -68,7 +75,7 @@ def find_plc_build(
     )
     data = fetch_json(url)
     for build_info in data.get("allBuilds", []):
-        if build_info.get("building") or build_info.get("result") not in REUSABLE_RESULTS:
+        if build_info.get("building") or build_info.get("result") not in reusable_results:
             continue
         params = build_parameters(build_info)
         if (
@@ -93,6 +100,12 @@ def main():
         help="Jenkins job URL for PLCScanningSetup",
     )
     parser.add_argument(
+        "--scan-mode",
+        choices=tuple(REUSABLE_RESULTS_BY_SCAN_MODE),
+        default="pre_merge",
+        help="PLC scanMode parameter to match (default: %(default)s)",
+    )
+    parser.add_argument(
         "--max-builds",
         type=int,
         default=1000,
@@ -101,13 +114,21 @@ def main():
     args = parser.parse_args()
 
     try:
-        build_info = find_plc_build(args.jenkins_base, args.commit, max_builds=args.max_builds)
+        build_info = find_plc_build(
+            args.jenkins_base,
+            args.commit,
+            scan_mode=args.scan_mode,
+            max_builds=args.max_builds,
+        )
     except urllib.error.URLError as e:
         print(f"Error querying Jenkins at {args.jenkins_base}: {e}", file=sys.stderr)
         sys.exit(1)
 
     if build_info is None:
-        print(f"No cached PLC scan build found for commit {args.commit}", file=sys.stderr)
+        print(
+            f"No cached PLC scan build found for commit {args.commit} (scanMode={args.scan_mode})",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     # Emit only JSON on stdout so callers (e.g. the Jenkins pipeline) can parse
