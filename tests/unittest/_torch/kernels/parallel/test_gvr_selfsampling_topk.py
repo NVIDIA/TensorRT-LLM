@@ -4727,3 +4727,171 @@ def test_selfsampling_topk_main_sampling_exactness():
     ss_host.run(logits, pre_idx, n_valid, indices)
     torch.cuda.synchronize()
     _check_exact(logits, indices, n_valid, ref_vals)
+
+
+def test_selfsampling_sm103_clus_push_fused_dispatch_policy(monkeypatch) -> None:
+    """SM103 FP32 non-deterministic clus (CS >= 3, n > 65536) enables DSMEM push + fused
+    merge automatically with zero env knobs, while keeping CS == 2, deterministic mode,
+    and non-SM103 targets (Hopper, SM100, Rubin) isolated."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    compile_spy = Mock(return_value=object())
+    fake_device = SimpleNamespace(
+        STATIC_BYTES=0,
+        get_compiled=compile_spy,
+        get_compiled__reg=compile_spy,
+        get_compiled__regclus=compile_spy,
+        get_compiled__clus=compile_spy,
+        get_compiled_complement=compile_spy,
+    )
+    monkeypatch.setattr(ss_host, "_dev_mod", fake_device)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+
+    def _launch(rows, n, k, sms, sm, *, det=False, r_cap=0):
+        compile_spy.reset_mock()
+        npad = (n + 63) // 64 * 64
+        lc = ss_host._varlen_launcher(rows, npad, k, n, 1, 1, sms, sm, det=det, r_cap=r_cap)
+        assert compile_spy.call_count == 1
+        return lc, compile_spy.call_args.kwargs
+
+    # SM103 FP32 CS=4 and CS=8 long-ISL enable both push_merge_bf16 and fused_merge_bf16.
+    for rows, n, k, r_cap in (
+        (24, 65540, 512, 0),
+        (6, 167000, 512, 4),
+        (6, 668000, 512, 8),
+        (6, 668000, 1024, 8),
+    ):
+        lc, kw = _launch(rows, n, k, 152, 103, r_cap=r_cap)
+        assert lc[0] == "clus"
+        assert kw.get("push_merge_bf16") is True
+        assert kw.get("fused_merge_bf16") is True
+
+    # CS=2 on SM103, deterministic mode, and non-SM103 targets (Hopper/SM100/Rubin) stay off.
+    for rows, n, k, sms, sm, det, r_cap in (
+        (48, 167000, 512, 152, 103, False, 0),  # CS=2
+        (6, 668000, 512, 152, 103, True, 8),  # deterministic
+        (6, 668000, 512, 148, 100, False, 8),  # SM100
+        (6, 668000, 512, 132, 90, False, 4),  # Hopper
+        (6, 668000, 512, 208, 107, False, 8),  # Rubin
+    ):
+        lc, kw = _launch(rows, n, k, sms, sm, det=det, r_cap=r_cap)
+        assert lc[0] == "clus"
+        assert not kw.get("push_merge_bf16", False)
+        assert not kw.get("fused_merge_bf16", False)
+
+
+@pytest.mark.parametrize(
+    "r_cap,use_finalize",
+    [(4, False), (8, True)],
+    ids=["cs4_plain", "cs8_finalize_pdl"],
+)
+def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
+    r_cap: int, use_finalize: bool
+) -> None:
+    """Long-ISL FP32 clustered streaming (covering SM103 DSMEM push+fused) stays exact
+    across mixed varlen lengths (short row, uniform, retry-triggering skew, heavy-tail
+    with -inf holes, boundary ties), PDL, paged finalize fold, and CUDA graph replay."""
+    rows, top_k, n_long = 6, 512, 668000
+    npad = (n_long + 63) // 64 * 64
+    page_size = 64
+    gen = torch.Generator(device=_DEV).manual_seed(20260598 + r_cap)
+
+    row_lens = [256, n_long, n_long, n_long, n_long - 3, n_long]
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    # Row 0: short row (nv <= k) verifies cluster-uniform short bypass without deadlock.
+    logits[0, : row_lens[0]] = torch.randn((row_lens[0],), generator=gen, device=_DEV)
+    # Row 1: uniform long-ISL.
+    logits[1, : row_lens[1]] = torch.rand((row_lens[1],), generator=gen, device=_DEV)
+    # Row 2: localized hot span stressing sampling miss (att > 0 retry + mbarrier parity).
+    r2 = torch.rand((row_lens[2],), generator=gen, device=_DEV) * 0.05
+    r2[222221 : 222221 + 1536] += torch.rand((1536,), generator=gen, device=_DEV) * 12.0 + 6.0
+    logits[2, : row_lens[2]] = r2
+    # Row 3: heavy-tail + spikes + -inf masked page holes (degen fallback + hole filtering).
+    r3 = torch.clamp(torch.randn((row_lens[3],), generator=gen, device=_DEV), min=0.0).pow(2.0)
+    r3[:64] += 14.0
+    r3[640:1280] = float("-inf")
+    logits[3, : row_lens[3]] = r3
+    # Row 4: Gaussian with non-multiple-of-4 tail length.
+    logits[4, : row_lens[4]] = torch.randn((row_lens[4],), generator=gen, device=_DEV) - 2.0
+    # Row 5: crossing-bin boundary ties.
+    r5 = torch.zeros((row_lens[5],), dtype=torch.float32, device=_DEV)
+    r5[1000 : 1000 + top_k - 32] = 2.0
+    r5[200000 : 200000 + 256] = 1.0
+    logits[5, : row_lens[5]] = r5
+
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    n_pages = (npad + page_size - 1) // page_size
+    valid_pages = torch.ones((rows, n_pages), dtype=torch.uint8, device=_DEV)
+    valid_pages[0, 1] = 0  # page [64..127] invalid on short row
+    valid_pages[3, 10:20] = 0  # pages [640..1279] invalid on row 3
+
+    def _make_finalize():
+        if not use_finalize:
+            return None
+        return {
+            "valid": valid_pages,
+            "visible": kv_lens,
+            "width": npad,
+            "page": page_size,
+            "done": False,
+        }
+
+    def _verify(out: torch.Tensor, fin_state: dict | None) -> None:
+        if fin_state is not None:
+            assert fin_state["done"] is True
+        # Row 0 (short row)
+        if use_finalize:
+            expected_r0 = torch.cat(
+                [
+                    torch.arange(0, 64, dtype=torch.int32, device=_DEV),
+                    torch.arange(128, 256, dtype=torch.int32, device=_DEV),
+                    torch.full((top_k - 192,), -1, dtype=torch.int32, device=_DEV),
+                ]
+            )
+            assert torch.equal(out[0], expected_r0)
+        else:
+            head0 = out[0, : row_lens[0]].to(torch.int64).sort().values
+            assert torch.equal(head0, torch.arange(row_lens[0], device=_DEV))
+            assert bool((out[0, row_lens[0] :] == -1).all())
+        # Rows 1..5 (long rows)
+        for r in range(1, rows):
+            n_r = row_lens[r]
+            ref_vals = torch.topk(logits[r : r + 1, :n_r], top_k, dim=1, largest=True).values
+            _check_exact(logits[r : r + 1], out[r : r + 1], n_r, ref_vals)
+            if use_finalize:
+                assert bool((out[r, 1:] > out[r, :-1]).all()), f"row {r} finalize not ascending"
+
+    # Eager run (also warms up the compiled cache before CUDA graph capture).
+    fin_eager = _make_finalize()
+    ss_host.run_varlen(
+        logits,
+        kv_lens,
+        indices,
+        max_seq_len=n_long,
+        pdl=use_finalize,
+        r_cap=r_cap,
+        finalize=fin_eager,
+    )
+    torch.cuda.synchronize()
+    _verify(indices, fin_eager)
+
+    # CUDA graph capture and replay on mutated input scores.
+    fin_graph = _make_finalize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            indices,
+            max_seq_len=n_long,
+            pdl=use_finalize,
+            r_cap=r_cap,
+            finalize=fin_graph,
+        )
+    logits[1, : row_lens[1]].neg_()
+    indices.fill_(-9)
+    graph.replay()
+    torch.cuda.synchronize()
+    _verify(indices, fin_graph)
