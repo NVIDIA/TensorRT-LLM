@@ -8,12 +8,12 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
-from aiohttp import web
+from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestServer
 from test_common.serve.app_factory import AggConfig, ServeTestEnv
 
 from tensorrt_llm.executor.rpc import RPCTimeout
-from tensorrt_llm.llmapi.disagg_utils import ServerRole
+from tensorrt_llm.llmapi.disagg_utils import MetadataServerConfig, ServerRole
 from tensorrt_llm.serve.disagg_auth import (
     CONTEXT_CANCELLATION_AUTH_HEADER,
     CONTEXT_PROBE_HEADER,
@@ -29,6 +29,33 @@ from tensorrt_llm.serve.router import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_timeout, expected", [(None, 5.0), (1.25, 1.25)])
+async def test_context_admission_bounds_server_info_request(
+    metadata_timeout: float | None, expected: float
+) -> None:
+    config = (
+        MetadataServerConfig(server_type="etcd", health_check_timeout=metadata_timeout)
+        if metadata_timeout is not None
+        else None
+    )
+    router = RoundRobinRouter(
+        ServerRole.CONTEXT,
+        metadata_server_cfg=config,
+        require_context_cancellation=True,
+        context_auth_key="secret",
+    )
+    try:
+        # Inspect the normalized ClientTimeout passed to the connector, without sleeping.
+        with patch.object(TCPConnector, "connect", side_effect=TimeoutError) as connect:
+            assert not await router.admit_context_registration("http://worker", "id", lambda: True)
+            call = connect.await_args
+            assert call is not None
+            assert call.kwargs["timeout"].total == expected
+    finally:
+        await router.close()
 
 
 @pytest.fixture
