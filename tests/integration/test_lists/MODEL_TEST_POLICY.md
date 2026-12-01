@@ -59,10 +59,19 @@ in post-merge. Pre-merge keeps one representative case per feature.
 
 ## Which platforms
 
-- Prefer the newest platforms (GB300, GB200, B300) and NVFP4. Keep Hopper
-  entries for Hopper-only kernels.
-- Run a case on one GPU type when its kernels are shared across SMs (sm_100f).
-  Keep both only when separate kernels ship per SM (sm_100a and sm_103a).
+Place a case by what it guards:
+
+- A priority model's deployment gates (its precision, kernels, attention DP,
+  expert parallelism and disaggregated serving) run on the newest platform the
+  model deploys on (GB300, GB200, B300), in NVFP4 where the model ships it.
+- A test of hardware-independent logic (scheduling, KV cache bookkeeping,
+  chunked prefill, LoRA, the KV transfer control path) runs once before merge,
+  on the cheapest GPU that supports the feature, often H100. Its copies on
+  other GPUs run post-merge or are dropped.
+- A case runs on more than one architecture before merge only when the code it
+  guards differs per architecture, such as a kernel with separate SM100 and
+  SM103 paths (sm_100a and sm_103a). Kernels shared across SMs (sm_100f) run on
+  one GPU type. Keep Hopper entries for Hopper-only kernels.
 - Match the stage to the test: a single-GPU case does not belong in a
   multi-GPU stage, where the idle GPUs are paid for as well.
 
@@ -105,6 +114,14 @@ Startup usually dominates instead:
 - Before moving an entry to post-merge, confirm that a running stage selects
   the destination block: `scripts/test_to_stage_mapping.py` does not check GPU
   counts, so also check that the block's existing entries ran recently.
+- Also check that the receiving stage has room: add the moved entries' time to
+  the stage's median and maximum run time, and keep both under the stage's time
+  limit. Several post-merge stages already run three hours or more at the
+  median. When the case also runs before merge on another GPU, or in the QA
+  list, drop the copy instead of moving it.
+- Register entries so that change-based test selection (CBTS) can skip them:
+  one test file or directory per entry, without `-k`. CBTS never skips an entry
+  with a `-k` filter, since it cannot map the entry to recorded coverage.
 - Review the lists periodically for: entries of models off the priority list,
   priority-model configurations that run only in QA, the same case on several
   GPU types, single-GPU cases in multi-GPU stages, costly entries without real
