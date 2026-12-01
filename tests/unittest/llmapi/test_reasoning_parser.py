@@ -23,7 +23,7 @@ import pytest
 
 from tensorrt_llm.llmapi.reasoning_parser import (
     MODEL_TYPE_TO_REASONING_PARSER, DeepSeekV41ReasoningParser,
-    NemotronV3ReasoningParser, ReasoningParserFactory,
+    MuseSparkReasoningParser, NemotronV3ReasoningParser, ReasoningParserFactory,
     resolve_auto_reasoning_parser)
 
 pytestmark = pytest.mark.cpu_only
@@ -431,6 +431,14 @@ def test_laguna_alias_of_poolside_v1() -> None:
     assert MODEL_TYPE_TO_REASONING_PARSER["laguna"] == "poolside_v1"
 
 
+def test_muse_spark_auto_resolves_to_the_musespark_parser(tmp_path) -> None:
+    _write_config(str(tmp_path), "muse_spark")
+    name = resolve_auto_reasoning_parser(str(tmp_path))
+    assert name == MODEL_TYPE_TO_REASONING_PARSER["muse_spark"] == "musespark"
+    assert isinstance(ReasoningParserFactory.create_reasoning_parser(name),
+                      MuseSparkReasoningParser)
+
+
 @pytest.mark.parametrize("parser", ["poolside_v1", "laguna"])
 @pytest.mark.parametrize(("tail", "expected"), [(R1_START, True),
                                                 (R1_END, False)])
@@ -808,6 +816,15 @@ def test_nano_v3_reasoning_parser_stream(delta_texts: list, content: list,
         (["reasoning", "<tool_call>data"], "", "", None),
         (["reasoning", "<tool_call>data"], "", "", {
             "force_nonempty_content": True
+        }),
+        # A stream that ends on a complete tag: the tag is a delimiter,
+        # not model output.
+        (["a", R1_END], "", "", None),
+        (["a", R1_END], "a", "", {
+            "force_nonempty_content": True
+        }),
+        ([R1_START], "", "", {
+            "enable_thinking": False
         }),
     ])
 def test_nano_v3_reasoning_parser_finish(delta_texts: list, finish_content: str,
@@ -1310,6 +1327,21 @@ def test_auto_detect_kimi_k3(tmp_path):
 
     result = resolve_auto_reasoning_parser(model_dir)
     assert result == "kimi_k3"
+
+
+@pytest.mark.parametrize("channel, thinking", [("think", True),
+                                               ("response", False)])
+def test_kimi_k31_reads_the_thinking_mode_off_the_prompt(
+        channel: str, thinking: bool):
+    """Kimi K3.1 reads the thinking mode off the rendered prompt.
+
+    Its template ends the generation prompt inside the think channel with
+    thinking on and inside the response channel with it off.
+    """
+    prompt = ("<|open|>user<|sep|>Hi.<|close|>user<|sep|>"
+              f"<|open|>assistant<|sep|><|open|>{channel}<|sep|>")
+    assert ReasoningParserFactory.resolve_prefilled_thinking(
+        "kimi_k31", prompt) is thinking
 
 
 _ARGS = "<arg_value>grep -c \"</think><tool_call>\" log</arg_value></tool_call>"
