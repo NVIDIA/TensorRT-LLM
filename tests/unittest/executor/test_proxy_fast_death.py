@@ -966,9 +966,11 @@ def test_dispatch_final_batch_notifies_async_waiter_before_sentinel(
             worker_lane.put(batch)
             proxy._start_dispatch_threads()
             response = await asyncio.wait_for(waiter, 2)
+            assert proxy.dispatch_result_thread is not None
             await asyncio.to_thread(proxy.dispatch_result_thread.join, 5)
             assert not proxy.dispatch_result_thread.is_alive()
             assert get_calls == 1
+            assert isinstance(response, ErrorResponse)
             assert response.error_msg == "final response"
             assert not proxy._results
             if trailing_raises:

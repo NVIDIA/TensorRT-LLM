@@ -364,6 +364,7 @@ class TestIpcBasics:
         """Keep blocking/zero semantics and round positive fractional milliseconds up."""
         receiver = ZeroMqQueue(is_server=True, recv_timeout=recv_timeout)
         try:
+            assert receiver.socket is not None
             assert receiver.socket.getsockopt(zmq.RCVTIMEO) == timeout_ms
             if recv_timeout is not None:
                 with pytest.raises(Empty):
