@@ -699,6 +699,7 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(error, explained):
             ExecutorMemoryType.MODEL_ENGINE_MAIN.value, "Model", 80 << 30, 68 << 30, 8 << 30
         ),
         StageSample(ExecutorMemoryType.SAMPLER.value, "Sampler", 68 << 30, 70 << 30, None),
+        StageSample(ExecutorMemoryType.KV_CACHE.value, "KV cache", 70 << 30, 71 << 30, None),
     ]
 
     failed = StageSample(ExecutorMemoryType.KV_CACHE.value, "KV cache", 1 << 30, None)
@@ -712,3 +713,5 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(error, explained):
             assert "+8.00 GiB  Model (this process)" in message
             assert "-2.00 GiB  Sampler (device-wide)" in message
             assert "Process memory change by exception handling: unavailable" in message
+            kv_advice = monitor.memory_type_tuning_suggestion[ExecutorMemoryType.KV_CACHE]
+            assert message.count(kv_advice) == 1
