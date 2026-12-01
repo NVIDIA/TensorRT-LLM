@@ -147,15 +147,9 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
 class _ExecutorMemoryMonitor:
     """Currently this focuses on tracking memory usage and related errors."""
 
-    @dataclass(frozen=True)
-    class _GpuMemoryUsageSample:
-        creation_stage: ExecutorMemoryType
-        free_gpu_memory_bytes_pre: int
-        free_gpu_memory_bytes_post: int
-
     def __init__(self):
         self._total_gpu_memory_bytes = torch.cuda.mem_get_info()[1]
-        self._samples: list["_ExecutorMemoryMonitor._GpuMemoryUsageSample"] = []
+        self._samples: list[monitor_startup.StageSample] = []
         # The memory monitor reuses these names and suggestions in its reports.
         monitor_startup.set_stage_advice(
             {
@@ -227,9 +221,9 @@ class _ExecutorMemoryMonitor:
         "reduce encoder_max_num_tokens (defaults to max_num_tokens) and/or max_num_tokens",
     }
 
-    def _maybe_explain_if_oom(self, e: Exception, *,
-                              current_stage: ExecutorMemoryType,
-                              free_gpu_memory_bytes_pre: int) -> Optional[str]:
+    def _maybe_explain_if_oom(
+            self, e: Exception,
+            failed: monitor_startup.StageSample) -> Optional[str]:
         # The same test startup classification and the memory monitor use;
         # host-memory failures get no GPU memory explanation.
         kind = out_of_memory_kind(e)
@@ -241,25 +235,37 @@ class _ExecutorMemoryMonitor:
             return f"Executor creation failed with NCCL error: {str(e)}"
         msg = "Executor creation failed due to insufficient GPU memory."
 
+        failed_growth = (
+            "Process memory change by exception handling (GiB): "
+            f"{self._bytes_to_gib(failed.process_taken):+.2f}"
+            if failed.process_taken is not None else
+            "Process memory change by exception handling: unavailable")
+        seen_stages: set[str] = set()
+        suggestions: list[str] = []
+        for sample in (*self._samples, failed):
+            if sample.stage in seen_stages:
+                continue
+            seen_stages.add(sample.stage)
+            if sample.stage in self.memory_type_tuning_suggestion:
+                suggestions.append(
+                    f"  {sample.stage}: {self.memory_type_tuning_suggestion[sample.stage]}"
+                )
         msg = "\n".join([
             msg,
             "",
-            f"The following component could not be created: {self.memory_type_friendly_names[current_stage]}",
+            f"The following component could not be created: {failed.name}",
             f"Total GPU memory (GiB): {self._bytes_to_gib(self._total_gpu_memory_bytes):.2f}",
-            f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(free_gpu_memory_bytes_pre):.2f}",
+            f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(failed.free_before):.2f}",
             "",
-            "Previously created components and free GPU memory before/after creation (GiB):",
-            *((f"{sample.creation_stage.value}: "
-               f"{self._bytes_to_gib(sample.free_gpu_memory_bytes_pre):.2f} / {self._bytes_to_gib(sample.free_gpu_memory_bytes_post):.2f}"
-               ) for sample in self._samples),
+            failed_growth,
+            "",
+            "Previously created components and net GPU memory change:",
+            *(sample.format_completed() for sample in self._samples),
             "",
             ("Please refer to the TensorRT LLM documentation for information on how "
              "to control the memory usage through TensorRT LLM configuration options. "
              "Possible options include:"),
-            *(f"  {stage.value}: {self.memory_type_tuning_suggestion[stage]}"
-              for stage in chain((sample.creation_stage
-                                  for sample in self._samples), [current_stage])
-              if stage in self.memory_type_tuning_suggestion),
+            *suggestions,
         ])
         return msg
 
@@ -276,28 +282,20 @@ class _ExecutorMemoryMonitor:
             with monitor_tagging.tag(current_stage.value):
                 yield
         except Exception as e:
-            monitor_startup.record_failed_stage(current_stage.value,
-                                                free_gpu_memory_bytes_pre,
-                                                monitor_process_pre)
-            explanation = self._maybe_explain_if_oom(
-                e,
-                current_stage=current_stage,
-                free_gpu_memory_bytes_pre=free_gpu_memory_bytes_pre)
+            failed = monitor_startup.record_stage(current_stage.value,
+                                                  free_gpu_memory_bytes_pre,
+                                                  None, monitor_process_pre)
+            explanation = self._maybe_explain_if_oom(e, failed)
             if explanation is None:
                 raise  # not an OOM
             raise RuntimeError(explanation) from e
         else:
             free_gpu_memory_bytes_post = torch.cuda.mem_get_info()[0]
-            monitor_startup.record_stage(current_stage.value,
-                                         free_gpu_memory_bytes_pre,
-                                         free_gpu_memory_bytes_post,
-                                         monitor_process_pre)
-            self._samples.append(
-                self._GpuMemoryUsageSample(
-                    creation_stage=current_stage,
-                    free_gpu_memory_bytes_pre=free_gpu_memory_bytes_pre,
-                    free_gpu_memory_bytes_post=free_gpu_memory_bytes_post,
-                ))
+            sample = monitor_startup.record_stage(current_stage.value,
+                                                  free_gpu_memory_bytes_pre,
+                                                  free_gpu_memory_bytes_post,
+                                                  monitor_process_pre)
+            self._samples.append(sample)
 
 
 def _check_dense_dwdp_launch(llm_args: TorchLlmArgs) -> Optional[DenseMode]:

@@ -28,7 +28,7 @@ The memory monitor is a prototype and its report format may change.
 
 | Value | Mode | What it does |
 |---|---|---|
-| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. PyTorch allocator failures capture a snapshot by default. |
+| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. The executor samples startup steps for its own failure diagnostics, and PyTorch allocator failures capture a snapshot by default. |
 | `1` (or `full`) | full | Also records startup and reports when it finishes, compares later reports with that point, installs process-wide hooks so that errors from background threads and logged errors are reported too (see [Hooks](#hooks-installed-by-the-monitor)), and enables periodic reports and, with a runtime-control key, `GET /memory_report`. |
 | `0` (or `off`) | off | No reports are produced on their own. |
 
@@ -76,6 +76,14 @@ never reported as a GPU out-of-memory error. A failure that does not say
 which memory ran out -- CUDA's generic `out of memory`, NCCL's
 `unhandled cuda error`, the KV cache manager's `CuOOMError` -- counts as one
 only when the device is nearly full.
+
+During PyTorch executor creation, every mode samples GPU memory at the boundaries
+of each creation step. A startup OOM lists completed steps with their net change
+in GPU memory for this process (NVML). If either process reading is unavailable,
+that step shows the change in device-wide usage, which includes other processes.
+The failed step shows device memory available on entry and, when available,
+process growth up to exception handling. Temporary allocations can be freed
+before either boundary is sampled.
 
 In the default `oom` mode, a captured OOM report shows GPU memory usage by
 component. Full mode also records startup, so it can break down usage by
