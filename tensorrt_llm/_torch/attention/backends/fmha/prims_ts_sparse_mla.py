@@ -520,7 +520,8 @@ class PrimsTSSparseMlaFmha(Fmha):
         if row_bytes and kv_pool_rebalance_enabled(manager):
             growth_rows = get_current_kv_pool_growth_bound_bytes() // row_bytes
             stable_rows = max_offset_rows + max_span_rows + growth_rows
-            total_rows = min(MAX_KV_POOL_INDEX, max(total_rows, stable_rows))
+            # BatchSparseMLADecodePagedTSWrapper._pool rejects a view of 0x7FFFFFFF rows or more.
+            total_rows = min(MAX_KV_POOL_INDEX - 1, max(total_rows, stable_rows))
         view = convert_to_torch_tensor(
             TensorWrapper(base_ptr, manager.dtype, (total_rows, 1, _LATENT_DIM))
         )

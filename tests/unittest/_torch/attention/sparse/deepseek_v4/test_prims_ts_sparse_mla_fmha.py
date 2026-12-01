@@ -159,7 +159,7 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
     assert covers(fmha._pool_view(third, DeepseekV4AttentionType.SWA, 1), 4)
 
 
-def test_pool_view_covers_rows_a_rebalance_grows_into() -> None:
+def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
     """A cached pool view keeps covering a pool that KV pool rebalancing grows in place.
 
     The kernel bounds every read by the view's rows, and the view is cached (and
@@ -206,7 +206,7 @@ def test_pool_view_covers_rows_a_rebalance_grows_into() -> None:
         assert fmha._pool_view(manager, attn_type, ratio) is view
         assert view.data_ptr() == storage.data_ptr()
         assert view.shape[0] == rows_at_first_use >= 64
-        assert view.shape[0] <= (1 << 31) - 1
+        assert view.shape[0] <= (1 << 31) - 2
 
     # Without rebalancing the pools keep their startup size: the view is the buffers.
     manager.enable_kv_pool_rebalance = False
@@ -217,6 +217,15 @@ def test_pool_view_covers_rows_a_rebalance_grows_into() -> None:
         (DeepseekV4AttentionType.COMPRESS, 4),
     ):
         assert tuple(fmha._pool_view(manager, attn_type, ratio).shape) == (8, 1, LATENT)
+
+    # A bound past the int32 row range clamps one row below what the PrimTS wrapper accepts.
+    import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
+
+    monkeypatch.setattr(mod, "get_current_kv_pool_growth_bound_bytes", lambda: 1 << 50)
+    manager.enable_kv_pool_rebalance = True
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    view = fmha._pool_view(manager, DeepseekV4AttentionType.SWA, 1)
+    assert view.shape[0] == (1 << 31) - 2
 
 
 def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
