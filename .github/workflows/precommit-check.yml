@@ -101,7 +101,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           USE_FILES_FROM: ${{ steps.changed-files.outputs.use_files_from }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed_files.txt
-          # PR fork point and head; release_check.py passes them to pre-commit as --from-ref/--to-ref.
+          # PR fork point and head. release_check.py passes them only to validate-l0-test-db.
           DIFF_BASE: ${{ steps.diff-base.outputs.base_sha }}
           DIFF_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |

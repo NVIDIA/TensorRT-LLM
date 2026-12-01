@@ -29,9 +29,9 @@ Usage:
     Through pre-commit, the hook id is validate-l0-test-db, which runs both:
     pre-commit run validate-l0-test-db
 
-    The same commit range as the Release Checks job (release_check.py hands the
-    range to pre-commit, which exports it to the hooks as PRE_COMMIT_FROM_REF):
-    python $LLM_ROOT/scripts/release_check.py --from-ref origin/main --to-ref HEAD
+    The same commit range as the Release Checks job. release_check.py runs this
+    hook on that range by itself.
+    pre-commit exports the range as PRE_COMMIT_FROM_REF and PRE_COMMIT_TO_REF:
     python $LLM_ROOT/scripts/check_l0_test_db.py --from-ref origin/main --to-ref HEAD
 
 Options:
