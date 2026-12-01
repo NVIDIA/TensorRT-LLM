@@ -14,6 +14,7 @@ l0_cpu:
       backend: generic
       orchestrator: mpi
   tests:
+  - unittest/_torch/sampler/test_beam_search.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_reporting.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_prefill_fullgraph.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py
@@ -456,6 +457,9 @@ l0_cpu:
   - unittest/llmapi/apps/test_request_metrics.py::TestJsonlWriterSurvival
   - unittest/llmapi/apps/test_request_metrics.py::test_input_metrics_survive_headers_disagg_and_jsonl
   - unittest/llmapi/apps/test_request_metrics.py::test_input_metrics_are_request_local_and_exported
+  - unittest/llmapi/apps/test_request_metrics.py::test_file_middleware_intercepts_detail_headers
+  - unittest/llmapi/apps/test_request_metrics.py::test_record_is_submitted_when_stream_is_cancelled_before_final_body
+  - unittest/llmapi/apps/test_request_metrics.py::test_record_is_submitted_when_client_disconnects_at_done
   - unittest/llmapi/apps/test_responses_custom_tools.py
   - unittest/llmapi/apps/test_responses_deepseek_v41_namespaces.py
   - unittest/llmapi/apps/test_responses_input_preprocess.py
@@ -466,6 +470,7 @@ l0_cpu:
   - unittest/llmapi/apps/test_responses_usage.py
   - unittest/llmapi/apps/test_serve_lazy_import.py
   - unittest/llmapi/apps/test_serving_extensions.py
+  - unittest/llmapi/apps/test_single_tool_call_stop.py
   - unittest/llmapi/apps/test_tool_parsers.py
   - unittest/llmapi/apps/test_web_search_shared.py
   - unittest/llmapi/test_iteration_logging.py

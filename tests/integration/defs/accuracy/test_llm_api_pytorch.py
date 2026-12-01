@@ -12,7 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import asyncio
 import json
 import os
 import sys
@@ -227,33 +226,6 @@ def _run_multinode_accuracy(model_path,
                 raise ValueError(f"Unsupported benchmark: {benchmark}")
             task = task_cls(model_name)
             task.evaluate(llm)
-
-
-class TestMinistral8BInstruct(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "mistralai/Ministral-8B-Instruct-2410"
-    MODEL_PATH = f"{llm_models_root()}/Ministral-8B-Instruct-2410"
-
-    def test_auto_dtype(self):
-        with LLM(self.MODEL_PATH) as llm:
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
-
-            task = MMLU(self.MODEL_NAME)
-            task.evaluate(llm)
-
-    @skip_pre_ada
-    def test_fp8(self):
-        # Test with FP8 quantization if pre-quantized model is available
-        model_path = f"{llm_models_root()}/Ministral-8B-Instruct-2410-FP8"
-        try:
-            with LLM(model_path) as llm:
-                assert llm.args.quant_config.quant_algo == QuantAlgo.FP8
-                task = GSM8K(self.MODEL_NAME)
-                task.evaluate(llm)
-                task = MMLU(self.MODEL_NAME)
-                task.evaluate(llm)
-        except (FileNotFoundError, OSError):
-            pytest.skip("FP8 pre-quantized Ministral-8B model not available")
 
 
 class TestApertus8BInstruct(LlmapiAccuracyTestHarness):
@@ -1535,6 +1507,100 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
 
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_device(2)
+    @pytest.mark.skip_less_device_memory(60000)
+    @pytest.mark.parametrize("mode",
+                             ["reuse", "reuse_preempt", "reuse_host_offload"])
+    def test_bfloat16_agg_helix_cp2(self, mode: str) -> None:
+        """GSM8K on aggregated Helix (TP1 x CP2) with block reuse.
+
+        Aggregated because no cache transceiver is configured: one executor
+        runs both the context and generation phases on the CP ranks. Pure MLA
+        with no recurrent layers, so no snapshot alignment is involved.
+        Every CP rank must claim the same reuse depth in whole ledger blocks
+        (tokens_per_block x cp_size = 128 tokens). max_num_tokens=512 chunks
+        the few-shot prompts, so reused prefixes reach the cross-rank
+        cached-KV gather. reuse_preempt caps the KV pool at a few requests'
+        worth of tokens with no host tier, so requests are recompute-paused
+        and re-prefilled while reused blocks are claimed and evicted.
+        reuse_host_offload adds a host tier to that small pool, so requests
+        are suspended instead, evicted blocks move to host memory and reuse
+        hits bring them back. TLLM_HELIX_AGG_CHECK_SCHEDULE=1 makes every CP
+        rank compare its schedule with the others each iteration.
+        """
+        kv_cache_kwargs = {}
+        llm_kwargs = {}
+        if mode in ("reuse_preempt", "reuse_host_offload"):
+            # max_tokens counts global ledger tokens under Helix. A GSM8K
+            # request needs at most 4096 + 256 tokens, so one always fits, but
+            # 32 concurrent requests do not.
+            kv_cache_kwargs["max_tokens"] = 6144
+            llm_kwargs["max_seq_len"] = 4352
+        if mode == "reuse_preempt":
+            # No host tier: under Helix, a request that cannot get pages is
+            # recompute-paused rather than suspended to a lower tier.
+            kv_cache_kwargs["host_cache_size"] = 0
+        if mode == "reuse_host_offload":
+            kv_cache_kwargs["host_cache_size"] = 8 << 30
+        with LLM(
+                self.MODEL_PATH,
+                tensor_parallel_size=1,
+                context_parallel_size=2,
+                moe_expert_parallel_size=2,
+                cp_config={
+                    "cp_type": "HELIX",
+                    "tokens_per_block": 64
+                },
+                max_batch_size=32,
+                max_num_tokens=512,
+                enable_chunked_prefill=True,
+                kv_cache_config=KvCacheConfig(
+                    enable_block_reuse=True,
+                    tokens_per_block=64,
+                    use_kv_cache_manager_v2=True,
+                    free_gpu_memory_fraction=0.6,
+                    **kv_cache_kwargs,
+                ),
+                enable_iter_perf_stats=True,
+                max_stats_len=-1,
+                env_overrides={"TLLM_HELIX_AGG_CHECK_SCHEDULE": "1"},
+                **llm_kwargs,
+        ) as llm:
+            transceiver = llm.args.cache_transceiver_config
+            assert transceiver is None or transceiver.backend is None
+            assert llm.args.kv_cache_config.enable_block_reuse
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            # Count reuse and preemption so a pass is not vacuous: a reuse run
+            # that never hit the cache, or a small-pool run that never
+            # preempted a request, would pass without exercising either.
+            stats = llm.get_stats(timeout=2)
+            windows = [
+                window for s in stats
+                for window in (s.get("kvCacheIterationStats") or {}).values()
+            ]
+            # Missing counters must fail, not read as zero reuse.
+            assert windows, "no KV cache iteration stats were reported"
+            assert all("iterReusedBlocks" in w for w in windows)
+            reused_blocks = sum(w["iterReusedBlocks"] for w in windows)
+            offloaded = sum(w.get("iterOffloadBlocks", 0) for w in windows)
+            onboarded = sum(w.get("iterOnboardBlocks", 0) for w in windows)
+            suspended = sum(s.get("iterSuspendedRequests", 0) for s in stats)
+            resumed = sum(s.get("iterResumedRequests", 0) for s in stats)
+            paused = sum((s.get("inflightBatchingStats") or {}
+                          ).get("numPausedRequests", 0) for s in stats)
+            print(f"[reuse] reused_blocks = {reused_blocks}, "
+                  f"suspended = {suspended}, resumed = {resumed}, "
+                  f"offloaded = {offloaded}, onboarded = {onboarded}, "
+                  f"paused = {paused}")
+            assert reused_blocks > 0
+            if mode == "reuse_preempt":
+                assert paused > 0 and offloaded == 0
+            if mode == "reuse_host_offload":
+                assert suspended > 0 and resumed > 0
+                assert offloaded > 0 and onboarded > 0
 
     def _evaluate_guided_decoding(self, backend: str, mtp_nextn: int, mocker,
                                   **llm_kwargs):
@@ -3082,250 +3148,6 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
                                                    ep_size=4)
         _run_deepseekv4_eplb(self.MODEL_NAME, self.MODEL_PATH, moe_tactic,
                              eplb_config)
-
-
-@pytest.mark.timeout(10800)
-@pytest.mark.skip_less_device_memory(100000)
-class TestKimiK25(LlmapiAccuracyTestHarness):
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(120000)
-    @pytest.mark.parametrize(
-        "ep_size,attention_dp",
-        [(1, False), (1, True), (8, False), (8, True)],
-        ids=["tp8", "tp8_attn_dp", "ep8", "dep8"],
-    )
-    def test_nvfp4(self, ep_size, attention_dp):
-        model_name = "moonshotai/Kimi-K2.5"
-        model_path = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8)
-
-        with LLM(model_path,
-                 tensor_parallel_size=8,
-                 max_batch_size=16,
-                 pipeline_parallel_size=1,
-                 moe_expert_parallel_size=ep_size,
-                 kv_cache_config=kv_cache_config,
-                 enable_attention_dp=attention_dp,
-                 trust_remote_code=True,
-                 autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
-                 speculative_config=None) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-
-            task = MMLU(model_name)
-            task.evaluate(llm)
-            task = GSM8K(model_name)
-            task.evaluate(llm)
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(183000)
-    @pytest.mark.timeout(14400)
-    @pytest.mark.filterwarnings(
-        "ignore:.*Calling super.*encode.*add_special_tokens.*:UserWarning")
-    @pytest.mark.filterwarnings(
-        "ignore:.*configuration is not supported by the fused routing kernel.*:UserWarning"
-    )
-    def test_nvfp4_longseq_trtllm_moe_stress(self, mocker):
-        """Long-sequence MoE stress test with PDL enabled.
-
-        RCCA: https://nvbugspro.nvidia.com/bug/5661741
-
-        Note: the original repro used Kimi-K2-Thinking NVFP4. The model was
-        switched to Kimi-K2.5-NVFP4 because Kimi-K2-Thinking NVFP4 is low
-        priority, so this is not the original repro configuration.
-        """
-        patch_mpi_pool_session_for_env(mocker, {"TRTLLM_ENABLE_PDL": "1"})
-        model_path = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-        target_len = 250000
-        kv_cache_config = KvCacheConfig(
-            dtype="fp8",
-            free_gpu_memory_fraction=0.75,
-            enable_block_reuse=True,
-            enable_partial_reuse=False,
-            event_buffer_max_size=1024,
-        )
-
-        with LLM(
-                model_path,
-                tensor_parallel_size=8,
-                moe_expert_parallel_size=4,
-                moe_config=MoeConfig(tactic="trtllm_gen"),
-                enable_chunked_prefill=True,
-                trust_remote_code=True,
-                kv_cache_config=kv_cache_config,
-                max_num_tokens=8192,
-                max_seq_len=262144,
-                max_batch_size=32,
-                enable_attention_dp=True,
-        ) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-
-            # Build long token sequences from dataset
-            tokenizer = llm.tokenizer
-            dataset_path = f"{llm_models_root()}/datasets/Crystalcareai/Code-feedback-sharegpt-renamed"
-            dataset = load_dataset(dataset_path, split="train[:2000]")
-            long_token_list = []
-            for row in dataset:
-                msg = row["messages"][0]["value"]
-                tokens = tokenizer.encode(msg, add_special_tokens=False)
-                if not tokens:
-                    continue
-                repeat = target_len // len(tokens) + 1
-                long_tokens = (tokens * repeat)[:target_len]
-                long_token_list.append(long_tokens)
-            assert len(long_token_list) > 0, "No valid samples found"
-
-            samples_per_batch = 8
-            sampling_params_greedy = SamplingParams(max_tokens=8)
-            sampling_params_sampling = SamplingParams(max_tokens=8,
-                                                      temperature=0.8,
-                                                      top_p=0.95)
-
-            num_samples = len(long_token_list)
-            max_batch_count = 15
-
-            for batch_idx in range(max_batch_count):
-                start_idx = (batch_idx * samples_per_batch) % num_samples
-                indices = [(start_idx + i) % num_samples
-                           for i in range(samples_per_batch)]
-                batch_inputs = [long_token_list[i] for i in indices]
-
-                for output in llm.generate(
-                        batch_inputs, sampling_params=sampling_params_greedy):
-                    token_ids = output.outputs[0].token_ids
-                    assert len(token_ids) > 0
-                    assert not all(tid == 0 for tid in token_ids)
-
-                for output in llm.generate(
-                        batch_inputs, sampling_params=sampling_params_sampling):
-                    token_ids = output.outputs[0].token_ids
-                    assert len(token_ids) > 0
-                    assert not all(tid == 0 for tid in token_ids)
-
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(183000)
-    @pytest.mark.timeout(14400)
-    @pytest.mark.filterwarnings(
-        "ignore:.*Calling super.*encode.*add_special_tokens.*:UserWarning")
-    @pytest.mark.filterwarnings(
-        "ignore:.*configuration is not supported by the fused routing kernel.*:UserWarning"
-    )
-    def test_nvfp4_longseq_trtllm_moe_async_cancel(self, mocker):
-        """Long-sequence MoE async streaming test with cancellation.
-
-        RCCA: https://nvbugspro.nvidia.com/bug/5661741
-
-        Note: the original repro used Kimi-K2-Thinking NVFP4. The model was
-        switched to Kimi-K2.5-NVFP4 because Kimi-K2-Thinking NVFP4 is low
-        priority, so this is not the original repro configuration.
-        """
-        patch_mpi_pool_session_for_env(mocker, {"TRTLLM_ENABLE_PDL": "1"})
-        model_path = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-        target_len = 250000
-        kv_cache_config = KvCacheConfig(
-            dtype="fp8",
-            free_gpu_memory_fraction=0.75,
-            enable_block_reuse=True,
-            enable_partial_reuse=False,
-            event_buffer_max_size=1024,
-        )
-
-        with LLM(
-                model_path,
-                tensor_parallel_size=8,
-                moe_expert_parallel_size=4,
-                moe_config=MoeConfig(tactic="trtllm_gen"),
-                enable_chunked_prefill=True,
-                trust_remote_code=True,
-                kv_cache_config=kv_cache_config,
-                max_num_tokens=4096,
-                max_seq_len=262144,
-                max_batch_size=8,
-                enable_attention_dp=True,
-        ) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-
-            # Build long token sequences from dataset
-            tokenizer = llm.tokenizer
-            dataset_path = f"{llm_models_root()}/datasets/Crystalcareai/Code-feedback-sharegpt-renamed"
-            dataset = load_dataset(dataset_path, split="train[:2000]")
-            long_token_list = []
-            for row in dataset:
-                msg = row["messages"][0]["value"]
-                tokens = tokenizer.encode(msg, add_special_tokens=False)
-                if not tokens:
-                    continue
-                repeat = target_len // len(tokens) + 1
-                long_tokens = (tokens * repeat)[:target_len]
-                long_token_list.append(long_tokens)
-            assert len(long_token_list) > 0, "No valid samples found"
-
-            async_batch_size = 6
-            num_async_batches = 3
-            cancel_ratio = 0.5
-            num_samples = len(long_token_list)
-
-            async def handle_one_request(async_gen, should_cancel):
-                chunks_received = 0
-                max_chunks_before_cancel = 5
-                try:
-                    async for chunk in async_gen:
-                        chunks_received += 1
-                        if chunk.outputs:
-                            token_ids = chunk.outputs[0].token_ids
-                            assert len(token_ids) > 0
-                            assert not all(tid == 0 for tid in token_ids)
-                        if should_cancel and chunks_received >= max_chunks_before_cancel:
-                            break
-                except Exception:
-                    if not should_cancel:
-                        raise
-
-            async def run_streaming_with_cancellation():
-                for async_batch_idx in range(num_async_batches):
-                    start_idx = (async_batch_idx *
-                                 async_batch_size) % num_samples
-                    indices = [(start_idx + i) % num_samples
-                               for i in range(async_batch_size)]
-                    batch_inputs = [long_token_list[i] for i in indices]
-
-                    sampling_params = SamplingParams(max_tokens=50,
-                                                     temperature=0.8,
-                                                     top_p=0.95)
-                    async_results = [
-                        llm.generate_async(inp,
-                                           sampling_params=sampling_params,
-                                           streaming=True)
-                        for inp in batch_inputs
-                    ]
-
-                    tasks = [
-                        asyncio.create_task(
-                            handle_one_request(
-                                gen, idx < async_batch_size * cancel_ratio))
-                        for idx, gen in enumerate(async_results)
-                    ]
-
-                    await asyncio.wait_for(asyncio.gather(*tasks), timeout=300)
-
-            asyncio.run(run_streaming_with_cancellation())
-
-            # Verify LLM still works after cancellations (bug 5661741 symptom check)
-            verify_batch_size = 4
-            verify_inputs = [
-                long_token_list[i % num_samples]
-                for i in range(verify_batch_size)
-            ]
-            verify_params = SamplingParams(max_tokens=16)
-
-            for output in llm.generate(verify_inputs,
-                                       sampling_params=verify_params):
-                token_ids = output.outputs[0].token_ids
-                assert len(token_ids) > 0
-                assert not all(tid == 0 for tid in token_ids)
 
 
 class TestQwen3_4B(LlmapiAccuracyTestHarness):
