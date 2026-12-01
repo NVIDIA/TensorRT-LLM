@@ -80,7 +80,10 @@ The following are not supported with aggregated Helix:
 - A disk cache tier, a remote cache level, or a KV cache connector.
 - KV pool rebalance (`kv_cache_config.enable_kv_pool_rebalance`).
 - Attention DP with `pipeline_parallel_size > 1`.
-- A separate draft KV cache manager or draft-owned K/V layers for speculative decoding.
+- A separate draft KV cache manager, or draft layers in the target's KV cache that
+  store both K and V. A drafter that keeps only K latents in the target's cache,
+  such as DSpark, is supported: its latents are sharded by page over the CP ranks
+  like the target's.
 - KV cache compression.
 
 ### KV Cache Block Reuse
