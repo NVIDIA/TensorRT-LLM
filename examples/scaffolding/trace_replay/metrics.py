@@ -184,8 +184,8 @@ def compute_replay_run_metrics(
 #
 #     window start = start time of the ``excl``-th admitted session
 #                    (the admission that fills the last slot)
-#     window end   = end time of the ``(N - excl + 1)``-th admitted session
-#                    (the first drain session's completion)
+#     window end   = end time of the ``(N - excl + 1)``-th completed session
+#                    (the completion that drops active concurrency below ``excl``)
 #
 # with ``excl = max(1, min(concurrency, max_batch_size * dp_size))``. Job
 # membership is completion-based: a session counts if it *completes* inside the
@@ -217,7 +217,7 @@ def compute_steady_state_window(
         }
     admission_order = sorted(range(n_sessions), key=lambda i: (session_start_offset_s[i], i))
     start_s = session_start_offset_s[admission_order[excl_count - 1]]
-    end_s = session_end_offset_s[admission_order[n_sessions - excl_count]]
+    end_s = sorted(session_end_offset_s)[n_sessions - excl_count]
     if end_s <= start_s:
         return {"valid": False, "reason": "empty window", "excl_count": excl_count}
     return {
