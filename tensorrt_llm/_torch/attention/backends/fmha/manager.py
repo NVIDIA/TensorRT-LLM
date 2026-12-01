@@ -423,7 +423,6 @@ class FmhaManager:
         q: torch.Tensor,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        mixed_generation: _MixedGenerationChoices,
     ) -> _FmhaCacheKey:
         """Build the dynamic FMHA cache key for one attention instance.
 
@@ -501,7 +500,9 @@ class FmhaManager:
             library_plans=tuple(
                 fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs
             ),
-            mixed_generation_rows=tuple(serves for _, serves in mixed_generation),
+            mixed_generation_rows=tuple(
+                serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
+            ),
         )
 
     def select(
@@ -514,19 +515,14 @@ class FmhaManager:
         forward_args: AttentionForwardArgs,
     ) -> Fmha | None:
         """Select an FMHA library for one forward request."""
-        mixed_generation = self._mixed_generation_choices(metadata, forward_args)
         if not _is_fmha_cache_enabled():
-            return self._select_uncached(
-                attn, q, k, v, metadata, forward_args, mixed_generation=mixed_generation
-            )
+            return self._select_uncached(attn, q, k, v, metadata, forward_args)
 
-        cache_key = self._make_cache_key(q, metadata, forward_args, mixed_generation)
+        cache_key = self._make_cache_key(q, metadata, forward_args)
         fmha = self._cache.get(cache_key)
         if fmha is not None:
             if self._cache_sanity_check_enabled:
-                uncached_fmha = self._select_uncached(
-                    attn, q, k, v, metadata, forward_args, mixed_generation=mixed_generation
-                )
+                uncached_fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
                 if not _fmha_cache_values_match(fmha, uncached_fmha):
                     uncached_inputs = _snapshot_fmha_cache_inputs(q, k, v, metadata, forward_args)
                     input_diff = _format_fmha_cache_input_diff(
@@ -548,9 +544,7 @@ class FmhaManager:
                     )
             return fmha
 
-        fmha = self._select_uncached(
-            attn, q, k, v, metadata, forward_args, mixed_generation=mixed_generation
-        )
+        fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
         if fmha is None:
             return None
         self._cache[cache_key] = fmha
@@ -569,14 +563,14 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        *,
-        mixed_generation: _MixedGenerationChoices | None = None,
     ) -> Fmha | None:
         if attn.is_mla_enable:
             return self._select_mla(q, k, v, metadata, forward_args)
-        if mixed_generation is None:
-            mixed_generation = self._mixed_generation_choices(metadata, forward_args)
-        declined = tuple(fmha for fmha, serves in mixed_generation if not serves)
+        declined = tuple(
+            fmha
+            for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
+            if not serves
+        )
         return self._select_non_mla(attn, q, k, v, metadata, forward_args, declined)
 
     def _mixed_generation_choices(

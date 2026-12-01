@@ -16,6 +16,7 @@
 import gc
 import weakref
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -355,9 +356,11 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
                 )
             )
 
-    assert all(fmha._get_context_impl() is fmha_v2 for fmha in selected)
+    assert all(isinstance(fmha, CombinedFmha) for fmha in selected)
+    combined = cast(list[CombinedFmha], selected)
+    assert all(fmha._get_context_impl() is fmha_v2 for fmha in combined)
     short_kv = xqa if with_xqa else fa4
-    assert [fmha._get_generation_impl() for fmha in selected] == [short_kv, fa4, short_kv]
+    assert [fmha._get_generation_impl() for fmha in combined] == [short_kv, fa4, short_kv]
     assert selected[2] is selected[0]
 
 
