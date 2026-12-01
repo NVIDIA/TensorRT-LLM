@@ -2625,6 +2625,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         mkdir -p "\$LLM_MODELS_ROOT/Qwen3"
                         ln -sfnT '/jet-artifacts/${smallArtifact}' "\$LLM_MODELS_ROOT/Qwen3/Qwen3-0.6B"
                         ln -sfnT '/jet-artifacts/${largeArtifact}' "\$LLM_MODELS_ROOT/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
+                        ln -sfnT '/scratch.trt_llm_data/llm-models/datasets' "\$LLM_MODELS_ROOT/datasets"
                     """
                     slurmRunCommand = """bash -ec 'test "\$LLM_MODELS_ROOT" = "${jobWorkspace}/jet-models"
                         test -r "\$LLM_MODELS_ROOT/Qwen3/Qwen3-0.6B/config.json"
