@@ -1625,7 +1625,10 @@ async def test_control_with_missing_real_proxy_rpc_returns_unavailable(
     context_worker: OpenAIServer, action: str, attached_frontend: bool
 ) -> None:
     """The real launcher/attached proxy distinguishes missing RPC from rejection."""
-    from tensorrt_llm.executor.proxy import GenerationExecutorFrontendProxy, GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.proxy import (
+        GenerationExecutorFrontendProxy,
+        GenerationExecutorProxy,
+    )
 
     proxy_type = GenerationExecutorFrontendProxy if attached_frontend else GenerationExecutorProxy
     method = getattr(proxy_type, f"{action}_context_cancellation")
@@ -1848,7 +1851,10 @@ def test_worker_capability_uses_running_engine_and_rank(rank: int, supported: ob
 @pytest.mark.parametrize("attached_frontend", [False, True])
 def test_executor_proxy_capability_queries_shared_owner(attached_frontend: bool) -> None:
     """Launcher and attached frontends query the same authenticated worker owner."""
-    from tensorrt_llm.executor.proxy import GenerationExecutorFrontendProxy, GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.proxy import (
+        GenerationExecutorFrontendProxy,
+        GenerationExecutorProxy,
+    )
 
     proxy_type = GenerationExecutorFrontendProxy if attached_frontend else GenerationExecutorProxy
     rpc = Mock()
