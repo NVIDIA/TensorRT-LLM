@@ -23,6 +23,7 @@ import torch
 
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
+from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.serve.openai_protocol.chat import (ChatCompletionRequest,
                                                      ChatCompletionResponse)
 from tensorrt_llm.serve.openai_protocol.common import (
@@ -158,7 +159,9 @@ def to_disaggregated_params(
     if ctx_usage is not None and not isinstance(ctx_usage, UsageInfo):
         ctx_usage = UsageInfo.model_validate(ctx_usage)
     handoff = {}
-    if tllm_disagg_params.request_type == "context_only":
+    if (tllm_disagg_params.request_type == "context_only"
+            and tllm_disagg_params.schedule_style
+            != DisaggScheduleStyle.GENERATION_FIRST):
         handoff = {
             name: getattr(tllm_disagg_params, name)
             for name in _MULTIMODAL_HANDOFF_FIELDS

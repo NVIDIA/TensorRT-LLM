@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -183,8 +183,6 @@ def test_multimodal_spans_round_trip_through_openai_json():
 
 def _multimodal_handoff(request_type):
     """What a context worker returns for one image: cache identity and portable mRoPE."""
-    from dataclasses import asdict
-
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
     from tensorrt_llm.inputs.multimodal import MultimodalInput
 
@@ -232,6 +230,15 @@ def test_multimodal_handoff_round_trips_through_openai_json(request_type):
     encoded = to_disaggregated_params(original).model_dump_json()
     # The router turns the context reply into the generation request.
     received = OpenAIDisaggregatedParams.model_validate_json(encoded)
+    assert set(received.model_dump()["multimodal_input"]) == {
+        "multimodal_hashes",
+        "multimodal_positions",
+        "multimodal_lengths",
+        "multimodal_uuids",
+        "multimodal_item_run_cu_offsets",
+        "multimodal_run_positions",
+        "multimodal_run_lengths",
+    }
     received.request_type = request_type
     restored = to_llm_disaggregated_params(received)
     assert restored == replace(original, request_type="generation_only")
@@ -279,6 +286,26 @@ def test_absent_multimodal_handoff_is_left_out_of_json():
     assert handoff <= set(params.model_dump(mode="json"))
 
 
+def test_generation_first_context_reply_omits_the_handoff():
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.serve.openai_protocol import to_disaggregated_params
+
+    params = _multimodal_handoff("context_only")
+    params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
+    reply = to_disaggregated_params(params).model_dump()
+    assert not set(_handoff_fields()).intersection(reply)
+    assert reply["first_gen_tokens"] == [17]
+
+
+def test_cache_identity_supplies_the_legacy_spans():
+    params = _multimodal_handoff("context_only")
+    restored = replace(params, multimodal_positions=None, multimodal_lengths=None)
+    assert restored.multimodal_positions == [1]
+    assert restored.multimodal_lengths == [2]
+    with pytest.raises(ValueError, match="must match the context cache identity"):
+        replace(params, multimodal_positions=[0])
+
+
 def test_generation_response_does_not_echo_multimodal_handoff():
     from tensorrt_llm.serve.openai_protocol import to_disaggregated_params
 
@@ -306,7 +333,7 @@ def test_openai_protocol_rejects_invalid_multimodal_handoff(field, update):
 
     from tensorrt_llm.serve.openai_protocol import DisaggregatedParams as OpenAIDisaggregatedParams
 
-    payload = getattr(_multimodal_handoff("generation_only"), field)
+    payload = asdict(_multimodal_handoff("generation_only"))[field]
     OpenAIDisaggregatedParams(request_type="generation_only", **{field: payload})
     with pytest.raises(ValidationError):
         OpenAIDisaggregatedParams(request_type="generation_only", **{field: {**payload, **update}})

@@ -180,9 +180,7 @@ class TensorBytesHandle(OpenAIBaseModel):
 
 
 # Context worker -> generation worker only. to_disaggregated_params() sets them
-# only for context-only results (a generation response would echo the request's
-# copies), and to_llm_disaggregated_params() passes them only to generation-only
-# requests.
+# only for context replies that can feed a generation request.
 _MULTIMODAL_HANDOFF_FIELDS = ("multimodal_input", "mrope_position_ids_handle",
                               "mrope_position_deltas_handle")
 

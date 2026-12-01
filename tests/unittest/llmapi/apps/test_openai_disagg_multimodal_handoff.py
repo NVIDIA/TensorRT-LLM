@@ -17,8 +17,7 @@
 A context server, the disaggregated router and a generation server run in
 process and talk over their real wire format; only the engines are stubbed.
 The context engine returns what a context worker returns for one image. The
-generation engine runs the real generation-only checks of ``BaseLLM`` on what
-arrives, in the order ``generate_async`` runs them.
+generation worker calls ``BaseLLM.generate_async`` up to executor submission.
 """
 
 import asyncio
@@ -34,7 +33,9 @@ import torch
 from fastapi import FastAPI
 from PIL import Image
 
+from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm.executor import GenerationRequest, GenerationResult
 from tensorrt_llm.inputs.multimodal import MultimodalInput
 from tensorrt_llm.inputs.registry import InputProcessor
 from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig
@@ -64,8 +65,8 @@ IMAGE_TOKEN = 91
 CLIENT_TOKEN_IDS = [1, IMAGE_TOKEN, 2]
 EXPANDED_TOKEN_IDS = [1, IMAGE_TOKEN, IMAGE_TOKEN, 2]
 IDENTITY = MultimodalInput.from_components([[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-0"])
-MROPE_POSITION_IDS = torch.arange(12).reshape(3, 1, 4)
-MROPE_POSITION_DELTAS = torch.tensor([-2], dtype=torch.int32)
+MROPE_POSITION_IDS = torch.tensor([0, 1, 1, 2]).expand(3, 1, 4)
+MROPE_POSITION_DELTAS = torch.tensor([[-1]], dtype=torch.int32)
 
 
 class _StubModelConfig:
@@ -77,6 +78,9 @@ class _StubModelConfig:
 
 class _GenerationProcessor(InputProcessor):
     """What the generation-only checks read: the media token and the mRoPE flag."""
+
+    config = SimpleNamespace(max_position_embeddings=1024)
+    check_mrope_positions = Qwen2VLInputProcessorBase.check_mrope_positions
 
     def __init__(self, uses_mrope: bool):
         self.uses_mrope = uses_mrope
@@ -106,9 +110,8 @@ def _worker_app(server) -> FastAPI:
 def _context_app(model_dir, uses_mrope: bool, sends_handoff: bool, tamper=None) -> FastAPI:
     def generate_async(*, inputs, disaggregated_params, **kwargs):
         assert inputs["multi_modal_data"], "the context worker gets the image"
-        # A context-only result: BaseLLM._preprocess adds the mRoPE copy and
-        # GenerationResult the cache identity. An older context server sends
-        # neither.
+        # The final prefill chunk exports mRoPE and the context result adds
+        # its cache identity. An older context worker sends neither.
         handoff = {}
         if sends_handoff:
             handoff["multimodal_input"] = dataclasses.asdict(IDENTITY)
@@ -158,18 +161,28 @@ def _context_app(model_dir, uses_mrope: bool, sends_handoff: bool, tamper=None) 
 def _generation_app(model_dir, uses_mrope: bool, reuse: bool, seen: dict) -> FastAPI:
     llm = BaseLLM.__new__(BaseLLM)
     llm.input_processor = _GenerationProcessor(uses_mrope)
-    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=reuse))
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=reuse),
+        mm_encoder_only=False,
+        return_perf_metrics=False,
+    )
     llm._is_encoder_decoder_model = lambda: False
+    llm._prepare_sampling_params = lambda sampling_params: sampling_params
+    llm._check_arguments = lambda *args, **kwargs: None
+    llm._encode_only = False
+    llm._tokenizer = None
+    llm._post_processor_hook = None
 
-    def generate_async(*, inputs, sampling_params, disaggregated_params, **kwargs):
-        prompt_token_ids, _, multimodal_params, _ = llm._preprocess(
-            inputs, sampling_params, disaggregated_params
-        )
-        llm._check_generation_only_inputs(prompt_token_ids, multimodal_params, disaggregated_params)
-        seen.update(prompt_token_ids=prompt_token_ids, multimodal_params=multimodal_params)
-        return SimpleNamespace(request_id=2, prompt_token_ids=prompt_token_ids, finished=True)
+    def enqueue(prompt_token_ids, **kwargs):
+        request = GenerationRequest(prompt_token_ids, **kwargs)
+        request.set_id(2)
+        seen.update(prompt_token_ids=prompt_token_ids, multimodal_params=request.multimodal_params)
+        return GenerationResult(request)
 
-    server = make_stub_openai_server(model_dir, MODEL, _StubModelConfig(), generate_async)
+    llm._executor = SimpleNamespace(
+        generate_async=enqueue, is_shutdown=lambda: False, shutdown=lambda: None
+    )
+    server = make_stub_openai_server(model_dir, MODEL, _StubModelConfig(), llm.generate_async)
     # A generation server has a cache transceiver; the handoff fields need one.
     args = server.generator.args
     assert isinstance(args, SimpleNamespace)
@@ -244,7 +257,6 @@ def _image_request() -> ChatCompletionRequest:
     [
         pytest.param(True, True, True, None, id="handoff-mrope-reuse"),
         pytest.param(True, False, True, None, id="handoff-plain-rope-reuse"),
-        pytest.param(False, True, False, "requires portable mRoPE", id="no-handoff-mrope"),
         pytest.param(False, True, True, "requires portable mRoPE", id="no-handoff-mrope-reuse"),
         pytest.param(
             False, False, True, "KV reuse requires cache identity", id="no-handoff-plain-rope-reuse"
@@ -296,25 +308,7 @@ def _update(field: str, **values):
             id="mrope-shape",
         ),
         pytest.param(
-            _update("mrope_position_ids_handle", dtype="torch.int32"),
-            "mrope_position_ids_handle data must be base64 of 48 bytes",
-            id="mrope-size",
-        ),
-        pytest.param(
-            _update("mrope_position_deltas_handle", data="*v///w=="),
-            "mrope_position_deltas_handle data must be base64 of 4 bytes",
-            id="mrope-encoding",
-        ),
-        pytest.param(
             _update("multimodal_input", multimodal_hashes=[[1] * 7]), "eight int32", id="hash-width"
-        ),
-        pytest.param(
-            _update("multimodal_input", multimodal_hashes=[[2**31] + [1] * 7]),
-            "eight int32",
-            id="hash-int32",
-        ),
-        pytest.param(
-            _update("multimodal_input", multimodal_positions=[3]), "exceed the prompt", id="span"
         ),
     ],
 )

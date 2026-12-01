@@ -3306,6 +3306,14 @@ class OpenAIServer(_VideoRoutesMixin):
                     prompt, dict) else None
                 if isinstance(token_ids, _np.ndarray):
                     prompt["prompt_token_ids"] = token_ids.tolist()
+            if (disaggregated_params is not None
+                    and disaggregated_params.request_type == "generation_only"
+                    and resolve_media and not mm_item_order and not mm_data
+                    and not mm_embeddings
+                    and disaggregated_params.multimodal_positions is None):
+                # This worker rendered the original text without any media parts.
+                disaggregated_params.multimodal_positions = []
+                disaggregated_params.multimodal_lengths = []
             if mm_data:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
