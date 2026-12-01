@@ -6124,7 +6124,7 @@ class PyExecutor:
                 # The cache was dropped and the shared cursor rewound, so drop
                 # the paired draft pool too or it describes abandoned progress.
                 if self.enable_joint_kv_cache_reuse:
-                    self.draft_kv_cache_manager.free_resources(req)
+                    self.draft_kv_cache_manager.free_unadmitted(req)
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
@@ -7362,6 +7362,16 @@ class PyExecutor:
 
                 if self._is_kv_manager_v2 and self._can_pause_for_rebalance():
                     self._maybe_rebalance_kv_pools()
+                if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
+                                                      "_layer_major", False):
+                    # Capacity boundary (CoReba doc 44): before this iteration builds any page table, and right
+                    # after a ratio change so its displaced positions never reach a forward. A repack moves blocks
+                    # under the in-flight batch, so drain it first, as a rebalance does.
+                    lane_reason = self.kv_cache_manager.lane_boundary_due()
+                    if lane_reason is not None:
+                        torch.cuda.current_stream().synchronize()
+                        self._consume_previous_batch_for_rebalance()
+                        self.kv_cache_manager.run_lane_boundary(lane_reason)
 
                 if self._packed_sync_enabled:
                     # No input copy is in flight in this loop, so the voted
@@ -8220,6 +8230,19 @@ class PyExecutor:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
 
+        if not mgr.impl.adjust_needs_suspend:
+            # Copy-based rebalancing, in place: adjust() copies the blocks of active requests on
+            # the execution stream's timeline and rewrites their block indices. Or only the host
+            # arena is re-split, which moves cached host pages and none an active request holds.
+            # Either way nothing is suspended. Quiescence is still required: no forward may be in
+            # flight.
+            try:
+                mgr.impl.adjust()
+            except OutOfPagesError as e:
+                logger.warning(f"KV pool adjust() failed: {e!r}")
+            self._kv_cache_capacity = self._read_kv_cache_capacity()
+            return
+
         paused: List[LlmRequest] = []
         for req in self.active_requests:
             if mgr.is_request_active(req.py_request_id):
@@ -8502,6 +8525,16 @@ class PyExecutor:
 
                 if self._is_kv_manager_v2 and self._can_pause_for_rebalance():
                     self._maybe_rebalance_kv_pools()
+                if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
+                                                      "_layer_major", False):
+                    # Capacity boundary (CoReba doc 44): before this iteration builds any page table, and right
+                    # after a ratio change so its displaced positions never reach a forward. A repack moves blocks
+                    # under the in-flight batch, so drain it first, as a rebalance does.
+                    lane_reason = self.kv_cache_manager.lane_boundary_due()
+                    if lane_reason is not None:
+                        torch.cuda.current_stream().synchronize()
+                        self._consume_previous_batch_for_rebalance()
+                        self.kv_cache_manager.run_lane_boundary(lane_reason)
 
                 loop_head = None
                 flush_transfer_errors = False
