@@ -266,7 +266,9 @@ def test_route_offsets_follow_layout_changes_without_replanning(
     layouts = ([36, 92], [64, 64], [36, 92])
     cases = [_make_case(lens, seed=40 + i) for i, lens in enumerate(layouts)]
     k_cache, v_cache, block_table = cases[0][1], cases[0][2], cases[0][3]
-    monkeypatch.setattr(prims_ts_core, "_CORE", prims_ts_core._PrimsTSSparseCore())
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    monkeypatch.setattr(prims_ts_core, "_PREFILL_ROUTE_CACHE_SIZE", 2)
     wrapper_cls, workspace_size, make_qo_indptr = prims_ts_core._prims_ts_api()
     route_builder = mock.Mock(wraps=make_qo_indptr)
     monkeypatch.setattr(
@@ -306,6 +308,15 @@ def test_route_offsets_follow_layout_changes_without_replanning(
     fi_metadata._prepare_q_token_kv_block_sparse_attention = counted
     try:
         outputs = [run(case, lens).clone() for case, lens in zip(cases, layouts)]
+        assert route_builder.call_count == 2
+        # A hit leaves the insertion order intact, so a third layout evicts the first.
+        new_layout = [48, 80]
+        run(_make_case(new_layout, seed=43), new_layout)
+        assert len(core._host_route_offsets) == 2
+        assert route_builder.call_count == 3
+        rebuilt = run(cases[0], layouts[0]).clone()
+        assert route_builder.call_count == 4
+
         # Negative control: a different route count is a new plan and must
         # re-prepare, which shows the counter is live.
         control = _make_case([38, 92], seed=50)
@@ -314,9 +325,10 @@ def test_route_offsets_follow_layout_changes_without_replanning(
         fi_metadata._prepare_q_token_kv_block_sparse_attention = original
     torch.cuda.synchronize()
     assert prepares == 1
-    assert route_builder.call_count == 3
+    assert route_builder.call_count == 5
     for out, ref in zip(outputs, expected):
         assert torch.equal(out, ref)
+    assert torch.equal(rebuilt, expected[0])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -327,7 +339,8 @@ def test_qsa_clamp_cast_fp8_matches_torch_for_packed_queries(dtype: torch.dtype)
 
     qkv = torch.empty((9, 8, 256), dtype=dtype, device="cuda")
     q = qkv[:, :6]
-    q.normal_(std=300)
+    generator = torch.Generator(device=q.device).manual_seed(0)
+    q.normal_(std=300, generator=generator)
     q[0, 0, :12] = torch.tensor(
         [
             float("nan"),

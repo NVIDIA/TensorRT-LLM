@@ -73,7 +73,16 @@ def triton_qsa_clamp_cast_fp8(q: torch.Tensor) -> torch.Tensor:
     block_rows, block_cols = 8, 1024
     grid = (triton.cdiv(rows, block_rows), triton.cdiv(width, block_cols))
     _qsa_clamp_cast_fp8_kernel[grid](
-        q, out, rows, q.stride(0), width, _FP8_E4M3_MAX, block_rows, block_cols, num_warps=8
+        q,
+        out,
+        rows,
+        q.stride(0),
+        width,
+        _FP8_E4M3_MAX,
+        block_rows,
+        block_cols,
+        # pyrefly: ignore [unexpected-keyword]
+        num_warps=8,
     )
     return out
 
