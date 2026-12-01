@@ -314,6 +314,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # when actual per-batch sequence lengths vary. Only set by
     # EncoderCUDAGraphRunner; None elsewhere.
     max_context_q_len_override: Optional[int] = None
+    # Set by EncoderCUDAGraphRunner for padded token-mode graphs, whose replays
+    # leave rows no sequence covers.
+    zero_fill_attention_output: bool = False
 
     # Flags to enable spec-dec mode (multi-query mode) in TRTLLM XQA Kernels
     # spec decoding mode can be enabled for non-TRTLLM-gen kernels (pre-Blackwell XQA kernels)
@@ -4457,21 +4460,26 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if out_dtype is None:
             out_dtype = q.dtype
         v_head_size = self.out_head_size(is_gen_only)
+        # Padded token-mode encoder graph replays leave rows no sequence covers
+        # (past the last sequence or between fixed slots); they must stay finite
+        # for the masked K/V loads of the next layer.
+        new_output = (q.new_zeros
+                      if metadata.zero_fill_attention_output else q.new_empty)
         if use_nvfp4_output:
             num_nvfp4_elements_per_container = 2
             scaling_vector_size = 16
             size_per_token = self.num_heads * v_head_size
-            output = q.new_empty(
+            output = new_output(
                 (num_tokens,
                  size_per_token // num_nvfp4_elements_per_container),
                 dtype=torch.uint8)
             padded_row, padded_col = compute_swizzled_sf_shape(
                 num_tokens, size_per_token // scaling_vector_size)
-            output_sf = q.new_empty(padded_row * padded_col, dtype=torch.uint8)
+            output_sf = new_output(padded_row * padded_col, dtype=torch.uint8)
             return [output, output_sf]
         return [
-            q.new_empty((num_tokens, self.num_heads * v_head_size),
-                        dtype=out_dtype)
+            new_output((num_tokens, self.num_heads * v_head_size),
+                       dtype=out_dtype)
         ]
 
     @property

@@ -3180,6 +3180,9 @@ class EncoderCUDAGraphRunner:
         # Lock FMHA kernel launch params to the padded max_seq_len so the
         # cubin + grid dims stay constant across replays for this key.
         graph_attn_metadata.max_context_q_len_override = padded_max_seq_len
+        graph_attn_metadata.zero_fill_attention_output = (self.padding_enabled
+                                                          and
+                                                          not self.feature_mode)
 
         # Bind graph metadata to stable host seq_lens storage. The storage may
         # be pinned or pageable; only captured H2D copies require pinned memory.
