@@ -523,6 +523,58 @@ def test_failed_item_fences_cached_pools(reuse_cache, monkeypatch):
     assert s2._real is not real  # fresh pool, no reuse across the failure
 
 
+def test_pool_checked_out_across_a_failed_item_is_retired(reuse_cache, monkeypatch):
+    """A pool checked out across a failed test is retired, not cached.
+
+    A class- or module-scoped LLM holds its pool across its tests and returns it
+    at the scope's last teardown, after the failure fence ran.
+    """
+    from test_common import session_reuse_hooks as hooks
+
+    monkeypatch.setattr(hooks, "REUSE", reuse_cache)
+
+    s = reuse_cache.acquire(_FakePool, 2)  # the class fixture's LLM
+    real = s._real
+
+    class _FailedReport:
+        failed = True
+        nodeid = "tests/foo.py::TestBar::test_first"
+
+    hooks.pytest_runtest_logreport(_FailedReport)
+    hooks.pytest_runtest_logfinish(_FailedReport.nodeid, None)
+    assert not real.shut  # still checked out: the fence cannot reach it
+
+    s.shutdown()  # the class fixture's teardown
+    session_reuse._reap_retires()
+    assert real.shut  # retired, not cached
+    assert reuse_cache._pools == {}
+    s2 = reuse_cache.acquire(_FakePool, 2)
+    assert s2._real is not real  # fresh pool, no reuse across the failure
+
+
+def test_pool_checked_out_and_acquired_after_a_failure_is_cached(reuse_cache, monkeypatch):
+    """A pool acquired after an earlier failure goes back to the cache.
+
+    Only failures while a pool is checked out retire it.
+    """
+    from test_common import session_reuse_hooks as hooks
+
+    monkeypatch.setattr(hooks, "REUSE", reuse_cache)
+
+    class _FailedReport:
+        failed = True
+        nodeid = "tests/foo.py::test_earlier"
+
+    hooks.pytest_runtest_logreport(_FailedReport)
+    hooks.pytest_runtest_logfinish(_FailedReport.nodeid, None)
+
+    s = reuse_cache.acquire(_FakePool, 2)
+    real = s._real
+    s.shutdown()
+    assert not real.shut
+    assert reuse_cache._pools == {2: real}
+
+
 class _FakeProbeSession:
     """Fakes MpiPoolSession.submit for master-side submit_sync_per_worker tests.
 

@@ -21,7 +21,6 @@ from typing import Dict
 
 import pytest
 import torch
-from test_common.session_reuse import REUSE
 from utils.util import skip_ray
 
 from tensorrt_llm import LLM
@@ -38,7 +37,7 @@ from .model_paths import get_model_path, llama_model_path
 
 
 @contextmanager
-def _shared_llm(request: pytest.FixtureRequest, **llm_kwargs) -> Iterator[LLM]:
+def _shared_llm(**llm_kwargs) -> Iterator[LLM]:
     """Build an LLM for the tests of a class to share.
 
     The LLM serves one request before the tests start. The MPI proxy starts
@@ -50,24 +49,37 @@ def _shared_llm(request: pytest.FixtureRequest, **llm_kwargs) -> Iterator[LLM]:
     serve ``get_stats_async`` or ``get_kv_cache_events_async``: their results
     get an async queue only when the first request comes from a running loop.
 
-    The session-reuse plugin drains its cached MPI pools after a failed test
-    so that no later test gets a pool in an unknown state. The pool of a
-    shared LLM is still in use when one of its tests fails, so it is drained
-    here instead, once the LLM has returned it.
+    If one of the class's tests fails, the session-reuse plugin retires the
+    LLM's MPI pool when the LLM returns it, instead of caching it
+    (tests/test_common/session_reuse.py).
 
     Args:
-        request: The request of the class-scoped fixture.
         **llm_kwargs: Keyword arguments for ``LLM``.
 
     Yields:
         The LLM, which is shut down when the context exits.
     """
-    failed = request.session.testsfailed
     with LLM(**llm_kwargs) as llm:
         llm.generate("A", SamplingParams(max_tokens=1))
         yield llm
-    if request.session.testsfailed > failed:
-        REUSE.drain()
+
+
+def _alive(llm: LLM) -> LLM:
+    """The shared LLM, or a failure naming the cause if it already died.
+
+    When an earlier test of the class kills the engine, the next test would
+    otherwise fail with an engine error that points at itself.
+
+    Args:
+        llm: The class's shared LLM.
+
+    Returns:
+        ``llm``, if its executor is neither shut down nor fatally errored.
+    """
+    if llm._executor.is_shutdown():
+        pytest.fail("the shared LLM died in an earlier test of this class; "
+                    "that test's failure is the cause")
+    return llm
 
 
 @pytest.mark.gpu2
@@ -75,12 +87,15 @@ class TestLlmTp2:
     """Request-level checks on one TP2 LLM."""
 
     @pytest.fixture(scope="class")
-    def llm(self, request: pytest.FixtureRequest) -> Iterator[LLM]:
-        with _shared_llm(request,
-                         model=llama_model_path,
+    def shared_llm(self) -> Iterator[LLM]:
+        with _shared_llm(model=llama_model_path,
                          tensor_parallel_size=2,
                          **return_logprobs_llm_kwargs(streaming=True)) as llm:
             yield llm
+
+    @pytest.fixture
+    def llm(self, shared_llm: LLM) -> LLM:
+        return _alive(shared_llm)
 
     def test_logits_processor(self, llm: LLM) -> None:
         check_logits_processor(llm)
@@ -268,14 +283,17 @@ class TestLlmRpcTp2:
     """Generation through the RPC orchestrator on one TP2 LLM."""
 
     @pytest.fixture(scope="class")
-    def llm(self, request: pytest.FixtureRequest) -> Iterator[LLM]:
-        with _shared_llm(request,
-                         model=llama_model_path,
+    def shared_llm(self) -> Iterator[LLM]:
+        with _shared_llm(model=llama_model_path,
                          kv_cache_config=global_kvcache_config,
                          orchestrator_type="rpc",
                          tensor_parallel_size=2) as llm:
             assert isinstance(llm._executor, GenerationExecutorRpcProxy)
             yield llm
+
+    @pytest.fixture
+    def llm(self, shared_llm: LLM) -> LLM:
+        return _alive(shared_llm)
 
     def test_llm_rpc(self, llm: LLM) -> None:
         res = llm.generate("Tell me a joke",
