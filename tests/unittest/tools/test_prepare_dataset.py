@@ -261,22 +261,61 @@ def test_synthetic_dataset_token_generation_order(monkeypatch, rand_task_id):
 
     tokenizer = Mock(vocab_size=32)
     tokenizer.encode.return_value = [0]
-    args = SimpleNamespace(tokenizer=tokenizer, random_seed=17, task_id=-1,
-                           rand_task_id=rand_task_id, lora_dir="/adapters", output=None)
+    args = SimpleNamespace(tokenizer=tokenizer,
+                           random_seed=17,
+                           task_id=-1,
+                           rand_task_id=rand_task_id,
+                           lora_dir="/adapters",
+                           output=None)
     rows = []
 
-    def consume(dataset, output):
+    def consume(dataset, output, **kwargs):
         for row in dataset:
             rows.append(json.loads(row))
             if rand_task_id is None and len(rows) == 1:
                 assert tokenizer.encode.call_count == 1
 
     monkeypatch.setattr(synthetic, "write_dataset_to_file", consume)
-    result = CliRunner().invoke(
-        synthetic.token_norm_dist,
-        ["--num-requests", "3", "--input-mean", "4", "--input-stdev", "0",
-         "--output-mean", "8", "--output-stdev", "0"], obj=args)
+    result = CliRunner().invoke(synthetic.token_norm_dist, [
+        "--num-requests", "3", "--input-mean", "4", "--input-stdev", "0",
+        "--output-mean", "8", "--output-stdev", "0"
+    ],
+                                obj=args)
     assert result.exit_code == 0, result.exception
     assert len(rows) == 3
     if rand_task_id is not None:
         assert [row["lora_request"]["lora_int_id"] for row in rows] == [5, 3, 4]
+
+
+@pytest.mark.parametrize("task_id", [-1, 3])
+@pytest.mark.parametrize("existing", [False, True])
+def test_synthetic_dataset_preserves_output_on_token_error(
+        tmp_path, task_id, existing):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm.bench.dataset import prepare_synthetic_data as synthetic
+
+    output = tmp_path / "data.jsonl"
+    if existing:
+        output.write_text("previous dataset\n")
+    tokenizer = Mock(vocab_size=32)
+    tokenizer.encode.side_effect = [[0], ValueError("invalid token")]
+    args = SimpleNamespace(tokenizer=tokenizer,
+                           random_seed=17,
+                           task_id=task_id,
+                           rand_task_id=None,
+                           lora_dir="/adapters",
+                           output=output)
+
+    with pytest.raises(ValueError, match="invalid token"):
+        synthetic.token_norm_dist.main([
+            "--num-requests", "2", "--input-mean", "4", "--input-stdev", "0",
+            "--output-mean", "8", "--output-stdev", "0"
+        ],
+                                       obj=args,
+                                       standalone_mode=False)
+    if existing:
+        assert output.read_text() == "previous dataset\n"
+    else:
+        assert not output.exists()

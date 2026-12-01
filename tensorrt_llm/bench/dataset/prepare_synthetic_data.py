@@ -45,7 +45,7 @@ def _write_synthetic_dataset(root_args, input_lens, output_lens):
         input_ids = list(input_ids)
     _, task_ids, lora_config = _generate_task_ids_and_lora_config(root_args, len(input_lens))
     rows = generate_text_dataset(input_ids, output_lens, task_ids=task_ids, lora_config=lora_config)
-    write_dataset_to_file(rows, root_args.output)
+    write_dataset_to_file(rows, root_args.output, stage_rows=root_args.rand_task_id is None)
 
 
 @click.command()

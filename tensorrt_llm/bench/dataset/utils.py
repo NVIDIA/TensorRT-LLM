@@ -2,6 +2,8 @@ import json
 import math
 import os
 import random
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -99,13 +101,20 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
         yield start_ids
 
 
-def write_dataset_to_file(dataset_generator, output_file):
+def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
     if output_file is None:
         for item in dataset_generator:
             print(item)
         return
     output_file = Path(output_file)
-    os.makedirs(output_file.parent, exist_ok=True)
-    with open(output_file, "w") as f:
-        for item in dataset_generator:
-            f.write(item + "\n")
+    lines = (item + "\n" for item in dataset_generator)
+    with ExitStack() as stack:
+        if stage_rows:
+            # Token generation can fail mid-stream. Keep the destination untouched until it succeeds.
+            staged = stack.enter_context(tempfile.TemporaryFile(mode="w+"))
+            staged.writelines(lines)
+            staged.seek(0)
+            lines = staged
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        with output_file.open("w") as f:
+            f.writelines(lines)
