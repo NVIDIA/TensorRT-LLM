@@ -4712,18 +4712,42 @@ class DisaggTestCmds(NamedTuple):
             )
             thread.start()
             threads.append(thread)
+        benchmark_result: List[List[str]] = []
+        benchmark_errors: List[Exception] = []
+
+        def run_benchmark() -> None:
+            try:
+                benchmark_result.append(
+                    self._replace(disagg_serving_type="BENCHMARK").run_cmd(server_idx)
+                )
+            except BaseException as e:  # re-raised below, incl. pytest outcomes
+                benchmark_errors.append(e)
+
+        benchmark_thread = threading.Thread(
+            target=run_benchmark, name="disagg-BENCHMARK", daemon=True
+        )
+        benchmark_thread.start()
         try:
-            outputs = self._replace(disagg_serving_type="BENCHMARK").run_cmd(server_idx)
+            # A dead role never publishes its address, so the benchmark would
+            # sit in its readiness wait; stop as soon as any role fails.
+            while benchmark_thread.is_alive() and not errors:
+                benchmark_thread.join(timeout=5)
         finally:
             # Normally written by the benchmark role; stops the other roles.
             if not os.path.exists(benchmark_status_file):
                 with open(benchmark_status_file, "w") as status_file:
                     status_file.write("Done")
+            # After a failure, roles still waiting for a dead peer's address
+            # start no process and never see the status file; leave those
+            # daemon threads once the roles that did start processes stop.
+            join_timeout = 120 if errors or benchmark_errors else None
             for thread in threads:
-                thread.join()
+                thread.join(timeout=join_timeout)
         if errors:
             raise errors[0]
-        return outputs
+        if benchmark_errors:
+            raise benchmark_errors[0]
+        return benchmark_result[0]
 
     def get_cmd_str(self, server_idx: int) -> List[str]:
         return ["multi-node disaggregated server tests, please check config files"]
