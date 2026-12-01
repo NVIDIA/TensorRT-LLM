@@ -756,7 +756,8 @@ def _test_sparse_offload_long_context(
     The same prefill worker serves both generation configurations.
     Gated concurrent waves wait for all KV transfers and decode in a fixed
     request order. Paired runs must match their batch schedules and output tokens.
-    The FP8 V4 profile requires both requests at every forced decode step.
+    With ``require_full_decode_batch``, both requests must decode together at
+    every forced decode step.
 
     Exact comparisons use eager, deterministic TP attention. CUDA graph replay
     and request remapping remain covered by the native offload component tests.
@@ -873,7 +874,7 @@ def _test_sparse_offload_long_context(
             "policy": "per_request"
         }
     ctx_server_config.update(enable_chunked_prefill=True, max_num_tokens=8192)
-    if is_m3:
+    if use_decode_batch_gate:
         # Fixed prefill chunk shapes keep KV values independent of arrival timing.
         ctx_server_config["max_batch_size"] = 1
     gen_server_config.update(enable_iter_perf_stats=True,
@@ -3158,7 +3159,8 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
             index_topk=512,
             unit_tokens=4,
             block_reuse=block_reuse,
-            require_full_decode_batch=kv_dtype == "fp8")
+            require_full_decode_batch=True,
+        )
 
 
 @pytest.mark.timeout(14400)
