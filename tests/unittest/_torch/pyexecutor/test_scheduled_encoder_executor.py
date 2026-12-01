@@ -659,12 +659,23 @@ def _cuda_memory_allocated() -> int:
 def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(cause):
     with _harness(completion="multimodal", max_batch_size=1) as h:
         h.runner.embedding_device = "cuda"
+        run_done = None
         if cause == "failed":
 
             def fail_after_the_export(*args, **kwargs):
                 raise RuntimeError("bad step")
 
             h.executor._perf_manager.append_step_metrics = fail_after_the_export
+            run_done = threading.Event()
+            run = h.executor._run
+
+            def run_and_report(items):
+                try:
+                    return run(items)
+                finally:
+                    run_done.set()
+
+            h.executor._run = run_and_report
         allocated = _cuda_memory_allocated()
         h.runner.hold()
         launched = h.submit(py_multimodal_data=_image_data())
@@ -683,6 +694,8 @@ def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(caus
             else response.error_msg == "bad step"
         )
         del response
+        if run_done is not None:
+            assert run_done.wait(timeout=30)
 
         assert _cuda_memory_allocated() == allocated
         assert undelivered
