@@ -37,6 +37,7 @@ max moves differently. A target has to call it.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -97,6 +98,29 @@ def _red_max_shared(saddr, v, *, loc=None, ip=None):
         ip,
         side=True,
     )
+
+
+@dsl_user_op
+def _atom_add_shared(saddr, v, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [_ir(saddr, Int32, loc, ip), _ir(v, Int32, loc, ip)],
+            "atom.shared.add.u32 $0, [$1], $2;",
+            "=r,r,r",
+            loc,
+            ip,
+            side=True,
+        )
+    )
+
+
+def _use_block_bitmap() -> bool:
+    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "0") == "1"
+
+
+def _use_split_plan() -> bool:
+    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "0") == "1"
 
 
 HEAD_DIM = 256
@@ -259,6 +283,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         req64,
         gated,
         pdl,
+        block_bm=False,
     ):
         lay = _layout(rpr, group, width, bt_width, tpb, 1 if tail else splits)
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
@@ -289,6 +314,12 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.u_ug = lay.u_ug
         self.u_bt = lay.u_bt
         self.wide, self.rows_k, self.rounds = lay.wide, lay.rows_k, lay.rounds
+        self.bm_ngw = ((lay.ngw + 3) // 4) * 4
+        self.block_bm = bool(block_bm and lay.wide and rpr * self.bm_ngw * 4 + 256 <= 65536)
+        self.p_cnt_off = rpr * self.bm_ngw * 4
+        self.p_gid_off = self.p_cnt_off + 64
+        self.p_m4_off = self.p_gid_off + 128
+        self.bm_rounds = -(-((self.bm_ngw // 4)) // THREADS)
         # q rows (bf16, 528-byte rows: conflict-free) in raw slot 1 until Q is in tensor memory
         self.u_q = RAW_BUF
         # tables (int32 words). Per group: K/V row offset and scale offset of its first token
@@ -423,6 +454,69 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         return s_bm2 + (t - self.rows_k) * self.nw * 4
 
     @cute.jit
+    def _union_block_bm_scan(self, tidx, warp, lane, s_bm, s_scan, s_ug):
+        """Scan the 4-token-group bitmap in 4-word (512-token) units per thread via 128-bit loads."""
+        rpr: cutlass.Constexpr = self.T
+        bm_ngw: cutlass.Constexpr = self.bm_ngw
+        nv4: cutlass.Constexpr = bm_ngw // 4
+        base = cutlass.Int32(0)
+        hi_gid = _lds1(s_scan + 124)
+        n_rounds = cutlass.min(cutlass.Int32(self.bm_rounds), ((hi_gid >> 7) + THREADS) // THREADS)
+        for r in cutlass.range(n_rounds):
+            u4 = tidx + r * THREADS
+            w0 = cutlass.Int32(0)
+            w1 = cutlass.Int32(0)
+            w2 = cutlass.Int32(0)
+            w3 = cutlass.Int32(0)
+            if u4 < nv4:
+                for t in cutlass.range_constexpr(rpr):
+                    v0, v1, v2, v3 = _lds4(s_bm + (t * bm_ngw + 4 * u4) * 4)
+                    w0 = w0 | v0
+                    w1 = w1 | v1
+                    w2 = w2 | v2
+                    w3 = w3 | v3
+            c0 = popc(w0)
+            c1 = popc(w1)
+            c2 = popc(w2)
+            c3 = popc(w3)
+            cnt = c0 + c1 + c2 + c3
+            incl = cnt
+            for o in (1, 2, 4, 8, 16):
+                up = cute.arch.shuffle_sync_up(incl, offset=o)
+                if lane >= o:
+                    incl = incl + up
+            if lane == 31:
+                _sts1(s_scan + warp * 4, incl)
+            cute.arch.sync_threads()
+            wsum = cutlass.Int32(0)
+            tot = cutlass.Int32(0)
+            if lane < THREADS // 32:
+                wv = _lds1(s_scan + lane * 4)
+                tot = wv
+                if lane < warp:
+                    wsum = wv
+            before = cute.arch.warp_reduction_sum(wsum)
+            n_r = cute.arch.warp_reduction_sum(tot)
+            excl = base + before + incl - cnt
+            if u4 < nv4:
+                pos = excl
+                for k, wk, ck in ((0, w0, c0), (1, w1, c1), (2, w2, c2), (3, w3, c3)):
+                    xm = wk
+                    gbase = 32 * (4 * u4 + k)
+                    for j in cutlass.range(ck):
+                        b = ctz(xm)
+                        if pos + j < self.ug_max:
+                            _sts1(s_ug + (pos + j) * 4, gbase + b)
+                        xm = xm & (xm - 1)
+                    pos = pos + ck
+            base = base + n_r
+            if n_rounds > 1:
+                cute.arch.sync_threads()
+        if n_rounds <= 1:
+            cute.arch.sync_threads()
+        return cutlass.min(base, self.ug_max)
+
+    @cute.jit
     def _union_wide_scan(self, tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug):
         """The union's group list from the rows' bitmaps where the table has more 128-token
         units than the CTA has threads: `rounds` rounds of the one-round scan, ascending."""
@@ -502,7 +596,15 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if tidx == 0:
             _sts1(s_scan + 124, cutlass.Int32(0))
         cute.arch.sync_threads()
-        if const_expr(self.wide):
+        if const_expr(self.block_bm):
+            if clr != 0:
+                z0 = cutlass.Int32(0)
+                n_v4_c: cutlass.Constexpr = (rpr * self.bm_ngw + 16) // 4
+                for i in cutlass.range_constexpr(-(-n_v4_c // THREADS)):
+                    idx = tidx + i * THREADS
+                    if idx < n_v4_c:
+                        _sts4(s_bm + idx * 16, z0, z0, z0, z0)
+        elif const_expr(self.wide):
             if clr != 0:
                 for i in cutlass.range(-(-nw // THREADS)):
                     idx = tidx + i * THREADS
@@ -529,50 +631,87 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         n_bt: cutlass.Constexpr = 0 if self.wide else -(-self.bt_width // THREADS)
         btv = [mBT[lead, cutlass.min(tidx + i * THREADS, self.bt_width - 1)] for i in range(n_bt)]
         cute.arch.sync_threads()
-        hi_tok = cutlass.Int32(0)
-        for t in cutlass.range_constexpr(rpr):
-            for i in cutlass.range_constexpr(n_i):
-                q4 = tidx + i * THREADS
+        if const_expr(self.block_bm):
+            bm_ngw: cutlass.Constexpr = self.bm_ngw
+            hi_gid = cutlass.Int32(0)
+            for t in cutlass.range_constexpr(rpr):
                 live_t = ((act >> t) & 1) != 0
-                okv = []
-                wds = []
-                bv = []
-                for u in cutlass.range_constexpr(4):
-                    tok = toks[(t * n_i + i) * 4 + u]
-                    okv.append(live_t & (4 * q4 + u < width) & (tok >= 0) & (tok < ntok))
-                    hi_tok = cutlass.max(
-                        hi_tok, cutlass.Int32(cutlass.select_(okv[u], tok, cutlass.Int32(0)))
-                    )
-                    wds.append(tok >> 5)
-                    bv.append(
-                        cutlass.Int32(
-                            cutlass.select_(
-                                okv[u], cutlass.Int32(1) << (tok & 31), cutlass.Int32(0)
+                for i in cutlass.range_constexpr(n_i):
+                    q4 = tidx + i * THREADS
+                    m4 = cutlass.Int32(0)
+                    gid = cutlass.Int32(0)
+                    for u in cutlass.range_constexpr(4):
+                        tok = toks[(t * n_i + i) * 4 + u]
+                        ok = live_t & (4 * q4 + u < width) & (tok >= 0) & (tok < ntok)
+                        m4 = m4 | cutlass.Int32(
+                            cutlass.select_(ok, cutlass.Int32(1 << u), cutlass.Int32(0))
+                        )
+                        gid = cutlass.max(
+                            gid, cutlass.Int32(cutlass.select_(ok, tok >> 2, cutlass.Int32(0)))
+                        )
+                    if m4 != 0:
+                        hi_gid = cutlass.max(hi_gid, gid)
+                        red_or_shared(
+                            s_bm + (t * bm_ngw + (gid >> 5)) * 4, cutlass.Int32(1) << (gid & 31)
+                        )
+                        if m4 != 15:
+                            pidx = _atom_add_shared(s_bm + self.p_cnt_off + t * 4, cutlass.Int32(1))
+                            if pidx < 4:
+                                _sts1(s_bm + self.p_gid_off + (t * 4 + pidx) * 4, gid)
+                                _sts1(s_bm + self.p_m4_off + (t * 4 + pidx) * 4, m4)
+            hi_gid = cute.arch.warp_redux_sync(hi_gid, "max")
+            if lane == 0:
+                if hi_gid != 0:
+                    _red_max_shared(s_scan + 124, hi_gid)
+            cute.arch.sync_threads()
+            n_ug = self._union_block_bm_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
+        else:
+            hi_tok = cutlass.Int32(0)
+            for t in cutlass.range_constexpr(rpr):
+                for i in cutlass.range_constexpr(n_i):
+                    q4 = tidx + i * THREADS
+                    live_t = ((act >> t) & 1) != 0
+                    okv = []
+                    wds = []
+                    bv = []
+                    for u in cutlass.range_constexpr(4):
+                        tok = toks[(t * n_i + i) * 4 + u]
+                        okv.append(live_t & (4 * q4 + u < width) & (tok >= 0) & (tok < ntok))
+                        hi_tok = cutlass.max(
+                            hi_tok, cutlass.Int32(cutlass.select_(okv[u], tok, cutlass.Int32(0)))
+                        )
+                        wds.append(tok >> 5)
+                        bv.append(
+                            cutlass.Int32(
+                                cutlass.select_(
+                                    okv[u], cutlass.Int32(1) << (tok & 31), cutlass.Int32(0)
+                                )
                             )
                         )
-                    )
-                # bits sharing token 0's word go in one atomic; any other token on its own
-                m0 = bv[0]
-                for u in cutlass.range_constexpr(1, 4):
-                    m0 = m0 | cutlass.Int32(
-                        cutlass.select_(wds[u] == wds[0], bv[u], cutlass.Int32(0))
-                    )
-                if okv[0] | (m0 != 0):
-                    if m0 != 0:
-                        red_or_shared(self._bm_row(s_bm, s_bm2, t) + cutlass.max(wds[0], 0) * 4, m0)
-                for u in cutlass.range_constexpr(1, 4):
-                    if okv[u] & (wds[u] != wds[0]):
-                        red_or_shared(self._bm_row(s_bm, s_bm2, t) + wds[u] * 4, bv[u])
-        for i in cutlass.range_constexpr(n_bt):
-            if tidx + i * THREADS < self.bt_width:
-                _sts1(s_bt + (tidx + i * THREADS) * 4, btv[i])
-        if hi_tok != 0:
-            _red_max_shared(s_scan + 124, hi_tok)
-        cute.arch.sync_threads()
-        if const_expr(self.wide):
-            n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
-        else:
-            n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
+                    # bits sharing token 0's word go in one atomic; any other token on its own
+                    m0 = bv[0]
+                    for u in cutlass.range_constexpr(1, 4):
+                        m0 = m0 | cutlass.Int32(
+                            cutlass.select_(wds[u] == wds[0], bv[u], cutlass.Int32(0))
+                        )
+                    if okv[0] | (m0 != 0):
+                        if m0 != 0:
+                            red_or_shared(
+                                self._bm_row(s_bm, s_bm2, t) + cutlass.max(wds[0], 0) * 4, m0
+                            )
+                    for u in cutlass.range_constexpr(1, 4):
+                        if okv[u] & (wds[u] != wds[0]):
+                            red_or_shared(self._bm_row(s_bm, s_bm2, t) + wds[u] * 4, bv[u])
+            for i in cutlass.range_constexpr(n_bt):
+                if tidx + i * THREADS < self.bt_width:
+                    _sts1(s_bt + (tidx + i * THREADS) * 4, btv[i])
+            if hi_tok != 0:
+                _red_max_shared(s_scan + 124, hi_tok)
+            cute.arch.sync_threads()
+            if const_expr(self.wide):
+                n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
+            else:
+                n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
         return n_ug
 
     @cute.jit
@@ -647,18 +786,44 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 pages.append(
                     _lds1(s_bt + cutlass.min((gid * 4) // self.tpb, self.bt_width - 1) * 4)
                 )
+        pc_v = []
+        pg0_v = []
+        pm0_v = []
+        if const_expr(self.block_bm):
+            for t in cutlass.range_constexpr(rpr):
+                pc_v.append(_lds1(s_bm + self.p_cnt_off + t * 4))
+                pg0_v.append(_lds1(s_bm + self.p_gid_off + t * 16))
+                pm0_v.append(_lds1(s_bm + self.p_m4_off + t * 16))
         for i in cutlass.range_constexpr(n_rs):
             slot = tidx + i * THREADS
             kl = slot // GPT
             ugi = (split + kl * nsplit) * GPT + slot % GPT
             gid = gids[i]
             page = pages[i]
-            wsel = gid >> 3
-            sh = (gid & 7) * 4
             mw = cutlass.Int32(0)
-            for t in cutlass.range_constexpr(rpr):
-                nib = (_lds1(self._bm_row(s_bm, s_bm2, t) + wsel * 4) >> sh) & 0xF
-                mw = mw | (spread4(nib) << t)
+            if const_expr(self.block_bm):
+                bm_ngw: cutlass.Constexpr = self.bm_ngw
+                wd = gid >> 5
+                bt = gid & 31
+                for t in cutlass.range_constexpr(rpr):
+                    has = (_lds1(s_bm + (t * bm_ngw + wd) * 4) >> bt) & 1
+                    nib = cutlass.Int32(
+                        cutlass.select_(has != 0, cutlass.Int32(15), cutlass.Int32(0))
+                    )
+                    if (has != 0) & (pc_v[t] != 0):
+                        if gid == pg0_v[t]:
+                            nib = pm0_v[t]
+                        elif pc_v[t] > 1:
+                            for pk in cutlass.range(1, cutlass.min(pc_v[t], 4)):
+                                if gid == _lds1(s_bm + self.p_gid_off + (t * 4 + pk) * 4):
+                                    nib = _lds1(s_bm + self.p_m4_off + (t * 4 + pk) * 4)
+                    mw = mw | (spread4(nib) << t)
+            else:
+                wsel = gid >> 3
+                sh = (gid & 7) * 4
+                for t in cutlass.range_constexpr(rpr):
+                    nib = (_lds1(self._bm_row(s_bm, s_bm2, t) + wsel * 4) >> sh) & 0xF
+                    mw = mw | (spread4(nib) << t)
             okp = (kl < n_loc) & (ugi < n_ug) & (page >= 0) & (page < self.num_pages)
             pg64 = cutlass.Int64(cutlass.max(page, 0))
             sl0 = (gid * 4) % self.tpb
@@ -945,7 +1110,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         full = (1 << rpr) - 1
         scale_log2 = Float32(self.scale_log2) * mGs[1]
         # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once)
-        if const_expr(self.wide):
+        if const_expr(self.block_bm):
+            z0 = cutlass.Int32(0)
+            n_v4_pw: cutlass.Constexpr = (rpr * self.bm_ngw + 16) // 4
+            for i_pw in cutlass.range_constexpr(-(-n_v4_pw // THREADS)):
+                idx_pw = tidx + i_pw * THREADS
+                if idx_pw < n_v4_pw:
+                    _sts4(s_k16 + idx_pw * 16, z0, z0, z0, z0)
+        elif const_expr(self.wide):
             for i_pw in cutlass.range(-(-self.nw // THREADS)):
                 idx_pw = tidx + i_pw * THREADS
                 if idx_pw < self.nw:
@@ -1249,7 +1421,10 @@ def plan_splits(n_groups: int, kv_heads: int, width: int, num_sms: int) -> int:
     units = n_groups * kv_heads
     one_wave = num_sms // units
     if one_wave < 2 and units <= num_sms:
-        one_wave = TWO_WAVE_SPLITS
+        if _use_split_plan():
+            one_wave = 3 if 3 * units <= 2 * num_sms else 1
+        else:
+            one_wave = TWO_WAVE_SPLITS
     return max(1, min(MAX_PLAN_SPLITS, est_tiles, one_wave))
 
 
@@ -1509,6 +1684,8 @@ def fp8_sparse_gqa_verify_grouped(
     else:
         n_whole, tail_row0, n_ctas = units, rows, units
     merged = rows - tail_row0
+    use_block_bm = _use_block_bitmap()
+    use_split_plan = _use_split_plan()
     key = (
         rpr,
         group,
@@ -1526,6 +1703,7 @@ def fp8_sparse_gqa_verify_grouped(
         req64,
         gated,
         use_pdl,
+        use_block_bm,
     )
     if merged > 0:
         part = torch.empty(
@@ -1583,13 +1761,15 @@ def fp8_sparse_gqa_verify_grouped(
         req64=req64,
         gated=gated,
         pdl=use_pdl,
+        block_bm=use_block_bm,
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
     # call of a geometry compiles every plan its row counts can reach from the floor instead.
     floor = _floor(min_groups)
-    if splits_given is None and (floor,) + key[:5] + key[7:] not in _PLANNED:
-        _PLANNED.add((floor,) + key[:5] + key[7:])
+    plan_key = (floor, use_split_plan) + key[:5] + key[7:]
+    if splits_given is None and plan_key not in _PLANNED:
+        _PLANNED.add(plan_key)
         # A group is one request's rows: at most a block-table row's worth of them.
         max_groups = block_table.shape[0]
         for plan_splits_, plan_tail in reachable_plans(

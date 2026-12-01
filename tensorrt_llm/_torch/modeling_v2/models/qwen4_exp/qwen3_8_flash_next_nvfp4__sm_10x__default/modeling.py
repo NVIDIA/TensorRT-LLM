@@ -276,6 +276,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
     fp8_sparse_gqa_verify_grouped,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
+    _use_split_plan as _gqa_use_split_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
     takes_grouped as _bitmap_takes_grouped,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
@@ -1135,6 +1138,7 @@ _BITMAP_MIN_REQUESTS = 8  # capacity: fixed: a dispatch threshold
 #: The most requests a rank `DP_GQA_BITMAP_ENV` takes a trunk verify step at: past it the row
 #: table's grouped kernel was faster (dep4 and dep8, 48 and 52 requests a rank).
 _BITMAP_MAX_REQUESTS = 40  # capacity: fixed: a dispatch threshold
+_BITMAP_SPLIT_PLAN_MAX_REQUESTS = 76  # units <= 152 on 2 KV heads when DP_GQA_SPLIT_PLAN=1
 #: Opt-in, attention DP only: `TRTLLM_QWEN4_EXP_DP_TOPK_CLUSTER_ROWS=<n>` (n in
 #: `_TOPK_CLUSTER_MAX_ROWS` + 1..`_TOPK_CLUSTER_PAIR_MAX_ROWS`; unset is the op's own 37) lets a
 #: generation step's selection (`_selection`, not a context part) take the cluster top-k up to
@@ -10032,10 +10036,11 @@ def _gqa_bitmap_serves(
     `[rows, heads * dim]` gate rows 16-byte aligned) and the kernel's own plan (`takes_grouped`:
     SM103, a shared-memory plan, row offsets the group table addresses). Host side, on shapes
     only."""
+    max_reqs = _BITMAP_SPLIT_PLAN_MAX_REQUESTS if _gqa_use_split_plan() else _BITMAP_MAX_REQUESTS
     return (
         (p > 1 or (one_row and p == 1))
         and q.shape[0] >= floor * p
-        and (one_row or q.shape[0] <= _BITMAP_MAX_REQUESTS * p)
+        and (one_row or q.shape[0] <= max_reqs * p)
         and q.dim() == 3
         and q.stride(2) == 1
         and q.stride(1) == q.shape[2]
