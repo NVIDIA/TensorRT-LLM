@@ -214,3 +214,42 @@ def test_fast_checkpoint_rejects_unsupported_cuda_backend(
     monkeypatch.setattr(block_sparse_attention, "CUTE_AVAILABLE", cute_available)
     with pytest.raises(NotImplementedError, match=f"FastH3 {backend} attention requires"):
         AutoPipeline.resolve_class(config, str(tmp_path))
+
+
+def test_v2_scenario_routing_modes_and_fasth3_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.fasth3.pipeline import (
+        FastH3Pipeline,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+        MiniMaxH3Pipeline,
+    )
+
+    _checkpoint(tmp_path / "base")
+    _checkpoint(tmp_path / "fast", '{"schema_version":"fasth3-v2"}')
+    monkeypatch.setenv(H3_V2, "1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    # Default off keeps the base V2 pipeline.
+    base_cfg = DiffusionPipelineConfig.from_pretrained(str(tmp_path / "base"))
+    assert AutoPipeline.resolve_class(base_cfg, str(tmp_path / "base")) is MiniMaxH3Pipeline
+
+    # Auto falls back to base V2 pipeline when no scenario matches.
+    auto_cfg = DiffusionPipelineConfig.from_pretrained(
+        str(tmp_path / "base"), pipeline_config={"visual_gen_scenario": "auto"}
+    )
+    assert AutoPipeline.resolve_class(auto_cfg, str(tmp_path / "base")) is MiniMaxH3Pipeline
+
+    # Require raises when no scenario matches.
+    req_cfg = DiffusionPipelineConfig.from_pretrained(
+        str(tmp_path / "base"), pipeline_config={"visual_gen_scenario": "require"}
+    )
+    with pytest.raises(RuntimeError, match="visual_gen_scenario=require"):
+        AutoPipeline.resolve_class(req_cfg, str(tmp_path / "base"))
+
+    # FastH3 checkpoint still routes to FastH3Pipeline even with visual_gen_scenario=auto.
+    fast_cfg = DiffusionPipelineConfig.from_pretrained(
+        str(tmp_path / "fast"), pipeline_config={"visual_gen_scenario": "auto"}
+    )
+    assert AutoPipeline.resolve_class(fast_cfg, str(tmp_path / "fast")) is FastH3Pipeline

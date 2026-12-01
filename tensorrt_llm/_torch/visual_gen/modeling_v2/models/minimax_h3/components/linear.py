@@ -358,6 +358,9 @@ class Linear(nn.Module):
     def _fp8(self, x, bias):
         if self._fp8_override is not None:
             return self._fp8_override(self, x, bias)
+        return self._fp8_default(x, bias)
+
+    def _fp8_default(self, x, bias):
         orig = x.shape
         if (
             self.input_scale is not None
