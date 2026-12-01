@@ -337,3 +337,13 @@ def test_fail_unittests_prioritizes_and_deduplicates_in_flight_culprits(
 )
 def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: str) -> None:
     assert _parallel_config_key(case) == expected
+
+
+def test_unittests_exposes_only_generic_runner() -> None:
+    exported_tests = sorted(
+        name
+        for name, value in vars(_TEST_UNITTESTS).items()
+        if (name.startswith("test_") and callable(value))
+        or (name.startswith("Test") and isinstance(value, type))
+    )
+    assert exported_tests == ["test_unittests_v2"]
