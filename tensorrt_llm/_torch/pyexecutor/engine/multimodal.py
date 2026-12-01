@@ -334,7 +334,9 @@ def _mm_max_tokens_per_item(
 
     sizes = {}
     processor_sizes = None
-    for name, tower in model.mm_encoders.items():
+    towers = model.mm_encoders
+    assert isinstance(towers, nn.ModuleDict)
+    for name, tower in towers.items():
         if hasattr(tower, "get_mm_max_tokens_per_item"):
             bounds = tower.get_mm_max_tokens_per_item(input_processor, **budget)
         else:

@@ -41,8 +41,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
     modeling as target_modeling,
 )
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._utils import get_sm_version, is_flashinfer_gdn_decode_supported_arch
 from tensorrt_llm.executor.utils import RequestError, get_spawn_proxy_process_env
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.inputs import VideoData
 from tensorrt_llm.inputs.utils import (
     ConversationMessage,
@@ -126,7 +128,14 @@ def _target_core(llm: LLM):
     Reachable only with the executor in this process (``TLLM_WORKER_USE_SINGLE_PROCESS=1``),
     where the iteration stats that ``compute_acceptance_length`` reads are not collected.
     """
-    return llm._executor.engine.model_engine.model.language_model.model
+    executor = llm._executor
+    assert isinstance(executor, GenerationExecutorWorker)
+    assert isinstance(executor.engine, PyExecutor)
+    model = executor.engine.model_engine.model
+    assert isinstance(
+        model, target_modeling.Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2
+    )
+    return model.language_model.model
 
 
 def _count_prefill_graph_replays(monkeypatch: pytest.MonkeyPatch) -> dict[int, int]:
