@@ -900,9 +900,8 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return None
 
-    @classmethod
-    def requires_kv_cache_manager_v2(cls,
-                                     pretrained_config: Any = None) -> bool:
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         """Return whether KV cache manager V2 is the model's only supported route.
 
         Such a model is never demoted to V1: an explicit
@@ -914,9 +913,9 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return False
 
-    @classmethod
+    @staticmethod
     def get_recurrent_kv_cache_manager_cls(
-            cls, pretrained_config: Any) -> Optional[type]:
+            pretrained_config: Any) -> Optional[type]:
         """Return the V2 cache manager class of the model's recurrent family.
 
         An architecture that overrides :meth:`get_recurrent_state_spec`
@@ -931,9 +930,8 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return None
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,

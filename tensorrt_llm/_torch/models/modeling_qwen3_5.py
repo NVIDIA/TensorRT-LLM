@@ -798,9 +798,8 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         """Match the hybrid text decoder's Python disaggregated route."""
         return "PYTHON"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
@@ -809,8 +808,8 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen3NextForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
 
-    @classmethod
-    def get_recurrent_kv_cache_manager_cls(cls, pretrained_config: Any) -> type:
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the hybrid text decoder's cache manager class."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)

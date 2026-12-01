@@ -1296,13 +1296,15 @@ def _estimated_gdn_replay_state(
     requested, reason = _flashinfer_ring_replay_reason(layout, spec_config, use_replay)
     if requested and reason is None:
         state = GDNReplayState(spec_config.tokens_per_gen_step, use_flashinfer_ring=True)
-    elif (
-        kwargs.get("gdn_mtp_replay", False)
-        and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None
-    ):
-        state = GDNMtpReplayState(spec_config.tokens_per_gen_step)
     else:
-        state = GDNReplayState(spec_config.tokens_per_gen_step)
+        gdn_mtp_replay = kwargs.get("gdn_mtp_replay")
+        if gdn_mtp_replay is None:
+            model = kwargs.get("model")
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if gdn_mtp_replay and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None:
+            state = GDNMtpReplayState(spec_config.tokens_per_gen_step)
+        else:
+            state = GDNReplayState(spec_config.tokens_per_gen_step)
     return state, layout
 
 
@@ -1346,29 +1348,27 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
     # kernels (modules/mamba/gdn_mixer.py) instead of the cached replay.
     gdn_mtp_replay = False
 
-    @classmethod
-    @override
-    def family_init_kwargs(
-        cls,
-        *,
-        model_config: ModelConfig,
-        spec_config: object,
-        sparse_attention_config: object,
-        mamba_params: object,
-        model: torch.nn.Module | None,
-    ) -> dict[str, object]:
-        return gdn_family_init_kwargs(model_config.pretrained_config, model)
-
     @override
     def __init__(
         self,
         *args,
         use_replay_state_update: bool | None = None,
-        gdn_fused_verify: bool = False,
-        gdn_mtp_replay: bool = False,
+        gdn_fused_verify: bool | None = None,
+        gdn_mtp_replay: bool | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
+        del sparse_attention_config
         kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        if gdn_fused_verify is None:
+            gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        if gdn_mtp_replay is None:
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if model_config is not None:
+            # The manager tells its draft layers apart by the model's layer count.
+            kwargs.setdefault("pretrained_config", model_config.pretrained_config)
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
@@ -1588,6 +1588,8 @@ def uses_gdn_fused_verify(model: torch.nn.Module) -> bool:
     """Return whether a GDN layer of ``model`` verifies drafts with the fused kernels."""
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
+    if not isinstance(model, torch.nn.Module):
+        return False
     return any(
         module.fused_verify
         for module in model.modules()
@@ -1604,31 +1606,12 @@ def uses_gdn_mtp_replay(model: torch.nn.Module) -> bool:
     """
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
+    if not isinstance(model, torch.nn.Module):
+        return False
     layers = [module for module in model.modules() if isinstance(module, Qwen3NextGatedDeltaNet)]
     return bool(layers) and not any(
         layer.fused_verify and layer.norm.fp8_scale is not None for layer in layers
     )
-
-
-def gdn_family_init_kwargs(
-    pretrained_config: object, model: torch.nn.Module | None
-) -> dict[str, object]:
-    """Return the constructor keyword arguments of a V2 manager that holds GDN state.
-
-    Args:
-        pretrained_config: Config of the model the manager is created for.
-        model: The built model, or ``None`` when the manager is created without one.
-    """
-    init_kwargs: dict[str, object] = {
-        "conv_state_layout": "q_k_v",
-        # The manager tells its draft layers apart by the model's layer count.
-        "pretrained_config": pretrained_config,
-        "use_replay_state_update": None,
-    }
-    if model is not None:
-        init_kwargs["gdn_fused_verify"] = uses_gdn_fused_verify(model)
-        init_kwargs["gdn_mtp_replay"] = uses_gdn_mtp_replay(model)
-    return init_kwargs
 
 
 def get_gdn_cache_params(config, *, spec_config=None, quant_config=None):
@@ -1663,7 +1646,6 @@ __all__ = [
     "estimate_gdn_replay_bytes_per_slot",
     "select_gdn_replay_state",
     "validate_gdn_layout",
-    "gdn_family_init_kwargs",
     "get_gdn_cache_params",
     "uses_gdn_fused_verify",
     "uses_gdn_mtp_replay",

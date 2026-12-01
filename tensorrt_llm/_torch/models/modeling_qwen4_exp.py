@@ -1199,9 +1199,8 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         """Prefer KV cache manager V2 for the hybrid recurrent-state layout."""
         return "V2"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
@@ -1234,8 +1233,8 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
             },
         )
 
-    @classmethod
-    def get_recurrent_kv_cache_manager_cls(cls, pretrained_config: Any) -> type:
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the cache manager that holds the GDN state and the PLE state."""
         from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
@@ -1311,9 +1310,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     ) -> Literal["V2"]:
         return "V2"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
@@ -1322,8 +1320,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen4ExpForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
 
-    @classmethod
-    def get_recurrent_kv_cache_manager_cls(cls, pretrained_config: Any) -> type:
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the text core's cache manager class."""
         text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
         return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)

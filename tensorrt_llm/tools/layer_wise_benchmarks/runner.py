@@ -30,7 +30,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
 )
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_bf16 import TrtllmTrtllmGenBf16Impl
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
-from tensorrt_llm._torch.pyexecutor._util import _mamba_conv_layout_kwargs, get_kv_cache_manager_cls
+from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     get_kimi_linear_layer_masks,
@@ -46,7 +46,10 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     resolve_mamba_metadata_cls,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MixedMambaHybridCacheManager
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+    MambaHybridCacheManagerV2,
+    MixedMambaHybridCacheManager,
+)
 from tensorrt_llm._torch.pyexecutor.model_loader import (
     ModelLoader,
     construct_checkpoint_loader,
@@ -1120,7 +1123,11 @@ class Runner:
                 dtype=kv_cache_dtype,
                 spec_config=spec_config,
                 # KDA conv state is [Q | K | V]: the qwen3_next section layout.
-                **_mamba_conv_layout_kwargs(kv_cache_manager_cls, "qwen3_next"),
+                **(
+                    {"conv_state_layout": "q_k_v"}
+                    if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
+                    else {"model_type": "qwen3_next"}
+                ),
                 **kimi_extra_kwargs,
             )
         elif is_nemotron_hybrid(config):

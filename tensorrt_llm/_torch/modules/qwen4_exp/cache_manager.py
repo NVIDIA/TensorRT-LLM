@@ -33,7 +33,8 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     ReplayStateUpdateMetadata,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
-    gdn_family_init_kwargs,
+    uses_gdn_fused_verify,
+    uses_gdn_mtp_replay,
     validate_gdn_layout,
 )
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
@@ -220,28 +221,6 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     # KvCacheCreator reads this off the class, so dense Qwen4-Exp opts out too.
     _supports_draft_reuse_match_backoff = False
 
-    @classmethod
-    @override
-    def family_init_kwargs(
-        cls,
-        *,
-        model_config: ModelConfig,
-        spec_config: object,
-        sparse_attention_config: object,
-        mamba_params: object,
-        model: torch.nn.Module | None,
-    ) -> dict[str, object]:
-        init_kwargs = gdn_family_init_kwargs(model_config.pretrained_config, model)
-        # QSA selects this manager for other GDN models too; they have no PLE
-        # state and no in-forward snapshot split of it.
-        if is_qwen4_exp(model_config.pretrained_config):
-            init_kwargs["sparse_attention_config"] = sparse_attention_config
-            if model is not None:
-                init_kwargs["inforward_snapshot_min_main"] = int(
-                    getattr(model, "inforward_snapshot_min_main", 0) or 0
-                )
-        return init_kwargs
-
     @override
     def page_table_spec(self) -> PageTableSpec:
         """PLE state is computed from replicated inputs and index positions are request-wide
@@ -277,12 +256,31 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         layer_mask=None,
         use_replay_state_update: bool | None = None,
         qwen4_exp_ple_cache_params: Qwen4ExpPLECacheParams | None = None,
-        gdn_fused_verify: bool = False,
-        gdn_mtp_replay: bool = False,
-        inforward_snapshot_min_main: int = 0,
+        gdn_fused_verify: bool | None = None,
+        gdn_mtp_replay: bool | None = None,
+        inforward_snapshot_min_main: int | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
         **kwargs,
     ) -> None:
         kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        if gdn_fused_verify is None:
+            gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        if gdn_mtp_replay is None:
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if model_config is not None:
+            if pretrained_config is None:
+                pretrained_config = model_config.pretrained_config
+            # QSA selects this manager for other GDN models too; they have no PLE
+            # state and no in-forward snapshot split of it.
+            if not is_qwen4_exp(model_config.pretrained_config):
+                sparse_attention_config = None
+            elif inforward_snapshot_min_main is None and model is not None:
+                inforward_snapshot_min_main = int(
+                    getattr(model, "inforward_snapshot_min_main", 0) or 0
+                )
+        if inforward_snapshot_min_main is None:
+            inforward_snapshot_min_main = 0
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay

@@ -541,8 +541,8 @@ def test_no_declaration_without_a_recurrent_model_class(config):
 class _ManagerOnlyModel:
     """A model class that names a recurrent cache manager and declares no recurrent state."""
 
-    @classmethod
-    def get_recurrent_kv_cache_manager_cls(cls, pretrained_config: object) -> type:
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: object) -> type:
         return NemotronHybridCacheManager
 
 

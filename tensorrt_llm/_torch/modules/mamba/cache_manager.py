@@ -44,7 +44,6 @@ from .replay_region import REPLAY_STATE_REGION, Mamba2ReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
 MIN_REPLAY_HISTORY_SIZE = 16
 # Per-layer replay history roles, in ReplayHistory attribute order.
@@ -611,36 +610,34 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
     _replay_region: Mamba2ReplayRegion | None = None
     _context_only = False
 
-    @classmethod
     @override
-    def family_init_kwargs(
-        cls,
-        *,
-        model_config: ModelConfig,
-        spec_config: object,
-        sparse_attention_config: object,
-        mamba_params: MambaKVCacheParams,
-        model: torch.nn.Module | None,
-    ) -> dict[str, object]:
-        stochastic_rounding = getattr(
-            model_config.quant_config, "mamba_ssm_stochastic_rounding", False
-        )
-        return {
-            "conv_state_layout": "x_b_c",
+    def __init__(
+        self,
+        *args,
+        use_replay_state_update: bool | None = None,
+        mamba_ssm_stochastic_rounding: bool | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
+        **kwargs,
+    ) -> None:
+        del model, sparse_attention_config
+        if mamba_ssm_stochastic_rounding is None:
+            if model_config is not None:
+                ssm_cache_dtype = args[8] if len(args) > 8 else kwargs.get("mamba_ssm_cache_dtype")
+                # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
+                # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
+                # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
+                mamba_ssm_stochastic_rounding = (
+                    getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False)
+                    and ssm_cache_dtype == torch.float16
+                )
+            else:
+                mamba_ssm_stochastic_rounding = False
+        if model_config is not None:
             # The manager tells its draft layers apart by the model's layer count.
-            "pretrained_config": model_config.pretrained_config,
-            "use_replay_state_update": None,
-            # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
-            # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
-            # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
-            "mamba_ssm_stochastic_rounding": (
-                stochastic_rounding and mamba_params.mamba_ssm_cache_dtype == torch.float16
-            ),
-        }
-
-    @override
-    def __init__(self, *args, use_replay_state_update: bool | None = None, **kwargs) -> None:
-        self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
+            kwargs.setdefault("pretrained_config", model_config.pretrained_config)
+        self._mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
         self._requested_replay = use_replay_state_update
         # A disaggregated context server never decodes and keeps no replay history.
         self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))

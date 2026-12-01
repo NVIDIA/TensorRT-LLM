@@ -10,7 +10,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -632,8 +632,14 @@ class KDAReplayState:
             getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
             and params.mamba_ssm_cache_dtype == torch.float16,
         )
+        kda_mtp_replay = kwargs.get("kda_mtp_replay")
+        if kda_mtp_replay is None:
+            model = kwargs.get("model")
+            kda_mtp_replay = bool(
+                spec_config is not None and model is not None and uses_kda_mtp_replay(model)
+            )
         state = cls(num_spec, draft_records=kwargs.get("kda_draft_records", False))
-        if kwargs.get("kda_mtp_replay", False):
+        if kda_mtp_replay:
             num_heads = params.num_heads // tp_size
             reason = kda_mtp_replay_unsupported_reason(
                 tokens_per_gen_step=num_spec + 1,
@@ -1528,48 +1534,18 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         # The DSpark MLA drafter keeps its context KV in this manager.
         return True
 
-    @classmethod
-    @override
-    def attention_cache_geometry(
-        cls,
-        pretrained_config: Any,
-        *,
-        num_kv_heads: int | list[int],
-        head_dim: int | list[int],
-    ) -> tuple[CacheTypeCpp, int, int]:
-        # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
-        return (
-            CacheTypeCpp.SELFKONLY,
-            1,
-            pretrained_config.kv_lora_rank + pretrained_config.qk_rope_head_dim,
-        )
-
-    @classmethod
-    @override
-    def family_init_kwargs(
-        cls,
-        *,
-        model_config: ModelConfig,
-        spec_config: object,
-        sparse_attention_config: object,
-        mamba_params: object,
-        model: torch.nn.Module | None,
-    ) -> dict[str, object]:
-        init_kwargs = kda_family_init_kwargs(spec_config, model)
-        # The manager reads the MLA geometry and the per-layer KV dtype policy from the model
-        # config when it composes the FP4 MLA cache layout.
-        init_kwargs["pretrained_config"] = model_config.pretrained_config
-        return init_kwargs
-
     @override
     def __init__(
         self,
         *args,
         kda_replay_num_spec: int | None = None,
-        kda_draft_records: bool = False,
-        kda_mtp_replay: bool = False,
+        kda_draft_records: bool | None = None,
+        kda_mtp_replay: bool | None = None,
         use_replay_state_update: bool = False,
         layer_specs: Sequence[KVCacheLayerSpec] | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
         """See the class docstring.
@@ -1578,16 +1554,46 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             kda_replay_num_spec: Draft tokens per KDA fused-verify replay step;
                 taken from the speculative configuration when ``None``.
             kda_draft_records: Whether the replay state keeps the drafts'
-                records in the recurrent-state slots.
+                records in the recurrent-state slots; resolved from ``model``
+                when ``None``.
             use_replay_state_update: Mamba2 replay; rejected for KDA.
             layer_specs: Draft-owned attention layers a standalone drafter
                 keeps in this manager, appended after the target layers that
                 the mask arguments describe (see ``_append_draft_layers``).
             kda_mtp_replay: Whether the model's KDA layers can verify drafts
-                with the KDA MTP replay kernels instead of the fused verify.
+                with the KDA MTP replay kernels instead of the fused verify;
+                resolved from ``model`` when ``None``.
+            model_config: Model config from ``_create_kv_cache_manager``. When
+                provided, sets the absorbed MLA attention geometry (one key-only
+                head of latent + RoPE width) and forwards ``pretrained_config``.
+            model: Built model, used to resolve KDA speculative options when
+                ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
+            sparse_attention_config: Unused by this manager; consumed before
+                forwarding to the base class.
         """
+        del sparse_attention_config
         if use_replay_state_update:
             raise ValueError("KDA replay and Mamba2 replay are mutually exclusive")
+        if model_config is not None:
+            from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_kimi_text_config
+
+            text_config = unwrap_kimi_text_config(model_config.pretrained_config)
+            # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
+            if len(args) > 10:
+                args = (*args[:10], CacheTypeCpp.SELFKONLY, *args[11:])
+            else:
+                kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            kwargs["num_kv_heads"] = 1
+            kwargs["head_dim"] = text_config.kv_lora_rank + text_config.qk_rope_head_dim
+            # The manager reads the MLA geometry and the per-layer KV dtype policy from the model
+            # config when it composes the FP4 MLA cache layout.
+            kwargs.setdefault("pretrained_config", model_config.pretrained_config)
+        kda_draft_records, kda_mtp_replay = resolve_kda_spec_options(
+            kwargs.get("spec_config"),
+            model,
+            kda_draft_records=kda_draft_records,
+            kda_mtp_replay=kda_mtp_replay,
+        )
         self._draft_layer_specs = tuple(layer_specs or ())
         self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
         self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
@@ -2295,20 +2301,31 @@ def validate_kimi_state_cache_dtype(
         )
 
 
-def kda_family_init_kwargs(spec_config: object, model: torch.nn.Module | None) -> dict[str, object]:
-    """Return the constructor keyword arguments of a V2 manager that holds KDA state.
+def resolve_kda_spec_options(
+    spec_config: object,
+    model: torch.nn.Module | None,
+    *,
+    kda_draft_records: bool | None = None,
+    kda_mtp_replay: bool | None = None,
+) -> tuple[bool, bool]:
+    """Resolve KDA speculative flags from the built model when not passed explicitly.
 
     Args:
         spec_config: Speculative decoding config, if any.
         model: The built model, or ``None`` when the manager is created without one.
+        kda_draft_records: Explicit override, or ``None`` to read from ``model.model``.
+        kda_mtp_replay: Explicit override, or ``None`` to inspect ``model``.
     """
-    init_kwargs: dict[str, object] = {"conv_state_layout": "q_k_v"}
-    backbone = getattr(model, "model", None)
-    if spec_config is not None and getattr(backbone, "kda_draft_records", False):
-        init_kwargs["kda_draft_records"] = True
-    if spec_config is not None and model is not None and uses_kda_mtp_replay(model):
-        init_kwargs["kda_mtp_replay"] = True
-    return init_kwargs
+    if kda_draft_records is None:
+        backbone = getattr(model, "model", None)
+        kda_draft_records = bool(
+            spec_config is not None and getattr(backbone, "kda_draft_records", False)
+        )
+    if kda_mtp_replay is None:
+        kda_mtp_replay = bool(
+            spec_config is not None and model is not None and uses_kda_mtp_replay(model)
+        )
+    return kda_draft_records, kda_mtp_replay
 
 
 def get_kimi_cache_params(config, *, spec_config=None, quant_config=None):
@@ -2349,8 +2366,8 @@ __all__ = [
     "create_kda_replay_state",
     "get_kda_replay_num_spec",
     "get_kimi_cache_params",
-    "kda_family_init_kwargs",
     "kda_mtp_replay_unsupported_reason",
+    "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
     "select_kda_replay_state",
     "uses_kda_mtp_replay",

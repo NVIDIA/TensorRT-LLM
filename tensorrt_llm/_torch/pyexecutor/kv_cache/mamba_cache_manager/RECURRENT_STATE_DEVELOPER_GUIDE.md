@@ -102,7 +102,7 @@ Rules:
 
 ### Who declares, and how it is found
 
-`get_recurrent_state_spec(pretrained_config, *, quant_config=None)` is a classmethod of the model
+`get_recurrent_state_spec(pretrained_config, *, quant_config=None)` is a staticmethod of the model
 class; `DecoderModelForCausalLM` returns `None`. The five family classes implement it by converting
 the result of their geometry function (`recurrent_state_spec_from_mamba_params`).
 
@@ -169,7 +169,7 @@ Everything lives in the family's model file and family module.
 | Provided | Answers |
 |---|---|
 | `get_recurrent_state_spec` | Layer kinds and the geometry of the base state |
-| `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A classmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
+| `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
 | `requires_kv_cache_manager_v2` | Whether V2 is the only route the model supports, which GLM5Next declares. Model loading and `get_kv_cache_manager_cls` then reject a setting that leads to a V1 manager |
 | The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
 | `MambaState` and the region providers | The family's algorithm over state slots and the memory beyond the base state |
@@ -179,38 +179,41 @@ Everything lives in the family's model file and family module.
 
 `_create_kv_cache_manager` builds the recurrent manager of every family in one branch, which it
 enters when the model class declares recurrent state. The branch writes the state geometry, the
-layer masks and the arguments common to the families once. A V2 manager class answers the rest:
+layer masks and the arguments common to the families once, and passes `model_config`, `model`
+and `sparse_attention_config` to a V2 manager's `__init__`. Each V2 family manager subclass
+resolves its own attention geometry and family options inside `__init__` before calling
+`super().__init__`:
 
-| Member of the manager class | Answers | Default in `MambaHybridCacheManagerV2` |
-|---|---|---|
-| `attention_cache_geometry(pretrained_config, *, num_kv_heads, head_dim)` | Cache type, KV head counts and head dimension of the attention layers. Kimi K3 and GLM5Next store one key-only head of the latent and RoPE widths | Plain attention KV with the head counts and head dimension of the config |
-| `family_init_kwargs(...)` | The keyword arguments the family adds to the constructor call, for example the order of the convolution sections | No arguments |
-
-The two classmethods mirror the constructor's signature and change with it. They are not a stable
-interface.
-
-Some constructor options depend on the built model: `kda_draft_records` and `kda_mtp_replay`
-(KDA), `gdn_fused_verify` and `gdn_mtp_replay` (GDN), and `inforward_snapshot_min_main`
-(Qwen4Exp). The family reads them in `family_init_kwargs` from its `model` argument, which is
-`None` when a manager is built without a model, as the manager of a separate draft cache is. A
-manager class that adds arguments for its model (such as a `modeling_v2` family's hybrid manager)
-may also define `extra_init_kwargs(model_config)`, which `_create_kv_cache_manager` merges after
-the family arguments on both V2 and V1 paths.
+- **Attention geometry**: `MambaHybridCacheManagerV2` receives the config's plain attention KV
+  geometry (`SELF`, `num_kv_heads`, `head_dim`). Families whose attention layers store an
+  absorbed MLA latent cache (`KimiK3HybridCacheManager`, `Glm5NextCacheManager`) rewrite those
+  to `SELFKONLY`, one head, and latent + RoPE width when `model_config` is given.
+- **Model- and config-derived options**: convolution section layout (`conv_state_layout`),
+  `pretrained_config`, `mamba_ssm_stochastic_rounding` (Nemotron), `gdn_fused_verify` and
+  `gdn_mtp_replay` (GDN), `inforward_snapshot_min_main` and QSA config (Qwen4Exp),
+  `kda_draft_records` and `kda_mtp_replay` (KDA), and `index_state_dim` (GLM5Next). `model` is
+  `None` when a manager is built without one, as the manager of a separate draft cache is.
+  Pre-allocation cost estimation (`_per_manager_cache_cost`) passes `model` to
+  `get_cache_size_per_token` as well, so each family's estimate resolves model-dependent replay
+  modes (`gdn_mtp_replay`, `kda_mtp_replay`) the same way its `__init__` does.
+- **Model-specific overrides**: a manager class that adds arguments for its model (such as a
+  `modeling_v2` family's hybrid manager) may also define `extra_init_kwargs(model_config)`,
+  which `_create_kv_cache_manager` merges before calling the constructor on both V2 and V1 paths.
 
 A manager that lays out the attention layers of an NVFP4 MLA model together with the recurrent
 state lists `Fp4MlaLayoutHooks` in its bases (see `../REGIONS_DEVELOPER_GUIDE.md`), as Kimi K3's
 does. `get_kv_cache_manager_cls` rejects such a model for a family whose manager does not.
 
 The manager class and the family of the config can differ: with QSA, `get_kv_cache_manager_cls`
-selects `Qwen4ExpHybridCacheManager` for a model that is not Qwen4Exp, so that class decides by
-the config which arguments it adds.
+selects `Qwen4ExpHybridCacheManager` for a model that is not Qwen4Exp, so its `__init__` checks
+the config before enabling QSA or reading `inforward_snapshot_min_main`.
 
 The branch raises `ValueError` when the model declares no recurrent layer, and when the manager
 class and the declaration disagree on whether there is recurrent state.
 
 A V1 hybrid manager (`CppMambaHybridCacheManager`, `MixedMambaHybridCacheManager`) takes the same
-shared arguments; its family arguments come from `_legacy_recurrent_manager_arguments` in
-`pyexecutor/_util.py`, which decides by family predicate.
+shared arguments; its family arguments come from `legacy_recurrent_manager_arguments` in
+`mamba_cache_manager/legacy.py`, which decides by family predicate.
 
 `tools/layer_wise_benchmarks/runner.py` constructs cache managers in branches of its own, chosen
 by family predicates.
@@ -355,8 +358,9 @@ acceptance themselves does not raise the event either.
 1. Implement `get_recurrent_state_spec` on the model class. Declare one entry per target layer and
    only base state; give each plane its whole shape and how ranks split it.
 2. Subclass `MambaHybridCacheManagerV2` in the family module and return the subclass from
-   `get_recurrent_kv_cache_manager_cls` on the model class. Override `attention_cache_geometry`
-   and `family_init_kwargs` for what the constructor needs beyond the shared arguments.
+   `get_recurrent_kv_cache_manager_cls` on the model class. Derive any family-specific attention
+   geometry or constructor options from `model_config`, `model` and `sparse_attention_config`
+   in `__init__` before calling `super().__init__`.
 3. In every VLM wrapper around the model, forward `get_recurrent_state_spec` and
    `get_recurrent_kv_cache_manager_cls` with the config the wrapper builds the language model
    from, and accept that config as well as the composite one. Forward
@@ -368,10 +372,10 @@ acceptance themselves does not raise the event either.
    the manager class.
 5. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
    family's state. They hold it only for a family with a branch in
-   `_legacy_recurrent_manager_arguments`; for any other family, a setting that leads to a V1
-   manager fails at construction. For a model that returns `True`, `get_kv_cache_manager_cls`
-   returns the family class after the V1 rejections and does not reach the later checks of the
-   shared V2 route: block reuse with pool rebalancing, and the QSA route.
+   `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`); for any other family,
+   a setting that leads to a V1 manager fails at construction. For a model that returns `True`,
+   `get_kv_cache_manager_cls` returns the family class after the V1 rejections and does not reach
+   the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
 6. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
 7. When a verification forward writes state beside the base state that a rejection has to undo,
    hold what it staged on the family's manager and commit it in an override of

@@ -19,7 +19,6 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
 
 import torch
 
@@ -36,7 +35,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     _is_disagg_context_server,
     create_kda_replay_state,
     get_kda_replay_num_spec,
-    kda_family_init_kwargs,
+    resolve_kda_spec_options,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import (
@@ -94,48 +93,19 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
     def is_context_only_cache(self) -> bool:
         return self.kda_context_only is True
 
-    @classmethod
-    @override
-    def attention_cache_geometry(
-        cls,
-        pretrained_config: Any,
-        *,
-        num_kv_heads: int | list[int],
-        head_dim: int | list[int],
-    ) -> tuple[CacheTypeCpp, int, int]:
-        # The sparse MLA layers keep one head of the latent and RoPE widths.
-        text_config = unwrap_glm5_next_text_config(pretrained_config)
-        return (
-            CacheTypeCpp.SELFKONLY,
-            1,
-            int(text_config.kv_lora_rank) + int(getattr(text_config, "qk_rope_head_dim", 0) or 0),
-        )
-
-    @classmethod
-    @override
-    def family_init_kwargs(
-        cls,
-        *,
-        model_config: ModelConfig,
-        spec_config: object,
-        sparse_attention_config: object,
-        mamba_params: object,
-        model: torch.nn.Module | None,
-    ) -> dict[str, object]:
-        init_kwargs = kda_family_init_kwargs(spec_config, model)
-        init_kwargs["index_state_dim"] = glm_kpool_index_state_dim(model_config)
-        return init_kwargs
-
     @override
     def __init__(
         self,
         *args,
         sparse_layer_ids: Sequence[int] | None = None,
-        index_state_dim: int = 0,
+        index_state_dim: int | None = None,
         kda_replay_num_spec: int | None = None,
-        kda_draft_records: bool = False,
-        kda_mtp_replay: bool = False,
+        kda_draft_records: bool | None = None,
+        kda_mtp_replay: bool | None = None,
         use_replay_state_update: bool = False,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
         **kwargs,
     ) -> None:
         """Build the hybrid manager with one indexer buffer per sparse layer.
@@ -145,15 +115,41 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
                 Defaults to every attention layer in ``layer_mask``: each GLM
                 attention layer, including appended MTP layers, is sparse.
             index_state_dim: BF16 width of one indexer cache row, see
-                :func:`glm_kpool_index_state_dim`.
+                :func:`glm_kpool_index_state_dim`. Derived from ``model_config``
+                when ``None``.
             kda_draft_records: With the KDA replay caches, keep the records of
                 every draft of the last verify round (``kda_state_tok``) in
                 place of the k / g / v / beta caches, for a model whose verify
                 replays from them. The replay buffers then share the
-                recurrent-state slot.
+                recurrent-state slot. Resolved from ``model`` when ``None``.
             kda_mtp_replay: Whether the model's KDA layers can verify drafts
                 with the KDA MTP replay kernels instead of the fused verify.
+                Resolved from ``model`` when ``None``.
+            model_config: Model config from ``_create_kv_cache_manager``. When
+                provided, sets the sparse MLA attention geometry (one key-only
+                head of latent + RoPE width) and derives ``index_state_dim`` if
+                not passed explicitly.
+            model: Built model, used to resolve KDA speculative options when
+                ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
+            sparse_attention_config: Unused by this manager; consumed before
+                forwarding to the base class.
         """
+        del sparse_attention_config
+        if model_config is not None:
+            # The sparse MLA layers keep one head of the latent and RoPE widths.
+            text_config = unwrap_glm5_next_text_config(model_config.pretrained_config)
+            if len(args) > 10:
+                args = (*args[:10], CacheTypeCpp.SELFKONLY, *args[11:])
+            else:
+                kwargs["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            kwargs["num_kv_heads"] = 1
+            kwargs["head_dim"] = int(text_config.kv_lora_rank) + int(
+                getattr(text_config, "qk_rope_head_dim", 0) or 0
+            )
+            if index_state_dim is None:
+                index_state_dim = glm_kpool_index_state_dim(model_config)
+        if index_state_dim is None:
+            index_state_dim = 0
         # Set before super().__init__: the base _build_base_config calls
         # _extra_buffers_per_layer, which reads both of these.
         if sparse_layer_ids is None:
@@ -173,6 +169,12 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             )
         if use_replay_state_update:
             raise ValueError("GLM KDA does not support Mamba2 replay")
+        kda_draft_records, kda_mtp_replay = resolve_kda_spec_options(
+            kwargs.get("spec_config"),
+            model,
+            kda_draft_records=kda_draft_records,
+            kda_mtp_replay=kda_mtp_replay,
+        )
         self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
         self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec

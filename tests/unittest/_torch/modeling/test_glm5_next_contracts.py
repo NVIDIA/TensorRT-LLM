@@ -1063,6 +1063,9 @@ def test_explicit_kv_cache_manager_v1_is_rejected_at_load(model_cls):
 def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
     from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
@@ -1079,39 +1082,32 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         ),
     )
 
-    class AllocationReached(Exception):
-        pass
+    allocate = Mock(return_value=None)
 
-    allocate = Mock(side_effect=AllocationReached)
-
-    class RecordingManager(Glm5NextCacheManager):
-        def __init__(self, *args, **kwargs):
-            allocate(*args, **kwargs)
-
-    with patch(
-        "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
-        return_value=verify_kernel is True,
+    with (
+        patch.object(MambaHybridCacheManagerV2, "__init__", allocate),
+        patch(
+            "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
+            return_value=verify_kernel is True,
+        ),
     ):
-        with pytest.raises(AllocationReached):
-            _create_kv_cache_manager(
-                model_engine=None,
-                kv_cache_manager_cls=RecordingManager,
-                model_config=config,
-                mapping=Mapping(),
-                kv_cache_config=KvCacheConfig(
-                    use_kv_cache_manager_v2=True, enable_block_reuse=False
-                ),
-                tokens_per_block=32,
-                max_seq_len=128,
-                max_batch_size=1,
-                spec_config=spec_config,
-                sparse_attention_config=None,
-                max_num_tokens=64,
-                max_beam_width=1,
-                kv_connector_manager=None,
-                dtype=torch.bfloat16,
-                is_draft=False,
-            )
+        manager = _create_kv_cache_manager(
+            model_engine=None,
+            kv_cache_manager_cls=Glm5NextCacheManager,
+            model_config=config,
+            mapping=Mapping(),
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True, enable_block_reuse=False),
+            tokens_per_block=32,
+            max_seq_len=128,
+            max_batch_size=1,
+            spec_config=spec_config,
+            sparse_attention_config=None,
+            max_num_tokens=64,
+            max_beam_width=1,
+            kv_connector_manager=None,
+            dtype=torch.bfloat16,
+            is_draft=False,
+        )
     allocate.assert_called_once()
     assert allocate.call_args.kwargs["dtype"] == (DataType.FP8 if fp8_kv_cache else DataType.BF16)
     assert allocate.call_args.kwargs["conv_state_layout"] == "q_k_v"
@@ -1120,13 +1116,9 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
     assert allocate.call_args.args[10] == CacheTypeCpp.SELFKONLY
     assert allocate.call_args.kwargs["num_kv_heads"] == 1
     assert allocate.call_args.kwargs["head_dim"] == 512
-    assert allocate.call_args.kwargs["index_state_dim"] == 384
-    assert "kda_replay_num_spec" not in allocate.call_args.kwargs
-    manager = object.__new__(Glm5NextCacheManager)
-    manager._requested_num_spec = None
-    manager._requested_draft_records = False
-    manager._kda_replay = None
-    manager._mamba_ssm_stochastic_rounding = False
+    assert isinstance(manager, Glm5NextCacheManager)
+    assert manager.index_state_dim == 384
+    assert manager._requested_num_spec is None
     manager.spec_config = spec_config
     manager._state_layout = SimpleNamespace(
         spec_config=spec_config,

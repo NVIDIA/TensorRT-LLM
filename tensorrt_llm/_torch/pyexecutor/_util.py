@@ -17,7 +17,7 @@ import dataclasses
 import functools
 import os
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 import torch
 from torch.utils._pytree import tree_flatten
@@ -81,7 +81,6 @@ from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            extract_mamba_kv_cache_params,
                            get_layer_attention_window, is_decode_only,
                            is_hybrid_linear, is_kimi_linear, is_mla,
-                           is_nemotron_hybrid, is_qwen3_hybrid, is_qwen4_exp,
                            resolve_vocab_size, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .dwdp import DwdpManager
@@ -1580,18 +1579,9 @@ class KvCacheCreator:
                 # pools. The draft manager never derives (see there).
                 kv_cache_config = kv_cache_config.model_copy(
                     update={"max_attention_window": derived_windows})
-        if (not is_draft and isinstance(manager_cls, type)
-                and issubclass(manager_cls, MambaHybridCacheManagerV2)
-                and self._model_engine is not None):
-            from ..modules.fla.cache_manager import uses_gdn_mtp_replay
-            if uses_gdn_mtp_replay(self._model_engine.model):
-                # Cost the GDN replay region of the state the manager will select.
-                extra_kwargs = dict(extra_kwargs, gdn_mtp_replay=True)
-            from ..modules.kimi_kda.cache_manager import uses_kda_mtp_replay
-            if (self._speculative_config is not None
-                    and uses_kda_mtp_replay(self._model_engine.model)):
-                # Cost the KDA replay region of the state the manager will select.
-                extra_kwargs = dict(extra_kwargs, kda_mtp_replay=True)
+        model_engine = getattr(self, "_model_engine", None)
+        model = (getattr(model_engine, "model", None)
+                 if not is_draft and model_engine is not None else None)
         cost = CacheCost.from_raw(
             manager_cls.get_cache_size_per_token(
                 model_config,
@@ -1606,6 +1596,7 @@ class KvCacheCreator:
                 is_draft=is_draft,
                 is_disagg=self._is_disagg,
                 disable_overlap_scheduler=self._disable_overlap_scheduler,
+                model=model,
                 **extra_kwargs))
         if include_request_cost:
             if cost.bytes_per_request is None:
@@ -4778,30 +4769,6 @@ def _get_mamba_cache_layer_masks(
     )
 
 
-# The V1 hybrid managers select the convolution-state layout by model_type;
-# MambaHybridCacheManagerV2 takes the layout by name and rejects model_type.
-_CONV_STATE_LAYOUT_BY_MODEL_TYPE = {
-    "nemotron_hybrid": "x_b_c",
-    "qwen3_next": "q_k_v",
-    "kimi_linear": "q_k_v",
-}
-
-
-def _mamba_conv_layout_kwargs(kv_cache_manager_cls: type,
-                              model_type: str) -> dict:
-    """Constructor kwarg selecting the conv-state layout for a hybrid manager.
-
-    Keeps the V1-vs-V2 dispatch in one place: a manager branch that forgets it
-    would previously get V2's silent "x_b_c" default (the Kimi K3 bug fixed in
-    this change).
-    """
-    if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-        return {
-            "conv_state_layout": _CONV_STATE_LAYOUT_BY_MODEL_TYPE[model_type]
-        }
-    return {"model_type": model_type}
-
-
 def _validate_recurrent_manager_cls(
     kv_cache_manager_cls: type,
     recurrent_state_spec: "RecurrentStateSpec",
@@ -4828,63 +4795,6 @@ def _validate_recurrent_manager_cls(
             f"{kv_cache_manager_cls.__name__} holds no recurrent state, but "
             f"the model declares recurrent layers (architectures={architectures!r})."
         )
-
-
-def _legacy_recurrent_manager_arguments(
-    kv_cache_manager_cls: type,
-    config: Any,
-    quant_config: QuantConfig | None,
-    mamba_params: MambaKVCacheParams,
-    model: torch.nn.Module | None,
-    *,
-    num_kv_heads: int | list[int],
-    head_dim: int | list[int],
-) -> tuple[object, int | list[int], int | list[int], dict[str, object]]:
-    """Attention geometry and family keyword arguments of a V1 hybrid manager.
-
-    A V2 manager class answers both itself (``attention_cache_geometry`` and
-    ``family_init_kwargs``).
-
-    Returns:
-        The cache type, KV head counts and head dimension of the attention
-        layers, and the keyword arguments the family adds to the constructor
-        call.
-    """
-    cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType
-    if is_kimi_linear(config):
-        # The MLA layers keep the absorbed latent cache: one head of the
-        # latent and RoPE widths.
-        return (cache_type.SELFKONLY, 1,
-                config.kv_lora_rank + config.qk_rope_head_dim,
-                _mamba_conv_layout_kwargs(kv_cache_manager_cls, "kimi_linear"))
-    if is_nemotron_hybrid(config):
-        family_kwargs = _mamba_conv_layout_kwargs(kv_cache_manager_cls,
-                                                  "nemotron_hybrid")
-        stochastic_rounding = getattr(quant_config,
-                                      "mamba_ssm_stochastic_rounding", False)
-        family_kwargs.update(
-            use_replay_state_update=None,
-            # The manager keeps the rounding seeds whenever rounding can fire
-            # on the fp16 SSM cache, which is the condition the mixer applies
-            # (`_stochastic_rounding_for_flashinfer` and
-            # `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
-            mamba_ssm_stochastic_rounding=(
-                stochastic_rounding
-                and mamba_params.mamba_ssm_cache_dtype == torch.float16))
-        return cache_type.SELF, num_kv_heads, head_dim, family_kwargs
-    if is_qwen3_hybrid(config) or is_qwen4_exp(config):
-        family_kwargs = _mamba_conv_layout_kwargs(kv_cache_manager_cls,
-                                                  "qwen3_next")
-        family_kwargs["use_replay_state_update"] = None
-        if model is not None and issubclass(kv_cache_manager_cls,
-                                            CppMambaHybridCacheManager):
-            from ..modules.fla.cache_manager import uses_gdn_fused_verify
-            family_kwargs["gdn_fused_verify"] = uses_gdn_fused_verify(model)
-        return cache_type.SELF, num_kv_heads, head_dim, family_kwargs
-    raise ValueError(
-        f"{kv_cache_manager_cls.__name__} does not hold the recurrent state "
-        "of this model (architectures="
-        f"{getattr(config, 'architectures', None)!r}).")
 
 
 def _create_kv_cache_manager(
@@ -5142,21 +5052,24 @@ def _create_kv_cache_manager(
         num_mamba_layers = (0 if is_draft and mamba_params.num_draft_layers > 0
                             else mamba_params.num_mamba_layers)
         model = model_engine.model if model_engine is not None else None
-        # The state geometry is shared; the attention geometry and the
-        # remaining keyword arguments are the family's.
+        # V2 family managers derive their own attention geometry and options in
+        # __init__ from model_config, model and sparse_attention_config; V1
+        # hybrid managers resolve them in legacy.py.
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            (attention_cache_type, attention_num_kv_heads, attention_head_dim
-             ) = kv_cache_manager_cls.attention_cache_geometry(
-                 config, num_kv_heads=per_layer_num_kv_heads, head_dim=head_dim)
-            family_kwargs = kv_cache_manager_cls.family_init_kwargs(
-                model_config=_model_config,
-                spec_config=spec_config,
-                sparse_attention_config=sparse_attention_config,
-                mamba_params=mamba_params,
-                model=model)
+            attention_cache_type = (
+                tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF)
+            attention_num_kv_heads = per_layer_num_kv_heads
+            attention_head_dim = head_dim
+            family_kwargs = {
+                "model_config": _model_config,
+                "model": model,
+                "sparse_attention_config": sparse_attention_config,
+            }
         else:
+            from .kv_cache.mamba_cache_manager.legacy import \
+                legacy_recurrent_manager_arguments
             (attention_cache_type, attention_num_kv_heads, attention_head_dim,
-             family_kwargs) = _legacy_recurrent_manager_arguments(
+             family_kwargs) = legacy_recurrent_manager_arguments(
                  kv_cache_manager_cls,
                  config,
                  quant_config,

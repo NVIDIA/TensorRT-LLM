@@ -3726,9 +3726,8 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         """
         return "PYTHON"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
@@ -3739,8 +3738,8 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         params = get_kimi_cache_params(pretrained_config, quant_config=quant_config)
         return recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
 
-    @classmethod
-    def get_recurrent_kv_cache_manager_cls(cls, pretrained_config: Any) -> type:
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the cache manager that holds the KDA state beside the MLA cache."""
         from ..modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 
