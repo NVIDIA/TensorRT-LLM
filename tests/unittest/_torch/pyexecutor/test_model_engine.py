@@ -172,6 +172,8 @@ def test_cleanup_releases_runner_model_before_release_gc(
     engine = object.__new__(ModelEngine)
     model = torch.nn.Linear(1, 1)
     model_ref = weakref.ref(model)
+    engine.mrope_deltas = torch.zeros(2, dtype=torch.int32)
+    deltas_ref = weakref.ref(engine.mrope_deltas)
     error = RuntimeError("release failed")
     loader = Mock()
     if failure_stage == "loader":
@@ -191,6 +193,7 @@ def test_cleanup_releases_runner_model_before_release_gc(
 
     def collect() -> None:
         assert model_ref() is None
+        assert deltas_ref() is None
         if failure_stage == "gc" and release_gc.call_count == 1:
             raise error
 
