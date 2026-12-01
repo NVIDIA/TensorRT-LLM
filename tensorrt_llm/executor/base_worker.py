@@ -741,12 +741,22 @@ class BaseWorker(GenerationExecutor):
         if validator is not None:
             validator(tags)
 
+    def _validate_sleep_config(self, tags: list[ExecutorMemoryType]) -> None:
+        validator = getattr(self.engine, "validate_sleep_config", None)
+        if validator is not None:
+            validator(tags)
+
     def _invalidate_v1_prefix_cache_for_sleep(
             self, tags: list[ExecutorMemoryType]) -> None:
         invalidator = getattr(self.engine,
                               "invalidate_v1_prefix_cache_for_sleep", None)
         if invalidator is not None:
             invalidator(tags)
+
+    def _validate_memory_release(self, tags: list[ExecutorMemoryType]) -> None:
+        validator = getattr(self.engine, "validate_memory_release", None)
+        if validator is not None:
+            validator(tags)
 
     def _multi_rank_sleep_wakeup(
         self,
@@ -767,9 +777,10 @@ class BaseWorker(GenerationExecutor):
         3. When native MNNVL MoE resources are selected, send COMMIT to every
            prepared peer before rank-0 enters the subgroup checkpoint
            collectives. Otherwise execute the local VMM operation first.
-        4. Execute the selected VMM and MNNVL operations and collect bounded
-           COMMIT ACKs. If PREPARE or the initial rank-0 synchronization fails,
-           send ABORT before any rank changes VMM state. Once COMMIT or local
+        4. Execute the selected VMM and MNNVL operations and collect COMMIT ACKs.
+           Native V2 KV reconstruction has no fixed deadline. If PREPARE or the initial
+           rank-0 synchronization fails, send ABORT before any rank changes VMM
+           state. Once COMMIT or local
            mutation starts, any error fail-stops the distributed worker because
            rank state can no longer be reconciled safely.
         5. Exit ``control_action()`` only after a successful operation or a
@@ -783,9 +794,9 @@ class BaseWorker(GenerationExecutor):
         """
         from tensorrt_llm._torch.pyexecutor.py_executor import (
             _SLEEP_WAKEUP_ACK_TIMEOUT_S, _recv_sleep_wakeup_ack_until,
-            _SleepWakeupAction, _SleepWakeupTag)
-        from tensorrt_llm._torch.virtual_memory import (materialize_with_tag,
-                                                        release_with_tag)
+            _SleepWakeupAction, _SleepWakeupTag, _wait_for_wakeup_commits)
+        from tensorrt_llm._torch.virtual_memory import (
+            MemoryReleaseAbortedError, materialize_with_tag, release_with_tag)
 
         if self.rank != 0:
             raise RuntimeError(
@@ -808,6 +819,7 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
+        rebuilding_peers: set[int] = set()
         prepare_msg = {
             "action": _SleepWakeupAction.PREPARE,
             "target_action": target_action,
@@ -835,6 +847,7 @@ class BaseWorker(GenerationExecutor):
             commit_ranks = []
             commit_sent_early = False
             local_commit_started = False
+            materialize_started = False
             abort_incomplete = False
 
             def send_abort(reason: str,
@@ -872,6 +885,22 @@ class BaseWorker(GenerationExecutor):
                            phase: _SleepWakeupAction) -> list[dict]:
                 nonlocal abort_incomplete
                 received_acks = []
+                if target_action == _SleepWakeupAction.WAKEUP and phase in (
+                        _SleepWakeupAction.COMMIT,
+                        _SleepWakeupAction.MATERIALIZE):
+                    if not errors:
+                        try:
+                            already_materialized = (
+                                phase == _SleepWakeupAction.COMMIT
+                                and commit_msg.get("materialized", False))
+                            return _wait_for_wakeup_commits(
+                                sleep_wakeup_comm, ranks, op_id, phase,
+                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S,
+                                set()
+                                if already_materialized else rebuilding_peers)
+                        except Exception as exc:
+                            errors.append(f"wake {phase.name} failed: {exc}")
+                    return received_acks
                 ack_deadline = time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S
                 for src in ranks:
                     try:
@@ -920,7 +949,7 @@ class BaseWorker(GenerationExecutor):
                         logger.error(
                             f"_multi_rank_sleep_wakeup: {commit_error}\n"
                             f"{traceback.format_exc()}")
-                if failed_ranks:
+                if failed_ranks and not materialize_started:
                     abort_ranks = send_abort("\n".join(errors),
                                              ranks=failed_ranks)
                     drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
@@ -953,9 +982,38 @@ class BaseWorker(GenerationExecutor):
                 if not errors:
                     prepare_acks = drain_acks(prepared_ranks,
                                               _SleepWakeupAction.PREPARE)
+                    if not errors:
+                        rebuilding_peers = {
+                            rank
+                            for rank, ack in zip(
+                                prepared_ranks, prepare_acks, strict=True)
+                            if ack.get("rebuilding_v2_kv", False)
+                        }
                     has_mnnvl_resources = has_mnnvl_resources or any(
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
+
+                if not errors and action == _SleepWakeupAction.SLEEP:
+                    self._validate_sleep_config(tags)
+                    self._validate_memory_release(tags)
+
+                if not errors and has_mnnvl_resources and action == _SleepWakeupAction.WAKEUP:
+                    # Slow host/KV reconstruction must not consume a faster
+                    # peer's bounded MNNVL handle-exchange budget.
+                    materialize_msg = {
+                        **commit_msg, "action": _SleepWakeupAction.MATERIALIZE
+                    }
+                    torch.cuda.synchronize()
+                    materialize_started = True
+                    local_commit_started = True
+                    for dest in prepared_ranks:
+                        sleep_wakeup_comm.send(materialize_msg,
+                                               dest=dest,
+                                               tag=_SleepWakeupTag.ACTION)
+                    materialize_with_tag(*tags, resource=self.engine)
+                    torch.cuda.synchronize()
+                    drain_acks(prepared_ranks, _SleepWakeupAction.MATERIALIZE)
+                    commit_msg["materialized"] = True
 
                 if not errors:
                     # MNNVL resource hooks contain subgroup handle exchange,
@@ -976,19 +1034,24 @@ class BaseWorker(GenerationExecutor):
                         if run_mnnvl is not None:
                             run_mnnvl(target_action, tags)
                         self._invalidate_v1_prefix_cache_for_sleep(tags)
-                        release_with_tag(*tags)
+                        release_with_tag(*tags, resource=self.engine)
                         torch.cuda.synchronize()
                         gc.collect()
                         torch.cuda.empty_cache()
                     else:
-                        materialize_with_tag(*tags)
-                        torch.cuda.synchronize()
+                        if not commit_msg.get("materialized", False):
+                            materialize_with_tag(*tags, resource=self.engine)
+                            torch.cuda.synchronize()
                         run_mnnvl = (getattr(
                             self.engine, "_run_mnnvl_checkpoint_resources",
                             None) if has_mnnvl_resources else None)
                         if run_mnnvl is not None:
                             run_mnnvl(target_action, tags)
             except Exception as exc:
+                if isinstance(
+                        exc, MemoryReleaseAbortedError
+                ) and not has_mnnvl_resources and not exc.reuse_state_changed:
+                    local_commit_started = False
                 local_error = (f"rank 0 '{action}' failed: {exc}\n"
                                f"{traceback.format_exc()}")
                 logger.error(f"_multi_rank_sleep_wakeup: {local_error}")
@@ -1000,7 +1063,7 @@ class BaseWorker(GenerationExecutor):
                     drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
 
                 if (errors and prepared_ranks and not abort_sent
-                        and not commit_sent_early):
+                        and not commit_sent_early and not materialize_started):
                     abort_ranks = send_abort("\n".join(errors))
                     drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
                 elif not errors and not commit_sent_early:
@@ -1132,7 +1195,7 @@ class BaseWorker(GenerationExecutor):
         return [tag for tag in tags if tag in parked_tags]
 
     def sleep(self, sleep_tags: list[str]) -> None:
-        """Release GPU virtual memory for the specified memory type tags.
+        """Release GPU memory for the specified memory type tags.
 
         Supports both single-rank (``world_size == 1``) and multi-rank
         (TP/PP > 1) MPI executor deployments.  For multi-rank, a lightweight
@@ -1144,11 +1207,11 @@ class BaseWorker(GenerationExecutor):
         pause rank-0's event loop, matching the ``@control_action_decorator``
         behaviour used in the Ray executor.
 
-        Only allocations backed by virtual memory (VMM) and registered under
-        the active :class:`~tensorrt_llm.llmapi.llm_args.SleepConfig` are
-        released.  Components using alternative memory management (e.g.
-        ``LoadFormat.GMS``-managed weights) are not VMM-tagged and will be
-        silently skipped by ``release_with_tag``.
+        Releases runtime virtual-memory allocations and native KV cache V2
+        pools registered under the active
+        :class:`~tensorrt_llm.llmapi.llm_args.SleepConfig`. Components without
+        tagged sleep support (e.g. ``LoadFormat.GMS``-managed weights) are
+        skipped by ``release_with_tag``.
 
         Args:
             sleep_tags: List of
@@ -1157,7 +1220,7 @@ class BaseWorker(GenerationExecutor):
 
         Returns:
             None. The call is synchronous; when it returns all requested
-            VMM-tagged allocations have been released on every rank and request
+            tagged allocations have been released on every rank and request
             admission remains closed until ``wakeup()`` succeeds.
 
         Raises:
@@ -1166,13 +1229,15 @@ class BaseWorker(GenerationExecutor):
         """
         self._check_sleep_wakeup_preconditions("sleep")
 
-        from tensorrt_llm._torch.virtual_memory import release_with_tag
+        from tensorrt_llm._torch.virtual_memory import (
+            MemoryReleaseAbortedError, release_with_tag)
 
         tags = [ExecutorMemoryType(tag) for tag in sleep_tags]
         tags = self._prepare_sleep_tags(tags)
         if not tags:
             return
         self._validate_sleep_tags(tags)
+        self._validate_sleep_config(tags)
         logger.info(f"Sleep: {tags}")
         self.engine.begin_sleep_transition(tags)
         local_mutation_started = False
@@ -1183,14 +1248,17 @@ class BaseWorker(GenerationExecutor):
                 with self.engine._sleep_wakeup_lock, self.engine.control_action(
                 ):
                     torch.cuda.synchronize()
+                    self._validate_sleep_config(tags)
+                    self._validate_memory_release(tags)
                     local_mutation_started = True
                     self._invalidate_v1_prefix_cache_for_sleep(tags)
-                    release_with_tag(*tags)
+                    release_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
                     gc.collect()
                     torch.cuda.empty_cache()
-        except Exception:
-            if local_mutation_started:
+        except Exception as error:
+            if local_mutation_started and not isinstance(
+                    error, MemoryReleaseAbortedError):
                 self.engine.fail_sleep_wakeup_transition()
             self.engine.abort_sleep_transition()
             raise
@@ -1201,11 +1269,11 @@ class BaseWorker(GenerationExecutor):
             raise
 
     def wakeup(self, wakeup_tags: list[str]) -> None:
-        """Materialize GPU virtual memory for the specified memory type tags.
+        """Materialize GPU memory for the specified memory type tags.
 
         Supports both single-rank (``world_size == 1``) and multi-rank
         (TP/PP > 1) MPI executor deployments.  See :meth:`sleep` for details
-        on VMM scope restrictions, backend prerequisites, and multi-rank
+        on supported allocations, backend prerequisites, and multi-rank
         coordination.
 
         Args:
@@ -1215,7 +1283,7 @@ class BaseWorker(GenerationExecutor):
 
         Returns:
             None. The call is synchronous; when it returns all requested
-            VMM-tagged allocations have been materialized on every rank.
+            tagged allocations have been materialized on every rank.
             Request admission reopens once every tag from the corresponding
             sleep transition has been restored.
 
@@ -1242,7 +1310,7 @@ class BaseWorker(GenerationExecutor):
                 ):
                     torch.cuda.synchronize()
                     local_mutation_started = True
-                    materialize_with_tag(*tags)
+                    materialize_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
         except Exception:
             if local_mutation_started:
