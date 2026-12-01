@@ -15,7 +15,8 @@ from google.protobuf import struct_pb2
 
 from tensorrt_llm._torch.disaggregation.encoder_output import _config_digest
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
-from tensorrt_llm.llmapi.llm import PreprocessedInputs
+from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.llmapi.llm import PreprocessedInputs, _PreparedDecode
 
 from .capabilities import _loaded_model_type
 
@@ -41,7 +42,12 @@ def _decode_preparation(
     mm_input = params.multimodal_input if params is not None else None
     if capture:
         tokens = capture["prompt_token_ids"]
-    elif preprocessed is not None and mm_input is not None:
+    elif (
+        isinstance(preprocessed, PreprocessedInputs)
+        and request.media
+        and isinstance(llm.input_processor, BaseMultimodalInputProcessor)
+        and not (params and params.multimodal_data.get("mrope_config"))
+    ):
         tokens = preprocessed.prompt_token_ids
     else:
         return None
@@ -65,9 +71,7 @@ def _decode_preparation(
     return wire_value.string_value
 
 
-def _prepared_decode_from_request(
-    request: Any, llm: Any, preprocessed: PreprocessedInputs | None = None
-) -> PreprocessedInputs | None:
+def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs | None:
     if not request.HasField("kv") or not request.kv.HasField("session"):
         return None
     attrs = request.kv.session.attributes_struct
@@ -96,7 +100,7 @@ def _prepared_decode_from_request(
     if payload.get("config_digest") != _config_digest(llm):
         raise ValueError("prepared decode metadata belongs to another model configuration")
     encoded_tokens = payload.get("prompt_token_ids_u32le")
-    limit = getattr(llm.args, "max_seq_len", None) or 131072
+    limit = getattr(llm.args, "max_seq_len", None) or _MAX_DECODE_PREPARATION_BYTES // 4
     if (
         not isinstance(encoded_tokens, str)
         or not encoded_tokens
@@ -158,31 +162,27 @@ def _prepared_decode_from_request(
             )
         ):
             raise ValueError("prepared multimodal runs exceed the prompt")
-    if request.media and getattr(
-        getattr(llm.args, "kv_cache_config", None), "enable_block_reuse", False
-    ):
-        if mm_input is None or len(mm_input.multimodal_hashes) != len(request.media):
+        if len(mm_input.multimodal_hashes) != len(request.media):
             raise ValueError("prepared decode requires one multimodal identity per media item")
-        if preprocessed is None:
-            return None
-        params = preprocessed.multimodal_params
-        if (
-            tokens != preprocessed.prompt_token_ids
-            or params is None
-            or mm_input != params.multimodal_input
-        ):
-            raise ValueError(
-                "prepared multimodal identity or token layout differs from request media"
-            )
-        return preprocessed
+        if mm_input.multimodal_item_run_cu_offsets is None:
+            mm_input = None
 
-    if not state:
+    # A legacy context record can contain the item identity without its model positions.
+    processor = llm.input_processor
+    if (
+        not state
+        and isinstance(processor, BaseMultimodalInputProcessor)
+        and type(processor).restore_decode_state
+        is not BaseMultimodalInputProcessor.restore_decode_state
+    ):
         return None
-    restored = llm.input_processor.restore_decode_state(state, len(tokens), max_length=max_length)
+    restored = (
+        processor.restore_decode_state(state, len(tokens), max_length=max_length) if state else {}
+    )
     params = MultimodalParams(multimodal_input=mm_input, multimodal_data=restored)
     try:
         params.to_handle("multimodal_data")
     except Exception:
         params.release_handles()
         raise
-    return PreprocessedInputs(prompt_token_ids=tokens, multimodal_params=params)
+    return _PreparedDecode(prompt_token_ids=tokens, multimodal_params=params)

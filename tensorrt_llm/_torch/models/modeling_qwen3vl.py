@@ -411,7 +411,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 m["total_num_frames"] = len(vd.frames)
                 video_metadata.append(m)
 
-        processor = _qwen_processor_for_media(self.processor, proc_kwargs, images, videos)
+        processor = _qwen_processor_for_media(self, proc_kwargs, images, videos)
         normalization = self._get_vision_normalization(mm_data, mm_processor_kwargs)
         processor_kwargs = dict(
             text=[text],

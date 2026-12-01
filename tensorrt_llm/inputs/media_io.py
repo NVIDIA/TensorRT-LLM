@@ -1879,7 +1879,8 @@ class _InputVideoMediaIO(_InputMediaIO):
 
     def load_bytes(self, data: bytes) -> _DecodedMedia:
         video = self.decoder.load_bytes(data)
-        assert isinstance(video, VideoData) and video.raw_bytes_hash is not None
+        if not isinstance(video, VideoData) or video.raw_bytes_hash is None:
+            raise ValueError("Video decoder did not return a source digest")
         return _DecodedMedia(video, bytes.fromhex(video.raw_bytes_hash), ())
 
     def load_file(self, url: str) -> _DecodedMedia:

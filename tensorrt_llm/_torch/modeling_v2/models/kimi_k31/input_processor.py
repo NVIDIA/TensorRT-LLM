@@ -240,6 +240,9 @@ class K31InputProcessor(
             config, "media_placeholder_token_id", MEDIA_PLACEHOLDER_TOKEN_ID
         )
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return True
+
     @property
     def config(self) -> PretrainedConfig:
         return self._config

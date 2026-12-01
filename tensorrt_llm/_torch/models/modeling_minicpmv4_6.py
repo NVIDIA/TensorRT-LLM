@@ -741,6 +741,9 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         self.image_token_str = getattr(self._processor, "image_token", "<|image_pad|>")
         self.video_token_str = getattr(self._processor, "video_token", "<|video_pad|>")
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return len({isinstance(image, torch.Tensor) for image in images}) == 1
+
     def get_vocab_size(self) -> int:
         return self.config.text_config.vocab_size
 

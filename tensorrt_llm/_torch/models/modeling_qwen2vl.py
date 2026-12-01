@@ -43,6 +43,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor,
                        support_multimodal_disaggregated)
+from ...inputs.registry import _image_grouping_kwargs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -90,29 +91,67 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
 
-def _qwen_processor_for_media(processor, kwargs, images, videos):
+def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
+                              kwargs: dict, images: list | None,
+                              videos: list | None) -> AutoProcessor:
     """Set per-request rescaling while keeping HF's other options in their original scope."""
+    processor = input_processor.processor
+    grouping = _image_grouping_kwargs(input_processor, images)
+    if grouping and "images_kwargs" in kwargs:
+        kwargs.pop("disable_grouping", None)
+        kwargs["images_kwargs"] = {**kwargs["images_kwargs"], **grouping}
+    elif grouping:
+        kwargs.update(grouping)
     if "do_rescale" in kwargs:
         return processor
 
-    def scaled_arrays(items):
+    def scaled_arrays(items: list) -> bool:
         # A black image or clip fits in [0, 1] even in a batch of raw pixels.
         return isinstance(items[0], np.ndarray) and all(
             np.issubdtype(item.dtype, np.floating) and _is_scaled_image(item)
             for item in items if isinstance(item, np.ndarray))
 
     rescale = {}
+    local = processor
     if images:
-        rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
-                                        or scaled_arrays(images))
+        if (len(images) > 1 and
+                input_processor.supports_independent_image_processing(images)
+                and "do_rescale" not in kwargs.get("images_kwargs", {})):
+            scales = [
+                not (isinstance(image, torch.Tensor) or scaled_arrays([image]))
+                for image in images
+            ]
+            rescale["images_kwargs"] = any(scales)
+            if len(set(scales)) > 1:
+                # HF takes one scale per call. Pack each image's singleton patches
+                # and grid so resizing and rescaling both match standalone processing.
+                def preprocess(images: list,
+                               **options) -> dict[str, torch.Tensor]:
+                    parts = [
+                        processor.image_processor.preprocess(
+                            image, **{
+                                **options, "do_rescale": scale
+                            })
+                        for image, scale in zip(images, scales, strict=True)
+                    ]
+                    return {
+                        key: torch.cat([part[key] for part in parts])
+                        for key in ("pixel_values", "image_grid_thw")
+                    }
+
+                local = copy.copy(processor)
+                local.image_processor = copy.copy(processor.image_processor)
+                local.image_processor.preprocess = preprocess
+        else:
+            rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
+                                            or scaled_arrays(images))
     if videos:
         rescale["videos_kwargs"] = not (isinstance(videos[0][0], torch.Tensor)
                                         or scaled_arrays(videos))
     if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
         kwargs["do_rescale"] = next(iter(rescale.values()), True)
-        return processor
+        return local
 
-    local = processor
     for name, value in rescale.items():
         if name in kwargs:
             kwargs[name] = {"do_rescale": value, **kwargs[name]}
@@ -120,7 +159,7 @@ def _qwen_processor_for_media(processor, kwargs, images, videos):
         # Creating a modality dictionary would hide caller options such as
         # frame sampling in Transformers 5.5. Adjust only the component default.
         attr = "image_processor" if name == "images_kwargs" else "video_processor"
-        component = getattr(processor, attr)
+        component = getattr(local, attr)
         if component.do_rescale != value:
             if local is processor:
                 local = copy.copy(processor)
@@ -217,6 +256,11 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+
+    def supports_independent_image_processing(self, images: list) -> bool:
+        from transformers import Qwen2VLImageProcessor
+
+        return type(self.processor.image_processor) is Qwen2VLImageProcessor
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1265,8 +1309,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         else:
             videos = None
         proc_kwargs = dict(mm_processor_kwargs)
-        processor = _qwen_processor_for_media(self.processor, proc_kwargs,
-                                              images, videos)
+        processor = _qwen_processor_for_media(self, proc_kwargs, images, videos)
         # transformers 5.x's ``ProcessorMixin._merge_kwargs`` strictly
         # validates per-modality kwargs against the processor's TypedDict.
         # Processor *output* keys (``video_grid_thw``, ``pixel_values``, ...)

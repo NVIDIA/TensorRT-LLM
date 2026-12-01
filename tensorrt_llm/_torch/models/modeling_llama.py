@@ -44,6 +44,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.registry import _image_grouping_kwargs
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
@@ -1349,6 +1350,16 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        from transformers import Llama4ImageProcessor
+
+        return type(
+            self.processor.image_processor) is Llama4ImageProcessor and all(
+                isinstance(
+                    image,
+                    Image if isinstance(images[0], Image) else type(images[0]))
+                for image in images)
+
     def _attach_multimodal_embeddings_impl(
         self, inputs: TextPrompt, multimodal_embedding: Dict[str,
                                                              List[Dict[str,
@@ -1514,6 +1525,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
             device="cuda",
             do_rescale=do_rescale,
             add_special_tokens=sampling_params.add_special_tokens,
+            **_image_grouping_kwargs(self, images),
             **truncate_kwargs)
         if images:
             token_ids = processed["input_ids"].squeeze()

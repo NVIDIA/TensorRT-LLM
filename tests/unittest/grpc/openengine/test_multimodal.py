@@ -43,7 +43,7 @@ from tensorrt_llm.grpc.openengine.errors import UnsupportedFeatureError  # noqa:
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
 from tensorrt_llm.inputs import media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import MediaFetchError  # noqa: E402
-from tensorrt_llm.inputs.multimodal import MultimodalParams  # noqa: E402
+from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams  # noqa: E402
 from tensorrt_llm.inputs.multimodal_data import AudioData, VideoData  # noqa: E402
 from tensorrt_llm.inputs.registry import (  # noqa: E402
     MULTIMODAL_PLACEHOLDER_REGISTRY,
@@ -433,30 +433,43 @@ def test_media_capability_rejects_a_registered_non_callable_processor(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["preparation", "media"])
-async def test_decode_requires_both_context_identity_and_media_under_reuse(image_llm, missing):
+@pytest.mark.parametrize("has_identity", [True, False])
+async def test_decode_uses_context_prompt_without_loading_media(
+    image_llm, monkeypatch, has_identity
+):
+    from tensorrt_llm.grpc.openengine.preparation import (
+        _DECODE_PREPARATION_KEY,
+        _decode_preparation,
+    )
+
     capability_llm, _ = image_llm
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
     llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
     request = generation_pb2.GenerateRequest(
         model="image-model", request_id="decode", prompt="<image_1>"
     )
+    request.media.add(modality=generation_pb2.MODALITY_IMAGE, url="https://example.invalid/expired")
+    identity = MultimodalInput.from_components([[1] * 8], [0], [1], None, [0, 1], [0], [1])
+    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams(identity if has_identity else None))
+    payload = _decode_preparation(request, llm, {}, prepared)
     request.kv.session.session_id = "42"
-    request.kv.session.attributes_struct.update({"ctx_info_endpoint": "tcp://localhost:1234"})
-    if missing == "preparation":
-        request.media.add(
-            modality=generation_pb2.MODALITY_IMAGE, url="https://example.invalid/input"
-        )
-    else:
-        request.kv.session.attributes_struct.update({"trtllm_decode_preparation": "{}"})
+    request.kv.session.attributes_struct.update(
+        {"ctx_info_endpoint": "tcp://localhost:1234", _DECODE_PREPARATION_KEY: payload}
+    )
 
+    def unexpected(*args, **kwargs):
+        pytest.fail("decode must use the expanded prompt from the context worker")
+
+    monkeypatch.setattr(llm, "preprocess", unexpected)
+    monkeypatch.setattr("tensorrt_llm.grpc.openengine.servicer._load_prepared_input", unexpected)
     service = OpenEngineInferenceServicer(llm, "image-model")
-    context = FakeServicerContext()
-    with pytest.raises(AbortError, match="prepared media identity"):
-        async for _ in service.Generate(request, context):
-            pass
-    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
-    assert llm.generate_kwargs is None
+    responses = [response async for response in service.Generate(request, FakeServicerContext())]
+    assert responses[-1].HasField("finished")
+    restored = llm.generate_kwargs["inputs"]
+    assert restored.prompt_token_ids == prepared.prompt_token_ids
+    assert (
+        restored.multimodal_params.multimodal_input == prepared.multimodal_params.multimodal_input
+    )
 
 
 @pytest.mark.asyncio

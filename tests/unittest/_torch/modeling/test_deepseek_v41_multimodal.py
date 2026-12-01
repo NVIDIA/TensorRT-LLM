@@ -25,6 +25,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausal
 from tensorrt_llm._torch.models.modeling_deepseekv41_multimodal import (
     DeepseekV41ForConditionalGeneration,
 )
+from tensorrt_llm._torch.models.modeling_mistral import MistralHFInputProcessor
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
 from tensorrt_llm.inputs import create_input_processor_with_hash
@@ -157,13 +158,15 @@ def test_processor_preserves_interleaved_text_and_image_payload() -> None:
     )
     pixels = np.arange(6 * 6 * 3, dtype=np.uint8).reshape(6, 6, 3)
     token_ids = [7, _IMAGE_ID, 8, _IMAGE_ID, 9]
-    actual, extra = processor(
-        {
-            "prompt_token_ids": token_ids,
-            "multi_modal_data": {"image": [Image.fromarray(pixels), Image.new("RGB", (14, 8))]},
-        },
-        None,
-    )
+    request = {
+        "prompt_token_ids": token_ids,
+        "multi_modal_data": {"image": [pixels, Image.new("RGB", (14, 8))]},
+    }
+    pixtral = MistralHFInputProcessor.__new__(MistralHFInputProcessor)
+    with pytest.raises(ValueError, match="Mixed image representations.*MistralHFInputProcessor"):
+        create_input_processor_with_hash(pixtral)(request, None)
+
+    actual, extra = processor(request, None)
     assert actual == [7] + [_IMAGE_ID] * 4 + [8] + [_IMAGE_ID] * 10 + [9]
     assert token_ids == [7, _IMAGE_ID, 8, _IMAGE_ID, 9]
     data = extra["multimodal_data"]
@@ -178,7 +181,7 @@ def test_processor_preserves_interleaved_text_and_image_payload() -> None:
     expected = ((expected - 0.5) / 0.5).to(torch.bfloat16)
     expected = expected.reshape(3, 3, 2, 3, 2).permute(1, 3, 0, 2, 4).reshape(9, 3, 2, 2)
     torch.testing.assert_close(image["pixel_values"][0], expected, rtol=0, atol=0)
-    assert extra["multimodal_input"] is not None
+    assert len(extra["multimodal_input"].multimodal_hashes) == 2
     tokenizer.encode.assert_not_called()
     tokenizer.decode.assert_not_called()
 

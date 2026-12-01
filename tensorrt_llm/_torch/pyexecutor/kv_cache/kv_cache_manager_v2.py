@@ -7140,6 +7140,8 @@ class KVCacheManagerV2(BaseResourceManager):
         """Radix-tree evidence for one context prefix. Raw prompt, so block hashes
         stay comparable with KV cache events, the cache-aware router and disagg peers.
         """
+        if getattr(req, "py_unkeyed_generation", False) is True:
+            return []
         all_tokens = self._reuse_token_source(req)
         # The target must recompute the last prompt token, but a one-model draft
         # also reads D prompt tokens ahead. Include those tokens as match evidence;
@@ -7430,7 +7432,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
 
-            if not self.enable_block_reuse:
+            if not self.enable_block_reuse or getattr(req, "py_unkeyed_generation", False) is True:
                 kv_cache.stop_committing()
             else:
                 self._record_branch_snapshot_point(req, kv_cache, num_lookup_tokens)
@@ -9787,6 +9789,7 @@ class KVCacheManagerV2(BaseResourceManager):
         should_block_reuse = (
             self.enable_block_reuse
             and self._can_publish_block_reuse
+            and getattr(request, "py_unkeyed_generation", False) is not True
             and not request.is_dummy_request
         )
         if not should_block_reuse:
@@ -9826,6 +9829,7 @@ class KVCacheManagerV2(BaseResourceManager):
             and not self.is_draft
             # Committed blocks keep only beam 0, but beams diverge in decode.
             and self.max_beam_width == 1
+            and getattr(request, "py_unkeyed_generation", False) is not True
             and not request.is_dummy_request
             and not request.is_context_only_request
         )

@@ -8,9 +8,11 @@ from functools import partial
 from itertools import chain
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn as nn
 from einops import rearrange
+from torchvision.transforms.functional import get_dimensions
 from torchvision.transforms.functional import to_pil_image as _to_pil_image
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
                           PreTrainedModel)
@@ -618,6 +620,13 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
     @property
     def dtype(self) -> torch.dtype:
         return self._dtype
+
+    def supports_independent_image_processing(self, images: list) -> bool:
+        # The checkpoint infers one channel axis from the first image. PIL
+        # and tensor inputs reach that inference as HWC arrays.
+        return len({(image.shape[0] if isinstance(image, np.ndarray) else
+                     get_dimensions(image)[1]) in (1, 3)
+                    for image in images}) == 1
 
     def get_vocab_size(self):
         return self.config.language_config["vocab_size"]

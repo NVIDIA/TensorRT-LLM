@@ -53,6 +53,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
     validate_multimodal_output_lengths,
 )
+from ...inputs.registry import _image_grouping_kwargs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..modules.linear import Linear
@@ -664,6 +665,14 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        from transformers import Gemma4ImageProcessor
+
+        return (
+            type(self._image_processor) is Gemma4ImageProcessor
+            and len({isinstance(image, torch.Tensor) for image in images}) == 1
+        )
+
     def _get_vision_normalization(self, images, processor) -> VisionNormalization | None:
         """Describe exact device normalization for RGB uint8 processor inputs."""
         if not getattr(self, "_vision_gpu_normalize", False):
@@ -789,6 +798,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 do_rescale = False
             proc_kwargs = dict(text=text_prompt, return_tensors="pt")
             if images is not None:
+                proc_kwargs.update(_image_grouping_kwargs(self, images))
                 proc_kwargs["images"] = images
                 proc_kwargs["do_rescale"] = do_rescale
                 if "image" in vision_normalizations:
@@ -820,6 +830,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     if "image" in vision_normalizations
                     else {}
                 )
+                image_kwargs.update(_image_grouping_kwargs(self, images))
                 img_out = self._image_processor(images=images, return_tensors="pt", **image_kwargs)
                 pixel_values = img_out.get("pixel_values")
                 if pixel_values is not None and "image" not in vision_normalizations:

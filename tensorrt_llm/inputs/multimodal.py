@@ -9,6 +9,7 @@ current forward. `MultimodalInput` carries the executor boundary representation.
 Processor registration and encoder execution live outside this module.
 """
 
+import struct
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -21,11 +22,14 @@ from urllib.parse import urlparse
 
 import numpy as np
 import torch
+from blake3 import blake3 as default_hasher  # noqa: F401
 
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
-from .multimodal_data import MEDIA_MODALITIES, MultimodalHasher
+from .multimodal_data import MEDIA_MODALITIES
+from .multimodal_data import MMHashResult as MMHashResult  # noqa: F401
+from .multimodal_data import MultimodalHasher
 from .multimodal_data import VideoData as VideoData  # noqa: F401
 
 _INT32_MAX = 2**31 - 1
@@ -1423,8 +1427,17 @@ def _encoded_media_bytes(item: str | bytes | Path, modality: str) -> bytes:
     raise ValueError(f"Unsupported media URL scheme: {parsed.scheme!r}")
 
 
-# NVIDIA Dynamo imports this entry point directly.
+# Public helpers for integrations that consume item hashes and KV events.
 apply_mm_hashes = MultimodalHasher.apply_mm_hashes
+hexdigest_to_int32 = MultimodalHasher.hexdigest_to_int32
+
+
+def int32_to_hexdigest(int32_values: list[int]) -> str:
+    """Recover the 256-bit digest carried by eight signed KV event words."""
+    if len(int32_values) != 8:
+        raise ValueError(f"Expected 8 int32 values, got {len(int32_values)}")
+    return struct.pack(">8i", *int32_values).hex()
+
 
 # Keys in py_multimodal_data that carry metadata (not vision/audio content).
 # If py_multimodal_data has ONLY these keys, the request has no real MM

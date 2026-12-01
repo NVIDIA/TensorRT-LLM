@@ -428,15 +428,12 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             )
         ],
     }
-    _, mixed = create_input_processor_with_hash(glm_processor)(
-        {
-            "prompt": "<|video|><|image|>",
-            "multi_modal_data": media,
-            "mm_item_order": [{"modality": m, "index": 0} for m in ("video", "image")],
-        },
-        SamplingParams(),
-    )
-    assert mixed["multimodal_input"].multimodal_run_lengths == [1, 1]
+    request = {
+        "prompt": "<|video|><|image|>",
+        "multi_modal_data": media,
+        "mm_item_order": [{"modality": m, "index": 0} for m in ("video", "image")],
+    }
+    _, mixed = glm_processor(request, SamplingParams())
     for modality in ("image", "video"):
         _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},
@@ -446,6 +443,11 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             torch.testing.assert_close(
                 mixed["multimodal_data"][modality][key], expected, rtol=0, atol=0
             )
+
+    # With matching representations the wrapper can bind both occurrences for reuse.
+    request["multi_modal_data"] = {**media, "image": [media["video"][0].frames[0]]}
+    _, hashed = create_input_processor_with_hash(glm_processor)(request, SamplingParams())
+    assert hashed["multimodal_input"].multimodal_run_lengths == [1, 1]
 
 
 @pytest.mark.cpu_only

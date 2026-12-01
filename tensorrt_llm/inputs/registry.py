@@ -15,21 +15,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Input processor registry and multimodal preprocessing helpers."""
 
-import copy
 import enum
 import importlib
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from io import BytesIO
 from itertools import accumulate
 from operator import itemgetter
 from pathlib import Path
 from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
                     Optional, Protocol, Sequence, Tuple, Type, TypeVar, Union)
 
-import numpy as np
 import torch
 from blake3 import blake3
 from PIL import Image
@@ -45,7 +42,7 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
-from .media_io import AudioMediaIO, VideoMediaIO
+from .media_io import _INPUT_MEDIA_IO, VideoMediaIO
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -243,6 +240,10 @@ class BaseMultimodalInputProcessor(ABC):
         """Restore metadata, validating positions through max_length tokens if set."""
         raise ValueError(
             "This processor does not support prepared decode inputs")
+
+    def supports_independent_image_processing(self, images: list) -> bool:
+        """Whether this processor preserves standalone pixels for these image representations."""
+        return False
 
     def get_preferred_media_io_kwargs(self) -> dict[str, dict[str, Any]]:
         """Return sampling defaults, below server and per-request overrides."""
@@ -446,6 +447,14 @@ class BaseMultimodalInputProcessor(ABC):
             if start <= last:
                 return None
             cuts = torch.where(chunk.diff() != 1)[0] + 1
+            if (item_run_cu_offsets is None and special is not None
+                    and cuts.numel() and len(refs) == 1
+                    and refs[0][0] == "image"):
+                # A detached delimiter may be literal text. Only the producer
+                # can assign a run containing no embedding slots to this item.
+                if any(not embed[run].any()
+                       for run in chunk.tensor_split(cuts)):
+                    return None
             run_starts = torch.cat((chunk.new_zeros(1), cuts))
             starts.extend(chunk[run_starts].tolist())
             lengths.extend(
@@ -1628,110 +1637,49 @@ class _InputProcessorCallable(Protocol):
         ...
 
 
-def _validate_media_representations(modality: str, items: list | tuple) -> None:
+def _image_formats(images: Sequence) -> set[tuple[str, ...]]:
+    # PIL plugins and color modes share the model's PIL conversion path.
+    return {("pil", )
+            if isinstance(image, Image.Image) else _DecodedMedia.format(image)
+            for image in images}
+
+
+def _image_grouping_kwargs(processor: BaseMultimodalInputProcessor,
+                           images: list | None) -> dict[str, bool]:
+    if (images and len(images) > 1 and len(_image_formats(images)) > 1
+            and processor.supports_independent_image_processing(images)):
+        return {"disable_grouping": True}
+    return {}
+
+
+def _unverified_media_mix(processor: BaseMultimodalInputProcessor,
+                          media: dict) -> str | None:
     from .multimodal_data import VideoData
 
-    float_kind = None
-    byte_kind = None
-    for item in items:
-        if modality == "video":
-            if isinstance(item, VideoData):
-                item = item.frames
-            if isinstance(item, list) and item:
-                item = item[0]
-        if isinstance(item, Image.Image):
-            byte_kind = "PIL image"
-        elif isinstance(item, torch.Tensor):
-            if item.is_floating_point():
-                float_kind = "float tensor"
-            elif item.dtype == torch.uint8:
-                byte_kind = "uint8 tensor"
-        elif isinstance(item, np.ndarray):
-            if np.issubdtype(item.dtype, np.floating):
-                float_kind = "float array"
-            elif item.dtype == np.uint8:
-                byte_kind = "uint8 array"
-        if float_kind and byte_kind:
-            raise ValueError(
-                f"{modality} inputs in one request must use one representation; "
-                f"got {float_kind} and {byte_kind}")
-
-
-def _process_mixed_images(processor: BaseMultimodalInputProcessor,
-                          inputs: TextPrompt, sampling_params: SamplingParams,
-                          images: list | tuple):
-    hf = getattr(processor, "processor", None)
-    component = getattr(hf, "image_processor", None)
-    names = getattr(component, "model_input_names", ())
-    if (component is None or hf is not getattr(processor, "_processor", None)
-            or getattr(component, "backend", None) != "torchvision" or
-            "disable_grouping" not in getattr(component, "_valid_kwargs_names",
-                                              ()) or "image_sizes" in names):
-        # Batch-padded image_sizes processors in Transformers 5.5 either group
-        # patches within one image or need grouping to compute padding.
-        _validate_media_representations("image", images)
-        return processor(inputs, sampling_params), False
-
-    # Packed patches and per-image grids can be concatenated without padding.
-    # Checkpoint-defined processors can convert the submitted pixels differently.
-    packed = names == ["pixel_values", "image_grid_thw"]
-    same_scale = all(isinstance(image, torch.Tensor)
-                     for image in images) or all(
-                         isinstance(image, (Image.Image, np.ndarray))
-                         for image in images)
-    can_isolate = type(component).__module__.startswith(
-        "transformers.models.") and (packed or same_scale)
-    if not can_isolate:
-        _validate_media_representations("image", images)
-
-    options = inputs.get("mm_processor_kwargs") or {}
-    rescale = []
-    if can_isolate and packed and "do_rescale" not in options and "do_rescale" not in options.get(
-            "images_kwargs", {}):
-        from transformers.image_utils import is_scaled_image
-
-        rescale = [
-            not (isinstance(image, torch.Tensor) or
-                 (isinstance(image, np.ndarray) and np.issubdtype(
-                     image.dtype, np.floating) and is_scaled_image(image)))
-            for image in images
-        ]
-
-    originals = tuple(images)
-    independent = False
-
-    def preprocess(images, **kwargs):
-        nonlocal independent
-        kwargs["disable_grouping"] = True
-        independent = can_isolate and len(images) == len(originals) and all(
-            image is original for image, original in zip(images, originals))
-        if not independent or len(set(rescale)) < 2:
-            return component.preprocess(images, **kwargs)
-        # HF takes one rescale flag per call. Preserve each item's integer
-        # resize rounding and standalone rescale setting before packing.
-        parts = [
-            component.preprocess(image, **{
-                **kwargs, "do_rescale": scale
-            }) for image, scale in zip(images, rescale, strict=True)
-        ]
-        return {key: torch.cat([part[key] for part in parts]) for key in names}
-
-    local = copy.copy(processor)
-    local_hf = copy.copy(hf)
-    local_component = copy.copy(component)
-    local_component.preprocess = preprocess
-    local_hf.image_processor = local_component
-    vars(local)["_processor"] = local_hf
-    if getattr(processor, "_image_processor", None) is component:
-        vars(local)["_image_processor"] = local_component
-    result = local(inputs, sampling_params)
-    if can_isolate and not independent:
-        _validate_media_representations("image", originals)
-    return result, independent
+    images = media.get("image")
+    images = [] if images is None else (
+        images if isinstance(images, (list, tuple)) else [images])
+    videos = media.get("video")
+    videos = [] if videos is None else (
+        videos if isinstance(videos, (list, tuple)) else [videos])
+    if not videos and len(images) <= 1:
+        return None
+    video_formats = set()
+    for video in videos:
+        frames = video.frames if isinstance(video, VideoData) else video
+        video_formats.update(
+            _image_formats(frames if isinstance(frames, (list,
+                                                         tuple)) else [frames]))
+    if len(video_formats) > 1:
+        return "video"
+    if images and len(_image_formats(images) | video_formats) > 1:
+        if not processor.supports_independent_image_processing(images):
+            return "image/video" if videos else "image"
+    return None
 
 
 def create_input_processor_with_hash(
-    input_processor: BaseMultimodalInputProcessor,
+    input_processor: Union[BaseMultimodalInputProcessor, InputProcessor],
     hash_lib=blake3,
     *,
     encoder_cache_enabled: bool = False,
@@ -1746,6 +1694,17 @@ def create_input_processor_with_hash(
     Returns:
         A wrapped processor that modifies prompts before processing.
     """
+    return _create_input_processor_with_hash(input_processor,
+                                             hash_lib,
+                                             block_reuse_enabled=True)
+
+
+def _create_input_processor_with_hash(
+    input_processor: InputProcessor | BaseMultimodalInputProcessor,
+    hash_lib=blake3,
+    *,
+    block_reuse_enabled: bool,
+) -> _InputProcessorCallable:
     if callable(getattr(input_processor, "get_mm_encoder_item_metadata", None)):
         raise TypeError(
             "get_mm_encoder_item_metadata() has been removed; implement "
@@ -1766,25 +1725,21 @@ def create_input_processor_with_hash(
                     isinstance(item, (bytes, str, Path, _DecodedMedia))
                     for item in items):
                 continue
-            audio_loader = None
-            if modality == "audio":
+            loader = None
+            if modality in ("image", "audio") and any(
+                    isinstance(item, (bytes, str, Path)) for item in items):
                 get_preferences = getattr(input_processor,
                                           "get_preferred_media_io_kwargs", None)
                 preferences = get_preferences() if get_preferences else {}
-                audio_loader = AudioMediaIO.create(preferences.get("audio"),
-                                                   None)
+                loader = _INPUT_MEDIA_IO[modality].create(
+                    preferences.get(modality), None)
             sources, values = [], []
             for item in items:
                 if isinstance(item, (bytes, str, Path)):
                     source = multimodal._encoded_media_bytes(item, modality)
-                    if modality == "image":
-                        # Preserve the native image mode for processor rescaling and color conversion.
-                        value = Image.open(BytesIO(source))
-                        value.load()
-                        source = _DecodedMedia.from_bytes(value, source)
-                    elif audio_loader is not None:
-                        value = audio_loader.load_bytes(source)
-                        source = _DecodedMedia.from_bytes(value, source)
+                    if loader is not None:
+                        source = loader.load_bytes(source)
+                        value = source.value
                     else:
                         value = source
                 elif isinstance(item, _DecodedMedia):
@@ -1803,18 +1758,16 @@ def create_input_processor_with_hash(
                     **decoded
                 }
             }
-        videos = (inputs.get("multi_modal_data") or {}).get("video")
-        if isinstance(videos, (list, tuple)) and len(videos) > 1:
-            _validate_media_representations("video", videos)
-        images = (inputs.get("multi_modal_data") or {}).get("image")
-        independent_images = False
-        if isinstance(images, (list, tuple)) and len(images) > 1 and len(
-            {_DecodedMedia.format(image)
-             for image in images}) > 1:
-            (prompt_ids, extra), independent_images = _process_mixed_images(
-                input_processor, inputs, sampling_params, images)
-        else:
-            prompt_ids, extra = input_processor(inputs, sampling_params)
+        if not isinstance(input_processor, BaseMultimodalInputProcessor):
+            return input_processor(inputs, sampling_params)
+        mixed = _unverified_media_mix(input_processor,
+                                      inputs.get("multi_modal_data") or {})
+        if mixed and block_reuse_enabled:
+            raise ValueError(
+                f"Mixed {mixed} representations are unsupported with KV block reuse "
+                f"for {type(input_processor).__name__}. Use one representation or "
+                "set enable_block_reuse=False.")
+        prompt_ids, extra = input_processor(inputs, sampling_params)
         maybe_compute_mm_embed_cumsum(prompt_ids, extra, input_processor)
         if extra is None or not isinstance(extra.get("multimodal_data"), dict):
             return prompt_ids, extra
@@ -1851,8 +1804,8 @@ def create_input_processor_with_hash(
                 )
             metadata.validate()
             processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
-        if not media or not refs or (metadata is not None
-                                     and set(metadata.item_refs) != set(refs)):
+        if mixed or not media or not refs or (metadata is not None and set(
+                metadata.item_refs) != set(refs)):
             return prompt_ids, extra
         spans = input_processor.find_mm_item_positions(
             prompt_ids,
@@ -1872,12 +1825,8 @@ def create_input_processor_with_hash(
         if layout.special_token_offsets:
             processed["special_token_offsets"] = layout.special_token_offsets
         try:
-            item_scopes = MultimodalHasher.item_scopes(
-                input_processor,
-                inputs,
-                processed,
-                refs,
-                independent_images=independent_images)
+            item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
+                                                       processed, refs)
             hashes, uuids = MultimodalHasher.apply_mm_hashes(
                 media,
                 inputs.get("multi_modal_uuids"),

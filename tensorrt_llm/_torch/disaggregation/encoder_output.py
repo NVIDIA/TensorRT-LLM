@@ -26,6 +26,7 @@ from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
+from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 from tensorrt_llm.logger import logger
 
 
@@ -113,6 +114,11 @@ def _config_digest(llm: Any) -> str:
     config = model_config.to_dict() if hasattr(model_config, "to_dict") else {}
     config.pop("_name_or_path", None)
     image_processor = getattr(getattr(processor, "processor", None), "image_processor", None)
+    image_config = getattr(image_processor, "to_dict", None)
+    if callable(image_config):
+        image_config = image_config()
+    elif image_processor is not None:
+        image_config = MultimodalHasher.processor_fingerprint(processor).hex()
     media_io = getattr(processor, "get_preferred_media_io_kwargs", None)
     media_io_kwargs = media_io() if media_io else {}
     _validate_media_io_kwargs(media_io_kwargs)
@@ -120,7 +126,7 @@ def _config_digest(llm: Any) -> str:
         "model": config,
         "processor_class": f"{type(processor).__module__}.{type(processor).__qualname__}",
         "media_io": media_io_kwargs,
-        "image_processor": image_processor.to_dict() if image_processor is not None else None,
+        "image_processor": image_config,
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
 

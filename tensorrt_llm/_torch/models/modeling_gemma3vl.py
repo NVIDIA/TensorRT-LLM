@@ -20,6 +20,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        register_input_processor)
 from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
                                   MultimodalItemMetadata)
+from ...inputs.registry import _image_grouping_kwargs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -77,6 +78,13 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        from transformers import Gemma3ImageProcessor
+
+        return (type(self.processor.image_processor) is Gemma3ImageProcessor
+                and len({isinstance(image, torch.Tensor)
+                         for image in images}) == 1)
+
     @nvtx_range("[Vision] preprocess")
     def _preprocess(self, inputs):
         text_prompt, mm_data = inputs.get("prompt"), inputs.get(
@@ -93,6 +101,7 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
             images=images,
             do_rescale=do_rescale,
             return_tensors="pt",
+            **_image_grouping_kwargs(self, images),
         ).to(dtype=self.dtype)
 
         input_ids = processor_output["input_ids"]

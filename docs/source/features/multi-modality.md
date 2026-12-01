@@ -19,25 +19,43 @@ Multimodal LLMs typically handle non-text inputs by combining a multimodal encod
 
 ## Mixing image and video representations
 
-With the fast Qwen-VL image processor, one request can combine encoded images, PIL images,
-NumPy arrays, and tensors. Each image keeps its own resize and rescale behavior and cache
-identity. For a floating NumPy image whose pixel values are in the byte range but all fall
-within `[0, 1]`, set `mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}`.
+The fast Qwen-VL image processor accepts encoded images, PIL images, NumPy arrays,
+and tensors in the same request. It chooses rescaling for each image and disables
+shape grouping when representations differ, including when the caller requests
+grouping. To interpret a floating NumPy image whose values all fall within
+`[0, 1]` as byte-scale pixels, set
+`mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}`.
 
-Other processors can impose additional constraints on a request:
+With KV block reuse enabled, the processor must declare that it preserves
+each image's standalone preprocessing for the submitted mix. Otherwise, use a
+single representation or set `enable_block_reuse=False` to use the model's
+ordinary preprocessing. The same check applies when images and video frames
+use different representations. Standard PIL images and PIL decoder subclasses
+count as one representation.
 
-* The native Gemma 3, Gemma 4, and Llama 4 fast image processors can disable grouping for
-  images with a common rescale convention. Keep tensors in a separate request from
-  PIL images or arrays when their scale differs. Llama 4 also requires one Python
-  representation for all images.
-* Use one pixel representation per modality for batch-padded image processors such as
-  Pixtral and LLaVA-NeXT, and for checkpoint-specific or custom preprocessing such as
-  MiniMax-M3, Kimi, Nemotron-H, and Cosmos3-Edge. Their wrappers can pad, tile, or
-  convert the images before producing model inputs. Pixtral's batch padding in
-  Transformers 5.5.4 requires shape grouping.
-* Use one representation for the videos in a request. The pinned Transformers 5.5.4
-  video processors for Qwen-VL and Gemma 4 have no `disable_grouping` option.
-  Sampling controls and caller-specified rescaling apply to the modality as a whole.
+* Native Gemma 3 and Gemma 4 fast image processors support mixes with a common
+  rescale convention, as do Gemma 4 Unified and Cosmos3-Edge. Llama 4 also requires a common Python representation. Use PIL for byte images
+  and normalized floating-point values for arrays or tensors.
+  Checkpoint-specific replacements can have different requirements.
+* DeepSeek V4.1, Kimi, MuseSpark, Step-3.7, VILA and the native Mistral
+  processor prepare images individually. Each accepts its usual input types.
+  LLaVA-NeXT and MiniCPM-V 4.6 group patches within one image and require a
+  common rescale convention. HyperCLOVAX requires a common channel layout,
+  and Phi-4 requires all PIL images or all tensors.
+* Fixed-tiling Nemotron-H accepts PIL images and uint8, float16, bfloat16 or
+  float32 tensors. Its dynamic tiler shares a token budget across images.
+  Use consistent representations for that path, the Hugging Face Pixtral
+  processor for Mistral 3 and Mistral Large 3, GLM5-Next and MiniMax-M3.
+* Use one representation for video frames. The Qwen-VL and Gemma 4 video
+  processors in Transformers 5.5.4 apply sampling and explicit rescaling to
+  the modality as a whole. Submit clips separately when they require different
+  sampling decisions.
+
+The Python API decodes raw image locators with the server image loader. For
+RGB output it preserves the stored orientation and composites transparency
+onto white. Public loaders return editable media. Submitting a decoded video
+reads its current frames on every submission, including when the object
+carries a digest of its original file.
 
 ## Optimizations
 
