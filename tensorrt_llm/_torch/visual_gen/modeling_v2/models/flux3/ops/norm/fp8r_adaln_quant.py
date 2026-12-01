@@ -37,7 +37,7 @@ class Fp8rAdalnQuant(OpWrapper):
     Metadata consumed: none. content_mode_blocks.image.0 only.
 
     Numerics: bitwise Inductor's LN + modulate kernel for the block followed by the
-    per-token E4M3 quantize (warp_fp8_per_token_quant's arithmetic). Against `reference`
+    per-token E4M3 quantize (the per-token FP8R recipe's arithmetic). Against `reference`
     (torch layer_norm) the LayerNorm statistics are summed in another order, so a bf16
     value, a row scale and with them E4M3 codes can move by one step.
     """

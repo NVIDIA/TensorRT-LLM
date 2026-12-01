@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Per-token E4M3 quantize of a BF16 activation for the FP8 row-wise GEMM (attn_out's input
-in content_mode_blocks.image.0): the one-pass Triton kernel from 16384 rows at K <= 4096,
-``torch.ops.trtllm.warp_fp8_per_token_quant`` below (both the same recipe, bitwise)."""
+in content_mode_blocks.image.0): the one-pass Triton kernel (one program per row, the row in
+registers) at every row count.
+
+The original target switched to ``trtllm::warp_fp8_per_token_quant`` below 16384 rows; that op
+and the ``min_scale`` argument of its C++ kernel do not exist on this branch (the C++ op's floor
+is fixed at 1 / (448 * 512), not this recipe's 1e-12), and the recipe is exact, so the one
+kernel serves every shape with the same bytes."""
 
 from __future__ import annotations
 
@@ -12,10 +17,6 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — loads libth_common (the 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ._fp8r_triton import one_pass_fp8_quant
-
-#: From this many rows (with K <= ONE_PASS_MAX_K) the one-pass kernel (2048^2).
-ONE_PASS_MIN_ROWS = 16384
-ONE_PASS_MAX_K = 4096
 
 
 class Fp8rQuantize(OpWrapper):
@@ -30,7 +31,7 @@ class Fp8rQuantize(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="2048^2 image.0 attention output: one-pass kernel", spec=dict(m=16384, k=3072)),
         Cell(
-            why="1024^2 image.0 attention output: warp_fp8_per_token_quant",
+            why="1024^2 image.0 attention output (fewer rows than 4 waves)",
             spec=dict(m=4096, k=3072),
         ),
     )
@@ -42,11 +43,7 @@ class Fp8rQuantize(OpWrapper):
     """
 
     def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = x.reshape(-1, x.shape[-1]).contiguous()
-        if rows.shape[0] >= ONE_PASS_MIN_ROWS and rows.shape[1] <= ONE_PASS_MAX_K:
-            return one_pass_fp8_quant(rows)
-        data, scales = torch.ops.trtllm.warp_fp8_per_token_quant(rows, 1e-12)
-        return data, scales.reshape(-1)
+        return one_pass_fp8_quant(x.reshape(-1, x.shape[-1]).contiguous())
 
     def reference(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The per-token E4M3 recipe in fp32 with exact division."""
