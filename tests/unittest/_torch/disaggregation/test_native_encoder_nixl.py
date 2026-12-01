@@ -16,6 +16,7 @@ import pytest
 import torch
 from utils.native_encoder import (
     FakeAgent,
+    _cache,
     _check_handoff_hash_initialization,
     _check_malformed_handoff_hashes,
     _receive,
@@ -370,7 +371,13 @@ def test_requires_explicit_revision():
 
 @pytest.mark.parametrize(
     "state,during_claim",
-    [("failed", False), ("closing", False), ("closed", False), ("failed", True), ("closing", True)],
+    [
+        ("failed", False),
+        ("closing", False),
+        ("closed", False),
+        ("failed", True),
+        ("closing", True),
+    ],
 )
 def test_unhealthy_producer_rejects_before_write_without_poisoning_receiver(
     pair, monkeypatch, state, during_claim
@@ -992,3 +999,147 @@ def test_unavailable_consumer_rejects_before_receive_allocation(pair, monkeypatc
         assert not consumer.test_agents and consumer._used == consumer._receive_slots == 0
         assert producer._used > 0 and not producer._claims
     consumer.prepare(ref, request(), llm, None)
+
+
+@pytest.fixture
+def agent_pool_pair():
+    producer = _cache("encoder.example:30001", agent_pool_capacity=8)
+    consumer = _cache(
+        request_transfer=lambda endpoint, ref, destination, timeout: producer.transfer(
+            ref, destination
+        ),
+        agent_pool_capacity=8,
+    )
+    try:
+        yield producer, consumer
+    finally:
+        for cache in (consumer, producer):
+            if not cache._closed:
+                cache.close()
+
+
+def test_idle_agent_pool_reuses_only_unregistered_peer_free_agents(agent_pool_pair, monkeypatch):
+    producer, consumer = agent_pool_pair
+    llm, _ = model()
+    loads = []
+    original = FakeAgent.load_remote_agent
+
+    def load(agent, name, desc):
+        loads.append((agent.name, name))
+        return original(agent, name, desc)
+
+    monkeypatch.setattr(FakeAgent, "load_remote_agent", load)
+    for _ in range(3):
+        output, expected = native_result()
+        received = _receive(consumer, producer.publish(output, request(), llm))
+        assert all(torch.equal(a, b) for a, b in zip(received, expected))
+        for cache in (producer, consumer):
+            assert len(cache.test_agents) == len(cache._idle_agents) == 1
+            agent = cache._idle_agents[0][1]
+            assert not agent.registrations and not agent.loaded and not agent.stopped
+            assert cache._used == cache._receive_slots == 0
+            assert not cache._exports and not cache._claims
+    assert len(loads) == 3  # Import and invalidate peer metadata for every request.
+    for cache in (producer, consumer):
+        cache.close()
+        assert not cache._idle_agents and all(agent.stopped for agent in cache.test_agents)
+
+
+@pytest.mark.parametrize("capacity", [1, 8])
+def test_idle_agent_pool_checkout_is_exclusive_during_parallel_receives(
+    agent_pool_pair, monkeypatch, capacity
+):
+    producer, consumer = agent_pool_pair
+    for cache in (producer, consumer):
+        cache._agent_pool_capacity = capacity
+    llm, _ = model()
+    first = producer.publish(native_result()[0], request(), llm)
+    entered, release, _ = _blocked_write(monkeypatch)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = workers.submit(_receive, consumer, first)
+        try:
+            assert entered.wait(5)
+            held_receiver, held_sender = _receiver(consumer), _sender(producer)
+            second = producer.publish(native_result()[0], request(), llm)
+            workers.submit(_receive, consumer, second).result(timeout=2)
+            for cache, held in [(consumer, held_receiver), (producer, held_sender)]:
+                assert cache._lock.acquire(timeout=1)
+                cache._lock.release()
+                assert held.registrations and not held.stopped
+                assert len(cache._idle_agents) == 1
+                assert cache._idle_agents[0][1] is not held
+        finally:
+            release.set()
+        pending.result(timeout=5)
+    for cache in (producer, consumer):
+        assert len(cache._idle_agents) == min(2, capacity)
+        assert sum(agent.stopped for agent in cache.test_agents) == 2 - min(2, capacity)
+        assert all(not agent.registrations and not agent.loaded for _, agent in cache._idle_agents)
+
+
+@pytest.mark.parametrize("failure", ["prewrite", "uncertain", "rejected"])
+def test_idle_agent_pool_does_not_recycle_failed_transfers(agent_pool_pair, monkeypatch, failure):
+    producer, consumer = agent_pool_pair
+    llm, _ = model()
+    output, _ = native_result()
+    ref = producer.publish(output, request(), llm)
+    if failure == "prewrite":
+
+        def fail(*args):
+            raise RuntimeError("peer import failed")
+
+        monkeypatch.setattr(FakeAgent, "load_remote_agent", fail)
+    elif failure == "uncertain":
+        original = FakeAgent.submit_transfer_requests
+
+        def uncertain(agent, transfer):
+            original(agent, transfer)
+            return SimpleNamespace(wait=lambda timeout: False)
+
+        monkeypatch.setattr(FakeAgent, "submit_transfer_requests", uncertain)
+    else:
+
+        def reject(*args):
+            raise EncoderTransferRejected("rejected before WRITE")
+
+        consumer._request_transfer = reject
+    with pytest.raises((EncoderTransferRejected, RuntimeError)):
+        _receive(consumer, ref)
+    assert not producer._idle_agents and not consumer._idle_agents
+    if failure == "uncertain":
+        assert producer.failed and producer._used > 0 and consumer._used > 0
+        assert _sender(producer).registrations and _receiver(consumer).registrations
+        assert not _sender(producer).stopped and not _receiver(consumer).stopped
+    else:
+        assert all(agent.stopped for cache in (producer, consumer) for agent in cache.test_agents)
+        assert consumer._used == consumer._receive_slots == 0
+
+
+def test_idle_agent_pool_close_drains_inflight_agent_before_shutdown(agent_pool_pair, monkeypatch):
+    producer, consumer = agent_pool_pair
+    llm, _ = model()
+    entered, release, _ = _blocked_write(monkeypatch)
+    draining = threading.Event()
+    wait = producer._lock.wait_for
+
+    def wait_for(predicate, timeout=None):
+        if not predicate():
+            draining.set()
+        return wait(predicate, timeout)
+
+    monkeypatch.setattr(producer._lock, "wait_for", wait_for)
+    ref = producer.publish(native_result()[0], request(), llm)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = workers.submit(_receive, consumer, ref)
+        try:
+            assert entered.wait(5)
+            closing = workers.submit(producer.close)
+            assert draining.wait(5)
+            assert not closing.done() and not _sender(producer).stopped
+        finally:
+            release.set()
+        pending.result(timeout=5)
+        closing.result(timeout=5)
+    consumer.close()
+    assert all(not cache._idle_agents for cache in (producer, consumer))
+    assert all(agent.stopped for cache in (producer, consumer) for agent in cache.test_agents)

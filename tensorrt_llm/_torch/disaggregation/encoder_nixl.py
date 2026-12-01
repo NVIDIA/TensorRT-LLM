@@ -165,10 +165,13 @@ class NixlEncoderCache:
         request_transfer=None,
         max_tensor_bytes=None,
         max_cache_bytes=None,
+        agent_pool_capacity=0,
     ):
         self._max_tensor_bytes, self._max_cache_bytes = _encoder_byte_limits(
             max_tensor_bytes, max_cache_bytes
         )
+        if type(agent_pool_capacity) is not int or not 0 <= agent_pool_capacity <= 8:
+            raise ValueError("encoder idle agent pool capacity must be between 0 and 8")
         if (
             not isinstance(model_revision, str)
             or len(model_revision) not in (40, 64)
@@ -198,6 +201,10 @@ class NixlEncoderCache:
         self._closed = False
         self._closing = False
         self._close_error = None
+        # Cache only clean idle agents. Registrations and remote metadata remain
+        # request-owned; overlapping receives always check out separate agents.
+        self._agent_pool_capacity = agent_pool_capacity
+        self._idle_agents = []
 
     @contextmanager
     def _operation(self, *, unavailable_error=EncoderUnavailableError):
@@ -210,6 +217,28 @@ class NixlEncoderCache:
             with self._lock:
                 self._active -= 1
                 self._lock.notify_all()
+
+    def _checkout_agent(self, role):
+        with self._lock:
+            if self._idle_agents:
+                return self._idle_agents.pop()
+        name = f"{self.name}-{role}-{uuid.uuid4().hex}"
+        return name, self._agent_factory(name)
+
+    def _agent_pool_has_room(self):
+        # Caller holds the state lock; no native operations run under this lock.
+        return (
+            not self.failed
+            and not self._closing
+            and len(self._idle_agents) < self._agent_pool_capacity
+        )
+
+    def _recycle_agent(self, name, agent):
+        with self._lock:
+            if self._agent_pool_has_room():
+                self._idle_agents.append((name, agent))
+                return
+        agent.shutdown()
 
     def _quarantine(self, *resources):
         with self._lock:
@@ -390,7 +419,7 @@ class NixlEncoderCache:
             raise EncoderTransferRejected(str(error)) from error
 
     def transfer(self, reference, destination):
-        """Write once with request-owned agent, registration, and completion status."""
+        """Write once with per-request registrations and completion status."""
         from tensorrt_llm._torch.disaggregation.base.agent import (
             MemoryDescs,
             MemoryType,
@@ -407,15 +436,15 @@ class NixlEncoderCache:
             submitted = False
             stage = "local encoder sender setup"
             try:
-                name = f"{self.name}-send-{uuid.uuid4().hex}"
-                agent = self._agent_factory(name)
+                name, agent = self._checkout_agent("send")
                 registration, source, _ = _descriptors(item.tensors, name)
                 agent.register_memory(registration)
                 registered = True
                 stage = "encoder receiver preflight"
                 agent.load_remote_agent(peer["name"], agent_desc)
                 target = MemoryDescs(
-                    getattr(MemoryType, peer["memory_type"]), [tuple(d) for d in peer["descs"]]
+                    getattr(MemoryType, peer["memory_type"]),
+                    [tuple(d) for d in peer["descs"]],
                 )
                 if not agent.check_remote_descs(peer["name"], target):
                     raise ValueError("encoder receive buffers are not registered")
@@ -429,6 +458,12 @@ class NixlEncoderCache:
                 agent.invalidate_remote_agent(peer["name"])
                 agent.deregister_memory(registration)
                 registered = False
+                with self._lock:
+                    if self._agent_pool_has_room():
+                        self._claims.pop(identity)
+                        self._discard(item)
+                        self._idle_agents.append((name, agent))
+                        return
                 agent.shutdown()
                 with self._lock:
                     self._claims.pop(identity)
@@ -438,9 +473,9 @@ class NixlEncoderCache:
                     self._quarantine(agent, item, status)
                     raise
                 try:
-                    if registered and registration is not None:
-                        agent.deregister_memory(registration)
                     if agent is not None:
+                        if registered and registration is not None:
+                            agent.deregister_memory(registration)
                         # Retire all imported peer names, including a partial failed import.
                         agent.shutdown()
                 except Exception:
@@ -502,13 +537,13 @@ class NixlEncoderCache:
         registered = False
         attempted = False
         uncertain = False
+        completed = False
         try:
             tensors = [_empty_staging(shape, dtype, self.device) for shape, dtype in shapes]
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
             # NIXL metadata includes all registrations; isolate overlapping receives.
-            name = f"{self.name}-receive-{uuid.uuid4().hex}"
-            agent = self._agent_factory(name)
+            name, agent = self._checkout_agent("receive")
             registration, _, descs = _descriptors(tensors, name)
             agent.register_memory(registration)
             registered = True
@@ -524,6 +559,7 @@ class NixlEncoderCache:
                 raise EncoderUnavailableError("native encoder transfer transport is not configured")
             attempted = True
             self._request_transfer(value["endpoint"], reference, destination, _TIMEOUT_SECONDS + 10)
+            completed = True
         except Exception as error:
             rejected = isinstance(error, EncoderTransferRejected)
             uncertain = attempted and not rejected
@@ -536,7 +572,10 @@ class NixlEncoderCache:
                     if registered:
                         agent.deregister_memory(registration)
                     if agent is not None:
-                        agent.shutdown()
+                        if completed:
+                            self._recycle_agent(name, agent)
+                        else:
+                            agent.shutdown()
                 except Exception:
                     self._quarantine_receive(total, agent, tensors, registration)
                     raise
@@ -609,20 +648,28 @@ class NixlEncoderCache:
                     raise RuntimeError("encoder NIXL shutdown failed") from self._close_error
                 return
             self._closing = True
-            try:
+        try:
+            with self._lock:
                 if not self._lock.wait_for(lambda: not self._active, _TIMEOUT_SECONDS + 10):
                     self.failed = True
                     raise RuntimeError("encoder NIXL operations did not drain during shutdown")
+            # No active request can borrow or return agents after this drain.
+            for _, agent in self._idle_agents:
+                agent.shutdown()
+            self._idle_agents.clear()
+            with self._lock:
                 if self.failed:
                     return
                 for item in self._exports.values():
                     self._discard(item)
                 self._exports.clear()
-            except Exception as error:
+        except Exception as error:
+            with self._lock:
                 self.failed = True
                 self._close_error = error
-                raise
-            finally:
+            raise
+        finally:
+            with self._lock:
                 if self.failed:
                     _QUARANTINED.append(self)
                 self._closed = True
