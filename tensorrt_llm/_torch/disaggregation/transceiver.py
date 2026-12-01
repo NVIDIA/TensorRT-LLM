@@ -1730,6 +1730,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def has_inflight_transfers(self) -> bool:
         return bool(self._send_sessions or self._recv_sessions)
 
+    def has_gen_first_receives(self) -> bool:
+        return any(
+            session.status in (SessionStatus.INIT, SessionStatus.TRANSFERRING)
+            and rid in self._recv_reqs
+            and self._need_aux_transfer(self._recv_reqs[rid])
+            for rid, session in self._recv_sessions.items()
+        )
+
     def oldest_send_waiting_for_peer_s(self) -> float:
         now = time.monotonic()
         return max(

@@ -63,9 +63,18 @@ _LOG_TAIL_CHARS = 16 * 1024
 class _Xcvr:
     """Transceiver stub: veto (layout sharing), in-flight sends and peer-wait age."""
 
-    def __init__(self, shared=False, sessions=0, reason=None, peer_wait=0.0, peer_wait_step=0.0):
+    def __init__(
+        self,
+        shared=False,
+        sessions=0,
+        reason=None,
+        peer_wait=0.0,
+        peer_wait_step=0.0,
+        gen_first=False,
+    ):
         self.shared, self.sessions, self.reason = shared, sessions, reason
         self.peer_wait, self.peer_wait_step = peer_wait, peer_wait_step
+        self.gen_first = gen_first
         self.allow_cross_node_args = []
 
     def kv_pool_rebalance_unsupported_reason(self):
@@ -85,6 +94,9 @@ class _Xcvr:
     def has_inflight_transfers(self):
         return self.sessions > 0
 
+    def has_gen_first_receives(self):
+        return self.gen_first
+
     def oldest_send_waiting_for_peer_s(self):
         wait = self.peer_wait
         self.peer_wait += self.peer_wait_step
@@ -92,7 +104,10 @@ class _Xcvr:
 
 
 def _executor(xcvr, peers_states=()):
-    """PyExecutor stand-in; peers_states are other ranks' (veto, busy, expired, peer_wait)."""
+    """PyExecutor stand-in.
+
+    ``peers_states`` are other ranks' (veto, busy, expired, peer_wait, gen_first).
+    """
     s = types.SimpleNamespace()
     s.kv_cache_transceiver = xcvr
     s._disagg_rebalance_disabled = False
@@ -104,7 +119,10 @@ def _executor(xcvr, peers_states=()):
     s.flushes = 0
     s.async_transfer_manager = types.SimpleNamespace(has_any_inflight_requests=lambda: False)
     s.dist = types.SimpleNamespace(
-        allgather=lambda st: [st, *peers_states], cp_size=1, tp_size=1, pp_size=1
+        allgather=lambda st: (s.events.append("allgather"), [st, *peers_states])[1],
+        cp_size=1,
+        tp_size=1,
+        pp_size=1,
     )
 
     def reap(n):
@@ -115,6 +133,16 @@ def _executor(xcvr, peers_states=()):
 
     s.unpublished_gen_receives = 0
     s.gen_polls = 0
+    # Generation receives parked by receive_gen_init(defer=True); posting them
+    # opens their sessions, which the drain then waits for.
+    s.parked_gen_receives = 0
+    s.events = []
+
+    def start_deferred_gen_receives():
+        s.events.append("post_parked")
+        if xcvr is not None:
+            xcvr.sessions += s.parked_gen_receives
+        s.parked_gen_receives = 0
 
     def poll_gen():
         s.gen_polls += 1
@@ -124,6 +152,7 @@ def _executor(xcvr, peers_states=()):
         reap_context_sends=reap,
         has_unpublished_gen_receives=lambda: s.unpublished_gen_receives > 0,
         poll_gen_transfers=poll_gen,
+        start_deferred_gen_receives=start_deferred_gen_receives,
     )
     s._flush_pending_transfer_responses = lambda: setattr(s, "flushes", s.flushes + 1)
     s._note_disagg_drain_outcome = lambda skipped: PE._note_disagg_drain_outcome(s, skipped)
@@ -148,6 +177,62 @@ def test_drain_reaps_inflight_sends():
     # Non-blocking polls: a blocking one (n > 0) can wait out a sender-future
     # timeout per pending send, far past the drain budget.
     assert s.reap_args == [0, 0, 0]
+
+
+def test_drain_posts_parked_generation_receives_first():
+    """Parked generation receives are posted before the first gather.
+
+    Those are receive_gen_init(defer=True)'s; the drain then waits for them like any
+    other receive.
+    """
+    xcvr = _Xcvr()
+    s = _executor(xcvr)
+    s.parked_gen_receives = 2
+    assert _drain(s)
+    assert s.events[0] == "post_parked" and s.events.count("post_parked") == 1
+    assert xcvr.sessions == 0 and s.reaps == 2
+
+
+@pytest.mark.parametrize("where", ["here", "peer"])
+def test_drain_skips_at_once_on_a_generation_first_receive(monkeypatch, where):
+    """An open generation-first receive on any rank skips the drain at once.
+
+    It stays open through its context peer's prefill, so waiting would only stall
+    decoding until the drain deadline.
+    """
+    sleeps = []
+    monkeypatch.setattr(pe.time, "sleep", sleeps.append)
+    peers = [(None, True, False, False, True)] if where == "peer" else []
+    s = _executor(_Xcvr(sessions=1, gen_first=(where == "here")), peers)
+    assert not _drain(s)
+    assert sleeps == [] and s.reaps == 0
+    assert s._disagg_rebalance_skips == 1 and not s._disagg_rebalance_disabled
+
+
+def test_has_gen_first_receives_counts_only_open_generation_first_sessions():
+    style = transceiver_mod.DisaggScheduleStyle
+
+    def req(schedule_style):
+        return types.SimpleNamespace(
+            py_disaggregated_params=types.SimpleNamespace(schedule_style=schedule_style)
+        )
+
+    x = object.__new__(KvCacheTransceiverV2)
+    x._recv_sessions = {
+        1: types.SimpleNamespace(status=SessionStatus.TRANSFERRED),
+        2: types.SimpleNamespace(status=SessionStatus.TRANSFERRING),
+        3: types.SimpleNamespace(status=SessionStatus.INIT),
+    }
+    x._recv_reqs = {
+        1: req(style.GENERATION_FIRST),
+        2: req(style.CONTEXT_FIRST),
+        3: req(style.GENERATION_FIRST),
+    }
+    assert x.has_gen_first_receives()
+    del x._recv_sessions[3]
+    assert not x.has_gen_first_receives()
+    x._recv_sessions[4] = types.SimpleNamespace(status=SessionStatus.INIT)
+    assert not x.has_gen_first_receives(), "a session without its request is not counted"
 
 
 def test_drain_sleeps_within_its_budget(monkeypatch):
@@ -181,7 +266,7 @@ def test_drain_waits_for_unpublished_gen_receives():
     "xcvr, peers",
     [
         (_Xcvr(shared=True, sessions=2), ()),
-        (_Xcvr(), [("peer on another node", False, False, False)]),
+        (_Xcvr(), [("peer on another node", False, False, False, False)]),
     ],
     ids=["this_rank_vetoes", "peer_vetoes"],
 )
@@ -191,7 +276,7 @@ def test_veto_disables_rebalance(xcvr, peers):
 
 
 def test_peer_deadline_skips_without_disabling():
-    s = _executor(_Xcvr(), [(None, True, True, False)])
+    s = _executor(_Xcvr(), [(None, True, True, False, False)])
     assert not _drain(s) and s.reaps == 0 and not s._disagg_rebalance_disabled
 
 
@@ -201,7 +286,7 @@ def test_early_skip_on_send_waiting_for_peer():
     assert not _drain(s) and s.reaps == 0
     assert not s._disagg_rebalance_disabled and s._disagg_rebalance_skips == 1
     # Another rank's waiting send skips an idle rank too.
-    s = _executor(_Xcvr(), [(None, True, False, True)])
+    s = _executor(_Xcvr(), [(None, True, False, True, False)])
     assert not _drain(s) and s.reaps == 0 and s._disagg_rebalance_skips == 1
 
 

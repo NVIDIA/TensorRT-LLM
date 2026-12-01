@@ -583,6 +583,15 @@ class KvCacheTransceiver(ABC):
         """Whether any send or receive still touches this rank's KV pools."""
         return True
 
+    def has_gen_first_receives(self) -> bool:
+        """Whether an open receive belongs to a generation-first request.
+
+        Such a receive publishes its destination at admission and keeps it
+        through the context peer's queueing and prefill, so a drain cannot wait
+        it out; the executor skips the rebalance instead.
+        """
+        return False
+
     def oldest_send_waiting_for_peer_s(self) -> float:
         """Seconds the oldest send has been waiting for its peer to ask, or 0.
 

@@ -8284,7 +8284,7 @@ class PyExecutor:
         and ``_flush_pending_transfer_responses`` calls below contain
         collectives of their own and must stay matched.
 
-        Three outcomes skip the rebalance:
+        Four outcomes skip the rebalance:
 
         * A rank with a veto (``kv_pool_rebalance_veto_reason``): its layout
           is held by a peer (it has registered with a context peer, i.e. it
@@ -8297,6 +8297,11 @@ class PyExecutor:
           ``KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S`` for its peer to ask for it.
           That peer is queueing, and the send would most likely outlast the
           deadline, so the drain stops now rather than stalling until then.
+        * An open generation-first receive on any rank
+          (``has_gen_first_receives``). Its destination is published at
+          admission and stays so through the context peer's queueing and
+          prefill, far past the deadline, so the drain stops at once rather
+          than stall decoding until then.
         * The drain outlasting ``KV_POOL_REBALANCE_DISAGG_DRAIN_S`` on any
           rank.
 
@@ -8307,6 +8312,13 @@ class PyExecutor:
         transceiver = self.kv_cache_transceiver
         if transceiver is None:
             return True
+        # Post the generation receives a rank that posts ready receives first
+        # has parked (receive_gen_init(defer=True)): adjust() would move pages
+        # whose receive is posted afterwards, and has_unpublished_gen_receives
+        # does not see them. Both callers synchronize the stream first, so the
+        # admission work they wait for is done; only that regime parks any, and
+        # it enters no collective here, so the ranks stay matched.
+        self.disagg.start_deferred_gen_receives()
         deadline = time.monotonic() + KV_POOL_REBALANCE_DISAGG_DRAIN_S
         while True:
             veto = transceiver.kv_pool_rebalance_veto_reason(
@@ -8317,7 +8329,9 @@ class PyExecutor:
             expired = time.monotonic() >= deadline
             peer_wait = (transceiver.oldest_send_waiting_for_peer_s()
                          > KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S)
-            states = self.dist.allgather((veto, busy, expired, peer_wait))
+            gen_first = transceiver.has_gen_first_receives()
+            states = self.dist.allgather(
+                (veto, busy, expired, peer_wait, gen_first))
             vetoes = [s[0] for s in states if s[0] is not None]
             if vetoes:
                 self._disagg_rebalance_disabled = True
@@ -8326,6 +8340,14 @@ class PyExecutor:
             if not any(s[1] for s in states):
                 self._note_disagg_drain_outcome(skipped=False)
                 return True
+            if any(s[4] for s in states):
+                backoff = self._note_disagg_drain_outcome(skipped=True)
+                logger.warning(
+                    "KV pool rebalance skipped: a generation-first KV receive "
+                    "is open, and its destination stays published until the "
+                    "context peer has finished its prefill. Retrying in "
+                    f"{backoff:g}s.")
+                return False
             if any(s[3] for s in states):
                 backoff = self._note_disagg_drain_outcome(skipped=True)
                 logger.warning(
