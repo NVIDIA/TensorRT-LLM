@@ -21,7 +21,6 @@ occurs when the response is consumed.
 """
 
 import atexit
-import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, fields
@@ -30,51 +29,44 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import torch
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-from tensorrt_llm.logger import logger
 
 
 class _IpcMappingCache:
     """Keep the consumer's mapping of each producer segment open across requests.
 
     torch opens a CUDA IPC handle (``cudaIpcOpenMemHandle`` of the producer's whole
-    caching-allocator segment) on every rebuild and closes it when the last storage of
-    that handle dies, i.e. at the end of every ``to_tensor``. The worker's image blocks
-    come from a couple of long-lived segments, so the same handles repeat request after
-    request. This holds one "anchor" storage per segment handle: torch's
-    ``getIpcDevPtr`` cache then returns the open mapping, and the per-request
-    rebuild/clone/release (event wait, stream sync, producer ref-counter decrement) is
-    unchanged. The anchor is built with a ref-counter name that does not exist, so it
-    never holds a producer ref-count (the producer's blocks are released exactly as
-    before; torch's deleter treats the missing counter file as best-effort). At most
-    ``MAX_HANDLES`` segments stay mapped (LRU).
+    caching-allocator segment) when it rebuilds a storage, and closes it when the last
+    storage of that handle dies, i.e. at the end of every ``restore_from_handles``. The
+    worker's image blocks come from a few long-lived segments, so the same segment handles
+    repeat request after request.
 
-    If mapping ever fails, the cache turns itself off for the process and every later
-    rebuild takes torch's normal per-request open.
+    This keeps the last request's rebuilt view of each segment alive (at most
+    ``MAX_HANDLES`` segments, LRU) instead of dropping it right after the clone; torch's
+    ``getIpcDevPtr`` cache then reuses the open mapping for the next block of that segment.
+    The kept view is an ordinary rebuilt storage, so it holds its producer ref-count:
+    the producer cannot release that block, hence cannot ``cudaFree`` its segment, while
+    the consumer still has the segment mapped. Each shared block is still released exactly
+    once (when its view is replaced, evicted or cleared), just one request later; the
+    producer keeps at most one extra image block per cached segment.
     """
 
     MAX_HANDLES = 4
-    active = True
-    _anchors: "OrderedDict[bytes, torch.UntypedStorage]" = OrderedDict()
+    _anchors: "OrderedDict[bytes, torch.Tensor]" = OrderedDict()
     _lock = threading.Lock()
-    _no_counter = f"/trtllm_vg_ipc_anchor_{os.getpid()}_none".encode()
 
     @classmethod
-    def ensure(cls, dev, s_handle: bytes, s_size: int, s_off: int, ev_handle: bytes) -> bool:
-        """Map ``s_handle`` once; returns True if it was already mapped."""
+    def keep(cls, segment_handle: bytes, view: torch.Tensor) -> None:
+        """Hold ``view`` as the live storage of its segment, releasing the one it replaces."""
+        released = []
         with cls._lock:
-            if s_handle in cls._anchors:
-                cls._anchors.move_to_end(s_handle)
-                return True
-        anchor = torch.UntypedStorage._new_shared_cuda(
-            dev, s_handle, s_size, s_off, cls._no_counter, 0, ev_handle, False
-        )
-        evicted = []
-        with cls._lock:
-            cls._anchors[s_handle] = anchor
+            previous = cls._anchors.pop(segment_handle, None)
+            if previous is not None:
+                released.append(previous)
+            cls._anchors[segment_handle] = view
             while len(cls._anchors) > cls.MAX_HANDLES:
-                evicted.append(cls._anchors.popitem(last=False)[1])
-        del evicted
-        return False
+                released.append(cls._anchors.popitem(last=False)[1])
+        # Released outside the lock: a storage's deleter may touch the producer's counter.
+        del released
 
     @classmethod
     def clear(cls) -> None:
@@ -87,27 +79,16 @@ class _IpcMappingCache:
 atexit.register(_IpcMappingCache.clear)
 
 
-def _ipc_cache_eligible(name: str, v: Dict[str, Any]) -> bool:
-    from tensorrt_llm._torch.shared_tensor.shared_tensor import (
-        _SharedTensorRebuildMethodRegistry,
-    )
+def _ipc_segment_handle(name: str, v: Dict[str, Any], c: SharedTensorContainer) -> Optional[bytes]:
+    """The producer segment handle of a CUDA-IPC image field, else None (not cached)."""
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _SharedTensorRebuildMethodRegistry
 
-    return (
-        _IpcMappingCache.active
-        and name == "image"
-        and v.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA
-    )
-
-
-def _ipc_ensure_mapped(c: SharedTensorContainer) -> bool:
-    h = c.tensor_handle
-    try:
-        return _IpcMappingCache.ensure(h[6], h[7], h[8], h[9], h[13])
-    except Exception as e:  # noqa: BLE001 - fall back to torch's per-request open
-        _IpcMappingCache.active = False
-        _IpcMappingCache.clear()
-        logger.warning(f"VisualGen IPC mapping cache disabled, using per-request open: {e!r}")
-        return False
+    if name != "image" or v.get("method_key") != _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+        return None
+    # torch.multiprocessing.reductions.rebuild_cuda_tensor arguments: index 7 is the
+    # storage (segment) handle.
+    handle = c.tensor_handle[7]
+    return handle if isinstance(handle, bytes) else None
 
 
 if TYPE_CHECKING:
@@ -188,11 +169,13 @@ class PipelineOutput:
             v = getattr(self, f.name)
             if isinstance(v, dict) and "method_key" in v:
                 c = SharedTensorContainer.from_dict(v)
-                if _ipc_cache_eligible(f.name, v):
-                    # Keep this producer segment mapped across requests; the rebuild
-                    # below then reuses the open mapping (same view, same clone).
-                    _ipc_ensure_mapped(c)
-                setattr(self, f.name, c.get_local_view().clone())
+                view = c.get_local_view()
+                setattr(self, f.name, view.clone())
+                segment = _ipc_segment_handle(f.name, v, c)
+                if segment is not None:
+                    # Keep this producer segment mapped (and held) for the next request.
+                    _IpcMappingCache.keep(segment, view)
+                del view
 
 
 class CudaPhaseTimer:
