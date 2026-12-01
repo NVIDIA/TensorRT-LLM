@@ -494,6 +494,29 @@ def _parser_extracts_forced_tool_calls(tool_parser_name) -> bool:
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
 
 
+def _build_forced_tool_call_markup_decoding(tools, tool_parser_name,
+                                            forced_tool_name):
+    """Build guided decoding that forces a named call in the parser's markup.
+
+    For parsers that set ``extracts_forced_tool_calls``: the model writes the
+    call in its native format and the post-processor extracts it, so no begin
+    prefix goes into the prompt. Returns None when the parser has no such
+    grammar (the call is then extracted unconstrained).
+
+    Raises:
+        ValueError: if the parser cannot force this call, for example
+            because ``forced_tool_name`` is not in ``tools``.
+    """
+    parser = ToolParserFactory.parsers[tool_parser_name.lower()]()
+    forced_format = parser.build_forced_structural_tag_format(
+        tools, forced_tool_name)
+    if forced_format is None:
+        return None
+    resp_format = ResponseFormat(type="structural_tag", format=forced_format)
+    return GuidedDecodingParams(structural_tag=resp_format.model_dump_json(
+        by_alias=True, exclude_none=True))
+
+
 def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
@@ -2503,6 +2526,7 @@ class OpenAIServer(_VideoRoutesMixin):
             # the tool call.
             forced_tool_name = None
             forced_tool_begin_prefix = None
+            forced_tool_grammar = False
             if isinstance(request.tool_choice,
                           ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
@@ -2596,8 +2620,33 @@ class OpenAIServer(_VideoRoutesMixin):
                         # post-processor runs the parser and takes the call from
                         # there. Falling through to the grammar path below would
                         # reject these parsers outright, because none of them
-                        # supports structural tags.
-                        pass
+                        # supports structural tags. A parser that can force the
+                        # call in its own markup (qwen3_coder) returns a grammar
+                        # that makes the named choice mandatory.
+                        try:
+                            forced_guided = _build_forced_tool_call_markup_decoding(
+                                request.tools, self.tool_parser,
+                                forced_tool_name)
+                        except ValueError as e:
+                            return self.create_error_response(
+                                message=str(e),
+                                err_type="BadRequestError",
+                                status_code=HTTPStatus.BAD_REQUEST)
+                        if forced_guided is not None:
+                            if self.generator.args.guided_decoding_backend is None:
+                                # Without a backend the grammar is dropped and
+                                # nothing forces the call; see the check above.
+                                return self.create_error_response(
+                                    message=(
+                                        "tool_choice with a named function "
+                                        "requires the server to be started "
+                                        "with a guided decoding backend (set "
+                                        "`guided_decoding_backend` to "
+                                        "'xgrammar' or 'llguidance')."),
+                                    err_type="BadRequestError",
+                                    status_code=HTTPStatus.BAD_REQUEST)
+                            sampling_params.guided_decoding = forced_guided
+                            forced_tool_grammar = True
                     elif forced_tool_name is not None:
                         # Forced-call path: build the begin-prefix + JSON-schema
                         # guided decoding. The prefix is injected into the
@@ -2655,6 +2704,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         key="chat_parallel_tool_calls_unenforced")
             postproc_args = ChatPostprocArgs.from_request(request)
             postproc_args.single_call_stops = single_call_stops
+            if forced_tool_grammar:
+                # Every parameter of a grammar-forced call is closed, so the
+                # parser reads parameter markup inside a value as literal text.
+                postproc_args.tool_parser_grammar_constrained = True
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still
