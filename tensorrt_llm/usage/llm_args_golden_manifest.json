@@ -1427,6 +1427,11 @@
       "path": "multimodal_config.encoder_cache_max_bytes"
     },
     {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "multimodal_config.encoder_data_parallel_size"
+    },
+    {
       "allowed_values": [
         "DISABLED",
         "DEFAULT",
@@ -2481,6 +2486,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "watermark_config.allow_target_only_watermarking"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "watermark_config.alpha"
     },
     {
       "capture_policy": "int",
