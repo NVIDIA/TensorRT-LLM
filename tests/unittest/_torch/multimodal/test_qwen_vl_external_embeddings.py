@@ -124,6 +124,7 @@ def test_qwen3_video_prompt_has_per_frame_timestamps_and_runs() -> None:
     # HF rounds timestamps with "{:.1f}".
     assert tokens == [7, 1002, *frame, 1012, *frame, 7]
     mm_input = params.multimodal_input
+    assert mm_input is not None
     assert mm_input.multimodal_positions == [3]
     assert mm_input.multimodal_lengths == [4]
     assert mm_input.multimodal_run_positions == [3, 8]
@@ -176,6 +177,7 @@ def test_mixed_image_and_video_follow_prompt_order() -> None:
         _VISION_END,
     ]
     assert params.get_item_layout() == ((("video", 0), ("image", 0)), (1, 2))
+    assert params.multimodal_input is not None
     assert params.multimodal_input.multimodal_positions == [2, 6]
     embeddings = params.multimodal_data["multimodal_embedding"]
     assert embeddings[0] is video["mm_embeddings"] and embeddings[1] is image["mm_embeddings"]
@@ -475,6 +477,7 @@ def _hashes(
 ) -> tuple[list[int], list[list[int]]]:
     """Prompt tokens and per-item cache keys of one attached request."""
     tokens, params = _attach(processor, prompt, embeddings, **extra)
+    assert params.multimodal_input is not None
     return tokens, params.multimodal_input.multimodal_hashes
 
 
@@ -543,7 +546,7 @@ def test_uuids_of_absent_modalities_are_ignored() -> None:
 
 def test_llm_preprocess_carries_hashes_and_uuids_from_token_ids() -> None:
     processor = _make_processor(Qwen3VLInputProcessorBase)
-    llm = object.__new__(BaseLLM)
+    llm: Any = object.__new__(BaseLLM)
     llm.input_processor = processor
     llm._hf_model_config = SimpleNamespace(is_encoder_decoder=False)
     prompt_ids = [7, _VISION_START, _IMAGE_PAD, _VISION_END, 7]

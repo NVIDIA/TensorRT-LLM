@@ -2671,8 +2671,10 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
     def validate_request(self, request: "LlmRequest") -> None:
         """Bound mRoPE positions by the rotary table (cap_mrope_decode_tokens)."""
         spec_config = self.model_config.spec_config
+        pretrained_config = self.model_config.pretrained_config
+        assert pretrained_config is not None
         cap_mrope_decode_tokens(request,
-                                self.model_config.pretrained_config.text_config,
+                                pretrained_config.text_config,
                                 lookahead=(spec_config.max_total_draft_tokens if
                                            spec_config is not None else 0) or 0)
 

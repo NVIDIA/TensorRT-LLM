@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Generator, Optional
+from typing import Any, Generator, Optional
 
 import numpy as np
 import pytest
@@ -1034,7 +1034,8 @@ def _video_inputs(llm: LLM, videos: list[VideoData]) -> dict:
     """Chat prompt with one placeholder per video, plus the raw videos."""
     # Older Qwen2.5-VL checkpoints ship a text-only tokenizer chat template;
     # the processor loads the multimodal one from chat_template.json.
-    prompt = llm.input_processor.processor.apply_chat_template(
+    input_processor: Any = llm.input_processor
+    prompt = input_processor.processor.apply_chat_template(
         [{
             "role":
             "user",
@@ -1097,7 +1098,7 @@ def _external_video_inputs(llm: LLM, encoder: MultimodalEncoder,
 
 def _raw_video_grids(llm: LLM, inputs: dict) -> tuple[torch.Tensor, object]:
     """Video grids and seconds per grid the raw-media path feeds MRoPE."""
-    processor = llm.input_processor
+    processor: Any = llm.input_processor
     captured = {}
     get_mrope_config = processor.get_mrope_config
 
@@ -1149,6 +1150,7 @@ def _greedy_tokens_before_first_tie(output: CompletionOutput,
     """Greedy tokens generated before the first top-2 logprob near-tie."""
     tokens = []
     for token, candidates in zip(output.token_ids, output.logprobs):
+        assert isinstance(candidates, dict)
         best, runner_up = sorted((c.logprob for c in candidates.values()),
                                  reverse=True)[:2]
         if best - runner_up < min_margin:
