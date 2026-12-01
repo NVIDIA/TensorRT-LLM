@@ -135,6 +135,9 @@ class Qwen3ToolParser(BaseToolParser):
         held, self._normal_text_buffer = self._normal_text_buffer, ""
         if self.current_tool_id == -1:
             held += super()._release_held_tail(tools)
+        else:
+            # After a streamed call a held `</to` is the start of its end token.
+            held = ""
         # The same scrubbing `_wrapped_streaming` applies to released content.
         return held.replace(self.eot_token[1:], "")
 

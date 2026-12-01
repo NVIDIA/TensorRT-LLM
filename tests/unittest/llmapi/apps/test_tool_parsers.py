@@ -563,7 +563,68 @@ class TestFinishReleasesHeldTail:
         parser = Qwen3ToolParser()
         text = '<tool_call>\n{"name": "get_weather", "arguments": {"loca'
 
-        assert _streamed_text(parser, [text], sample_tools) == ""
+        first = parser.parse_streaming_increment(text, sample_tools)
+        final = parser.finish(sample_tools)
+
+        assert [c.name for c in first.calls if c.name] == ["get_weather"]
+        assert first.normal_text == "" and final.normal_text == ""
+
+    @pytest.mark.parametrize("parser_cls", [DeepSeekV3Parser, DeepSeekV31Parser])
+    def test_deepseek_call_end_token_is_not_released(self, parser_cls,
+                                                     sample_tools):
+        """A stray individual call end token is dropped; the held `<` is content."""
+        increments = ["<｜tool▁call▁end｜>", "<"]
+
+        assert _streamed_text(parser_cls(), increments, sample_tools) == "<"
+
+    @pytest.mark.parametrize("parser_cls", [DeepSeekV3Parser, DeepSeekV31Parser])
+    def test_deepseek_second_call_cut_off_is_not_content(
+            self, parser_cls, sample_tools):
+        """Two calls cut inside the second: the start of the second never reaches content."""
+        if parser_cls is DeepSeekV3Parser:
+            text = ('<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>'
+                    'get_weather\n```json\n{"location": "Paris"}\n```'
+                    '<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>'
+                    'search_web\n```json\n{"query": "wea')
+        else:
+            text = ('<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>'
+                    '{"location": "Paris"}<｜tool▁call▁end｜>\n'
+                    '<｜tool▁call▁begin｜>search_web')
+        increments = _token_increments(text, 5)
+
+        expected = parser_cls().detect_and_parse(text, sample_tools)
+        streamed = _streamed_text(parser_cls(), increments, sample_tools)
+
+        assert expected.normal_text == ""
+        assert "<｜tool▁call▁begin｜>" not in streamed
+        assert streamed.strip() == ""
+
+    def test_qwen3_partial_end_marker_after_a_call_is_not_released(
+            self, sample_tools):
+        """`</to` held after a streamed call is not content; the call stays intact."""
+        parser = Qwen3ToolParser()
+        increments = [
+            '<tool_call>\n{"name": "get_weather", "arguments": '
+            '{"location": "Paris"}}\n', "</to"
+        ]
+        results = [
+            parser.parse_streaming_increment(piece, sample_tools)
+            for piece in increments
+        ]
+        results.append(parser.finish(sample_tools))
+
+        assert "".join(r.normal_text for r in results) == ""
+        assert _streamed_calls(Qwen3ToolParser(), increments, sample_tools) == [
+            ("get_weather", {
+                "location": "Paris"
+            })
+        ]
+
+    def test_qwen3_pre_call_content_still_released_with_partial_marker(
+            self, sample_tools):
+        """Content before any call keeps being released when the stream ends mid-marker."""
+        assert _streamed_text(Qwen3ToolParser(), ["Hello", " there </to"],
+                              sample_tools).startswith("Hello there")
 
 
 # ============================================================================

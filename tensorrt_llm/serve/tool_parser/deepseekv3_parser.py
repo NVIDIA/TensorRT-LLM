@@ -94,6 +94,18 @@ class DeepSeekV3Parser(BaseToolParser):
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
+    def _release_held_tail(self, tools: List[Tool]) -> str:
+        """Release a held tail as content, with DeepSeek's call markers handled.
+
+        A tail that holds the start of another call (``<｜tool▁call▁begin｜>``), such as a
+        second call cut off by ``max_tokens``, is not content: ``detect_and_parse``
+        parses the whole text to its complete calls and no content. A stray
+        ``<｜tool▁call▁end｜>`` is dropped, as ordinary streaming drops it.
+        """
+        if "<｜tool▁call▁begin｜>" in self._buffer:
+            return ""
+        return super()._release_held_tail(tools).replace("<｜tool▁call▁end｜>", "")
+
     def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
         """Streaming incremental parsing tool calls for DeepSeekV3 format."""
         self._buffer += new_text
