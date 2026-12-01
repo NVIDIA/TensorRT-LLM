@@ -24,7 +24,9 @@ from ..modules.logits_processor import LogitsProcessor
 from ..modules.multi_stream_utils import do_multi_stream
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import (BaseResourceManager, SlotManager,
-                                           SpeculativeAcceptance)
+                                           SpeculativeAcceptance,
+                                           SpeculativeAcceptanceCapabilities,
+                                           SpeculativeAcceptancePhase)
 from ..pyexecutor.scheduler import ScheduledRequests
 from .fused_accept import step0_epilogue
 from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
@@ -465,6 +467,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     """
 
     verifies_on_target_shard = True
+    acceptance_capabilities = SpeculativeAcceptanceCapabilities(
+        phases=frozenset({
+            SpeculativeAcceptancePhase.BASE_STATE,
+            SpeculativeAcceptancePhase.AUXILIARY_STATE,
+        }))
     # Declared by the MTP draft model (set_draft_model): pass 0 takes the kept
     # rows; the recurrent-state promotion runs beside the draft loop.
     _draft_takes_kept_rows: bool = False

@@ -14,7 +14,9 @@ from ..attention.backends import AttentionMetadata
 from ..modules.bf16_draft_head import is_plain_mtp_shared_head
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import (BaseResourceManager, SlotManager,
-                                           SpeculativeAcceptance)
+                                           SpeculativeAcceptance,
+                                           SpeculativeAcceptanceCapabilities,
+                                           SpeculativeAcceptancePhase)
 from ..pyexecutor.scheduler import ScheduledRequests
 from .interface import DraftRowPick, SpecMetadata, SpecWorkerBase
 from .sa_enhancer import SADraftEnhancer
@@ -257,6 +259,11 @@ class MTPSpecMetadata(SpecMetadata):
 class MTPWorker(SpecWorkerBase):
 
     verifies_on_target_shard = True
+    acceptance_capabilities = SpeculativeAcceptanceCapabilities(
+        phases=frozenset({
+            SpeculativeAcceptancePhase.BASE_STATE,
+            SpeculativeAcceptancePhase.AUXILIARY_STATE,
+        }))
 
     def __init__(self,
                  spec_config: "MTPDecodingConfig",

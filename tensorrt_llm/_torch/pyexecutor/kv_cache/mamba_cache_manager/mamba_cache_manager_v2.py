@@ -20,6 +20,8 @@ import sys
 from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
+    Callable,
+    ClassVar,
     Dict,
     Iterable,
     List,
@@ -55,6 +57,8 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
     CacheTypeCpp,
     DataType,
+    SpeculativeAcceptanceCapabilities,
+    SpeculativeAcceptancePhase,
     get_pp_layers,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -95,6 +99,7 @@ from .common import (
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -153,6 +158,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # cache manager __init__ coerces a positive spec recompute tail to a full
     # re-prefill (see _has_recurrent_state on the attention-only base classes).
     _has_recurrent_state = True
+
+    # Speculative acceptance contract facts declared by recurrent cache managers.
+    # Subclasses override only the facts that differ for their recurrent family.
+    required_spec_acceptance_phases: ClassVar[frozenset[SpeculativeAcceptancePhase]] = frozenset(
+        {SpeculativeAcceptancePhase.BASE_STATE}
+    )
+    supports_tree_spec_acceptance: ClassVar[bool] = False
+    supported_host_drafter_modes: ClassVar[frozenset[SpeculativeDecodingMode]] = frozenset()
 
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
@@ -241,6 +254,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         self._mamba_layer_mask = list(resolved_mamba_mask)
         self.spec_config = spec_config
+        self._model_config = kwargs.get("model_config")
         self._recurrent_evicted_blocks_total = 0
         self._recurrent_onboarded_blocks_total = 0
         self._recurrent_dropped_blocks_total = 0
@@ -346,6 +360,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             conv_section_dims=tuple(self.conv_section_dims),
             conv_state_layout=conv_state_layout,
         )
+        self._validate_spec_config()
         self._speculative_state: MambaState | None = self._initialize_spec_state()
         if isinstance(num_kv_heads, int):
             per_layer_kv_heads = [num_kv_heads] * total_layers
@@ -474,6 +489,133 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return (
             self.local_num_mamba_layers > 0
             or super()._disagg_transfer_overwrites_whole_cached_prefix()
+        )
+
+    @classmethod
+    def _supported_host_drafter_modes_for_config(
+        cls,
+        spec_config: object | None,
+        *,
+        model_config: object | None = None,
+    ) -> frozenset[SpeculativeDecodingMode]:
+        """Return host-drafter modes committed in ``update_resources()`` for ``spec_config``."""
+        del spec_config, model_config
+        return cls.supported_host_drafter_modes
+
+    def _supported_host_drafter_modes(self) -> frozenset[SpeculativeDecodingMode]:
+        """Return host-drafter modes committed by this manager instance."""
+        return type(self)._supported_host_drafter_modes_for_config(self.spec_config)
+
+    @classmethod
+    def _validate_worker_acceptance_capabilities(
+        cls,
+        worker_name: str,
+        capabilities: SpeculativeAcceptanceCapabilities,
+        *,
+        required_phases: frozenset[SpeculativeAcceptancePhase] | None = None,
+        supports_tree: bool | None = None,
+    ) -> None:
+        """Check a one-engine worker's declared acceptance capabilities against this manager."""
+        phases = cls.required_spec_acceptance_phases if required_phases is None else required_phases
+        allow_tree = cls.supports_tree_spec_acceptance if supports_tree is None else supports_tree
+        missing = phases - capabilities.phases
+        if missing:
+            missing_names = ", ".join(sorted(phase.name for phase in missing))
+            raise ValueError(
+                f"{cls.__name__} cannot use speculative worker {worker_name} because it does not "
+                f"emit required speculative acceptance phase(s): {missing_names}."
+            )
+        if capabilities.verifies_tree:
+            if not capabilities.provides_leaf_positions:
+                raise ValueError(
+                    f"{cls.__name__} cannot use dynamic-tree speculative worker {worker_name} "
+                    "because it does not provide accepted tree leaf positions for recurrent-state "
+                    "promotion."
+                )
+            if not allow_tree:
+                raise ValueError(
+                    f"{cls.__name__} does not support dynamic-tree speculative worker "
+                    f"{worker_name} because its recurrent mixer only implements linear "
+                    "verification."
+                )
+
+    @classmethod
+    def _validate_host_drafter_mode(
+        cls,
+        mode: SpeculativeDecodingMode,
+        supported_modes: frozenset[SpeculativeDecodingMode],
+    ) -> None:
+        if mode not in supported_modes:
+            raise ValueError(
+                f"{cls.__name__} does not support host-drafter speculative decoding mode "
+                f"{mode.name} because it does not commit accepted recurrent states for that mode "
+                "in update_resources()."
+            )
+
+    @classmethod
+    def _validate_spec_config_impl(
+        cls,
+        spec_config: object | None,
+        *,
+        get_supported_host_drafter_modes: Callable[[], frozenset[SpeculativeDecodingMode]],
+        model_config: object | None = None,
+        check_host_drafter: bool = True,
+    ) -> None:
+        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+        from tensorrt_llm._torch.speculative.utils import resolve_spec_worker_cls
+
+        if spec_config is None:
+            return
+        mode = getattr(spec_config, "spec_dec_mode", None)
+        if not isinstance(mode, SpeculativeDecodingMode):
+            raise ValueError(
+                f"{cls.__name__} requires spec_config.spec_dec_mode to be a "
+                f"SpeculativeDecodingMode; got {type(mode).__name__}."
+            )
+        if mode.is_none() or mode.is_save_hidden_states():
+            return
+        if mode.has_spec_drafter():
+            if check_host_drafter:
+                cls._validate_host_drafter_mode(mode, get_supported_host_drafter_modes())
+            return
+        if not mode.use_one_engine():
+            raise ValueError(
+                f"{cls.__name__} does not support speculative decoding mode {mode.name}."
+            )
+        worker_cls = resolve_spec_worker_cls(spec_config, model_config)
+        if worker_cls is None:
+            raise ValueError(
+                f"{cls.__name__} cannot validate speculative decoding mode {mode.name}: "
+                "no one-engine worker is registered for it."
+            )
+        cls._validate_worker_acceptance_capabilities(
+            worker_cls.__name__, worker_cls.acceptance_capabilities
+        )
+
+    @classmethod
+    def validate_spec_config(
+        cls,
+        spec_config: object | None,
+        *,
+        model_config: object | None = None,
+        check_host_drafter: bool = True,
+    ) -> None:
+        """Validate ``spec_config`` against this manager's declared acceptance contract."""
+        cls._validate_spec_config_impl(
+            spec_config,
+            get_supported_host_drafter_modes=lambda: cls._supported_host_drafter_modes_for_config(
+                spec_config, model_config=model_config
+            ),
+            model_config=model_config,
+            check_host_drafter=check_host_drafter,
+        )
+
+    def _validate_spec_config(self) -> None:
+        """Validate ``self.spec_config`` automatically during manager construction."""
+        type(self)._validate_spec_config_impl(
+            self.spec_config,
+            get_supported_host_drafter_modes=self._supported_host_drafter_modes,
+            model_config=getattr(self, "_model_config", None),
         )
 
     def _initialize_spec_state(self) -> MambaState | None:

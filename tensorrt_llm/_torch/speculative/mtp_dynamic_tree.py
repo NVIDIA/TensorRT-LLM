@@ -27,7 +27,12 @@ from tensorrt_llm.mapping import Mapping
 from ..distributed.ops import allgather
 from ..model_config import ModelConfig
 from ..pyexecutor.llm_request import LlmRequest
-from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
+from ..pyexecutor.resource_manager import (
+    BaseResourceManager,
+    SpeculativeAcceptance,
+    SpeculativeAcceptanceCapabilities,
+    SpeculativeAcceptancePhase,
+)
 from ..pyexecutor.scheduler import ScheduledRequests
 from .eagle3 import MTPEagleWorker
 
@@ -49,6 +54,11 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
 
     # Tree verification reads the target logits of every tree node itself.
     verifies_on_target_shard = False
+    acceptance_capabilities = SpeculativeAcceptanceCapabilities(
+        phases=frozenset({SpeculativeAcceptancePhase.BASE_STATE}),
+        verifies_tree=True,
+        provides_leaf_positions=True,
+    )
 
     def __init__(
         self,
