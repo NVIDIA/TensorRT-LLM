@@ -36,6 +36,7 @@ from PIL import Image
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs.multimodal import MultimodalInput
+from tensorrt_llm.inputs.registry import InputProcessor
 from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig
 from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
@@ -74,7 +75,7 @@ class _StubModelConfig:
     vocab_size = 1024
 
 
-class _GenerationProcessor:
+class _GenerationProcessor(InputProcessor):
     """What the generation-only checks read: the media token and the mRoPE flag."""
 
     def __init__(self, uses_mrope: bool):
@@ -170,7 +171,9 @@ def _generation_app(model_dir, uses_mrope: bool, reuse: bool, seen: dict) -> Fas
 
     server = make_stub_openai_server(model_dir, MODEL, _StubModelConfig(), generate_async)
     # A generation server has a cache transceiver; the handoff fields need one.
-    server.generator.args.cache_transceiver_config = {"backend": "DEFAULT"}
+    args = server.generator.args
+    assert isinstance(args, SimpleNamespace)
+    args.cache_transceiver_config = {"backend": "DEFAULT"}
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(
         return_value=ChatCompletionResponse(

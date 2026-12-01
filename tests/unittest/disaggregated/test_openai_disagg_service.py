@@ -432,6 +432,7 @@ def test_gen_request_keeps_multimodal_handoff_on_the_wire(chat):
     wire = msgspec.msgpack.decode(_encode_request_body(gen_request))
     received = type(request).model_validate(wire).disaggregated_params
 
+    assert received is not None
     assert received.request_type == "generation_only"
     assert received.model_dump(include=set(handoff)) == handoff
 

@@ -180,6 +180,7 @@ def test_opaque_state_rejects_tampered_payload():
 
 def test_multimodal_handoff_is_signed():
     request = _make_request()
+    assert request.disaggregated_params is not None
     request.disaggregated_params = DisaggregatedParams.model_validate(
         {
             **request.disaggregated_params.model_dump(exclude_unset=True),
@@ -205,6 +206,8 @@ def test_multimodal_handoff_is_signed():
 
     with pytest.raises(ValueError, match="Invalid internal"):
         validate_internal_disagg_request("secret", wire_request, {})
+    assert wire_request.disaggregated_params is not None
+    assert wire_request.disaggregated_params.multimodal_input is not None
     wire_request.disaggregated_params.multimodal_input.multimodal_hashes[0][0] = 2
     with pytest.raises(ValueError, match="Invalid internal"):
         validate_internal_disagg_request("secret", wire_request, headers)
