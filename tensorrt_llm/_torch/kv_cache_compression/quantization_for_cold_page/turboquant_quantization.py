@@ -40,6 +40,12 @@ _INSTANCE_WIDTH = 256
 _BIT_PLANES = {1: (1, 0), 2: (2, 0), 3: (2, 1), 4: (4, 0)}
 _LUT_STRIDE = 16  # fp32 entries per codebook in the kernels' centroid table (LUT_STRIDE)
 _MODES = {"mse": 0, "fractional": 1}
+# Rows (tokens) of every KV head that vote on its fractional-bit channel split before the split is
+# kept: the first encode calls add the energies of up to this many rows, and the split follows the
+# sums; later calls encode with it unchanged, so a decoded Page encodes to the same codes again.
+# Choosing again from every Page added a new error on each re-encode instead (MRCR on Qwen3-8B fell
+# from 20.2 to 11.4 when the same prefix was offloaded 8 times at 3.5 bits).
+_SPLIT_VOTE_ROWS = 1024
 # A 64-bit stand-in for the KVCM addresses when kernels are compiled ahead of use.
 _ADDRESS = 1 << 40
 
@@ -327,6 +333,14 @@ class _TurboQuantLaunch:
     """Kernels compiled at configure time and launched without the JIT dispatcher."""
     decode_kernels: tuple = ()
     copy: bool = False
+    split: torch.Tensor | None = None
+    """Fractional bits: the channel split of every KV head of every buffer, ``[buffers, heads,
+    width / 8]`` bytes in the mask format of a cold Page; every encode codes with it."""
+    energy: torch.Tensor | None = None
+    """Fractional bits: the channel energy sums the split follows, ``[buffers, heads, width]``."""
+    split_kernel: Any = None
+    split_rows: int = 0
+    """Rows of each KV head that have voted on the split (``_SPLIT_VOTE_ROWS`` at most)."""
 
 
 @dataclass(frozen=True)
@@ -643,14 +657,27 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         decode_constants = geometry.kernel_constants(False, capability)
         passes = geometry.decode_passes(decode_constants.pop("HALVES"))
         centroids = _centroid_table(encode_constants, device)
+        split = energy = None
+        if geometry.mode == "fractional":
+            heads = geometry.rows // geometry.tokens_per_page
+            mask_bytes = geometry.width // 8
+            # Until rows vote, the high-bit group is the lower half of the channels.
+            split = torch.zeros(len(entries), heads, mask_bytes, dtype=torch.uint8, device=device)
+            split[..., : mask_bytes // 2] = 0xFF
+            energy = torch.zeros(
+                len(entries), heads, geometry.width, dtype=torch.float32, device=device
+            )
         launch = _TurboQuantLaunch(
             num_buffers=len(entries),
             table=table,
-            encode_args=(table, encode_w, centroids),
+            # Integer bit widths ignore the split argument.
+            encode_args=(table, encode_w, centroids, centroids if split is None else split),
             decode_args=(table, decode_w, centroids),
             encode_constants=encode_constants,
             decode_constants=decode_constants,
             hot_base=hot_base,
+            split=split,
+            energy=energy,
         )
         # Compile now: configure() runs at KVCM construction, not on migration. The pointer
         # arguments are compiled for 16-byte aligned addresses, which every launch checks.
@@ -670,8 +697,25 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             )
             for decode_pass, halves in passes
         )
+        kernels_to_load = [launch.encode_kernel, *launch.decode_kernels]
+        if split is not None:
+            launch.split_kernel = kernels._tq_split_kernel.warmup(
+                pages,
+                1 << 20,
+                hot,
+                table,
+                energy,
+                split,
+                grid=(1, 1, 1),
+                **{
+                    name: encode_constants[name]
+                    for name in ("ELEM", "N", "STRIDE", "QS", "P0", "P1", "P2", "P3", "TILE_ROWS")
+                },
+                num_warps=encode_constants["num_warps"],
+            )
+            kernels_to_load.append(launch.split_kernel)
         # Load the modules now, so that an unsupported geometry fails here, not in a migration.
-        for kernel in (launch.encode_kernel, *launch.decode_kernels):
+        for kernel in kernels_to_load:
             kernel._init_handles()
         return launch
 
@@ -751,6 +795,21 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             constants = launch.encode_constants if encode else launch.decode_constants
             page_programs, tiles = _TurboQuantGeometry.grid(constants, num_pages)
             args = launch.encode_args if encode else launch.decode_args
+            if encode and launch.split_kernel is not None and launch.split_rows < _SPLIT_VOTE_ROWS:
+                # The first Pages of the call vote on the split of each KV head (one program per
+                # buffer and head, ``tiles`` heads), until _SPLIT_VOTE_ROWS rows have voted.
+                tokens = constants["TILE_ROWS"]
+                voting = min(num_pages, -(-(_SPLIT_VOTE_ROWS - launch.split_rows) // tokens))
+                launch.split_kernel[(launch.num_buffers, tiles, 1)](
+                    page_indices,
+                    voting,
+                    launch.hot_base,
+                    launch.table,
+                    launch.energy,
+                    launch.split,
+                    stream=stream,
+                )
+                launch.split_rows += voting * tokens
             for kernel in kernels:
                 kernel[(page_programs, launch.num_buffers, tiles)](
                     page_indices,
