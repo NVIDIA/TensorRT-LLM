@@ -19,6 +19,7 @@ import enum
 import importlib
 import threading
 import traceback
+import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -57,11 +58,11 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          validate_mm_inputs)
 # yapf: enable
 from .multimodal_data import (MEDIA_MODALITIES, _to_host,
-                              serialize_item)
+                              _update_serialized_item, serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
-from .video import video_sampling_options
+from .video import video_metadata_records, video_sampling_options
 
 if TYPE_CHECKING:
     from ..llmapi.llm_args import PromptTokenCacheConfig
@@ -76,12 +77,19 @@ ExtraProcessedInputs = Dict[str, Any]
 _HASHING_PROBE_LOCK = threading.Lock()
 
 
-def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
-                              hash_lib=default_hasher) -> Optional[str]:
+def _hash_mm_processor_kwargs(mm_processor_kwargs: Mapping[str, Any],
+                              hash_lib=default_hasher,
+                              *,
+                              video_options: bool = False) -> Optional[str]:
     hasher = hash_lib()
     try:
-        hasher.update(serialize_item(mm_processor_kwargs))
-    except (TypeError, ValueError, RuntimeError):
+        if video_options:
+            _update_serialized_item(lambda chunk: hasher.update(bytes(chunk)),
+                                    mm_processor_kwargs,
+                                    video_options=True)
+        else:
+            hasher.update(serialize_item(mm_processor_kwargs))
+    except (TypeError, ValueError, OverflowError, RuntimeError):
         return None
     return hasher.hexdigest()
 
@@ -1674,6 +1682,45 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
                 f"got {float_kind} and {byte_kind}")
 
 
+def _apply_video_processing_hashes(
+        source_hashes: list[str], options: dict[str, Any],
+        hash_lib: Callable[[], Any]) -> Optional[str]:
+    """Fold shared options and each video's own clock override into its item hash."""
+    options = dict(options)
+    scope = options
+    nested = options.get("videos_kwargs")
+    if isinstance(nested, Mapping) and "video_metadata" in nested:
+        scope = dict(nested)
+        options["videos_kwargs"] = scope
+    record_keys: list[str | None] = [""] * len(source_hashes)
+    if "video_metadata" in scope:
+        metadata = scope.pop("video_metadata")
+        if not scope and scope is not options:
+            options.pop("videos_kwargs")
+        try:
+            records = video_metadata_records(metadata, len(source_hashes))
+            record_keys = [
+                _hash_mm_processor_kwargs(record, hash_lib, video_options=True)
+                for record in records
+            ]
+        except (TypeError, ValueError):
+            # A processor can ignore metadata outside the shared video contract.
+            record_keys = [None] * len(source_hashes)
+
+    common_hash = _hash_mm_processor_kwargs(options,
+                                            hash_lib,
+                                            video_options=True)
+    common_key = common_hash or uuid.uuid4().hex
+    for i, (digest,
+            key) in enumerate(zip(source_hashes, record_keys, strict=True)):
+        hasher = hash_lib()
+        if key is None:
+            key = uuid.uuid4().hex
+        hasher.update(serialize_item((digest, common_key, key)))
+        source_hashes[i] = hasher.hexdigest()
+    return common_hash if None not in record_keys else None
+
+
 def create_input_processor_with_hash(
     input_processor: BaseMultimodalInputProcessor,
     hash_lib=default_hasher,
@@ -1730,10 +1777,16 @@ def create_input_processor_with_hash(
         if not isinstance(multimodal_data, dict):
             raise TypeError(
                 "extra_processed_inputs['multimodal_data'] must be a dict")
+        options = inputs.get("mm_processor_kwargs") or {}
+        video_hashes = mm_hashes.get("video")
+        options_hash = None
+        if video_hashes and options:
+            options_hash = _apply_video_processing_hashes(
+                video_hashes, options, hash_lib)
+        elif encoder_cache_enabled:
+            options_hash = _hash_mm_processor_kwargs(options, hash_lib)
         if encoder_cache_enabled:
-            multimodal_data[
-                "mm_processor_kwargs_hash"] = _hash_mm_processor_kwargs(
-                    inputs.get("mm_processor_kwargs") or {}, hash_lib)
+            multimodal_data["mm_processor_kwargs_hash"] = options_hash
 
         num_mm_tokens_by_key = find_mm_token_lengths(
             mm_data,
