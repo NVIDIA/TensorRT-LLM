@@ -61,7 +61,7 @@ TLLM_MEM_MONITOR=1 trtllm-serve <model> ...
 ```
 
 Out-of-memory errors are reported whether they fail in PyTorch or in native
-code such as NCCL, cuBLAS or TensorRT-LLM's own C++ pools. In the default
+code such as NCCL, cuBLAS or TensorRT-LLM's own C++ pools. Component rows require a matching PyTorch fault-time snapshot. In the default
 mode the error must reach the executor's own error handling: a request that
 fails, an executor loop that crashes, or a wakeup that cannot restore memory.
 Full mode also reports an error raised on a background thread or logged at
@@ -93,9 +93,10 @@ them, on every rank -- the LLM API raises the level for rank 0 only.
 |---|---|---|---|
 | `mode` | `off`, `oom` (default), `full`; YAML's unquoted `off`/`on` and `0`/`1` are read as `off`/`full` | `TLLM_MEM_MONITOR` | `0`, `off`, `false`, `no`; `oom`; `1`, `full`, `on`, `true`, `yes`. An unrecognised value is reported once and the default is used. |
 | `ranks` | list of ranks that report, each below the job's world size; default all ranks | `TLLM_MEM_MONITOR_RANKS` | ranks and ranges, e.g. `0,4` or `0-3,8`, from 0 to 65535; a filter that selects none of the job's ranks is reported and ignored |
-| `oom_report_interval_s` | minimum seconds between two out-of-memory reports, 0 to 604800, default 60; a retry loop that fails repeatedly produces one report per interval | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
+| `oom_report_interval_s` | minimum seconds between fault-time reports, 0 to 604800, default 60; missing-snapshot notices are throttled separately | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
 | `report_dir` | directory that also receives each startup, periodic and out-of-memory report as its own file, in every mode except `off`; reports asked for with `LLM.get_memory_report()` or `GET /memory_report` are returned, not written; see [Report files](#report-files) | `TLLM_MEM_MONITOR_DIR` | directory path |
 | `periodic_report_interval_s` | full mode only: report every this many seconds while serving, to watch memory that grows slowly; 1 to 604800 | `TLLM_MEM_MONITOR_INTERVAL` | seconds, 0 to 604800; `0` turns periodic reports off, and a value between 0 and 1 uses 1 |
+| `oom_snapshot` | Capture PyTorch allocation failures after startup (default `true`) | `TLLM_MEM_MONITOR_OOM_SNAPSHOT` | `1/on/true/yes` or `0/off/false/no`; blank uses the configured default |
 | `record_stacks` | full mode only: `true` records the allocating Python stack of every live PyTorch block, so that the "PyTorch, unattributed" row is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations; turn it on to reproduce a problem, not in production. Recording starts once startup has completed and stops when that executor shuts down. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
 
 `periodic_report_interval_s` and `record_stacks` act only in full mode;
@@ -256,8 +257,9 @@ step:
 
 ```text
 === TensorRT-LLM GPU memory monitor: out_of_memory ===
-  pid=858 rank=1 device=1
   OUT OF MEMORY: PyTorch could not allocate 73.41 GiB on device 1 (device free 72.13 GiB; PyTorch may use up to 91.93 GiB; PyTorch held 19.74 GiB live, 19.77 GiB reserved). Error: [TRT-LLM] [E] [_torch][RANK 1] Encountered an error in forward function: CUDA out of memory. Tried to allocate 73.41 GiB. GPU 1 has a total capacity of 178.39 GiB of which 72.13 GiB is free. Including
+  pid=858 rank=1 device=1
+  PyTorch allocator snapshot at OOM (device 1): ...
   This process uses 106.08 GiB of 178.39 GiB (other processes 0.18 GiB, free 72.13 GiB).
 
                                       size   share   since warmup
@@ -352,9 +354,10 @@ published only if the failure reaches error handling.
 
 The snapshot runs synchronously for allocator failures, including failures
 the application catches and recovers from. It temporarily uses host memory
-and can delay exception delivery. Only the rendered report of the most recent failure
-is retained. If a second failure arrives while an earlier failure is still pending,
-the monitor withholds attribution until the 30-second matching window expires.
+and can delay exception delivery. The observer retains up to eight recent device and size pairs for 30 seconds.
+An error receives a snapshot only when its reported device and rounded size identify
+one failure. Repeated indistinguishable failures withhold attribution for that key.
+If capacity is exceeded, matching pauses until evicted evidence expires.
 If there is no matching snapshot (including non-PyTorch OOMs
 and disabled capture), the report gives the error and marks the fault-time
 data unavailable. It does not substitute later component readings.
@@ -371,8 +374,7 @@ data unavailable. It does not substitute later component readings.
   `--pid=host`) NVML lists host PIDs, and the report falls back to the whole
   device's usage, marked as an upper bound. Other processes' memory on the
   same GPU then shows up in *CUDA and library overhead*.
-* **No comparison with warmup in the default mode.** The rows and the total
-  are the same, but *since warmup*, the startup plan and the split of the
+* **No comparison with warmup in the default mode.** For a matching capture, *since warmup*, the startup plan and the split of the
   overhead row by startup step need `TLLM_MEM_MONITOR=1`.
 * **NCCL communicator memory is measured, not read from NCCL.** The row is
   the drop in the device's free memory across `ncclCommInitRank`, so memory

@@ -290,6 +290,12 @@ def test_only_overriding_a_field_the_configuration_set_is_reported(monkeypatch):
     monkeypatch.setenv(mon.STACKS_ENV_VAR, "1")  # a field the configuration left unset
     resolved = settings.resolve_environment(config)
     assert resolved.mode == "full" and resolved.record_stacks
+    for raw, expected in (("off", False), ("yes", True), (" ", True)):
+        monkeypatch.setenv("TLLM_MEM_MONITOR_OOM_SNAPSHOT", raw)
+        resolved = settings.resolve_environment(config)
+        assert resolved.oom_snapshot is expected
+    monkeypatch.delenv("TLLM_MEM_MONITOR_OOM_SNAPSHOT")
+
     assert warnings == [], "agreeing with the configuration, or filling a field it left unset"
 
     monkeypatch.setenv(mon.ENV_VAR, "0")

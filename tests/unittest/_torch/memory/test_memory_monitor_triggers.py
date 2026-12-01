@@ -205,7 +205,8 @@ def armed(monkeypatch):
 
     def reset():
         monkeypatch.setattr(mod, "_last_report_at", None)
-        monkeypatch.setattr(mod, "_last_failed_allocation", None)
+        monkeypatch.setattr(mod, "_last_notice_at", None)
+        monkeypatch.setattr(mod, "_recent_failures", {})
         emitted.clear()
 
     reset()
@@ -252,12 +253,19 @@ def test_torch_observer_only_records(armed, monkeypatch):
     _oom(mod)
     assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is None
     assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is None
-    # Repeated failures extend the window without reading the allocator again.
+    # Repeated identical probes remain ambiguous without hiding a different fatal OOM.
     with monkeypatch.context() as patch:
         patch.setattr(torch.cuda, "memory_allocated", lambda _: pytest.fail("redundant OOM read"))
-        for _ in range(2):
-            clock[0] += mod._FAILED_ALLOCATION_WINDOW_S - 1
-            _oom(mod)
+        _oom(mod)
+    mod._on_out_of_memory(0, 2 << 30, 80 << 30, 0)
+    assert (
+        mod._failed_allocation_of(mod._armed, _TORCH_OOM.replace("1.00 GiB", "2.00 GiB"))
+        is not None
+    )
+    reset()
+    _oom(mod)
+    mod._on_out_of_memory(0, (1 << 30) + 512, 80 << 30, 0)
+    assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is None
     clock[0] += mod._FAILED_ALLOCATION_WINDOW_S + 1
     _oom(mod)
     assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is not None
@@ -350,6 +358,9 @@ def test_oom_reports_are_rate_limited(armed, monkeypatch):
         clock[0] += 1.0
     # A retry loop must not bury the first report under identical copies.
     assert len(emitted) == 1, "repeated OOMs within the interval"
+
+    mod._report_oom("matched", armed=mod._armed, incident="retained snapshot", has_capture=True)
+    assert emitted[-1]["incident"] == "retained snapshot", "a notice must not delay a capture"
 
     # A once-per-process budget would leave an OOM hours into serving
     # unreported because something earlier used it up.
@@ -515,13 +526,13 @@ def test_oom_handlers_never_get_in_the_way(armed, monkeypatch):
     monkeypatch.setattr(mod, "_armed", None)
     _oom(mod)
     mod.notify_error(_TORCH_OOM)
-    assert emitted == [] and mod._last_failed_allocation is None, "inert when not armed"
+    assert emitted == [] and not mod._recent_failures, "inert when not armed"
 
     monkeypatch.setattr(mod, "_armed", armed_state)
     with suspend_reporting():
         _oom(mod)
         mod.notify_error(_TORCH_OOM)
-    assert emitted == [] and mod._last_failed_allocation is None, "inert while suspended"
+    assert emitted == [] and not mod._recent_failures, "inert while suspended"
 
     def explode(**kwargs):
         raise RuntimeError("reporting failed")

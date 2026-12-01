@@ -5294,7 +5294,7 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees and records nothing else; 'full' also "
+        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
         "records startup, reports when it completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
@@ -5305,6 +5305,11 @@ class MemoryMonitorConfig(StrictBaseModel):
         min_length=1,
         description="Ranks that report; all ranks when unset. Each must be "
         "below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS.")
+    oom_snapshot: bool = Field(
+        default=True,
+        description=
+        "Capture GPU memory in the PyTorch OOM observer after startup. "
+        "Overridden by TLLM_MEM_MONITOR_OOM_SNAPSHOT.")
     record_stacks: bool = Field(
         default=False,
         description="In 'full' mode, record the Python stack of every live "

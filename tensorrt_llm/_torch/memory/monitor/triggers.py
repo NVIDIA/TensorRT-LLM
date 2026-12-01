@@ -100,7 +100,7 @@ from tensorrt_llm.logger import logger
 
 from . import providers
 from .capability import tagging_supported
-from .capture import capture, render_capture, structured_report
+from .capture import capture, device_segments, render_capture, structured_report
 from .schema import GIB
 from .settings import (
     DEFAULT_OOM_INTERVAL_S,
@@ -115,6 +115,7 @@ from .settings import (
     full_mode,
     mode,
     oom_reports_enabled,
+    oom_snapshot_enabled,
     seconds_setting,
     selected_ranks,
     setting,
@@ -173,6 +174,7 @@ _device: int | None = None
 #: Nesting depth of :func:`suspend_reporting`.
 _suspended = 0
 _last_report_at: float | None = None
+_last_notice_at: float | None = None
 #: Whether a thread is building an OOM report right now.
 _report_in_flight = False
 _rate_lock = threading.Lock()
@@ -202,12 +204,25 @@ def _allocator_snapshot_summary(device: int, segments: list[dict]) -> str:
     """Keep the failed device's largest live allocation sites before unwinding."""
     by_site: collections.Counter[str] = collections.Counter()
     live = largest = count = reserved = 0
+    incomplete = False
     for segment in segments:
-        reserved += segment["total_size"]
-        for block in segment["blocks"]:
-            if block["state"] != "active_allocated":
+        total = segment.get("total_size")
+        if isinstance(total, int):
+            reserved += total
+        else:
+            incomplete = True
+        if "blocks" not in segment:
+            incomplete = True
+        for block in segment.get("blocks") or ():
+            state = block.get("state")
+            if state is None:
+                incomplete = True
+            if state != "active_allocated":
                 continue
-            size = block["size"]
+            size = block.get("size")
+            if not isinstance(size, int):
+                incomplete = True
+                continue
             count += 1
             live += size
             largest = max(largest, size)
@@ -216,6 +231,8 @@ def _allocator_snapshot_summary(device: int, segments: list[dict]) -> str:
         f"PyTorch allocator snapshot at OOM (device {device}): {_format_size(live)} live "
         f"(blocks: {count}), {_format_size(reserved)} reserved, largest block {_format_size(largest)}."
     ]
+    if incomplete:
+        lines.append("Incomplete allocator fields; totals cover only known blocks and segments.")
     for site, size in by_site.most_common(8):
         lines.append(f"    {_format_size(size)}  {site}")
     return "\n".join(lines)
@@ -236,6 +253,7 @@ class _FailedAllocation:
     at: float
     snapshot_summary: str = ""
     ambiguous: bool = False
+    has_capture: bool = False
 
     def describe(self) -> str:
         held = ""
@@ -272,7 +290,15 @@ _TRIED_TO_ALLOCATE = re.compile(
 )
 _SIZE_UNITS: dict[str, int] = {"bytes": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": GIB}
 
-_last_failed_allocation: _FailedAllocation | None = None
+_recent_failures: dict[tuple[int, int], _FailedAllocation] = {}
+_MAX_RECENT_FAILURES = 8
+_overflow_until = 0.0
+
+
+def _prune_failures(now: float) -> None:
+    for key, failure in list(_recent_failures.items()):
+        if now - failure.at > _FAILED_ALLOCATION_WINDOW_S:
+            del _recent_failures[key]
 
 
 def _oom_interval_s() -> float:
@@ -402,9 +428,17 @@ def report_now(
     memory would not fix.
     ``device_index`` is the device to describe, by default the calling
     thread's current one; the report is built with it selected.
+    For an OOM, ``incident`` is the text retained by the allocator observer.
+    An empty incident reports that fault-time information is unavailable.
     """
     if tag == "out_of_memory":
-        text = headline + "\n" + (incident or "No matching fault-time memory snapshot available.")
+        banner = "=== TensorRT-LLM GPU memory monitor: out_of_memory ==="
+        body = incident.removeprefix(banner).lstrip("\n")
+        lines = [banner]
+        if headline:
+            lines.append(f"  {headline}")
+        lines.append(body or "  No matching fault-time memory snapshot available.")
+        text = "\n".join(lines)
         if save:
             _save(text, tag, rank if rank is not None else current_rank())
         return text
@@ -509,30 +543,38 @@ def _prune_periodic(key: str, path: str) -> None:
             os.remove(written.popleft())
 
 
-def _claim_report_slot() -> bool:
+def _claim_report_slot(has_capture: bool) -> bool:
     """Whether this thread may build the next OOM report."""
     global _report_in_flight
     with _rate_lock:
         if _report_in_flight:
             return False
         now = time.monotonic()
-        if _last_report_at is not None and now - _last_report_at < _oom_interval_s():
+        last = _last_report_at if has_capture else _last_notice_at
+        if last is not None and now - last < _oom_interval_s():
             return False
         _report_in_flight = True
         return True
 
 
-def _finish_report_slot(produced: bool) -> None:
+def _finish_report_slot(produced: bool, has_capture: bool) -> None:
     """Free the slot; only a report that was produced starts the interval."""
-    global _report_in_flight, _last_report_at
+    global _report_in_flight, _last_report_at, _last_notice_at
     with _rate_lock:
         _report_in_flight = False
         if produced:
-            _last_report_at = time.monotonic()
+            _last_notice_at = time.monotonic()
+            if has_capture:
+                _last_report_at = _last_notice_at
 
 
 def _report_oom(
-    headline: str, *, armed: _Armed, background: bool = False, incident: str = ""
+    headline: str,
+    *,
+    armed: _Armed,
+    background: bool = False,
+    incident: str = "",
+    has_capture: bool = False,
 ) -> None:
     """Emit one OOM report, subject to the shared rate limit. Never raises.
 
@@ -544,28 +586,26 @@ def _report_oom(
     with _arm_lock:
         if _armed is not armed or _suspended or getattr(_reporting, "active", False):
             return
-        if not _claim_report_slot():
+        if not _claim_report_slot(has_capture):
             return
-    device = armed.device
-    rank = armed.rank
-    if not background:
-        _build_oom_report(headline, device, rank, incident)
-        return
-    try:
-        # Not a daemon: a report already started still reaches the log when
-        # the process exits normally.
-        thread = threading.Thread(
-            target=_build_oom_report,
-            args=(headline, device, rank, incident),
-            name="memory-monitor-oom-report",
-        )
-        thread.start()
-        _background_report = thread
-    except RuntimeError:  # no thread can be started, e.g. at interpreter exit
-        _build_oom_report(headline, device, rank, incident)
+        if background:
+            thread = threading.Thread(
+                target=_build_oom_report,
+                args=(headline, armed.device, armed.rank, incident, has_capture),
+                name="memory-monitor-oom-report",
+            )
+            try:
+                thread.start()
+                _background_report = thread
+                return
+            except RuntimeError:
+                pass  # At interpreter shutdown, emit the report on the caller's thread.
+    _build_oom_report(headline, armed.device, armed.rank, incident, has_capture)
 
 
-def _build_oom_report(headline: str, device: int | None, rank: int | None, incident: str) -> None:
+def _build_oom_report(
+    headline: str, device: int | None, rank: int | None, incident: str, has_capture: bool
+) -> None:
     """Build and log the OOM report for a slot already claimed. Never raises."""
     produced = False
     _reporting.active = True
@@ -584,7 +624,7 @@ def _build_oom_report(headline: str, device: int | None, rank: int | None, incid
         logger.debug(f"memory monitor: OOM report failed ({type(exc).__name__}: {exc})")
     finally:
         _reporting.active = False
-        _finish_report_slot(produced)
+        _finish_report_slot(produced, has_capture)
 
 
 def _on_out_of_memory(
@@ -598,7 +638,7 @@ def _on_out_of_memory(
     torch calls it before the caller can catch the error; whether the error
     is a failure is decided later, when it reaches :func:`notify_error`.
     """
-    global _last_failed_allocation
+    global _overflow_until
     armed = _armed
     if (
         armed is None
@@ -610,12 +650,21 @@ def _on_out_of_memory(
     with _arm_lock:
         if _armed is not armed:
             return
-        previous = _last_failed_allocation
-        if previous is not None and previous.ambiguous:
-            now = time.monotonic()
-            if now - previous.at <= _FAILED_ALLOCATION_WINDOW_S:
-                _last_failed_allocation = replace(previous, at=now)
-                return
+        now = time.monotonic()
+        _prune_failures(now)
+        key = (device, requested_bytes)
+        previous = _recent_failures.get(key)
+        if previous is not None:
+            _recent_failures[key] = replace(previous, ambiguous=True, snapshot_summary="", at=now)
+            return
+        if len(_recent_failures) == _MAX_RECENT_FAILURES:
+            oldest = min(_recent_failures, key=lambda k: _recent_failures[k].at)
+            dropped = _recent_failures.pop(oldest)
+            _overflow_until = max(_overflow_until, dropped.at + _FAILED_ALLOCATION_WINDOW_S)
+        pending = _FailedAllocation(
+            device, requested_bytes, pytorch_limit, device_free, None, None, now, ambiguous=True
+        )
+        _recent_failures[key] = pending
     live = reserved = None
     try:
         live = torch.cuda.memory_allocated(device)
@@ -623,14 +672,19 @@ def _on_out_of_memory(
     except RuntimeError:
         pass
     summary = ""
+    has_capture = False
     if armed.snapshot_on_oom and device == armed.device:
         _reporting.active = True
         try:
             with torch.cuda.device(device):
-                segments = [
-                    s for s in torch.cuda.memory._snapshot()["segments"] if s["device"] == device
-                ]
+                raw = torch.cuda.memory._snapshot()["segments"]
+                segments, unknown_device = device_segments(raw, device)
                 summary = _allocator_snapshot_summary(device, segments)
+                has_capture = True
+                if unknown_device:
+                    summary += (
+                        "\nIncomplete allocator attribution: excluded segments without a device."
+                    )
                 scene = capture(
                     tag="out_of_memory",
                     rank=armed.rank,
@@ -642,32 +696,26 @@ def _on_out_of_memory(
                 if scene is not None:
                     summary = render_capture(scene)
         except Exception as exc:  # Diagnostics must preserve the original allocator error.
-            summary += f"\nFault-time memory capture incomplete ({type(exc).__name__})."
+            notice = f"Fault-time memory capture incomplete ({type(exc).__name__})."
+            summary = "\n".join(filter(None, (summary, notice)))
         finally:
             _reporting.active = False
     with _arm_lock:
-        if _armed is not armed:
-            return
-        now = time.monotonic()
-        previous = _last_failed_allocation
-        # The error handler may run on another thread. Once two unconsumed
-        # failures overlap, this single slot cannot identify both errors.
-        ambiguous = previous is not None and now - previous.at <= _FAILED_ALLOCATION_WINDOW_S
-        _last_failed_allocation = _FailedAllocation(
-            device=device,
-            requested_bytes=requested_bytes,
-            pytorch_limit=pytorch_limit,
-            device_free=device_free,
-            live_bytes=live,
-            reserved_bytes=reserved,
-            at=now,
-            snapshot_summary="" if ambiguous else summary,
-            ambiguous=ambiguous,
-        )
+        if _armed is armed and _recent_failures.get(key) is pending:
+            _recent_failures[key] = replace(
+                pending,
+                live_bytes=live,
+                reserved_bytes=reserved,
+                snapshot_summary=summary,
+                has_capture=has_capture,
+                ambiguous=False,
+            )
 
 
 def _allocation_messages(error: BaseException | str) -> Iterator[str]:
-    """Only the escaping error and its explicit causes can identify an allocation."""
+    """Match explicit causes. An implicit context may be a recovered probe
+    that preceded an unrelated fallback failure, even on the same device.
+    """
     if isinstance(error, str):
         # Python's formatted traceback includes the already handled exception first.
         yield error.rpartition(
@@ -689,16 +737,22 @@ def _failed_allocation_of(armed: _Armed, *messages: str) -> _FailedAllocation | 
     time alone: callers catch some PyTorch OOMs and recover, and a later,
     unrelated failure must not be blamed on the allocation they handled.
     """
-    global _last_failed_allocation
     with _arm_lock:
-        if _armed is not armed:
+        now = time.monotonic()
+        if _armed is not armed or now <= _overflow_until:
             return None
-        failed = _last_failed_allocation
-        if failed is None or time.monotonic() - failed.at > _FAILED_ALLOCATION_WINDOW_S:
+        _prune_failures(now)
+        matches = [
+            f for f in _recent_failures.values() if any(f.is_reported_by(msg) for msg in messages)
+        ]
+        if len(matches) != 1 or matches[0].ambiguous:
             return None
-        if failed.ambiguous or not any(failed.is_reported_by(message) for message in messages):
-            return None
-        _last_failed_allocation = None
+        failed = matches[0]
+        # Keep the key until expiry: a repeated notification for this error
+        # must not consume a later allocation with the same rounded size.
+        _recent_failures[failed.device, failed.requested_bytes] = replace(
+            failed, snapshot_summary="", ambiguous=True
+        )
         return failed
 
 
@@ -783,6 +837,7 @@ def notify_error(
             armed=armed,
             background=background,
             incident=failed.snapshot_summary if failed else "",
+            has_capture=failed is not None and failed.has_capture,
         )
     except Exception as exc:  # an error path must not gain a second error
         # A monitor bug would otherwise turn OOM reports off without a trace.
@@ -963,7 +1018,7 @@ def install_oom_reporter(
             rank=rank,
             device=device,
             hooks=hooks,
-            snapshot_on_oom=os.getenv("TLLM_MEM_MONITOR_OOM_SNAPSHOT", "1") == "1",
+            snapshot_on_oom=oom_snapshot_enabled(),
         )
         _armed = armed
         _device = device
@@ -1015,13 +1070,15 @@ def _disarm() -> tuple[threading.Thread | None, _PeriodicReporter | None]:
     Holds :data:`_arm_lock`; the threads are joined after it is released, so
     a report still being built never blocks another thread's arming.
     """
-    global _armed, _device, _last_report_at, _last_failed_allocation, _background_report
+    global _armed, _device, _last_report_at, _last_notice_at, _overflow_until, _background_report
     global _periodic
     with _arm_lock:
         _armed = None
         _device = None
         _last_report_at = None
-        _last_failed_allocation = None
+        _last_notice_at = None
+        _overflow_until = 0.0
+        _recent_failures.clear()
         _remove_error_hooks()
         building, _background_report = _background_report, None
         periodic, _periodic = _periodic, None
