@@ -1076,9 +1076,6 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
             config, "media_placeholder_token_id", _MEDIA_PLACEHOLDER_TOKEN_ID
         )
 
-    def supports_independent_image_processing(self, images: list) -> bool:
-        return True
-
     @property
     def config(self) -> PretrainedConfig:
         return self._config

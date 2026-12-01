@@ -802,10 +802,6 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         )
         self.device = 'cpu'
 
-    def supports_independent_image_processing(self, images: list) -> bool:
-        return all(is_pil_image(image) for image in images) or all(
-            isinstance(image, torch.Tensor) for image in images)
-
     @property
     def config(self) -> transformers.PretrainedConfig:
         return self._config

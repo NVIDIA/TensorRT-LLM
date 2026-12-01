@@ -37,6 +37,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -45,7 +46,6 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor,
                        support_multimodal_disaggregated)
-from ...inputs.registry import _image_grouping_kwargs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -70,7 +70,8 @@ try:
 except ImportError:
     _flash_attn_apply_rotary = None
 
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+    Qwen2VLImageProcessor, smart_resize)
 
 from ..attention.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from ..modules.gated_mlp import GatedMLP
@@ -101,12 +102,6 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
                               videos: list | None) -> AutoProcessor:
     """Set per-request rescaling while keeping HF's other options in their original scope."""
     processor = input_processor.processor
-    grouping = _image_grouping_kwargs(input_processor, images)
-    if grouping and "images_kwargs" in kwargs:
-        kwargs.pop("disable_grouping", None)
-        kwargs["images_kwargs"] = {**kwargs["images_kwargs"], **grouping}
-    elif grouping:
-        kwargs.update(grouping)
     if "do_rescale" in kwargs:
         return processor
 
@@ -119,14 +114,15 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
     rescale = {}
     local = processor
     if images:
-        if (len(images) > 1 and
-                input_processor.supports_independent_image_processing(images)
+        if (len(images) > 1 and type(getattr(processor, "image_processor",
+                                             None)) is Qwen2VLImageProcessor
                 and "do_rescale" not in kwargs.get("images_kwargs", {})):
             scales = [
                 not (isinstance(image, torch.Tensor) or scaled_arrays([image]))
                 for image in images
             ]
             rescale["images_kwargs"] = any(scales)
+            MultimodalHasher.record_rescale("image", scales)
             if len(set(scales)) > 1:
                 # HF takes one scale per call. Pack each image's singleton patches
                 # and grid so resizing and rescaling both match standalone processing.
@@ -150,9 +146,14 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
         else:
             rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
                                             or scaled_arrays(images))
+            if "do_rescale" not in kwargs.get("images_kwargs", {}):
+                MultimodalHasher.record_rescale("image",
+                                                rescale["images_kwargs"])
     if videos:
         rescale["videos_kwargs"] = not (isinstance(videos[0][0], torch.Tensor)
                                         or scaled_arrays(videos))
+        if "do_rescale" not in kwargs.get("videos_kwargs", {}):
+            MultimodalHasher.record_rescale("video", rescale["videos_kwargs"])
     if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
         kwargs["do_rescale"] = next(iter(rescale.values()), True)
         return local
@@ -385,11 +386,6 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
-
-    def supports_independent_image_processing(self, images: list) -> bool:
-        from transformers import Qwen2VLImageProcessor
-
-        return type(self.processor.image_processor) is Qwen2VLImageProcessor
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:

@@ -58,9 +58,8 @@ from ..executor.request import DEFAULT_REQUEST_PRIORITY
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (InputProcessor, PromptInputs, TokensPrompt,
-                      create_input_processor, maybe_compute_mm_embed_cumsum,
-                      prompt_inputs)
-from ..inputs.registry import _create_input_processor_with_hash
+                      create_input_processor, create_input_processor_with_hash,
+                      maybe_compute_mm_embed_cumsum, prompt_inputs)
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
@@ -1171,11 +1170,8 @@ class BaseLLM:
                                     (("multi_modal_data" in inputs
                                       or "multi_modal_embeddings" in inputs))):
             if 'multi_modal_data' in inputs:
-                input_processor_with_hash = _create_input_processor_with_hash(
-                    self.input_processor,
-                    block_reuse_enabled=(
-                        not is_gen_only
-                        and self.args.kv_cache_config.enable_block_reuse))
+                input_processor_with_hash = create_input_processor_with_hash(
+                    self.input_processor)
                 with nvtx_range_debug("input_processor_with_hash"):
                     prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
                         inputs, sampling_params)

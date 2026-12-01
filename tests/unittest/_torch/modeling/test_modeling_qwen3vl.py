@@ -6,7 +6,6 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional
@@ -1533,88 +1532,6 @@ def _make_qwen_media_processor(model):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
-def test_qwen_mixed_image_patches_and_keys_are_item_independent(model: str) -> None:
-    from tensorrt_llm.inputs.multimodal_data import VideoData
-    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
-
-    processor = _make_qwen_media_processor(model)
-    hf = processor.processor
-    for field, token in (
-        ("image_token_id", "<|image_pad|>"),
-        ("video_token_id", "<|video_pad|>"),
-        ("vision_start_token_id", "<|vision_start|>"),
-        ("vision_end_token_id", "<|vision_end|>"),
-    ):
-        setattr(processor.config, field, hf.tokenizer.convert_tokens_to_ids(token))
-    process = create_input_processor_with_hash(processor)
-    rng = np.random.default_rng(3352)
-    encoded = BytesIO()
-    Image.fromarray(rng.integers(256, size=(229, 211, 3), dtype=np.uint8)).save(encoded, "PNG")
-    image = encoded.getvalue()
-
-    def items(images: list, options: dict, video: VideoData | None = None) -> list:
-        prompt = "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
-        media = {"image": images}
-        if video is not None:
-            prompt += "<|vision_start|><|video_pad|><|vision_end|>"
-            media["video"] = [video]
-        _, extra = process(
-            {
-                "prompt": prompt,
-                "multi_modal_data": media,
-                "mm_processor_kwargs": options,
-            },
-            SamplingParams(),
-        )
-        features = extra["multimodal_data"]["image"]
-        lengths = features["image_grid_thw"].prod(dim=1).tolist()
-        return list(
-            zip(
-                features["pixel_values"].split(lengths),
-                extra["multimodal_input"].multimodal_hashes[: len(images)],
-                strict=True,
-            )
-        )
-
-    for options in ({}, {"images_kwargs": {"do_rescale": True, "disable_grouping": False}}):
-        (image_result,) = items([image], options)
-        for height in (229, 230):
-            sibling = rng.random((height, 211, 3), dtype=np.float32)
-            (float_result,) = items([sibling], options)
-            for batch, expected in (
-                ([image, sibling], [image_result, float_result]),
-                ([sibling, image], [float_result, image_result]),
-            ):
-                for (pixels, key), (solo_pixels, solo_key) in zip(
-                    items(batch, options), expected, strict=True
-                ):
-                    assert torch.equal(pixels, solo_pixels)
-                    assert key == solo_key
-
-    screenshot = BytesIO()
-    Image.new("RGBA", (64, 64), (32, 64, 128, 77)).save(screenshot, "PNG")
-    with processor.capture_decode_state() as capture:
-        items([image, screenshot.getvalue()], {})
-    assert capture["state"]["mrope_config"]
-
-    frames = rng.integers(256, size=(4, 64, 64, 3), dtype=np.uint8)
-    video = VideoData(frames, {"fps": 2.0, "duration": 2.0, "frames_indices": list(range(4))})
-    normalized = torch.from_numpy(rng.random((3, 64, 64), dtype=np.float32))
-    for siblings in (
-        [normalized, normalized.half()],
-        [normalized.numpy(), normalized.numpy() * 255],
-    ):
-        with processor.capture_decode_state() as capture:
-            mixed = items(siblings, {}, video)
-        for source, (pixels, key) in zip(siblings, mixed, strict=True):
-            ((solo_pixels, solo_key),) = items([source], {})
-            assert torch.equal(pixels, solo_pixels)
-            assert key == solo_key
-        assert capture["state"]["mrope_config"]
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize(
     "image_kind,video_kind",
     [
@@ -1677,129 +1594,65 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dark_image_first", [True, False])
 def test_qwen_raw_float_array_batch_rescale(dark_image_first):
-    from tensorrt_llm.inputs.multimodal_data import VideoData
-
     processor = _make_qwen_media_processor("qwen2.5")
-    dark = np.zeros((4, 64, 64, 3), dtype=np.float32)
-    bright = np.full_like(dark, 255)
-    clips = [bright, dark] if dark_image_first else [dark, bright]
-    images = [clip[0] for clip in reversed(clips)]
-    prompt = "<|vision_start|><|image_pad|><|vision_end|>" * 2
-    prompt += "<|vision_start|><|video_pad|><|vision_end|>" * 2
-    actual = processor._preprocess(
-        prompt,
-        {"image": images, "video": [VideoData(clip, {}) for clip in clips]},
-        {"images_kwargs": {"do_rescale": True}},
-    )
-    expected = processor.processor(
-        text=[prompt],
-        images=images,
-        videos=clips,
-        padding=True,
-        return_tensors="pt",
-        do_rescale=True,
-    )
-    for key in (
-        "pixel_values",
-        "pixel_values_videos",
-        "image_grid_thw",
-        "video_grid_thw",
-        "input_ids",
-    ):
-        assert torch.equal(actual[key], expected[key])
+    dark = np.full((64, 64, 3), 0.5, dtype=np.float32)
+    bright = np.full_like(dark, 128)
+    images = [dark, bright] if dark_image_first else [bright, dark]
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    batch = processor._preprocess(marker * 2, {"image": images}, {})
+    singles = [processor._preprocess(marker, {"image": [image]}, {}) for image in images]
+    for key in ("pixel_values", "image_grid_thw"):
+        assert torch.equal(batch[key], torch.cat([single[key] for single in singles]))
 
 
 @pytest.mark.cpu_only
-def test_decode_mrope_requires_the_producer_image_digest() -> None:
-    from _torch.pyexecutor.test_py_executor import _make_admission_executor
-    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
-
-    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
-    from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
-    from tensorrt_llm.bindings import executor as binding
-    from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
-    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 
-    processor, _ = _make_qwen_vl_embedding_processor("qwen2.5", [11, 12, 13])
-    processor.config.text_config.max_position_embeddings = 128
-    image_processor = Qwen2VLImageProcessor(patch_size=14, merge_size=2)
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    for field, token in (
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    processor.processor.video_processor.image_mean = [0.5] * 3
+    processor.processor.video_processor.image_std = [0.5] * 3
+    processor.processor.video_processor.size = {"shortest_edge": 4096, "longest_edge": 25165824}
     process = create_input_processor_with_hash(processor)
-    sampling = SamplingParams(max_tokens=1)
-    generation = DisaggregatedParams(request_type="generation_only")
-    llm = MagicMock(spec=BaseLLM)
-    llm._is_encoder_decoder_model.return_value = False
-    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
-    executor = _make_admission_executor(None, [])
+    rng = np.random.default_rng(1201)
+    normalized = rng.random((64, 64, 3), dtype=np.float32)
+    raw = rng.integers(0, 255, (96, 64, 3), dtype=np.uint8).astype(np.float32)
+    metadata = {"fps": 2, "duration": 2, "total_num_frames": 4, "frames_indices": list(range(4))}
+    videos = [
+        VideoData(np.stack([np.roll(image, f, axis=0) for f in range(4)]), metadata)
+        for image in (normalized, raw)
+    ]
 
-    def validate(inputs, handoff=generation):
-        ids, _, params, _ = BaseLLM._preprocess(llm, inputs, sampling, handoff)
-        record = params.multimodal_input if params else None
-        native = binding.Request(
-            input_token_ids=ids,
-            max_tokens=1,
-            type=binding.RequestType.REQUEST_TYPE_GENERATION_ONLY,
-            multimodal_input=record.to_binding(binding) if record else None,
+    def first_clip(clips):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|video_pad|><|vision_end|>" * len(clips),
+                "multi_modal_data": {"video": clips},
+                "mm_processor_kwargs": {"do_sample_frames": False},
+            },
+            SamplingParams(),
         )
-        payload = PythonRequestInputs(
-            multimodal_data=params.multimodal_data if params else None, disaggregated_params=handoff
-        )
-        executor._validate_request(
-            executor_request_to_llm_request(1, ExecutorRequest(native, payload), [], False)
+        data = extra["multimodal_data"]["video"]
+        grid = data["video_grid_thw"][0]
+        return (
+            grid,
+            data["pixel_values_videos"][: grid.prod()],
+            extra["multimodal_input"].multimodal_hashes[0],
         )
 
-    digests = []
-    for color in ("red", "green"):
-        image = Image.new("RGB", (56, 56), color)
-        patches = image_processor(images=image, do_resize=False, return_tensors="pt")
-        image_tokens = int(patches["image_grid_thw"].prod()) // processor.spatial_merge_unit
-        processor.processor.return_value = {
-            **patches,
-            "input_ids": torch.tensor([[11, *([12] * image_tokens), 13]]),
-        }
-        ids, extra = process({"prompt": "image", "multi_modal_data": {"image": [image]}}, sampling)
-        assert ids == [11, 12, 12, 12, 12, 13]
-        record = extra["multimodal_input"]
-        digests.append(record.multimodal_hashes)
-        state = processor.export_decode_state(extra["multimodal_data"])
-        restored = processor.restore_decode_state(state, len(ids))
-        assert restored["mrope_config"]["mrope_position_deltas"].item() == -2
-
-        executor.enable_kv_cache_reuse = True
-        validate(ids)
-        producer = DisaggregatedParams(
-            request_type="generation_only",
-            multimodal_hashes=record.multimodal_hashes,
-            multimodal_input_layout=MultimodalInputLayout(
-                ids,
-                record.multimodal_lengths,
-                record.multimodal_positions,
-                [image_tokens],
-                **record.run_metadata(),
-            ),
-        )
-        validate(PreprocessedInputs(ids, MultimodalParams(record, restored)), producer)
-        incomplete = PreprocessedInputs(ids, MultimodalParams(None, restored))
-        exported = MultimodalParams(None, restored)
-        exported.to_handle("multimodal_data")
-        try:
-            handles = exported.multimodal_data["mrope_config"]
-            handoff = DisaggregatedParams(
-                request_type="generation_only",
-                mrope_position_ids_handle=handles["mrope_position_ids"],
-                mrope_position_deltas_handle=handles["mrope_position_deltas"],
-            )
-            with pytest.raises(ValueError, match="eight-word digest"):
-                validate(incomplete)
-            with pytest.raises(ValueError, match="eight-word digest"):
-                validate(ids, handoff)
-            executor.enable_kv_cache_reuse = False
-            validate(incomplete)
-            validate(ids, handoff)
-        finally:
-            exported.release_handles()
-    assert digests[0] != digests[1]
+    solo_grid, solo_pixels, solo_digest = first_clip(videos[:1])
+    paired_grid, paired_pixels, paired_digest = first_clip(videos)
+    assert torch.equal(solo_grid, paired_grid)
+    assert torch.count_nonzero(solo_pixels != paired_pixels) == 49_120
+    assert solo_digest != paired_digest
 
 
 @pytest.mark.cpu_only

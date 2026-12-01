@@ -14,7 +14,6 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import safetensors.torch
 import torch
 import torch.nn.functional as F
@@ -22,13 +21,7 @@ from torch import nn
 from torchvision.transforms import InterpolationMode
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
-from transformers.image_utils import (
-    ChannelDimension,
-    PILImageResampling,
-    SizeDict,
-    get_image_size,
-    is_scaled_image,
-)
+from transformers.image_utils import ChannelDimension, PILImageResampling, SizeDict, get_image_size
 from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
     Qwen3VLVideoProcessor,
@@ -972,17 +965,6 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
     def __init__(self, *args, **kwargs):
         register_cosmos3_edge_processor()
         super().__init__(*args, **kwargs)
-
-    def supports_independent_image_processing(self, images: list) -> bool:
-        # Keep per_image_kwargs indexed against the full list in one processor call.
-        scaled = {
-            isinstance(image, torch.Tensor)
-            or (
-                isinstance(image, np.ndarray) and image.dtype.kind == "f" and is_scaled_image(image)
-            )
-            for image in images
-        }
-        return len(scaled) == 1
 
     def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
         # Benchmark clips are already sampled. Do not resample them to the

@@ -74,9 +74,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         self.image_token_index = config.image_token_index
         self.vocab_size = config.vocab_size
 
-    def supports_independent_image_processing(self, images: list) -> bool:
-        return len({isinstance(image, torch.Tensor) for image in images}) == 1
-
     @property
     def config(self) -> PretrainedConfig:
         return self._config

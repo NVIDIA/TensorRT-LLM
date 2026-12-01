@@ -8,7 +8,9 @@ import os
 import struct
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import chain
 from pathlib import Path
@@ -67,6 +69,12 @@ class MMHashResult(NamedTuple):
     """Modality -> list of original UUID strings. `None` entries mark
     items that fell back to content-only hashing. The whole dict is
     `None` when the caller supplied no UUIDs at all."""
+
+
+@dataclass
+class _ProcessorSettings:
+    media: dict[str, Any]
+    rescale: dict[str, bool | list[bool]] = field(default_factory=dict)
 
 
 class MultimodalHasher:
@@ -466,6 +474,35 @@ class MultimodalHasher:
         processor._processor_fingerprint = digest
         return digest
 
+    _settings: ContextVar[_ProcessorSettings | None] = ContextVar(
+        "mm_processor_settings", default=None
+    )
+
+    @classmethod
+    @contextmanager
+    def capture_settings(cls, media: dict[str, Any]) -> Iterator[_ProcessorSettings]:
+        """Capture the decoded media and data-dependent settings used for this request."""
+        settings = _ProcessorSettings(media)
+        token = cls._settings.set(settings)
+        try:
+            yield settings
+        finally:
+            cls._settings.reset(token)
+
+    @classmethod
+    def record_decoded_media(cls, media: dict[str, Any]) -> bool:
+        """Return whether decoding replaced the video inputs seen by the wrapper."""
+        settings = cls._settings.get()
+        if settings is None or settings.media.get("video") is media.get("video"):
+            return False
+        settings.media = media
+        return True
+
+    @classmethod
+    def record_rescale(cls, modality: str, do_rescale: bool | list[bool]) -> None:
+        if (settings := cls._settings.get()) is not None:
+            settings.rescale[modality] = do_rescale
+
     @classmethod
     def item_scopes(
         cls,
@@ -473,13 +510,15 @@ class MultimodalHasher:
         inputs: dict[str, Any],
         processed: dict[str, Any],
         refs: Sequence[tuple[str, int]],
+        settings: _ProcessorSettings | None = None,
     ) -> dict[tuple[str, int], bytes]:
         settings_digest = cls._settings_digest(
             input_processor, inputs.get("mm_processor_kwargs") or {}
         )
         item_scopes = dict.fromkeys(refs, settings_digest)
+        media = settings.media if settings is not None else inputs["multi_modal_data"]
         for modality in ("image", "video"):
-            items = inputs["multi_modal_data"].get(modality)
+            items = media.get(modality)
             if items is None:
                 continue
             items = items if isinstance(items, list) else [items]
@@ -492,21 +531,42 @@ class MultimodalHasher:
                 sizes = data.get(name)
                 if sizes is not None and len(sizes) == len(items):
                     geometry[name] = sizes
+            conventions = {}
             for i, item in enumerate(items):
                 if isinstance(item, VideoData):
                     item = item.frames
                 frames = item if modality == "video" and isinstance(item, (list, tuple)) else [item]
                 formats = [_DecodedMedia.format(frame) for frame in frames]
+                if len(items) > 1:
+                    for frame, fmt in zip(frames, formats):
+                        # HF infers channels first when the leading image dimension is 1 or 3.
+                        if isinstance(frame, Image.Image):
+                            leading_dim = frame.height
+                        elif isinstance(frame, (np.ndarray, torch.Tensor)) and frame.ndim >= 3:
+                            leading_dim = frame.shape[-3]
+                        else:
+                            leading_dim = None
+                        conventions[fmt[0], leading_dim in (1, 3)] = None
                 options = [
                     formats[0] if len(set(formats)) == 1 else formats,
                     data.get("vision_normalization") is not None,
                     {k: sizes[i] for k, sizes in geometry.items()},
                 ]
+                if settings is not None and modality in settings.rescale:
+                    scale = settings.rescale[modality]
+                    options.append({"do_rescale": scale[i] if isinstance(scale, list) else scale})
                 if modality == "video" and getattr(input_processor, "video_pruning_rate", 0):
                     options.append(input_processor.video_pruning_rate)
                 item_scopes[modality, i] = cls._hash_chunks(
                     (settings_digest, cls.serialize_item(options))
                 ).digest()
+            if len(conventions) > 1:
+                # Processors can select the channel axis from the first frame and
+                # convert float tensors differently in a mixed-container batch.
+                context = cls.serialize_item((next(iter(conventions)), sorted(conventions)))
+                for i in range(len(items)):
+                    ref = (modality, i)
+                    item_scopes[ref] = cls._hash_chunks((item_scopes[ref], context)).digest()
         return item_scopes
 
     @classmethod

@@ -265,9 +265,6 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                 f"config.image_token_id {self._image_token_id}"
             )
 
-    def supports_independent_image_processing(self, images: list) -> bool:
-        return True
-
     @property
     def config(self) -> PretrainedConfig:
         return self._config
