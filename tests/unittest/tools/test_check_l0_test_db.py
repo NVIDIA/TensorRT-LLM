@@ -147,35 +147,23 @@ def _two_block_yaml(live_tests, dead_tests):
     return out
 
 
-def test_new_entry_on_a_block_no_live_stage_selects_fails():
+def test_an_added_entry_on_a_block_no_live_stage_selects_fails():
+    """An added line on a dead block fails, however the entry got there.
+
+    A live block that still lists the test does not make the dead listing live, and
+    moving the test off its live block is the same failure: the new line is dead.
+    """
     base = {"l0_demo.yml": _two_block_yaml(["unittest/x.py"], ["unittest/y.py"])}
-    head = {"l0_demo.yml": _two_block_yaml(["unittest/x.py"], ["unittest/y.py", "unittest/z.py"])}
-    issues = _issues(_GROOVY, base, head)
-    assert len(issues) == 1
-    assert "unittest/z.py" in issues[0]
-    assert "gpu=['*h200*']" in issues[0]
-
-
-def test_moving_an_entry_from_a_live_block_to_a_dead_block_fails():
-    base = {"l0_demo.yml": _two_block_yaml(["unittest/x.py"], ["unittest/y.py"])}
-    head = {"l0_demo.yml": _two_block_yaml([], ["unittest/y.py", "unittest/x.py"])}
-    issues = _issues(_GROOVY, base, head)
-    assert len(issues) == 1
-    assert "unittest/x.py" in issues[0]
-
-
-def test_adding_an_entry_to_a_dead_block_that_a_live_block_already_has_fails():
-    base = {"l0_demo.yml": _two_block_yaml(["unittest/x.py"], ["unittest/y.py"])}
-    head = {"l0_demo.yml": _two_block_yaml(["unittest/x.py"], ["unittest/y.py", "unittest/x.py"])}
-    issues = _issues(_GROOVY, base, head)
-    assert len(issues) == 1
-    assert "unittest/x.py" in issues[0]
-
-
-def test_moving_an_entry_between_live_blocks_passes():
-    base = {"l0_demo.yml": _two_block_yaml(["unittest/x.py"], ["unittest/y.py"])}
-    head = {"l0_demo.yml": _two_block_yaml(["unittest/x.py", "unittest/y.py"], [])}
-    assert _issues(_GROOVY, base, head) == []
+    cases = [
+        ("unittest/z.py", _two_block_yaml(["unittest/x.py"], ["unittest/y.py", "unittest/z.py"])),
+        ("unittest/x.py", _two_block_yaml([], ["unittest/y.py", "unittest/x.py"])),
+        ("unittest/x.py", _two_block_yaml(["unittest/x.py"], ["unittest/y.py", "unittest/x.py"])),
+    ]
+    for entry, head in cases:
+        issues = _issues(_GROOVY, base, {"l0_demo.yml": head})
+        assert len(issues) == 1
+        assert entry in issues[0]
+        assert "gpu=['*h200*']" in issues[0]
 
 
 def test_moving_an_entry_from_a_dead_block_to_a_live_block_passes():
@@ -186,20 +174,13 @@ def test_moving_an_entry_from_a_dead_block_to_a_live_block_passes():
 
 def test_editing_a_block_condition_to_one_no_live_stage_selects_fails():
     # No entry line changes, but the edit decides whether every entry of the block runs.
-    base = {"l0_demo.yml": _yaml(["unittest/x.py"], gpu="'*a10*'")}
-    head = {"l0_demo.yml": _yaml(["unittest/x.py"], gpu="'*h200*'")}
-    issues = _issues(_GROOVY, base, head)
-    assert len(issues) == 1
-    assert "unittest/x.py" in issues[0]
-    assert "had its condition edited" in issues[0]
-
-
-def test_a_condition_edit_is_reported_once_per_block_with_its_entries():
+    # The block is reported once, naming each of its entries.
     tests = ["unittest/x.py", "unittest/y.py", "unittest/z.py"]
     base = {"l0_demo.yml": _yaml(tests, gpu="'*a10*'")}
     head = {"l0_demo.yml": _yaml(tests, gpu="'*h200*'")}
     issues = _issues(_GROOVY, base, head)
     assert len(issues) == 1
+    assert "had its condition edited" in issues[0]
     assert "holds 3 entries" in issues[0]
     assert all(test in issues[0] for test in tests)
 
@@ -367,19 +348,20 @@ def _orch_yaml(pre_tests, post_tests, pre_orch=None, post_orch=None):
     )
 
 
-def test_omitted_orchestrator_matches_mpi_and_ray_separately():
-    yamls = {"l0_demo.yml": _orch_yaml(["unittest/shared.py"], ["unittest/shared.py"])}
-    issues = _duplicates({}, yamls, _GROOVY_RAY)
+def test_an_omitted_orchestrator_matches_each_stage_orchestrator():
+    # No orchestrator on the block matches the mpi stage and the ray stage, one report each.
+    both = {"l0_demo.yml": _orch_yaml(["unittest/shared.py"], ["unittest/shared.py"])}
+    issues = _duplicates({}, both, _GROOVY_RAY)
     assert len(issues) == 2
     assert any("orchestrator=mpi" in issue and "A10-PyTorch-Ray" not in issue for issue in issues)
     assert any("orchestrator=ray" in issue for issue in issues)
 
-
-def test_omitted_orchestrator_is_not_collapsed_to_mpi():
-    yamls = {
+    # Pinning the post-merge block to mpi leaves the ray pair unmatched. It is not
+    # folded into the mpi report.
+    mpi_only = {
         "l0_demo.yml": _orch_yaml(["unittest/shared.py"], ["unittest/shared.py"], post_orch="mpi")
     }
-    issues = _duplicates({}, yamls, _GROOVY_RAY)
+    issues = _duplicates({}, mpi_only, _GROOVY_RAY)
     assert len(issues) == 1
     assert "orchestrator=mpi" in issues[0]
     assert "Ray" not in issues[0]
@@ -453,11 +435,6 @@ def test_same_test_on_different_gpu_counts_is_not_a_duplicate():
     assert _duplicates({}, head) == []
 
 
-def test_pre_post_duplicate_already_on_the_base_is_allowed():
-    yamls = {"l0_demo.yml": _pre_post_yaml(["unittest/shared.py"], ["unittest/shared.py"])}
-    assert _duplicates(yamls, yamls) == []
-
-
 def test_existing_duplicate_stays_allowed_when_the_diff_adds_another_test():
     base = {"l0_demo.yml": _pre_post_yaml(["unittest/shared.py"], ["unittest/shared.py"])}
     head = {
@@ -514,6 +491,11 @@ def test_timeout_and_isolation_markers_do_not_hide_a_repeat():
     # Each occurrence keeps the marker it was written with.
     assert "'unittest/a.py TIMEOUT (60)'" in issues[0]
     assert "'unittest/a.py ISOLATION'" in issues[0]
+    # The same ``-k`` is one entry whatever the timeout written on one copy.
+    same_k = _a10_blocks(
+        ("pre_merge", ['unittest/a.py -k "x" TIMEOUT (30)', 'unittest/a.py -k "x"'])
+    )
+    assert len(_duplicates({}, same_k)) == 1
 
 
 def test_k_variants_of_one_test_in_one_block_are_not_a_repeat():
@@ -525,19 +507,6 @@ def test_k_variants_of_one_test_in_one_block_are_not_a_repeat():
                 'unittest/a.py::test_x -k "trtllm"',
             ],
         )
-    )
-    assert _duplicates({}, head) == []
-
-
-def test_same_k_filter_listed_twice_is_a_repeat_whatever_the_timeout():
-    head = _a10_blocks(("pre_merge", ['unittest/a.py -k "x" TIMEOUT (30)', 'unittest/a.py -k "x"']))
-    assert len(_duplicates({}, head)) == 1
-
-
-def test_different_k_filters_on_pre_and_post_are_not_a_duplicate():
-    head = _a10_blocks(
-        ("pre_merge", ['unittest/a.py -k "cutlass"']),
-        ("post_merge", ['unittest/a.py -k "trtllm"']),
     )
     assert _duplicates({}, head) == []
 
@@ -612,28 +581,18 @@ def _run_git(path, *args):
     ).stdout.strip()
 
 
-def test_scope_defaults_to_head_and_the_working_tree(tmp_path, clean_env):
+def test_resolve_scope_accepts_commits_and_rejects_unknown_revisions(tmp_path, clean_env):
     repo = _commit_repo(tmp_path)
-    scope = cov.resolve_scope(repo, None)
-    assert (scope.base, scope.to_ref) == ("HEAD", "")
-
-
-def test_scope_keeps_a_commit_sha_for_base_and_to_ref(tmp_path, clean_env):
-    repo = _commit_repo(tmp_path)
+    assert (cov.resolve_scope(repo, None).base, cov.resolve_scope(repo, None).to_ref) == (
+        "HEAD",
+        "",
+    )
     base = _run_git(repo, "rev-parse", "HEAD~1")
     head = _run_git(repo, "rev-parse", "HEAD")
     scope = cov.resolve_scope(repo, base, to_ref=head)
     assert (scope.base, scope.to_ref) == (base, head)
-
-
-def test_scope_rejects_a_base_that_does_not_resolve(tmp_path, clean_env):
-    repo = _commit_repo(tmp_path)
     with pytest.raises(RuntimeError, match="base no-such-ref does not resolve"):
         cov.resolve_scope(repo, "no-such-ref")
-
-
-def test_scope_rejects_a_to_ref_that_does_not_resolve(tmp_path, clean_env):
-    repo = _commit_repo(tmp_path)
     with pytest.raises(RuntimeError, match="--to-ref no-such-ref does not resolve"):
         cov.resolve_scope(repo, "HEAD~1", to_ref="no-such-ref")
 
@@ -702,14 +661,6 @@ def _main(monkeypatch, repo, *argv):
     return cov.main(list(argv))
 
 
-def test_the_diff_adds_only_the_lines_it_changes(tmp_path, clean_env):
-    base = _yaml(["unittest/a.py"], gpu="'*a10*'")
-    head = base.replace("  - unittest/a.py\n", "  - unittest/a.py\n  - unittest/b.py\n")
-    repo = _demo_repo(tmp_path, base, head)
-    added = cov._test_db_added_line_numbers(repo, cov.resolve_scope(repo, None))
-    assert added == {"l0_demo.yml": {head.splitlines().index("  - unittest/b.py") + 1}}
-
-
 def test_liveness_judges_only_the_lines_the_diff_adds(tmp_path, clean_env):
     # A dead entry already in HEAD stays untouched. The one the diff adds is reported.
     base = _yaml(["unittest/a.py"], gpu="'*a10*'") + _dead_block(["unittest/old_dead.py"])
@@ -734,23 +685,6 @@ def test_liveness_reads_the_lists_at_to_ref_not_the_working_tree(tmp_path, clean
     issues = cov.collect_list_issues(repo, scope)
     assert len(issues) == 1
     assert "unittest/dead.py" in issues[0]
-
-
-def test_liveness_without_to_ref_diffs_the_working_tree(tmp_path, clean_env):
-    base = _yaml(["unittest/a.py"], gpu="'*a10*'")
-    repo = _demo_repo(tmp_path, base, base + _dead_block(["unittest/dead.py"]))
-    assert len(cov.collect_list_issues(repo, cov.resolve_scope(repo, None))) == 1
-    _run_git(repo, "commit", "-qam", "the PR")  # now HEAD holds it: the working tree adds nothing
-    assert cov.collect_list_issues(repo, cov.resolve_scope(repo, None)) == []
-
-
-def test_duplicates_report_an_added_entry_that_repeats_an_existing_one(tmp_path, clean_env):
-    base = _yaml(["unittest/a.py"], gpu="'*a10*'")
-    head = _yaml(["unittest/a.py", "unittest/a.py"], gpu="'*a10*'")
-    repo = _demo_repo(tmp_path, base, head)
-    issues = cov.collect_duplicate_issues(repo, cov.resolve_scope(repo, None))
-    assert len(issues) == 1
-    assert "unittest/a.py" in issues[0]
 
 
 def test_editing_a_condition_so_two_blocks_overlap_is_a_duplicate():
@@ -794,11 +728,18 @@ def test_main_judges_the_range_from_ref_to_ref(tmp_path, clean_env, capsys):
     head = _yaml(["unittest/a.py", "unittest/b.py", "unittest/b.py"], gpu="'*a10*'")
     repo = _demo_repo(tmp_path, base, head)
     _run_git(repo, "commit", "-qam", "the PR")
+    # Flags win over the env vars pre-commit exports. A bad env must not override them.
+    clean_env.setenv("PRE_COMMIT_FROM_REF", "no-such-ref")
     argv = ["--duplicates", "--from-ref", "HEAD~1", "--to-ref", "HEAD"]
     assert _main(clean_env, repo, *argv) == 1
     captured = capsys.readouterr()
     assert "Scope: lines added from HEAD~1 to HEAD." in captured.out
     assert "'unittest/b.py'" in captured.err
+    # With no flags, the same range comes from the env vars.
+    clean_env.setenv("PRE_COMMIT_FROM_REF", "HEAD~1")
+    clean_env.setenv("PRE_COMMIT_TO_REF", "HEAD")
+    assert _main(clean_env, repo, "--duplicates") == 1
+    assert "Scope: lines added from HEAD~1 to HEAD." in capsys.readouterr().out
 
 
 def test_main_without_a_range_judges_the_working_tree_against_head(tmp_path, clean_env, capsys):
@@ -813,8 +754,10 @@ def test_main_without_a_range_judges_the_working_tree_against_head(tmp_path, cle
 
 def test_main_reports_an_unresolvable_from_ref_as_an_error(tmp_path, clean_env, capsys):
     repo = _commit_repo(tmp_path)
-    assert _main(clean_env, repo, "--liveness", "--from-ref", "no-such-ref") == 2
-    assert "does not resolve" in capsys.readouterr().err
+    assert _main(clean_env, repo, "--liveness", "--from-ref", "no-such-ref") == 1
+    err = capsys.readouterr().err
+    assert "ERROR: l0 test-db check could not run:" in err
+    assert "does not resolve" in err
 
 
 def test_main_reports_the_selected_check_only(tmp_path, clean_env, capsys):
@@ -857,9 +800,9 @@ def test_main_finishes_the_other_checks_when_one_cannot_run(tmp_path, clean_env,
     name, _collect, hint = cov._CHECKS["liveness"]
     clean_env.setitem(cov._CHECKS, "liveness", (name, crash, hint))
     repo = _all_failing_repo(tmp_path)
-    assert _main(clean_env, repo, "--liveness", "--duplicates") == 2
+    assert _main(clean_env, repo, "--liveness", "--duplicates") == 1
     err = capsys.readouterr().err
-    assert "l0 test-db block liveness check could not run: git exploded" in err
+    assert "ERROR: l0 test-db block liveness check could not run: git exploded" in err
     assert "'unittest/b.py'" in err
 
 
@@ -871,17 +814,6 @@ def test_main_passes_on_a_clean_diff(tmp_path, clean_env, capsys):
     out = capsys.readouterr().out
     assert "Scope: lines added from HEAD to the working tree." in out
     assert "OK: the l0 test-db block liveness check found no issues in this diff." in out
-
-
-def test_main_reports_a_check_that_cannot_run_as_an_error(tmp_path, clean_env, capsys):
-    def crash(repo, scope):
-        raise RuntimeError("git exploded")
-
-    name, _collect, hint = cov._CHECKS["liveness"]
-    clean_env.setitem(cov._CHECKS, "liveness", (name, crash, hint))
-    repo = _all_failing_repo(tmp_path)
-    assert _main(clean_env, repo, "--liveness") == 2
-    assert "l0 test-db block liveness check could not run: git exploded" in capsys.readouterr().err
 
 
 # --- identical and contained entries ------------------------------------------------

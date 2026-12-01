@@ -24,7 +24,7 @@ Usage:
 
     Run each check by hand against the working tree (diffed against HEAD by default):
     python $LLM_ROOT/scripts/check_l0_test_db.py --duplicates
-    python $LLM_ROOT/scripts/check_l0_test_db.py --base origin/main
+    python $LLM_ROOT/scripts/check_l0_test_db.py --from-ref origin/main
 
     Through pre-commit, the hook id is validate-l0-test-db, which runs both:
     pre-commit run validate-l0-test-db
@@ -41,10 +41,13 @@ Options:
                    that run for the same mako aside from pre-merge vs post-merge, and for
                    an entry that another entry already covers, such as ``X[a]`` beside ``X``.
                    The two combine, so one run can do either or both.
---base REV:        Git revision to diff against (also --from-ref). Default:
-                   $PRE_COMMIT_FROM_REF when set, otherwise HEAD.
---to-ref REV:      End of the range. It must be the checked-out commit, because the checks
-                   read the working tree. Default: $PRE_COMMIT_TO_REF.
+--from-ref REV:    Start of the diff. Lines added after this revision are judged.
+                   Default: $PRE_COMMIT_FROM_REF when set, otherwise HEAD.
+                   The revision must resolve to a commit in this checkout.
+--to-ref REV:      End of the diff. Default: $PRE_COMMIT_TO_REF when set, otherwise
+                   the working tree. When set, it must resolve to a commit, and the
+                   test-db and jenkins/L0_Test.groovy are read at that commit.
+                   When omitted, they are read from the working tree.
 
 
 The two checks, which the ``validate-l0-test-db`` hook runs together:
@@ -868,14 +871,19 @@ def main(argv: list[str] | None = None) -> int:
         dest="base",
         default=None,
         help=(
-            "Git revision to diff against. Default: $PRE_COMMIT_FROM_REF when set, otherwise HEAD."
+            "Start of the diff. Lines added after this revision are judged. "
+            "Default: $PRE_COMMIT_FROM_REF when set, otherwise HEAD. "
+            "Must resolve to a commit in this checkout."
         ),
     )
     parser.add_argument(
         "--to-ref",
         default=None,
         help=(
-            "End of the range, which must be the checked-out commit. Default: $PRE_COMMIT_TO_REF."
+            "End of the diff. Default: $PRE_COMMIT_TO_REF when set, otherwise the "
+            "working tree. When set, must resolve to a commit; the test-db and "
+            "jenkins/L0_Test.groovy are read there. When omitted, they are read "
+            "from the working tree."
         ),
     )
     parser.add_argument(
@@ -914,10 +922,10 @@ def main(argv: list[str] | None = None) -> int:
             args.to_ref or os.environ.get("PRE_COMMIT_TO_REF"),
         )
     except (OSError, RuntimeError) as exc:
-        print(f"l0 test-db check could not run: {exc}", file=sys.stderr)
-        return 2
+        print(f"ERROR: l0 test-db check could not run: {exc}", file=sys.stderr)
+        return 1
 
-    # Exit codes 0 (pass); 1 (fail); 2 (a check could not run).
+    # Exit codes 0 (pass); 1 (fail, including a check that could not run).
     exit_code = 0
     for mode in modes:
         exit_code = max(exit_code, _run_check(repo, scope, mode))
@@ -925,7 +933,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_check(repo: Path, scope: Scope, mode: str) -> int:
-    """Run one check over ``scope`` and return 0, 1 (issues) or 2 (could not run)."""
+    """Run one check over ``scope`` and return 0, or 1 for issues or a check that could not run."""
     name, collect, hint = _CHECKS[mode]
     print(f"-----------Starting {name}...-----------", flush=True)
     end = scope.to_ref[:12] if scope.to_ref else "the working tree"
@@ -933,8 +941,8 @@ def _run_check(repo: Path, scope: Scope, mode: str) -> int:
     try:
         issues = collect(repo, scope)
     except (OSError, RuntimeError, yaml.YAMLError) as exc:
-        print(f"{name} could not run: {exc}", file=sys.stderr)
-        return 2
+        print(f"ERROR: {name} could not run: {exc}", file=sys.stderr)
+        return 1
     if not issues:
         print(f"OK: the {name} found no issues in this diff.")
         return 0
