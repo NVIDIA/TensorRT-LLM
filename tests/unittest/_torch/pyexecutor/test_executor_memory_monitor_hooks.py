@@ -688,18 +688,27 @@ def test_only_the_first_executor_in_a_process_is_monitored(creator, monkeypatch)
 )
 def test_startup_explains_the_oom_errors_the_monitor_reports(error, explained):
     """Startup's explanation and the monitor classify errors the same way."""
+    from tensorrt_llm._torch.memory.monitor.startup import StageSample
     from tensorrt_llm._torch.pyexecutor.py_executor_creator import _ExecutorMemoryMonitor
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
     monitor = object.__new__(_ExecutorMemoryMonitor)
     monitor._total_gpu_memory_bytes = 80 << 30
-    monitor._samples = []
+    monitor._samples = [
+        StageSample(
+            ExecutorMemoryType.MODEL_ENGINE_MAIN.value, "Model", 80 << 30, 68 << 30, 8 << 30
+        ),
+        StageSample(ExecutorMemoryType.SAMPLER.value, "Sampler", 68 << 30, 70 << 30, None),
+    ]
 
-    message = monitor._maybe_explain_if_oom(
-        error, current_stage=ExecutorMemoryType.KV_CACHE, free_gpu_memory_bytes_pre=1 << 30
-    )
+    failed = StageSample(ExecutorMemoryType.KV_CACHE.value, "KV cache", 1 << 30, None)
+    message = monitor._maybe_explain_if_oom(error, failed)
 
     if explained is None:
         assert message is None
     else:
         assert explained in message
+        if explained == "GPU memory":
+            assert "+8.00 GiB  Model (this process)" in message
+            assert "-2.00 GiB  Sampler (device-wide)" in message
+            assert "Process memory change by exception handling: unavailable" in message

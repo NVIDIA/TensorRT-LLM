@@ -1425,7 +1425,7 @@ def test_baseline_is_taken_when_startup_completes(monkeypatch):
         # A half-built executor is not a state to measure growth from.
         with pytest.raises(RuntimeError):
             with tagging.startup_window():
-                startup.record_failed_stage("kv_cache", 123456789)
+                startup.record_stage("kv_cache", 123456789, None)
                 raise RuntimeError("load failed")
         failed = texts.pop()["failed_stage"]
         assert (failed["stage"], failed["free_before"], failed["free_after"]) == (
