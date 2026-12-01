@@ -13910,9 +13910,10 @@ class PyExecutor:
 
         if self.enable_attention_dp and self.dist.world_size != 1:
             if not self.gather_all_responses:
-                if (self.peer_response_packer and self.dist.rank != 0
-                        and responses):
-                    responses = self.peer_response_packer(responses)
+                # vars(): worker_main sets the hook on the instance, which a Mock stand-in is not.
+                packer = vars(self).get("peer_response_packer")
+                if packer and self.dist.rank != 0 and responses:
+                    responses = packer(responses)
                 responses_list = self.dist.tp_gather(responses)
             else:
                 responses_list = self.dist.allgather(responses)

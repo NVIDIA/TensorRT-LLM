@@ -678,7 +678,7 @@ class DecoderRunner(ScheduledModelRunner):
             and self._mapping.tp_size > 1
             else None,
             input_buffers,
-            capture_on_current_stream=validate_parent_graph is not None,
+            **({} if validate_parent_graph is None else {"capture_on_current_stream": True}),
         )
 
     def _all_ranks_replay(self, replayable: bool) -> bool:
