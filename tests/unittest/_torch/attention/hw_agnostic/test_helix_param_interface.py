@@ -25,6 +25,8 @@ import pytest
 
 from tensorrt_llm._torch.attention.backends import VanillaAttentionMetadata
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _make_metadata() -> VanillaAttentionMetadata:
     """Minimal metadata using the base-class update_helix_param hook."""
