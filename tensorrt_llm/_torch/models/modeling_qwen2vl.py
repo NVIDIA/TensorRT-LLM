@@ -1573,6 +1573,11 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if next(runs, None) is not None:
             raise ValueError("Prompt tokenized to fewer image / video pads "
                              "than the attached embeddings")
+        # MRoPE reads the token after every vision start.
+        if prompt_token_ids[-1:] == [self.config.vision_start_token_id]:
+            raise ValueError(
+                "Prompt ends with <|vision_start|>; each vision start needs a "
+                "following image or video placeholder")
 
         rows = [item.num_rows for item in ordered_items]
 

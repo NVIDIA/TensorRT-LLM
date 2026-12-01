@@ -362,15 +362,18 @@ def test_mrope_decode_cap_counts_forwarded_positions() -> None:
         _admitted(past, 100, 1, max_positions=32768)
 
 
-def test_qwen2_5_video_without_max_tokens_is_capped_not_rejected() -> None:
+def test_qwen2_5_video_with_the_worker_default_limit_is_capped_not_rejected() -> None:
     processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    # trtllm-serve leaves max_tokens unset; the worker then fills max_seq_len - prompt_len.
     tokens, extra = processor.attach_multimodal_embeddings(
         {"prompt": "<|vision_start|><|video_pad|><|vision_end|>"},
         {"video": [_video(8, 2, 2, second_per_grid_ts=9141.0)]},
         SamplingParams(max_tokens=None),
     )
-    request = _admitted(extra["multimodal_data"]["mrope_config"], len(tokens), 4096 - len(tokens))
+    # With max_tokens unset, the worker's _deduce_max_tokens admits max_seq_len - prompt_len.
+    max_seq_len = 4096
+    request = _admitted(
+        extra["multimodal_data"]["mrope_config"], len(tokens), max_seq_len - len(tokens)
+    )
     assert request.max_new_tokens == request.py_max_new_tokens == 24
 
 
@@ -385,6 +388,15 @@ def test_qwen2_5_bare_video_placeholder_is_rejected() -> None:
     processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
     with pytest.raises(ValueError, match="framed"):
         _attach(processor, "<|video_pad|>", {"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]})
+
+
+def test_trailing_vision_start_is_rejected() -> None:
+    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    video = {"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]}
+    _attach(processor, prompt, video)
+    with pytest.raises(ValueError, match="ends with <\\|vision_start\\|>"):
+        _attach(processor, prompt + "<|vision_start|>", video)
 
 
 @pytest.mark.parametrize(
@@ -507,7 +519,10 @@ def test_float64_and_integer_timestamp_tensors_are_accepted() -> None:
     processor = _make_processor(Qwen3VLInputProcessorBase)
     for timestamps in (torch.tensor([0.25, 1.25], dtype=torch.float64), torch.tensor([0, 1])):
         tokens, _ = _attach_framed_video(processor, _video(2, 4, 2, timestamps=timestamps))
-        assert tokens[0] == _FakeTokenizer.piece_id(f"<{float(timestamps[0]):.1f} seconds>")
+        listed, _ = _attach_framed_video(processor, _video(2, 4, 2, timestamps=timestamps.tolist()))
+        assert tokens == listed
+        second = _FakeTokenizer.piece_id(f"<{float(timestamps[1]):.1f} seconds>")
+        assert tokens[0] != second and tokens.count(second) == 1
 
 
 def test_rows_past_the_processor_rotary_table_pass_preprocessing() -> None:
