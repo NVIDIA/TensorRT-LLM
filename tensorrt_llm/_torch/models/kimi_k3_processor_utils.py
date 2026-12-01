@@ -216,13 +216,21 @@ class KimiK3TokenIdExpansionMixin:
         """Process pre-tokenized prompts with ``<|media_pad|>`` or ``<|kimi_image_placeholder|>`` markers."""
         prompt_token_ids = list(inputs["prompt_token_ids"])
         mm_data = inputs.get("multi_modal_data", {}) or {}
-        unsupported = sorted(m for m, v in mm_data.items() if m != "image" and v)
+        unsupported = sorted(
+            m
+            for m, v in mm_data.items()
+            if m != "image" and v is not None and (not isinstance(v, (list, tuple, dict, set)) or v)
+        )
         if unsupported:
             raise ValueError(f"{self._kimi_model_name} takes image inputs only, got {unsupported}")
         pad_id = self._media_placeholder_token_id
-        images = mm_data.get("image") or []
-        if not isinstance(images, (list, tuple)):
-            images = [images]
+        raw_images = mm_data.get("image")
+        if raw_images is None:
+            images: List[Any] = []
+        elif isinstance(raw_images, (list, tuple)):
+            images = list(raw_images)
+        else:
+            images = [raw_images]
         if not images:
             if sampling_params is not None and sampling_params.truncate_prompt_tokens is not None:
                 prompt_token_ids = prompt_token_ids[-sampling_params.truncate_prompt_tokens :]

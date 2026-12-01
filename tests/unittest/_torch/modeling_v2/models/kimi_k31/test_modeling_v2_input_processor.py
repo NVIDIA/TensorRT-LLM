@@ -388,11 +388,20 @@ def test_tokenized_media_pad_fallback_and_error_paths():
         {"prompt_token_ids": plain, "multi_modal_data": {"image": []}},
         SimpleNamespace(truncate_prompt_tokens=4),
     ) == (plain[-4:], {})
+    bare_tensor = torch.zeros((3, 28, 28), dtype=torch.uint8)
+    bare_ids, _ = proc(
+        {
+            "prompt_token_ids": tok.encode("<|media_pad|>Hi", True),
+            "multi_modal_data": {"image": bare_tensor},
+        },
+        None,
+    )
+    assert bare_ids.count(163605) == 1
     for bad_prompt, mm, match in [
         ("<|media_pad|> one", {"image": imgs}, "placeholder"),
         ("<|media_pad|> <|kimi_image_placeholder|>", {"image": imgs}, "placeholder"),
         ("<|media_pad|>", {"image": []}, "requires a corresponding image"),
-        ("<|media_pad|>", {"video": [imgs[0]]}, "image inputs only"),
+        ("<|media_pad|>", {"video": bare_tensor}, "image inputs only"),
     ]:
         with pytest.raises(ValueError, match=match):
             proc({"prompt_token_ids": tok.encode(bad_prompt, True), "multi_modal_data": mm}, None)
