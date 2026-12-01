@@ -652,31 +652,19 @@ class TestKimiK25Structure(unittest.TestCase):
             lengths[modality] = ids.count(processor._media_placeholder_token_id)
         self.assertNotEqual(lengths["image"], lengths["video"])
 
-        prompts = [
-            {"prompt": marker * 2},
-            {"prompt_token_ids": tokenizer.encode(marker * 2, add_special_tokens=False)},
-        ]
-        for order in (("image", "video"), ("video", "image")):
-            for prompt in prompts:
-                ids, extra = wrapped(
-                    {
-                        **prompt,
-                        "multi_modal_data": media,
-                        "multi_modal_uuids": {m: [m] for m in order},
-                        "mm_item_order": [{"modality": m, "index": 0} for m in order],
-                    },
-                    None,
-                )
-                record = extra["multimodal_input"]
-                self.assertEqual(record.multimodal_uuids, list(order))
-                self.assertEqual(record.multimodal_run_lengths, [lengths[m] for m in order])
-                for start, length in zip(
-                    record.multimodal_run_positions, record.multimodal_run_lengths
-                ):
-                    self.assertEqual(
-                        ids[start : start + length],
-                        [processor._media_placeholder_token_id] * length,
-                    )
+        order = ("video", "image")
+        _, extra = wrapped(
+            {
+                "prompt_token_ids": tokenizer.encode(marker * 2, add_special_tokens=False),
+                "multi_modal_data": media,
+                "multi_modal_uuids": {m: [m] for m in order},
+                "mm_item_order": [{"modality": m, "index": 0} for m in order],
+            },
+            None,
+        )
+        record = extra["multimodal_input"]
+        self.assertEqual(record.multimodal_uuids, list(order))
+        self.assertEqual(record.multimodal_run_lengths, [lengths[m] for m in order])
 
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"

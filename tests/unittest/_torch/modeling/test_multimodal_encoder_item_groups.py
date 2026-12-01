@@ -662,13 +662,6 @@ def _attach_cache_metadata(request, item_lengths):
     )
 
 
-def test_encoder_cache_skips_legacy_hash_with_separate_settings():
-    keys = _GroupedEncoderModel.build_encoder_cache_item_keys(
-        [[1] * 8], [("image", 0)], [3], kwargs_hash="legacy-settings"
-    )
-    assert keys is None
-
-
 @pytest.mark.parametrize("reversed_order", [False, True])
 def test_partial_cache_uses_prompt_refs_and_lengths(reversed_order):
     model = _GroupedEncoderModel()

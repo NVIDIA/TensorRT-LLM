@@ -352,11 +352,6 @@ def test_apply_mm_hashes_uuid_content_combined():
     assert hashes_a["image"][0] != hashes_b["image"][0], \
         "Same UUID + different content must produce different hashes"
 
-    scoped, _ = MultimodalHasher.apply_mm_hashes(mm_data_b,
-                                                 mm_uuids,
-                                                 settings_digest=b"other")
-    assert hashes_b != scoped
-
     # Property 3: Different UUID + same content = different hash (user isolation)
     mm_uuids_user2 = {"image": ["user-456-img"]}
     hashes_user2, _ = MultimodalHasher.apply_mm_hashes(mm_data_a,

@@ -176,11 +176,10 @@ encoder costs or inferring item axes from matching tensor sizes.
 | Item scheduling | Exact positive `encoder_token_lengths`, output lengths, and an item-selection implementation. |
 | Persistent item caching | Output lengths and stable content/processor hashes. Partial hits also require correct item selection. |
 
-Startup profiling accepts a maximum-size raw prompt from `get_dummy_mm_data`.
-The common processor resolves its spans, and `encoder_token_lengths` specifies
-the physical encoder cost. A processor with a fast `get_mm_max_tokens_per_item`
-override can supply processed dummy data directly. Grouped encoders include
-item references and exact embedding lengths in the dummy's item metadata.
+Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
+processor wrapper. For grouped encoders, its returned data must include the
+common `MultimodalItemMetadata` record with item references and exact output
+lengths.
 
 For example, a processor for a full-request audio encoder can return:
 

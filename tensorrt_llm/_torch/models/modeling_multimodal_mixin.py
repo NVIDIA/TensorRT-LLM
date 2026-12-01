@@ -2204,7 +2204,6 @@ class MultimodalModelMixin:
             mm_input.multimodal_hashes,
             item_metadata.item_refs,
             item_metadata.output_embedding_lengths,
-            kwargs_hash=None,
         )
 
     @classmethod
@@ -2213,15 +2212,14 @@ class MultimodalModelMixin:
         multimodal_hashes: Optional[Sequence[Sequence[int]]],
         item_refs: Sequence[tuple[str, int]],
         embedding_lengths: Sequence[int],
-        kwargs_hash: Optional[str],
     ) -> Optional[list[Hashable]]:
         """Build per-item cache keys from request-level item metadata.
 
         The modality comes from each item's `item_refs` entry, so mixed-modality requests are
         keyable per item. Returns `None` when the request cannot participate in the cache (missing
-        hashes, legacy unscoped hashes with separate settings, or inconsistent item counts).
+        hashes or inconsistent item counts).
         """
-        if multimodal_hashes is None or kwargs_hash is not None:
+        if multimodal_hashes is None:
             return None
         if not (len(multimodal_hashes) == len(item_refs) == len(embedding_lengths)):
             # Malformed metadata rather than a normal miss: the request loses

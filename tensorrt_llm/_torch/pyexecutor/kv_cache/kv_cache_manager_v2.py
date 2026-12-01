@@ -147,7 +147,6 @@ from ..kv_cache_stats import (
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
-    _has_media,
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
@@ -1553,12 +1552,6 @@ def _resolve_multimodal_run_metadata(req: LlmRequest) -> _MmRunMetadata:
     run_positions = req.multimodal_run_positions
     # Shape [num_runs]; token count for each flat run.
     run_lengths = req.multimodal_run_lengths
-
-    if all(field is None for field in (item_run_cu_offsets, run_positions, run_lengths)):
-        # Older native callers describe each contiguous item by a start and length.
-        run_positions = req.multimodal_positions
-        run_lengths = req.multimodal_lengths
-        item_run_cu_offsets = range(len(run_positions) + 1)
 
     if item_run_cu_offsets is None or run_positions is None or run_lengths is None:
         raise ValueError(
@@ -7140,8 +7133,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """Radix-tree evidence for one context prefix. Raw prompt, so block hashes
         stay comparable with KV cache events, the cache-aware router and disagg peers.
         """
-        if getattr(req, "py_unkeyed_generation", False) is True:
-            return []
         all_tokens = self._reuse_token_source(req)
         # The target must recompute the last prompt token, but a one-model draft
         # also reads D prompt tokens ahead. Include those tokens as match evidence;
@@ -7432,7 +7423,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
 
-            if not self.enable_block_reuse or getattr(req, "py_unkeyed_generation", False) is True:
+            if not self.enable_block_reuse:
                 kv_cache.stop_committing()
             else:
                 self._record_branch_snapshot_point(req, kv_cache, num_lookup_tokens)
@@ -8553,10 +8544,6 @@ class KVCacheManagerV2(BaseResourceManager):
             or req.multimodal_positions is None
             or req.multimodal_lengths is None
         ):
-            if _has_media(req):
-                raise ValueError(
-                    "KV block reuse requires a digest and token runs for each multimodal item"
-                )
             return tokens[chunk_start:chunk_end] if is_sliced else tokens
 
         # Reached only with block reuse on, since every caller gates on it, and
@@ -9789,7 +9776,6 @@ class KVCacheManagerV2(BaseResourceManager):
         should_block_reuse = (
             self.enable_block_reuse
             and self._can_publish_block_reuse
-            and getattr(request, "py_unkeyed_generation", False) is not True
             and not request.is_dummy_request
         )
         if not should_block_reuse:
@@ -9829,7 +9815,6 @@ class KVCacheManagerV2(BaseResourceManager):
             and not self.is_draft
             # Committed blocks keep only beam 0, but beams diverge in decode.
             and self.max_beam_width == 1
-            and getattr(request, "py_unkeyed_generation", False) is not True
             and not request.is_dummy_request
             and not request.is_context_only_request
         )

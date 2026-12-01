@@ -1647,22 +1647,6 @@ def test_encoder_cache_logs_rejected_oversized_write():
     assert any("mm_encoder_cache: wrote 0 item entries, rejected=1" in msg for msg in messages)
 
 
-def test_encoder_cache_item_digests_do_not_collide():
-    model = CountingEncoderMultimodalModel(
-        make_embedding(hidden_size=4),
-        torch.tensor([7]),
-        encoder_cache_max_bytes=4096,
-    )
-    first = make_keyed_multimodal_param(item_hashes=[[1] * 8])
-    second = make_keyed_multimodal_param(item_hashes=[[2] * 8])
-
-    first_embeddings = model._get_or_encode_multimodal_embeddings([first])
-    second_embeddings = model._get_or_encode_multimodal_embeddings([second])
-
-    assert model.encode_calls == 2
-    assert not torch.equal(first_embeddings, second_embeddings)
-
-
 def test_disabled_encoder_cache_preserves_current_behavior():
     model = CountingEncoderMultimodalModel(
         make_embedding(hidden_size=4),

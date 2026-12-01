@@ -34,6 +34,7 @@ from typing import (
     Type,
     TypeVar,
     Union,
+    cast,
 )
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -1872,6 +1873,7 @@ class _InputImageMediaIO(_InputMediaIO):
 
 
 class _InputVideoMediaIO(_InputMediaIO):
+    decoder: VideoMediaIO
     _decoder_type = VideoMediaIO
     _modality = VideoMediaIO._modality
     _data_uri_mime_prefix = VideoMediaIO._data_uri_mime_prefix
@@ -1879,9 +1881,7 @@ class _InputVideoMediaIO(_InputMediaIO):
 
     def load_bytes(self, data: bytes) -> _DecodedMedia:
         video = self.decoder.load_bytes(data)
-        if not isinstance(video, VideoData) or video.raw_bytes_hash is None:
-            raise ValueError("Video decoder did not return a source digest")
-        return _DecodedMedia(video, bytes.fromhex(video.raw_bytes_hash), ())
+        return _DecodedMedia(video, bytes.fromhex(cast(str, video.raw_bytes_hash)), ())
 
     def load_file(self, url: str) -> _DecodedMedia:
         return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))

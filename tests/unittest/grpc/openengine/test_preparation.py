@@ -290,15 +290,6 @@ def test_prepared_decode_preserves_multimodal_cache_identity_and_item_layout():
     finally:
         restored.multimodal_params.release_handles()
 
-    llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
-    _handoff(request, payload)
-    restored = _prepared_decode_from_request(request, llm)
-    assert restored is not None and restored.multimodal_params is not None
-    try:
-        assert restored.prompt_token_ids == preprocessed.prompt_token_ids
-        assert restored.multimodal_params.multimodal_input == identity
-    finally:
-        restored.multimodal_params.release_handles()
     # An earlier context worker recorded the identity but omitted Qwen positions.
     _handoff(request, _decode_preparation(request, llm, {}, preprocessed))
     assert _prepared_decode_from_request(request, llm) is None

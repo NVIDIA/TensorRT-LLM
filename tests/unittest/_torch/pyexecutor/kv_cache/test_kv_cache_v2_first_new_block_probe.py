@@ -232,6 +232,9 @@ class TestTokenParity:
             req.multimodal_uuids = [uuid]
         req.multimodal_positions = [3]
         req.multimodal_lengths = [2]
+        req.multimodal_item_run_cu_offsets = [0, 1]
+        req.multimodal_run_positions = [3]
+        req.multimodal_run_lengths = [2]
         probed, _ = probed_tokens_and_scope(mgr, req)
         prepared, _ = prepared_tokens_and_scope(mgr, req)
         assert probed == prepared

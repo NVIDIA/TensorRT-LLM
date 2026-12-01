@@ -19,8 +19,7 @@ from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.inputs.multimodal import (_MM_METADATA_ONLY_KEYS,
                                             MultimodalEncoderRequestState,
                                             MultimodalInput, MultimodalParams,
-                                            get_multimodal_item_metadata,
-                                            validate_mm_inputs)
+                                            get_multimodal_item_metadata)
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode
@@ -1982,15 +1981,9 @@ def _has_media(req: LlmRequest) -> bool:
         if data.get("multimodal_embedding_metadata") or (
                 cumsum is not None and torch.as_tensor(cumsum).any()):
             return True
-        audio = data.get("audio")
-        if isinstance(audio,
-                      dict) and audio.get("encoder_input_features") is not None:
-            # Whisper's input belongs to the encoder, outside decoder KV reuse.
-            data = {k: v for k, v in data.items() if k != "audio"}
-        else:
-            metadata = get_multimodal_item_metadata(data)
-            if metadata is not None and metadata.item_refs:
-                return True
+        metadata = get_multimodal_item_metadata(data)
+        if metadata is not None and metadata.item_refs:
+            return True
         if any(
                 _has_media_payload(value) for key, value in data.items()
                 if key not in _MM_METADATA_ONLY_KEYS):
@@ -2028,7 +2021,6 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
                                     mm_item_run_cu_offsets=offsets,
                                     mm_run_positions=starts,
                                     mm_run_lengths=sizes)
-    validate_mm_inputs(req.get_tokens_view(0), hashes, positions, lengths)
     if (positions != [starts[i] for i in offsets[:-1]]
             or any(start + size > following
                    for start, size, following in zip(starts, sizes, starts[1:]))
@@ -2036,17 +2028,6 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
         raise ValueError(
             "Multimodal token runs must follow prompt order within the prompt")
 
-    data = req.py_multimodal_data or {}
-    embedding_metadata = data.get("multimodal_embedding_metadata")
-    if embedding_metadata and len(embedding_metadata) != len(hashes):
-        raise ValueError(
-            "Multimodal embedding metadata must match the number of digests")
-    metadata = get_multimodal_item_metadata(data)
-    if metadata is not None:
-        metadata.validate()
-        if len(metadata.item_refs) != len(hashes):
-            raise ValueError(
-                "Multimodal item count does not match the number of digests")
     params = req.py_disaggregated_params
     if params is not None:
         if any(supplied is not None and supplied != bound
@@ -2055,36 +2036,15 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
                                        (params.multimodal_lengths, lengths))):
             raise ValueError(
                 "Multimodal handoff differs from the bound identity")
-        handles = params.multimodal_embedding_handles
-        if handles is not None and len(handles) != len(hashes):
-            raise ValueError(
-                "Multimodal embedding handles must match the number of digests")
 
-    # Framing offsets index all owned tokens, including the framing tokens.
-    specials = data.get("special_token_offsets")
-    if specials is None:
-        specials = []
-    if len(specials) and (specials[0] < 0 or specials[-1] >= sum(lengths)
-                          or any(a >= b
-                                 for a, b in zip(specials, specials[1:]))):
-        raise ValueError(
-            "Multimodal framing offsets must identify distinct tokens in prompt order"
-        )
-    if metadata is not None and metadata.output_embedding_lengths is not None:
-        item_ends = np.cumsum(lengths)
-        embedding_ends = item_ends - np.searchsorted(specials, item_ends)
-        if not np.array_equal(embedding_ends,
-                              np.cumsum(metadata.output_embedding_lengths)):
-            raise ValueError(
-                "Multimodal token ownership differs from the item embedding counts"
-            )
-
+    data = req.py_multimodal_data or {}
     cumsum = data.get("multimodal_embed_mask_cumsum")
     if cumsum is not None:
         slots = np.zeros(prompt_len, dtype=bool)
         for start, size in zip(starts, sizes):
             slots[start:start + size] = True
-        if len(specials):
+        specials = data.get("special_token_offsets")
+        if specials is not None and len(specials):
             slots[np.flatnonzero(slots)[specials]] = False
         if not np.array_equal(cumsum, slots.cumsum()):
             raise ValueError(

@@ -1229,19 +1229,21 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 ordered.append((modality, counts[modality]))
                 counts[modality] += 1
             refs = tuple(ordered)
-        if not refs:
-            refs = tuple(item_media)
-        if len(refs) != len(item_media) or set(refs) != set(item_media):
-            raise ValueError("Kimi media order does not cover every item exactly once")
+        refs = refs or tuple(item_media)
+        expected_markers = [
+            video_marker if typed and modality == "video" else image_marker for modality, _ in refs
+        ]
+        if (
+            len(refs) != len(item_media)
+            or set(refs) != item_media.keys()
+            or (videos and markers != expected_markers)
+        ):
+            raise ValueError("Kimi media order and placeholders must match the supplied items")
         if videos:
-            if len(markers) != len(refs):
-                raise ValueError("Kimi media placeholders do not match the supplied items")
-            replacements = []
-            for marker, (modality, index) in zip(markers, refs):
-                if typed and (marker == video_marker) != (modality == "video"):
-                    raise ValueError("Kimi media order conflicts with the prompt markers")
-                replacements.append(video_prompt_parts[index] if modality == "video" else marker)
-            pending = iter(replacements)
+            pending = (
+                video_prompt_parts[index] if modality == "video" else image_marker
+                for modality, index in refs
+            )
             text_prompt = pattern.sub(lambda _: next(pending), text_prompt)
         medias = [part for ref in refs for part in item_media[ref]]
 
@@ -1311,8 +1313,6 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     media_idx += 1
                 else:
                     new_ids.append(tok)
-            if media_idx != len(tokens_per_media):
-                raise ValueError("Kimi prompt does not contain a placeholder for every media chunk")
             input_ids = torch.tensor(new_ids, dtype=torch.int32)
 
             if manifest or typed or not (images and videos):
