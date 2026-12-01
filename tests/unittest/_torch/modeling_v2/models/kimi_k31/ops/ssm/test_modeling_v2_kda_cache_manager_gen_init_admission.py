@@ -11,6 +11,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_cache_manager i
     K31GenInitDecodeHeadroom,
     K31HybridCacheManager,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2LifeCycleDesc
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 
 pytestmark = pytest.mark.cpu_only
@@ -69,11 +70,11 @@ def test_the_manager_counts_full_attention_growth_per_pool_group():
     manager = object.__new__(K31HybridCacheManager)
     manager.max_seq_len = 4096
     manager._stats_life_cycle_metadata = lambda: {
-        0: (0, 4096, "attention"),
-        1: (0, 4096, "attention"),
-        2: (1, 4096, "attention"),
-        3: (1, 128, "attention"),
-        4: (2, None, "ssm"),
+        0: KVCacheV2LifeCycleDesc(0, 0, 4096, "attention"),
+        1: KVCacheV2LifeCycleDesc(1, 0, 4096, "attention"),
+        2: KVCacheV2LifeCycleDesc(2, 1, 4096, "attention"),
+        3: KVCacheV2LifeCycleDesc(3, 1, 128, "attention"),
+        4: KVCacheV2LifeCycleDesc(4, 2, None, "ssm"),
     }
     manager._get_storage_statistics = lambda level: [
         SimpleNamespace(available=n) for n in (7, 8, 9)

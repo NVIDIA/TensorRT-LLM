@@ -204,10 +204,15 @@ The MLA layers hold their region buffers on empty attention layer configs. Kimi 
 its FP4 layout as a region provider between recurrent and replay state when those are present.
 The standalone `Fp4MlaKVCacheManagerV2` places its private HP ring on virtual layers.
 
-Kimi reads configured pool weights in model-layer order, followed by the HP ring and replay.
-It maps them to native lifecycle ids after region layout. When the drafter’s share is omitted,
-its page capacity follows the scarcer of the two full-history latent pools. The windowed HP
-ring keeps its configured share.
+Kimi reads hot and explicit remote weights in first-local-layer order, followed by the HP ring
+and replay. It maps both lists to native lifecycle IDs after laying out the regions.
+When the rank has a separate drafter group, the hot list may omit its weight for token parity
+with the scarcest full-history target. With independent draft records, a hot list one entry
+short combines the recurrent and replay budgets. If both omissions apply, a list two entries
+short also infers the drafter. The GPU replay pool keeps its fixed slot count. A combined
+remote weight is divided in proportion to the two payloads' bytes per slot. Explicit remote
+weights include each distinct drafter group. Startup logging identifies the applied weights
+by native ID and region or layer-group description.
 
 The layout finds each group with `get_buffer_group_id(layer, role)`. A disaggregation transfer ID
 follows the buffer's role: latent planes map to `2 * L` and the HP ring to `2 * L + 1`, where `L` is
