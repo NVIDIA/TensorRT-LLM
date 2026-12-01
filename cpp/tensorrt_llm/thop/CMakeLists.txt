@@ -177,6 +177,8 @@ add_th_common_family(
 # target carries the compile definitions those headers need to match the
 # library's struct layouts.
 target_link_libraries(th_common_visual_gen PRIVATE trtllm_gen_fmha_interface)
+# VisualGen Modeling V2 catalog and FLUX.3 family bindings.
+add_subdirectory(visualGen)
 
 add_th_common_family(
   th_common_decoding

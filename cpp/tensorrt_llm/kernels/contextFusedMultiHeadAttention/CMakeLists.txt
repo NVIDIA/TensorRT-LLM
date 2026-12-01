@@ -66,6 +66,7 @@ tllm_add_cubin_archive_sources(
   ARCHS 80 86 89 90 100 120
   IMPLICIT_FAMILY)
 
+set_property(GLOBAL PROPERTY TLLM_VG_FP8_FMHA_SM120 FALSE)
 foreach(arch IN ITEMS 80 86 89 90 100 120)
   set(ARCH_ENABLED FALSE)
   set(TARGET_ARCH "")
@@ -88,13 +89,22 @@ foreach(arch IN ITEMS 80 86 89 90 100 120)
   file(GLOB arch_files "${TRTLLM_FMHA_GEN_DIR}/fmha_v2_cu/*_sm${arch}.cu")
   # Compile the hand-written skip_softmax warp-specialized FMHA into the sm_120
   # family target. It uses sm_120-only TMA + sync-MMA, so it must never be
-  # compiled for other architectures.
+  # compiled for other architectures. The VisualGen catalog FP8 attention
+  # launcher (kernels/visualGen/catalog/fmha) is built with them, with
+  # --use_fast_math: its softmax is the fast-math build's arithmetic
+  # (ex2.approx.ftz, approximate reciprocal). Its torch binding (thop/visualGen)
+  # links the launcher only when this global property is set.
   if(${arch} EQUAL 120)
+    set(VG_FP8_FMHA_SRC
+        "${CMAKE_CURRENT_SOURCE_DIR}/../visualGen/catalog/fmha/fp8FmhaSm120.cu")
     list(
       APPEND
       arch_files
       "${CMAKE_CURRENT_SOURCE_DIR}/skip_softmax_sm120/fused_multihead_flash_attention_ws_sm120.cu"
-    )
+      "${VG_FP8_FMHA_SRC}")
+    set_source_files_properties("${VG_FP8_FMHA_SRC}"
+                                PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    set_property(GLOBAL PROPERTY TLLM_VG_FP8_FMHA_SM120 TRUE)
   endif()
   if(arch_files)
     set(TARGET_NAME _context_attention_kernels_${arch})
