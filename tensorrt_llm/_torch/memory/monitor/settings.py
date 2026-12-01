@@ -132,7 +132,6 @@ _FIELDS: dict[str, str] = {
     ENV_VAR: "mode",
     RANK_ENV_VAR: "ranks",
     STACKS_ENV_VAR: "record_stacks",
-    OOM_SNAPSHOT_VAR: "oom_snapshot",
     PERIODIC_INTERVAL_VAR: "periodic_report_interval_s",
     OOM_INTERVAL_VAR: "oom_report_interval_s",
     DIR_VAR: "report_dir",
@@ -156,7 +155,6 @@ def _settings_of(config: MemoryMonitorConfig | None) -> dict[str, str]:
         return {}
     values = {
         ENV_VAR: str(config.mode),
-        OOM_SNAPSHOT_VAR: "1" if config.oom_snapshot else "0",
         STACKS_ENV_VAR: "1" if config.record_stacks else "0",
         OOM_INTERVAL_VAR: repr(float(config.oom_report_interval_s)),
     }
@@ -459,8 +457,8 @@ def oom_reports_enabled(rank: int | None = None) -> bool:
 
 
 def oom_snapshot_enabled() -> bool:
-    raw = setting(OOM_SNAPSHOT_VAR)
-    if raw is None or not raw.strip():
+    raw = _environment(OOM_SNAPSHOT_VAR)
+    if raw is None:
         return True
     value = _environment_value(OOM_SNAPSHOT_VAR, raw, None)
     return value is not False

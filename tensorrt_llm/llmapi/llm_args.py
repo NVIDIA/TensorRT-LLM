@@ -5305,11 +5305,6 @@ class MemoryMonitorConfig(StrictBaseModel):
         min_length=1,
         description="Ranks that report; all ranks when unset. Each must be "
         "below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS.")
-    oom_snapshot: bool = Field(
-        default=True,
-        description=
-        "Capture GPU memory in the PyTorch OOM observer after startup. "
-        "Overridden by TLLM_MEM_MONITOR_OOM_SNAPSHOT.")
     record_stacks: bool = Field(
         default=False,
         description="In 'full' mode, record the Python stack of every live "

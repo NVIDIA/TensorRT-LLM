@@ -96,7 +96,6 @@ them, on every rank -- the LLM API raises the level for rank 0 only.
 | `oom_report_interval_s` | minimum seconds between fault-time reports, 0 to 604800, default 60; missing-snapshot notices are throttled separately | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
 | `report_dir` | directory that also receives each startup, periodic and out-of-memory report as its own file, in every mode except `off`; reports asked for with `LLM.get_memory_report()` or `GET /memory_report` are returned, not written; see [Report files](#report-files) | `TLLM_MEM_MONITOR_DIR` | directory path |
 | `periodic_report_interval_s` | full mode only: report every this many seconds while serving, to watch memory that grows slowly; 1 to 604800 | `TLLM_MEM_MONITOR_INTERVAL` | seconds, 0 to 604800; `0` turns periodic reports off, and a value between 0 and 1 uses 1 |
-| `oom_snapshot` | Capture PyTorch allocation failures after startup (default `true`) | `TLLM_MEM_MONITOR_OOM_SNAPSHOT` | `1/on/true/yes` or `0/off/false/no`; blank uses the configured default |
 | `record_stacks` | full mode only: `true` records the allocating Python stack of every live PyTorch block, so that the "PyTorch, unattributed" row is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations; turn it on to reproduce a problem, not in production. Recording starts once startup has completed and stops when that executor shuts down. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
 
 `periodic_report_interval_s` and `record_stacks` act only in full mode;

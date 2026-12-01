@@ -794,8 +794,8 @@ def test_memory_monitor_config_matches_runtime(schemas: dict[str, dict], filenam
     cases = [
         ({"mode": "full", "ranks": [0, 3], "periodic_report_interval_s": 30}, True),
         ({"mode": "full", "record_stacks": True, "report_dir": "/tmp/reports"}, True),
-        ({"oom_report_interval_s": 0, "oom_snapshot": False}, True),
-        ({"oom_snapshot": "invalid"}, False),
+        ({"oom_report_interval_s": 0}, True),
+        ({"oom_snapshot": False}, False),
         ({"oom_report_interval_s": 7 * 24 * 3600}, True),
         ({"mode": "on"}, False),
         ({"mode": 2}, False),

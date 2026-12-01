@@ -4978,12 +4978,6 @@
           "title": "Oom Report Interval S",
           "type": "number"
         },
-        "oom_snapshot": {
-          "default": true,
-          "description": "Capture GPU memory in the PyTorch OOM observer after startup. Overridden by TLLM_MEM_MONITOR_OOM_SNAPSHOT.",
-          "title": "Oom Snapshot",
-          "type": "boolean"
-        },
         "periodic_report_interval_s": {
           "anyOf": [
             {
