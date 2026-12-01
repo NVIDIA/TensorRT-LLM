@@ -18,6 +18,13 @@ l0_b300:
       stage: pre_merge
       backend: pytorch
   tests:
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target]
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target-low-score]
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[v2-cache]
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[expert-parallel]
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[other-tactic]
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[backend]
+  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[fp8-cache]
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/modules/test_engram_decode_hash.py
@@ -144,6 +151,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4 TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_draft_front.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/gpt_oss/gpt_oss_120b__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/inkling2/ops TIMEOUT (30)
