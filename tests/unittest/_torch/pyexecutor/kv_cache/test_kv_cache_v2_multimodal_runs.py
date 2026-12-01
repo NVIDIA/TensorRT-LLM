@@ -98,6 +98,25 @@ def test_generation_init_requires_identity_at_the_reuse_lookup(data):
         manager._prepare_disagg_gen_init_cache(req)
 
 
+def test_unkeyed_generation_has_no_reusable_prefix_or_publishable_blocks():
+    req = _make_request(
+        [5, 7, 7, 5],
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        cache_salt="isolated",
+        py_multimodal_data={"_unkeyed_decode_salt": "isolated"},
+    )
+    from tensorrt_llm.executor.request import GenerationRequest
+
+    assert len(req.cache_salt.encode()) > GenerationRequest.MAX_CACHE_SALT_LEN
+    manager = _make_manager(1000)
+    manager.enable_block_reuse = True
+    manager._can_publish_block_reuse = True
+    assert manager._context_reuse_tokens(req) == []
+    manager.try_commit_blocks(req)
+    req.py_multimodal_data.clear()
+    assert manager._context_reuse_tokens(req) == []
+
+
 def test_augment_tokens_for_block_reuse_uses_exact_multimodal_runs():
     vocab_size = 1000
     digest = b"".join(v.to_bytes(4, "big", signed=True) for v in _HASH_INTS)

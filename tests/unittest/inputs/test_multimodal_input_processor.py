@@ -138,6 +138,8 @@ def test_raw_dummy_maximum_uses_the_processed_item_cost():
     processor.include_encoder_cost = False
     with pytest.raises(ValueError, match="encoder_token_lengths"):
         processor.get_mm_max_tokens_per_item()
+    creator._model_engine.input_processor = _StubBuilder()
+    assert creator._create_dummy_encoder_inputs() is None
 
 
 def test_get_dummy_mm_data_default_raises_not_implemented():

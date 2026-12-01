@@ -803,6 +803,9 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
             f"[mistral] native processor={type(self._processor).__name__} "
             f"tokenizer={type(self._tokenizer).__name__}")
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return True
+
     @property
     def config(self) -> PretrainedConfig:
         return self._config

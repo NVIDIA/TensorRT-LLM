@@ -1534,6 +1534,7 @@ def _make_qwen_media_processor(model):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 def test_qwen_mixed_image_patches_and_keys_are_item_independent(model: str) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
     processor = _make_qwen_media_processor(model)
@@ -1551,12 +1552,16 @@ def test_qwen_mixed_image_patches_and_keys_are_item_independent(model: str) -> N
     Image.fromarray(rng.integers(256, size=(229, 211, 3), dtype=np.uint8)).save(encoded, "PNG")
     image = encoded.getvalue()
 
-    def items(images: list, options: dict) -> list:
+    def items(images: list, options: dict, video: VideoData | None = None) -> list:
         prompt = "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
+        media = {"image": images}
+        if video is not None:
+            prompt += "<|vision_start|><|video_pad|><|vision_end|>"
+            media["video"] = [video]
         _, extra = process(
             {
                 "prompt": prompt,
-                "multi_modal_data": {"image": images},
+                "multi_modal_data": media,
                 "mm_processor_kwargs": options,
             },
             SamplingParams(),
@@ -1566,7 +1571,7 @@ def test_qwen_mixed_image_patches_and_keys_are_item_independent(model: str) -> N
         return list(
             zip(
                 features["pixel_values"].split(lengths),
-                extra["multimodal_input"].multimodal_hashes,
+                extra["multimodal_input"].multimodal_hashes[: len(images)],
                 strict=True,
             )
         )
@@ -1585,6 +1590,27 @@ def test_qwen_mixed_image_patches_and_keys_are_item_independent(model: str) -> N
                 ):
                     assert torch.equal(pixels, solo_pixels)
                     assert key == solo_key
+
+    screenshot = BytesIO()
+    Image.new("RGBA", (64, 64), (32, 64, 128, 77)).save(screenshot, "PNG")
+    with processor.capture_decode_state() as capture:
+        items([image, screenshot.getvalue()], {})
+    assert capture["state"]["mrope_config"]
+
+    frames = rng.integers(256, size=(4, 64, 64, 3), dtype=np.uint8)
+    video = VideoData(frames, {"fps": 2.0, "duration": 2.0, "frames_indices": list(range(4))})
+    normalized = torch.from_numpy(rng.random((3, 64, 64), dtype=np.float32))
+    for siblings in (
+        [normalized, normalized.half()],
+        [normalized.numpy(), normalized.numpy() * 255],
+    ):
+        with processor.capture_decode_state() as capture:
+            mixed = items(siblings, {}, video)
+        for source, (pixels, key) in zip(siblings, mixed, strict=True):
+            ((solo_pixels, solo_key),) = items([source], {})
+            assert torch.equal(pixels, solo_pixels)
+            assert key == solo_key
+        assert capture["state"]["mrope_config"]
 
 
 @pytest.mark.cpu_only
@@ -1661,7 +1687,9 @@ def test_qwen_raw_float_array_batch_rescale(dark_image_first):
     prompt = "<|vision_start|><|image_pad|><|vision_end|>" * 2
     prompt += "<|vision_start|><|video_pad|><|vision_end|>" * 2
     actual = processor._preprocess(
-        prompt, {"image": images, "video": [VideoData(clip, {}) for clip in clips]}, {}
+        prompt,
+        {"image": images, "video": [VideoData(clip, {}) for clip in clips]},
+        {"images_kwargs": {"do_rescale": True}},
     )
     expected = processor.processor(
         text=[prompt],
@@ -1690,6 +1718,7 @@ def test_decode_mrope_requires_the_producer_image_digest() -> None:
     from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
     from tensorrt_llm.bindings import executor as binding
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
     from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 
@@ -1701,6 +1730,7 @@ def test_decode_mrope_requires_the_producer_image_digest() -> None:
     generation = DisaggregatedParams(request_type="generation_only")
     llm = MagicMock(spec=BaseLLM)
     llm._is_encoder_decoder_model.return_value = False
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
     executor = _make_admission_executor(None, [])
 
     def validate(inputs, handoff=generation):
@@ -1738,7 +1768,18 @@ def test_decode_mrope_requires_the_producer_image_digest() -> None:
 
         executor.enable_kv_cache_reuse = True
         validate(ids)
-        validate(PreprocessedInputs(ids, MultimodalParams(record, restored)))
+        producer = DisaggregatedParams(
+            request_type="generation_only",
+            multimodal_hashes=record.multimodal_hashes,
+            multimodal_input_layout=MultimodalInputLayout(
+                ids,
+                record.multimodal_lengths,
+                record.multimodal_positions,
+                [image_tokens],
+                **record.run_metadata(),
+            ),
+        )
+        validate(PreprocessedInputs(ids, MultimodalParams(record, restored)), producer)
         incomplete = PreprocessedInputs(ids, MultimodalParams(None, restored))
         exported = MultimodalParams(None, restored)
         exported.to_handle("multimodal_data")

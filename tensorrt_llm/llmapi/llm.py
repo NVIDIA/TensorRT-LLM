@@ -19,6 +19,7 @@ import os
 import socket
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -57,8 +58,8 @@ from ..executor.request import DEFAULT_REQUEST_PRIORITY
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (PromptInputs, TokensPrompt, create_input_processor,
-                      create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
+from ..inputs.registry import _create_input_processor_with_hash
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
@@ -364,6 +365,14 @@ class PreprocessedInputs:
     prompt_token_ids: List[int]
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
+
+
+class _UnkeyedDecodeSalt(str):
+    """One-submission cache scope for a relay carrying media without its identity."""
+
+
+class _PreparedDecode(PreprocessedInputs):
+    """Expanded inputs restored from the context worker's KV session."""
 
 
 class BaseLLM:
@@ -914,6 +923,25 @@ class BaseLLM:
          encoder_input_token_ids) = self._preprocess(inputs, sampling_params,
                                                      disaggregated_params)
 
+        if (is_gen_only
+                and (isinstance(cache_salt, _UnkeyedDecodeSalt)
+                     or multimodal_params is not None
+                     or disaggregated_params.multimodal_positions
+                     or disaggregated_params.multimodal_hashes
+                     or disaggregated_params.multimodal_input_layout
+                     or disaggregated_params.multimodal_embedding_handles)
+                and (multimodal_params is None
+                     or multimodal_params.multimodal_input is None) and
+                not _multimodal_params_have_encoder_features(multimodal_params)
+                and self.args.kv_cache_config.enable_block_reuse):
+            # Both cache managers scope lookups and stored blocks by salt.
+            cache_salt = str(cache_salt) if isinstance(
+                cache_salt, _UnkeyedDecodeSalt) else uuid.uuid4().hex
+            multimodal_params = replace(
+                multimodal_params or MultimodalParams(),
+                multimodal_data={**(multimodal_params.multimodal_data if multimodal_params else {}),
+                                 "_unkeyed_decode_salt": cache_salt})
+
         if (not self.args.mm_encoder_only and disaggregated_params is not None
                 and disaggregated_params.multimodal_input_layout is not None
                 and multimodal_params is not None and
@@ -1034,8 +1062,19 @@ class BaseLLM:
         is_gen_only = (disaggregated_params is not None and
                        disaggregated_params.request_type == "generation_only")
 
+        layout = disaggregated_params.multimodal_input_layout if disaggregated_params else None
+        raw_media = inputs.get("multi_modal_data") is not None or inputs.get(
+            "multi_modal_embeddings") is not None
+        if is_gen_only and layout is not None and (
+                raw_media or "prompt_token_ids" not in inputs):
+            inputs = {"prompt_token_ids": layout.prompt_token_ids}
+        elif (is_gen_only and raw_media and "prompt_token_ids" in inputs
+              and disaggregated_params.mrope_position_ids_handle is not None):
+            inputs = {"prompt_token_ids": inputs["prompt_token_ids"]}
+
         multimodal_params = None
         prompt = None
+        export_handles = False
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
@@ -1045,7 +1084,7 @@ class BaseLLM:
              in prepared.multimodal_params.multimodal_data)):
             prompt_token_ids = prepared.prompt_token_ids
             multimodal_params = prepared.multimodal_params
-        elif is_mm_disagg:
+        elif is_mm_disagg and not is_gen_only:
             if not getattr(self.input_processor, "support_mm_disagg", False):
                 raise ValueError(
                     "Multimodal disaggregated inference is not supported for this model"
@@ -1066,35 +1105,30 @@ class BaseLLM:
                     "build_disagg_prefill_multimodal_inputs must return "
                     "(prompt_token_ids, MultimodalParams)")
             prompt = inputs.get("prompt", None)
-            if is_gen_only:
-                raise ValueError(
-                    "Generation-only mode should not need multimodal parameters"
-                )
-            else:
-                # BaseWorker resolves embedding handles to local tensor views.
-                multimodal_data = multimodal_params.multimodal_data
-                if disaggregated_params.mrope_position_ids_handle is not None:
-                    if disaggregated_params.mrope_position_deltas_handle is None:
-                        raise ValueError(
-                            "mRoPE position IDs require position deltas")
-                    shape = disaggregated_params.mrope_position_ids_handle[
-                        "tensor_size"]
-                    if tuple(shape) != (3, 1, len(prompt_token_ids)):
-                        raise ValueError(
-                            f"Encoder mRoPE shape {shape} does not match prefill prompt "
-                            f"length {len(prompt_token_ids)}; preserve the encoder prompt layout"
-                        )
-                    mrope_config = {}
-                    mrope_config[
-                        "mrope_position_ids"] = disaggregated_params.mrope_position_ids_handle
-                    mrope_config[
-                        "mrope_position_deltas"] = disaggregated_params.mrope_position_deltas_handle
-                    multimodal_data["mrope_config"] = mrope_config
-                # Backfill multimodal_embed_mask_cumsum so downstream chunked-prefill
-                # logic can slice the pre-computed embeddings correctly.
-                maybe_compute_mm_embed_cumsum(
-                    prompt_token_ids, {"multimodal_data": multimodal_data},
-                    cast(BaseMultimodalInputProcessor, self.input_processor))
+            # BaseWorker resolves embedding handles to local tensor views.
+            multimodal_data = multimodal_params.multimodal_data
+            if disaggregated_params.mrope_position_ids_handle is not None:
+                if disaggregated_params.mrope_position_deltas_handle is None:
+                    raise ValueError(
+                        "mRoPE position IDs require position deltas")
+                shape = disaggregated_params.mrope_position_ids_handle[
+                    "tensor_size"]
+                if tuple(shape) != (3, 1, len(prompt_token_ids)):
+                    raise ValueError(
+                        f"Encoder mRoPE shape {shape} does not match prefill prompt "
+                        f"length {len(prompt_token_ids)}; preserve the encoder prompt layout"
+                    )
+                mrope_config = {}
+                mrope_config[
+                    "mrope_position_ids"] = disaggregated_params.mrope_position_ids_handle
+                mrope_config[
+                    "mrope_position_deltas"] = disaggregated_params.mrope_position_deltas_handle
+                multimodal_data["mrope_config"] = mrope_config
+            # Backfill multimodal_embed_mask_cumsum so downstream chunked-prefill
+            # logic can slice the pre-computed embeddings correctly.
+            maybe_compute_mm_embed_cumsum(
+                prompt_token_ids, {"multimodal_data": multimodal_data},
+                cast(BaseMultimodalInputProcessor, self.input_processor))
         # This condition is to ensure that this branch is not hit for models that expand
         # placeholder token IDs with MM data.
         elif ("prompt_token_ids" in inputs
@@ -1117,6 +1151,8 @@ class BaseLLM:
                 multimodal_data["mrope_config"] = mrope_config
             if prepared is not None:
                 multimodal_params = prepared.multimodal_params
+            elif is_gen_only and raw_media:
+                multimodal_params = MultimodalParams()
             if multimodal_data:
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),
@@ -1128,8 +1164,11 @@ class BaseLLM:
                                     (("multi_modal_data" in inputs
                                       or "multi_modal_embeddings" in inputs))):
             if 'multi_modal_data' in inputs:
-                input_processor_with_hash = create_input_processor_with_hash(
-                    self.input_processor)
+                input_processor_with_hash = _create_input_processor_with_hash(
+                    self.input_processor,
+                    block_reuse_enabled=(
+                        not is_gen_only
+                        and self.args.kv_cache_config.enable_block_reuse))
                 with nvtx_range_debug("input_processor_with_hash"):
                     prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
                         inputs, sampling_params)
@@ -1160,31 +1199,20 @@ class BaseLLM:
                 if not multimodal_params.has_content():
                     multimodal_params = None
                 else:
-                    # Convert to shared tensor handle to reduce IPC overhead
-                    multimodal_params.to_handle("multimodal_data")
-                    if (disaggregated_params is not None) and (
-                            "mrope_config"
-                            in multimodal_params.multimodal_data):
-                        # Propagate mRoPE handles during context-only P -> D so decode-only
-                        # can rebuild mrope_config without raw multimodal inputs.
-                        mrope_config = multimodal_params.multimodal_data[
-                            "mrope_config"]
-                        mrope_position_ids = mrope_config.get(
-                            "mrope_position_ids")
-                        mrope_position_deltas = mrope_config.get(
-                            "mrope_position_deltas")
-                        if (mrope_position_ids is not None
-                                and mrope_position_deltas is not None):
-                            disaggregated_params.mrope_position_ids_handle = (
-                                mrope_position_ids)
-                            disaggregated_params.mrope_position_deltas_handle = (
-                                mrope_position_deltas)
+                    export_handles = True
         else:
             raise TypeError(
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
             )
 
-        layout = disaggregated_params.multimodal_input_layout if disaggregated_params else None
+        if (is_gen_only and multimodal_params is not None
+                and not isinstance(prepared, _PreparedDecode) and
+                not _multimodal_params_have_encoder_features(multimodal_params)
+            ):
+            # Only the context worker can identify the media represented by transferred KV.
+            mrope = multimodal_params.multimodal_data.get("mrope_config")
+            multimodal_params = MultimodalParams(
+                multimodal_data={"mrope_config": mrope} if mrope else {})
         if layout is not None:
             mm_input = multimodal_params.multimodal_input if multimodal_params else None
             hashes = disaggregated_params.multimodal_hashes
@@ -1206,6 +1234,7 @@ class BaseLLM:
                         "Multimodal handoff differs from the processed prompt or item runs"
                     )
             elif (is_gen_only and mm_input is None and hashes is not None
+                  and layout.multimodal_item_run_cu_offsets is not None
                   and self.args.kv_cache_config.enable_block_reuse):
                 supplied = MultimodalInput(multimodal_hashes=hashes,
                                            **{
@@ -1215,6 +1244,25 @@ class BaseLLM:
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),
                     multimodal_input=copy.deepcopy(supplied))
+
+        if export_handles:
+            # Convert to shared tensor handle to reduce IPC overhead
+            multimodal_params.to_handle("multimodal_data")
+            if (disaggregated_params
+                    is not None) and ("mrope_config"
+                                      in multimodal_params.multimodal_data):
+                # Propagate mRoPE handles during context-only P -> D so decode-only
+                # can rebuild mrope_config without raw multimodal inputs.
+                mrope_config = multimodal_params.multimodal_data["mrope_config"]
+                mrope_position_ids = mrope_config.get("mrope_position_ids")
+                mrope_position_deltas = mrope_config.get(
+                    "mrope_position_deltas")
+                if (mrope_position_ids is not None
+                        and mrope_position_deltas is not None):
+                    disaggregated_params.mrope_position_ids_handle = (
+                        mrope_position_ids)
+                    disaggregated_params.mrope_position_deltas_handle = (
+                        mrope_position_deltas)
 
         if prepared is not None:
             encoder_ids = prepared.encoder_input_token_ids

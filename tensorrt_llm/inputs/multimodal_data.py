@@ -4,22 +4,28 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
-from collections.abc import Callable, Iterable, Iterator
+from bisect import bisect_right
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Literal, NamedTuple, Protocol, get_args
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, get_args
 
 import numpy as np
 import torch
 import transformers
 from blake3 import blake3
-from PIL import Image
+from PIL import Image, ImageMode
 
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.version import __version__
+
+if TYPE_CHECKING:
+    from .multimodal import MultimodalItemMetadata
+    from .registry import BaseMultimodalInputProcessor
 
 # Canonical media names for input metadata and I/O validation.
 MediaModality = Literal["image", "video", "audio"]
@@ -67,7 +73,7 @@ class MultimodalHasher:
     """Build content hashes for multimodal requests and attached embeddings."""
 
     _HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
-    _PARALLEL_HASH_BYTES = 16 * 1024 * 1024
+    _HASH_THREAD_THRESHOLDS = (128 * 1024, 256 * 1024, 512 * 1024)
     # Hashers known to accept any bytes-like buffer in `update`. Payload views are
     # passed to these without a copy; other hashers receive `bytes`.
     _BUFFER_HASHER_TYPES = (
@@ -77,51 +83,57 @@ class MultimodalHasher:
         hashlib.blake2s,
     )
 
+    @staticmethod
+    def _pixel_mode(image: Image.Image) -> str:
+        if image.mode in ("RGBA", "L", "LA", "1", "P", "PA") or (
+            image.mode == "RGB" and "transparency" in image.info
+        ):
+            return "RGBA"
+        return image.mode
+
     @classmethod
-    def _hash_chunks(cls, chunks: Iterable[_Chunk | BaseModalityData], hash_lib=blake3):
-        """Choose a per-item pool using the total serialized size, including streamed frames."""
-        if hash_lib is not blake3:
-            hasher = hash_lib()
-            cls._update_chunks(hasher, chunks)
-            return hasher
+    def _payload_size(cls, item: object) -> int:
+        """Size of known media buffers, without decoding or consuming a custom stream."""
+        if isinstance(item, (np.ndarray, torch.Tensor)):
+            return item.nbytes
+        if isinstance(item, bytes):
+            return len(item)
+        if isinstance(item, Image.Image):
+            mode = ImageMode.getmode(cls._pixel_mode(item))
+            return item.width * item.height * len(mode.bands) * np.dtype(mode.typestr).itemsize
+        if isinstance(item, _DecodedMedia):
+            # Only extracted audio is streamed alongside a private loader's video digest.
+            return cls._payload_size(item.value.audio) if isinstance(item.value, VideoData) else 0
+        if (
+            isinstance(item, AudioData)
+            and getattr(item.update_hash, "__func__", None) is AudioData.update_hash
+        ):
+            return cls._payload_size(item.samples)
+        if (
+            isinstance(item, VideoData)
+            and getattr(item.update_hash, "__func__", None) is VideoData.update_hash
+        ):
+            return cls._payload_size(item.frames) + cls._payload_size(item.audio)
+        if isinstance(item, (tuple, list)):
+            return sum(cls._payload_size(value) for value in item)
+        if isinstance(item, dict):
+            return sum(cls._payload_size(value) for value in item.values())
+        return 0
 
-        prefix: list[_Chunk | bytearray] = []
-        size = 0
-        hasher = None
-
-        def start(threads):
-            # A private pool avoids inheriting BLAKE3's global AUTO pool across fork.
-            digest = blake3(max_threads=threads)
-            for part in prefix:
-                digest.update(part)
-            prefix.clear()
-            return digest
-
-        def update(chunk, *, borrowed=False):
-            nonlocal size, hasher
-            if hasher is None:
-                nbytes = memoryview(chunk).nbytes if borrowed else len(chunk)
-                size += nbytes
-                if size < cls._PARALLEL_HASH_BYTES:
-                    # Pack runs of small scalar and framing chunks into one allocation.
-                    # Keep larger payload views, except when an extension may reuse its buffer.
-                    if nbytes <= 64:
-                        tail = prefix[-1] if prefix else None
-                        if not isinstance(tail, bytearray):
-                            tail = bytearray()
-                            prefix.append(tail)
-                        tail.extend(chunk)
-                    elif borrowed and type(chunk) is not bytes:
-                        prefix.append(memoryview(chunk).tobytes())
-                    else:
-                        prefix.append(chunk)
-                    return
-                hasher = start(4)
-            hasher.update(chunk)
-
-        extension_sink = SimpleNamespace(update=lambda part: update(part, borrowed=True))
-        cls._update_chunks(extension_sink, chunks, update=update)
-        return hasher if hasher is not None else start(1)
+    @classmethod
+    def _hash_chunks(
+        cls, chunks: Iterable[_Chunk | BaseModalityData], hash_lib=blake3, *, payload_size: int = 0
+    ) -> Any:
+        threads = 1 + bisect_right(cls._HASH_THREAD_THRESHOLDS, payload_size)
+        if hash_lib is blake3 and threads > 1:
+            cpus = (
+                len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+            )
+            threads = min(threads, cpus or 1)
+        # Private pools avoid inheriting BLAKE3's global AUTO pool across fork.
+        hasher = hash_lib(max_threads=threads) if hash_lib is blake3 else hash_lib()
+        cls._update_chunks(hasher, chunks, pack=hash_lib is blake3 and threads > 1)
+        return hasher
 
     @classmethod
     def _update_chunks(
@@ -129,30 +141,44 @@ class MultimodalHasher:
         hasher: ContentHasher,
         chunks: Iterable[_Chunk | BaseModalityData],
         *,
-        update: Callable[[_Chunk], None] | None = None,
+        pack: bool = False,
     ) -> None:
-        if update is None:
-            if isinstance(hasher, cls._BUFFER_HASHER_TYPES):
-                update = hasher.update
-            else:
-
-                def update(chunk):
-                    hasher.update(chunk if type(chunk) is bytes else memoryview(chunk).tobytes())
-
+        accepts_buffer = isinstance(hasher, cls._BUFFER_HASHER_TYPES)
+        prefix = bytearray()
         for chunk in chunks:
+            # Amortize parallel updates for short framing fields. Payload views stream directly.
+            if pack and isinstance(chunk, bytes) and len(chunk) <= 64:
+                prefix.extend(chunk)
+                if len(prefix) >= 4096:
+                    hasher.update(bytes(prefix))
+                    prefix.clear()
+                continue
+            if prefix:
+                hasher.update(bytes(prefix))
+                prefix.clear()
             if isinstance(chunk, BaseModalityData):
                 chunk.update_hash(hasher)
             else:
-                update(chunk)
+                hasher.update(
+                    chunk if accepts_buffer or type(chunk) is bytes else memoryview(chunk).tobytes()
+                )
+        if prefix:
+            hasher.update(bytes(prefix))
 
     @classmethod
     def source_digest(cls, source: bytes) -> bytes:
-        return cls._hash_chunks((source,)).digest()
+        return cls._hash_chunks((source,), payload_size=len(source)).digest()
 
     @classmethod
-    def _settings_digest(cls, processor, processor_kwargs, prefix: bytes = b"") -> bytes:
+    def _settings_digest(
+        cls,
+        processor: BaseMultimodalInputProcessor,
+        processor_kwargs: dict[str, Any],
+        prefix: bytes = b"",
+    ) -> bytes:
+        chunks = cls._iter_serialized_item(processor_kwargs, settings=True)
         return cls._hash_chunks(
-            (prefix, cls.processor_fingerprint(processor), cls.serialize_item(processor_kwargs))
+            chain((prefix, cls.processor_fingerprint(processor)), chunks)
         ).digest()
 
     @classmethod
@@ -215,10 +241,6 @@ class MultimodalHasher:
         if isinstance(item, BaseModalityData):
             yield from cls._modality_chunks(item, video_source)
         else:
-            if isinstance(item, (str, Path)):
-                from .multimodal import _encoded_media_bytes
-
-                item = _encoded_media_bytes(item, modality)
             yield from cls._iter_serialized_item(item)
 
     @staticmethod
@@ -291,12 +313,14 @@ class MultimodalHasher:
         return memoryview(array.reshape(-1).view(np.uint8))
 
     @classmethod
-    def _iter_serialized_item(cls, obj: object) -> Iterator[_Chunk]:
+    def _iter_serialized_item(cls, obj: object, *, settings: bool = False) -> Iterator[_Chunk]:
         """Yield a typed, length-delimited encoding with views of contiguous payloads."""
         if obj is None:
             yield cls._u8(0x00)
             return
 
+        if settings and isinstance(obj, (torch.device, torch.dtype)):
+            obj = str(obj)
         if isinstance(obj, str):
             payload = obj.encode("utf-8")
             yield cls._u8(0x01)
@@ -332,11 +356,11 @@ class MultimodalHasher:
             width, height = obj.size
             # RGBA preserves display colors for palette images. Other color spaces
             # and high-precision images can lose information in that conversion.
-            rgba = obj.mode in ("RGBA", "L", "LA", "1", "P", "PA") or (
-                obj.mode == "RGB" and "transparency" in obj.info
+            mode = cls._pixel_mode(obj)
+            pixels = np.ascontiguousarray(
+                np.asarray(obj.convert(mode) if mode != obj.mode else obj)
             )
-            pixels = np.ascontiguousarray(np.asarray(obj.convert("RGBA") if rgba else obj))
-            yield cls._u8(0x10 if rgba else 0x13)
+            yield cls._u8(0x10 if mode == "RGBA" else 0x13)
             yield cls._len_prefixed(obj.mode.encode("utf-8"))
             yield cls._u32(width)
             yield cls._u32(height)
@@ -380,7 +404,7 @@ class MultimodalHasher:
             yield cls._u8(0x20)
             yield cls._u64(len(obj))
             for item in obj:
-                yield from cls._iter_serialized_item(item)
+                yield from cls._iter_serialized_item(item, settings=settings)
             return
 
         if isinstance(obj, dict):
@@ -388,7 +412,7 @@ class MultimodalHasher:
             yield cls._u64(len(obj))
             for key in sorted(obj):
                 yield from cls._iter_serialized_item(key)
-                yield from cls._iter_serialized_item(obj[key])
+                yield from cls._iter_serialized_item(obj[key], settings=settings)
             return
 
         if isinstance(obj, np.generic):
@@ -402,7 +426,7 @@ class MultimodalHasher:
         raise ValueError(f"Unsupported object type: {type(obj)}")
 
     @classmethod
-    def processor_fingerprint(cls, processor) -> bytes:
+    def processor_fingerprint(cls, processor: BaseMultimodalInputProcessor) -> bytes:
         """Identify the checkpoint, processor configuration and processing implementation."""
         cached = getattr(processor, "_processor_fingerprint", None)
         if isinstance(cached, bytes):
@@ -415,7 +439,6 @@ class MultimodalHasher:
         media_preferences = getattr(processor, "get_preferred_media_io_kwargs", None)
         settings = (
             media_preferences() if media_preferences else {},
-            str(model_path),
             getattr(config, "_commit_hash", None) or "",
             type(processor).__module__,
             type(processor).__qualname__,
@@ -443,37 +466,23 @@ class MultimodalHasher:
         processor._processor_fingerprint = digest
         return digest
 
-    @staticmethod
-    def _first_format(formats):
-        first = formats[0][0] if formats else "raw"
-        # Some vision processors infer request-wide rescaling from the input representation.
-        return first if first in ("pt", "bytes") else "raw"
-
     @classmethod
-    def item_scopes(cls, input_processor, inputs, processed, refs, *, independent_images=False):
+    def item_scopes(
+        cls,
+        input_processor: BaseMultimodalInputProcessor,
+        inputs: dict[str, Any],
+        processed: dict[str, Any],
+        refs: Sequence[tuple[str, int]],
+    ) -> dict[tuple[str, int], bytes]:
         settings_digest = cls._settings_digest(
             input_processor, inputs.get("mm_processor_kwargs") or {}
         )
-        # Vision processors can infer rescaling for the whole call from
-        # the first image or video frame. Keep those input-format facts
-        # separate from the source content, including for caller UUIDs.
-        formats = {}
-        first_formats = []
+        item_scopes = dict.fromkeys(refs, settings_digest)
         for modality in ("image", "video"):
             items = inputs["multi_modal_data"].get(modality)
             if items is None:
-                items = []
+                continue
             items = items if isinstance(items, list) else [items]
-            item_formats = []
-            for item in items:
-                if isinstance(item, VideoData):
-                    item = item.frames
-                frames = item if modality == "video" and isinstance(item, (list, tuple)) else [item]
-                item_formats.append([_DecodedMedia.format(frame) for frame in frames])
-            formats[modality] = item_formats
-            first_formats.append(cls._first_format(item_formats[0] if item_formats else ()))
-        item_scopes = dict.fromkeys(refs, settings_digest)
-        for modality, item_formats in formats.items():
             data = processed.get(modality)
             data = data if isinstance(data, dict) else {}
             # Geometry belongs to the processed item: a dynamic tiler can
@@ -481,22 +490,18 @@ class MultimodalHasher:
             geometry = {}
             for name in ("image_sizes", f"{modality}_grid_thw", "video_size"):
                 sizes = data.get(name)
-                if sizes is not None and len(sizes) == len(item_formats):
+                if sizes is not None and len(sizes) == len(items):
                     geometry[name] = sizes
-            # Processors can select a different conversion path when a
-            # batch contains several supported input formats.
-            distinct_formats = sorted({f for frames in item_formats for f in frames})
-            independent = modality == "image" and independent_images
-            for i, frames in enumerate(item_formats):
-                item_format = frames[0] if len(set(frames)) == 1 else frames
+            for i, item in enumerate(items):
+                if isinstance(item, VideoData):
+                    item = item.frames
+                frames = item if modality == "video" and isinstance(item, (list, tuple)) else [item]
+                formats = [_DecodedMedia.format(frame) for frame in frames]
                 options = [
-                    item_format,
-                    [cls._first_format(frames), first_formats[1]] if independent else first_formats,
+                    formats[0] if len(set(formats)) == 1 else formats,
                     data.get("vision_normalization") is not None,
                     {k: sizes[i] for k, sizes in geometry.items()},
                 ]
-                if not independent and len(distinct_formats) > 1:
-                    options.append(distinct_formats)
                 if modality == "video" and getattr(input_processor, "video_pruning_rate", 0):
                     options.append(input_processor.video_pruning_rate)
                 item_scopes[modality, i] = cls._hash_chunks(
@@ -507,13 +512,13 @@ class MultimodalHasher:
     @classmethod
     def hash_attached_embeddings(
         cls,
-        processor,
-        item_metadata,
-        embeddings,
-        attached_items,
-        multimodal_uuids,
-        processor_kwargs,
-    ):
+        processor: BaseMultimodalInputProcessor,
+        item_metadata: MultimodalItemMetadata,
+        embeddings: torch.Tensor | Sequence[torch.Tensor],
+        attached_items: dict[str, Any],
+        multimodal_uuids: dict[str, list[str | None]] | None,
+        processor_kwargs: dict[str, Any],
+    ) -> MMHashResult:
         from .multimodal import split_multimodal_embedding_items
 
         if isinstance(embeddings, torch.Tensor):
@@ -576,8 +581,16 @@ class MultimodalHasher:
                     if isinstance(settings_digest, dict)
                     else settings_digest
                 )
+                if isinstance(item, (str, Path)):
+                    from .multimodal import _encoded_media_bytes
+
+                    item = _encoded_media_bytes(item, modality)
                 chunks = cls._item_chunks(item, modality, scope, uuid)
-                hashes.append(cls._hash_chunks(chunks, hash_lib).hexdigest())
+                hashes.append(
+                    cls._hash_chunks(
+                        chunks, hash_lib, payload_size=cls._payload_size(item)
+                    ).hexdigest()
+                )
                 uuids.append(uuid)  # `None` when the caller didn't supply one
 
             mm_hashes[modality] = hashes
@@ -595,6 +608,9 @@ class MultimodalHasher:
             raise ValueError(f"Expected 64 character hexadecimal string, got {len(hex_digest)}")
         values = [int(hex_digest[i : i + 8], 16) for i in range(0, 64, 8)]
         return [word - (1 << 32) if word > 0x7FFFFFFF else word for word in values]
+
+
+serialize_item = MultimodalHasher.serialize_item
 
 
 @dataclass(frozen=True)

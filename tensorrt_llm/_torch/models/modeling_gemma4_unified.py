@@ -209,6 +209,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
             self._processor = load_gemma4_unified_processor(self._model_path, self._tokenizer)
             self._image_processor = self._processor.image_processor
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return len({isinstance(image, torch.Tensor) for image in images}) == 1
+
     # The base class sizes encoder items for the vision tower's patch layout. The encoder-free
     # projections take merged patches instead, so this model keeps encoder memory profiling and
     # encoder item scheduling off.

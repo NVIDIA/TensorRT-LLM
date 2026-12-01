@@ -928,6 +928,9 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         self.vision_tower.to(device=self.device, dtype=torch.float16)
         self.mm_projector.to(device=self.device, dtype=torch.float16)
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return True
+
     @property
     def config(self) -> PretrainedConfig:
         return self._config

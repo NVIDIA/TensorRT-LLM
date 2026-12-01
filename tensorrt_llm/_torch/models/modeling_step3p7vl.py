@@ -1092,6 +1092,9 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
             special_token_ids.append(int(tok_id))
         self._mm_special_token_ids = special_token_ids
 
+    def supports_independent_image_processing(self, images: list) -> bool:
+        return True
+
     # ------- BaseMultimodalInputProcessor required properties -------------
 
     @property
