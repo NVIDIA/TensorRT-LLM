@@ -1166,6 +1166,23 @@ def test_worker_reenqueues_unanswered_failed_request(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_worker_resubmits_request_keeping_its_id_once(monkeypatch):
+    """Check that a request whose resubmit keeps its request id is resubmitted once.
+
+    A disaggregated request keeps its request id, so a later failure of that id cannot be told
+    from a failure of the request it replaced; resubmitting again could run it twice.
+    """
+    worker, helper = _ipc_worker(monkeypatch)
+    worker._enqueue_request = Mock(return_value=100)
+    _submit(worker, 7)
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
+    assert worker._enqueue_request.call_count == 2
+    helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
+    assert worker._enqueue_request.call_count == 2
+    assert _sent(worker) == {7: [("error", RankFailureError)]}
+
+
+@pytest.mark.cpu_only
 def test_worker_reenqueues_multimodal_input(monkeypatch):
     """Check that a multimodal request is resubmitted with its multimodal input."""
     worker, helper = _ipc_worker(monkeypatch)

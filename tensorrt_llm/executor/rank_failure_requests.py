@@ -94,7 +94,8 @@ class RankFailureRequests:
     :func:`can_continue`): its prompt is the prompt plus the tokens sent, so the client receives
     only new tokens, appended to the ones it has. Any other request stops being tracked at its
     first response, and its RankFailureError reaches the client. A resubmitted request stays
-    tracked under its new request id, so each later rank failure resubmits it again. The
+    tracked under its new request id, so each later rank failure resubmits it again; one that keeps
+    its request id is resubmitted once. The
     RankFailureError of a request that already has its final response, or of a request id that a
     resubmit replaced, does not reach the client either.
     """
@@ -168,14 +169,20 @@ class RankFailureRequests:
         # would replace the resubmitted request's id.
         if not self._worker.resubmit(client_id, request):
             return False
-        # The resubmitted request's prompt holds the tokens sent so far.
-        tracked.request = request
-        tracked.streamed = []
         # A client cancel may run during the resubmit. abort_request stops tracking the request,
         # then reads its request id. If it read the id before the store above, it cancelled only the
         # old request and the request is no longer tracked, so cancel the new one here. If it reads
         # the id later, it cancels the new request itself.
-        if client_id not in self._tracked:
+        cancelled = client_id not in self._tracked
+        if self._worker._client_id_to_request_id[client_id] == response.request_id:
+            # A request that keeps its request id (a disaggregated one) cannot be told apart from
+            # the request it replaced, so it is resubmitted once.
+            self._tracked.pop(client_id, None)
+        else:
+            # The resubmitted request's prompt holds the tokens sent so far.
+            tracked.request = request
+            tracked.streamed = []
+        if cancelled:
             self._worker.abort_request(client_id)
         return True
 
