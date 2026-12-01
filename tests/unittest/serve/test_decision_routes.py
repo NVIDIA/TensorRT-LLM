@@ -6,17 +6,18 @@ import asyncio
 import gzip
 import json
 import sys
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from starlette.requests import Request
+import torch
 from test_common.serve.app_factory import AggConfig
+from test_common.serve.fakes import ScriptedOutput
 
-from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.decision import routes
 from tensorrt_llm.serve.decision.openai import OpenAIDecisionRequest
 from tensorrt_llm.serve.decision.scoring import ReadResult
 from tensorrt_llm.serve.encode_batcher import QueueFullError
+from tensorrt_llm.serve.render import chat
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -33,9 +34,8 @@ def scoring(monkeypatch):
     return score
 
 
-@pytest.mark.parametrize("role", [None, ServerRole.EMBEDDING])
-def test_systemone_named_answers(serve_env, scoring, role):
-    server = serve_env.build_openai_server(AggConfig(role=role))
+def test_systemone_named_answers(serve_env, scoring):
+    server = serve_env.build_openai_server(AggConfig())
     scoring.return_value = [
         ReadResult([0.75, 0.25], 11),
         ReadResult([0.1, 0.9], 5),
@@ -110,7 +110,9 @@ def test_openai_order_optional_name_typed_options_and_usage(serve_env, scoring):
     predicate, choice, score = data["answers"]
     assert predicate == {"name": None, "type": "predicate", "probability": 0.75}
     assert choice["choice"] is True
-    assert [item["value"] for item in choice["probabilities"]] == [True, "true"]
+    boolean, literal = choice["probabilities"]
+    assert boolean["value"] is True
+    assert literal["value"] == "true"
     assert choice["confidence"] == pytest.approx(0.54)
     assert score["score"] == 0.25
     assert score["probabilities"][1] == {"value": 1, "label": "high", "probability": 0.25}
@@ -121,16 +123,14 @@ def test_openai_order_optional_name_typed_options_and_usage(serve_env, scoring):
         "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
         "output_tokens_details": {"reasoning_tokens": 0},
     }
-    _, state, questions = scoring.await_args.args
+    _, state, _ = scoring.await_args.args
     assert state == [
         {"role": "user", "content": "One."},
         {"role": "user", "content": "Two."},
     ]
-    assert questions[0].names == ["yes", "no"]
-    assert questions[1].names == ["true", '"true"']
 
 
-def test_user_message_boundaries_survive_rendering():
+def test_evidence_preserves_literal_strings_and_message_boundaries():
     def evidence(value):
         return OpenAIDecisionRequest(
             model="m", input=value, questions=[{"type": "predicate", "instructions": "True?"}]
@@ -140,6 +140,47 @@ def test_user_message_boundaries_survive_rendering():
     assert evidence("One") == evidence(two[:1])
     assert evidence(two) != evidence(json.dumps(two))
     assert evidence(two) != evidence("One\n\nTwo")
+
+
+@pytest.mark.parametrize("value", ["same", True])
+def test_openai_rejects_duplicate_choice_values(serve_env, scoring, value):
+    server = serve_env.build_openai_server(AggConfig())
+    scoring.return_value = [ReadResult([0.5, 0.5], 1)]
+    question = {
+        "type": "choice",
+        "instructions": "Pick one.",
+        "choices": [{"value": value, "description": desc} for desc in ("first", "second")],
+    }
+    response = serve_env.client(server.app).post(
+        "/v1/decisions", json={"model": server.model, "input": "x", "questions": [question]}
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error" and "distinct" in error["message"]
+    scoring.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("template_output", "message"),
+    [([1, 2], "losslessly tokenizable"), ("Answer: <think>", "reasoning open")],
+    ids=["token-ids-only", "open-reasoning"],
+)
+def test_openai_rejects_unusable_answer_position(serve_env, monkeypatch, template_output, message):
+    server = serve_env.build_openai_server(AggConfig())
+    server.tokenizer.tokenizer.add_tokens(["yes", "no"])
+    monkeypatch.setattr(chat, "async_apply_chat_template", AsyncMock(return_value=template_output))
+    response = serve_env.client(server.app).post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "Is it text?"}],
+        },
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error" and message in error["message"]
+    assert not server.generator.generate_calls
 
 
 @pytest.mark.parametrize(
@@ -190,6 +231,7 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
             "error",
         ),
         ("decisions", {**oa, "input": [{"role": "developer", "content": "Test"}]}, 400, "error"),
+        ("decisions", {**oa, "input": [{"role": "system", "content": "Test"}]}, 400, "error"),
         ("decisions", {**oa, "kv_hints": {}}, 400, "error"),
         ("decisions", {**oa, "questions": oa["questions"] * 65}, 400, "error"),
         (
@@ -273,6 +315,11 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
         assert res.status_code == 415, res.text
     scoring.assert_not_awaited()
 
+    scoring.return_value = [ReadResult([0.75, 0.25], 2)]
+    recovered = client.post("/v1/systemone", json=state)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["answers"]["q"] == {"type": "noul", "noul": 0.75}
+
 
 def test_context_and_model_errors_keep_protocol_shape(serve_env, scoring):
     server = serve_env.build_openai_server(AggConfig())
@@ -297,20 +344,40 @@ def test_context_and_model_errors_keep_protocol_shape(serve_env, scoring):
 
 
 @pytest.mark.asyncio
-async def test_disconnect_cancels_inference(monkeypatch):
-    started, finished = asyncio.Event(), asyncio.Event()
+async def test_disconnect_aborts_only_pending_generation(serve_env, monkeypatch):
+    server = serve_env.build_openai_server(AggConfig())
+    tokenizer = server.tokenizer.tokenizer
+    tokenizer.add_tokens(["yes", "no"])
+    generator = server.generator
+    generator.script(ScriptedOutput(), ScriptedOutput(steps=(), hold_after_steps=True))
+    generate = generator.generate_async
+    incoming = asyncio.Queue()
 
-    async def score(*args):
-        started.set()
-        try:
-            await asyncio.Future()
-        finally:
-            finished.set()
+    def submit(*args):
+        request = generate(*args)
+        request.outputs[0].generation_logits = torch.zeros(1, len(tokenizer))
+        request.abort = Mock(wraps=request.abort)
+        if len(generator.generate_calls) == 2:
+            incoming.put_nowait({"type": "http.disconnect"})
+        return request
 
-    async def receive():
-        await started.wait()
-        return {"type": "http.disconnect"}
-
-    monkeypatch.setattr(routes, "score_decision_questions", score)
-    assert await routes._read(Request({"type": "http"}, receive), None, "", []) is None
-    assert finished.is_set()
+    monkeypatch.setattr(generator, "generate_async", submit)
+    body = {
+        "model": server.model,
+        "input": "x",
+        "questions": [{"type": "predicate", "instructions": "Is it text?"}] * 2,
+    }
+    incoming.put_nowait({"type": "http.request", "body": json.dumps(body).encode()})
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/decisions",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    send = AsyncMock()
+    await asyncio.wait_for(server.app(scope, incoming.get, send), timeout=5)
+    assert send.await_args_list[0].args[0]["status"] == 499
+    completed, pending = generator.generate_calls
+    completed.result.abort.assert_not_called()
+    pending.result.abort.assert_called_once_with()

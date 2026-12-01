@@ -126,9 +126,13 @@ def check_openai_sdk(server):
     assert (predicate.type, predicate.name) == ("predicate", None)
     assert 0.5 < predicate.probability <= 1
     assert (choice.type, choice.name) == ("choice", "type")
-    assert [entry.value for entry in choice.probabilities] == [True, "true", False]
+    positive, literal, negative = choice.probabilities
+    assert positive.value is True
+    assert literal.value == "true"
+    assert negative.value is False
     check_distribution([entry.probability for entry in choice.probabilities])
-    assert choice.choice == max(choice.probabilities, key=lambda x: x.probability).value
+    winner = max(choice.probabilities, key=lambda x: x.probability).value
+    assert type(choice.choice) is type(winner) and choice.choice == winner
     assert (score.type, score.name) == ("score", "damage")
     assert [(p.value, p.label) for p in score.probabilities] == [(0, "fine"), (1, "broken")]
     check_distribution([p.probability for p in score.probabilities])
@@ -170,33 +174,6 @@ class DecisionContracts:
     def test_text_protocols(self, server):
         check_openai_sdk(server)
         check_typesafe_sdk(server)
-
-    def test_protocol_boundaries(self, server):
-        inputs = {
-            "input": "text",
-            "questions": [{"type": "predicate", "instructions": "Is it text?"}],
-        }
-        state = {
-            "state": "text",
-            "questions": {"q": {"type": "noul", "instructions": "Is it text?"}},
-        }
-        for route, body, code in (
-            ("systemone", {**state, "images": ["image.png"]}, 422),
-            ("systemone", {**state, "questions": {"q": {"type": "box"}}}, 422),
-            (
-                "decisions",
-                {**inputs, "questions": [{"type": "yes_no", "id": "q", "question": "text?"}]},
-                400,
-            ),
-            ("decisions", {**inputs, "joint": False}, 400),
-            ("decisions", {**inputs, "input": [{"role": "system", "content": "test"}]}, 400),
-        ):
-            result = server.post(route, body)
-            assert result.status_code == code, result.text
-            assert ("detail" if route == "systemone" else "error") in result.json()
-        recovered = server.read("systemone", state)
-        assert set(recovered) == {"model", "answers", "usage"}
-        assert set(recovered["answers"]["q"]) == {"type", "noul"}
 
 
 class TestQwenDecisions(DecisionContracts):
@@ -278,14 +255,6 @@ class TestPplxDecisions(DecisionContracts):
         assert choice["name"] == "action" and choice["choice"] == "refund"
         check_distribution([row["probability"] for row in choice["probabilities"]])
         assert raw["usage"]["output_tokens"] == 0
-        native = server.post(
-            "decisions",
-            {
-                "input": "data",
-                "questions": [{"id": "p", "type": "yes_no", "question": "Is this data?"}],
-            },
-        )
-        assert native.status_code == 400, native.text
 
     def test_wide_openai_choice(self, server):
         values = [str(i) for i in range(255)]
