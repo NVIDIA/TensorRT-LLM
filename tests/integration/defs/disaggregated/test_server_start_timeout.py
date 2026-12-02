@@ -28,6 +28,7 @@ from disagg_test_utils import (
     resolve_server_start_timeout,
     terminate,
     wait_for_disagg_server_ready,
+    wait_for_disagg_server_status,
 )
 
 
@@ -118,7 +119,7 @@ def test_wait_for_disagg_server_ready_fails_fast_on_exited_process(monkeypatch) 
     exited.pid = 4242
     exited.poll.return_value = 1
     exited.returncode = 1
-    with pytest.raises(RuntimeError, match="exited early with code 1"):
+    with pytest.raises(RuntimeError, match=r"Process 4242 exited early with code 1"):
         asyncio.run(
             wait_for_disagg_server_ready(port=1, timeout=900, processes=[ProcessWrapper(exited)])
         )
@@ -150,3 +151,130 @@ def test_terminate_kills_process_group(monkeypatch) -> None:
         ("cleanup", proc, True),
         ("close",),
     ]
+
+
+def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkeypatch) -> None:
+    """Shared autoscaling deadline allows 350s first registration and leaves teardown headroom."""
+    import test_auto_scaling
+
+    clock = [0.0]
+
+    def _monotonic() -> float:
+        return clock[0]
+
+    async def _sleep(dt: float) -> None:
+        clock[0] += dt
+
+    monkeypatch.setattr(disagg_test_utils.time, "monotonic", _monotonic)
+    monkeypatch.setattr(test_auto_scaling.time, "monotonic", _monotonic)
+    monkeypatch.setattr(disagg_test_utils.asyncio, "sleep", _sleep)
+
+    # Case 1: first registration finishes at 350s (past old 300s cap), phase 2
+    # shares the remaining budget and completes before 900s.
+    async def _status_phase1_350s(
+        port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5
+    ):
+        del port, min_ctx_workers, min_gen_workers, request_timeout
+        if not ready:
+            return clock[0] >= 350.0
+        return clock[0] >= 400.0
+
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _status_phase1_350s)
+    deadline = test_auto_scaling.time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
+    asyncio.run(
+        wait_for_disagg_server_status(
+            port=1,
+            min_ctx_workers=1,
+            min_gen_workers=1,
+            timeout=test_auto_scaling._remaining_startup_timeout(deadline),
+        )
+    )
+    assert clock[0] >= 350.0
+    remaining_for_phase2 = test_auto_scaling._remaining_startup_timeout(deadline)
+    assert 0 < remaining_for_phase2 <= test_auto_scaling.AUTOSCALING_STARTUP_BUDGET - 350.0
+    asyncio.run(wait_for_disagg_server_ready(port=1, timeout=remaining_for_phase2))
+    assert clock[0] >= 400.0
+
+    # Case 2: live cluster never becomes ready -> expires at AUTOSCALING_STARTUP_BUDGET (900s),
+    # leaving 300s before the 1200s pytest timeout so finally: terminate() still runs.
+    clock[0] = 0.0
+    terminated = []
+
+    async def _never_ready(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _never_ready)
+    live = MagicMock()
+    live.poll.return_value = None
+    deadline2 = test_auto_scaling.time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
+    with pytest.raises(TimeoutError):
+        try:
+            asyncio.run(
+                wait_for_disagg_server_ready(
+                    port=1,
+                    timeout=test_auto_scaling._remaining_startup_timeout(deadline2),
+                    processes=[ProcessWrapper(live)],
+                )
+            )
+        finally:
+            terminated.append(clock[0])
+
+    assert terminated == [pytest.approx(test_auto_scaling.AUTOSCALING_STARTUP_BUDGET)]
+    assert terminated[0] < test_auto_scaling.AUTOSCALING_TEST_TIMEOUT
+
+    # Case 3: final probe is capped by remaining budget and rejected if its response arrives late.
+    clock[0] = 0.0
+    seen_timeouts: list[float] = []
+
+    async def _late_response(
+        port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5
+    ):
+        del port, ready, min_ctx_workers, min_gen_workers
+        seen_timeouts.append(request_timeout)
+        clock[0] += 2.5
+        return True
+
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _late_response)
+    with pytest.raises(TimeoutError):
+        asyncio.run(wait_for_disagg_server_ready(port=1, timeout=2.0))
+    assert seen_timeouts == [pytest.approx(2.0)]
+
+
+def test_http_status_probe_enforces_total_timeout_on_trickle_response() -> None:
+    """_wait_for_disagg_server_status cancels a trickling response when total timeout expires."""
+    from aiohttp import web
+
+    async def _run() -> None:
+        async def _fast(_request):
+            return web.json_response({"is_ready": True})
+
+        async def _trickle(request):
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "application/json"})
+            await resp.prepare(request)
+            try:
+                for chunk in (b"{", b'"is_ready":', b" true}"):
+                    await resp.write(chunk)
+                    await asyncio.sleep(0.15)
+                await resp.write_eof()
+            except (ConnectionResetError, asyncio.CancelledError):
+                pass
+            return resp
+
+        for handler, req_timeout, expected in ((_fast, 2.0, True), (_trickle, 0.2, False)):
+            app = web.Application()
+            app.router.add_get("/cluster_info", handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            try:
+                assert site._server is not None and site._server.sockets
+                port = site._server.sockets[0].getsockname()[1]
+                result = await disagg_test_utils._wait_for_disagg_server_status(
+                    port, ready=True, request_timeout=req_timeout
+                )
+                assert result is expected
+            finally:
+                await runner.cleanup()
+
+    asyncio.run(_run())

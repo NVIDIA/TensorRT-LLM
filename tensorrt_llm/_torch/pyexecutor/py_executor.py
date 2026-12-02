@@ -3163,6 +3163,16 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            # _adjust_torch_mem_fraction lowers the process-wide allocator cap
+            # for this executor's device; restore 1.0 on that device on shutdown
+            # so subsequent in-process workloads are not trapped under a stale limit.
+            device_id = getattr(self, "device_id", None)
+            if device_id is not None:
+                torch.cuda.set_per_process_memory_fraction(1.0,
+                                                           device=device_id)
+            else:
+                torch.cuda.set_per_process_memory_fraction(1.0)
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.

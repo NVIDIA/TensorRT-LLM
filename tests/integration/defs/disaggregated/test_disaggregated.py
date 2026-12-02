@@ -1131,7 +1131,8 @@ def setup_disagg_cluster(
             # polling silently until its timeout.
             ready_task = asyncio.create_task(
                 wait_for_disagg_server_ready(server_port,
-                                             timeout=safety_timeout))
+                                             timeout=safety_timeout,
+                                             processes=[disagg_server]))
             tick_task = asyncio.create_task(_tick())
 
             done, pending = await asyncio.wait(

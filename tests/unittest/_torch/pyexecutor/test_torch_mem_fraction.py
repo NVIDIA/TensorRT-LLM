@@ -70,3 +70,44 @@ def test_declared_margin_is_clamped_to_free_memory(monkeypatch, mem_free):
     cap = _torch_cap(monkeypatch, mem_free=mem_free, mem_reserved=2 * GiB, margin=4 * GiB)
 
     assert cap == pytest.approx(2 * GiB)
+
+
+@pytest.mark.parametrize(
+    ("is_available", "is_initialized", "expected"),
+    [
+        (True, True, [(1.0, 2)]),
+        (False, False, []),
+        (True, False, []),
+    ],
+)
+def test_py_executor_shutdown_restores_torch_memory_fraction(
+    monkeypatch, is_available, is_initialized, expected
+):
+    """PyExecutor.shutdown restores the cap on its device only when CUDA is initialized."""
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    calls = []
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: is_available)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: is_initialized)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: calls.append((fraction, device)),
+    )
+
+    executor = object.__new__(py_executor_mod.PyExecutor)
+    executor._closed = False
+    executor._resources_released = True
+    executor._terminal_model_engines = ()
+    executor.device_id = 2
+    executor.model_engine = MagicMock()
+    executor.draft_model_engine = None
+
+    executor.shutdown()
+
+    assert executor._closed is True
+    assert calls == expected

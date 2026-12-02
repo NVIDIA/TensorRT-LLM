@@ -209,8 +209,11 @@ def test_break_graph_inserts_empty_breakpoint():
 
 
 def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
+    import gc
+
     calls = {"eager": 0, "body": 0}
     keys = {"value": "a"}
+    gc_states_during_capture: list[bool] = []
     scale = torch.ones(4, device="cuda")
 
     def eager_scale(value):
@@ -219,6 +222,8 @@ def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
 
     def body_scale(value):
         calls["body"] += 1
+        if torch.cuda.is_current_stream_capturing():
+            gc_states_during_capture.append(gc.isenabled())
         value.mul_(scale)
 
     scale_in_place = eager_on_graph(
@@ -249,8 +254,16 @@ def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
     # Without a pool a key without a graph runs eagerly.
     replay(1, 2)
     assert calls == {"eager": 2, "body": 0} and graph.num_break_graphs == 0
-    # With one, the key's body runs once eagerly, then is captured.
-    replay(2, 3, torch.cuda.graph_pool_handle())
+    # With one, the key's body runs once eagerly, then is captured with GC suspended.
+    gc_was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        replay(2, 3, torch.cuda.graph_pool_handle())
+        assert gc_states_during_capture == [False]
+        assert gc.isenabled()
+    finally:
+        if not gc_was_enabled:
+            gc.disable()
     assert calls == {"eager": 2, "body": 2} and graph.num_break_graphs == 1
     # Its graph replays the body; a new key or None runs eagerly.
     replay(3, 4)
@@ -1405,3 +1418,82 @@ def test_gemma4_opted_in_decoder_captures_and_refreshes_ple_ids():
         "inputs_embeds": torch.zeros((4, 4), device="cuda"),
     }
     check_stand_in_body_replay(runner, body, inputs, [multimodal_step], num_tokens=4)
+
+
+def test_capture_suspends_cyclic_gc_to_prevent_dead_graph_reset():
+    """Cyclic GC must not run CUDAGraph::reset() on dead graphs during active capture."""
+    import gc
+
+    x = torch.ones((4, 4), device="cuda")
+    # Warm up the allocator and kernel on a non-default stream before capture.
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        _ = x + 1
+    stream.synchronize()
+
+    def _create_cyclic_dead_graph() -> None:
+        dead = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(dead):
+            _ = x + 1
+        torch.cuda.synchronize()
+        cycle: list = [dead]
+        cycle.append(cycle)
+
+    _create_cyclic_dead_graph()
+
+    bcg = BreakableCUDAGraph()
+    prev_thresholds = gc.get_threshold()
+    gc_was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        with BreakableCUDAGraphCapture(bcg, stream=stream):
+            # Trigger automatic cyclic GC threshold mid-capture if GC were still enabled.
+            gc.set_threshold(1, 1, 1)
+            for _ in range(5):
+                _ = [object() for _ in range(10)]
+            y = x + 1
+            assert not gc.isenabled()
+        assert gc.isenabled()
+        stream.synchronize()
+        assert y is not None
+    finally:
+        gc.set_threshold(*prev_thresholds)
+        if not gc_was_enabled:
+            gc.disable()
+        bcg.reset()
+        gc.collect()
+
+
+@pytest.mark.parametrize("fail_stage", ["capture_begin", "capture_end"])
+@pytest.mark.parametrize("gc_initially_enabled", [True, False])
+def test_capture_restores_gc_state_on_segment_failure(
+    monkeypatch, fail_stage: str, gc_initially_enabled: bool
+):
+    """BreakableCUDAGraphCapture must restore prior GC state if capture_begin or capture_end raises."""
+    import gc
+
+    def _boom(self, *args, **kwargs):
+        raise RuntimeError(f"injected {fail_stage} failure")
+
+    if fail_stage == "capture_begin":
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_begin", _boom)
+    else:
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_begin", lambda self, *a, **kw: None)
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_end", _boom)
+
+    orig_enabled = gc.isenabled()
+    if gc_initially_enabled:
+        gc.enable()
+    else:
+        gc.disable()
+    try:
+        bcg = BreakableCUDAGraph()
+        with pytest.raises(RuntimeError, match=f"injected {fail_stage} failure"):
+            with BreakableCUDAGraphCapture(bcg):
+                pass
+        assert gc.isenabled() is gc_initially_enabled
+    finally:
+        if orig_enabled:
+            gc.enable()
+        else:
+            gc.disable()
