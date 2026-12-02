@@ -1071,15 +1071,22 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             raise RuntimeError(
                 "Sparse history advancement requires the forward's sparse Batch row map"
             )
-        # The decode-only row map covers all live members, followed by graph padding.
-        # Any context outputs precede the generation counts and have no sparse lease.
-        first_row = len(scheduled_batch.context_requests)
+        # prepare_resources refuses every context request that runs a forward here, so the
+        # forward's first rows are the live members', in the order of the row map, and
+        # graph padding follows them.
+        if any(
+            not request.is_disagg_generation_init_state
+            for request in scheduled_batch.context_requests
+        ):
+            raise RuntimeError(
+                "Sparse history advancement takes the forward's rows for generation requests "
+                "only; this forward also ran context requests"
+            )
         live = len(self._sparse_batch_members)
-        end = first_row + live
-        if kept.shape[0] < end:
+        if kept.shape[0] < live:
             raise ValueError(
                 f"The forward reported kept tokens for {kept.shape[0]} rows, fewer than the "
-                f"{end} its scheduled requests take"
+                f"{live} its scheduled requests take"
             )
         self._order_sparse_history_update(scheduled_batch.generation_requests)
         if SPARSE_OFFLOAD_DEBUG_ASSERT:
@@ -1087,7 +1094,7 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
         with torch.cuda.stream(self._stream):
             kept.record_stream(self._stream)
             batch_rows.record_stream(self._stream)
-            counts = kept[first_row:end].to(torch.int32).contiguous()
+            counts = kept[:live].to(torch.int32).contiguous()
             batch.advance_sparse_history(counts, batch_rows[:live])
         for request_id in self._sparse_batch_members:
             settlement.unsettled_steps[request_id] = (

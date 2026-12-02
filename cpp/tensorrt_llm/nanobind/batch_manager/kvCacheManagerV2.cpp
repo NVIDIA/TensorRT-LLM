@@ -3224,7 +3224,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "add_kv_cache() - that pair hands the lease back with every entry free. It also "
             "writes each life cycle's index-table row once instead of twice.\n\n"
             "Raises when either row is out of range, src_row holds nothing, or dst_row is "
-            "occupied. Waits for the previous staging upload. Device tables reach the new row on "
+            "occupied. Moving a row whose history the device advances is not supported yet and raises too. "
+            "Waits for the previous staging upload. Device tables reach the new row on "
             "the next publish(), so a step may resize, move and publish once rather than "
             "publishing per operation.")
         .def(
@@ -3351,14 +3352,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "With batch_rows, advances are in forward order. batch_rows is a device int32 vector naming every "
             "published member exactly once, excluding padding. Both vectors have the same length. "
             "An advance that is negative or passes the row's published capacity stops the device, as does "
-            "a row batch_rows names twice.\n\n"
+            "a row batch_rows names twice or one the last publish() left free.\n\n"
             "From this call on the device holds the row's history and the member's own count follows it. "
             "publish() leaves the row's history alone, so every member must have been published before the "
-            "call. The member's resize() may then raise its history with no flush_sparse_units() for it, "
-            "which is how the host takes up the count once it has read it; give it the number the device "
-            "was given. remove_kv_cache() keeps no write-back record to hold the member's history to, so the "
-            "member may leave before or after taking the count up; it takes the count up before it is seated "
-            "again, since a row is seeded from its member's own history. move() refuses the row.")
+            "call, and none the last publish() carried may have left since: the device takes such a row for a "
+            "member until the next publish(). The member's resize() may then raise its history with no "
+            "flush_sparse_units() for it, which is how the host takes up the count once it has read it; give it "
+            "the number the device was given. remove_kv_cache() keeps no write-back record to hold the member's "
+            "history to, so the member may leave before or after taking the count up; it takes the count up "
+            "before it is seated again, since a row is seeded from its member's own history. move() refuses the "
+            "row.")
         .def(
             "history_on_device", [](kv::Batch const& self, int row) { return self.historyOnDevice(kv::BatchRow{row}); },
             nb::arg("row"),

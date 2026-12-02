@@ -1167,6 +1167,9 @@ __global__ __launch_bounds__(kThreads) void sparseHistoryAdvanceKernel(SparseHis
     }
     if (args.leases[row] == kNoSparseLease)
     {
+        // A row the last publish left free. Row order gives it an entry that keeps nothing;
+        // a map names members only, so a free row in it stands where a member should.
+        KVCM2_SPARSE_REQUIRE(args.batchRows == nullptr);
         return;
     }
     int32_t const history = args.historyTokens[row];

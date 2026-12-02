@@ -7037,6 +7037,25 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             rig.batch.advance_sparse_history(advances)
             self.assertTrue(rig.batch.history_on_device(0))
 
+    def test_an_advance_refuses_a_member_that_left_since_the_last_publish(self):
+        """The device takes the row for a member until the next publish."""
+        with self._rig(rows=2) as rig:
+            rig.seat(self.HISTORY, self.CAPACITY)
+            leaving = rig.seat(self.HISTORY, self.CAPACITY)
+            rig.publish()
+            rig.batch.remove_kv_cache(leaving)
+            advances = rig.torch.zeros(2, dtype=rig.torch.int32, device="cuda")
+            with self.assertRaisesRegex(Exception, "left since"):
+                rig.batch.advance_sparse_history(advances)
+            count = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
+            row = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
+            with self.assertRaisesRegex(Exception, "left since"):
+                rig.batch.advance_sparse_history(count, row)
+            self.assertFalse(rig.batch.history_on_device(0))
+            rig.publish()
+            rig.batch.advance_sparse_history(advances)
+            self.assertTrue(rig.batch.history_on_device(0))
+
     def test_an_advance_takes_one_count_per_row(self):
         with self._rig(rows=2) as rig:
             rig.seat(self.HISTORY, self.CAPACITY)
@@ -7095,6 +7114,10 @@ class TestSparseHistoryAdvance(unittest.TestCase):
     def test_an_advance_naming_a_row_twice_stops_the_process(self):
         """Two entries for one row would race on its history and leave another member out."""
         self._assert_the_advance_stops_its_process("_advance_naming_a_row_twice")
+
+    def test_an_advance_naming_a_free_row_stops_the_process(self):
+        """A map names members only, so a free row in it stands where a member should."""
+        self._assert_the_advance_stops_its_process("_advance_naming_a_free_row")
 
     def _assert_the_advance_stops_its_process(self, entry: str) -> None:
         """Run ``entry`` in a process of its own and require its advance to stop the device.
@@ -7161,6 +7184,30 @@ def _advance_naming_a_row_twice() -> None:
         rig.publish()
         rows = rig.torch.zeros(2, dtype=rig.torch.int32, device="cuda")
         counts = rig.torch.ones(2, dtype=rig.torch.int32, device="cuda")
+        # The inputs are filled on torch's stream, which the Batch's stream does not follow.
+        rig.torch.cuda.synchronize()
+        try:
+            rig.batch.advance_sparse_history(counts, rows)
+            rig.torch.cuda.synchronize()
+        except RuntimeError as error:
+            print(f"{_ADVANCE_STOPPED}: {error}", flush=True)
+        else:
+            print(f"{_ADVANCE_RETURNED}: {rig.histories()}", flush=True)
+        os._exit(0)
+
+
+def _advance_naming_a_free_row() -> None:
+    """Advance the one member through a map naming the free row instead, and say what happened.
+
+    The entry point of a process of its own, like ``_advance_a_row_past_its_capacity``.
+    """
+    init_cuda_once()
+    cls = TestSparseHistoryAdvance
+    with cls._rig(rows=2) as rig:
+        rig.seat(cls.HISTORY, cls.CAPACITY)
+        rig.publish()
+        rows = rig.torch.ones(1, dtype=rig.torch.int32, device="cuda")
+        counts = rig.torch.ones(1, dtype=rig.torch.int32, device="cuda")
         # The inputs are filled on torch's stream, which the Batch's stream does not follow.
         rig.torch.cuda.synchronize()
         try:

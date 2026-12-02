@@ -1546,13 +1546,16 @@ class Batch:
 
         With ``batch_rows``, advances are in forward order. The device int32 map names every
         published member exactly once, excluding padding. Both arrays have the same length.
-        A row the map names twice stops the device.
+        A row the map names twice, or one the last :meth:`publish` left free, stops the
+        device.
 
         From this call on the device holds the row's history and the member's own count
         follows it:
 
         - :meth:`publish` leaves the row's history alone. Every member must have been
-          published before the call, which raises for one that has not.
+          published before the call, which raises for one that has not, and for a member
+          the last :meth:`publish` carried that has left since: the device takes its row
+          for a member until the next :meth:`publish`.
         - The member's ``resize`` may raise its history with no :meth:`flush_sparse_units`
           for it. That is how the host takes the count up once it has read it. Nothing
           compares it with the device's, so give both the same number.

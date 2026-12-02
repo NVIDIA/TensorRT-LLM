@@ -848,6 +848,14 @@ void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t cons
     {
         return;
     }
+    // The kernel takes a row for a member by the lease the last publish carried for it,
+    // which a member that has left since still holds on the device. A map could name that
+    // row in a member's place, and in row order its entry would advance a row whose lease
+    // removeKvCache() has handed back.
+    TLLM_CHECK_WITH_INFO(static_cast<int>(numMembers) == mPublishedMembers,
+        "Batch::advanceSparseHistory: %d of the %d members the last publish() carried have left since; "
+        "publish before advancing the rest",
+        mPublishedMembers - static_cast<int>(numMembers), mPublishedMembers);
 
     // On the Batch's stream throughout, with no upload: the ranges are written where the
     // scans read them, behind whatever a previous write-back still has to read of them.
@@ -1369,8 +1377,10 @@ void Batch::_stageRowState()
             "Batch: row %d has capacity %d tokens, past the %lld its page table holds", row.value(),
             capacity[toSizeT(row)], static_cast<long long>(capacityLimit));
 
-        // A free row, or a member holding no reservation, publishes no lease, which the
-        // kernels read as "nothing to resolve here". One slot serves every life cycle.
+        // A free row publishes no lease, which the kernels read as "nothing to resolve here",
+        // and every member publishes its row's: a KvCache in a Batch cannot be suspended. The
+        // history advance relies on this to tell members from free rows. One slot serves every
+        // life cycle.
         leases[toSizeT(row)] = kvCache == nullptr ? kNoSparseLease : leaseOf(row);
     }
 }
@@ -1809,9 +1819,11 @@ void Batch::publish()
 
     // Only now, with the transfer enqueued: a publish refused above leaves a member seated
     // since the last one still unknown to the device.
+    mPublishedMembers = 0;
     for (BatchRow row{0}; row < mRows.size(); ++row)
     {
         mRowPublished[row] = mRows[row] != nullptr;
+        mPublishedMembers += mRowPublished[row];
     }
 }
 

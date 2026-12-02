@@ -568,13 +568,14 @@ inline constexpr int32_t kKeepSparseHistory = -1;
 //! moves the watermark the resolves read.
 struct SparseHistoryAdvanceArgs
 {
-    //! [numRows] the arena slot each row holds. A row holding kNoSparseLease has no
-    //! reservation and is left alone, whatever `advance` holds for it.
+    //! [numRows] the arena slot each row holds, kNoSparseLease for a row the last publish
+    //! left free.
     SparseLeaseIndex const* leases;
     int32_t numRows;
 
-    //! Optional [numInputs] forward-position to Batch-row map; a row it names twice stops the
-    //! device. Without it the input is in row order.
+    //! Optional [numInputs] forward-position to Batch-row map, naming members only: a row it
+    //! names twice, or one holding no lease, stops the device. Without it the input is in row
+    //! order, and a row holding no lease is left alone whatever `advance` holds for it.
     int32_t const* batchRows;
     int32_t numInputs;
 

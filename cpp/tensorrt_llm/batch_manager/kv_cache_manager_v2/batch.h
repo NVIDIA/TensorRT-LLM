@@ -435,11 +435,14 @@ public:
     //!
     //! With `batchRows`, advances are in forward order. The device map names every
     //! published member exactly once and excludes padding. Both arrays have the same length.
-    //! The host checks the length, and a row the map names twice stops the device.
+    //! The host checks the length, and a row the map names twice, or one the last publish()
+    //! left free, stops the device.
     //!
     //! From this call on the device holds the row's history and the host's count follows it:
     //! - publish() leaves the row's history alone, so a member is published before it is
-    //!   first advanced and this refuses one that is not.
+    //!   first advanced and this refuses one that is not. It also refuses a call once a
+    //!   member the last publish() carried has left, whose row the device takes for a
+    //!   member until the next publish().
     //! - The member's resize() may raise its history without a flushSparseUnits() for it,
     //!   which is how the host takes up the count once it has read it. Nothing checks that
     //!   count against the device's; the caller gives both the same number.
@@ -905,6 +908,10 @@ private:
     //! Per row, whether a publish has carried the member seated there to the device, which
     //! is what the history advance reads the row through.
     TypedVec<BatchRow, uint8_t> mRowPublished;
+    //! Members the last publish carried. The device takes their rows for members, by the
+    //! leases it published for them, until the next publish, including a row whose member
+    //! has left since.
+    int mPublishedMembers = 0;
     //! Recorded after the write-back, so the next call's staging can wait for its reads.
     CachedCudaEvent mFlushRead = CachedCudaEvent::makeNull();
     //! Whether the write-back counters hold a total some earlier launch left there. The

@@ -1679,9 +1679,7 @@ def speculative_offload_case(sparse_scheduling_case):
             for req in scheduled.generation_requests
         ]
         outputs = {
-            "new_tokens_lens": torch.tensor(
-                [99] * len(scheduled.context_requests) + kept + [9], dtype=torch.int32
-            ),
+            "new_tokens_lens": torch.tensor(kept + [9], dtype=torch.int32),
             "sparse_batch_rows": torch.tensor(rows + [-1], dtype=torch.int32),
         }
         manager.update_forward_resources(
@@ -1727,11 +1725,7 @@ def test_sparse_history_follows_what_each_step_keeps_under_the_overlap_scheduler
     first = case.schedule(20, 10)
     manager.prepare_resources(first)
     batch = manager.get_sparse_batch([20, 10])
-    # Context output and graph padding have no sparse lease.
-    case.forward(
-        SimpleNamespace(context_requests=[object()], generation_requests=first.generation_requests),
-        [2, 4],
-    )
+    case.forward(first, [2, 4])
     # By Batch row, and nothing for the rows without a member or for the graph padding.
     assert batch.advances == [[2, 4, 0, 0]]
     assert not batch.flushes
@@ -1797,6 +1791,27 @@ def test_sparse_history_advance_needs_the_forwards_count(
     with pytest.raises((RuntimeError, ValueError), match="new_tokens_lens|fewer than"):
         case.manager.update_forward_resources(
             scheduled, wait_for_input_copy=Mock(), forward_outputs=outputs
+        )
+    assert not batch.advances
+    assert not case.settlement.unsettled_steps
+
+
+@pytest.mark.cpu_only
+def test_sparse_history_advance_refuses_a_forward_that_ran_context_requests(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """The forward's counts and the row map both start at the first live member's row."""
+    case = speculative_offload_case
+    scheduled = case.schedule(20, 10)
+    case.manager.prepare_resources(scheduled)
+    batch = case.manager.get_sparse_batch([20, 10])
+    context = SimpleNamespace(is_disagg_generation_init_state=False)
+    with pytest.raises(RuntimeError, match="context requests"):
+        case.forward(
+            SimpleNamespace(
+                context_requests=[context], generation_requests=scheduled.generation_requests
+            ),
+            [2, 4],
         )
     assert not batch.advances
     assert not case.settlement.unsettled_steps
