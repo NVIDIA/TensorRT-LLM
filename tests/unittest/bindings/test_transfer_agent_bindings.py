@@ -14,9 +14,12 @@
 # limitations under the License.
 import ipaddress
 import socket
+import sys
 
 import numpy as np
 import pytest
+
+_RETAINED_IN_PROGRESS_TRANSFER_ROOTS: list[object] = []
 
 # Try to import the transfer agent binding module
 try:
@@ -828,17 +831,34 @@ class TestNixlFunctionalTransfer:
             torch.cuda.synchronize()
             assert torch.equal(src_tensor, dst_tensor)
         finally:
-            all_terminal = True
+            all_retired = True
             for status in active_statuses:
-                if status.wait(timeout_ms=5000) == tab.TransferState.IN_PROGRESS:
-                    all_terminal = False
-                else:
-                    status.release()
-            if all_terminal:
+                try:
+                    if status.wait(timeout_ms=5000) == tab.TransferState.IN_PROGRESS:
+                        all_retired = False
+                    elif not status.release():
+                        all_retired = False
+                except RuntimeError:
+                    all_retired = False
+            if all_retired:
                 agent_a.deregister_memory(src_descs)
                 agent_b.deregister_memory(dst_descs)
                 agent_a.shutdown()
                 agent_b.shutdown()
+            else:
+                _RETAINED_IN_PROGRESS_TRANSFER_ROOTS.append(
+                    (
+                        agent_a,
+                        agent_b,
+                        src_tensor,
+                        dst_tensor,
+                        src_descs,
+                        dst_descs,
+                        list(active_statuses),
+                    )
+                )
+                if sys.exc_info()[0] is None:
+                    pytest.fail("NIXL transfer failed to retire during cleanup")
 
 
 @pytest.mark.skipif(
