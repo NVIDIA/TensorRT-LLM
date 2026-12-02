@@ -26,7 +26,6 @@ Its own 2-rank launcher, as ``_m3_allreduce_op_matrix.py`` is; the collected ent
 
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -265,15 +264,18 @@ def _spawn_ranks() -> None:
     assert world_size == NR, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); the matrix runs at 2"
     )
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     children: list = []
