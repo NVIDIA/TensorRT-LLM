@@ -172,7 +172,8 @@ it uses only runtime interfaces, for example:
 * `DecoderModel`, `DecoderModelForCausalLM`, `ModelConfig` and `Mapping`.
 * Attention and speculative metadata, and the KV cache managers.
 * Types, sampling and logits processing.
-* Kernels, called through operations, wherever they are in TensorRT-LLM.
+* Kernels, wherever they are in TensorRT-LLM. A kernel that `forward` runs on
+  every step is called through an operation.
 
 A ModelCore does not import, subclass or call Modeling V1 model code: the model
 classes in `_torch/models/`, the layers in `_torch/modules/`, MLA and the
