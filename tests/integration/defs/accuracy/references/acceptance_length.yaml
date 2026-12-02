@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # HY4-Flash FP8 sm_103 TEP4 GSM8K, the checkpoint's DFly2 (five drafts): measured - 0.10.
 ModelingV2Hy4FlashFp8Sm103Default::dfly2_w5:
-  ref_al: null
-  min_al: null
+  ref_al: 4.000212811236433
+  min_al: 3.900212811236433
 # Kimi K3.1 MXFP4 sm_103 TEP8 GSM8K, DFlash2 w5 with block verification: measured - 0.10.
 ModelingV2KimiK31ProMxfp4Sm103Tep::dflash2_w5:
   ref_al: 4.189952279957582
