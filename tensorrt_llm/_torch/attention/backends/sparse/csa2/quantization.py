@@ -292,6 +292,7 @@ def store_layer_rows(
     main=None,
     index=None,
     index_q: torch.Tensor | None = None,
+    release_after_wait: bool = False,
 ):
     """Publish one layer's cache rows with a single quantize launch when possible.
 
@@ -299,6 +300,8 @@ def store_layer_rows(
     Full layer's compressed rows; ``index_q`` ``[count, heads, 128]`` queries are
     packed in the same launch and returned as ``(data int8, scales uint8)``.
     Inputs the fused kernel cannot take fall back to the separate stores.
+    ``release_after_wait``: dependents are released after this launch's dependency wait, so they
+    may read these rows only after their own.
     """
     fused = _fused_rows(swa_pool, swa_slots, swa_values)
     for rows in (main, index):
@@ -331,7 +334,7 @@ def store_layer_rows(
         if views is not None:
             jobs.append(split_job(*views))
     with torch.cuda.device(swa_values.device):
-        quantize_scatter_jobs(jobs)
+        quantize_scatter_jobs(jobs, release_after_wait=release_after_wait)
     return packed
 
 

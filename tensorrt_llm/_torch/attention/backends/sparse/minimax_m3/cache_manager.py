@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, MiniMaxM3SparseAttentionConfig
 
 
@@ -1319,6 +1320,21 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
 
     def has_index_value(self, layer_idx: int) -> bool:
         return layer_idx in self._index_v_buffers
+
+    def validate_sleep_config(self, mode: RestoreMode) -> None:
+        """Reject KV sleep with external index-V buffers or sparse KV offload."""
+        if self._index_v_buffers:
+            raise ValueError(
+                "KV_CACHE sleep does not support MiniMaxM3 index-V buffers: they are "
+                "indexed by KV slot outside the native pools, so restored pages would "
+                "not match them."
+            )
+        if self._enable_kv_cache_offload:
+            raise ValueError(
+                "KV_CACHE sleep does not support MiniMax-M3 sparse KV offload. "
+                "Exclude KV_CACHE from the release."
+            )
+        super().validate_sleep_config(mode)
 
     def _kv_slot_geometry(
         self, layer_idx: int, kv_layout: Optional[str] = None

@@ -54,6 +54,7 @@ from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, autotune
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _select_explicit_fallback_tactic
 from tensorrt_llm._torch.cute_dsl_utils import (
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
@@ -3531,6 +3532,7 @@ def test_rebalance_discard_plan_orders_release_and_allows_next_reuse():
     group._scheduled_generation = 1
     group._route_wait_generation = 0
     group._pending_release = None
+    group.is_capturing_parent_graph = False
     group.plan_calls = 0
     group._execution_stream_handle = 23
     group.copy_stream = copy_stream
@@ -4996,7 +4998,7 @@ def test_megamoe_cutedsl_tactic_autotune_defaults_off(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 13)]
+    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 14)]
 )
 def test_enumerate_megamoe_candidate_tactics_curated_space(
     sm_version: int, decode_count: int, prefill_count: int
@@ -6109,8 +6111,16 @@ def should_skip_locality_domain_param(
     """Return a static skip reason for locality domain MoE backend params."""
     if backend_type != MoeBackendType.CUTEDSL:
         return "locality domain MoE backend test only supports CuteDSL"
-    if quant_algo not in (QuantAlgo.NVFP4, None):
-        return "locality domain MoE backend test only supports NVFP4 or BF16"
+    if quant_algo not in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
+        return "locality domain MoE backend test only supports NVFP4, MXFP8 or BF16"
+    if (
+        quant_algo == QuantAlgo.MXFP8
+        and model_config is not None
+        and model_config.intermediate_size % 256 != 0
+    ):
+        return (
+            "MXFP8 locality domain MoE splits the intermediate size into two 128-channel multiples"
+        )
     # plan_moe only enables the unquantized path for bfloat16 activations.
     if quant_algo is None and dtype != torch.bfloat16:
         return "unquantized locality domain MoE requires bfloat16"
@@ -6226,7 +6236,7 @@ def generate_test_params() -> List:
         )
         params.append(create_test_param(param_values, test_id))
 
-        if quant_algo in (QuantAlgo.NVFP4, None):
+        if quant_algo in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
             swiglu_gptoss_style = (
                 swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
             )
@@ -6502,6 +6512,9 @@ def test_moe_backend(
     locality_domain_runtime_skip = should_skip_locality_domain_runtime(enable_locality_domains)
     if locality_domain_runtime_skip:
         pytest.skip(locality_domain_runtime_skip)
+    if enable_locality_domains and quant_algo == QuantAlgo.MXFP8:
+        # The MXFP8 split is opt-in; the default policy keeps the full-GPU op.
+        monkeypatch.setenv("TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE", "1")
     locality_domain_policy = LocalityDomainPolicy(enabled=enable_locality_domains)
 
     ci_skip = should_skip_to_accelerate_ci(
@@ -6671,15 +6684,25 @@ def test_moe_backend(
         with torch.inference_mode(), autotune(cache_path=cache_path):
             _ = run_moe()
         if enable_locality_domains:
-            quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
-            expected_tuning_ops = (
-                f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
-                f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
-                f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
-                "_rubin::locality_domain_concurrent",
-                f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
-                "inplace_rubin::locality_domain_concurrent",
-            )
+            if quant_algo == QuantAlgo.MXFP8:
+                # A split layer always runs the locality-domain op, so only its
+                # outer key and the concurrent shard tuning are profiled, under
+                # one key each whatever the input dtype.
+                expected_tuning_ops = (
+                    "CuteDslFusedMoE::run_moe_mxfp8::locality_domain",
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
+                    "::locality_domain::locality_domain_concurrent",
+                )
+            else:
+                quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
+                expected_tuning_ops = (
+                    f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
+                    f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
+                    f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
+                    "_rubin::locality_domain_concurrent",
+                    f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
+                    "inplace_rubin::locality_domain_concurrent",
+                )
             for op_name in expected_tuning_ops:
                 assert autotuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0
                 assert not autotuner.stats.failed_profiling_count.get(op_name, set())
@@ -9158,9 +9181,10 @@ def _mxfp8_fp32_oracle(
     ],
     ids=["e60_k4_h2048_i1408", "e128_k10_h4096_i1024", "e128_k10_h4096_i1024_decode"],
 )
-# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so quantize_input
-# hands the op raw BF16 that it quantizes in its workspace reset; the
-# "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so on SM107
+# quantize_input hands the op raw BF16 that it quantizes in its workspace reset;
+# the "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# SM100/SM103 always quantize in quantize_input, so only "prequantized" runs.
 @pytest.mark.parametrize("fused_input_quant", [True, False], ids=["raw_input", "prequantized"])
 def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     num_experts: int,
@@ -9184,13 +9208,20 @@ def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     cosine >= 0.9996. The statistics are logged so drifts are visible in the test report.
     """
     backend_type = MoeBackendType.CUTEDSL
-    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused
-    # FC1+FC2 kernel needs Rubin and a CuTe DSL build with the fused FC12
-    # submodules.
-    if get_sm_version() != 107:
-        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 (Rubin), got SM{get_sm_version()}")
-    if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
-        pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
+    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused FC1+FC2
+    # kernel needs Rubin with a CuTe DSL build that has the fused FC12
+    # submodules, or SM100/SM103 with the Blackwell port's helpers.
+    sm = get_sm_version()
+    if sm == 107:
+        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
+            pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
+    elif sm in (100, 103):
+        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+            pytest.skip("MXFP8 on SM100/SM103 requires a CuTe DSL build with the Blackwell helpers")
+        if fused_input_quant:
+            pytest.skip("Only SM107 fuses the input quantization into the op")
+    else:
+        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 or SM100/SM103, got SM{sm}")
     dtype = torch.bfloat16
     skip_if_insufficient_gpu_memory(num_experts, hidden_size, intermediate_size, dtype)
 
