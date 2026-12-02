@@ -309,7 +309,23 @@ and before the final 32 prompt tokens. Positions outside a particular prompt
 are ignored. Set `avg_seq_len` to the workload's average total sequence length
 so V2 can size the attention KV and Mamba state pools in the right proportion.
 `pool_ratio` contains one positive, normalized cache-tier quota weight per
-layer group in layer-group ID order.
+layer group in layer-group ID order. The Kimi K3 hybrid manager preserves
+model-layer order for both hot and explicit remote weights. Each group takes
+the position of its first local model layer, including a separate group for
+an appended drafter when present. The MLA HP ring and then the private replay
+pool follow. A group absent from a rank takes no entry.
+One positional list applies to every pipeline stage only when their configured groups line up.
+
+A hot list may omit a distinct drafter group to infer its weight from the
+limiting full-history target. When draft records occupy a separate replay pool,
+the first omitted weight combines recurrent state and replay. If both a
+distinct drafter and that replay pool exist, one missing entry means combined
+KDA with an explicit drafter. Two missing entries mean combined KDA and an
+inferred drafter. To set replay independently in this layout, supply the full
+list. An explicit remote list supplies the drafter weight whenever there is a
+drafter group and may give the former combined KDA weight. Startup logs show
+the input interpretation and the weights in native group order.
+
 If neither `avg_seq_len` nor an explicit `pool_ratio` is configured, hybrid
 Mamba models warn and fall back to half of `max_seq_len`, which can produce a
 suboptimal pool split. Exact explicit boundaries currently require

@@ -29,6 +29,7 @@ import torch
 from utils.util import skip_pre_blackwell, skip_pre_hopper
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import layer_groups
 from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._identity import Identity
 from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._layout import (
     LAYOUT_ID_VERSION,
@@ -48,6 +49,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._layout import (
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
+    AttnLifeCycle,
     BufferConfig,
     SsmLayerConfig,
 )
@@ -403,8 +405,16 @@ class Manager:
                 ],
                 slot_desc=SimpleNamespace(variants=[variant]),
             )
+        self.group_life_cycles = tuple(
+            AttnLifeCycle(window, -(-int(sink or 0) // TPB))
+            for window, sink in zip(windows, sinks, strict=True)
+        )
         self.impl = SimpleNamespace(
             layer_grouping=[list(lids) for _, lids, _ in groups],
+            buffer_grouping=[
+                [SimpleNamespace(layer_id=lid, role=role) for lid in lids for role, _, _ in roles]
+                for _, lids, roles in groups
+            ],
             pool_group_descs=list(descs.values()),
             get_life_cycle_pool_group_indices=lambda: list(pool_group_of),
             init_config=SimpleNamespace(layers=layers),
@@ -654,7 +664,7 @@ def test_layers_are_global_ids_stable_across_pipeline_stages():
     assert geometry.layout.layer_groups[0].layers == (10, 11)
     assert geometry.layers == ((10, 11),)
     assert {b.layer for b in geometry.layout.buffers} == {10, 11}
-    assert global_layer_ids(manager, [1, 0]) == [11, 10]
+    assert global_layer_ids(manager, [1, 0], layer_group=0) == [11, 10]
     # A manager without the map is refused, not named by its stage-local ids, which another
     # stage reuses for other layers.
     del manager.pp_layers
@@ -678,8 +688,29 @@ def test_virtual_layers_are_numbered_by_model_layer_and_attention_type():
         (4, AttentionType.COMPRESSED): 1,
         (5, AttentionType.SLIDING): 2,
     }
-    assert global_layer_ids(manager, [0, 1, 2]) == [12, 13, 15]
+    assert global_layer_ids(manager, [0, 1, 2], layer_group=0) == [12, 13, 15]
     assert derive_layout(manager).layers == ((12, 13, 15),)
+
+
+@pytest.mark.cpu_only
+def test_split_mla_layer_keeps_its_transfer_ids_and_windows():
+    manager = Manager(
+        [kv_group(lids=(0,)), (AttentionLayerConfig, [0], [("mla_hp_tail", 64, None)])],
+        pp_layers=[2],
+        windows=[None, 19],
+        mappers={"mla_hp_tail": MapperKind.REPLICATED},
+    )
+    manager.get_disagg_global_layer_ids = lambda group: [4 + group]
+    layout = derive_layout(manager).layout
+    assert [(group.layers, group.window) for group in layout.layer_groups] == [
+        ((4,), None),
+        ((5,), 19),
+    ]
+    assert {(buffer.layer, buffer.role) for buffer in layout.buffers} == {
+        (4, "key"),
+        (4, "value"),
+        (5, "mla_hp_tail"),
+    }
 
 
 @pytest.mark.cpu_only
@@ -693,7 +724,8 @@ def test_declared_global_layer_ids_name_extra_internal_layers():
     )
     declared = {0: [2, 0], 1: [1, 3]}
     manager.get_disagg_global_layer_ids = lambda lg: declared[lg]
-    assert global_layer_ids(manager, [0, 1, 2, 3]) == [0, 2, 1, 3]
+    assert global_layer_ids(manager, [1, 0], layer_group=0) == [2, 0]
+    assert global_layer_ids(manager, [2, 3], layer_group=1) == [1, 3]
     layout = derive_layout(manager).layout
     assert [g.layers for g in layout.layer_groups] == [(0, 2), (1, 3)]
     assert {(b.layer, b.role) for b in layout.buffers if b.role == "tail"} == {
@@ -702,7 +734,7 @@ def test_declared_global_layer_ids_name_extra_internal_layers():
     }
     manager.get_disagg_global_layer_ids = lambda lg: declared[lg][:1]
     with pytest.raises(ValueError, match="declared global ids"):
-        global_layer_ids(manager, [0])
+        global_layer_ids(manager, [1, 0], layer_group=0)
 
 
 @pytest.mark.cpu_only
@@ -859,9 +891,10 @@ def check_buffers(mgr, layout):
         seen[(b.layer, b.role)] = b
         width = layout.pool_groups[b.pool[0]][b.pool[1]]
         assert 0 <= b.offset and b.offset + b.size <= width
-    internal = sorted({int(bid.layer_id) for bid in mgr.impl.all_buffer_ids})
-    global_of = dict(zip(internal, global_layer_ids(mgr, internal)))
-    native = {(global_of[int(bid.layer_id)], str(bid.role)) for bid in mgr.impl.all_buffer_ids}
+    native = set()
+    for lg, lids in enumerate(layer_groups(mgr)):
+        ids = dict(zip(lids, global_layer_ids(mgr, lids, layer_group=lg), strict=True))
+        native.update((ids[int(b.layer_id)], str(b.role)) for b in mgr.impl.buffer_grouping[lg])
     assert set(seen) == native
 
 
@@ -1180,9 +1213,12 @@ def test_the_deepseek_v4_layout_covers_every_virtual_layer_and_pool(
 
         # Buffers and layer groups name layers by global layer id: for virtual layers, model layer
         # times the number of attention types plus a type the internal layer holds.
-        internal = sorted(int(i) for group in mgr.impl.layer_grouping for i in group)
-        global_of = dict(zip(internal, global_layer_ids(mgr, internal)))
-        assert len(set(global_of.values())) == len(internal)
+        global_of = {
+            lid: gid
+            for lg, lids in enumerate(layer_groups(mgr))
+            for lid, gid in zip(lids, global_layer_ids(mgr, lids, layer_group=lg), strict=True)
+        }
+        assert len(set(global_of.values())) == len(global_of)
         virtual = mgr._layer_attn_to_layer_id
         num_types = max(t.value for t in type(next(iter(virtual))[1])) + 1
         for (model_layer, attn_type), layer_id in virtual.items():

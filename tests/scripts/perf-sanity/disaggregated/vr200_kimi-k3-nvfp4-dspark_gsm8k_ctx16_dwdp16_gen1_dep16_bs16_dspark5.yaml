@@ -74,7 +74,7 @@ worker_config:
       mamba_state_config:
         additional_snapshot_offsets_from_end: [0]
         enable_branch_snapshot: true
-      # Layer-group order: ssm, fp4_mla, fp8_mla, mla_hp_tail.
+      # Kimi model-layer order, followed by the HP ring: ssm, fp4_mla, fp8_mla, mla_hp_tail.
       pool_ratio: [0.455, 0.458333, 0.066667, 0.02]
       tokens_per_block: 128
       use_kv_cache_manager_v2: true

@@ -6565,8 +6565,9 @@ class RemoteLevelConfig(StrictBaseModel):
         status="prototype",
         description=
         "Split of `size` across layer groups, one positive weight per layer "
-        "group in KV cache manager v2 layer-group ID order (normalized). None "
-        "follows the hot tier's split.")
+        "group (normalized). The Kimi K3 hybrid manager uses model-layer order "
+        "followed by the HP ring and replay, as for its hot weights. Other managers use native "
+        "layer-group ID order. None follows the hot tier's split.")
 
     expected: Optional[RemoteExpectedDonorsConfig] = Field(
         default=None,
@@ -7000,8 +7001,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         min_length=1,
         status="prototype",
         description="Initial hot-tier byte ratios by layer group for KV cache "
-        "manager v2. Values map to KVCacheManagerV2 layer-group ID order and "
-        "must sum to 1.0. Cold tiers preserve the implied slot-count ratios. Hybrid Mamba "
+        "manager v2. Values must sum to 1.0. The Kimi K3 hybrid manager uses "
+        "model-layer order followed by the HP ring and replay. See the KV cache guide "
+        "for its short lists. Other managers use native layer-group ID order. Cold tiers "
+        "preserve the implied slot-count ratios. Hybrid Mamba "
         "models and DeepSeek-V4 use this directly, so avg_seq_len does not take "
         "effect when this is set.")
 

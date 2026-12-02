@@ -440,6 +440,8 @@ def test_kda_state_matches_head_by_head(servers, ctx, gen):
     order or the head split), so the reassembled state is wrong, or a replay buffer that is moved."""
     c, g = _pair(servers, ctx, gen)
     c_layers, g_layers = _layers(c, "kda"), _layers(g, "kda")
+    for side in (c, g):
+        assert {"recurrent_state", "replay_state"}.isdisjoint(r.name for r in side.config.regions)
     assert sorted(c_layers) == sorted(g_layers) == _KDA_LAYERS
     state, conv = str(MambaRole.SSM_STATE), str(MambaRole.CONV_STATE)
     c_mgr, g_mgr = c.manager, g.manager

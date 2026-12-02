@@ -18,6 +18,7 @@ Kimi K3's manager is the hybrid manager that appends a drafter's layers; the
 shared hybrid base describes only the model's own.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -53,6 +54,11 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     GpuCacheTierConfig,
     KVCacheManagerConfig,
     LayerId,
+    RegionAllocationUnit,
+    RegionBuffer,
+    RegionConfig,
+    RemoteCacheTierConfig,
+    ReusePolicy,
     SsmLayerConfig,
 )
 
@@ -468,7 +474,8 @@ _K3_TARGET_POOL_RATIO = [0.14, 0.635, 0.205, 0.02]
 
 def _k3_draft_pool_ratio_config(pool_ratio):
     manager = object.__new__(KimiK3HybridCacheManager)
-    manager._appended_draft_layer_specs = {3: None}
+    manager._draft_layer_specs = (_draft_spec(7),)
+    manager.layer_offsets = {7: 3}
     manager.max_seq_len = _K3_MAX_SEQ_LEN
     config = KVCacheManagerConfig(
         tokens_per_block=128,
@@ -523,9 +530,152 @@ def test_k3_pool_ratio_with_one_share_per_layer_group_is_used_as_given():
     assert manager._with_draft_pool_ratio(config) is config
 
 
+@pytest.mark.parametrize(
+    "configured",
+    [
+        pytest.param(_K3_TARGET_POOL_RATIO, id="fp4-limits-draft"),
+        pytest.param([0.14, 0.80, 0.04, 0.02], id="fp8-limits-draft"),
+        pytest.param([0.1, 0.5, 0.2, 0.18, 0.02], id="explicit-draft"),
+    ],
+)
+def test_k3_mla_regions_preserve_each_configured_pool_weight(configured):
+    manager, config = _k3_draft_pool_ratio_config(configured)
+    legacy = manager._with_draft_pool_ratio(config).initial_pool_ratio
+    ssm, fp4, fp8, draft, hp = config.layers
+
+    def region(name, layer_id, buffer, window=None):
+        return RegionConfig(
+            name=name,
+            allocation_unit=RegionAllocationUnit.TOKEN_BLOCK,
+            reuse_policy=ReusePolicy.REQUIRED,
+            buffers=[RegionBuffer(layer_id, buffer)],
+            window_size=window,
+        )
+
+    config = replace(
+        config,
+        layers=[
+            ssm,
+            AttentionLayerConfig(layer_id=fp4.layer_id, buffers=[]),
+            AttentionLayerConfig(layer_id=fp8.layer_id, buffers=[]),
+            draft,
+        ],
+        regions=[
+            region("fp4_mla_latent", fp4.layer_id, fp4.buffers[0]),
+            region("fp8_mla_latent", fp8.layer_id, fp8.buffers[0]),
+            region("mla_hp_ring", fp4.layer_id, hp.buffers[0], hp.sliding_window_size),
+        ],
+    )
+    # Native id order puts the layer-backed drafter before the three regions.
+    assert manager._with_draft_pool_ratio(config).initial_pool_ratio == pytest.approx(
+        [legacy[0], legacy[3], legacy[1], legacy[2], legacy[4]]
+    )
+
+
+@pytest.mark.parametrize("count", [2, 4, 5, 6, 7])
+def test_k3_pool_ratio_with_draft_records(count, tmp_path):
+    manager, config = _k3_draft_pool_ratio_config(None)
+    manager._kda_replay = SimpleNamespace(draft_records=True)
+    ssm, fp4, fp8, draft, hp = config.layers
+    recurrent = RegionConfig(
+        name="recurrent_state",
+        reuse_policy=ReusePolicy.REQUIRED,
+        buffers=[RegionBuffer(ssm.layer_id, BufferConfig(role="ssm_state", size=64 << 20))],
+    )
+    replay = RegionConfig(
+        name="replay_state",
+        fixed_slot_count=4,
+        buffers=[RegionBuffer(ssm.layer_id, BufferConfig(role="kda_state_tok", size=1 << 20))],
+    )
+    regions = [recurrent]
+    for name, layer, plane, window in [
+        ("fp4_mla_latent", fp4, fp4.buffers[0], None),
+        ("fp8_mla_latent", fp8, fp8.buffers[0], None),
+        ("mla_hp_ring", fp4, hp.buffers[0], 19),
+    ]:
+        regions.append(
+            RegionConfig(
+                name=name,
+                allocation_unit=RegionAllocationUnit.TOKEN_BLOCK,
+                reuse_policy=ReusePolicy.REQUIRED,
+                window_size=window,
+                buffers=[RegionBuffer(layer.layer_id, plane)],
+            )
+        )
+    regions.append(replay)
+    weights = list(range(1, count + 1))
+    ratio = [weight / sum(weights) for weight in weights]
+    config = replace(
+        config,
+        layers=[
+            SsmLayerConfig(layer_id=ssm.layer_id, buffers=[]),
+            AttentionLayerConfig(layer_id=fp4.layer_id, buffers=[]),
+            AttentionLayerConfig(layer_id=fp8.layer_id, buffers=[]),
+            draft,
+        ],
+        regions=regions,
+        initial_pool_ratio=ratio,
+    )
+    if count not in (4, 5, 6):
+        with pytest.raises(
+            ValueError, match="Accepted lengths: 4, 5, 6.*recurrent_state.*mla_hp_ring"
+        ):
+            manager._with_draft_pool_ratio(config)
+        return
+    drafter, recurrent, fp4, fp8, hp, replay = manager._with_draft_pool_ratio(
+        config
+    ).initial_pool_ratio
+    if count == 6:
+        assert [recurrent, fp4, fp8, drafter, hp, replay] == pytest.approx(ratio)
+    elif count == 5:
+        assert [recurrent + replay, fp4, fp8, drafter, hp] == pytest.approx(ratio)
+        remote = RemoteCacheTierConfig(
+            quota=2 << 30, path=str(tmp_path), pool_ratio=[12, 4, 3, 2, 1]
+        )
+        resolved = manager._with_draft_pool_ratio(
+            replace(config, cache_tiers=[config.cache_tiers[0], remote])
+        )
+        assert resolved.cache_tiers[1].pool_ratio == pytest.approx(
+            [2, 12 * 64 / 65, 4, 3, 1, 12 / 65]
+        )
+    else:
+        assert drafter / _K3_DRAFT_BLOCK_BYTES == pytest.approx(
+            min(fp4 / _K3_FP4_BLOCK_BYTES, fp8 / _K3_FP8_BLOCK_BYTES)
+        )
+        assert [recurrent + replay, fp4, fp8, hp] == pytest.approx(
+            [weight * (1 - drafter) for weight in ratio]
+        )
+
+
+@pytest.mark.parametrize("hot", [None, [0.8, 0.2]])
+def test_k3_remote_pool_ratio_keeps_recurrent_weight(hot, tmp_path):
+    manager, config = _k3_draft_pool_ratio_config(hot)
+    ssm, mla = config.layers[:2]
+    manager._draft_layer_specs = ()
+    remote = RemoteCacheTierConfig(quota=2 << 30, path=str(tmp_path), pool_ratio=[8, 2])
+    recurrent = RegionConfig(
+        name="recurrent_state",
+        reuse_policy=ReusePolicy.REQUIRED,
+        buffers=[RegionBuffer(ssm.layer_id, BufferConfig(role="ssm_state", size=64 << 20))],
+    )
+    config = replace(
+        config,
+        layers=[SsmLayerConfig(layer_id=ssm.layer_id, buffers=[]), mla],
+        regions=[recurrent],
+        cache_tiers=[config.cache_tiers[0], remote],
+    )
+    resolved = manager._with_draft_pool_ratio(config)
+    if hot is None:
+        assert resolved.initial_pool_ratio is None
+    else:
+        assert resolved.initial_pool_ratio == pytest.approx([0.2, 0.8])
+    assert resolved.cache_tiers[1].pool_ratio == [2, 8]
+    assert config.cache_tiers[1].pool_ratio == [8, 2]
+
+
 def test_k3_pool_ratio_of_another_length_is_rejected():
     manager, config = _k3_draft_pool_ratio_config([0.5, 0.5])
-    with pytest.raises(ValueError, match="one per target layer group \\(4\\)"):
+    with pytest.raises(ValueError, match="Accepted lengths: 4, 5"):
         manager._with_draft_pool_ratio(config)
 
 

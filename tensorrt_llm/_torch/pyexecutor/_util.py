@@ -1551,6 +1551,9 @@ class KvCacheCreator:
             extra_kwargs.update(
                 shared_draft_block_width=self._unified_drafter_block_width())
         if not is_draft:
+            extra_kwargs.update(
+                _kda_draft_records_kwargs(self._model_engine, manager_cls,
+                                          self._speculative_config))
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
@@ -4764,6 +4767,22 @@ def _mamba_conv_layout_kwargs(kv_cache_manager_cls: type,
     return {"model_type": model_type}
 
 
+def _kda_draft_records_kwargs(model_engine: Optional[ModelEngine],
+                              kv_cache_manager_cls: type,
+                              spec_config: Optional[SpeculativeConfig]) -> dict:
+    """``kda_draft_records`` for a KDA manager whose model keeps the drafts' records.
+
+    The manager and its cost estimate both take it: the records set the layout of
+    the fixed replay pool, which the estimate prices.
+    """
+    backbone = getattr(getattr(model_engine, "model", None), "model", None)
+    if (spec_config is not None and isinstance(kv_cache_manager_cls, type)
+            and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
+            and getattr(backbone, "kda_draft_records", False)):
+        return {"kda_draft_records": True}
+    return {}
+
+
 def _uses_gdn_mtp_replay(model: torch.nn.Module) -> bool:
     """Whether ``model``'s GDN layers can verify drafts with the GDN MTP replay kernels.
 
@@ -5063,11 +5082,9 @@ def _create_kv_cache_manager(
         # it), so the params pass through unscaled.
         kda_extra_kwargs = _mamba_conv_layout_kwargs(kv_cache_manager_cls,
                                                      "kimi_linear")
-        backbone = getattr(getattr(model_engine, "model", None), "model", None)
-        if (spec_config is not None
-                and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
-                and getattr(backbone, "kda_draft_records", False)):
-            kda_extra_kwargs["kda_draft_records"] = True
+        kda_extra_kwargs.update(
+            _kda_draft_records_kwargs(model_engine, kv_cache_manager_cls,
+                                      spec_config))
         from ..modules.kimi_kda.cache_manager import uses_kda_mtp_replay
         if (spec_config is not None
                 and issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)

@@ -410,22 +410,6 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
         if not isinstance(layout, RoleLayout):
             raise ValueError(f"Invalid disaggregation role layout {layout!r} for role {role!s}")
 
-    def _window_size_for_layer(internal_layer_id: int):
-        if internal_layer_id < len(config.layers):
-            return getattr(config.layers[internal_layer_id], "window_size", None)
-
-        if hasattr(manager, "_layer_attn_to_layer_id"):
-            for (model_layer, _attn_type), layer_id in manager._layer_attn_to_layer_id.items():
-                if layer_id != internal_layer_id:
-                    continue
-                local_layer = manager.layer_offsets.get(model_layer)
-                if local_layer is not None and local_layer < len(config.layers):
-                    return getattr(config.layers[local_layer], "window_size", None)
-                if model_layer < len(config.layers):
-                    return getattr(config.layers[model_layer], "window_size", None)
-
-        raise ValueError(f"Cannot resolve layer config for internal layer {internal_layer_id}")
-
     virtual_layer_mapping = getattr(manager, "_layer_attn_to_layer_id", None)
     model_layer_by_internal_id: dict[int, int] = {}
     if virtual_layer_mapping is not None:
@@ -572,11 +556,10 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
 
             # The group field describes its first head-sharded view; each
             # view carries the actual geometry used for transfer.
-            first_local_layer = all_internal_layer_ids[0]
             num_kv_heads = next(
                 (view.num_kv_heads for view in pool_views if view.num_kv_heads is not None), 0
             )
-            sliding_window_size = _window_size_for_layer(first_local_layer)
+            sliding_window_size = manager.layer_group_window_size(layer_group_id)
 
             layer_groups_by_id[layer_group_id] = AttentionLayerGroup(
                 pool_group_idx=storage_pg_to_list_idx[storage_pg_idx],

@@ -120,6 +120,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ReusePolicy,
     ReuseScope,
     SsmLayerConfig,
+    SsmLifeCycle,
     SwaScratchReuseConfig,
     TokenIdExt,
     _KVCache,
@@ -139,6 +140,7 @@ from ..conversation_activity import request_conversation_key
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
     KVCacheV2IterationStatsReport,
+    KVCacheV2LifeCycleDesc,
     KVCacheV2LifeCycleIterationStats,
     KVCacheV2PoolGroupIterationStats,
     KVCacheV2SsmLifeCycleIterationStats,
@@ -3556,6 +3558,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     attention_only=isinstance(self.event_manager, StreamingKVCacheEventManager)
                 )
             )
+            self.event_manager.set_layer_group_regions(self._get_event_regions_by_layer_group())
             self.event_manager.add_created_event(
                 self._get_event_num_blocks_per_cache_level(config.cache_tiers, tokens_per_block),
                 self._get_event_layer_group_ids(),
@@ -3661,9 +3664,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._commit_branch_snapshots = (
             block_reuse_config.enable_branch_snapshot and self.enable_block_reuse
         )
-        has_swa_layers = self._commit_branch_snapshots and any(
-            getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
-        )
+        has_swa_layers = self._commit_branch_snapshots and self._has_windowed_layer_group()
         # A paired draft pool caps the target lookup at the common reuse depth,
         # which hides the fork, so joint reuse records no SWA branch points.
         if has_swa_layers and self.enable_joint_kv_cache_reuse and not self.is_draft:
@@ -4587,33 +4588,41 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"{self._describe_page_indices(kv_cache, layer_group_id)}"
             )
 
+    @cached_property
+    def group_life_cycles(self) -> tuple[AttnLifeCycle | SsmLifeCycle, ...]:
+        """Native life cycles in layer-group order, fixed at construction."""
+        return tuple(
+            self.impl.get_group_life_cycle(group) for group in range(len(self._layer_ids_by_group))
+        )
+
+    def layer_group_window_size(self, group: int) -> int | None:
+        """Sliding window in tokens, or None for full history and recurrent state."""
+        life_cycle = self.group_life_cycles[group]
+        return life_cycle.window_size if isinstance(life_cycle, AttnLifeCycle) else None
+
+    def _has_windowed_layer_group(self) -> bool:
+        return any(
+            self.layer_group_window_size(group) is not None
+            for group in range(len(self.group_life_cycles))
+        )
+
     def _get_event_window_sizes_by_layer_group(
         self, attention_only: bool = False
     ) -> Dict[int, int]:
-        # Assumes every layer listed in a group shares the same sliding_window_size,
-        # which is part of the lifecycle identity. Only the
-        # first layer's window is read; if the grouping policy ever permits
-        # mixed windows in one group, this needs to fan out per-layer. A layer
-        # can belong to several groups through buffer policy overrides.
-        #
-        # `attention_only` is set for the streaming event manager, which tracks
-        # attention prefix reuse only: excluding SSM and other non-attention life cycles
-        # prevents a state life cycle (which reports max_seq_len as its window) from
-        # tying with the attention life cycle and being selected as the event target.
-        # The buffered manager keeps every layer group, so its windows are unchanged.
+        # Streaming prefix events select an attention group. Buffered events include state groups.
+        return {
+            group: self._stats_window_size(self.layer_group_window_size(group))
+            for group, life_cycle in enumerate(self.group_life_cycles)
+            if not attention_only or isinstance(life_cycle, AttnLifeCycle)
+        }
 
-        def get_event_window_size(layer_config: object) -> int:
-            window_size = getattr(layer_config, "sliding_window_size", None)
-            return self.max_seq_len if window_size is None else int(window_size)
-
-        window_sizes: Dict[int, int] = {}
-        for layer_group_id, layer_ids in enumerate(self._layer_ids_by_group):
-            # Native bindings expose grouping, not the private Python lifecycle registry.
-            layer_config = self.kv_cache_manager_py_config.layers[int(layer_ids[0])]
-            if attention_only and not isinstance(layer_config, AttentionLayerConfig):
-                continue
-            window_sizes[int(layer_group_id)] = get_event_window_size(layer_config)
-        return window_sizes
+    def _get_event_regions_by_layer_group(self) -> Dict[int, str]:
+        """Region name of each layer group that is a declared region's life cycle."""
+        return {
+            group_id: region.name
+            for region in self.region_layout.regions
+            for group_id in self.get_region_group_ids(region.name)
+        }
 
     def _format_kv_cache_pool_lifecycle_entry(self, layer_id: LayerId, role: DataRole) -> str:
         for pool_group in self.impl.pool_group_descs:
@@ -4623,10 +4632,12 @@ class KVCacheManagerV2(BaseResourceManager):
                         if int(buffer_id.layer_id) == int(layer_id) and str(buffer_id.role) == str(
                             role
                         ):
+                            region = self.region_layout.owner(int(layer_id), role)
                             return (
                                 f"role={role!s}, "
                                 f"pool_group_id={int(pool_group.pool_group_index)}, "
                                 f"layer_group_id={int(variant.layer_group_id)}"
+                                + ("" if region is None else f", region={region.name}")
                             )
         return f"role={role!s}, pool_group_id=?, layer_group_id=?"
 
@@ -4654,11 +4665,17 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _log_kv_cache_pool_lifecycle_mapping(self) -> None:
         entries = OrderedDict()
-        for layer in self.kv_cache_manager_py_config.layers:
-            for buffer in layer.buffers:
-                entries.setdefault(
-                    self._format_kv_cache_pool_lifecycle_entry(layer.layer_id, buffer.role), None
-                )
+        config = self.kv_cache_manager_py_config
+        buffers = [
+            *((layer.layer_id, buffer.role) for layer in config.layers for buffer in layer.buffers),
+            *(
+                (region_buffer.layer_id, region_buffer.buffer.role)
+                for region in config.regions
+                for region_buffer in region.buffers
+            ),
+        ]
+        for layer_id, role in buffers:
+            entries.setdefault(self._format_kv_cache_pool_lifecycle_entry(layer_id, role), None)
 
         if not entries:
             return
@@ -5664,20 +5681,32 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
     def _remove_zero_size_buffers(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
-        """Exclude empty buffers before creating the runtime storage pools."""
+        """Exclude empty buffers before creating the runtime storage pools.
+
+        A layer a declared region covers stays even with no buffers of its own:
+        the region's buffers sit on it once laid out.
+        """
+        region_layers = {
+            region_layer.model_layer
+            for region in self.region_layout.regions
+            for region_layer in region.layers
+        }
         if config.layers and all(
-            layer.buffers and all(buffer.size != 0 for buffer in layer.buffers)
+            all(buffer.size != 0 for buffer in layer.buffers)
+            and (layer.buffers or int(layer.layer_id) in region_layers)
             for layer in config.layers
         ):
             return config
 
         # Inspect the final buffers: a layer with no attention KV heads can
-        # still own recurrent-state or other buffers added by a subclass.
+        # still own recurrent-state or other buffers added by a subclass. A
+        # layer that a declared region covers stays, with no buffers of its own
+        # when the region holds all its state: it places the region's buffers.
         layers: list[AttentionLayerConfig | SsmLayerConfig] = []
         retained_layer_ids = []
         for layer in config.layers:
             buffers = [buffer for buffer in layer.buffers if buffer.size != 0]
-            if buffers:
+            if buffers or int(layer.layer_id) in region_layers:
                 retained_layer_ids.append(int(layer.layer_id))
                 layer_id = LayerId(len(layers))
                 if isinstance(layer, AttentionLayerConfig):
@@ -7248,13 +7277,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.enable_swa_scratch_reuse
             or self.block_reuse_policy != BlockReusePolicy.ALL_REUSABLE
         )
-        return not (
-            swa_window_only_at_chunk_end
-            and any(
-                getattr(layer, "sliding_window_size", None)
-                for layer in self.impl.init_config.layers
-            )
-        )
+        return not (swa_window_only_at_chunk_end and self._has_windowed_layer_group())
 
     def request_prefix_snapshot(self, owner: LlmRequest, num_tokens: int) -> bool:
         """Make the first ``num_tokens`` of ``owner``'s prompt reusable once computed.
@@ -7932,21 +7955,16 @@ class KVCacheManagerV2(BaseResourceManager):
     def _life_cycle_by_layer_group(self) -> List[AttnLifeCycle]:
         """Attention life cycle per layer group.
 
-        The layers listed in a group share its window and sinks, which is how
-        the lifecycle identity groups buffers, so the first layer describes the
-        group, including when buffer policies split a layer. A group
-        with no window -- full attention, or a group whose layers carry no
-        window at all -- yields an empty stale range.
+        An attention group, a layer config's or a region's, is described by its
+        native life cycle, which carries its window and sinks. A group with no
+        window, and a state group, yields an empty stale range.
         """
         if self._layer_group_life_cycles is None:
-            layers = self.kv_cache_manager_py_config.layers
             self._layer_group_life_cycles = [
-                AttnLifeCycle.make(
-                    getattr(layer, "window_size", None),
-                    getattr(layer, "num_sink_tokens", None),
-                    self.tokens_per_block,
-                )
-                for layer in (layers[int(layer_ids[0])] for layer_ids in self._layer_ids_by_group)
+                life_cycle
+                if isinstance(life_cycle, AttnLifeCycle)
+                else AttnLifeCycle.make(None, None, self.tokens_per_block)
+                for life_cycle in self.group_life_cycles
             ]
         return self._layer_group_life_cycles
 
@@ -8636,11 +8654,6 @@ class KVCacheManagerV2(BaseResourceManager):
     def _stats_window_size(self, window_size: Optional[int]) -> int:
         return self.max_seq_len if window_size is None else int(window_size)
 
-    def _stats_life_cycle_window_size(self, life_cycle) -> Optional[int]:
-        if not isinstance(life_cycle, AttnLifeCycle):
-            return None
-        return self._stats_window_size(life_cycle.window_size)
-
     def _get_storage_statistics(self, cache_level: CacheLevel):
         return self.impl.get_storage_statistics(cache_level)
 
@@ -8683,7 +8696,12 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return [_CACHE_TIER_NAMES.get(tier, str(tier)) for tier in self.impl.cache_tier_list]
 
-    def _stats_life_cycle_metadata(self) -> dict[int, tuple[int, Optional[int], str]]:
+    def _stats_life_cycle_metadata(self) -> dict[int, KVCacheV2LifeCycleDesc]:
+        """Descriptor of every life cycle (layer group) that holds buffers, by life cycle id.
+
+        The kind is ``attention`` or ``ssm``; the region is the name of the
+        declared region whose life cycle it is, or None for a layer config's.
+        """
         # life cycle (== layer group) -> pool group is static structure exposed by
         # the public pool_group_descs API; no introspection needed.
         pool_groups_by_life_cycle = {
@@ -8691,26 +8709,44 @@ class KVCacheManagerV2(BaseResourceManager):
             for pool_group in self.impl.pool_group_descs
             for variant in pool_group.slot_desc.variants
         }
+        regions = self._get_event_regions_by_layer_group()
 
-        metadata: dict[int, tuple[int, Optional[int], str]] = {}
+        metadata: dict[int, KVCacheV2LifeCycleDesc] = {}
         for life_cycle_id, layer_ids in enumerate(self._layer_ids_by_group):
             if not layer_ids:
                 continue
-            # Buffer policies can split a layer without changing its kind or window.
-            layer = self.kv_cache_manager_py_config.layers[int(layer_ids[0])]
-            is_attention = isinstance(layer, AttentionLayerConfig)
-            metadata[life_cycle_id] = (
-                int(pool_groups_by_life_cycle[life_cycle_id]),
-                self._stats_window_size(layer.sliding_window_size) if is_attention else None,
-                "attention" if is_attention else "ssm",
+            life_cycle = self.group_life_cycles[life_cycle_id]
+            is_attention = isinstance(life_cycle, AttnLifeCycle)
+            metadata[life_cycle_id] = KVCacheV2LifeCycleDesc(
+                life_cycle_id=life_cycle_id,
+                pool_group_id=int(pool_groups_by_life_cycle[life_cycle_id]),
+                window_size=self._stats_window_size(life_cycle.window_size)
+                if is_attention
+                else None,
+                kind="attention" if is_attention else "ssm",
+                region=regions.get(life_cycle_id),
             )
         return metadata
 
+    @staticmethod
+    def _stats_pool_group_members(
+        life_cycle_ids: Iterable[int], life_cycle_metadata: dict[int, KVCacheV2LifeCycleDesc]
+    ) -> tuple[tuple[int, ...], tuple[str, ...]]:
+        """A pool group's life cycles, ascending, and the names of the regions among them."""
+        life_cycle_ids = tuple(sorted(life_cycle_ids))
+        regions = tuple(
+            life_cycle_metadata[life_cycle_id].region
+            for life_cycle_id in life_cycle_ids
+            if life_cycle_id in life_cycle_metadata
+            and life_cycle_metadata[life_cycle_id].region is not None
+        )
+        return life_cycle_ids, regions
+
     def _storage_pool_groups_by_window(self) -> dict[int, set[int]]:
         pool_groups_by_window: dict[int, set[int]] = defaultdict(set)
-        for pool_group_id, window_size, _ in self._stats_life_cycle_metadata().values():
-            if window_size is not None:
-                pool_groups_by_window[window_size].add(pool_group_id)
+        for desc in self._stats_life_cycle_metadata().values():
+            if desc.window_size is not None:
+                pool_groups_by_window[desc.window_size].add(desc.pool_group_id)
         return pool_groups_by_window
 
     def _get_and_reset_iteration_peak_block_stats_by_level(self, num_cache_levels: int):
@@ -8877,7 +8913,8 @@ class KVCacheManagerV2(BaseResourceManager):
         pool_group_deltas: dict[int, KVCacheIterationStatsDelta] = {}
 
         for life_cycle_id, delta in raw_iteration_stats.items():
-            pool_group_id, window_size, _ = life_cycle_metadata[int(life_cycle_id)]
+            desc = life_cycle_metadata[int(life_cycle_id)]
+            pool_group_id, window_size = desc.pool_group_id, desc.window_size
 
             pool_group_delta = self._filter_iteration_stats_delta(
                 delta, KV_CACHE_ITERATION_STATS_POOL_GROUP_FIELDS
@@ -8938,6 +8975,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self,
         pool_group_id: int,
         windows_by_pool_group: dict[int, tuple[int, ...]],
+        life_cycle_metadata: dict[int, KVCacheV2LifeCycleDesc],
         primary_stats,
         secondary_stats_by_level,
         primary_peak_stats,
@@ -8945,10 +8983,20 @@ class KVCacheManagerV2(BaseResourceManager):
         pool_group_delta,
     ) -> KVCacheV2PoolGroupIterationStats:
         primary_pool_group_stats = primary_stats[pool_group_id]
+        life_cycle_ids, regions = self._stats_pool_group_members(
+            (
+                desc.life_cycle_id
+                for desc in life_cycle_metadata.values()
+                if desc.pool_group_id == pool_group_id
+            ),
+            life_cycle_metadata,
+        )
         return KVCacheV2PoolGroupIterationStats(
             pool_group_id=pool_group_id,
             slot_size=self._stats_slot_sizes(primary_pool_group_stats),
             window_sizes=windows_by_pool_group.get(pool_group_id, ()),
+            life_cycle_ids=life_cycle_ids,
+            regions=regions,
             stats=self._build_iteration_stats(
                 (pool_group_id,),
                 (),
@@ -8994,14 +9042,20 @@ class KVCacheManagerV2(BaseResourceManager):
             level_ids = [(cold_pool_group_id,) for _ in secondary_stats_by_level]
             cold_stats = secondary_stats_by_level[0][cold_pool_group_id]
             window_sizes = {
-                life_cycle_metadata[life_cycle_id][1]
+                life_cycle_metadata[life_cycle_id].window_size
                 for life_cycle_id in life_cycles
-                if life_cycle_metadata.get(life_cycle_id, (None, None, None))[1] is not None
+                if life_cycle_id in life_cycle_metadata
+                and life_cycle_metadata[life_cycle_id].window_size is not None
             }
+            life_cycle_ids, regions = self._stats_pool_group_members(
+                life_cycles, life_cycle_metadata
+            )
             report[cold_pool_group_id] = KVCacheV2PoolGroupIterationStats(
                 pool_group_id=cold_pool_group_id,
                 slot_size=self._stats_slot_sizes(cold_stats),
                 window_sizes=tuple(sorted(window_sizes)),
+                life_cycle_ids=life_cycle_ids,
+                regions=regions,
                 stats=self._build_iteration_stats(
                     (),
                     level_ids,
@@ -9027,13 +9081,10 @@ class KVCacheManagerV2(BaseResourceManager):
         reused_blocks_by_level=None,
         connector_reused_blocks: int = 0,
     ) -> KVCacheV2LifeCycleIterationStats:
-        pool_group_id, window_size, kind = life_cycle_metadata[life_cycle_id]
-        assert kind == "attention"
+        desc = life_cycle_metadata[life_cycle_id]
+        assert desc.kind == "attention"
         return KVCacheV2LifeCycleIterationStats(
-            life_cycle_id=life_cycle_id,
-            pool_group_id=pool_group_id,
-            window_size=window_size,
-            kind=kind,
+            life_cycle=desc,
             stats=self._build_iteration_stats(
                 (),
                 (),
@@ -9059,12 +9110,11 @@ class KVCacheManagerV2(BaseResourceManager):
         life_cycle_metadata,
         snapshot_delta,
     ) -> KVCacheV2SsmLifeCycleIterationStats:
-        pool_group_id, window_size, kind = life_cycle_metadata[life_cycle_id]
-        assert kind == "ssm"
-        assert window_size is None
+        desc = life_cycle_metadata[life_cycle_id]
+        assert desc.kind == "ssm"
+        assert desc.window_size is None
         return KVCacheV2SsmLifeCycleIterationStats(
-            life_cycle_id=life_cycle_id,
-            pool_group_id=pool_group_id,
+            life_cycle=desc,
             snapshot_stats=KVCacheV2SsmSnapshotIterationStats(
                 iter_snapshot_lookups=snapshot_delta.iter_snapshot_lookups,
                 iter_snapshot_hits=snapshot_delta.iter_snapshot_hits,
@@ -9488,6 +9538,7 @@ class KVCacheManagerV2(BaseResourceManager):
             pool_group_id: self._build_pool_group_iteration_stats(
                 pool_group_id,
                 windows_by_pool_group,
+                life_cycle_metadata,
                 primary_stats,
                 secondary_stats_by_level,
                 primary_peak_stats,
@@ -9566,6 +9617,7 @@ class KVCacheManagerV2(BaseResourceManager):
             connector_cached_tokens=(
                 connector_cached_tokens if self._connector_reports_cached_tokens() else None
             ),
+            life_cycles=life_cycle_metadata,
         )
 
     def _connector_reports_cached_tokens(self) -> bool:
