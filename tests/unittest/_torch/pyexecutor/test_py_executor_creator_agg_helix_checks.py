@@ -27,11 +27,15 @@ def _args(**overrides: object) -> SimpleNamespace:
     ("sm_version", "overrides", "error"),
     [
         (90, {}, "SM100 or newer"),
-        (100, {"sparse_attention_config": SimpleNamespace(algorithm="dsa")}, "dense MLA only"),
+        (
+            100,
+            {"sparse_attention_config": SimpleNamespace(algorithm="dsa")},
+            "TLLM_HELIX_AGG_ENABLE_DSA",
+        ),
         (
             100,
             {"sparse_attention_config": SimpleNamespace(algorithm="skip_softmax")},
-            "including skip_softmax",
+            "not sparse attention 'skip_softmax'",
         ),
         (100, {"enable_chunked_prefill": False}, "requires chunked prefill"),
         (
@@ -43,8 +47,9 @@ def _args(**overrides: object) -> SimpleNamespace:
     ids=["pre_sm100", "sparse", "sparse_skip_softmax", "no_chunked_prefill", "kv_cache_manager_v1"],
 )
 def test_agg_helix_args_rejected_before_model_load(
-    sm_version: int, overrides: dict[str, object], error: str
+    monkeypatch, sm_version: int, overrides: dict[str, object], error: str
 ) -> None:
+    monkeypatch.delenv("TLLM_HELIX_AGG_ENABLE_DSA", raising=False)
     with patch.object(py_executor_creator, "get_sm_version", return_value=sm_version):
         with pytest.raises((NotImplementedError, ValueError), match=error):
             _validate_agg_helix_args(_args(**overrides))
@@ -55,3 +60,10 @@ def test_agg_helix_args_accepted(use_kv_cache_manager_v2: bool | str) -> None:
     kv_cache_config = SimpleNamespace(use_kv_cache_manager_v2=use_kv_cache_manager_v2)
     with patch.object(py_executor_creator, "get_sm_version", return_value=100):
         _validate_agg_helix_args(_args(kv_cache_config=kv_cache_config))
+
+
+def test_agg_helix_args_accept_dsa_with_opt_in(monkeypatch) -> None:
+    monkeypatch.setenv("TLLM_HELIX_AGG_ENABLE_DSA", "1")
+    sparse = SimpleNamespace(algorithm="dsa")
+    with patch.object(py_executor_creator, "get_sm_version", return_value=100):
+        _validate_agg_helix_args(_args(sparse_attention_config=sparse))
