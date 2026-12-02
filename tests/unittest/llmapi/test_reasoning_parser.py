@@ -2176,3 +2176,14 @@ def test_auto_detect_glm4_moe(tmp_path, jinja, expected):
 
     assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
         expected)
+
+
+def test_auto_detect_glm4_moe_lite(tmp_path):
+    """GLM-4.7-Flash reports glm4_moe_lite and ships the GLM-4.7 template."""
+    model_dir = str(tmp_path / "GLM-4.7-Flash")
+    _write_qwen3_checkpoint(model_dir,
+                            "glm4_moe_lite",
+                            jinja=_GLM47_TEMPLATE,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert resolve_auto_reasoning_parser(model_dir) == "glm47"
