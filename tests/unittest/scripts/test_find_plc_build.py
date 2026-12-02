@@ -138,7 +138,7 @@ def test_find_plc_build_rejects_unsupported_scan_mode(monkeypatch):
     assert not called
 
 
-def test_main_scan_mode_cli_behavior(monkeypatch, capsys):
+def test_main_scan_mode_cli_behavior(monkeypatch, capfd):
     builds = [
         _make_build(101, result="UNSTABLE", scan_mode="pre_merge"),
     ]
@@ -161,7 +161,7 @@ def test_main_scan_mode_cli_behavior(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc_info:
         find_plc_build.main()
     assert exc_info.value.code == 1
-    assert "scanMode=release" in capsys.readouterr().err
+    assert "scanMode=release" in capfd.readouterr().err
 
     # Default CLI invocation (no --scan-mode) preserves pre_merge lookup.
     monkeypatch.setattr(
@@ -170,7 +170,7 @@ def test_main_scan_mode_cli_behavior(monkeypatch, capsys):
         ["find_plc_build.py", "--commit", COMMIT, "--jenkins-base", JENKINS_BASE],
     )
     find_plc_build.main()
-    assert json.loads(capsys.readouterr().out) == {
+    assert json.loads(capfd.readouterr().out) == {
         "build_id": 101,
         "result": "UNSTABLE",
         "url": f"{JENKINS_BASE}/101/",
@@ -192,7 +192,7 @@ def test_main_scan_mode_cli_behavior(monkeypatch, capsys):
         ],
     )
     find_plc_build.main()
-    assert json.loads(capsys.readouterr().out) == {
+    assert json.loads(capfd.readouterr().out) == {
         "build_id": 108,
         "result": "SUCCESS",
         "url": f"{JENKINS_BASE}/108/",
