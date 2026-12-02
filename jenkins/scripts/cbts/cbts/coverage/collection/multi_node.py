@@ -16,6 +16,8 @@ import sqlite3
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,6 +35,8 @@ def process_role(argv: list[str], *, outer_pytest: bool = False) -> str:
     modules = {"tensorrt_llm.llmapi.mgmn_leader_node", "tensorrt_llm.llmapi.mgmn_worker_node"}
     if modules.intersection(argv) and "--action" not in argv:
         rank = os.environ.get("SLURM_PROCID", os.environ.get("OMPI_COMM_WORLD_RANK", ""))
+        if os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1":
+            rank = {"CTX_0": "0", "GEN_0": "1"}.get(os.environ.get("DISAGG_SERVING_TYPE"), "")
         if rank.isdecimal() and 0 <= int(rank) < world:
             return f"mpi-rank={int(rank)},{topology}"
     if outer_pytest:
@@ -54,6 +58,13 @@ class RankSynchronization:
         self.tracker = tracker
         self.role = role
         self.directory = Path(tracker.data_dir) / f".cbtscov.{tracker.stage}.ranks"
+        self.scope = ""
+        self.expected_ranks = list(range(int(os.environ["CBTS_MPI_WORLD_SIZE"])))
+        if os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1":
+            self.scope = os.environ["DISAGG_SERVING_TYPE"]
+            self.directory /= self.scope
+            marker += f".{self.scope}"
+            self.expected_ranks = {"CTX_0": [0], "GEN_0": [1]}.get(self.scope, [])
         self.request = self.directory / "request.json"
         self.world = int(os.environ["CBTS_MPI_WORLD_SIZE"])
         self.rank = (
@@ -64,6 +75,7 @@ class RankSynchronization:
 
     def synchronize(self, nodeid: str, phase: str) -> bool:
         """Wait for every service rank; failures invalidate coverage, never the test."""
+        started = time.monotonic()
         token = uuid.uuid4().hex
         try:
             if phase == "start":
@@ -72,10 +84,12 @@ class RankSynchronization:
                 temporary.write_text(nodeid, encoding="utf-8")
                 temporary.replace(self.marker)
             if phase == "flush":
-                self.tracker.note_rank_flush(nodeid, token)
+                self.tracker.note_rank_flush(
+                    nodeid, token, expected_ranks=self.expected_ranks, scope=self.scope
+                )
             _write_json(self.request, {"token": token, "test": nodeid, "phase": phase})
             deadline = time.monotonic() + float(os.environ.get("CBTS_RANK_TIMEOUT_SECONDS", "120"))
-            pending = set(range(self.world))
+            pending = set(self.expected_ranks)
             while pending:
                 for rank in tuple(pending):
                     receipt = self.directory / f"{token}.rank{rank}.json"
@@ -100,6 +114,12 @@ class RankSynchronization:
         except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"[cbts] rank synchronization failed: {exc}", file=sys.stderr)
             return False
+        finally:
+            print(
+                f"[cbts] rank-sync stage={self.tracker.stage} scope={self.scope or 'aggregated'} "
+                f"phase={phase} seconds={time.monotonic() - started:.3f} test={nodeid}",
+                file=sys.stderr,
+            )
 
     def poll(self) -> None:
         """Run in each rank's context-poller thread; acknowledge only published saves."""
@@ -119,7 +139,7 @@ class RankSynchronization:
                 self.tracker.switch_test_context(nodeid)
                 path, ok = None, True
             elif phase == "flush":
-                self.tracker.note_rank_flush(nodeid, token)
+                self.tracker.note_rank_flush(nodeid, token, scope=self.scope)
                 path = self.tracker.save()
                 ok = path is not None and self.tracker.has_touches(nodeid)
             else:
@@ -139,11 +159,45 @@ class RankSynchronization:
 _ROLE_RE = re.compile(r"/(mpi-rank=(\d+)|mpi-coordinator),world=(\d+),nodes=(\d+)/(.+)\.X")
 
 
-def rank_completeness(connection: sqlite3.Connection) -> list[dict]:
+def functional_topology(stage: str) -> tuple[int, int] | None:
+    """Return the expected topology for the twelve functional multi-node shards."""
+    if re.fullmatch(r"GB200-8_GPUs-2_Nodes-PyTorch-(?:[1-2]|Post-Merge-[1-3])", stage):
+        return 8, 2
+    match = re.fullmatch(
+        r"GB300-(8_GPUs-2_Nodes|16_GPUs-4_Nodes)-PyTorch-SingleNvlinkDomain-Post-Merge-[1-3]",
+        stage,
+    )
+    if match:
+        return (16, 4) if match[1].startswith("16_") else (8, 2)
+    if stage == "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1":
+        return 2, 2
+    return None
+
+
+def junit_multi_node_cases(paths: Iterable[str]) -> set[tuple[str, str]]:
+    """Recover expected cases independently of coverage, including wholly lost archives."""
+    cases = set()
+    for path in paths:
+        for case in ET.parse(path).iter("testcase"):
+            stage, separator, classname = case.get("classname", "").partition(".")
+            if not separator or functional_topology(stage) is None:
+                continue
+            parts = classname.split(".")
+            split = next((i for i, part in enumerate(parts) if part.startswith("Test")), len(parts))
+            module = "/".join(parts[:split]) + ".py"
+            test = "::".join([module, *parts[split:], case.attrib["name"]])
+            cases.add((stage, test))
+    return cases
+
+
+def rank_completeness(
+    connection: sqlite3.Connection, expected_cases: Iterable[tuple[str, str]] = ()
+) -> list[dict]:
     """Require each expected rank's final flush proof in the merged database."""
     cases: dict[tuple[str, str], dict] = {}
     proofs: dict[tuple[str, str, str], set[int]] = {}
-    requested: dict[tuple[str, str], set[str]] = {}
+    requested: dict[tuple[str, str], dict[str, set[int]]] = {}
+    scopes: dict[tuple[str, str], set[str]] = {}
     for process, value in connection.execute(
         "SELECT process, value FROM process_diagnostic_rows WHERE key GLOB 'multi_node_flush:*'"
     ):
@@ -166,7 +220,11 @@ def rank_completeness(connection: sqlite3.Connection) -> list[dict]:
             },
         )
         if role == "mpi-coordinator":
-            requested.setdefault(case, set()).add(record["token"])
+            requested.setdefault(case, {})[record["token"]] = set(
+                record.get("expected_ranks", range(int(world)))
+            )
+            if record.get("scope") and record["touched"]:
+                scopes.setdefault(case, set()).add(record["scope"])
             item["coordinator"] |= record["touched"]
         elif record["touched"]:
             item["ranks"].add(int(rank))
@@ -178,12 +236,35 @@ def rank_completeness(connection: sqlite3.Connection) -> list[dict]:
             "SELECT test, stage, outcome, tainted FROM test_case_meta"
         )
     }
+    seen_stages = {stage for stage, _test in cases}
+    observed = {(stage, test) for stage, test in outcomes if stage in seen_stages and test}
+    for stage, test in set(expected_cases) | observed:
+        topology = functional_topology(stage)
+        if topology is not None:
+            cases.setdefault(
+                (stage, test),
+                dict(
+                    stage=stage,
+                    test=test,
+                    world=topology[0],
+                    nodes=topology[1],
+                    ranks=set(),
+                    hosts=set(),
+                    coordinator=False,
+                ),
+            )
     result = []
     for case, item in sorted(cases.items()):
-        tokens = requested.get(case, set())
+        tokens = requested.get(case, {})
         missing = set()
-        for token in tokens:
-            missing.update(set(range(item["world"])) - proofs.get((*case, token), set()))
+        for token, expected in tokens.items():
+            missing.update(expected - proofs.get((*case, token), set()))
+        missing_scopes = []
+        if "FUNCTIONAL-ONLY" in item["stage"]:
+            missing_scopes = sorted(
+                {"CTX_0", "GEN_0", "DISAGG_SERVER", "BENCHMARK"} - scopes.get(case, set())
+            )
+            item["missing_roles"] = missing_scopes
         item["flush_requested"] = bool(tokens)
         item["missing_flush_ranks"] = sorted(missing)
         item["missing_ranks"] = sorted(set(range(item["world"])) - item["ranks"])
@@ -196,6 +277,7 @@ def rank_completeness(connection: sqlite3.Connection) -> list[dict]:
             and item["flush_requested"]
             and not item["missing_flush_ranks"]
             and not item["missing_ranks"]
+            and not missing_scopes
             and len(item["hosts"]) == item["nodes"]
         )
         result.append(item)

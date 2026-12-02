@@ -30,7 +30,7 @@ from html import escape
 import click
 
 from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
-from cbts.coverage.collection.multi_node import rank_completeness
+from cbts.coverage.collection.multi_node import junit_multi_node_cases, rank_completeness
 from cbts.coverage.collection.pystart import read_source_config
 
 
@@ -236,6 +236,9 @@ def write_summary_html(
 
 @click.command("pystart-report", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
+    "--expected-junit", default=None, help="glob of JUnit XMLs to detect missing multi-node cases"
+)
+@click.option(
     "--glob",
     "glob_pattern",
     default=".cbtscov.*.sqlite",
@@ -261,6 +264,7 @@ def main(
     full_html: bool,
     out_json: str | None,
     source_root: str | None,
+    expected_junit: str | None,
 ) -> None:
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
     if full_html and not out_dir:
@@ -299,7 +303,10 @@ def main(
         f"{n_unsafe} not safe to skip (non-passed or tainted)"
     )
 
-    rank_audit = rank_completeness(con)
+    expected = (
+        junit_multi_node_cases(glob.glob(expected_junit, recursive=True)) if expected_junit else ()
+    )
+    rank_audit = rank_completeness(con, expected)
     if rank_audit:
         complete = sum(item["complete"] for item in rank_audit)
         print(f"CBTS multi-node ranks: {complete}/{len(rank_audit)} complete (test, stage) rows")

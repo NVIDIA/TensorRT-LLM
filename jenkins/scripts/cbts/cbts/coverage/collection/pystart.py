@@ -97,7 +97,14 @@ class PyStartTracker:
         """Return whether this process entered source code for the current test."""
         return bool(self._data.get(nodeid))
 
-    def note_rank_flush(self, nodeid: str, token: str) -> None:
+    def note_rank_flush(
+        self,
+        nodeid: str,
+        token: str,
+        *,
+        expected_ranks: Optional[list[int]] = None,
+        scope: str = "",
+    ) -> None:
         """Publish flush provenance alongside the data it acknowledges."""
         self.note_process_diagnostic(
             self.process_uid,
@@ -108,6 +115,10 @@ class PyStartTracker:
                         "test": nodeid.removeprefix(f"{self.stage}/"),
                         "token": token,
                         "touched": self.has_touches(nodeid),
+                        **(
+                            {"expected_ranks": expected_ranks} if expected_ranks is not None else {}
+                        ),
+                        **({"scope": scope} if scope else {}),
                     }
                 )
             },
