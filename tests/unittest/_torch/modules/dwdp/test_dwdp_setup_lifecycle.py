@@ -367,7 +367,7 @@ def test_weight_buffer_mid_layer_failure_rolls_back_earlier_weights_and_partial_
             lambda ptr, shape, dtype, device_id: torch.empty(shape, dtype=dtype),
         )
 
-        with pytest.raises(type(injected)):
+        with pytest.raises(type(injected)) as exc_info:
             WeightBuffer.create(
                 layer_weight_specs=specs,
                 handles=handles,
@@ -377,6 +377,8 @@ def test_weight_buffer_mid_layer_failure_rolls_back_earlier_weights_and_partial_
                 device_id=0,
                 num_slots=2,
             )
+
+        assert exc_info.value is injected
 
         assert len(reserved) == 2
         assert sorted(freed) == sorted(reserved)
