@@ -10,6 +10,7 @@ delivery are real.
 """
 
 import gc
+import json
 import re
 import threading
 import time
@@ -33,6 +34,10 @@ from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import (
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.bindings.executor import FinishReason, OutputConfig, Request, SamplingConfig
 from tensorrt_llm.executor.utils import is_context_length_exceeded_message
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.llmapi.llm_args import SchedulerConfig, WaitingQueuePolicy
 from tensorrt_llm.mapping import Mapping
 
@@ -47,6 +52,15 @@ def _item(request_id: int, num_tokens: int, children: int = 0) -> RequestQueueIt
         SimpleNamespace(num_input_tokens=num_tokens),
         child_req_ids=list(range(100, 100 + children)) or None,
     )
+
+
+def _image_data(output_lengths: tuple[int, ...] | None = (1,)) -> dict:
+    return {
+        "image": {"pixel_values": torch.ones(1)},
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+            [("image", 0)], output_embedding_lengths=output_lengths
+        ),
+    }
 
 
 @pytest.mark.cpu_only
@@ -150,9 +164,10 @@ class _Harness:
         max_seq_len=32,
         print_iter_log=False,
         scheduler_config=None,
+        runner=None,
     ):
         self.multimodal = multimodal = completion == "multimodal"
-        self.runner = _Runner(max_batch_size, multimodal)
+        self.runner = runner or _Runner(max_batch_size, multimodal)
         self.executor = ScheduledEncoderExecutor(
             self.runner,
             completion=(
@@ -283,7 +298,7 @@ def test_results_are_pooled_rows_with_no_tokens_and_reason_length():
 
 def test_multimodal_results_are_exported_embeddings_with_no_tokens_and_reason_length():
     with _harness(completion="multimodal", max_batch_size=2) as h:
-        ids = [h.submit(py_multimodal_data={"image": {}}) for _ in range(3)]
+        ids = [h.submit(py_multimodal_data=_image_data()) for _ in range(3)]
         h.executor.start_worker()
 
         for request_id in ids:
@@ -382,6 +397,33 @@ def test_inadmissible_requests_fail_alone():
         assert h.runner.batches == [[fitting]]
 
 
+@pytest.mark.cpu_only
+def test_multimodal_encoder_rejects_unknown_output_lengths_before_batching(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(ScheduledEncoderExecutor, "_warmup", Mock())
+    with _harness(completion="multimodal", runner=Mock()) as h:
+        bad = h.submit(py_multimodal_data=_image_data(None))
+        malformed = h.submit(
+            py_multimodal_data={"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: {}}
+        )
+        fields = _image_data()
+        fields[MULTIMODAL_ENCODER_ITEM_METADATA_KEY].input_partitions["image"] = []
+        malformed_fields = h.submit(py_multimodal_data=fields)
+        image = h.submit(py_multimodal_data=_image_data())
+        text = h.submit(py_multimodal_data={"mm_bidirectional_blocks": False})
+
+        h.executor._receive()
+
+        (error,) = h.responses(bad, NO_WAIT)
+        assert "per-item output lengths" in error.error_msg
+        (error,) = h.responses(malformed, NO_WAIT)
+        assert "MultimodalItemMetadata" in error.error_msg
+        (error,) = h.responses(malformed_fields, NO_WAIT)
+        assert "Field partitions" in error.error_msg
+        assert [item.id for item in h.executor._waiting_queue] == [image, text]
+
+
 @pytest.mark.parametrize(
     ("max_seq_len", "max_num_tokens"), [(32, 64), (64, 32)], ids=["max_seq_len", "max_num_tokens"]
 )
@@ -392,7 +434,7 @@ def test_a_multimodal_encoder_admits_multimodal_requests_and_fails_an_oversized_
         completion="multimodal", max_seq_len=max_seq_len, max_num_tokens=max_num_tokens
     ) as h:
         too_long = h.submit(33, py_multimodal_data={"image": {}})
-        fitting = h.submit(32, py_multimodal_data={"image": {}})
+        fitting = h.submit(32, py_multimodal_data=_image_data())
         h.executor.start_worker()
 
         (long_response,) = h.responses(too_long)
@@ -618,15 +660,26 @@ def _cuda_memory_allocated() -> int:
 def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(cause):
     with _harness(completion="multimodal", max_batch_size=1) as h:
         h.runner.embedding_device = "cuda"
+        run_done = None
         if cause == "failed":
 
             def fail_after_the_export(*args, **kwargs):
                 raise RuntimeError("bad step")
 
             h.executor._perf_manager.append_step_metrics = fail_after_the_export
+            run_done = threading.Event()
+            run = h.executor._run
+
+            def run_and_report(items: list[RequestQueueItem]) -> None:
+                try:
+                    return run(items)
+                finally:
+                    run_done.set()
+
+            h.executor._run = run_and_report
         allocated = _cuda_memory_allocated()
         h.runner.hold()
-        launched = h.submit(py_multimodal_data={"image": {}})
+        launched = h.submit(py_multimodal_data=_image_data())
         if cause == "cancelled":
             h.complete_after_the_loop_takes_the_cancellation(launched)
         h.executor.start_worker()
@@ -642,6 +695,9 @@ def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(caus
             else response.error_msg == "bad step"
         )
         del response
+        if run_done is not None:
+            # _fail publishes the error while _run still holds the forward's CUDA outputs.
+            assert run_done.wait(timeout=30)
 
         assert _cuda_memory_allocated() == allocated
         assert undelivered
@@ -746,7 +802,15 @@ def test_shutdown_runs_queued_requests_first(completion):
 
 
 def test_profiling_writes_a_trace_of_the_window(tmp_path):
+    scope_name = "test::scheduled_encoder_forward"
+    operand = torch.ones(1, device="cpu")
+
+    def record_worker_add():
+        with torch.profiler.record_function(scope_name):
+            operand.add(operand)
+
     with _harness() as h:
+        h.runner.on_forward = record_worker_add
         h.executor.start_worker()
         h.executor.start_profile(output_dir=str(tmp_path), activities=["CPU"])
         deadline = time.monotonic() + 30
@@ -759,7 +823,22 @@ def test_profiling_writes_a_trace_of_the_window(tmp_path):
 
         assert not h.executor._profiler.enabled
         (trace,) = tmp_path.glob("trtllm-trace-*-rank-0.json")
-        assert trace.stat().st_size > 0
+
+    events = json.loads(trace.read_text())["traceEvents"]
+    (scope,) = (
+        event
+        for event in events
+        if event.get("name") == scope_name and event.get("cat") == "user_annotation"
+    )
+    assert any(
+        event.get("name") == "aten::add"
+        and event.get("ph") == "X"
+        and event["pid"] == scope["pid"]
+        and event["tid"] == scope["tid"]
+        and event["ts"] >= scope["ts"]
+        and event["ts"] + event["dur"] <= scope["ts"] + scope["dur"]
+        for event in events
+    )
 
 
 def test_line_profiler_profiles_the_loop_by_default(tmp_path, monkeypatch):
