@@ -324,6 +324,7 @@ def _k3_with(mapping_kwargs=_TP16_MOETP4EP4, quant_algo=QuantAlgo.W4A16_MXFP4, *
         (_k3_with(), dict(tokens_per_block=32), "tokens_per_block 32"),
         (_k3_with(), dict(use_kv_cache_manager_v2=False), "use_kv_cache_manager_v2 False"),
         (_k3_with(), dict(mamba_ssm_cache_dtype="bfloat16"), "mamba_ssm_cache_dtype bfloat16"),
+        (_k3_with(), dict(mamba_state_config={"kda_2fp4_replay": True}), "kda_2fp4_replay true"),
         # a routed-expert backend the targets' MoE runtime does not run
         (_k3_with(moe_backend="DEEPGEMM"), {}, "moe_config.backend DEEPGEMM"),
         (_k3_with(moe_backend="CUTLASS"), {}, "moe_config.backend CUTLASS"),
@@ -343,6 +344,7 @@ def _k3_with(mapping_kwargs=_TP16_MOETP4EP4, quant_algo=QuantAlgo.W4A16_MXFP4, *
         "tokens-per-block-32",
         "kv-manager-v1",
         "bf16-state",
+        "kda-2fp4",
         "deepgemm-moe",
         "cutlass-moe",
         "eplb",
