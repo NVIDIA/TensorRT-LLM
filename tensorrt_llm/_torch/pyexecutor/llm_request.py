@@ -2037,7 +2037,7 @@ def _missing_mm_identity(fields: dict, data: dict,
 
 
 def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
-    """Check a decoder media occurrence before admitting it to KV block reuse."""
+    """Validate the supplied media identity and its placement in the decoder prompt."""
     hashes = getattr(req, "_unkeyed_mm_hashes", req.multimodal_hashes)
     params = req.py_disaggregated_params
     layout = params.multimodal_input_layout if params is not None else None

@@ -1047,6 +1047,9 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     conflicting.py_disaggregated_params = DisaggregatedParams(
         request_type="generation_only", multimodal_hashes=[[2] * 8]
     )
+    keyed_conflict = request(
+        13, py_disaggregated_params=conflicting.py_disaggregated_params, **record
+    )
     framing = {
         "special_token_offsets": [0],
         "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
@@ -1075,6 +1078,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         mrope,
         prepared,
         conflicting,
+        keyed_conflict,
         framed,
         text,
         missing_runs,
@@ -1089,15 +1093,15 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         call.kwargs["requests"][0].request_id: call.args[0]
         for call in executor._handle_errors.call_args_list
     }
-    rejected = [wrong_runs, conflicting] if reuse else []
+    rejected = [wrong_runs, conflicting, keyed_conflict]
     assert admitted == [req for req in requests if req not in rejected], errors
-    if reuse:
-        assert "embedding slots" in errors[wrong_runs.request_id]
-        assert "handoff" in errors[conflicting.request_id]
-        private = [missing, gen, mrope, missing_runs, positions_only, mask_only]
-        salts = {req.cache_salt for req in private}
-        assert len(salts) == len(private) and None not in salts
-        assert all(req.cache_salt is None for req in (sparse, prepared, framed, text))
+    assert "embedding slots" in errors[wrong_runs.request_id]
+    assert "handoff" in errors[conflicting.request_id]
+    assert "handoff" in errors[keyed_conflict.request_id]
+    private = [missing, gen, mrope, missing_runs, positions_only, mask_only]
+    salts = {req.cache_salt for req in private}
+    assert len(salts) == len(private) and None not in salts
+    assert all(req.cache_salt is None for req in (sparse, prepared, framed, text))
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
