@@ -1848,6 +1848,7 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
     llm._encode_only = False
     llm._executor = MagicMock()
     llm._executor.is_shutdown.return_value = False
+    llm._executor.engine_dead = False
     llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
     llm._check_arguments = MagicMock()
     llm._tokenizer = llm._post_processor_hook = None

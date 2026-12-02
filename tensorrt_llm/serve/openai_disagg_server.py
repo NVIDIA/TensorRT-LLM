@@ -230,6 +230,30 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
     return f"context worker rejected the request with status {error.status}"
 
 
+def _leading_error_event(chunk: str | bytes) -> Optional[tuple[int, str]]:
+    """The HTTP status and message of an SSE error event that opens ``chunk``.
+
+    A worker whose engine fails before the first output of a chat or
+    completions stream sends an error event that carries the HTTP status the
+    request would have received, such as 503, and then ``[DONE]``. Events
+    without a 4xx or 5xx ``code`` are not errors to report as a status.
+    """
+    data = chunk.encode() if isinstance(chunk, str) else chunk
+    if not data.startswith(b'data: {"error"'):
+        return None
+    event, separator, _ = data.partition(b"\n\n")
+    if not separator:
+        return None
+    try:
+        error = json.loads(event[len(b"data: "):])["error"]
+        code = error.get("code")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if type(code) is not int or not 400 <= code < 600:
+        return None
+    return code, str(error.get("message", ""))
+
+
 class OpenAIDisaggServer:
     """OpenAI- and Anthropic-compatible frontend of disaggregated serving.
 
@@ -589,6 +613,8 @@ class OpenAIDisaggServer:
         Raises:
             _ClientDisconnected: The client left before the first chunk;
                 `stream` is closed.
+            HTTPException: The first chunk is an error event with a 4xx or
+                5xx code; `stream` is closed.
         """
         async def wait_for_disconnect() -> None:
             while True:
@@ -613,6 +639,12 @@ class OpenAIDisaggServer:
 
             disconnect_task.cancel()
             await asyncio.gather(disconnect_task, return_exceptions=True)
+            # A worker that reports an engine failure in its first event still
+            # gets an HTTP error status, as one whose stream breaks does.
+            error_event = _leading_error_event(first_chunk)
+            if error_event is not None:
+                status, message = error_event
+                raise HTTPException(status_code=status, detail=message)
 
             async def relay() -> AsyncGenerator[str | bytes, None]:
                 async with aclosing(stream):
