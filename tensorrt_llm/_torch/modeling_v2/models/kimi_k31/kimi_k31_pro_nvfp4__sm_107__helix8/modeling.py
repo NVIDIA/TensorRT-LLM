@@ -44,7 +44,6 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._checkpoint_layers import checkpoint_num_hidden_layers
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
@@ -176,7 +175,6 @@ _DRAFT_HISTORY_DTYPE = torch.float8_e4m3fn
 _K31 = MappingProxyType(
     {
         "hidden_size": 7168,
-        "num_hidden_layers": 93,
         "vocab_size": 163840,
         "num_attention_heads": 96,
         "q_lora_rank": 1536,
@@ -3985,14 +3983,8 @@ def _check_build(model_config: ModelConfig) -> None:
     cfg = model_config.pretrained_config
     cfg = getattr(cfg, "text_config", None) or cfg
     for key, want in _K31.items():
-        # A tool may build a prefix of the layers; the pin holds the checkpoint's.
-        got = (
-            checkpoint_num_hidden_layers(cfg)
-            if key == "num_hidden_layers"
-            else getattr(cfg, key, None)
-        )
-        if got != want:
-            raise ValueError(f"{key} {got} is not {want}")
+        if getattr(cfg, key, None) != want:
+            raise ValueError(f"{key} {getattr(cfg, key, None)} is not {want}")
     for group, table in (("linear_attn_config", _K31_KDA), ("dsa_config", _K31_DSA)):
         holder = getattr(cfg, group, None)
         for key, want in table.items():

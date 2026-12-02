@@ -12,9 +12,8 @@ Checkpoint and per-layer quantization keys ``[...model.]layers.{i}....``: kept f
 layers stored past the original count (MTP / next-n modules at ``L..L+k-1``) move to
 ``N..N+k-1``; the rest are dropped.
 
-A model that asserts its own layer count compares
-``modeling_v2._checkpoint_layers.checkpoint_num_hidden_layers(config)``; ``untruncated(config)``
-shows the original fields to a check that pins the checkpoint's shape.
+``untruncated(config)`` shows the original fields to a check that pins the checkpoint's shape
+(a modeling_v2 route).
 """
 
 from __future__ import annotations
@@ -25,11 +24,7 @@ import os
 import re
 from typing import Any, List, Optional, Tuple
 
-from tensorrt_llm._torch.modeling_v2._checkpoint_layers import (
-    ORIGINAL_NUM_LAYERS_ATTR,
-    checkpoint_num_hidden_layers,
-)
-
+ORIGINAL_NUM_LAYERS_ATTR = "_lwb_original_num_hidden_layers"
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 _LAYER_KEY = re.compile(r"^((?:.*\bmodel\.)?layers\.)(\d+)(\..*)$")
 _LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
@@ -38,7 +33,7 @@ _NESTED = ("text_config", "llm_config", "language_config")
 
 def original_num_hidden_layers(config: Any) -> Optional[int]:
     """``num_hidden_layers`` before truncation, for checks that pin a model's layer count."""
-    return checkpoint_num_hidden_layers(config)
+    return getattr(config, ORIGINAL_NUM_LAYERS_ATTR, getattr(config, "num_hidden_layers", None))
 
 
 def _cut(value: Any, n: int, total: int) -> Any:
