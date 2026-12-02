@@ -135,6 +135,45 @@ To run the same tests on your pull request, comment:
 
 This executes the same tests that run post-merge for this hardware/backend.
 
+### Running individual test cases
+
+To run only some test cases instead of whole stages, name them with `--test-case`.
+Separate test cases with `;`, not commas: parametrized test ids contain commas.
+
+```bash
+# Run the test cases on every stage that runs them (one shard of each stage).
+/bot run --test-case "accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark[VANILLA]; unittest/_torch/sampler/test_beam_search.py::test_beam_search_e2e"
+
+# Restrict the stages to some GPU types.
+/bot run --test-case "unittest/_torch/sampler/test_beam_search.py" --gpu-type "DGX_H100"
+
+# Run them on the stages you name.
+/bot run --test-case "unittest/_torch/sampler/test_beam_search.py" --stage-list "DGX_H100-PyTorch-1"
+```
+
+A test case is a pytest node id as the test-db YAML files write it: a test, class, file or
+directory. A `waives.txt` line, a path starting with `tests/integration/defs/` or
+`tests/unittest/`, and the `test_unittests_v2[...]` id that test results report for unit tests
+are accepted too. The test case does not have to appear in the YAML files itself; an entry that
+covers it is enough. A directory entry covers the tests under it, unless the entry's `-k`,
+`--ignore`, `--ignore-glob` or `--deselect` options exclude them.
+
+- Without `--stage-list`, the pipeline finds every stage whose test list covers each test case
+  and fails before the build if one is not covered. When several variants of a platform run
+  the same entry, only the plainest runs: the pre-merge stage before its `Post-Merge` variant,
+  the default stage before its DeepSeek, GptOss, OnDemand and Ray variants. A unit test runs
+  only on stages whose marker expression selects it: `cpu_only` tests on `CPU-` stages, other
+  tests on GPU stages.
+- With `--stage-list`, each listed stage runs the test cases it covers and fails if it covers
+  none of them.
+
+Each selected stage runs in a single shard, named with a `-fcp` suffix (for example
+`DGX_H100-PyTorch-1-fcp`), and runs its test cases even if they passed in an earlier pipeline.
+Such a run does not update the GitHub check status, and a later `/bot run` never reuses it as
+a pass of the whole stage. Perf stages are not supported. `--test-case` cannot be combined with
+`--extra-stage`, `--skip-test`, `--test-backend` or the multi-GPU flags; multi-GPU stages still
+require the `ci: full pre-merge approved` label.
+
 
 ## Waiving tests
 
