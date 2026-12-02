@@ -286,6 +286,10 @@ class PrimsTSFmha(PhasedFmha):
             tuple[int, int, int, str, bool], "BatchPrefillTSWrapper"
         ] = {}
         self._mla_context_plan_profiles: set[_MlaContextPlan] = set()
+        # Leading zero of a single-request MLA context KV indptr, per device.
+        self._kv_indptr_zero: dict[torch.device, torch.Tensor] = {}
+        # MLA context scratch views, keyed by workspace allocation and operand shapes.
+        self._mla_context_buffer_views: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
         self._mla_decode_plan_profiles: set[_MlaDecodePlan] = set()
         # Dense MLA's quantization scales are fixed for this layer/model. PrimTS
         # takes host scalars, so read them once during eager warmup, not capture.
@@ -1459,6 +1463,26 @@ class PrimsTSFmha(PhasedFmha):
             offset = pad_up(offset + size, _WORKSPACE_ALIGNMENT)
         return layout, offset
 
+    def _mla_context_buffers(
+        self, workspace: torch.Tensor, q: torch.Tensor, k: torch.Tensor, batch_size: int
+    ) -> dict[str, torch.Tensor]:
+        """Views of the context scratch, reused while the workspace and shapes are unchanged."""
+        base = (workspace.data_ptr(), workspace.numel() * workspace.element_size())
+        key = (*base, tuple(q.shape), tuple(k.shape), batch_size, int(self.attn.quant_mode))
+        buffers = self._mla_context_buffer_views.get(key)
+        if buffers is None:
+            # Drop views of a replaced workspace so they do not keep its memory alive.
+            for stale in [entry for entry in self._mla_context_buffer_views if entry[:2] != base]:
+                del self._mla_context_buffer_views[stale]
+            layout, _ = self._mla_context_workspace_layout(q, k, batch_size)
+            flat = workspace.view(torch.uint8).view(-1)
+            buffers = {
+                name: flat.narrow(0, offset, size).view(dtype).view(shape)
+                for name, (offset, size, dtype, shape) in layout.items()
+            }
+            self._mla_context_buffer_views[key] = buffers
+        return buffers
+
     def run_mla_context(self, params: FmhaParams) -> None:
         """Run expanded MLA, including cached-prefix and chunk-merge calls."""
         attn, meta, fwd = params.attn, params.meta, params.fwd
@@ -1468,22 +1492,29 @@ class PrimsTSFmha(PhasedFmha):
         q, k, v = params.query_input, params.key_input, params.value_input
         assert q is not None and k is not None and v is not None
         assert params.output is not None
-        layout, _ = self._mla_context_workspace_layout(q, k, params.batch_size)
-        workspace = params.workspace.view(torch.uint8).view(-1)
-        buffers = {
-            name: workspace.narrow(0, offset, size).view(dtype).view(shape)
-            for name, (offset, size, dtype, shape) in layout.items()
-        }
+        buffers = self._mla_context_buffers(params.workspace, q, k, params.batch_size)
         qo_indptr = meta.mla_prepare_ctx_cu_seqlens()
         assert qo_indptr is not None
         kv_indptr = buffers["kv_indptr"]
-        kv_indptr[0].zero_()
         # KV lengths change for each cached-prefill chunk, unlike the Q offsets.
-        torch.cumsum(
-            params.sequence_lengths[: params.batch_size], 0, dtype=torch.int32, out=kv_indptr[1:]
-        )
+        if params.batch_size == 1 and params.sequence_lengths.dtype == torch.int32:
+            # One request: [0, kv_len] in a single copy kernel instead of a fill and a scan.
+            zero = self._kv_indptr_zero.get(q.device)
+            if zero is None:
+                zero = torch.zeros(1, dtype=torch.int32, device=q.device)
+                self._kv_indptr_zero[q.device] = zero
+            torch.cat((zero, params.sequence_lengths[:1]), out=kv_indptr)
+        else:
+            kv_indptr[0].zero_()
+            torch.cumsum(
+                params.sequence_lengths[: params.batch_size],
+                0,
+                dtype=torch.int32,
+                out=kv_indptr[1:],
+            )
         attn._ensure_rope_table_size(meta.max_seq_len)
-        fp8 = QuantMode(attn.quant_mode).has_fp8_kv_cache()
+        # The scratch layout holds FP8 Q/K/V exactly when the KV cache is FP8.
+        fp8 = "q" in buffers
         q_processed, k_processed = (buffers["q"], buffers["k"]) if fp8 else (q, k)
         v_processed = buffers["v"] if fp8 else v
         sm_scale = self._get_bmm1_scale(attn)
