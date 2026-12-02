@@ -4,9 +4,10 @@
 
 import math
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 
 from tensorrt_llm._torch.pyexecutor._util import compute_max_num_sequences
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
@@ -23,6 +24,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
     _Req,
     create_gen_preemption,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler
 from tensorrt_llm.llmapi.llm_args import GenPreemptionConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -343,9 +345,20 @@ def test_decisions_are_rank_identical(settings):
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "off", "scheduler", "admission", "slots", "draft", "recurrent"]
+    "failure, wrapped",
+    [
+        (None, False),
+        (None, True),
+        ("scheduler", False),
+        ("scheduler", True),
+        ("off", False),
+        ("admission", False),
+        ("slots", False),
+        ("draft", False),
+        ("recurrent", False),
+    ],
 )
-def test_startup(failure):
+def test_startup(failure, wrapped):
     slots = Mock()
     slots.get_max_resource_count.return_value = 176
     ex = SimpleNamespace(
@@ -370,10 +383,48 @@ def test_startup(failure):
         ex.draft_kv_cache_manager = Mock(spec=[], max_admissible_sequences=175)
     elif failure == "recurrent":
         ex.kv_cache_manager._max_resident_sequences = lambda: 175
+    if wrapped:
+        ex.scheduler = Mock(spec=MultimodalScheduler, scheduler=ex.scheduler)
     with patch.object(gen_preemption, "logger") as log:
         result = create_gen_preemption(ex, GenPreemptionConfig() if failure == "off" else ON)
     assert (result is not None) == (failure is None)
     assert log.warning.called == (failure not in (None, "off"))
+
+
+def test_fetch_delivers_pause_and_resume_to_wrapped_scheduler() -> None:
+    p = policy()
+    active = running(p, n=1, start_id=7)
+    inner = Mock(spec=["set_gen_paused_ids"])
+    broadcaster = SimpleNamespace(rank0_now=100.0)
+    executor = make_partial_executor(
+        scheduler=MultimodalScheduler(
+            inner,
+            max_batch_size=1,
+            max_num_tokens=8,
+            encoder_cache=Mock(),
+            get_item_cache_keys=Mock(),
+            bytes_per_encoder_embedding=4,
+            retain_cache_entries=False,
+        ),
+        _gen_preemption=p,
+        max_num_active_requests=1,
+        request_broadcaster=broadcaster,
+        dist=SimpleNamespace(rank=0, cp_rank=0, cp_size=1, cp_config={}),
+        adp_router=SimpleNamespace(exclude_retiring_requests=False),
+        _kv_load_tracker=Mock(enabled=False),
+        _kv_cache_capacity={},
+        _fetch_and_enqueue_requests=Mock(),
+        _pop_from_waiting_queue=Mock(return_value=([], {})),
+        enable_iter_perf_stats=False,
+        num_fetch_requests=0,
+        should_exclude_last_generation_logits=False,
+        track_unique_tokens=False,
+    )
+
+    executor._fetch_new_requests(queue([(1.0, 9.2)]), active)
+    broadcaster.rank0_now = 100.1
+    executor._fetch_new_requests(queue(), active)
+    assert inner.set_gen_paused_ids.call_args_list == [call({7}, set()), call(set(), {7})]
 
 
 def drafter(kind, num_slots=4):

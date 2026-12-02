@@ -232,11 +232,11 @@ class TestCaptureReplayStaticTensors:
         than leaving it at whatever (here: uninitialized) value it held.
         """
         batch_size = 1
-        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=True)
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=True, max_num_tokens=8)
         key = KeyType(batch_size=batch_size, draft_len=0)
         num_tokens = runner._get_num_tokens_for_key(key)
         attn_metadata = object()
-        dummy_seq_slot = runner.config.max_num_tokens * runner.config.mapping.pp_size
+        dummy_seq_slot = runner.config.num_seq_slots
 
         def forward_fn(inputs):
             return inputs["input_ids"].clone()
@@ -272,7 +272,7 @@ class TestCaptureReplayStaticTensors:
         key = KeyType(batch_size=batch_size, draft_len=0)
         num_tokens = runner._get_num_tokens_for_key(key)
         attn_metadata = object()
-        dummy_seq_slot = runner.config.max_num_tokens * runner.config.mapping.pp_size
+        dummy_seq_slot = runner.config.num_seq_slots
 
         def forward_fn(inputs):
             return inputs["input_ids"].clone()

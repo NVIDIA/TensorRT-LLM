@@ -39,6 +39,7 @@ def _captured_runner(batch: ScheduledRequests) -> tuple[CUDAGraphRunner, tuple]:
         max_cuda_graph_batch_size=batch.batch_size,
         max_beam_width=1,
         max_num_tokens=batch.batch_size,
+        num_seq_slots=batch.batch_size,
         spec_config=None,
         use_mrope=True,
         original_max_total_draft_tokens=0,
@@ -144,11 +145,11 @@ def test_cache_seeding_enables_graph_and_tracks_slot_reassignment() -> None:
     runner, captured = _captured_runner(batch)
     cache = torch.full((batch.batch_size + 1,), -1, dtype=torch.int32, device="cuda")
     preparer = DecoderInputPreparer(
-        buffers=None,
+        buffers=SimpleNamespace(mrope_deltas=cache),
         config=SimpleNamespace(use_mrope=True, is_spec_decode=False, spec_config=None),
         mapping=Mapping(),
         dist=None,
-        model=SimpleNamespace(mrope_position_deltas_cache=cache),
+        model=torch.nn.Module(),
         get_runtime_tokens_per_gen_step=None,
         iter_states={},
         lora=None,
