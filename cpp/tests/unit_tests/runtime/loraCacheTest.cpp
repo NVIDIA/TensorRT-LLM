@@ -422,10 +422,13 @@ TEST_F(LoraCacheTest, evictionPreservesCacheOnFailure)
     EXPECT_FALSE(cache.has(2));
     EXPECT_FALSE(cache.fits(onePageKeys));
 
-    // Failing copyTask into an undersized device cache restores host task state cleanly.
+    // Failing copyTask into an undersized device cache restores host task loaded=true and removes
+    // the incomplete device entry (concurrency/TSan coverage is verified out-of-tree).
     LoraCachePageManagerConfig smallDevConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 1, 1, 1, 64, 1);
     LoraCache smallDevCache(smallDevConfig, *mModelConfig, *mWorldConfig, *mManager);
-    EXPECT_THROW(cache.copyTask(1, smallDevCache, false), std::runtime_error);
+    EXPECT_THAT([&] { cache.copyTask(1, smallDevCache, false); },
+        testing::Throws<std::runtime_error>(
+            testing::Property(&std::runtime_error::what, testing::HasSubstr("Couldn't claim pages during copyTask"))));
     EXPECT_TRUE(cache.isLoaded(1));
     EXPECT_FALSE(smallDevCache.has(1));
 }

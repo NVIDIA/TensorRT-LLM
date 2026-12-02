@@ -342,6 +342,15 @@ std::vector<std::size_t> LoraCache::claimPagesWithEvict(SizeType32 numPages)
     return pageIds.value();
 }
 
+std::list<LoraCache::TaskIdType>::iterator LoraCache::moveTaskToDoneLocked(TaskValue& taskValue)
+{
+    auto const next = std::next(taskValue.it);
+    mDoneTasks.splice(mDoneTasks.begin(), mInProgressTasks, taskValue.it);
+    taskValue.it = mDoneTasks.begin();
+    taskValue.inProgress = false;
+    return next;
+}
+
 void LoraCache::markTaskDone(TaskIdType taskId)
 {
     TLLM_LOG_DEBUG("%s start", __PRETTY_FUNCTION__);
@@ -352,17 +361,9 @@ void LoraCache::markTaskDone(TaskIdType taskId)
         return;
     }
     auto& taskValue = *(mCacheMap.at(taskId));
-    bool inProgress = taskValue.inProgress;
-    bool loaded = taskValue.loaded;
-    if (inProgress)
+    if (taskValue.inProgress && taskValue.loaded)
     {
-        if (loaded)
-        {
-            mInProgressTasks.erase(taskValue.it);
-            mDoneTasks.push_front(taskId);
-            taskValue.it = mDoneTasks.begin();
-            taskValue.inProgress = false;
-        }
+        moveTaskToDoneLocked(taskValue);
     }
     taskValue.done = true;
     TLLM_LOG_DEBUG("%s stop", __PRETTY_FUNCTION__);
@@ -375,16 +376,10 @@ void LoraCache::markAllDone()
     for (auto it = mInProgressTasks.rbegin(), nit = it; it != mInProgressTasks.rend(); it = nit)
     {
         nit = std::next(it);
-        auto taskId = *it;
         auto& taskValue = *(mCacheMap.at(*it));
-        bool inProgress = taskValue.inProgress;
-        bool loaded = taskValue.loaded;
-        if (inProgress && loaded)
+        if (taskValue.inProgress && taskValue.loaded)
         {
-            nit = decltype(it){mInProgressTasks.erase(taskValue.it)};
-            mDoneTasks.push_front(taskId);
-            taskValue.it = mDoneTasks.begin();
-            taskValue.inProgress = false;
+            nit = decltype(it){moveTaskToDoneLocked(taskValue)};
         }
         taskValue.done = true;
     }
@@ -860,6 +855,10 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
         {
             deviceCache.bumpTaskInProgress(taskId);
             taskValue->loaded = true;
+            if (taskValue->done && taskValue->inProgress)
+            {
+                moveTaskToDoneLocked(*taskValue);
+            }
             return std::nullopt;
         }
 
@@ -891,9 +890,7 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
             taskValue->loaded = true;
             if (taskValue->done && taskValue->inProgress)
             {
-                mDoneTasks.splice(mDoneTasks.begin(), mInProgressTasks, taskValue->it);
-                taskValue->it = mDoneTasks.begin();
-                taskValue->inProgress = false;
+                moveTaskToDoneLocked(*taskValue);
             }
         }
         throw std::runtime_error("Couldn't claim pages during copyTask -- " + std::string(e.what()));
