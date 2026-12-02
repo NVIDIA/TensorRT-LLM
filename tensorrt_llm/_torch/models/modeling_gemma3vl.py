@@ -3,7 +3,7 @@
 
 import copy
 import dataclasses
-from typing import Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
 from transformers import (AutoProcessor, AutoTokenizer, Gemma3Config,
@@ -30,6 +30,9 @@ from .modeling_multimodal_utils import (_MULTIMODAL_ENV_NAME, _is_mm_disagg,
                                         fuse_input_embeds)
 from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 
 class Gemma3InputProcessor(BaseMultimodalInputProcessor,
@@ -187,6 +190,11 @@ class Gemma3VLM(PreTrainedModel):
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     @classmethod
+    def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
+        """Default to the attention backend the text decoder requires."""
+        return {"attn_backend": "FLASHINFER"}
+
+    @classmethod
     def get_preferred_kv_cache_manager_version(cls,
                                                pretrained_config: Any = None
                                                ) -> Literal["V2"]:
@@ -208,6 +216,11 @@ class Gemma3VLM(PreTrainedModel):
                 "Gemma3VLM does not support disaggregated inference yet. Please unset "
                 f"the {_MULTIMODAL_ENV_NAME} environment variable, or set it to '0'."
             )
+        if model_config.attn_backend.upper() != "FLASHINFER":
+            raise ValueError(
+                "Gemma3ForConditionalGeneration requires "
+                "attn_backend='FLASHINFER' (the default for this model), got "
+                f"{model_config.attn_backend!r}.")
 
         config = model_config.pretrained_config
         super().__init__(config)
