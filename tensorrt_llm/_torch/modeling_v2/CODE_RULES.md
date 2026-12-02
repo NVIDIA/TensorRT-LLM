@@ -99,8 +99,10 @@ Some things are never allowed, with or without a comment:
 - A regression in accuracy or acceptance length, that is, a failing accuracy
   test: a result below the registered reference, or an acceptance length below
   the registered threshold.
-- Importing code from a sibling ModelCore or from another family. CI selects
-  tests by directory, and the existing checks fail on such an import.
+- Importing code from a sibling ModelCore or from another family, or loading it
+  by file path. CI selects tests by directory and by import, so the tests of the
+  code that uses it would not run when it changes. The existing checks fail on
+  such an import.
 
 ## Routing
 
@@ -161,7 +163,9 @@ known in advance, and a performance test takes the same path as serving.
   to are fixed once at load and do not change afterwards. The code that runs on
   every step, which is the per-step functions of the ModelCore, the Targets and
   the modules, does not read environment variables, does not test whether a
-  kernel exists, and has no mode flag that is rewritten on every step.
+  kernel exists, and has no mode flag that is rewritten on every step. A choice
+  that the engine's warmup makes, such as an autotuned tactic, counts as made at
+  load.
 - Picking a Target by the row count of the step, or picking a kernel inside an
   op by the input shape, uses a boundary fixed at load, such as the row count up
   to which a kernel is used. The boundary is a constant, or the ModelCore fixes
@@ -232,6 +236,14 @@ Optimizing one kind of step does not affect another.
   computation is not decided in `forward`. Picking a kernel by shape belongs in
   the op (see Op). Whether a kernel exists and what a switch is set to were fixed
   at load (see ModelCore).
+- Values of the step that are known only on the host, such as how many rows it
+  has, are read before `forward`. A CUDA graph replays `forward` without running
+  its Python, so an `if` in `forward` is evaluated once, at capture.
+- A branch on how the engine runs the step, such as whether it is being captured
+  into a CUDA graph or compiled, is fixed for each capture and is not a per-step
+  decision. It can change how the step's kernels are launched or keep one-time
+  work out of the capture. Choosing a different kernel this way is a kernel
+  choice and follows the rules for kernel choices.
 - There are no branches that can never run.
 
 **Suggestions**
