@@ -29,8 +29,9 @@ and ModelCores are organized differently, and the rules leave that open.
 At merge, every rule in `CODE_RULES.md` holds for the code the pull request
 adds or changes, or the place that breaks a rule carries an `MV2-EXCEPTION`
 comment that says which purpose it serves and why the rule does not fit there.
-The clean-up changes neither what the model computes, nor how fast it runs, nor
-which deployments run on Modeling V2. Declining at routing a deployment that
+The clean-up changes neither what the model computes nor which deployments run
+on Modeling V2. Its speed is information for the description, given when it was
+measured. Declining at routing a deployment that
 used to fail later, at load or in its first step, is intended.
 
 ## What has to be true at the end
@@ -82,10 +83,12 @@ the tables are in its diff.
 
 ## Pull request description
 
-The description of a Modeling V2 pull request says:
+The description of a Modeling V2 pull request says the following. Leave out an
+item that does not apply.
 
 - Which deployment the code serves, how much faster it is, and compared with
-  what: Modeling V1, or the ModelCore before the change.
+  what: Modeling V1, or the ModelCore before the change. For a clean-up, the
+  speed is information for readers, given when it was measured.
 - What was verified, and the results.
 - For a new ModelCore: how it differs from the closest existing ModelCore. When
   only names, sizes or the layout differ, why it is not a load-time parameter of
