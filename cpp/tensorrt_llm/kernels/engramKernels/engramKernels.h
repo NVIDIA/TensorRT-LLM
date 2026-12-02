@@ -1,0 +1,211 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include "tensorrt_llm/common/config.h"
+
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::engram
+{
+
+constexpr int kEngramHiddenSize = 5120;
+constexpr int kEngramHcMult = 4;
+constexpr int kEngramSfBlockSize = 32;
+constexpr int kEngramSfCols = kEngramHiddenSize / kEngramSfBlockSize;
+constexpr int kEp2MaxCtas = 128;
+
+//! Parameters for SM103 raw-int64 ADP Engram hash exchange.
+struct AdpHashExchangeParams
+{
+    int64_t const* h0 = nullptr;
+    int64_t const* h1 = nullptr;
+    int64_t stride0 = 0;
+    int64_t stride1 = 0;
+    int32_t* counts = nullptr;
+    int32_t* state = nullptr;
+    int32_t* ticket = nullptr;
+    uint64_t const* peers = nullptr;
+    int64_t flagsByteBase = 0;
+    int32_t count = 0;
+    int32_t rank = 0;
+    int32_t grid = 1;
+    int32_t nranks = 0;
+    int32_t numLayers = 0;
+    int32_t capacity = 0;
+    int32_t heads = 0;
+    int32_t sleepNs = 128;
+};
+
+//! Parameters for SM103 high-MLP 256-bit Grace C2C UVA Engram owner push.
+struct AdpOwnerPushParams
+{
+    uint8_t const* weight = nullptr;
+    uint8_t const* scale = nullptr;
+    int64_t const* offsets = nullptr;
+    int32_t const* counts = nullptr;
+    int32_t const* state = nullptr;
+    int32_t* ticket = nullptr;
+    uint64_t const* peers = nullptr;
+    int64_t rowsByteBase = 0;
+    int64_t flagsByteBase = 0;
+    int32_t maxCount = 0;
+    int32_t numRows = 0;
+    int32_t grid = 1;
+    int32_t rank = 0;
+    int32_t nranks = 0;
+    int32_t layer = 0;
+    int32_t numLayers = 0;
+    int32_t capacity = 0;
+    int32_t heads = 0;
+    int32_t localHeads = 0;
+    int32_t headStart = 0;
+    int32_t dim = 256;
+    int32_t rpt = 4;
+    bool mxfp4 = false;
+};
+
+//! Parameters for SM103 single-CTA ADP receive flag wait.
+struct AdpReceiveWaitParams
+{
+    int32_t const* state = nullptr;
+    uint64_t const* peers = nullptr;
+    int64_t flagsByteBase = 0;
+    int32_t rank = 0;
+    int32_t nranks = 0;
+    int32_t sleepNs = 64;
+};
+
+//! Parameters for SM103 1-ahead L2-prefetch fused Engram gate + mHC collapse + RMSNorm (+ MXFP8).
+struct FusedEngramGateCollapseNormParams
+{
+    __nv_bfloat16 const* xPrev = nullptr;
+    __nv_bfloat16 const* hiddenIn = nullptr;
+    float const* postMixPrev = nullptr;
+    float const* combMixPrev = nullptr;
+    __nv_bfloat16 const* kv = nullptr;
+    float const* gateNormProd = nullptr;
+    float const* preMix = nullptr;
+    __nv_bfloat16 const* normWeight = nullptr;
+    __nv_bfloat16* residualOut = nullptr;
+    __nv_bfloat16* yBf16 = nullptr;
+    uint8_t* yFp8 = nullptr;
+    uint8_t* yTiledSf = nullptr;
+    uint8_t const* tokenMask = nullptr;
+    int32_t batchSize = 0;
+    int32_t validRows = 0;
+    float engramEps = 1.0e-5F;
+    float normEps = 1.0e-6F;
+};
+
+//! Parameters for SM103 256-bit vectorized standalone Engram gate.
+struct EngramGateParams
+{
+    __nv_bfloat16 const* hidden = nullptr;
+    __nv_bfloat16 const* kv = nullptr;
+    float const* weightProd = nullptr;
+    __nv_bfloat16* output = nullptr;
+    int32_t numTokens = 0;
+    int32_t hcMult = 4;
+    float eps = 1.0e-5F;
+    bool addResidual = true;
+    bool usePdl = false;
+};
+
+//! Parameters for SM103 zero-copy fused Engram packed lookup + direct EP=2 NVLink-5 peer write.
+struct Ep2EngramLookupDirectP2pParams
+{
+    uint8_t const* weight = nullptr;
+    uint8_t const* scale = nullptr;
+    int64_t const* ids = nullptr;
+    int64_t const* offsets = nullptr;
+    uint8_t* localBase = nullptr;
+    uint8_t* peerBase = nullptr;
+    int64_t slotBytes = 0;
+    uint32_t* state = nullptr;
+    int32_t totalTokens = 0;
+    int32_t r0Tokens = 0;
+    int32_t myRank = 0;
+    int32_t numHeads = 0;
+    int32_t headStart = 0;
+    int32_t localHeads = 0;
+    int32_t packedRowBytes = 0;
+    int32_t maxCtas = 48;
+    int32_t spinNs = 16;
+    bool mxfp4 = true;
+    bool checkAck = true;
+};
+
+//! Parameters for SM103 single-CTA decoupled-epoch EP=2 P2P wait.
+struct Ep2P2pWaitParams
+{
+    uint8_t* localBase = nullptr;
+    uint8_t* peerBase = nullptr;
+    int64_t slotBytes = 0;
+    int32_t spinNs = 16;
+    bool autoAck = false;
+};
+
+//! Parameters for SM103 single-CTA decoupled-epoch EP=2 P2P slot release.
+struct Ep2P2pReleaseParams
+{
+    uint8_t* localBase = nullptr;
+    uint8_t* peerBase = nullptr;
+    int64_t slotBytes = 0;
+};
+
+//! Parameters for SM103 lock-free 256-bit EP=2 NVLink-5 P2P exchange (AllGather / 1-way SendRecv).
+struct Ep2P2pExchangeParams
+{
+    uint8_t const* remoteSrc = nullptr;
+    int64_t remoteBytes = 0;
+    uint8_t const* localSrc = nullptr;
+    uint8_t* localDst = nullptr;
+    int64_t localBytes = 0;
+    uint8_t* recvDst = nullptr;
+    int64_t recvBytes = 0;
+    uint8_t* localBase = nullptr;
+    uint8_t* peerBase = nullptr;
+    int64_t slotBytes = 0;
+    uint32_t* state = nullptr;
+    int32_t pushCtas = kEp2MaxCtas;
+    int32_t spinNs = 16;
+    bool usePdl = true;
+};
+
+//! Whether the SM103 Engram & EP=2 P2P kernels were compiled for and can run on the current device.
+[[nodiscard]] bool isSm103Supported();
+
+void runAdpHashExchange(AdpHashExchangeParams const& params, cudaStream_t stream);
+void runAdpOwnerPush(AdpOwnerPushParams const& params, cudaStream_t stream);
+void runAdpReceiveWait(AdpReceiveWaitParams const& params, cudaStream_t stream);
+void runFusedEngramGateCollapseNorm(FusedEngramGateCollapseNormParams const& params, cudaStream_t stream);
+void runEngramGate(EngramGateParams const& params, cudaStream_t stream);
+
+void runEp2EngramLookupDirectP2p(Ep2EngramLookupDirectP2pParams const& params, cudaStream_t stream);
+void runEp2P2pWait(Ep2P2pWaitParams const& params, cudaStream_t stream);
+void runEp2P2pRelease(Ep2P2pReleaseParams const& params, cudaStream_t stream);
+void runEp2P2pExchangeV256(Ep2P2pExchangeParams const& params, cudaStream_t stream);
+
+} // namespace kernels::engram
+
+TRTLLM_NAMESPACE_END

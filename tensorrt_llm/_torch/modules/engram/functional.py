@@ -19,6 +19,13 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ...flashinfer_utils import get_env_enable_pdl
+
+
+def _engram_sm103_supported() -> bool:
+    op = getattr(torch.ops.trtllm, "engram_sm103_supported", None)
+    return bool(op is not None and op())
+
 
 @triton.jit
 def _engram_gate_kernel(
@@ -168,6 +175,26 @@ def engram_gate(
             (tokens, hc, dim), dtype=hidden_states.dtype, device=hidden_states.device
         )
     if tokens == 0:
+        return output
+    if (
+        norm_weight_product is not None
+        and dim == 5120
+        and hidden_states.dtype == kv.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and kv.is_contiguous()
+        and norm_weight_product.is_contiguous()
+        and ((hidden_states.data_ptr() | kv.data_ptr() | output.data_ptr()) & 31) == 0
+        and _engram_sm103_supported()
+    ):
+        torch.ops.trtllm.engram_gate_sm103(
+            hidden_states,
+            kv,
+            norm_weight_product,
+            output,
+            eps,
+            add_residual,
+            get_env_enable_pdl(),
+        )
         return output
     use_precomputed = (
         norm_weight_product is not None
