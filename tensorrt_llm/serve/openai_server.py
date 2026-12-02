@@ -2633,16 +2633,17 @@ class OpenAIServer(_VideoRoutesMixin):
                                 err_type="BadRequestError",
                                 status_code=HTTPStatus.BAD_REQUEST)
                         if forced_guided is not None:
-                            if self.generator.args.guided_decoding_backend is None:
-                                # Without a backend the grammar is dropped and
-                                # nothing forces the call; see the check above.
+                            if (self.generator.args.guided_decoding_backend
+                                    != "xgrammar"):
+                                # The grammar is a structural tag, which only
+                                # xgrammar compiles. Without it nothing forces
+                                # the call; see the check above.
                                 return self.create_error_response(
                                     message=(
                                         "tool_choice with a named function "
                                         "requires the server to be started "
-                                        "with a guided decoding backend (set "
-                                        "`guided_decoding_backend` to "
-                                        "'xgrammar' or 'llguidance')."),
+                                        "with `guided_decoding_backend` set "
+                                        "to 'xgrammar'."),
                                     err_type="BadRequestError",
                                     status_code=HTTPStatus.BAD_REQUEST)
                             sampling_params.guided_decoding = forced_guided
