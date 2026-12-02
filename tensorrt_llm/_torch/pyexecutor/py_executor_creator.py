@@ -60,6 +60,7 @@ from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
+from ..memory.monitor import schema as monitor_schema
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
@@ -236,8 +237,8 @@ class _ExecutorMemoryMonitor:
         msg = "Executor creation failed due to insufficient GPU memory."
 
         failed_growth = (
-            "Process memory change by exception handling (GiB): "
-            f"{self._bytes_to_gib(failed.process_taken):+.2f}"
+            "Process memory change by exception handling: "
+            f"{monitor_schema.signed_gib(failed.process_taken)} GiB"
             if failed.process_taken is not None else
             "Process memory change by exception handling: unavailable")
         seen_stages: set[str] = set()
@@ -250,6 +251,11 @@ class _ExecutorMemoryMonitor:
                 suggestions.append(
                     f"  {sample.stage}: {self.memory_type_tuning_suggestion[sample.stage]}"
                 )
+        completed_lines = [
+            sample.format_completed() for sample in self._samples
+        ]
+        if any(sample.process_taken is None for sample in self._samples):
+            completed_lines.append(monitor_startup.DEVICE_WIDE_NOTE)
         msg = "\n".join([
             msg,
             "",
@@ -260,7 +266,7 @@ class _ExecutorMemoryMonitor:
             failed_growth,
             "",
             "Previously created components and net GPU memory change:",
-            *(sample.format_completed() for sample in self._samples),
+            *completed_lines,
             "",
             ("Please refer to the TensorRT LLM documentation for information on how "
              "to control the memory usage through TensorRT LLM configuration options. "
