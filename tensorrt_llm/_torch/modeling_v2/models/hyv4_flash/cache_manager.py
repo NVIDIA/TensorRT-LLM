@@ -154,9 +154,8 @@ class Hyv4FlashCacheManager(DSACacheManagerV2):
         wanted = tuple(int(layer) for layer in layers)
         state = self._draft_picks
         if state is None:
-            # MV2-EXCEPTION(modelcore): the picks state lives on the cache manager, which the engine
-            # builds after the model; it is allocated once, at the first step's call, and no later
-            # call reallocates it
+            # The engine builds this manager after the model, so the picks state is allocated at
+            # the first step's call (the engine's warmup); later calls reuse it.
             if rows is None:
                 rows = self.max_num_tokens
             if rows is None:

@@ -61,9 +61,9 @@ class Hyv4FlashDFlashWorker(DFlashWorker):
         `_ctx_buf_inited` stays False, which keeps `DFlashSpecMetadata.prepare()`'s slot
         bookkeeping inert.
         """
-        # MV2-EXCEPTION(modelcore): the slot count and served length come from the spec metadata and
-        # cache manager the engine builds after the model; they are fixed at the first step and no
-        # later step changes them
+        # The slot count and served length come from the spec metadata and cache manager the engine
+        # builds after the model; they are set at the first step (the engine's warmup) and no later
+        # step changes them.
         if self._dfly_inited:
             return
         del draft_kv_cache_manager

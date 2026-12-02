@@ -121,9 +121,9 @@ class Hyv4FlashDraft(nn.Module):
     def _rope_table(self, md, device) -> dict:
         """The target sparse layers' RoPE table, built by the core's recipe at the same length."""
         if self._rope is None:
-            # MV2-EXCEPTION(modelcore): the engine settles max_seq_len after the model is loaded,
-            # so the table is sized once, at the first draft call, from the length its metadata
-            # carries; no later call rebuilds it
+            # The engine settles max_seq_len after the model is loaded, so the table is sized at
+            # the first draft call (the engine's warmup) from the length its metadata carries; no
+            # later call rebuilds it.
             positions = self.core.rope_positions(md)
             self._rope = self.core._rope_tables(device, positions, self.dims.theta)
         return self._rope

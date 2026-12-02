@@ -126,10 +126,10 @@ class IhcMapping(OpWrapper):
     band. A non-fp32 `base`/`scale` promotes silently and loses precision.
     """
 
-    # MV2-EXCEPTION(op): the iHC mapping is plain PyTorch, about 20 ATen launches around one fp32
-    # GEMM (about 14 for the head), because no fused kernel computes it yet. It stays one op so
-    # its float64 reference and CELLS pin the true-fp32 projection, and a fused kernel can later
-    # replace it against the same contract.
+    # The iHC mapping is plain PyTorch, about 20 ATen launches around one fp32 GEMM (about 14 for
+    # the head), because no fused kernel computes it yet. It is one op so its float64 reference
+    # and CELLS pin the true-fp32 projection, and a fused kernel can later replace it against the
+    # same contract.
     def __call__(
         self,
         streams: torch.Tensor,

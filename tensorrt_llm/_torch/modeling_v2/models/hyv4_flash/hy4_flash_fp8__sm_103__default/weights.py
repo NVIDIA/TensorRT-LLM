@@ -283,9 +283,8 @@ class _WeightTable:
     def read(self, weights, ckpt_key, cut: Cut | None, transform, host, device=None):
         """One manifest source -> the tensor its destination receives."""
         keys = ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,)
-        # MV2-EXCEPTION(routing): the checkpoint's tensors are known only after the weights are
-        # read, so a checkpoint that lacks one, or holds it in another shape or dtype, is declined
-        # here with the reason; there is no fallback to V1 at this point
+        # The checkpoint's tensors are known only after the weights are read, so a checkpoint that
+        # lacks one, or holds it in another shape or dtype, is declined here with the reason.
         missing = [key for key in keys if key not in weights]
         if missing:
             raise ValueError(f"the checkpoint has no {', '.join(missing)}")

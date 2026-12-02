@@ -1143,9 +1143,9 @@ class Hyv4FlashCore(DecoderModel):
         if position_ids is not None and position_ids.dim() > 1:
             position_ids = position_ids[0].reshape(-1)
         if self.rope is None:
-            # MV2-EXCEPTION(modelcore): the engine settles max_seq_len after the model is loaded,
-            # so the RoPE tables are sized once, at the first step, from the length its metadata
-            # carries; no later step rebuilds them
+            # The engine settles max_seq_len after the model is loaded, so the RoPE tables are
+            # sized at the first step (the engine's warmup) from the length its metadata carries;
+            # no later step rebuilds them.
             positions = self.rope_positions(md)
             self.rope = {
                 theta: self._rope_tables(self.w["final_norm"].device, positions, theta)
