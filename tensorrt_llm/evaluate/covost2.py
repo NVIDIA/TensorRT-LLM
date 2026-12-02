@@ -256,7 +256,9 @@ class CoVoST2(Evaluator):
         """
         headers = list(
             re.finditer(
-                rf"^[ \t]*{re.escape(target_lang_name)}:", text, re.IGNORECASE | re.MULTILINE
+                rf"^[ \t\u200b\ufeff]*{re.escape(target_lang_name)}:",
+                text,
+                re.IGNORECASE | re.MULTILINE,
             )
         )
         if headers:
