@@ -10,8 +10,8 @@ metadata:
 
 The rules are in `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md`. This skill
 does not repeat them. It says when they apply and what has to be true at the
-end. Read `CODE_RULES.md` in full first; it is short. Where this skill and that
-file disagree, the file wins.
+end. Read `CODE_RULES.md` in full first. Where this skill and that file
+disagree, the file wins.
 
 How to find the code and the tests that a rule concerns, and how to judge
 whether they need a change, is up to you. Follow the code as it is: families
@@ -76,8 +76,9 @@ at that place says so.
 ```
 
 Where an automated check would fail, the exception goes into the table of that
-check instead, with its reason. `CODE_RULES.md` names the two tables. Find every
-exception of a pull request with one search for `MV2-EXCEPTION`.
+check instead, with its reason. `CODE_RULES.md` names the tables. A search for
+`MV2-EXCEPTION` finds the exceptions in code; the entries a pull request adds to
+the tables are in its diff.
 
 ## Pull request description
 
