@@ -309,13 +309,16 @@ class IndexState:
 
     def _prefill_passes(self, seq_lens: list[int], width: int, device: torch.device) -> list[_Pass]:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""
+        # Use the decode block_m under batch_invariant so mixed steps and pure decode steps
+        # compile and run the exact same index_scores MMA tile shape.
+        tile_rows = _DECODE_ROWS if self.batch_invariant else _PREFILL_ROWS
         tiles = []
         offset = 0
         for length in seq_lens:
-            for row in range(0, length, _PREFILL_ROWS):
-                tiles.append((offset + row, min(_PREFILL_ROWS, length - row)))
+            for row in range(0, length, tile_rows):
+                tiles.append((offset + row, min(tile_rows, length - row)))
             offset += length
-        budget = max(_PREFILL_ROWS, _PREFILL_SCORE_BYTES // (4 * width))
+        budget = max(tile_rows, _PREFILL_SCORE_BYTES // (4 * width))
         passes = []
         first = 0
         while first < len(tiles):
@@ -333,7 +336,7 @@ class IndexState:
             splits = min(triton.cdiv(2 * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
             last_start, last_size = group[-1]
             passes.append(
-                _Pass(start, last_start + last_size, grid[0], grid[1], splits, width, _PREFILL_ROWS)
+                _Pass(start, last_start + last_size, grid[0], grid[1], splits, width, tile_rows)
             )
             first = end
         return passes

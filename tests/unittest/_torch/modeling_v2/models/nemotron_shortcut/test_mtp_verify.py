@@ -230,6 +230,16 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
         del draft, draft_plan, draft_sel
         gc.collect()
         assert draft_ref() is None and layout_ref() is None and len(state._layouts) == 1
+        det_state = IndexState(
+            topk,
+            [0],
+            torch.cuda.get_device_properties(0).multi_processor_count,
+            index_dim=dim,
+            batch_invariant=True,
+        )
+        det_state.bind(md, cache.device)
+        det_plan = det_state.prefill_plan(md, n_rows)
+        assert det_plan.passes and all(work.block_m == 16 for work in det_plan.passes)
     selection = plan.select(0, query)[0]
     start = 0
     for b, (length, count) in enumerate(zip(kv_lens.tolist(), seq_lens.tolist())):

@@ -52,6 +52,7 @@ _CHECKPOINT = dict(
 _PREFILL_TILE = (32, 2)
 
 _SPLIT_K = ("splitk", "merge")
+_SINGLE_SPLIT = ("splitk",)
 _PREFILL = ("prefill",)
 
 
@@ -1001,6 +1002,30 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             "layout, pages straddling 2^31 bytes of the scale plane; 174900 pages",
             spec=_tp4_context(((8320, 8064), (0, 128)), pool_pages=174900),
         ),
+        Cell(
+            why="non-unit second-level KV scales (K=0.35, V=1.75) on decode split-K + merge",
+            spec=_decode(
+                tuple((4000 + 37 * i, 4) for i in range(4)),
+                global_k=0.35,
+                global_v=1.75,
+                slot_pages=24,
+                layer=11,
+                pool_pages=600,
+            ),
+        ),
+        Cell(
+            why="single-split without merge (batch_invariant) with non-unit KV scales",
+            spec=_decode(
+                tuple((4000 + 37 * i, 4) for i in range(4)),
+                launches=_SINGLE_SPLIT,
+                batch_invariant=True,
+                global_k=0.5,
+                global_v=1.25,
+                slot_pages=24,
+                layer=11,
+                pool_pages=600,
+            ),
+        ),
     )
 
     note = """
@@ -1081,9 +1106,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
     Every row, request, page and position index is widened to 64 bits before any
     product. Not certified: head geometries other than 24/2 and 6/1 x 256;
     `tokens_per_block` other than 32; more than 8192 rows; capture of the
-    context/mixed site; a pool of one slot; second-level scales other than 1.0
-    (the target binds ones); the prefill pair on the split-K kernel (256 context
-    rows or fewer); one split without a merge; rows whose selection resolves no
+    context/mixed site; a pool of one slot; the prefill pair on the split-K
+    kernel (256 context rows or fewer); rows whose selection resolves no
     token (all padding, a foreign request, unmapped pages); an fp16 or unsliced q;
     int64 request indices; dep4's own pool page count (the cells' pools
     are sized to the 2^31-byte edge rather than to an engine's allocation, which

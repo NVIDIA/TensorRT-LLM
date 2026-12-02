@@ -167,6 +167,8 @@ def _build(spec, seed):
     )
     if spec["prefill_pair"]:
         args.update(query_positions=positions, compress_ratio=spec["compress_ratio"])
+    if spec.get("batch_invariant"):
+        args["batch_invariant"] = True
     return args
 
 
