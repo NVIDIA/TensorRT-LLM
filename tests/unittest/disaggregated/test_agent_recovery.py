@@ -738,8 +738,9 @@ def test_instance_probe_lease_wait_scaled_hold_and_rebuild_preservation(worker, 
 
     # An unrelated local-agent rebuild preserves disconnect counts, deferrals, and the hold.
     sender._agent_failed = True
-    replacement = transfer._create_nixl_agent.return_value
     assert worker._recover_transfer_agent(0)
+    replacement = worker._agent
+    assert replacement is not old
     assert sender._agent_generation == 1
     replayed_names = {c.args[0] for c in replacement.load_remote_agent.call_args_list}
     assert "decode0" not in replayed_names
