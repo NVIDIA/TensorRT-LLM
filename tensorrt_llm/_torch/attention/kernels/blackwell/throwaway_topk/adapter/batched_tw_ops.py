@@ -28,8 +28,19 @@ import torch
 import triton
 import triton.language as tl
 
-_BLOCK_Q_ALIGN = 8
-_BLOCK_K_ALIGN = 256
+_MAX_UE8M0_BYTE = tl.constexpr(159)
+_MIN_VALID_WEIGHT_ABS = tl.constexpr(2.0**-125)
+
+
+@triton.jit
+def _has_bad_ue8m0(packed_scales):
+    """Return True where any of the 4 packed UE8M0 scale bytes exceeds 159."""
+    return (
+        ((packed_scales & 0xFF) > _MAX_UE8M0_BYTE)
+        | (((packed_scales >> 8) & 0xFF) > _MAX_UE8M0_BYTE)
+        | (((packed_scales >> 16) & 0xFF) > _MAX_UE8M0_BYTE)
+        | (((packed_scales >> 24) & 0xFF) > _MAX_UE8M0_BYTE)
+    )
 
 
 @triton.jit(do_not_specialize=["num_qblocks"])
@@ -98,14 +109,10 @@ def _pack_q_meta_validate_kernel(
 
     # Fast-path numerical validation (matches SelectivePrefillMetadata):
     # each UE8M0 scale byte <= 159, and |w| == 0 or (2^-125 <= |w| < inf).
-    b0 = (qsf_val & 0xFF) > 159
-    b1 = ((qsf_val >> 8) & 0xFF) > 159
-    b2 = ((qsf_val >> 16) & 0xFF) > 159
-    b3 = ((qsf_val >> 24) & 0xFF) > 159
-    qsf_bad = (b0 | b1 | b2 | b3) & real_2d
+    qsf_bad = _has_bad_ue8m0(qsf_val) & real_2d
 
     w_abs = tl.abs(w_val)
-    w_good = ((w_abs == 0.0) | (w_abs >= 2.350988701644575e-38)) & (w_abs < float("inf"))
+    w_good = ((w_abs == 0.0) | (w_abs >= _MIN_VALID_WEIGHT_ABS)) & (w_abs < float("inf"))
     w_bad = (~w_good) & real_2d
 
     any_bad = tl.sum((qsf_bad | w_bad).to(tl.int32))
@@ -151,11 +158,7 @@ def _pack_k_validate_kernel(
     ksf_val = tl.load(ksf_src_ptr + (k_src_base + k_offs).to(tl.int64), mask=in_k, other=0)
     tl.store(ksf_dst_ptr + (dst_base + k_offs).to(tl.int64), ksf_val)
 
-    b0 = (ksf_val & 0xFF) > 159
-    b1 = ((ksf_val >> 8) & 0xFF) > 159
-    b2 = ((ksf_val >> 16) & 0xFF) > 159
-    b3 = ((ksf_val >> 24) & 0xFF) > 159
-    any_bad = tl.sum(((b0 | b1 | b2 | b3) & in_k).to(tl.int32))
+    any_bad = tl.sum((_has_bad_ue8m0(ksf_val) & in_k).to(tl.int32))
     if any_bad != 0:
         tl.atomic_or(bad_flag_ptr, 1)
 
@@ -182,11 +185,7 @@ def _validate_k_range_kernel(
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < k_len
     ksf_val = tl.load(ksf_ptr + (k_base + offs).to(tl.int64), mask=mask, other=0)
-    b0 = (ksf_val & 0xFF) > 159
-    b1 = ((ksf_val >> 8) & 0xFF) > 159
-    b2 = ((ksf_val >> 16) & 0xFF) > 159
-    b3 = ((ksf_val >> 24) & 0xFF) > 159
-    any_bad = tl.sum(((b0 | b1 | b2 | b3) & mask).to(tl.int32))
+    any_bad = tl.sum((_has_bad_ue8m0(ksf_val) & mask).to(tl.int32))
     if any_bad != 0:
         tl.atomic_or(bad_flag_ptr, 1)
 
@@ -210,11 +209,7 @@ def _validate_k_ranges_kernel(
     offs = blk_start + tl.arange(0, BLOCK)
     mask = offs < r_len
     ksf_val = tl.load(ksf_ptr + (r_base + offs).to(tl.int64), mask=mask, other=0)
-    b0 = (ksf_val & 0xFF) > 159
-    b1 = ((ksf_val >> 8) & 0xFF) > 159
-    b2 = ((ksf_val >> 16) & 0xFF) > 159
-    b3 = ((ksf_val >> 24) & 0xFF) > 159
-    any_bad = tl.sum(((b0 | b1 | b2 | b3) & mask).to(tl.int32))
+    any_bad = tl.sum((_has_bad_ue8m0(ksf_val) & mask).to(tl.int32))
     if any_bad != 0:
         tl.atomic_or(bad_flag_ptr, 1)
 
@@ -279,10 +274,29 @@ def pack_q_meta_and_validate(
     qb_meta: torch.Tensor,
     bad_flag: torch.Tensor,
     num_qblocks: int,
-    cr: int = 2,
-    top_k: int = 512,
+    *,
+    cr: int,
+    top_k: int,
 ) -> None:
-    """Pack queries, scales, weights, and per-row bounds into 8-row aligned staging buffers."""
+    """Pack queries, scales, weights, and per-row bounds into 8-row aligned staging buffers.
+
+    Args:
+        q_src: Contiguous ``[total_q, num_heads, 64]`` uint8 packed MXFP4 queries.
+        qsf_src: Contiguous ``[total_q, num_heads]`` int32 packed UE8M0 query scales.
+        w_src: Contiguous ``[total_q, num_heads]`` float32 per-head weights.
+        q_dst: Contiguous ``[max_chunk, num_heads, 64]`` uint8 staging buffer.
+        qsf_dst: Contiguous ``[max_chunk, num_heads]`` int32 staging buffer.
+        w_dst: Contiguous ``[max_chunk, num_heads]`` float32 staging buffer.
+        starts: ``[max_chunk]`` int32 per-row key start bounds output.
+        ends: ``[max_chunk]`` int32 per-row key end bounds output.
+        score_ends: ``[max_chunk]`` int32 per-row scoring upper bounds output.
+        qb_meta: ``[num_qblocks, 6]`` int32 block descriptors
+            ``(q_src_base, valid_rows, qs_base, pw, k_dst, vis_last)``.
+        bad_flag: ``[1]`` int32 device flag OR'd with 1 on scale/weight violations.
+        num_qblocks: Number of 8-row query blocks to pack.
+        cr: KV compression ratio.
+        top_k: Target top-k count (512, 1024, or 2048).
+    """
     num_heads = int(q_src.shape[1])
     if num_heads not in (32, 64) or q_src.shape[2] != 64:
         raise ValueError(f"batched_tw_ops requires MXFP4 H32/H64 D128, got {tuple(q_src.shape)}")
@@ -317,7 +331,17 @@ def pack_k_and_validate(
     bad_flag: torch.Tensor,
     num_kblocks: int,
 ) -> None:
-    """Pack keys and UE8M0 scales into 256-key aligned staging tiles and validate scales."""
+    """Pack keys and UE8M0 scales into 256-key aligned staging tiles and validate scales.
+
+    Args:
+        k_src: Contiguous ``[N_src, 64]`` uint8 packed MXFP4 keys.
+        ksf_src: Contiguous ``[N_src]`` int32 (or ``[N_src, 4]`` uint8) UE8M0 key scales.
+        k_dst: Contiguous ``[num_keys, 64]`` uint8 staging keys.
+        ksf_dst: Contiguous ``[num_keys, 4]`` uint8 staging key scales.
+        kb_meta: ``[num_kblocks, 2]`` int32 tile descriptors ``(k_src_base, valid_keys)``.
+        bad_flag: ``[1]`` int32 device flag OR'd with 1 on scale violations.
+        num_kblocks: Number of 256-key tiles to pack.
+    """
     if not (k_src.is_contiguous() and ksf_src.is_contiguous()):
         raise ValueError("pack_k_and_validate requires contiguous k and k_scale")
     _pack_k_validate_kernel[(num_kblocks,)](
@@ -342,7 +366,18 @@ def validate_k_only(
     k_base: int = 0,
     k_len: int = 0,
 ) -> None:
-    """Validate live pre-aligned key-scale ranges already resident in staging storage."""
+    """Validate live pre-aligned key-scale ranges already resident in staging storage.
+
+    Args:
+        ksf_stage: Contiguous ``[num_keys, 4]`` uint8 staging key scales.
+        bad_flag: ``[1]`` int32 device flag OR'd with 1 on scale violations.
+        kb_meta: Optional ``[num_ranges, 2]`` int32 ``(k_base, k_len)`` intervals when
+            live keys span multiple disjoint ranges; ``None`` validates ``[k_base, k_base + k_len)``.
+        num_ranges: Number of disjoint intervals in ``kb_meta``.
+        max_range_len: Maximum interval length across ``kb_meta`` entries.
+        k_base: Start key offset for single-range validation.
+        k_len: Key count for single-range validation.
+    """
     block = 1024
     if kb_meta is None:
         if k_len <= 0:
@@ -376,7 +411,16 @@ def fail_closed_clamp(
     repair_err: torch.Tensor,
     m_pad: int,
 ) -> None:
-    """Clamp all row intervals to empty and set repair_error bit 16 on validation failure."""
+    """Clamp all ``[0, m_pad)`` row intervals to empty and set ``repair_err`` bit 16 on failure.
+
+    Args:
+        starts: ``[max_chunk]`` int32 start bounds.
+        ends: ``[max_chunk]`` int32 end bounds.
+        score_ends: ``[max_chunk]`` int32 scoring end bounds.
+        bad_flag: ``[1]`` int32 validation flag from Q/K kernels.
+        repair_err: ``[1]`` int32 shared status tensor OR'd with 16 when ``bad_flag != 0``.
+        m_pad: Number of padded rows in the active sub-batch.
+    """
     block = 256
     grid = (triton.cdiv(m_pad, block),)
     _fail_closed_clamp_kernel[grid](
@@ -397,7 +441,14 @@ def unpad_out(
     qb_meta: torch.Tensor,
     num_qblocks: int,
 ) -> None:
-    """Scatter padded selection rows back to caller order and convert to request-local indices."""
+    """Scatter padded selection rows back to caller order and convert to request-local indices.
+
+    Args:
+        sel_buf: Contiguous ``[max_chunk, top_k]`` int32 global-index selections.
+        out: Contiguous ``[total_q, top_k]`` int32 caller output buffer.
+        qb_meta: ``[num_qblocks, 6]`` int32 block descriptors.
+        num_qblocks: Number of 8-row query blocks in the sub-batch.
+    """
     top_k = int(out.shape[1])
     if top_k not in (512, 1024, 2048):
         raise ValueError(f"batched_tw_ops requires top_k in (512, 1024, 2048), got {top_k}")

@@ -21,12 +21,15 @@
 """Capacity-planned continuous K adapter for the selective kernels."""
 
 import sys
+from bisect import bisect_left
 
 import torch
 
-_MAX_POOLED_KEYS = 2 * 1024 * 1024
+from tensorrt_llm.math_utils import pad_up
+
+from ..prefill.api import MAX_KEYS as _MAX_POOLED_KEYS
 from .kernels.continuous_topk_metadata import SelectiveContinuousCapacityRefreshKernel
-from ._topk_runtime import _current_stream as _sp_current_stream
+from ._topk_runtime import _byte_range, _overlap, _current_stream as _sp_current_stream
 
 from ._topk_capacity import (
     _CapacityStepInputs,
@@ -193,7 +196,16 @@ class _CapacitySelectiveTopKPlan:
         self._metadata_compiled = None
         self._metadata_args = {}
         self._fast_pool_cache = {}
+        self._planned_num_keys = 0
         self._cache_protected_ranges()
+
+    def _out_overlaps_protected(self, out: torch.Tensor) -> bool:
+        """Return True if ``out`` overlaps any plan- or wrapper-owned device buffer."""
+        if not out.is_cuda or out.numel() == 0:
+            return False
+        bounds = _byte_range(out)
+        index = bisect_left(self._protected_ranges, (bounds[1],))
+        return index > 0 and _overlap(bounds, self._protected_ranges[index - 1])
 
     def _refresh_schedules(self):
         pass
@@ -336,7 +348,6 @@ class _CapacitySelectiveTopKPlan:
             self._scale_owners[key] = self._k_scale
             self._pool_bindings[key] = (keys, ())
             self._fast_pool_cache[(keys.data_ptr(), self._k_scale.data_ptr())] = (
-                key,
                 self._engines[key],
                 self._metadata_args[key],
             )
@@ -454,6 +465,7 @@ class _CapacitySelectiveTopKPlan:
 
     def plan_single_fast(self, num_q: int, kv_len: int) -> None:
         """Fast single-request eager plan without pinned H2D or alias scans."""
+        _drain_deferred_metadata_modules()
         if (
             sys.byteorder != "little"
             or not self._state.is_prepared
@@ -466,6 +478,7 @@ class _CapacitySelectiveTopKPlan:
             dev = self._state.device
             qo = torch.tensor([0, num_q], dtype=torch.int32, device=dev)
             kv = torch.tensor([0, kv_len], dtype=torch.int32, device=dev)
+            self._planned_num_keys = max(0, kv_len // self._capacity.compression_ratio)
             return self.plan(qo, kv, num_query_rows=num_q)
         state = self._state
         dev = state.device
@@ -482,20 +495,21 @@ class _CapacitySelectiveTopKPlan:
         else:
             _do_stage_single()
         self._supplied_rows = num_q
+        self._planned_num_keys = kv_len // self._capacity.compression_ratio
         self._step_prepared = True
 
     def run_fast(
         self,
-        q,
-        weights,
-        kv_fused,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        kv_fused: torch.Tensor,
         *,
-        k_scale,
-        out=None,
-        q_scale=None,
+        k_scale: torch.Tensor,
+        out: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
         num_k: int | None = None,
-    ):
-        """Fast eager layer execution for pre-bound pools and non-aliasing caller buffers."""
+    ) -> torch.Tensor:
+        """Fast eager layer execution for pre-bound pools and validated caller buffers."""
         hit = self._fast_pool_cache.get((kv_fused.data_ptr(), k_scale.data_ptr()))
         if (
             hit is None
@@ -504,23 +518,66 @@ class _CapacitySelectiveTopKPlan:
             or torch.cuda.is_current_stream_capturing()
         ):
             return self.run(q, weights, kv_fused, k_scale=k_scale, out=out, q_scale=q_scale)
-        _, engine, meta_args = hit
+        engine, meta_args = hit
         state = self._state
         n = q.shape[0]
         if n <= 0:
             return out[:0] if out is not None else self._selected[:0]
+        # Verify caller dtypes, shapes, and output aliasing; fall back to full run() on mismatch.
+        if (
+            q.dtype != state.q.dtype
+            or q.shape != (n, state.q.shape[1], state.q.shape[2])
+            or weights.dtype != state.weights.dtype
+            or weights.shape != (n, state.weights.shape[1])
+        ):
+            return self.run(q, weights, kv_fused, k_scale=k_scale, out=out, q_scale=q_scale)
+        if self._qkv_dtype != "fp8":
+            if (
+                q_scale is None
+                or q_scale.dtype != state.q_scale.dtype
+                or q_scale.shape != (n, state.q_scale.shape[1])
+            ):
+                return self.run(q, weights, kv_fused, k_scale=k_scale, out=out, q_scale=q_scale)
+        if out is not None:
+            if (
+                not out.is_cuda
+                or out.dtype != torch.int32
+                or out.shape != (n, self.top_k)
+                or not out.is_contiguous()
+            ):
+                return self.run(q, weights, kv_fused, k_scale=k_scale, out=out, q_scale=q_scale)
+            selected_ptr = self._selected.data_ptr()
+            if out.data_ptr() != selected_ptr:
+                ob = _byte_range(out)
+                if (
+                    self._out_overlaps_protected(out)
+                    or _overlap(ob, _byte_range(q))
+                    or _overlap(ob, _byte_range(weights))
+                    or _overlap(ob, _byte_range(k_scale))
+                    or (q_scale is not None and _overlap(ob, _byte_range(q_scale)))
+                ):
+                    return self.run(
+                        q, weights, kv_fused, k_scale=k_scale, out=out, q_scale=q_scale
+                    )
         dev = state.device
         self._k_scale = k_scale
         self._engine = engine
+        n_act = self._planned_num_keys if num_k is None else max(num_k, self._planned_num_keys)
 
-        def _exec():
-            state.q[:n].copy_(q)
-            state.weights[:n].copy_(weights)
-            if self._qkv_dtype != "fp8":
+        def _exec() -> torch.Tensor:
+            if q.data_ptr() != state.q.data_ptr():
+                state.q[:n].copy_(q)
+            if weights.data_ptr() != state.weights.data_ptr():
+                state.weights[:n].copy_(weights)
+            if (
+                self._qkv_dtype != "fp8"
+                and q_scale is not None
+                and q_scale.data_ptr() != state.q_scale.data_ptr()
+            ):
                 state.q_scale[:n].copy_(q_scale)
             self._metadata_compiled(*meta_args, _sp_current_stream(dev))
-            if num_k is not None and hasattr(engine, "run_dynamic"):
-                result = engine.run_dynamic(n, num_k, out=out)
+            if n_act > 0:
+                result = engine.run_dynamic(n, n_act, out=out)
                 if out is not None and result is out:
                     return out
             else:
@@ -538,27 +595,27 @@ class _CapacitySelectiveTopKPlan:
 
     def run_batch_fast(
         self,
-        q,
-        weights,
-        q_scale,
-        kv_stage,
-        k_scale_stage,
-        out,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        q_scale: torch.Tensor,
+        kv_stage: torch.Tensor,
+        k_scale_stage: torch.Tensor,
+        out: torch.Tensor,
         *,
-        qb_meta,
+        qb_meta: torch.Tensor,
         num_qblocks: int,
         m_pad: int,
         n_pad: int,
-        kb_meta=None,
+        kb_meta: torch.Tensor | None = None,
         num_kblocks: int = 0,
-        k_src=None,
-        ksf_src=None,
+        k_src: torch.Tensor | None = None,
+        ksf_src: torch.Tensor | None = None,
         direct_out: bool = False,
         reset_status: bool = True,
         k_val_range: tuple[int, int] | None = None,
         max_k_range_len: int = 0,
-    ):
-        """Run a packed multi-request batch in a single dynamic K1..K4 launch."""
+    ) -> torch.Tensor:
+        """Run a packed multi-request sub-batch in a single dynamic K1..K4 launch."""
         from .batched_tw_ops import (
             fail_closed_clamp,
             pack_k_and_validate,
@@ -570,7 +627,7 @@ class _CapacitySelectiveTopKPlan:
         hit = self._fast_pool_cache.get((kv_stage.data_ptr(), k_scale_stage.data_ptr()))
         if hit is None:
             raise RuntimeError("prepare_pool must be called before run_batch_fast")
-        _, engine, _ = hit
+        engine, _ = hit
         state = self._state
         dev = state.device
         self._k_scale = k_scale_stage
@@ -578,7 +635,7 @@ class _CapacitySelectiveTopKPlan:
 
         if m_pad <= 0 or n_pad <= 0:
             return out
-        n_pad_safe = min(self._num_keys, max(256, ((n_pad + 255) // 256) * 256))
+        n_pad_safe = min(self._num_keys, max(256, pad_up(n_pad, 256)))
 
         def _exec() -> None:
             self._batch_bad_flag.zero_()

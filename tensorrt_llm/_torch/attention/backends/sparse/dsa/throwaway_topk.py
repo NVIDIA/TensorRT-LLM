@@ -26,13 +26,15 @@ from __future__ import annotations
 import array
 import os
 import weakref
-from typing import Dict, Optional, Set, Tuple
+from typing import Optional
 
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
+from tensorrt_llm._torch.host_staging import copy_host_to_device
+from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import pad_up
 
 THROWAWAY_TOPK_ENV = "TRTLLM_THROWAWAY_TOPK"
 THROWAWAY_MAX_CHUNK_ENV = "TRTLLM_THROWAWAY_TOPK_MAX_CHUNK"
@@ -63,7 +65,19 @@ _LOGITS_DTYPES = {
 
 # Plan tensors per (kv_prefix_len, tile_begin, tile_end); owned by the chunk metadata so
 # they are built once per step and reused by every layer.
-PlanCache = Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]]
+PlanCache = dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]]
+
+_BatchSubplan = tuple[
+    torch.Tensor,
+    int,
+    int,
+    int,
+    Optional[torch.Tensor],
+    int,
+    bool,
+    Optional[tuple[int, int]],
+    int,
+]
 
 
 def throwaway_topk_requested() -> bool:
@@ -195,15 +209,23 @@ class ThrowawayPrefillTopK:
                 weight contract: every head weight must equal ``128 ** -0.5`` and token-scaled FP8
                 key scales must be 1. The kernel policy is otherwise inferred from the geometry,
                 and a 4-head geometry alone does not imply the Qwen contract.
+            num_keys: Optional lower bound on compressed key staging capacity (rounded up to a
+                whole tile multiple, up to ``MAX_KEYS``). When larger than the capacity derived
+                from ``max_context_length``, the wrapper's ``max_context_length`` is expanded
+                accordingly so chunks up to ``self.num_keys`` keys remain valid.
 
         Raises:
-            ValueError: If the kernels do not support this configuration.
+            ValueError: If the kernels do not support this configuration or ``num_keys`` is out
+                of ``1..MAX_KEYS``.
         """
         if qkv_dtype not in ("fp8", "mxfp4"):
             raise ValueError(f"qkv_dtype must be 'fp8' or 'mxfp4', got {qkv_dtype!r}")
         self._mxfp4 = qkv_dtype == "mxfp4"
         from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.interface import (
             FP8MQATopKWrapper,
+        )
+        from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill.api import (
+            MAX_KEYS,
         )
 
         self.max_chunk_size = throwaway_topk_max_chunk()
@@ -217,12 +239,19 @@ class ThrowawayPrefillTopK:
         # The K storage holds whole key tiles (FP8: 128 rows; block-scaled MXFP4: 256 rows);
         # plan() bounds the live part.
         alignment = _MXFP4_KEY_ALIGNMENT if self._mxfp4 else _FP8_KEY_ALIGNMENT
-        self.num_keys = -(-(max_context_length // compress_ratio) // alignment) * alignment
+        self.num_keys = pad_up(max_context_length // compress_ratio, alignment)
         if num_keys is not None:
-            aligned_cap = -(-int(num_keys) // alignment) * alignment
-            self.num_keys = max(self.num_keys, min(aligned_cap, 2097152))
+            if type(num_keys) is not int or not 1 <= num_keys <= MAX_KEYS:
+                raise ValueError(f"num_keys must be an int in 1..{MAX_KEYS}, got {num_keys!r}")
+            aligned_cap = pad_up(num_keys, alignment)
+            if aligned_cap > MAX_KEYS:
+                raise ValueError(
+                    f"tile-aligned num_keys ({aligned_cap}) exceeds maximum {MAX_KEYS}"
+                )
+            self.num_keys = max(self.num_keys, aligned_cap)
+        wrapper_max_context = max(max_context_length, self.num_keys * compress_ratio)
         self._wrapper = FP8MQATopKWrapper(
-            max_context_length=max_context_length,
+            max_context_length=wrapper_max_context,
             max_chunk_size=self.max_chunk_size,
             max_batch_size=1,
             device=device,
@@ -239,7 +268,7 @@ class ThrowawayPrefillTopK:
         )
         if self._mxfp4:
             # Packed E2M1 bytes [N, D/2] and four UE8M0 scale bytes per key [N, 4].
-            # Zero-initialize scales so unpopulated tail keys stay within valid UE8M0 bounds.
+            # Zero-initialize scales for clean initial staging state before the first write.
             self._k_stage = torch.empty(
                 (self.num_keys, _HEAD_DIM // 2), dtype=torch.uint8, device=device
             )
@@ -256,39 +285,9 @@ class ThrowawayPrefillTopK:
         self._pool_prepared = False
         self._failed = False
         # (kv_prefix_len, rows) of the plan the wrapper currently holds, or None.
-        self._planned_key: Optional[Tuple[int, int]] = None
-        # Event-guarded pinned CPU staging ring + stream-ordered GPU meta tensors.
-        # GPU qb_meta/kb_meta are allocated from PyTorch's caching allocator so in-flight
-        # kernels and plan_cache entries cannot be overwritten by ring wraparound.
-        self._ring_slots = 512
-        self._kb_ring_slots = 256
-        self._ring_idx = 0
-        self._kb_ring_idx = 0
-        self._qb_ring_cpu: Optional[list[torch.Tensor]] = None
-        self._qb_ring_ev: Optional[list[Optional[torch.cuda.Event]]] = None
-        self._kb_ring_cpu: Optional[list[torch.Tensor]] = None
-        self._kb_ring_ev: Optional[list[Optional[torch.cuda.Event]]] = None
-
-    def _ensure_meta_ring(self) -> None:
-        if self._qb_ring_cpu is not None and self._kb_ring_cpu is not None:
-            return
-        max_qb = (self.max_chunk_size + 7) // 8
-        max_kb = (self.num_keys + 255) // 256
-        pin = prefer_pinned()
-        qb_ring_cpu = [
-            torch.empty((max_qb, 6), dtype=torch.int32, pin_memory=pin)
-            for _ in range(self._ring_slots)
-        ]
-        qb_ring_ev: list[Optional[torch.cuda.Event]] = [None] * self._ring_slots
-        kb_ring_cpu = [
-            torch.empty((max_kb, 2), dtype=torch.int32, pin_memory=pin)
-            for _ in range(self._kb_ring_slots)
-        ]
-        kb_ring_ev: list[Optional[torch.cuda.Event]] = [None] * self._kb_ring_slots
-        self._qb_ring_cpu = qb_ring_cpu
-        self._qb_ring_ev = qb_ring_ev
-        self._kb_ring_cpu = kb_ring_cpu
-        self._kb_ring_ev = kb_ring_ev
+        self._planned_key: Optional[tuple[int, int]] = None
+        # Bounded on-demand pinned host-to-device staging store for batched metadata uploads.
+        self._meta_staging: dict = {}
 
     @property
     def compress_ratio(self) -> int:
@@ -301,7 +300,7 @@ class ThrowawayPrefillTopK:
 
     def _plan_tensors(
         self, cache: PlanCache, kv_prefix_len: int, num_q: int
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns device prefixes ``[0, num_q]`` and ``[0, kv_prefix_len + num_q]``."""
         key = (kv_prefix_len, num_q)
         plan = cache.get(key)
@@ -420,36 +419,25 @@ class ThrowawayPrefillTopK:
 
     def _stage_meta_to_device(
         self,
+        key: str,
         flat_vals: array.array,
         num_rows: int,
-        ring_cpu: list[torch.Tensor],
-        ring_ev: list[Optional[torch.cuda.Event]],
-        slot: int,
         cols: int,
     ) -> torch.Tensor:
-        ev = ring_ev[slot]
-        if ev is not None and not ev.query():
-            ev.synchronize()
         arr = torch.frombuffer(flat_vals, dtype=torch.int32).view(num_rows, cols)
-        cpu_buf = ring_cpu[slot][:num_rows]
-        cpu_buf.copy_(arr)
         gpu_buf = torch.empty((num_rows, cols), dtype=torch.int32, device=self._device)
-        if ev is None:
-            ev = torch.cuda.Event()
-            ring_ev[slot] = ev
-        gpu_buf.copy_(cpu_buf, non_blocking=True)
-        ev.record(torch.cuda.current_stream(self._device))
+        copy_host_to_device(self._meta_staging, key, gpu_buf, arr)
         return gpu_buf
 
     def _build_batch_subplans(
         self,
-        pieces_with_koff: list[Tuple[int, int, int, int]],
+        pieces_with_koff: list[tuple[int, int, int, int]],
         *,
         k_prealigned: bool,
         lpt_sort: bool,
-    ):
-        """Partition requests into sub-batches fitting (max_chunk_size, num_keys) and
-        stage GPU qb_meta / kb_meta tables."""
+    ) -> list[_BatchSubplan]:
+        """Partition requests into sub-batches fitting ``(max_chunk_size, num_keys)`` and
+        stage GPU ``qb_meta`` / ``kb_meta`` tables."""
         cr = self._compress_ratio
         max_q = (self.max_chunk_size // 8) * 8
         max_k = self.num_keys
@@ -476,7 +464,7 @@ class ThrowawayPrefillTopK:
             cur = []
             cur_q = 0
             for it in ordered:
-                pad_pr = ((it[2] + 7) // 8) * 8
+                pad_pr = pad_up(it[2], 8)
                 if cur and cur_q + pad_pr > max_q:
                     sub_batches.append(cur)
                     cur = []
@@ -489,43 +477,40 @@ class ThrowawayPrefillTopK:
             cur = []
             cur_q = 0
             cur_k = 0
-            seen_k: Dict[Tuple[int, int], int] = {}
+            seen_k: set[tuple[int, int]] = set()
             for it in ordered:
-                pad_pr = ((it[2] + 7) // 8) * 8
+                pad_pr = pad_up(it[2], 8)
                 k_key = (it[4], it[3])
-                add_k = 0 if k_key in seen_k else max(256, ((it[3] + 255) // 256) * 256)
+                add_k = 0 if k_key in seen_k else max(256, pad_up(it[3], 256))
                 if cur and (cur_q + pad_pr > max_q or cur_k + add_k > max_k):
                     sub_batches.append(cur)
                     cur = []
                     cur_q = 0
                     cur_k = 0
-                    seen_k = {}
-                    add_k = max(256, ((it[3] + 255) // 256) * 256)
+                    seen_k = set()
+                    add_k = max(256, pad_up(it[3], 256))
                 cur.append(it)
                 cur_q += pad_pr
                 if k_key not in seen_k:
-                    seen_k[k_key] = cur_k
+                    seen_k.add(k_key)
                     cur_k += add_k
             if cur:
                 sub_batches.append(cur)
 
-        plans = []
+        plans: list[_BatchSubplan] = []
         total_q = q_src
-        self._ensure_meta_ring()
-        assert self._qb_ring_cpu is not None and self._qb_ring_ev is not None
-        assert self._kb_ring_cpu is not None and self._kb_ring_ev is not None
         for batch in sub_batches:
             qb_flat = array.array("i")
             kb_flat = array.array("i")
             num_qblocks = 0
             direct_ok = len(sub_batches) == 1
-            k_val_range: Optional[Tuple[int, int]] = None
+            k_val_range: Optional[tuple[int, int]] = None
             max_k_range_len = 0
             if k_prealigned:
                 max_k_end = 0
-                raw_ranges: list[Tuple[int, int]] = []
+                raw_ranges: list[tuple[int, int]] = []
                 for q_s, qs, pr, pw, k_off in batch:
-                    pad_pw = max(256, ((pw + 255) // 256) * 256)
+                    pad_pw = max(256, pad_up(pw, 256))
                     if k_off + pad_pw > max_k_end:
                         max_k_end = k_off + pad_pw
                     if pw > 0:
@@ -546,7 +531,7 @@ class ThrowawayPrefillTopK:
                 if raw_ranges:
                     if len(raw_ranges) > 1:
                         raw_ranges.sort()
-                    merged: list[Tuple[int, int]] = [raw_ranges[0]]
+                    merged: list[tuple[int, int]] = [raw_ranges[0]]
                     for lo, hi in raw_ranges[1:]:
                         prev_lo, prev_hi = merged[-1]
                         if lo <= prev_hi:
@@ -566,16 +551,12 @@ class ThrowawayPrefillTopK:
                                 max_k_range_len = r_len
                             kb_flat.extend((lo, r_len))
                         num_kblocks = len(merged)
-                        kslot = self._kb_ring_idx % self._kb_ring_slots
-                        self._kb_ring_idx += 1
-                        kb_meta = self._stage_meta_to_device(
-                            kb_flat, num_kblocks, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
-                        )
+                        kb_meta = self._stage_meta_to_device("kb_meta", kb_flat, num_kblocks, 2)
                 else:
                     kb_meta = None
                     num_kblocks = 0
             else:
-                k_map: Dict[Tuple[int, int], int] = {}
+                k_map: dict[tuple[int, int], int] = {}
                 k_dst_cur = 0
                 num_kblocks = 0
                 for q_s, qs, pr, pw, k_off in batch:
@@ -584,7 +565,7 @@ class ThrowawayPrefillTopK:
                     if k_dst is None:
                         k_dst = k_dst_cur
                         k_map[k_key] = k_dst
-                        pad_pw = max(256, ((pw + 255) // 256) * 256)
+                        pad_pw = max(256, pad_up(pw, 256))
                         n_kb = pad_pw // 256
                         for kb in range(n_kb):
                             vk = min(256, max(0, pw - kb * 256))
@@ -601,18 +582,10 @@ class ThrowawayPrefillTopK:
                         qb_flat.extend((row_src, vr, qs + b * 8, pw, k_dst, vis_last))
                         num_qblocks += 1
                 n_pad = k_dst_cur
-                kslot = self._kb_ring_idx % self._kb_ring_slots
-                self._kb_ring_idx += 1
-                kb_meta = self._stage_meta_to_device(
-                    kb_flat, num_kblocks, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
-                )
+                kb_meta = self._stage_meta_to_device("kb_meta", kb_flat, num_kblocks, 2)
 
             m_pad = num_qblocks * 8
-            slot = self._ring_idx % self._ring_slots
-            self._ring_idx += 1
-            qb_meta = self._stage_meta_to_device(
-                qb_flat, num_qblocks, self._qb_ring_cpu, self._qb_ring_ev, slot, 6
-            )
+            qb_meta = self._stage_meta_to_device("qb_meta", qb_flat, num_qblocks, 6)
             # Direct copy to caller out is valid only when rows are contiguous,
             # unpadded, and use k_dst == 0 (so global indices equal request-local indices).
             direct_out = direct_ok and m_pad == total_q
@@ -639,12 +612,42 @@ class ThrowawayPrefillTopK:
         k_scale: torch.Tensor,
         out: torch.Tensor,
         *,
-        pieces_with_koff: list[Tuple[int, int, int, int]],
+        pieces_with_koff: list[tuple[int, int, int, int]],
         plan_cache: Optional[dict] = None,
         q_scale: Optional[torch.Tensor] = None,
         lpt_sort: bool = True,
     ) -> bool:
-        """Select Top-K indices for a packed batch of requests in a single dynamic launch."""
+        """Select Top-K indices for a multi-request batch across one or more dynamic sub-batches.
+
+        Args:
+            q: Packed MXFP4 queries, ``[total_q, n_heads, 64]`` one-byte dtype.
+            weights: Per-head weights, ``[total_q, n_heads]`` FP32 or BF16.
+            k: Packed MXFP4 keys, ``[N, 64]`` one-byte dtype (either packed across requests or
+                already 256-key aligned inside ``self._k_stage``).
+            k_scale: Packed UE8M0 key scales with 4 bytes per key (e.g. ``[N, 4]`` uint8,
+                ``[N, 2, 2]`` uint8, or ``[N]`` int32).
+            out: Contiguous INT32 output buffer, ``[sum(pr), index_topk]``; must not overlap
+                input tensors or wrapper-owned staging/workspace storage.
+            pieces_with_koff: Per-request descriptors ``(qs, pr, pw, k_off)`` where ``qs`` is
+                the starting original-token offset, ``pr`` is the query row count, ``pw`` is the
+                compressed key count, and ``k_off`` is the starting row offset in ``k``.
+            plan_cache: Optional step-scoped dict shared across layers to reuse GPU metadata.
+            q_scale: Packed UE8M0 query scales, 4 bytes per ``(row, head)``.
+            lpt_sort: Sort sub-batch items by descending ``pw`` (longest processing time first).
+
+        Returns:
+            True if the batch was executed; False if the runner is disabled, non-MXFP4, has
+            ``max_chunk_size < 8``, or any piece exceeds ``self.num_keys``.
+
+        Note:
+            Fail-closed numerical validation (UE8M0 scale byte > 159, or NaN/Inf/subnormal
+            weights) operates per sub-batch: any violation empties every row of every sub-batch
+            it touches (all ``-1``) while ``run_batch`` still returns ``True``. Bit 16 of
+            ``self._wrapper.repair_error`` is the sole failure signal; it is cleared once at the
+            start of each ``run_batch`` call and accumulates across sub-batches, so callers must
+            inspect it after ``run_batch`` if recovery (re-gathering and re-running all requests
+            in the batch) is required.
+        """
         if (
             self._failed
             or not self._mxfp4
@@ -673,7 +676,7 @@ class ThrowawayPrefillTopK:
             total_rows += pr
             if k_off + pw > k_rows or k_off + pw > k_scale_rows:
                 raise ValueError("pieces_with_koff key ranges exceed k/k_scale rows")
-            pad_pw = 256 if pw <= 256 else ((pw + 255) & ~255)
+            pad_pw = max(256, pad_up(pw, 256))
             if pad_pw > num_keys:
                 exceeds_cap = True
             if (k_off & 255) or k_off + pad_pw > num_keys:
@@ -739,7 +742,8 @@ class ThrowawayPrefillTopK:
             ksf_i32 = None
 
         if (
-            _tensors_overlap(out, q_u8)
+            self._wrapper.overlaps_protected(out)
+            or _tensors_overlap(out, q_u8)
             or _tensors_overlap(out, weights)
             or _tensors_overlap(out, q_sf)
             or _tensors_overlap(out, self._k_stage)
@@ -859,8 +863,7 @@ class ThrowawayPrefillTopK:
         )
         self._failed = True
         self._wrapper = self._k_stage = self._k_scale_stage = None
-        self._qb_ring_cpu = self._qb_ring_ev = None
-        self._kb_ring_cpu = self._kb_ring_ev = None
+        self._meta_staging.clear()
         torch.cuda.empty_cache()
 
 
@@ -869,11 +872,11 @@ class ThrowawayPrefillTopK:
 # would multiply that memory by the number of indexer layers. The layers' indexers hold the
 # runner, so it is referenced weakly here and released with the model. Configurations that failed
 # to build are remembered by key so the fallback warning is logged once.
-_RunnerKey = Tuple[int, int, int, int, str, str]
+_RunnerKey = tuple[int, int, int, int, str, str]
 _RUNNERS: "weakref.WeakValueDictionary[_RunnerKey, ThrowawayPrefillTopK]" = (
     weakref.WeakValueDictionary()
 )
-_FAILED: Set[_RunnerKey] = set()
+_FAILED: set[_RunnerKey] = set()
 
 
 def get_throwaway_prefill_topk(

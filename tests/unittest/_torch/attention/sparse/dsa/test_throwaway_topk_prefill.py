@@ -219,54 +219,61 @@ def _causal_ends(num_q, kv_prefix, ratio):
     return (kv_prefix + torch.arange(1, num_q + 1, device="cuda")) // ratio
 
 
-def _reference_logits(inputs, ends, rows):
-    """logits[i, j] = sum_h w[i, h] * relu(q[i, h] . k[j] * scale[j]); -inf outside [0, end)."""
+def _reference_logits(inputs, ends, rows, starts=None):
+    """logits[i, j] = sum_h w[i, h] * relu(q[i, h] . k[j] * scale[j]); -inf outside [start, end)."""
     q, k, scale = inputs.reference_operands(rows)
     dots = torch.einsum("qhd,kd->qhk", q, k)
     if scale is not None:
         dots = dots * scale[None, None, :]
     logits = (dots.relu() * inputs.weights[rows][:, :, None]).sum(1)
     cols = torch.arange(k.shape[0], device=k.device)[None, :]
-    return logits.masked_fill(cols >= ends[rows][:, None], float("-inf"))
+    outside = cols >= ends[rows][:, None]
+    if starts is not None:
+        outside = outside | (cols < starts[rows][:, None])
+    return logits.masked_fill(outside, float("-inf"))
 
 
-def _sample_rows(ends, top_k):
+def _sample_rows(counts, top_k):
     """Rows checked against the reference: all if few, else an even spread plus the rows around
     the top_k boundary (where the valid-key count crosses top_k)."""
-    num_q = ends.shape[0]
+    num_q = counts.shape[0]
     if num_q <= MAX_REF_ROWS:
         return torch.arange(num_q, device="cuda")
     spread = torch.linspace(0, num_q - 1, MAX_REF_ROWS - 16, device="cuda").long()
-    near = (ends - top_k).abs() <= 2
+    near = (counts - top_k).abs() <= 2
     boundary = near.nonzero().flatten()[:16]
     return torch.unique(torch.cat((spread, boundary)))
 
 
-def _assert_valid_topk(out, inputs, ends, top_k, context, logits_dtype=torch.float32):
+def _assert_valid_topk(out, inputs, ends, top_k, context, logits_dtype=torch.float32, starts=None):
     """Counts, window, padding and duplicates on every row; the score check on sampled rows."""
     sel = out.long()
     valid = sel >= 0
-    expected = ends.clamp(max=top_k)
+    window = (ends - starts).clamp(min=0) if starts is not None else ends
+    expected = window.clamp(max=top_k)
     assert torch.equal(valid.sum(1), expected), (
         f"{context}: selected counts {valid.sum(1).tolist()[:8]} != {expected.tolist()[:8]}"
     )
     assert bool(((sel == -1) | valid).all()), f"{context}: padding is not -1"
-    assert bool(((sel < ends[:, None]) | ~valid).all()), f"{context}: index outside the window"
+    in_window = sel < ends[:, None]
+    if starts is not None:
+        in_window = in_window & (sel >= starts[:, None])
+    assert bool((in_window | ~valid).all()), f"{context}: index outside the window"
     ordered = sel.masked_fill(~valid, -1).sort(dim=1).values
     assert not bool(((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()), (
         f"{context}: duplicate indices"
     )
 
-    rows_all = _sample_rows(ends, top_k)
+    rows_all = _sample_rows(window, top_k)
     num_keys = inputs.k.shape[0]
     heads = inputs.weights.shape[1]
     block = max(1, min(64, REF_BLOCK_ELEMS // (heads * num_keys)))
     for begin in range(0, rows_all.numel(), block):
         rows = rows_all[begin : begin + block]
-        long_rows = ends[rows] > top_k
+        long_rows = window[rows] > top_k
         if not bool(long_rows.any()):
             continue  # all valid keys are selected; the checks above already prove it
-        ref = _reference_logits(inputs, ends, rows)
+        ref = _reference_logits(inputs, ends, rows, starts=starts)
         if logits_dtype != torch.float32:
             ref = ref.to(logits_dtype).float()
         kth = ref.topk(top_k, dim=1).values[:, -1]
@@ -599,6 +606,43 @@ def test_key_storage_is_padded_to_whole_tiles(qkv, num_keys):
         )
         assert hint_runner.num_keys == 1280
         assert hint_runner.can_run(1025) and not hint_runner.can_run(1281)
+        # Verify a chunk exceeding the original max_context_length runs and scores accurately.
+        gen = torch.Generator(device="cuda").manual_seed(12)
+        q_h = torch.randint(
+            0, 256, (16, 64, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        qs_h = (
+            torch.randint(125, 130, (16, 64, 4), dtype=torch.uint8, device="cuda", generator=gen)
+            .view(torch.int32)
+            .reshape(16, 64)
+        )
+        w_h = torch.rand((16, 64), dtype=torch.float32, device="cuda", generator=gen)
+        k_h = torch.randint(
+            0, 256, (1025, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        ks_h = torch.randint(125, 130, (1025, 4), dtype=torch.uint8, device="cuda", generator=gen)
+        out_h = torch.full((16, 512), -2, dtype=torch.int32, device="cuda")
+        assert hint_runner.run_chunk(
+            q_h, w_h, k_h, ks_h, out_h, kv_prefix_len=1009, plan_cache={}, q_scale=qs_h
+        )
+        torch.cuda.synchronize()
+        _assert_valid_topk(
+            out_h,
+            Inputs(q_h, k_h, ks_h, w_h, qs_h, "mxfp4"),
+            _causal_ends(16, 1009, 1),
+            512,
+            "num_keys hint expanded chunk",
+        )
+        with pytest.raises(ValueError, match="num_keys"):
+            ThrowawayPrefillTopK(
+                n_heads=64,
+                index_topk=512,
+                compress_ratio=1,
+                max_context_length=1024,
+                device=torch.device("cuda"),
+                qkv_dtype="mxfp4",
+                num_keys=(1 << 20) + 1,
+            )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -623,7 +667,9 @@ def test_large_shapes(config, qkv, num_q, kv_prefix):
 # model is also checked at its own maximum length, with the query rows at the end of the window.
 PRODUCTION_LENGTHS = [
     ("ds_v32", "fp8", 163840),
+    ("ds_v32", "mxfp4", 163840),
     ("glm_5_3", "fp8", 202752),
+    ("glm_5_3", "mxfp4", 202752),
     ("dsv4_flash", "mxfp4", 1048576),
     ("dsv4_pro", "mxfp4", 1048576),
 ]
@@ -715,12 +761,16 @@ def test_warmup_builds_the_kernels_before_the_first_chunk(monkeypatch, config, q
 
 
 @skip_not_sm100
+@pytest.mark.timeout(120)
 def test_h32_varying_starts_and_mixed_start_pair():
-    """H32 MXFP4 varying starts within an 8-row Q-block and 2-row pair avoid K1 mbarrier
+    """H32 MXFP4 varying starts (including all-nonzero starts crossing 32K, trailing-row ends
+    below block max end, and >8*num_sms rows for persistent next-block loops) avoid K1 mbarrier
     deadlock and select exact global indices within each row's [start, end) interval."""
     from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
 
-    num_q, num_k, heads, top_k = 16, 65536, 32, 512
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    num_blocks = max(160, num_sms + 16)
+    num_q, num_k, heads, top_k = num_blocks * 8, 65536, 32, 512
     gen = torch.Generator(device="cuda").manual_seed(51)
     q = torch.randint(
         0, 256, (num_q, heads, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
@@ -736,11 +786,27 @@ def test_h32_varying_starts_and_mixed_start_pair():
     k_scale = torch.randint(125, 130, (num_k, 4), dtype=torch.uint8, device="cuda", generator=gen)
     weights = torch.rand((num_q, heads), dtype=torch.float32, device="cuda", generator=gen)
 
-    # Spans cross the 64*top_k=32768 runtime_samples threshold inside the same 8-row block
-    # and differ between rows (2i, 2i+1) of each pair.
-    starts_list = [0, 36000, 12000, 36000, 35000, 0, 20000, 40000] * 2
+    # Alternate block patterns so persistent K1 CTAs traverse multiple distinct Q-blocks:
+    # - Pattern A: all starts > 0 straddling the 32K threshold (hi - lo < ends[last])
+    # - Pattern B: padded trailing rows below the block's largest end (ends[last] < max(ends))
+    # - Pattern C: mixed start-0 / nonzero-start within the same 2-row pair
+    pat_s = [
+        [20000, 36000, 24000, 38000, 35000, 22000, 30000, 40000],
+        [16000, 16000, 16000, 16000, 28000, 28000, 28000, 28000],
+        [0, 36000, 12000, 36000, 35000, 0, 20000, 40000],
+    ]
+    pat_e = [
+        [65000] * 8,
+        [60000, 60000, 60000, 60000, 28000, 28000, 28000, 28000],
+        [65000] * 8,
+    ]
+    starts_list: list[int] = []
+    ends_list: list[int] = []
+    for b in range(num_blocks):
+        starts_list.extend(pat_s[b % 3])
+        ends_list.extend(pat_e[b % 3])
     starts = torch.tensor(starts_list, dtype=torch.int32, device="cuda")
-    ends = torch.full((num_q,), 65000, dtype=torch.int32, device="cuda")
+    ends = torch.tensor(ends_list, dtype=torch.int32, device="cuda")
     op = ThrowawayTopK(
         q,
         k,
@@ -755,22 +821,14 @@ def test_h32_varying_starts_and_mixed_start_pair():
     )
     out = op.run()
     torch.cuda.synchronize()
-
-    q_dec = Indexer._decode_mxfp4(q, q_scale)
-    k_dec = Indexer._decode_mxfp4(k, k_scale)
-    cols = torch.arange(num_k, device="cuda")
-    for r in range(num_q):
-        s, e = int(starts[r].item()), int(ends[r].item())
-        sel = out[r].long()
-        assert bool(((sel >= s) & (sel < e)).all()), f"row {r}: index outside [{s}, {e})"
-        assert sel.unique().numel() == top_k, f"row {r}: duplicate indices"
-        dots = torch.einsum("hd,kd->hk", q_dec[r], k_dec)
-        scores = (dots.relu() * weights[r][:, None]).sum(0)
-        scores = scores.masked_fill((cols < s) | (cols >= e), float("-inf"))
-        kth = scores.topk(top_k).values[-1]
-        picked = scores[sel]
-        slack = SCORE_SLACK[torch.float32] * kth.abs().clamp(min=1.0)
-        assert bool((picked >= kth - slack).all()), f"row {r}: picked below k-th score"
+    _assert_valid_topk(
+        out,
+        Inputs(q, k, k_scale, weights, q_scale, "mxfp4"),
+        ends,
+        top_k,
+        "h32 varying starts & persistent multi-block",
+        starts=starts,
+    )
 
 
 @skip_not_sm100
@@ -1061,6 +1119,77 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
     assert bool((out_bad == -1).all())
     assert int(runner._wrapper.repair_error.item()) & 16 != 0
 
+    # Verify plan_cache reuse, q_scale/weight fail-closed, and wrapper-buffer alias rejection.
+    batch_cache: dict = {}
+    out_cached = torch.full((16, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q_dir,
+        w_dir,
+        k_dir,
+        ks_dir,
+        out_cached,
+        pieces_with_koff=[(8192, 16, 4200, 0)],
+        plan_cache=batch_cache,
+        q_scale=qs_dir,
+    )
+    assert len(batch_cache) == 1
+    out_cached.fill_(-2)
+    assert runner.run_batch(
+        q_dir,
+        w_dir,
+        k_dir,
+        ks_dir,
+        out_cached,
+        pieces_with_koff=[(8192, 16, 4200, 0)],
+        plan_cache=batch_cache,
+        q_scale=qs_dir,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_cached.sort(dim=1).values, out_dir.sort(dim=1).values)
+
+    qs_bad = qs_dir.clone()
+    qs_bad.view(torch.uint8).reshape(16, heads, 4)[0, 0, 0] = 200
+    out_qbad = torch.full((16, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q_dir,
+        w_dir,
+        k_dir,
+        ks_dir,
+        out_qbad,
+        pieces_with_koff=[(8192, 16, 4200, 0)],
+        q_scale=qs_bad,
+    )
+    torch.cuda.synchronize()
+    assert bool((out_qbad == -1).all())
+    assert int(runner._wrapper.repair_error.item()) & 16 != 0
+
+    w_nan = w_dir.clone()
+    w_nan[0, 0] = float("nan")
+    out_wbad = torch.full((16, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q_dir,
+        w_nan,
+        k_dir,
+        ks_dir,
+        out_wbad,
+        pieces_with_koff=[(8192, 16, 4200, 0)],
+        q_scale=qs_dir,
+    )
+    torch.cuda.synchronize()
+    assert bool((out_wbad == -1).all())
+    assert int(runner._wrapper.repair_error.item()) & 16 != 0
+
+    with pytest.raises(ValueError, match="must not overlap"):
+        runner.run_batch(
+            q_dir,
+            w_dir,
+            k_dir,
+            ks_dir,
+            runner._wrapper._capacity_plan._selected[:16],
+            pieces_with_koff=[(8192, 16, 4200, 0)],
+            q_scale=qs_dir,
+        )
+
     # Host-side bounds, element-width, and output-overlap validation reject unsafe inputs.
     with pytest.raises(ValueError, match="exceed k/k_scale"):
         runner.run_batch(
@@ -1184,6 +1313,50 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
         "second valid subplan preserves earlier repair_error bit 16",
     )
 
+    # Validated H64 MXFP4 geometry (dsv4_flash: H=64, top_k=512, cr=4) supports run_batch.
+    monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK_MAX_CHUNK", "64")
+    h64_runner = ThrowawayPrefillTopK(
+        n_heads=64,
+        index_topk=512,
+        compress_ratio=4,
+        max_context_length=32768,
+        device=torch.device("cuda"),
+        qkv_dtype="mxfp4",
+    )
+    q64 = torch.randint(
+        0, 256, (10, 64, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    qs64 = (
+        torch.randint(125, 130, (10, 64, 4), dtype=torch.uint8, device="cuda", generator=gen)
+        .view(torch.int32)
+        .reshape(10, 64)
+    )
+    w64 = torch.rand((10, 64), dtype=torch.float32, device="cuda", generator=gen)
+    out64 = torch.full((10, 512), -2, dtype=torch.int32, device="cuda")
+    assert h64_runner.run_batch(
+        q64,
+        w64,
+        k_live,
+        ks_live,
+        out64,
+        pieces_with_koff=[(4096, 4, 1200, 0), (4096, 6, 1200, 0)],
+        q_scale=qs64,
+    )
+    torch.cuda.synchronize()
+    ends64 = torch.cat(
+        [
+            ((4096 + torch.arange(1, 5, device="cuda")) // 4).clamp(max=1200),
+            ((4096 + torch.arange(1, 7, device="cuda")) // 4).clamp(max=1200),
+        ]
+    )
+    _assert_valid_topk(
+        out64,
+        Inputs(q64, k_live, ks_live, w64, qs64, "mxfp4"),
+        ends64,
+        512,
+        "run_batch H64 dsv4_flash shared (k_off, pw)",
+    )
+
     # Runner with max_chunk_size < 8 cleanly declines run_batch before warmup.
     monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK_MAX_CHUNK", "4")
     tiny = ThrowawayPrefillTopK(
@@ -1208,10 +1381,11 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
 
 @skip_not_sm100
 def test_h32_mxfp4_large_k_prepared_sf():
-    """H32 MXFP4 K512 covers both the extended glm_prepare_sf range (>=256*top_k) and >1M keys."""
+    """H32 MXFP4 K512 covers the extended glm_prepare_sf range (>=256*top_k) and enforces 1M cap."""
     from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill.api import MAX_KEYS
 
-    num_q, num_k, heads, top_k = 8, (1 << 20) + 256, 32, 512
+    num_q, num_k, heads, top_k = 8, 262144, 32, 512
     gen = torch.Generator(device="cuda").manual_seed(54)
     q = torch.randint(
         0, 256, (num_q, heads, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
@@ -1248,8 +1422,21 @@ def test_h32_mxfp4_large_k_prepared_sf():
         Inputs(q, k, k_scale, weights, q_scale, "mxfp4"),
         ends,
         top_k,
-        "h32 mxfp4 >1M keys prepared_sf",
+        "h32 mxfp4 256K keys prepared_sf",
     )
+    with pytest.raises(ValueError, match=str(MAX_KEYS)):
+        ThrowawayTopK(
+            q,
+            torch.empty((MAX_KEYS + 1, HEAD_DIM // 2), dtype=torch.uint8, device="cuda"),
+            weights,
+            starts,
+            ends,
+            k_scale=torch.empty((MAX_KEYS + 1, 4), dtype=torch.uint8, device="cuda"),
+            q_scale=q_scale,
+            top_k=top_k,
+            logits_dtype=torch.float32,
+            math_mode="relu_fast",
+        )
 
 
 # ---------------------------------------------------------------------------------------------
