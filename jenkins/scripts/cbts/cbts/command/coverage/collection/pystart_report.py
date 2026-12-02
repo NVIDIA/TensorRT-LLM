@@ -30,7 +30,7 @@ from html import escape
 import click
 
 from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
-from cbts.coverage.collection.multi_node import rank_completeness
+from cbts.coverage.collection.multi_node import junit_multi_node_cases, rank_completeness
 from cbts.coverage.collection.pystart import read_source_config
 
 
@@ -220,6 +220,9 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
 
 @click.command("pystart-report", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
+    "--expected-junit", default=None, help="glob of JUnit XMLs to detect missing multi-node cases"
+)
+@click.option(
     "--glob",
     "glob_pattern",
     default=".cbtscov.*.sqlite",
@@ -237,7 +240,7 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
     default=None,
     help="source tree; when given, compute file/function coverage rate",
 )
-def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
+def main(glob_pattern, out_sqlite, out_dir, out_json, source_root, expected_junit):
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
     # Merge into a SQLite DB (bounded memory): --out-sqlite directly, else a unique per-invocation temp file.
     keep = out_sqlite is not None
@@ -273,7 +276,10 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
         f"{n_unsafe} not safe to skip (non-passed or tainted)"
     )
 
-    rank_audit = rank_completeness(con)
+    expected = (
+        junit_multi_node_cases(glob.glob(expected_junit, recursive=True)) if expected_junit else ()
+    )
+    rank_audit = rank_completeness(con, expected)
     if rank_audit:
         complete = sum(item["complete"] for item in rank_audit)
         print(f"CBTS multi-node ranks: {complete}/{len(rank_audit)} complete (test, stage) rows")

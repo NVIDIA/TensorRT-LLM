@@ -399,13 +399,27 @@ def getShortenedJenkinsInstanceName() {
     return trtllm_utils.getShortenedInstanceName(env.JENKINS_URL ?: Jenkins.instance.rootUrl)
 }
 
+def functionalMultiNodeCoverageTopology(String stageName) {
+    if (stageName ==~ /GB200-8_GPUs-2_Nodes-PyTorch-(?:[1-2]|Post-Merge-[1-3])/) {
+        return [8, 2]
+    }
+    if (stageName ==~ /GB300-(?:8_GPUs-2_Nodes|16_GPUs-4_Nodes)-PyTorch-SingleNvlinkDomain-Post-Merge-[1-3]/) {
+        return stageName.contains("16_GPUs") ? [16, 4] : [8, 2]
+    }
+    if (stageName == "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1") {
+        return [2, 2]
+    }
+    return null
+}
+
 def isCbtsStage(String stageName) {
     // The pipeline-level kill switch is propagated by L0_MergeRequest.groovy.
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
         return false
     }
     // PerfSanity stages skip coverage to avoid skewing measurements.
-    if (stageName.contains("Perf")) {
+    def functionalMultiNode = functionalMultiNodeCoverageTopology(stageName)
+    if (stageName.contains("Perf") && !functionalMultiNode) {
         return false
     }
     if (stageName.contains("-Ray-")) {
@@ -415,8 +429,7 @@ def isCbtsStage(String stageName) {
     if (stageName.contains("TensorRT") || stageName.contains("CPP")) {
         return false
     }
-    // Only these functional MGMN shards have shared-workspace rank synchronization.
-    def functionalMultiNode = stageName ==~ /GB200-8_GPUs-2_Nodes-PyTorch-(?:[1-2]|Post-Merge-[1-3])/
+    // Only functional multi-node shards have shared-workspace rank synchronization.
     if (stageName.contains("_Nodes") && !functionalMultiNode) {
         return false
     }
@@ -447,6 +460,31 @@ def scpFromRemoteCmd(Map remote, String remotePath, String localPath) {
         return "scp -i ${remote.privateKeyPath} ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
     }
     return "sshpass -p '${remote.passwd}' scp ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
+}
+
+// Return-status failures need an explicit retry loop; only publish validated archives.
+def pullCbtsCoverageArchive(pipeline, Map remote, String remoteArchive, String localArchive, String stageName) {
+    def gotArchive = false
+    for (int attempt = 1; attempt <= 3 && !gotArchive; attempt++) {
+        def partial = "${localArchive}.partial"
+        sh "rm -f '${partial}'"
+        def transferStatus = Utils.exec(
+            pipeline,
+            script: scpFromRemoteCmd(remote, remoteArchive, partial),
+            returnStatus: true,
+            numRetries: 1,
+        )
+        gotArchive = transferStatus == 0 && sh(
+            returnStatus: true,
+            script: "tar tzf '${partial}' >/dev/null && " +
+                "mv '${partial}' '${localArchive}'",
+        ) == 0
+        if (!gotArchive && attempt < 3) {
+            echo "CBTS: coverage transfer attempt ${attempt} failed for ${stageName}; retrying."
+            sleep(time: 5 * attempt, unit: 'SECONDS')
+        }
+    }
+    return gotArchive
 }
 
 // Print the last `lines` lines of the remote Slurm job log file to the console when the Slurm job fails.
@@ -679,12 +717,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             if (archiveStatus != 0) {
                                 echo "CBTS: no coverage archive created for ${stageName} (remote status ${archiveStatus})."
                             } else {
-                                def gotArchive = Utils.exec(
-                                    pipeline,
-                                    script: scpFromRemoteCmd(remote, "${remoteWs}/${cbtsArchive}", "${cbtsLocalDir}/"),
-                                    returnStatus: true,
-                                    numRetries: 3,
-                                ) == 0
+                                def gotArchive = pullCbtsCoverageArchive(
+                                    pipeline, remote, "${remoteWs}/${cbtsArchive}",
+                                    "${cbtsLocalDir}/${cbtsArchive}", stageName)
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
                                     def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
@@ -1832,8 +1867,12 @@ def getPytestBaseCommandLine(
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
         if (stageName.contains("_Nodes")) {
-            extraInternalEnv += " CBTS_MPI_WORLD_SIZE=8 CBTS_MPI_NODE_COUNT=2"
+            def topology = functionalMultiNodeCoverageTopology(stageName)
+            extraInternalEnv += " CBTS_MPI_WORLD_SIZE=${topology[0]} CBTS_MPI_NODE_COUNT=${topology[1]}"
             extraInternalEnv += " CBTS_MARKER_FILE=${outputPath}/cbts_current_test.txt"
+            if (stageName.contains("FUNCTIONAL-ONLY")) {
+                extraInternalEnv += " CBTS_DISAGG_FUNCTIONAL=1"
+            }
         } else {
             extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
         }

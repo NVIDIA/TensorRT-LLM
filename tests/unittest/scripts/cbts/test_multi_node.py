@@ -25,6 +25,8 @@ sys.path.insert(0, str(_OUTER))
 from cbts.coverage.collection.compact_db import merge_databases, write_leaf_database  # noqa: E402
 from cbts.coverage.collection.multi_node import (  # noqa: E402
     RankSynchronization,
+    functional_topology,
+    junit_multi_node_cases,
     process_role,
     rank_completeness,
 )
@@ -295,6 +297,83 @@ class MultiNodeCoverageTest(unittest.TestCase):
                 self.assertFalse(audit[0]["complete"])
                 self.assertEqual(audit[0]["missing_ranks"], [7])
 
+    def test_four_node_topology_and_completely_missing_stage_are_incomplete(self) -> None:
+        stage = "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-3"
+        self.assertEqual(functional_topology(stage), (16, 4))
+        self.assertIsNone(functional_topology(stage + "-unexpected"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            leaf = root / "empty.sqlite"
+            _write_leaf(leaf, stage="unrelated", process_uid="helper", touches={}, outcomes={})
+            xml = root / "results.xml"
+            xml.write_text(
+                f'<testsuite><testcase classname="{stage}.accuracy.test_model.TestModel" '
+                'name="test_gsm8k[dep16]"/></testsuite>'
+            )
+            expected = junit_multi_node_cases([str(xml)])
+            self.assertEqual(
+                expected, {(stage, "accuracy/test_model.py::TestModel::test_gsm8k[dep16]")}
+            )
+            with sqlite3.connect(leaf) as connection:
+                item = rank_completeness(connection, expected)[0]
+            self.assertFalse(item["complete"])
+            self.assertEqual(item["missing_ranks"], list(range(16)))
+            self.assertFalse(item["flush_requested"])
+
+    def test_disagg_roles_keep_independent_flush_tokens_and_global_rank_ids(self) -> None:
+        stage = "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            leaves = []
+            for role, ranks in [
+                ("CTX_0", [0]),
+                ("GEN_0", [1]),
+                ("DISAGG_SERVER", []),
+                ("BENCHMARK", []),
+            ]:
+                environment = dict(
+                    CBTS_MPI_WORLD_SIZE="2",
+                    CBTS_MPI_NODE_COUNT="2",
+                    CBTS_DISAGG_FUNCTIONAL="1",
+                    DISAGG_SERVING_TYPE=role,
+                    SLURM_PROCID="0",
+                )
+                host = "node1" if role == "GEN_0" else "node0"
+                coordinator = f"{stage}/mpi-coordinator,world=2,nodes=2/{host}.X{role}.pid42"
+                processes = [(coordinator, True)]
+                if ranks:
+                    with mock.patch.dict(os.environ, environment, clear=True):
+                        rank_role = process_role(["-m", "tensorrt_llm.llmapi.mgmn_leader_node"])
+                        self.assertTrue(rank_role.startswith(f"mpi-rank={ranks[0]},"))
+                        sync = RankSynchronization(
+                            PyStartTracker([], temporary, stage), str(root / "marker"), rank_role
+                        )
+                        self.assertEqual(sync.expected_ranks, ranks)
+                        self.assertEqual(sync.directory.name, role)
+                    processes.append((f"{stage}/{rank_role}/{host}.Xworker.pid42", False))
+                for index, (uid, outer) in enumerate(processes):
+                    path = root / f"{role}-{index}.sqlite"
+                    record = dict(stage=stage, test=_TEST, token=role, process=uid, scope=role)
+                    if outer:
+                        record["expected_ranks"] = ranks
+                    _write_leaf(
+                        path,
+                        stage=stage,
+                        process_uid=uid,
+                        touches={_TEST: {("/wheel/tensorrt_llm/model.py", "run")}},
+                        outcomes={_TEST: "passed"} if outer else {},
+                        rank_flushes={role: json.dumps(record)},
+                    )
+                    leaves.append(path)
+            with merge_databases(leaves, root / "all.sqlite") as connection:
+                item = rank_completeness(connection)[0]
+                self.assertTrue(item["complete"])
+                self.assertEqual(item["ranks"], [0, 1])
+            with merge_databases(leaves[:-1], root / "missing-role.sqlite") as connection:
+                item = rank_completeness(connection)[0]
+                self.assertFalse(item["complete"])
+                self.assertEqual(item["missing_roles"], ["BENCHMARK"])
+
     def test_missing_rank_times_out_without_failing_functional_test(self) -> None:
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -313,7 +392,12 @@ class MultiNodeCoverageTest(unittest.TestCase):
         "requires Python 3.12+ and pytest",
     )
     def test_live_rank_bootstrap_switches_context_and_flushes_before_exit(self) -> None:
-        """Eight local processes simulate ranks; real cross-node placement needs Slurm."""
+        """Live services exercise 8/16-rank aggregation and role-scoped EFA coordination."""
+        for workers, world, nodes, scope in [(8, 8, 2, ""), (16, 16, 4, ""), (1, 2, 2, "CTX_0")]:
+            with self.subTest(workers=workers, scope=scope):
+                self._exercise_live_bootstrap(workers, world, nodes, scope)
+
+    def _exercise_live_bootstrap(self, workers: int, world: int, nodes: int, scope: str) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             package = root / "tensorrt_llm"
@@ -349,7 +433,7 @@ def drive():
     (root / "work").write_text(token)
     deadline = time.monotonic() + 15
     while not all((root / f"done{rank}").exists() and
-                  (root / f"done{rank}").read_text() == token for rank in range(8)):
+                  (root / f"done{rank}").read_text() == token for rank in range(int(os.environ["SIM_WORLD"]))):
         if time.monotonic() >= deadline:
             raise TimeoutError("simulated rank work timed out")
         time.sleep(0.01)
@@ -365,18 +449,21 @@ def drive():
                 PYTHONPATH=os.pathsep.join((str(_INJECTORS), str(_OUTER), str(root))),
                 CBTS_COVERAGE_CONFIG=str(config),
                 CBTS_MARKER_FILE=str(marker),
-                CBTS_MPI_WORLD_SIZE="8",
-                CBTS_MPI_NODE_COUNT="2",
+                CBTS_MPI_WORLD_SIZE=str(world),
+                CBTS_MPI_NODE_COUNT=str(nodes),
                 CBTS_STAGE=_STAGE,
                 CBTS_PERIODIC_SAVE_SECONDS="60",
                 SIM_WORKSPACE=str(root),
+                SIM_WORLD=str(workers),
+                CBTS_DISAGG_FUNCTIONAL="1" if scope else "",
+                DISAGG_SERVING_TYPE=scope,
             )
             for key in ("CBTS_TEST_ID", "CBTS_STOP_FILE"):
                 environment.pop(key, None)
             processes = []
             logs = []
             try:
-                for rank in range(8):
+                for rank in range(workers):
                     log = (root / f"rank{rank}.log").open("w+")
                     logs.append(log)
                     processes.append(
@@ -420,12 +507,12 @@ def drive():
                 self.assertEqual(coordinator.returncode, 0, coordinator.stdout + coordinator.stderr)
                 self.assertTrue(all(process.poll() is None for process in processes))
                 leaves = list(root.glob(".cbtscov.*.sqlite"))
-                self.assertEqual(len(leaves), 9)
+                self.assertEqual(len(leaves), workers + 1)
                 with merge_databases(leaves, root / "merged.sqlite") as connection:
                     audit = rank_completeness(connection)
                     self.assertEqual(len(audit), 2)
                     for item in audit:
-                        self.assertEqual(item["missing_ranks"], [])
+                        self.assertEqual(item["missing_ranks"], [1] if scope else [])
                         self.assertEqual(item["missing_flush_ranks"], [])
                         self.assertTrue(item["coordinator"])
                         self.assertEqual(item["outcome"], "passed")

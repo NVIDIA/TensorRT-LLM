@@ -165,7 +165,7 @@ These rows describe execution, not every test that depends on a shared fixture. 
 | C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
 | Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
 | Ray stages                                     | excluded from coverage collection                                                                                                                          |
-| Other multi-node stages                        | excluded; only the five GB200 functional shards use the shared-workspace pilot described below |
+| Other multi-node stages                        | excluded; only the twelve functional multi-node shards use the shared-workspace pilot described below |
 | A channel failure inside an inner-pytest batch | `test_unittests_v2` has no `cbts_plugin` (§3's `inner_pytest` row), so nothing records a taint if a subscriber it spawns falls behind                      |
 
 ---
@@ -207,7 +207,7 @@ whether or not the record is sound.
 - official post-merge pipeline only (`ENABLE_CBTS_COVERAGE && JOB_NAME ==~ /.*PostMerge.*/`)
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
-- the five GB200 functional multi-node shards described below; other multi-node stages excluded
+- the twelve functional multi-node shards described below; other multi-node stages excluded
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 The per-process files ride back inside `results-<stage>.tar.gz`. Post-merge architecture
@@ -221,13 +221,14 @@ continues to use the single-GPU architecture checkpoints.
 
 ## Functional multi-node pilot
 
-The five `GB200-8_GPUs-2_Nodes-PyTorch-{1,2}` and
-`GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-{1,2,3}` functional shards additionally
-collect in the official post-merge pipeline. PerfSanity and other multi-node
-stages stay excluded. The single-node channel, schema and CBTS selection policy
-are unchanged; the selector still preserves multi-node stages/cases at baseline.
+The twelve functional multi-node shards collect in eligible pipelines: five
+GB200 2-node shards, three GB300 2-node and three GB300 4-node shards, plus the
+B300 EFA FUNCTIONAL-ONLY shard. Other PerfSanity stages stay excluded. The
+single-node channel, schema and CBTS selection policy are unchanged; the selector
+still preserves multi-node stages/cases at baseline. See README.md for EFA's
+role-local synchronization and global rank identity.
 
-The multi-node launcher creates one pytest coordinator and eight persistent MGMN
+The multi-node launcher creates one pytest coordinator and 8 or 16 persistent MGMN
 service ranks. The coordinator alone receives `CBTS_PROCESS_ROLE=outer_pytest`:
 the assignment is passed as part of the launcher's task command, after the MPI
 launcher, rather than inherited by the sibling rank services. The separate
@@ -257,8 +258,8 @@ all ranks before interpreter startup and survive coordinator-side MPI cleanup.
 
 The final report prints `CBTS multi-node ranks` and writes
 `cbts_report/multi_node_ranks.json`, linked from the HTML index. A complete case
-requires coordinator source touches, a passed and untainted outcome, ranks 0–7
-with matching final-flush tokens, and exactly two hosts. Extra helper processes,
+requires coordinator source touches, a passed and untainted outcome, every configured rank
+with matching final-flush tokens, and the configured number of worker hosts. Extra helper processes,
 PID collisions between nodes and repeated intermediate inputs cannot fill in a
 missing rank proof. The diagnostics do not feed CBTS selection.
 
@@ -273,9 +274,9 @@ compact-DB, coverage-tier and selector regressions cover single-node behavior.
 This simulation does not validate real MPI/GPU execution or cross-client NFS
 visibility.
 
-On the first official post-merge run, check the five stage result archives and
+On the first official post-merge run, check all twelve stage result archives and
 the final coverage report. For every executed, successful case, require
-`complete: true`, ranks 0–7, two hosts and no missing flush proof. Verify that the
+`complete: true`, all expected ranks and worker hosts, and no missing flush proof. Verify that the
 pre-merge-labeled and post-merge-labeled cases both appear, allowing for waives,
 result reuse and failures. Compare stage runtime with the uninstrumented run.
 The earlier single-node architecture checkpoint is still uploaded before the

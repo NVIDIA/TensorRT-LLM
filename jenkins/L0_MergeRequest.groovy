@@ -621,9 +621,25 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
             "https://api.github.com/repos/nvidia/tensorrt-llm/pulls/23059",
             "https://github.com/nvidia/tensorrt-llm/pull/23059",
         ]
+        def validationCollectorEnabled = true
+        if (coverageValidationPr) {
+            withCredentials([usernamePassword(
+                credentialsId: 'github-cred-trtllm-ci',
+                usernameVariable: 'NOT_USED_YET', passwordVariable: 'GITHUB_API_TOKEN')]) {
+                def validationPr = readJSON text: pipeline.sh(
+                    script: """
+                        set +x
+                        curl --fail --silent --show-error --retry 3 --connect-timeout 10 --max-time 30 \\
+                            --header "Authorization: Bearer \${GITHUB_API_TOKEN}" \\
+                            https://api.github.com/repos/NVIDIA/TensorRT-LLM/pulls/23059
+                    """, returnStdout: true), returnPojo: true
+                validationCollectorEnabled = !(validationPr.body ?: "").contains("<!-- cbts-collector:off -->")
+            }
+            pipeline.echo("CBTS validation collector enabled: ${validationCollectorEnabled}")
+        }
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE &&
-            ((env.JOB_NAME ==~ /.*PostMerge.*/) || coverageValidationPr)
+            ((env.JOB_NAME ==~ /.*PostMerge.*/) || (coverageValidationPr && validationCollectorEnabled))
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
@@ -2353,6 +2369,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                             --glob 'cov/.cbtscov.*.sqlite' \
                             --out-sqlite cov/cbts_touchmap.sqlite \
                             --out-dir cov/cbts_report \
+                            --expected-junit '*/results*.xml' \\\
                             --source-root llm
                     """
                     // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
