@@ -4,7 +4,7 @@
 import gc
 import os
 import re
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator
 
 import pytest
 import torch
@@ -59,8 +59,10 @@ class PiecewiseReplayProbeExtension(WorkerExtension):
     probe is installed. Graphs captured later, and the decode CUDA graphs, are not counted."""
 
     engine: Any  # set by the Ray worker that hosts the extension
+    _original_replay: Callable | None = None
 
     def install_piecewise_replay_probe(self) -> None:
+        assert self._original_replay is None, "the replay probe is already installed"
         backend = self.engine.model_engine._torch_compile_backend
         counts = {
             id(entry.cuda_graph): 0
@@ -77,6 +79,7 @@ class PiecewiseReplayProbeExtension(WorkerExtension):
             return replay(graph, *args, **kwargs)
 
         torch.cuda.CUDAGraph.replay = counting_replay
+        self._original_replay = replay
         self._replay_counts = counts
 
     def reset_piecewise_replays(self) -> None:
@@ -84,6 +87,10 @@ class PiecewiseReplayProbeExtension(WorkerExtension):
             self._replay_counts[graph] = 0
 
     def piecewise_replays(self) -> int:
+        """The replays counted so far; the probe is removed."""
+        assert self._original_replay is not None, "the replay probe is not installed"
+        torch.cuda.CUDAGraph.replay = self._original_replay
+        self._original_replay = None
         return sum(self._replay_counts.values())
 
 
@@ -97,12 +104,15 @@ def _run_multi_gpu_update_weights(
     *,
     model_dir: str,
     hf_model: RefHFModelWithIPCHandles,
-    device_ids: List[int],
+    device_ids: list[int],
     llm_kwargs: dict,
     sampling_params: SamplingParams,
     weight_group: Callable[[str], str],
-    prompts_texts: List[str],
-    generate_fn: Callable,
+    prompts_texts: list[str],
+    generate_fn: Callable[
+        [LLM, RefHFModelWithIPCHandles, list[list[int]], SamplingParams],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ],
     threshold: float,
 ) -> None:
     """Refit an engine started with dummy weights in one bucket per ``weight_group``, and compare
@@ -222,9 +232,9 @@ def _qwen35_35b_weight_group(name: str) -> str:
 def _run_generate_qwen35_35b(
     llm: LLM,
     hf_model: RefHFModel,
-    prompts: List[List[int]],
+    prompts: list[list[int]],
     sampling_params: SamplingParams,
-) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Compare short generations without allocating 2K-token 248K-vocab logits."""
     llm_responses = []
     llm_logits = []
@@ -285,7 +295,7 @@ class RefQwen35MXFP8ModelWithIPCHandles(RefHFModelWithIPCHandles):
         self,
         model_dir: str,
         device_id: int = 0,
-        device_ids: Optional[List[int]] = None,
+        device_ids: list[int] | None = None,
     ) -> None:
         self.device_id = device_id
         config = _qwen35_35b_test_config(model_dir)
@@ -335,7 +345,7 @@ class RefQwen35MXFP8ModelWithIPCHandles(RefHFModelWithIPCHandles):
         return param.dim() >= 2 and param.shape[-1] % cls.MXFP8_BLOCK_SIZE == 0
 
     @classmethod
-    def _quantize_2d(cls, w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _quantize_2d(cls, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """MXFP8-quantize a [..., K] tensor; blocks run along the last dim."""
         flat = w.reshape(-1, w.shape[-1]).to(torch.bfloat16)
         q, s = quant_bf16_to_mxfp8(flat, cls.MXFP8_BLOCK_SIZE)
@@ -343,7 +353,7 @@ class RefQwen35MXFP8ModelWithIPCHandles(RefHFModelWithIPCHandles):
 
     def _emit_expert_projection(
         self,
-        out: List[Tuple[str, torch.Tensor]],
+        out: list[tuple[str, torch.Tensor]],
         prefix: str,
         expert_id: int,
         leaf: str,
@@ -360,7 +370,7 @@ class RefQwen35MXFP8ModelWithIPCHandles(RefHFModelWithIPCHandles):
         out.append((name.removesuffix(".weight") + ".weight_scale_inv", s))
         return dequant_mxfp8_weight(q, s, self.MXFP8_BLOCK_SIZE).to(torch.bfloat16)
 
-    def _replicate_weights_to_devices(self, device_ids: List[int]) -> None:
+    def _replicate_weights_to_devices(self, device_ids: list[int]) -> None:
         """Mirror what NeMo-RL sends at refit time.
 
         nemo_rl's fp8._convert_fused_expert_weight expands the stacked expert

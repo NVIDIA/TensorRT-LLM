@@ -94,7 +94,7 @@ Weights = dict[str, torch.Tensor]
 ModelFactory = Callable[[], tuple[nn.Module, Any]]
 
 
-def requires_hopper(test: Callable) -> Callable:
+def requires_hopper(test: Callable[..., Any]) -> Callable[..., Any]:
     return requires_cuda(skip_pre_hopper(test))
 
 
@@ -332,12 +332,6 @@ def quantize_nvfp4(
 # ---------------------------------------------------------------------------------------------
 
 
-# The calibration scalars that ``initialize_dummy_weights`` must leave at their ``create_weights``
-# value, and that no checkpoint ships a KV cache scale for.
-_CALIBRATION_SUFFIXES = (".input_scale", ".inv_input_scale", ".kv_scales", ".inv_kv_scales")
-_NEVER_SHIPPED_SUFFIXES = (".kv_scales", ".inv_kv_scales")
-
-
 def bind_mapper(model: nn.Module, model_config: ModelConfig, mapper: Any) -> tuple[nn.Module, Any]:
     """Attach the mapper a refit hands to ``load_weights``, and bring the model to the state of an
     engine started with ``load_format="dummy"`` before its first refit: dummy weights, post-load
@@ -346,14 +340,10 @@ def bind_mapper(model: nn.Module, model_config: ModelConfig, mapper: Any) -> tup
 
     Everything is zeroed first. Dummy initialization leaves the calibration scalars and the integer
     buffers alone, and a fresh module holds uninitialized memory in some of them, which would make
-    two models differ without any refit. The calibration scalars are then set to the ``1.0`` that
-    ``create_weights`` gives them."""
+    two models differ without any refit."""
     mapper.init_model_and_config(model, model_config)
     for tensor in [*model.parameters(), *model.buffers()]:
         tensor.data.zero_()
-    for name, param in model.named_parameters():
-        if name.endswith(_CALIBRATION_SUFFIXES):
-            param.data.fill_(1.0)
     initialize_dummy_weights(model)
     model_hooks.walk_full_post_load(model)
     return model, mapper
@@ -387,6 +377,10 @@ MOE_TACTICS = {
 }
 
 
+# Precisions whose kernels run on Blackwell only; BF16, FP8 and FP8 block scales run on Hopper too.
+BLACKWELL_ONLY_PRECISIONS = ("mxfp8", "nvfp4")
+
+
 def default_moe_tactic(precision: str) -> str | None:
     """The tactic a model built without one runs: CUTLASS, or for FP8 block scales, which it does
     not name, DeepGEMM where that runs (see ``fp8_block_scales_moe_tactic``) and AUTO elsewhere."""
@@ -394,19 +388,27 @@ def default_moe_tactic(precision: str) -> str | None:
 
 
 def moe_tactic_cases(precisions: list[str]) -> list:
-    """``(precision, moe_tactic)`` cases of ``MOE_TACTICS`` other than the default one, which the
-    model's plain refit test runs; NVFP4 ones Blackwell-only."""
+    """``(precision, moe_tactic)`` cases of ``MOE_TACTICS``, built without asking the GPU so every
+    machine collects the same node ids; MXFP8 and NVFP4 ones Blackwell-only. A test passes its case
+    to ``skip_unless_new_moe_tactic_runs_here``."""
     return [
         pytest.param(
             precision,
             tactic,
-            marks=skip_pre_blackwell if precision == "nvfp4" else (),
+            marks=skip_pre_blackwell if precision in BLACKWELL_ONLY_PRECISIONS else (),
             id=f"{precision}-{tactic.split('.')[0]}",
         )
         for precision in precisions
         for tactic in MOE_TACTICS[precision]
-        if tactic != default_moe_tactic(precision)
     ]
+
+
+def skip_unless_new_moe_tactic_runs_here(precision: str, moe_tactic: str) -> None:
+    """Skip the model's default tactic, which its plain refit test runs, and a tactic this GPU
+    does not run."""
+    if moe_tactic == default_moe_tactic(precision):
+        pytest.skip(f"{moe_tactic} is the default tactic of {precision}; the plain test runs it")
+    skip_unless_moe_tactic_runs_here(moe_tactic)
 
 
 def check_bucketed_refit(
@@ -508,17 +510,17 @@ _QUANT_CONFIGS = {
     "fp8_block_scales": lambda: QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128),
     "nvfp4": lambda: QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=NVFP4_BLOCK_SIZE),
 }
-# NVFP4 kernels are Blackwell-only; BF16 and FP8 block scales run on Hopper too.
 QWEN3_PRECISIONS = [
-    pytest.param(name, marks=skip_pre_blackwell) if name == "nvfp4" else name
+    pytest.param(name, marks=skip_pre_blackwell) if name in BLACKWELL_ONLY_PRECISIONS else name
     for name in ["bf16", "fp8_block_scales", "nvfp4"]
 ]
 
 
-def _make_model(
+def _build_qwen3(
     config: PretrainedConfig, precision: str, moe_tactic: str | None = None
-) -> tuple[nn.Module, Any]:
-    """``moe_tactic`` defaults to ``default_moe_tactic``."""
+) -> tuple[nn.Module, ModelConfig, Any]:
+    """A freshly built model, its config and its mapper, not yet bound. ``moe_tactic`` defaults to
+    ``default_moe_tactic``."""
     quant_config = _QUANT_CONFIGS[precision]()
     moe = config.architectures[0] == "Qwen3MoeForCausalLM"
     model_class = Qwen3MoeForCausalLM if moe else Qwen3ForCausalLM
@@ -536,7 +538,13 @@ def _make_model(
     model = model_class(model_config).cuda()
     # The mapper the checkpoint loader picks for this architecture.
     mapper = AutoCheckpointMapper.get(CheckpointFormat.HF, config.architectures[0])
-    return bind_mapper(model, model_config, mapper)
+    return model, model_config, mapper
+
+
+def _make_model(
+    config: PretrainedConfig, precision: str, moe_tactic: str | None = None
+) -> tuple[nn.Module, Any]:
+    return bind_mapper(*_build_qwen3(config, precision, moe_tactic))
 
 
 @requires_hopper
@@ -564,15 +572,51 @@ def test_qwen3_bucketed_refit_detects_an_undelivered_weight(moe: bool, precision
     )
 
 
+# Parameters that hold a calibration value rather than a weight; ``initialize_dummy_weights``
+# skips them, and a checkpoint of the formats tested here ships the input scales but no KV scale.
+_CALIBRATION_SUFFIXES = (".input_scale", ".inv_input_scale", ".kv_scales", ".inv_kv_scales")
+_KV_SCALE_SUFFIXES = (".kv_scales", ".inv_kv_scales")
+_SENTINEL = 3.0
+
+
+def _scalars(model: nn.Module, suffixes: tuple[str, ...]) -> list[str]:
+    """Names of the parameters of ``model`` that end in one of ``suffixes``."""
+    return [name for name, _ in model.named_parameters() if name.endswith(suffixes)]
+
+
+def _assert_scalars_equal(model: nn.Module, names: list[str], value: float, when: str) -> None:
+    """Looks each name up in the model's current parameters: a registered scale that was replaced
+    is checked as it is now."""
+    params = dict(model.named_parameters())
+    for name in names:
+        assert torch.equal(params[name], torch.full_like(params[name], value)), f"{name} {when}"
+
+
+@requires_hopper
+@pytest.mark.parametrize("precision", ["fp8", pytest.param("nvfp4", marks=skip_pre_blackwell)])
+def test_dummy_initialization_leaves_the_calibration_scalars_alone(precision: str) -> None:
+    """A random input scale breaks the FP8 activations and a random KV scale corrupts every cached
+    key and value, so ``initialize_dummy_weights`` must not touch them while it fills the weights."""
+    model, _, _ = _build_qwen3(_qwen3_config(False), precision)
+    names = _scalars(model, _CALIBRATION_SUFFIXES)
+    assert names
+    params = dict(model.named_parameters())
+    weight = next(
+        p for n, p in params.items() if n.endswith(".weight") and p.dtype == torch.bfloat16
+    )
+    for name in names:
+        params[name].data.fill_(_SENTINEL)
+    weight.data.zero_()
+
+    initialize_dummy_weights(model)
+
+    assert torch.count_nonzero(weight), "dummy initialization did not fill the weights"
+    _assert_scalars_equal(model, names, _SENTINEL, "after dummy initialization")
+
+
 @pytest.mark.parametrize(
     "make_model, checkpoint",
     [
-        pytest.param(
-            lambda: _make_model(_qwen3_config(False), "fp8_block_scales"),
-            lambda: _qwen3_checkpoint(_qwen3_config(False), "fp8_block_scales"),
-            marks=[requires_cuda, skip_pre_hopper],
-            id="qwen3-fp8_block_scales",
-        ),
         pytest.param(
             lambda: _make_model(_qwen3_config(False), "nvfp4"),
             lambda: _qwen3_checkpoint(_qwen3_config(False), "nvfp4"),
@@ -587,26 +631,21 @@ def test_qwen3_bucketed_refit_detects_an_undelivered_weight(moe: bool, precision
         ),
     ],
 )
-def test_calibration_scalars_are_not_randomized_by_dummy_init_or_touched_by_refit(
-    make_model: Callable, checkpoint: Callable
+def test_refit_leaves_the_kv_scales_a_checkpoint_does_not_ship_alone(
+    make_model: ModelFactory, checkpoint: Callable[[], Weights]
 ) -> None:
-    """An engine started with ``load_format="dummy"`` and then refit keeps its calibration scalars
-    at their ``create_weights`` default: a random input scale breaks the FP8 activations, and a
-    random KV scale corrupts every cached key and value. Scales the checkpoint does not ship, the
-    KV cache scales, are not touched by a refit either."""
+    """The checkpoints tested here carry no KV cache scale, so a refit delivers none and every one
+    must stay as the engine had it."""
     model, mapper = make_model()
+    names = _scalars(model, _KV_SCALE_SUFFIXES)
+    assert names
+    params = dict(model.named_parameters())
+    for name in names:
+        params[name].data.fill_(_SENTINEL)
 
-    def assert_all_ones(suffixes: tuple[str, ...], when: str) -> int:
-        scalars = {
-            name: param for name, param in model.named_parameters() if name.endswith(suffixes)
-        }
-        for name, param in scalars.items():
-            assert torch.equal(param, torch.ones_like(param)), f"{name} {when}"
-        return len(scalars)
-
-    assert assert_all_ones(_CALIBRATION_SUFFIXES, "after dummy initialization")
     refit(model, mapper, buckets_by_kind(checkpoint()))
-    assert_all_ones(_NEVER_SHIPPED_SUFFIXES, "after a refit")
+
+    _assert_scalars_equal(model, names, _SENTINEL, "after a refit")
 
 
 @requires_hopper
@@ -617,7 +656,7 @@ def test_calibration_scalars_are_not_randomized_by_dummy_init_or_touched_by_refi
 def test_qwen3_moe_backends_bucketed_refit_matches_single_shot_load(
     precision: str, moe_tactic: str, reverse: bool
 ) -> None:
-    skip_unless_moe_tactic_runs_here(moe_tactic)
+    skip_unless_new_moe_tactic_runs_here(precision, moe_tactic)
     config = _qwen3_config(True)
     check_bucketed_refit(
         lambda: _make_model(config, precision, moe_tactic),
@@ -754,7 +793,10 @@ def test_qwen35_partial_bf16_qkvz_does_not_wait_for_scales() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-QWEN35_PRECISIONS = ["bf16", "fp8_block_scales", "mxfp8", "nvfp4"]
+QWEN35_PRECISIONS = [
+    pytest.param(name, marks=skip_pre_blackwell) if name in BLACKWELL_ONLY_PRECISIONS else name
+    for name in ["bf16", "fp8_block_scales", "mxfp8", "nvfp4"]
+]
 QWEN35_HIDDEN = 256
 QWEN35_NUM_EXPERTS = 4
 QWEN35_MOE_INTERMEDIATE = 256
@@ -938,8 +980,7 @@ def _is_expert_down_proj(name: str) -> bool:
     return bool(re.search(r"\.experts\.(0\.)?down_proj", name)) and "_scale" not in name
 
 
-@requires_cuda
-@skip_pre_blackwell
+@requires_hopper
 @pytest.mark.parametrize("precision", QWEN35_PRECISIONS)
 @pytest.mark.parametrize("reverse", [False, True], ids=["in_order", "reversed"])
 def test_qwen35_bucketed_refit_matches_single_shot_load(precision: str, reverse: bool) -> None:
@@ -948,8 +989,7 @@ def test_qwen35_bucketed_refit_matches_single_shot_load(precision: str, reverse:
     )
 
 
-@requires_cuda
-@skip_pre_blackwell
+@requires_hopper
 @pytest.mark.parametrize("precision", QWEN35_PRECISIONS)
 def test_qwen35_bucketed_refit_detects_an_undelivered_weight(precision: str) -> None:
     check_undelivered_weight_detected(
@@ -959,8 +999,7 @@ def test_qwen35_bucketed_refit_detects_an_undelivered_weight(precision: str) -> 
     )
 
 
-@requires_cuda
-@skip_pre_blackwell
+@requires_hopper
 @pytest.mark.parametrize(
     "precision, moe_tactic", moe_tactic_cases(["bf16", "fp8_block_scales", "mxfp8", "nvfp4"])
 )
@@ -968,7 +1007,7 @@ def test_qwen35_bucketed_refit_detects_an_undelivered_weight(precision: str) -> 
 def test_qwen35_moe_backends_bucketed_refit_matches_single_shot_load(
     precision: str, moe_tactic: str, reverse: bool
 ) -> None:
-    skip_unless_moe_tactic_runs_here(moe_tactic)
+    skip_unless_new_moe_tactic_runs_here(precision, moe_tactic)
     check_bucketed_refit(
         lambda: _qwen35_model_and_mapper(precision, moe_tactic),
         _qwen35_checkpoint(precision),
@@ -976,8 +1015,7 @@ def test_qwen35_moe_backends_bucketed_refit_matches_single_shot_load(
     )
 
 
-@requires_cuda
-@skip_pre_blackwell
+@requires_hopper
 def test_qwen35_abort_drops_the_projections_the_mapper_staged() -> None:
     checkpoint = _qwen35_checkpoint("fp8_block_scales")
     reference = _Session(*_qwen35_model_and_mapper("fp8_block_scales"))
@@ -1195,7 +1233,7 @@ def test_mamba_derived_state_follows_each_refit_in_place() -> None:
 def test_nemotron_h_moe_backends_bucketed_refit_matches_single_shot_load(
     precision: str, moe_tactic: str, reverse: bool
 ) -> None:
-    skip_unless_moe_tactic_runs_here(moe_tactic)
+    skip_unless_new_moe_tactic_runs_here(precision, moe_tactic)
     check_bucketed_refit(
         lambda: _nemotron_h_model_and_mapper(precision, moe_tactic),
         _nemotron_h_checkpoint(precision=precision),
