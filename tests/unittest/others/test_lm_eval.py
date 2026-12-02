@@ -568,8 +568,8 @@ def test_extract_translation_preserves_inline_language_label():
     assert extract("The guide points to the sign.\nGerman: " + translation, "German") == translation
 
 
-@pytest.mark.parametrize("prefix", ["\ufeff", "\u200b"])
-def test_extract_translation_recognizes_header_after_invisible_prefix(prefix):
+@pytest.mark.parametrize("prefix", ["\ufeff", "\u200b", "\u00a0", "\u3000"])
+def test_extract_translation_recognizes_header_after_ignorable_prefix(prefix):
     extract = CoVoST2._extract_translation
     assert extract(prefix + "German: Fertig.", "German") == "Fertig."
     assert extract("Draft.\n\t" + prefix + "German: Fertig.", "German") == "Fertig."

@@ -254,9 +254,11 @@ class CoVoST2(Evaluator):
         header when the model emits multiple sections, and normalize the
         whole response when it emits no header.
         """
+        # Unicode space separators, tabs, and ignorable invisible prefixes.
+        indentation = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\u200b\ufeff]*"
         headers = list(
             re.finditer(
-                rf"^[ \t\u200b\ufeff]*{re.escape(target_lang_name)}:",
+                rf"^{indentation}{re.escape(target_lang_name)}:",
                 text,
                 re.IGNORECASE | re.MULTILINE,
             )
