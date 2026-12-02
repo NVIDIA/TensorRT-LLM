@@ -106,6 +106,7 @@ def _kimi_linear_config():
     kda_layers = [i + 1 for i, m in enumerate(_KDA_MASK) if m]
     full_attn_layers = [i + 1 for i, m in enumerate(_KDA_MASK) if not m]
     return SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         linear_attn_config={
             "head_dim": KDA_HEAD_DIM,
@@ -147,15 +148,7 @@ def _create_kda_managers(
             enable_attention_dp=enable_attention_dp,
         )
         mgr = KimiK3HybridCacheManager(
-            mamba_d_state=params.state_size,
-            mamba_d_conv=params.conv_kernel,
-            mamba_num_heads=params.num_heads,
-            mamba_n_groups=params.n_groups,
-            mamba_head_dim=params.head_dim,
-            mamba_num_layers=params.num_mamba_layers,
-            mamba_layer_mask=params.mamba_layer_mask,
-            mamba_cache_dtype=params.dtype,
-            mamba_ssm_cache_dtype=params.mamba_ssm_cache_dtype,
+            mamba_params=params,
             # dummy attention layer (page table scaffolding)
             kv_cache_config=KvCacheConfig(
                 max_tokens=256 * max_batch_size,
@@ -164,7 +157,6 @@ def _create_kda_managers(
                 use_kv_cache_manager_v2=True,
             ),
             kv_cache_type=CacheTypeCpp.SELF,
-            num_layers=1,
             layer_mask=_ATTN_MASK,
             num_kv_heads=4,
             head_dim=64,
