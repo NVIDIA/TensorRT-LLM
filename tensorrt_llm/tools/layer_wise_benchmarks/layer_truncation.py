@@ -26,7 +26,9 @@ from typing import Any, List, Optional, Tuple
 
 ORIGINAL_NUM_LAYERS_ATTR = "_lwb_original_num_hidden_layers"
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
-_LAYER_KEY = re.compile(r"^((?:.*\bmodel\.)?layers\.)(\d+)(\..*)$")
+# Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
+# other towers (``vision_tower.encoder.layers.``) are left alone.
+_LAYER_KEY = re.compile(r"^((?:.*\b(?:language_)?model\.)?layers\.)(\d+)(\..*)$")
 _LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
 _NESTED = ("text_config", "llm_config", "language_config")
 

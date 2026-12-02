@@ -78,16 +78,19 @@ def test_filter_keeps_moves_and_drops():
         "language_model.model.layers.0.w": 0,
         "language_model.model.layers.1.w": 1,
         "language_model.model.layers.3.w": 3,
+        "model.language_model.layers.1.w": "glm1",  # GLM-5.3 spelling
+        "model.language_model.layers.2.w": "glm2",
         "model.layers.4.mtp.w": 4,  # stored past the 4 layers: an MTP module
         "layers.1.experts": "q1",  # ModelOpt quantized_layers spelling
         "layers.2.experts": "q2",
         "language_model.model.embed_tokens.weight": "e",
         "vision_tower.encoder.layers.7.w": "v",
     }
-    assert lt.filter_layer_keys(entries, 2, 4) == (2, 1)
+    assert lt.filter_layer_keys(entries, 2, 4) == (3, 1)
     assert entries == {
         "language_model.model.layers.0.w": 0,
         "language_model.model.layers.1.w": 1,
+        "model.language_model.layers.1.w": "glm1",
         "model.layers.2.mtp.w": 4,
         "layers.1.experts": "q1",
         "language_model.model.embed_tokens.weight": "e",
