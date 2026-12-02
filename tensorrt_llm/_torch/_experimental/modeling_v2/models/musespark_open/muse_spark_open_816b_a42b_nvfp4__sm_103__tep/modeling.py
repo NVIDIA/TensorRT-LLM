@@ -1302,6 +1302,10 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep(MuseSparkOpenOmniForCondition
         # The token embedding after the experts, so the expert replication's
         # all-gather and this one's never interleave.
         _weights.install_embedding_features(self.llm.model, self.model_config.mapping, plan)
+        from .kernels.context_sequence_parallel import oproj_all_to_all as _oproj_all_to_all
+
+        if _oproj_all_to_all.enabled():
+            _oproj_all_to_all.load(self.llm.model)
         if plan.enabled("attention_output_into_hop"):
             _layers.verify_direct_publish(self.llm.model)
         return result

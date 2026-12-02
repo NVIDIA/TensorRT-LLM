@@ -3437,6 +3437,11 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
     #: rows``; None (the default) runs the NCCL all-gather. A model-specific path may set it
     #: on a layer, together with a QKV projection that consumes what it returns.
     _sp_attn_input_gather = None
+    #: The sequence-parallel arm's output projection, ``sp_num_tokens -> output_projection``
+    #: or None; None (the default, or a None result) runs the K-slice projection and the
+    #: NCCL reduce-scatter. A returned ``output_projection`` maps the attention output to
+    #: this rank's summed ``[shard, hidden]`` rows. A model-specific path may set it on a layer.
+    _sp_output_projection = None
     #: The sequence-parallel arm's attention-side tail, ``(layer, residual, SplitProjection)
     #: -> (residual, ffn_input)``: joins and prepares the MoE input chunk by chunk while
     #: the output projection's later chunks are still being reduced. None (the default)
@@ -3574,6 +3579,7 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
                 and not torch.cuda.is_current_stream_capturing()
             )
             decode_sp = _decode_sp_active if sp_num_tokens is not None else None
+            sp_projection = None
             if sp_num_tokens is not None:
                 gather = self._sp_attn_input_gather
                 if decode_sp is not None:
@@ -3583,6 +3589,12 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
                 else:
                     attn_input = gather(attn_input, sp_num_tokens)
                 kwargs = dict(kwargs, all_reduce_params=AllReduceParams(enable_allreduce=False))
+                if self._sp_output_projection is not None and not (
+                    overlap_projection or pad_projection
+                ):
+                    sp_projection = self._sp_output_projection(sp_num_tokens)
+                if sp_projection is not None:
+                    kwargs["output_projection"] = sp_projection
             tail = self._sp_tail_pipeline if overlap_projection else None
             self.self_attn._sp_tail_split = tail is not None
             try:
@@ -3596,7 +3608,11 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
                 )
             finally:
                 self.self_attn._sp_tail_split = False
-            if sp_num_tokens is not None and not (overlap_projection or pad_projection):
+            if (
+                sp_num_tokens is not None
+                and not (overlap_projection or pad_projection)
+                and sp_projection is None
+            ):
                 if decode_sp is not None:
                     attn_out = decode_sp.attn_reduce_scatter(attn_out)
                 else:

@@ -222,6 +222,10 @@ def install(model: MuseSparkOpenModel, sm: Optional[int]) -> "ContextSequencePar
         from . import ce_gather as _ce_gather
 
         path.ce_gather = _ce_gather.install(model)
+    from . import oproj_all_to_all as _oproj_all_to_all
+
+    if _oproj_all_to_all.enabled():
+        path.oproj_exchange = _oproj_all_to_all.install(model)
     return path
 
 
@@ -299,6 +303,9 @@ class ContextSequenceParallel:
         # The copy-engine gather of the attention input (``ce_gather.install``); None when
         # a layer's QKV projection cannot run in row blocks.
         self.ce_gather = None
+        # The head all-to-all and row-shard output projection (``oproj_all_to_all.install``,
+        # opt-in); None when off or refused.
+        self.oproj_exchange = None
         # Set while ``forward`` runs the layers: the attention-side joins then also write
         # the router's FP32 input (``router_input``).
         self.step = SequenceParallelStep()
@@ -324,6 +331,8 @@ class ContextSequenceParallel:
         if self.ce_gather is not None:
             self.ce_gather.build()
             self.ce_gather.start_watch()
+        if self.oproj_exchange is not None:
+            self.oproj_exchange.build()
         self.reserved = True
 
     def takes(self, attn_metadata: Any, rows: int, kwargs: Dict[str, Any]) -> bool:
