@@ -212,7 +212,7 @@ def armed(monkeypatch):
         monkeypatch.setattr(mod, "_last_notice_at", None)
         monkeypatch.setattr(mod, "_overflow_until", 0.0)
         monkeypatch.setattr(mod, "_recent_failures", {})
-        monkeypatch.setattr(mod, "_last_capture_at", {})
+        mod._recent_captures.clear()
         emitted.clear()
 
     reset()
@@ -298,31 +298,70 @@ def test_torch_observer_only_records(armed, monkeypatch):
     _oom(mod)
     assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is not None
 
-    # Serving fault-time snapshots are rate-limited to at most one per oom_report_interval_s
-    # per device so caught OOM loops do not synchronously snapshot on every distinct size.
-    reset()
+    # Serving fault-time captures do not let one recovered OOM steal the next
+    # escaping OOM's snapshot; they are capped at _MAX_RECENT_FAILURES per 30 s
+    # and skipped during the unmatchable portion of a published report's interval.
     seen_snapshots = []
-    monkeypatch.setattr(
-        mod,
-        "_armed",
-        mod._Armed(owner=None, rank=0, device=0, hooks=True, snapshot_on_oom=True),
-    )
-    monkeypatch.setattr(
-        mod,
-        "_capture_allocation",
-        lambda device, size, limit, free, *, rank, snapshot_on_oom, startup=False: (
-            seen_snapshots.append((size, snapshot_on_oom))
-            or mod._FailedAllocation(
-                device, size, limit, free, None, None, clock[0], has_capture=snapshot_on_oom
-            )
-        ),
-    )
-    mod._on_out_of_memory(0, 1 << 30, 80 << 30, 0)
-    clock[0] += 1.0
-    mod._on_out_of_memory(0, 2 << 30, 80 << 30, 0)
-    clock[0] += mod._oom_interval_s() + 1.0
-    mod._on_out_of_memory(0, 3 << 30, 80 << 30, 0)
-    assert seen_snapshots == [(1 << 30, True), (2 << 30, False), (3 << 30, True)]
+
+    def _recording_capture(device, size, limit, free, *, rank, snapshot_on_oom, startup=False):
+        seen_snapshots.append((size, snapshot_on_oom))
+        return mod._FailedAllocation(
+            device, size, limit, free, None, None, clock[0], has_capture=snapshot_on_oom
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            mod,
+            "_armed",
+            mod._Armed(owner=None, rank=0, device=0, hooks=True, snapshot_on_oom=True),
+        )
+        m.setattr(mod, "_capture_allocation", _recording_capture)
+
+        # Two distinct sizes 1 s apart both capture (a recovered OOM does not spend the next).
+        reset()
+        seen_snapshots.clear()
+        mod._on_out_of_memory(0, 1 << 30, 80 << 30, 0)
+        clock[0] += 1.0
+        mod._on_out_of_memory(0, 2 << 30, 80 << 30, 0)
+        assert seen_snapshots == [(1 << 30, True), (2 << 30, True)]
+
+        # Nine distinct sizes within 30 s capture the first 8 and skip the 9th;
+        # a new size after the 30 s window captures again.
+        reset()
+        seen_snapshots.clear()
+        for i in range(1, mod._MAX_RECENT_FAILURES + 2):
+            clock[0] += 1.0
+            mod._on_out_of_memory(0, i << 30, 80 << 30, 0)
+        assert [flag for _, flag in seen_snapshots] == [True] * mod._MAX_RECENT_FAILURES + [False]
+        clock[0] += mod._FAILED_ALLOCATION_WINDOW_S + 1.0
+        mod._on_out_of_memory(0, 99 << 30, 80 << 30, 0)
+        assert seen_snapshots[-1] == (99 << 30, True)
+
+        # After a published captured report, failures before (interval - 30 s) skip capture
+        # (even 8 of them), and one at (interval - 30 s) captures again.
+        reset()
+        seen_snapshots.clear()
+        mod._finish_report_slot(True, True)
+        cutoff = mod._oom_interval_s() - mod._FAILED_ALLOCATION_WINDOW_S
+        for i in range(1, mod._MAX_RECENT_FAILURES + 1):
+            clock[0] += 1.0
+            mod._on_out_of_memory(0, i << 30, 80 << 30, 0)
+        assert all(not flag for _, flag in seen_snapshots)
+        assert not mod._recent_captures
+        clock[0] = mod._last_report_at + cutoff
+        mod._on_out_of_memory(0, 50 << 30, 80 << 30, 0)
+        assert seen_snapshots[-1] == (50 << 30, True)
+
+        # A notice-only report does not suppress the next capture, and uninstall clears the deque.
+        reset()
+        seen_snapshots.clear()
+        mod._finish_report_slot(True, False)
+        clock[0] += 1.0
+        mod._on_out_of_memory(0, 1 << 30, 80 << 30, 0)
+        assert seen_snapshots == [(1 << 30, True)]
+        assert len(mod._recent_captures) == 1
+        mod.uninstall_oom_reporter()
+        assert not mod._recent_captures
 
     # A formatted explicit-cause traceback naming two retained sizes matches both
     # blocks independently and therefore withholds ambiguous attribution.

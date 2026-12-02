@@ -310,8 +310,9 @@ _SIZE_UNITS: dict[str, int] = {"bytes": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB"
 _recent_failures: dict[tuple[int, int], _FailedAllocation] = {}
 _MAX_RECENT_FAILURES = 8
 _overflow_until = 0.0
-#: Last timestamp a serving-path fault-time snapshot was captured on each device.
-_last_capture_at: dict[int, float] = {}
+#: Timestamps of recent serving-path fault-time captures (pruned to
+#: :data:`_FAILED_ALLOCATION_WINDOW_S`, capped at :data:`_MAX_RECENT_FAILURES`).
+_recent_captures: collections.deque[float] = collections.deque()
 
 
 def _prune_failures(now: float) -> None:
@@ -1035,12 +1036,19 @@ def _on_out_of_memory(
             _overflow_until = max(_overflow_until, dropped.at + _FAILED_ALLOCATION_WINDOW_S)
         want_snapshot = armed.snapshot_on_oom and device == armed.device
         if want_snapshot:
-            last_cap = _last_capture_at.get(device)
-            interval = _oom_interval_s()
-            if last_cap is not None and interval > 0 and now - last_cap < interval:
+            while _recent_captures and now - _recent_captures[0] > _FAILED_ALLOCATION_WINDOW_S:
+                _recent_captures.popleft()
+            with _rate_lock:
+                last_report_at = _last_report_at
+            if (
+                last_report_at is not None
+                and now - last_report_at < _oom_interval_s() - _FAILED_ALLOCATION_WINDOW_S
+            ):
+                want_snapshot = False
+            elif len(_recent_captures) >= _MAX_RECENT_FAILURES:
                 want_snapshot = False
             else:
-                _last_capture_at[device] = now
+                _recent_captures.append(now)
         pending = _FailedAllocation(
             device, requested_bytes, pytorch_limit, device_free, None, None, now, ambiguous=True
         )
@@ -1439,7 +1447,7 @@ def _disarm() -> tuple[threading.Thread | None, _PeriodicReporter | None]:
         _last_notice_at = None
         _overflow_until = 0.0
         _recent_failures.clear()
-        _last_capture_at.clear()
+        _recent_captures.clear()
         _remove_error_hooks()
         building, _background_report = _background_report, None
         periodic, _periodic = _periodic, None

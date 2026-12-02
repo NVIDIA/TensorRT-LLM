@@ -380,17 +380,20 @@ The snapshot runs synchronously for allocator failures, including failures
 the application catches and recovers from. It temporarily uses host memory
 and can delay exception delivery. The eight-site limit bounds the output;
 collection still scans the allocator snapshot. While serving, fault-time
-captures are rate-limited to at most one per `oom_report_interval_s` per
-device, and the observer retains up to eight recent device and size pairs for
-30 seconds: an error receives a snapshot only when its reported device and
-rounded size identify one failure, repeated indistinguishable failures withhold
-attribution for that key until the original 30-second entry expires, and
-exceeding capacity pauses matching until evicted evidence expires.
-If there is no matching snapshot (including non-PyTorch OOMs, rate-limited
-captures, and disabled capture), serving OOMs fall back to a post-failure
-breakdown labelled as taken after the failure, while unmatched startup OOMs
-produce no monitor report in default mode (full mode keeps its startup failure
-breakdown).
+captures are skipped while a published captured report's `oom_report_interval_s`
+cooldown would still reject them, and otherwise bounded to at most eight
+captures per 30 seconds; the observer retains up to eight recent device and
+size pairs for 30 seconds: an error receives a snapshot only when its reported
+device and rounded size identify one failure, repeated indistinguishable
+failures withhold attribution for that key until the original 30-second entry
+expires, and exceeding capacity pauses matching until evicted evidence expires.
+Once eight captures have fallen within 30 seconds, a subsequent escaping OOM
+can still be matched by size and device but falls back to the post-failure
+breakdown. If there is no matching snapshot (including non-PyTorch OOMs,
+budget-skipped captures, and disabled capture), serving OOMs fall back to a
+post-failure breakdown labelled as taken after the failure, while unmatched
+startup OOMs produce no monitor report in default mode (full mode keeps its
+startup failure breakdown).
 
 ## Limitations
 
