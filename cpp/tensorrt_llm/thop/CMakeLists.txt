@@ -351,6 +351,7 @@ add_th_common_family(
   globaltimerStampOp.cpp
   mhcOp.cpp
   compressorOp.cpp
+  engramOp.cpp
   LINK_LIBRARIES
   tllm::kernel_logits
   tllm::kernel_stream
