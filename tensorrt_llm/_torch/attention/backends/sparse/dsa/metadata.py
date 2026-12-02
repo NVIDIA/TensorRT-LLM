@@ -28,7 +28,7 @@ from ..offload import (
     validate_sparse_offload_batch,
 )
 from ..params import use_self_sampling_gvr
-from .cache_manager import is_dsa_cache_manager
+from .cache_manager import DSACacheManagerV2, is_dsa_cache_manager
 from .indexer import (
     _DG_SCHEDULE_BLOCK_KV,
     Indexer,
@@ -436,6 +436,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_write_event = torch.cuda.Event()
         self.sparse_offload_fetch_event = torch.cuda.Event()
         manager = self.kv_cache_manager
+        assert isinstance(manager, DSACacheManagerV2)
         # The DSA writer and merge address every query token of a request, so
         # one-model MTP can verify and draft over offloaded history.
         layers = get_sparse_offload_metadata_layers(self, allow_speculation=True)
@@ -495,12 +496,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         token, or with speculative decoding its sampled token and drafts, at most
         ``sparse_offload_queries_per_request`` of them.
         """
-        self.sparse_offload_state.prepared = False
+        state = self.sparse_offload_state
+        assert state is not None
+        state.prepared = False
         validate_sparse_offload_batch(
             self.num_contexts,
             self.seq_lens,
             self.seq_lens_kv,
-            queries_per_request=self.sparse_offload_state.queries_per_request,
+            queries_per_request=state.queries_per_request,
         )
 
     def _has_mixed_precision_staging(self) -> bool:

@@ -6,6 +6,9 @@ import pytest
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
+    resolve_sparse_cache_factor,
+)
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DeepSeekV4SparseAttentionConfig,
@@ -58,6 +61,50 @@ def test_deepseek_v4_offload_keeps_its_ratio_check():
         DeepSeekV4SparseAttentionConfig(compress_ratios=[1, 128], enable_kv_cache_offload=True)
     with pytest.raises(ValueError, match="requires enable_kv_cache_offload"):
         DeepSeekV4SparseAttentionConfig(kv_cache_offload_config=_OFFLOAD)
+
+
+def _deepseek_v4_config() -> PretrainedConfig:
+    return PretrainedConfig(
+        architectures=["DeepseekV4ForCausalLM"],
+        num_hidden_layers=4,
+        compress_ratios=[1, 4, 128, 4],
+        sliding_window=128,
+        index_n_heads=64,
+        index_head_dim=128,
+        index_topk=512,
+    )
+
+
+@pytest.mark.parametrize("sizing", [{}, {"host_history_size": 1 << 30}, {"gpu_cache_factor": 4.0}])
+def test_deepseek_v4_model_config_keeps_the_offload_fields_the_user_set(
+    tmp_path, monkeypatch, sizing
+):
+    """An omitted gpu_cache_factor stays unset, so its default scales with the queries."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.model_config.load_pretrained_config",
+        lambda *args, **kwargs: _deepseek_v4_config(),
+    )
+    sparse_config = DeepSeekV4SparseAttentionConfig(
+        enable_kv_cache_offload=True, kv_cache_offload_config=sizing
+    )
+
+    resolved = ModelConfig.from_pretrained(
+        str(tmp_path),
+        sparse_attention_config=sparse_config,
+        attn_backend="TRTLLM",
+        moe_backend="TRTLLM",
+    ).sparse_attention_config
+
+    offload = resolved.kv_cache_offload_config
+    assert offload.model_fields_set == set(sizing)
+    # Four query tokens a request, as with MTP3: the default doubles each, an explicit
+    # factor is taken as it is.
+    factor = resolve_sparse_cache_factor(
+        offload.gpu_cache_factor,
+        explicit="gpu_cache_factor" in offload.model_fields_set,
+        queries_per_request=4,
+    )
+    assert factor == sizing.get("gpu_cache_factor", 2.0 * 4)
 
 
 @pytest.mark.parametrize("enabled", [False, True])

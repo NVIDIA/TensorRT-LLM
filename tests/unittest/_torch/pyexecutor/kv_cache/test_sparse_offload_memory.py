@@ -435,19 +435,21 @@ def test_batch_matches_native_layout() -> None:
     # The staging copy is mapped in whole 4 KiB pages.
     assert V4_FLASH_BATCH.staging_bytes == 25_182_208
     # Per row: a slot per selected unit, a miss count and the unit in flight. Then the
-    # two compacted work lists -- a row, an ordinal, a slot and a chunk mask per entry,
-    # plus a total per list -- one for the fetch, sized for every row missing its whole
-    # selection, and one per layer for the write-back, sized by the step's token budget.
+    # two compacted work lists -- a row, an ordinal, a slot and a chunk mask per entry --
+    # one for the fetch, sized for every row missing its whole selection, and one per
+    # layer for the write-back, sized by the step's token budget; each of the two layers
+    # keeps a total for both. Then each of the three life cycles' write-back ranges, four
+    # fields per row, and its unit size.
     assert V4_FLASH_BATCH.fetch_scratch_bytes == 4 * (
-        256 * (512 + 2) + (4 * 256 * 512 + 1) + 2 * (4 * 256 + 1) + 256 * 2
+        256 * (512 + 2) + (4 * 256 * 512 + 2) + 2 * (4 * 256 + 1) + 256 * 2 + 3 * (4 * 256 + 1)
     )
-    assert V4_FLASH_BATCH.fetch_scratch_bytes == 2_633_740
+    assert V4_FLASH_BATCH.fetch_scratch_bytes == 2_646_044
     # The fetch and the write-back read converted indices: a table per sparse buffer,
     # shared by the life cycle's layers since nothing substitutes a scratch slot there.
     assert V4_FLASH_BATCH.index_table_bytes == 4 * 2 * 256 * 8196 == 16_785_408
     # The device holds the staged block a publish fills ahead of the step, the mirror of
     # its tail that a captured kernel reads, the converted tables and the work arrays.
-    assert V4_FLASH_BATCH.device_bytes == 25_181_184 + 3_072 + 16_785_408 + 2_633_740 == 44_603_404
+    assert V4_FLASH_BATCH.device_bytes == 25_181_184 + 3_072 + 16_785_408 + 2_646_044 == 44_615_708
 
 
 @pytest.mark.cpu_only
@@ -941,7 +943,7 @@ def test_capacity_names_the_binding_limit_and_the_batch_that_fits() -> None:
     assert "4 by host" in report
     assert "limited by host" in report
     assert "256 leases" in report
-    assert "offload buffers 173.5MiB for 256 rows" in report
+    assert "offload buffers 173.6MiB for 256 rows" in report
     assert "A max_batch_size of 240 fits" in report
 
 

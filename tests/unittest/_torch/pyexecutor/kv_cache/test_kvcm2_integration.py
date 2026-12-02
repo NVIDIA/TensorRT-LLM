@@ -6589,7 +6589,9 @@ def test_gen_init_reserves_the_pages_its_last_step_reaches(
     assert manager.get_request_kv_block_budget(request) == (blocks, 10)
     with patch.object(KVCacheManagerV2, "_prepare_disagg_gen_init_cache", return_value=True):
         assert manager.prepare_disagg_gen_init(request)
-    assert manager._host_history_reservations.reserved_blocks == blocks
+    reservations = manager._host_history_reservations
+    assert reservations is not None
+    assert reservations.reserved_blocks == blocks
 
 
 @pytest.mark.cpu_only

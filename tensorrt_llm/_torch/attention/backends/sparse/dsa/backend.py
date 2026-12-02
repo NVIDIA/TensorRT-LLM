@@ -479,6 +479,7 @@ class DSATrtllmAttention(TrtllmAttention):
         if layer_idx is None:
             layer_idx = self.layer_idx
         state = metadata.sparse_offload_state
+        assert state is not None
         manager = metadata.kv_cache_manager
         write_indices = manager.prepare_sparse_write_indices(state, layer_idx)
         descriptor = state.layers[layer_idx]
@@ -486,13 +487,15 @@ class DSATrtllmAttention(TrtllmAttention):
         data_slot = state.out_slots[layer_idx][descriptor.data_buffer_index]
         num_tokens = metadata.num_tokens
         num_seqs = metadata.num_seqs
+        history_lengths = state.history_lengths
+        assert history_lengths is not None
         sparse_token_write_rows(
             write_indices[:, data_slot, :],
             state.batch_rows,
             metadata.req_idx_per_token[:num_tokens],
             state.active_request_count,
             metadata.kv_lens_cuda[:num_seqs],
-            state.history_lengths,
+            history_lengths,
             metadata.sparse_latent_block_offsets[0, :, 0, :],
             metadata.sparse_latent_write_slots[:num_tokens],
             unit_tokens=descriptor.unit_tokens,

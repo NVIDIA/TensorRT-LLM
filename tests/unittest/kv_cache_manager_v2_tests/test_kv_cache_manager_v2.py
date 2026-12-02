@@ -1095,6 +1095,19 @@ class TestSparseTierFlexibility(unittest.TestCase):
             manager.shutdown()
 
 
+def _shared_memory_per_block_optin() -> int:
+    """Bytes of shared memory one block may opt in to on the current device."""
+    import cuda.bindings.runtime as cudart
+
+    err, device = cudart.cudaGetDevice()
+    assert int(err) == 0, err
+    err, value = cudart.cudaDeviceGetAttribute(
+        cudart.cudaDeviceAttr.cudaDevAttrMaxSharedMemoryPerBlockOptin, device
+    )
+    assert int(err) == 0, err
+    return value
+
+
 class TestSparseCacheReservation(unittest.TestCase):
     """GPU pages a request reserves to back its sparse history cache."""
 
@@ -1186,6 +1199,8 @@ class TestSparseCacheReservation(unittest.TestCase):
         # GLM-5.2 MTP3: four selections of 2048 token units beside 13 in flight, in the
         # widest cache the probe can name. The resolve holds a 32768-word probe index,
         # 16256 entries and 16-bit miss positions, which fit one block on SM100.
+        if _shared_memory_per_block_optin() < 227 << 10:
+            self.skipTest("sized for the 227 KiB of shared memory a block gets on SM90 and SM100")
         manager = self._manager(
             16256,
             num_selected_blocks=2048,
@@ -1234,6 +1249,8 @@ class TestSparseCacheReservation(unittest.TestCase):
         # GLM-5.2 MTP4: five selections of 2048 token units beside 11 in flight. On SM100 the
         # widest cache the probe can name overflows the resolve's shared memory, and the
         # query reports where the manager's own check gives way, in whole 128-unit cells.
+        if _shared_memory_per_block_optin() < 227 << 10:
+            self.skipTest("sized for the 227 KiB of shared memory a block gets on SM90 and SM100")
         width, in_flight = 5 * 2048, 11
         entries = sparse_resolve_max_cache_entries(width, in_flight)
         self.assertGreaterEqual(entries, width + in_flight)
@@ -1253,6 +1270,17 @@ class TestSparseCacheReservation(unittest.TestCase):
         # Sixteen selections need probe positions past the 16 bits a miss is recorded in,
         # so no cache fits beside them.
         self.assertEqual(sparse_resolve_max_cache_entries(16 * 2048, 1), 0)
+
+    def test_a_row_too_wide_to_index_fits_no_cache(self) -> None:
+        """Rows past the 16-bit miss positions are refused before any arithmetic overflows."""
+        for width, in_flight in (
+            (1 << 15, 1),
+            ((1 << 29) + 1, 0),
+            (1 << 30, 0),
+            (2**31 - 1, 2**31 - 1),
+        ):
+            with self.subTest(width=width, in_flight=in_flight):
+                self.assertEqual(sparse_resolve_max_cache_entries(width, in_flight), 0)
 
     def test_batch_accepts_resolve_shared_memory_that_fits(self) -> None:
         # Three token-sized units round up to a full 128-unit cell.
@@ -2259,6 +2287,14 @@ class TestSparseChunkResolve(unittest.TestCase):
         self.assertEqual(result.out_slot, [0, 1])
         self.assertEqual(result.valid_chunks[:2], [0b0011, 0b0100])
 
+    def test_a_resident_unit_two_positions_read_is_listed_once(self):
+        """Without masks both positions read the whole unit, so one copy serves them."""
+        result = self._resolve([10] + self._free(7), [10, 10], None, valid=[0b0001] + [0] * 7)
+        self.assertEqual(result.out_slot, [0, 0])
+        self.assertEqual(result.miss_total, [1])
+        self.assertEqual(result.copied_slices, 3)
+        self.assertEqual(result.valid_chunks[0], self.FULL)
+
     def test_a_complete_resident_unit_hits(self):
         resident = [10] + self._free(7)
         result = self._resolve(resident, [10], [0b0101], valid=[0b0111] + [0] * 7)
@@ -2971,14 +3007,18 @@ class TestSparseFetch(unittest.TestCase):
             )
             write_shape = (2, len(roles), in_flight_units)
             write = torch.full(write_shape, 12345, dtype=torch.int32, device="cuda")
+            # The fill runs on torch's stream, which the Batch's stream does not follow.
+            torch.cuda.synchronize()
             batch.prepare_sparse_write_indices(buffers, write, handle)
             torch.cuda.synchronize()
             held = write[0].tolist()
-            self.assertNotIn(
-                BAD_PAGE_INDEX,
-                [cell for cells in held for cell in cells],
-                f"a unit in flight was given no cell: {held}",
-            )
+            for cells in held:
+                # Cells of their own, and written, so the checks below cannot pass on the fill.
+                self.assertNotIn(BAD_PAGE_INDEX, cells, f"a unit in flight has no cell: {held}")
+                self.assertNotIn(12345, cells, f"a unit in flight was not reported: {held}")
+                self.assertEqual(
+                    len(set(cells)), in_flight_units, f"units in flight share a cell: {held}"
+                )
 
             for selection in (units[: self.SELECTED], units[self.SELECTED :]):
                 # The list of units to copy is reset by publish, so a selection that misses
@@ -2990,6 +3030,7 @@ class TestSparseFetch(unittest.TestCase):
                 )
                 out = self._out(torch, 2, len(roles))
                 again = torch.full(write_shape, 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.fetch_sparse_pages(buffers, selected, out, handle)
                 batch.prepare_sparse_write_indices(buffers, again, handle)
                 torch.cuda.synchronize()
@@ -4361,7 +4402,7 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
                 )
 
                 cell_of: dict[int, int] = {}
-                positions = copies = 0
+                positions = missed = copies = 0
                 for first in (0, 2):
                     # Query q names units first .. first + SELECTED - 1, starting q places in.
                     row = [
@@ -4412,11 +4453,19 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
                         )
 
                     positions += width
+                    # Every position naming a unit the cache did not hold is a miss, though the
+                    # unit is copied once.
+                    missed += sum(unit not in kept for unit in row)
                     copies += len(set(resolved) - kept)
                     cell_of = resolved
                     self.assertEqual(
                         batch.peek_hit_miss_counter(),
-                        (positions - copies, copies),
+                        (positions - missed, missed),
+                        "hits and misses count positions",
+                    )
+                    self.assertEqual(
+                        batch.peek_copied_slices(),
+                        copies,
                         "each distinct missing unit is copied once",
                     )
 
@@ -4505,7 +4554,8 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
             check=False,
         )
         output = result.stdout + result.stderr
-        self.assertIn(_FETCH_STOPPED, result.stdout, output)
+        # A RuntimeError the host raises carries no CUDA error; only a stopped device does.
+        self.assertRegex(result.stdout, rf"(?s){_FETCH_STOPPED}: .*CUDA", output)
         self.assertNotIn(_FETCH_RETURNED, result.stdout, output)
 
 
@@ -4540,16 +4590,15 @@ def _fetch_a_row_that_does_not_fit() -> None:
             [list(range(width)), [-1] * width], dtype=torch.int32, device="cuda"
         )
         out = torch.full((2, len(buffers), width), 12345, dtype=torch.int32, device="cuda")
+        batch.wait_published()
+        batch.publish()
         try:
-            batch.wait_published()
-            batch.publish()
             batch.fetch_sparse_pages(buffers, selected, out, handle)
             torch.cuda.synchronize()
-            cells = out[0, 0].tolist()
         except RuntimeError as error:
             print(f"{_FETCH_STOPPED}: {error}", flush=True)
         else:
-            print(f"{_FETCH_RETURNED}: {cells}", flush=True)
+            print(f"{_FETCH_RETURNED}: {out[0, 0].tolist()}", flush=True)
         os._exit(0)
 
 
@@ -5085,9 +5134,13 @@ class TestSparseDataPath(unittest.TestCase):
                 def mark(index: int, data: bytes) -> None:
                     self._write_cell(ctypes, cudart, arena + index * self.BUF, data)
 
-                yield torch, batch, handle, patterns, cell, mark
-                batch.flush_sparse_units([num_units * self.TPB])
-                batch.remove_kv_cache(cache)
+                try:
+                    yield torch, batch, handle, patterns, cell, mark
+                finally:
+                    # A seated member cannot be closed, and it leaves only once its history
+                    # is recorded as written back; repeating the current one copies nothing.
+                    batch.flush_sparse_units([cache.history_length])
+                    batch.remove_kv_cache(cache)
         finally:
             if cache is not None:
                 cache.close()
@@ -5497,6 +5550,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                     unit_tokens=unit_tokens, sparse_max_in_flight_tokens=self.IN_FLIGHT_TOKENS
                 )
                 cache = None
+                batch = None
                 try:
                     lg = manager.get_layer_group_id(0)
                     pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
@@ -5580,6 +5634,11 @@ class TestSparseWriteIndices(unittest.TestCase):
                         batch.remove_kv_cache(cache)
                 finally:
                     if cache is not None:
+                        if batch is not None and batch.row_of(cache) is not None:
+                            # Leaving needs the history recorded as written back, and
+                            # repeating the current one copies nothing.
+                            batch.flush_sparse_units([cache.history_length])
+                            batch.remove_kv_cache(cache)
                         cache.close()
                     manager.shutdown()
 
@@ -6469,6 +6528,7 @@ class TestSparseFlush(unittest.TestCase):
             )
         )
         cache = None
+        batch = None
         try:
             lg = manager.get_layer_group_id(0)
             pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
@@ -6556,6 +6616,11 @@ class TestSparseFlush(unittest.TestCase):
                 batch.remove_kv_cache(cache)
         finally:
             if cache is not None:
+                if batch is not None and batch.row_of(cache) is not None:
+                    # Leaving needs the history recorded as written back, and repeating
+                    # the current one copies nothing.
+                    batch.flush_sparse_units([cache.history_length])
+                    batch.remove_kv_cache(cache)
                 cache.close()
             manager.shutdown()
 
@@ -6608,6 +6673,8 @@ class _SparseAdvanceRig:
         """Each row's cells for its in-flight units, from the first unit above its history."""
         rows = self.batch.max_batch_size
         out = self.torch.full((rows, 1, self.width), 12345, dtype=self.torch.int32, device="cuda")
+        # The fill runs on torch's stream, which the Batch's non-blocking stream does not follow.
+        self.torch.cuda.synchronize()
         self.batch.prepare_sparse_write_indices(self.buffers, out, self.handle)
         self.torch.cuda.synchronize()
         return out[:, 0, :].tolist()
@@ -7021,8 +7088,18 @@ class TestSparseHistoryAdvance(unittest.TestCase):
     def test_an_advance_past_capacity_stops_the_process(self):
         """Tokens above a row's capacity were never written, so there is nothing to keep.
 
-        The advance stops the device instead of moving the watermark over them. That leaves
-        the device unusable to the process, so the advance runs in one of its own.
+        The advance stops the device instead of moving the watermark over them.
+        """
+        self._assert_the_advance_stops_its_process("_advance_a_row_past_its_capacity")
+
+    def test_an_advance_naming_a_row_twice_stops_the_process(self):
+        """Two entries for one row would race on its history and leave another member out."""
+        self._assert_the_advance_stops_its_process("_advance_naming_a_row_twice")
+
+    def _assert_the_advance_stops_its_process(self, entry: str) -> None:
+        """Run ``entry`` in a process of its own and require its advance to stop the device.
+
+        A stopped device is unusable to the process that stopped it.
         """
         try:
             import torch  # noqa: F401
@@ -7032,7 +7109,7 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "import runpy, sys; runpy.run_path(sys.argv[1])['_advance_a_row_past_its_capacity']()",
+                f"import runpy, sys; runpy.run_path(sys.argv[1])[{entry!r}]()",
                 os.path.abspath(__file__),
             ],
             env=_env_outside_the_mpi_job(),
@@ -7042,7 +7119,8 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             check=False,
         )
         output = result.stdout + result.stderr
-        self.assertIn(_ADVANCE_STOPPED, result.stdout, output)
+        # A RuntimeError the host raises carries no CUDA error; only a stopped device does.
+        self.assertRegex(result.stdout, rf"(?s){_ADVANCE_STOPPED}: .*CUDA", output)
         self.assertNotIn(_ADVANCE_RETURNED, result.stdout, output)
 
 
@@ -7063,11 +7141,35 @@ def _advance_a_row_past_its_capacity() -> None:
         rig.publish()
         try:
             rig.advance([cls.CAPACITY - cls.HISTORY + 1])
-            histories = rig.histories()
         except RuntimeError as error:
             print(f"{_ADVANCE_STOPPED}: {error}", flush=True)
         else:
-            print(f"{_ADVANCE_RETURNED}: {histories}", flush=True)
+            print(f"{_ADVANCE_RETURNED}: {rig.histories()}", flush=True)
+        os._exit(0)
+
+
+def _advance_naming_a_row_twice() -> None:
+    """Advance two members through a map that names the first row twice, and say what happened.
+
+    The entry point of a process of its own, like ``_advance_a_row_past_its_capacity``.
+    """
+    init_cuda_once()
+    cls = TestSparseHistoryAdvance
+    with cls._rig(rows=2) as rig:
+        rig.seat(cls.HISTORY, cls.CAPACITY)
+        rig.seat(cls.HISTORY, cls.CAPACITY)
+        rig.publish()
+        rows = rig.torch.zeros(2, dtype=rig.torch.int32, device="cuda")
+        counts = rig.torch.ones(2, dtype=rig.torch.int32, device="cuda")
+        # The inputs are filled on torch's stream, which the Batch's stream does not follow.
+        rig.torch.cuda.synchronize()
+        try:
+            rig.batch.advance_sparse_history(counts, rows)
+            rig.torch.cuda.synchronize()
+        except RuntimeError as error:
+            print(f"{_ADVANCE_STOPPED}: {error}", flush=True)
+        else:
+            print(f"{_ADVANCE_RETURNED}: {rig.histories()}", flush=True)
         os._exit(0)
 
 

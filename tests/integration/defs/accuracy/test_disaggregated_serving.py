@@ -1206,11 +1206,11 @@ def _test_sparse_offload_long_context(
                         if row["verify_steps"] is None
                     ]
                     assert not missing, f"{mode}: no speculative decoding stats for {missing}"
+                    # Rejected drafts leave written rows that the next step rewrites, so
+                    # the requests compared below must both reject and accept drafts.
                     kinds = set().union(*(
                         _acceptance_kinds(row["verify_steps"][1], max_draft_len)
-                        for row in normal + repeated + stress
-                        if row["verify_steps"] is not None))
-                    # Rejected drafts leave written rows that the next step rewrites.
+                        for row in normal + repeated))
                     assert "all" in kinds and kinds & {"none", "some"}, (
                         f"{mode}: decode steps must both reject and accept drafts, got {kinds}"
                     )

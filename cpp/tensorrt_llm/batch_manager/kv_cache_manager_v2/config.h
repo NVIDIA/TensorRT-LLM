@@ -378,7 +378,8 @@ struct SparseCacheConfig
     //! rounds capacity up instead, which validate() allows only for a single token in flight.
     [[nodiscard]] int maxInFlightUnits(int maxInFlightTokens) const
     {
-        return (maxInFlightTokens + unitTokens - 1) / unitTokens;
+        // Rounded up after dividing, so a bound near INT_MAX cannot overflow.
+        return maxInFlightTokens / unitTokens + static_cast<int>(maxInFlightTokens % unitTokens != 0);
     }
 
     //! `maxInFlightTokens` is KVCacheManagerConfig::sparseMaxInFlightTokens.

@@ -1388,7 +1388,9 @@ class Batch:
         """Cumulative ``(hits, misses)`` in selection units, since build or the last reset.
 
         A hit is a selected unit the GPU cache already held; a miss is one the fetch had to
-        copy from its host page. Padded selection entries and in-flight units are neither,
+        copy from its host page. Both count selection entries, so a unit several entries
+        name, as the query tokens of one request may, is a hit or a miss for each of them
+        though it is copied once. Padded selection entries and in-flight units are neither,
         so they appear in neither figure -- which is why the pair comes from the resolve
         rather than from a count the caller could keep itself.
 
@@ -1544,6 +1546,7 @@ class Batch:
 
         With ``batch_rows``, advances are in forward order. The device int32 map names every
         published member exactly once, excluding padding. Both arrays have the same length.
+        A row the map names twice stops the device.
 
         From this call on the device holds the row's history and the member's own count
         follows it:
@@ -1759,9 +1762,11 @@ class Batch:
         therefore not expressible against this cache.
 
         **Decode only.** ``selected`` carries one row per batch row, so a request
-        contributes a single selection per call. Sparse attention kernels index their
-        selection by *query token*, which coincides with the request only while a request
-        contributes one token -- that is, during generation.
+        contributes one row per call. The query tokens it feeds a decode step -- the
+        sampled token and any draft tokens -- pack their selections into that row,
+        ``topk`` positions each, rather than taking rows of their own. Sparse attention
+        kernels index their selection by *query token*, and read query ``q`` of a request
+        at positions ``[q * topk, (q + 1) * topk)`` of its row in ``selected`` and ``out``.
 
         The restriction is not just the row count. The resolve makes the selected units
         resident in the request's cache, which holds ``max_cached_units``; residency is a
@@ -1968,7 +1973,9 @@ class KVCacheManager:
 
         What :attr:`KVCacheManagerConfig.sparse_max_in_flight_tokens` can span: both
         watermarks round down to units, so it is that many tokens divided by the layer's
-        ``unit_tokens``, rounded up. It is the last extent of
+        ``unit_tokens``, rounded up. A layer with ``include_partial_units`` rounds capacity
+        up instead and is accepted only with one token in flight, which spans one unit.
+        It is the last extent of
         :meth:`Batch.prepare_sparse_write_indices`' output. Zero when the layer has no
         sparse fetch path.
         """

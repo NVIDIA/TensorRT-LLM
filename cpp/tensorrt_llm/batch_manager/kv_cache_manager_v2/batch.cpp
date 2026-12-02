@@ -848,14 +848,6 @@ void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t cons
     {
         return;
     }
-    for (BatchRow row{0}; row < mRows.size(); ++row)
-    {
-        if (mRows[row] != nullptr && !mHistoryOnDevice[row])
-        {
-            mHistoryOnDevice[row] = 1;
-            ++mHistoryOnDeviceRows;
-        }
-    }
 
     // On the Batch's stream throughout, with no upload: the ranges are written where the
     // scans read them, behind whatever a previous write-back still has to read of them.
@@ -871,6 +863,17 @@ void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t cons
     args.numLifeCycles = static_cast<int32_t>(mManager->numLifeCycles().value());
     args.flushRanges = mFlushRanges;
     launchSparseHistoryAdvance(args, cudaStream());
+    // Only now, with the advance queued: a launch refused above leaves every row's history
+    // with the host. A write-back that fails below keeps the mark, since the device has taken
+    // the advance by then.
+    for (BatchRow row{0}; row < mRows.size(); ++row)
+    {
+        if (mRows[row] != nullptr && !mHistoryOnDevice[row])
+        {
+            mHistoryOnDevice[row] = 1;
+            ++mHistoryOnDeviceRows;
+        }
+    }
 
     // Launched whether or not any row crossed a unit, which only the device knows: a row
     // whose range is empty leaves the scan at its first check.

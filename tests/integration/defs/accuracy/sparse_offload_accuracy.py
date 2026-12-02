@@ -160,7 +160,7 @@ def assert_concurrent_decode(
         for i in batched
     )
     assert batched_tokens >= min_batched_tokens, (
-        f"Only {batched_tokens:.0f} tokens decoded in batched steps"
+        f"Only {batched_tokens} tokens decoded in batched steps; need {min_batched_tokens}"
     )
     if require_retirement:
         assert 1 in active_counts[batched[-1] + 1 :], (

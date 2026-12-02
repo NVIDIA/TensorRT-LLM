@@ -1890,14 +1890,19 @@ def test_sparse_request_whose_resume_fails_reserves_nothing(
     speculative_offload_case: SimpleNamespace,
 ) -> None:
     case = speculative_offload_case
-    manager, request = case.manager, case.requests[20]
+    manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    # Suspended with a step the host had not read: the resume is what fails.
+    cache.is_active = False
     case.settlement.suspended[20] = (102, 2)
+    before = (cache.capacity, cache.history_length, list(cache.calls))
     with (
-        patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=False),
+        patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=False) as resume,
         patch.object(KVCacheManagerV2, "try_allocate_generation") as grow,
     ):
         assert not manager.try_allocate_generation(request)
+    resume.assert_called_once_with(20, cache, None)
     grow.assert_not_called()
+    assert (cache.capacity, cache.history_length, cache.calls) == before
     assert case.settlement.suspended == {20: (102, 2)}
 
 
@@ -2256,7 +2261,7 @@ def test_sparse_offload_initializes_for_mtp_verify_tokens() -> None:
         caches = {
             layer.sparse_cache.max_cached_units
             for layer in config.layers
-            if getattr(layer, "sparse_cache", None) is not None
+            if isinstance(layer, AttentionLayerConfig) and layer.sparse_cache is not None
         }
         # The default factor doubles per verify token: four selections of eight units
         # beside the units in flight, in whole cells of 32 units.
@@ -2293,6 +2298,7 @@ def _mtp_offload_manager(
     )
 
 
+@skip_pre_blackwell
 @pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
 def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
     disable_overlap_scheduler: bool,
@@ -2340,6 +2346,7 @@ def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
         manager.shutdown()
 
 
+@skip_pre_blackwell
 @pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
 @pytest.mark.parametrize("prompt_len", [120, 124, 127])
 def test_mtp_offload_admission_reserves_every_page_the_last_step_reaches(
@@ -2375,6 +2382,8 @@ def test_mtp_offload_admission_reserves_every_page_the_last_step_reaches(
         assert manager.try_allocate_generation(request)
         if not disable_overlap_scheduler:
             assert manager.try_allocate_generation(request)
+        # Every allocation grew the cache: its capacity leads the prompt by the whole bound.
+        assert cache.capacity == prompt_len + manager.impl.init_config.sparse_max_in_flight_tokens
         assert cache.capacity <= reserved_tokens
     finally:
         if admitted:
@@ -2382,6 +2391,7 @@ def test_mtp_offload_admission_reserves_every_page_the_last_step_reaches(
         manager.shutdown()
 
 
+@skip_pre_blackwell
 @pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
 def test_mtp_offload_attention_dp_dummy_keeps_its_reserved_step(
     disable_overlap_scheduler: bool,

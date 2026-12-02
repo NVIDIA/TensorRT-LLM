@@ -429,7 +429,17 @@ class _SparseSettlement:
     expected_history: dict[int, int] = field(default_factory=dict)
 
 
-class SparseOffloadCacheMixin:
+# The type checker sees the KVCacheManagerV2 this mixin is always combined with. At
+# runtime the mixin stays a plain class, so it can precede KVCacheManagerV2 in the MRO.
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        KVCacheManagerV2 as _SparseOffloadManagerBase,
+    )
+else:
+    _SparseOffloadManagerBase = object
+
+
+class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
     """KV cache manager side of sparse KV cache offload, model-agnostic.
 
     Mix in before ``KVCacheManagerV2``. Call ``_init_sparse_offload`` before the
@@ -503,7 +513,8 @@ class SparseOffloadCacheMixin:
                 config.sparse_max_in_flight_tokens, layer.sparse_cache.unit_tokens
             )
             for layer in config.layers
-            if getattr(layer, "sparse_cache", None) is not None
+            if isinstance(layer, AttentionLayerConfig)
+            and layer.sparse_cache is not None
             and any(buffer.is_sparse for buffer in layer.buffers)
         }
         if len(units) > 1:
@@ -520,6 +531,7 @@ class SparseOffloadCacheMixin:
         its default, so the selections of every query of a step always fit together.
         """
         offload = self._sparse_kv_offload
+        assert offload is not None
         return resolve_sparse_cache_factor(
             offload.gpu_cache_factor,
             explicit="gpu_cache_factor" in offload.model_fields_set,

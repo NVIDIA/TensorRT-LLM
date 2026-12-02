@@ -171,8 +171,17 @@ TEST(KvCacheManagerV2ConfigTest, OversizedSparseCacheFailsManagerConfigValidatio
 TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityValidationHandlesLargeInputs)
 {
     constexpr int kTokensPerBlock = 128;
-    SparseCacheConfig const cache{
-        .numSelectedBlocks = 2, .maxCachedUnits = std::numeric_limits<int>::max(), .unitTokens = 1};
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    SparseCacheConfig const wide{.numSelectedBlocks = 2, .maxCachedUnits = kIntMax, .unitTokens = 1};
+    EXPECT_THROW(wide.validate(kTokensPerBlock, kMaxInFlightTokens), std::runtime_error);
+    // Two selected units beside the one a token in flight spans: an exact fit.
+    SparseCacheConfig cache{.numSelectedBlocks = 2, .maxCachedUnits = 3, .unitTokens = 4};
+    EXPECT_NO_THROW(cache.validate(kTokensPerBlock, kMaxInFlightTokens));
+    // A bound near INT_MAX spans more units than any cache holds, without overflowing.
+    EXPECT_EQ(cache.maxInFlightUnits(kIntMax), kIntMax / 4 + 1);
+    EXPECT_THROW(cache.validate(kTokensPerBlock, kIntMax), std::runtime_error);
+    // As does a selection of INT_MAX units beside the one in flight.
+    cache.numSelectedBlocks = kIntMax;
     EXPECT_THROW(cache.validate(kTokensPerBlock, kMaxInFlightTokens), std::runtime_error);
 }
 

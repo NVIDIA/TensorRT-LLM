@@ -3350,7 +3350,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "a row that keeps none or holds no member. Order the Batch's stream after whatever produces it. "
             "With batch_rows, advances are in forward order. batch_rows is a device int32 vector naming every "
             "published member exactly once, excluding padding. Both vectors have the same length. "
-            "An advance that is negative or passes the row's published capacity stops the device.\n\n"
+            "An advance that is negative or passes the row's published capacity stops the device, as does "
+            "a row batch_rows names twice.\n\n"
             "From this call on the device holds the row's history and the member's own count follows it. "
             "publish() leaves the row's history alone, so every member must have been published before the "
             "call. The member's resize() may then raise its history with no flush_sparse_units() for it, "
@@ -3482,7 +3483,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "unit_masks is int32[batch, topk], the chunks (for M3, the KV heads) that read each selected "
             "unit, one bit per chunk; None reads every chunk. A resident cell lacking a chunk named here is "
             "filled for that chunk alone, and a miss copies only the chunks named, so every reader of a "
-            "unit must be named or its attention reads a cell the cache never filled.")
+            "unit must be named or its attention reads a cell the cache never filled. A row carrying masks "
+            "names each unit at most once: a missed unit is copied once, through the chunks of the position "
+            "that took the miss, so a second position naming it stops the device. Only an unmasked row may "
+            "repeat a unit.")
         .def(
             "resolve_sparse_selection",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
@@ -3515,7 +3519,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "buffers names any one member layer -- the residency and the miss list belong to the "
             "selection, not to the layer that happened to name it.\n\n"
             "The miss list it leaves behind is read by every fetch_resolved_pages that follows, "
-            "and is overwritten by the next resolve of the same selection.")
+            "and is overwritten by the next resolve of the same selection.\n\n"
+            "unit_masks is as fetch_sparse_pages describes it, and a row carrying masks names each unit "
+            "at most once.")
         .def(
             "fetch_resolved_pages",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
@@ -3651,8 +3657,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Cumulative (hits, misses) in selection units since the Batch was built or the "
             "counters were reset.\n\n"
             "A hit is a selected unit the GPU cache already held; a miss is one the fetch copied "
-            "from its host page. Padded selection entries and in-flight units are neither, so they "
-            "are in neither figure.\n\n"
+            "from its host page. Both count selection entries, so a unit several entries name, as the "
+            "query tokens of one request may, is a hit or a miss for each of them though it is copied "
+            "once. Padded selection entries and in-flight units are neither, so they are in neither "
+            "figure.\n\n"
             "Reads on a temporary stream and syncs only that, so the pair may be a few launches "
             "stale -- which does not move a ratio. Synchronise the device first for an exact one.")
         .def(
@@ -3662,9 +3670,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 nb::gil_scoped_release rel;
                 return self.peekHitMissCounter().slices;
             },
-            "Cumulative chunk copies the fetches asked for since the counters were reset: per missed unit, "
+            "Cumulative chunk copies the fetches asked for since the counters were reset: per unit copied, "
             "one for each chunk (KV head) it needed. Equals the miss count for a layout with one chunk per "
-            "unit. Read the way peek_hit_miss_counter is.")
+            "unit when no unit is named twice. Read the way peek_hit_miss_counter is.")
         .def("reset_hit_miss_counter", &kv::Batch::resetHitMissCounter,
             "Zero the cumulative pair, on the Batch's stream.")
         .def(
@@ -4151,8 +4159,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             { return self.sparseCacheMaxInFlightUnits(self.getLayerGroupId(layerId)); },
             nb::arg("layer_id"),
             "Units of this layer a request can have in flight: what sparse_max_in_flight_tokens can "
-            "span, since both watermarks round down to units. Zero when the layer has no sparse "
-            "fetch path. It is the last extent of prepare_sparse_write_indices' output.")
+            "span, since both watermarks round down to units. A layer with include_partial_units "
+            "rounds capacity up instead and is accepted only with sparse_max_in_flight_tokens=1, "
+            "which spans one unit. Zero when the layer has no sparse fetch path. It is the last "
+            "extent of prepare_sparse_write_indices' output.")
         .def(
             "get_sparse_cache_units_per_page",
             [](kv::KvCacheManager const& self, kv::LayerId layerId)

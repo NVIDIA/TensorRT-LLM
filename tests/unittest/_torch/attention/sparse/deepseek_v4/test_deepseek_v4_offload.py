@@ -172,8 +172,9 @@ def test_sparse_metadata_uses_native_capacity_and_configured_width():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("queries_per_request", [1, 3])
 @pytest.mark.parametrize("max_in_flight_units", [1, 3])
-def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows(max_in_flight_units):
+def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows(max_in_flight_units, queries_per_request):
     """The sparse MLA FMHA can read one KV tile past the last row its indices name."""
     allocated = {}
 
@@ -193,11 +194,13 @@ def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows(max_in_flight_units):
         topk=8,
         max_in_flight_units=max_in_flight_units,
         nvfp4_head_dim=512,
+        queries_per_request=queries_per_request,
     )
-    rows = 4 * 8
+    # One row of top-k per query token a request feeds a step.
+    rows = 4 * queries_per_request * 8
     flat = allocated["nvfp4_scratch"]
     assert flat.shape == (rows + NVFP4_SCRATCH_TAIL_ROWS, 512)
-    assert state.nvfp4_scratch.shape == (4, 8, 512)
+    assert state.nvfp4_scratch.shape == (4 * queries_per_request, 8, 512)
     assert state.nvfp4_scratch.data_ptr() == flat.data_ptr()
     assert (flat[:rows].view(torch.uint8) == 0x7F).all()
     assert (flat[rows:].view(torch.uint8) == 0).all()
@@ -208,6 +211,7 @@ def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows(max_in_flight_units):
         max_in_flight_units=max_in_flight_units,
         buffer_counts={2},
         nvfp4_head_dim=512,
+        queries_per_request=queries_per_request,
     ) == sum(tensor.numel() * tensor.element_size() for tensor in allocated.values())
 
 

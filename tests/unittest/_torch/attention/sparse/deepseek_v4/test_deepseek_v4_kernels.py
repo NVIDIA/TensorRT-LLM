@@ -203,6 +203,7 @@ def test_sparse_index_preparation_reads_each_verify_tokens_segment_and_unit():
         mask_invalid_pages=True,
         queries_per_request=queries,
     )
+    assert isinstance(out, torch.Tensor)
     assert out.cpu().tolist() == [
         [8, 9, -1, 11, 104, 50, 100, -1],
         [8, 9, -1, 11, 51, 201, 204, -1],

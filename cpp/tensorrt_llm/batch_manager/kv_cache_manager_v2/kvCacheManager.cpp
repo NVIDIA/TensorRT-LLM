@@ -356,8 +356,10 @@ int KvCacheManager::sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noe
         return 0;
     }
     // Capacity leads history by at most sparseMaxInFlightTokens, and both round down to
-    // units, so this is the most units that gap can span. That is the whole of the
-    // headroom: everything else the reservation holds is available to the selection.
+    // units, so this is the most units that gap can span. A cache with partial units rounds
+    // capacity up instead, and its config allows only one token in flight, which spans one
+    // unit. That is the whole of the headroom: everything else the reservation holds is
+    // available to the selection.
     int const unitTokens = mConfig.tokensPerBlock / unitsPerPage;
     return divUp(mConfig.sparseMaxInFlightTokens, unitTokens);
 }

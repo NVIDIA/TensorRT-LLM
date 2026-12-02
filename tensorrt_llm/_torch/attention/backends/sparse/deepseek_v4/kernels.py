@@ -385,7 +385,11 @@ def deepseek_v4_local_to_global_indices(
             not has_compressed
             or active_request_count is None
             or compressed_local_indices is None
-            or any(tensor is None for tensor in sparse_tensors)
+            or compressed_fetched_indices is None
+            or compressed_write_indices is None
+            or compressed_history_lengths is None
+            or compressed_lengths is None
+            or compressed_batch_rows is None
         ):
             raise ValueError(
                 "Sparse indices require a compressed layer, the original top-k selection, "

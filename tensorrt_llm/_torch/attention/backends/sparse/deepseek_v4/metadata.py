@@ -15,6 +15,7 @@ from tensorrt_llm._utils import prefer_pinned
 
 from ..dsa.metadata import DSAtrtllmAttentionMetadata
 from ..offload import (
+    SparseOffloadCacheMixin,
     SparseOffloadState,
     allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
@@ -383,6 +384,7 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         if not self.sparse_metadata_params.enable_kv_cache_offload:
             return
         manager = self.kv_cache_manager
+        assert isinstance(manager, SparseOffloadCacheMixin)
         if self.enable_ragged_verification:
             raise NotImplementedError(
                 "DeepSeek-V4 KV cache offload does not support ragged speculative verification"

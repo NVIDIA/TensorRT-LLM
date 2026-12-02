@@ -48,6 +48,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..offload import (
+    SparseOffloadCacheMixin,
     SparseOffloadState,
     allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
@@ -298,6 +299,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_state = None
         if not getattr(manager, "_enable_kv_cache_offload", False):
             return
+        assert isinstance(manager, SparseOffloadCacheMixin)
         if self._msa_params is None:
             raise ValueError("MiniMax-M3 offload requires sparse metadata geometry")
         _, local_kv_heads = self._msa_params.sharded_head_counts(self.mapping)

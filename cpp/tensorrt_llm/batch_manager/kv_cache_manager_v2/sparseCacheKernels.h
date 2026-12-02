@@ -95,8 +95,10 @@ struct SparseWorkList
 //! Fetch statistics, as the device counter and as its host copy.
 //!
 //! The two figures the resolve produces, not the two a reader wants: `hits()` is their
-//! difference and is never stored. `misses` counts selected units that were not resident
-//! and had to be copied from host. Partial-prefix restores are excluded from both figures.
+//! difference and is never stored. Both count selection entries: `misses` counts the ones
+//! whose unit was not resident with every chunk they read, so a unit several entries name
+//! is missed by each of them though it is copied once. Partial-prefix restores are excluded
+//! from both figures.
 //!
 //! `unsigned long long` rather than `uint64_t` because the device side accumulates with
 //! `atomicAdd`, which has no overload for `unsigned long` on LP64.
@@ -109,8 +111,9 @@ struct SparseHitMiss
     unsigned long long resolved;
     //! Of those, the ones the cache did not hold.
     unsigned long long misses;
-    //! Chunk copies the misses asked for: per miss, one for each chunk it needed. With one chunk
-    //! per unit this equals `misses`; with several it measures what a head-wise fetch saved.
+    //! Chunk copies the misses asked for: per unit copied, one for each chunk it needed. With one
+    //! chunk per unit and no unit named twice this equals `misses`; with several chunks it
+    //! measures what a head-wise fetch saved.
     unsigned long long slices;
 
     //! Clamped, because a host copy races a running fetch and the two are separate atomics:
@@ -570,7 +573,8 @@ struct SparseHistoryAdvanceArgs
     SparseLeaseIndex const* leases;
     int32_t numRows;
 
-    //! Optional [numInputs] forward-position to Batch-row map. Without it the input is in row order.
+    //! Optional [numInputs] forward-position to Batch-row map; a row it names twice stops the
+    //! device. Without it the input is in row order.
     int32_t const* batchRows;
     int32_t numInputs;
 

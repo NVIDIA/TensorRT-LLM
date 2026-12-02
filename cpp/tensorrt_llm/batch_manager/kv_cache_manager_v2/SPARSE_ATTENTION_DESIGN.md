@@ -929,6 +929,11 @@ already classifies them. The miss half counts selected-history misses; partial-p
 write preparation and are never counted. The two are produced together and agree by construction on
 what they count; hits are their difference and are never stored.
 
+Both count entries, not units. The query tokens of one request lay their selections back to
+back and often name the same unit; such a unit is copied once but is a hit or a miss for every
+entry naming it. Counting the copy instead would turn every entry after the first that names a
+cold unit into a hit.
+
 **Each row adds its own contribution, rather than anything reading a total afterwards.**
 This is the part that is easy to get wrong. The step's counters — `work.total` and anything
 beside it — are cleared at `publish()`, not before every fetch, which is what lets one

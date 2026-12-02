@@ -80,6 +80,9 @@ _VALIDITY_BYTES = 1
 # Arrays of a step work list: the row, unit ordinal, arena slot and chunk mask of each
 # entry. A restore list is never given masks but has its mask array carved all the same.
 _WORK_LIST_ARRAYS = 4
+# A row's write-back range in a life cycle: from and to unit, from and to token
+# (kFlushRangeFields in sparseCacheKernels.h).
+_FLUSH_RANGE_FIELDS = 4
 # A Batch row holds two watermarks, history length and capacity.
 _BATCH_WATERMARKS_PER_ROW = 2
 # Pinned host memory is mapped in whole pages of this many bytes.
@@ -501,9 +504,11 @@ class SparseBatchShape:
 
         Per life cycle and row: one entry per position of the selection row, a miss count
         and the units in flight. Then the two compacted work lists, which carry a row, an
-        ordinal, a slot and a chunk mask per entry plus one total per list: one list for
-        the fetch, sized for every row missing its whole selection row, and one per layer
-        for the write-back, sized by the step's token budget.
+        ordinal, a slot and a chunk mask per entry: one list for the fetch, sized for every
+        row missing its whole selection row, and one per layer for the write-back, sized by
+        the step's token budget. Each layer keeps a total for both lists. Then every life
+        cycle's write-back range per row and its unit size, which the history advance
+        writes.
         """
         rows = self.max_batch_size
         total = 0
@@ -515,9 +520,11 @@ class SparseBatchShape:
             strict=True,
         ):
             total += rows * (width + 1 + in_flight_units)
-            total += _WORK_LIST_ARRAYS * rows * width + 1
+            total += _WORK_LIST_ARRAYS * rows * width + num_layers
             total += num_layers * (_WORK_LIST_ARRAYS * flush_capacity + 1)
             total += rows * num_layers
+        if self.selection_widths:
+            total += self.num_life_cycles * (_FLUSH_RANGE_FIELDS * rows + 1)
         return _INDEX_BYTES * (total + _WORK_LIST_ARRAYS * rows * self.partial_unit_groups)
 
 
@@ -553,13 +560,18 @@ def sparse_batch_shape(
         raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
     fetch_groups = list(_fetch_path_life_cycles(layers, tokens_per_block))
 
-    def unit_tokens(grouped_layers: Sequence[LayerConfig]) -> int:
-        return grouped_layers[0].sparse_cache.unit_tokens or tokens_per_block
+    def sparse_cache(grouped_layers: Sequence[AttentionLayerConfig]) -> SparseCacheConfig:
+        cache = grouped_layers[0].sparse_cache
+        assert cache is not None
+        return cache
 
-    def in_flight_units(grouped_layers: Sequence[LayerConfig]) -> int:
+    def unit_tokens(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
+        return sparse_cache(grouped_layers).unit_tokens or tokens_per_block
+
+    def in_flight_units(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
         return sparse_max_in_flight_units(max_in_flight_tokens, unit_tokens(grouped_layers))
 
-    def flush_capacity(grouped_layers: Sequence[LayerConfig]) -> int:
+    def flush_capacity(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
         if max_total_input_tokens is None:
             return max_batch_size * in_flight_units(grouped_layers)
         return max_total_input_tokens // unit_tokens(grouped_layers) + max_batch_size
@@ -580,7 +592,7 @@ def sparse_batch_shape(
         max_batch_size=max_batch_size,
         max_blocks_per_seq=max_blocks_per_seq,
         selection_widths=tuple(
-            queries_per_request * grouped_layers[0].sparse_cache.num_selected_blocks
+            queries_per_request * sparse_cache(grouped_layers).num_selected_blocks
             for grouped_layers in fetch_groups
         ),
         layer_counts=tuple(len(grouped_layers) for grouped_layers in fetch_groups),
@@ -592,7 +604,7 @@ def sparse_batch_shape(
             index_table_entries(grouped_layers) for grouped_layers in fetch_groups
         ),
         partial_unit_groups=sum(
-            group[0].sparse_cache.include_partial_units for group in fetch_groups
+            sparse_cache(group).include_partial_units for group in fetch_groups
         ),
     )
 

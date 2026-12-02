@@ -435,6 +435,7 @@ public:
     //!
     //! With `batchRows`, advances are in forward order. The device map names every
     //! published member exactly once and excludes padding. Both arrays have the same length.
+    //! The host checks the length, and a row the map names twice stops the device.
     //!
     //! From this call on the device holds the row's history and the host's count follows it:
     //! - publish() leaves the row's history alone, so a member is published before it is
@@ -526,7 +527,9 @@ public:
     //! `unitMask`, when given, is [maxBatchSize][selectionWidth]: the chunks of each selected
     //! unit that will be read -- for a head-major page, the KV heads that selected it. A
     //! resident cell missing any of them is filled for just those; nothing else is copied.
-    //! Null reads every chunk, which is what a layout with one chunk per unit does.
+    //! Null reads every chunk, which is what a layout with one chunk per unit does. A row
+    //! carrying masks names each unit at most once: a second position naming a unit that
+    //! misses stops the device, since the copy brings only the first position's chunks.
     void fetchSparsePages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         int32_t* out, std::optional<CUstream> stream = std::nullopt, int32_t const* unitMask = nullptr);
 

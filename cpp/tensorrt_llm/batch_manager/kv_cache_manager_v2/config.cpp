@@ -124,7 +124,9 @@ void SparseCacheConfig::validate(int tokensPerBlock, int maxInFlightTokens) cons
     // disjoint: selection is below the watermark, in flight is at or above it. A cache any
     // smaller leaves a step without a cell for a unit it selects or writes.
     int const inFlightUnits = maxInFlightUnits(maxInFlightTokens);
-    TLLM_CHECK_WITH_INFO(maxCachedUnits >= numSelectedBlocks + inFlightUnits,
+    // In 64 bits, so a selection near INT_MAX fails the check instead of wrapping past it.
+    auto const required = static_cast<int64_t>(numSelectedBlocks) + inFlightUnits;
+    TLLM_CHECK_WITH_INFO(maxCachedUnits >= required,
         "SparseCacheConfig: maxCachedUnits=%d must hold numSelectedBlocks=%d beside the %d units that "
         "sparse_max_in_flight_tokens=%d can leave in flight",
         maxCachedUnits, numSelectedBlocks, inFlightUnits, maxInFlightTokens);
