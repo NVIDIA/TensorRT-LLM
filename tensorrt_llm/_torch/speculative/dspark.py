@@ -752,6 +752,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._vocab_sharded_sampler: Optional["VocabShardedSampler"] = None
         # Fused target tokens cached by ``fused_target_head`` and consumed by ``_fused_accept``.
         self._fused_target_tokens: Optional[torch.Tensor] = None
+        # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
+        self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
@@ -834,16 +836,59 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     "DSpark verify head: "
                     + (f"groups of {group_size}" if self._vocab_sharded_sampler else "replicated")
                 )
+            self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
             return
         if not (
             lm_head.tp_mode == TensorParallelMode.COLUMN
             and lm_head.gather_output
             and lm_head.tp_size > 1
         ):
+            self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
             return
         self._vocab_sharded_sampler = VocabShardedSampler.create(
             lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
         )
+        self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
+
+    def _supports_replicated_bf16_head(self, lm_head: nn.Module) -> bool:
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from ..modules.embedding import LMHead
+
+        if (
+            not IS_CUTLASS_DSL_AVAILABLE
+            or not isinstance(lm_head, LMHead)
+            or lm_head.has_any_quant
+            or lm_head.bias is not None
+            or lm_head.lora is not None
+            or lm_head.output_dtype not in (None, torch.bfloat16)
+            or lm_head.tp_mode == TensorParallelMode.ROW
+            or (lm_head.tp_mode == TensorParallelMode.COLUMN and lm_head.tp_size > 1)
+            or (self.mapping is not None and not self.mapping.is_last_pp_rank())
+        ):
+            return False
+        weight = lm_head.weight
+        return (
+            weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+            and weight.shape[0] >= lm_head.num_embeddings
+            and weight.shape[1] % 8 == 0
+            and torch.cuda.get_device_capability(weight.device) in ((10, 0), (10, 3))
+        )
+
+    def _can_capture_fused_target_gumbel(self, lm_head: nn.Module) -> bool:
+        return (
+            self._vocab_sharded_sampler is None
+            and not self.spec_config.use_rejection_sampling
+            and not self.spec_config.enable_penalty
+            and self._supports_replicated_bf16_head(lm_head)
+        )
+
+    @property
+    def samples_fused_target_temperature(self) -> bool:
+        """Whether replicated temperature-only decode graphs should capture the fused Gumbel head."""
+        return self._supports_fused_target_gumbel
 
     @property
     def group_verify(self) -> Optional["GroupShardedVerify"]:
@@ -888,43 +933,29 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
     def takes_fused_target_head(self, lm_head: nn.Module, attn_metadata, spec_metadata) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
         CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
-        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-        from ..modules.embedding import LMHead
-
         self._fused_target_tokens = None
-        if (
-            not IS_CUTLASS_DSL_AVAILABLE
-            or not isinstance(lm_head, LMHead)
-            or lm_head.has_any_quant
-            or lm_head.bias is not None
-            or lm_head.lora is not None
-            or lm_head.output_dtype not in (None, torch.bfloat16)
-            or lm_head.tp_mode == TensorParallelMode.ROW
-            or (lm_head.tp_mode == TensorParallelMode.COLUMN and lm_head.tp_size > 1)
-            or (self.mapping is not None and not self.mapping.is_last_pp_rank())
-        ):
+        if not self._supports_replicated_bf16_head(lm_head):
             return False
         weight = lm_head.weight
-        if (
-            not weight.is_cuda
-            or weight.dtype != torch.bfloat16
-            or not weight.is_contiguous()
-            or weight.data_ptr() % 16 != 0
-            or weight.shape[0] < lm_head.num_embeddings
-            or weight.shape[1] % 8 != 0
-            or torch.cuda.get_device_capability(weight.device) not in ((10, 0), (10, 3))
-        ):
-            return False
         rows = spec_metadata.gather_ids.shape[0]
         if rows <= 0 or not _fused_accept_applies(self, attn_metadata, spec_metadata, rows):
             return False
         is_greedy = bool(spec_metadata.is_all_greedy_sample)
+        in_graph = bool(
+            getattr(spec_metadata, "is_cuda_graph", False)
+            or torch.cuda.is_current_stream_capturing()
+        )
+        # In CUDA-graph mode, only select Gumbel-Max when the graph key separates temperature-only
+        # from advanced sampling so seeded/filtered batches can never replay a Gumbel-only graph.
+        # In eager mode, any qualifying unseeded temperature-only batch may take the fused head.
+        temp_only_flag = bool(
+            spec_metadata.is_all_temperature_only
+            or getattr(spec_metadata, "temperature_only", False)
+            or (not in_graph and getattr(spec_metadata, "local_all_temperature_only", False))
+        )
         is_temp_only = (
             not is_greedy
-            and bool(
-                spec_metadata.is_all_temperature_only
-                or getattr(spec_metadata, "temperature_only", False)
-            )
+            and temp_only_flag
             and not getattr(spec_metadata, "watermark_ready", False)
             and getattr(spec_metadata, "temperatures", None) is not None
             and getattr(spec_metadata, "seeds", None) is not None

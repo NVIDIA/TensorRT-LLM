@@ -67,6 +67,10 @@ from .utils import (TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents,
                     griddepcontrol_wait, is_power_of_2)
 
 
+def _identity_epilogue_op(x):
+    return x
+
+
 @dsl_user_op
 def _indexer_q_pack_fp4x4(value0: cutlass.Float32,
                           value1: cutlass.Float32,
@@ -615,7 +619,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         alpha: cute.Tensor,  # Single-element tensor containing alpha value
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
-        epilogue_op: cutlass.Constexpr = lambda x: x,
+        epilogue_op: cutlass.Constexpr = _identity_epilogue_op,
         packed_tensor: Optional[cute.Tensor] = None,
         indexer_scale_tensor: Optional[cute.Tensor] = None,
         position_ids_tensor: Optional[cute.Tensor] = None,
@@ -674,6 +678,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             raise ValueError("Q FP8-only output requires the E4M3 output")
         if cutlass.const_expr(self.argmax_out and q_fp8_tensor is not None):
             raise ValueError("argmax_out cannot combine with q_fp8_tensor")
+        if cutlass.const_expr(self.argmax_out
+                              and epilogue_op is not _identity_epilogue_op):
+            raise ValueError("argmax_out does not support custom epilogue_op")
         if cutlass.const_expr(self.argmax_out != (argmax_tensor is not None)):
             raise ValueError("argmax_out requires argmax_tensor and vice versa")
         if cutlass.const_expr(

@@ -157,12 +157,17 @@ def test_capture_mean_matches_torch_mean():
 @pytest.mark.parametrize("temperature_only", [False, True], ids=["greedy", "gumbel_temp"])
 def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
     """Replicated BF16 DSv4DSparkWorker skips logits materialization in _verify_logits + _fused_accept."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("Fused Blackwell persistent GEMM argmax/Gumbel requires CuTe DSL")
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("Fused Blackwell persistent GEMM argmax/Gumbel requires SM100/SM103")
     from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
     from tensorrt_llm._torch.modules.embedding import LMHead
     from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
-    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpeculativeDecodingMode
     from tensorrt_llm.mapping import Mapping
 
     num_gens, K, vocab, hidden = 4, 5, 4096, 1024
@@ -270,3 +275,80 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
         torch.cuda.synchronize()
         assert torch.equal(g_accepted, accepted)
         assert torch.equal(g_num, num_accepted)
+
+        # Verify production SpecMetadata reachability on replicated head + prepare slot advancement.
+        if temperature_only:
+            worker.prepare_vocab_sharded_sampling(lm_head)
+            assert worker.samples_fused_target_temperature is True
+            prod_meta = SpecMetadata(
+                max_num_requests=num_gens,
+                max_draft_len=K,
+                max_total_draft_tokens=K,
+                spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+            )
+            prod_meta.runtime_draft_len = K
+            prod_meta.gather_ids = torch.arange(rows, device=device)
+            prod_meta.draft_tokens = draft.reshape(-1)
+            prod_meta.is_cuda_graph = False
+            temp_reqs = [
+                SimpleNamespace(
+                    sampling_config=SimpleNamespace(
+                        temperature=0.8, top_k=0, top_p=1.0, min_p=0.0, seed=None
+                    ),
+                    state=LlmRequestState.GENERATION_IN_PROGRESS,
+                    py_seq_slot=s,
+                    py_request_id=100 + s,
+                    py_spec_sampling_params=None,
+                )
+                for s in range(num_gens)
+            ]
+            prod_meta.populate_sampling_params_for_one_model(temp_reqs)
+            assert worker.takes_fused_target_head(lm_head, attn, prod_meta) is True
+            topk_reqs = [
+                SimpleNamespace(
+                    sampling_config=SimpleNamespace(
+                        temperature=0.8, top_k=2, top_p=1.0, min_p=0.0, seed=None
+                    ),
+                    state=LlmRequestState.GENERATION_IN_PROGRESS,
+                    py_seq_slot=s,
+                    py_request_id=200 + s,
+                    py_spec_sampling_params=None,
+                )
+                for s in range(num_gens)
+            ]
+            prod_meta.populate_sampling_params_for_one_model(topk_reqs)
+            assert worker.takes_fused_target_head(lm_head, attn, prod_meta) is False
+        else:
+            # Verify cached target tokens with prepare=(position_ids, rows) advance slots identically.
+            worker._win = 16
+            worker._scratch_slot = num_gens
+            worker._position_cap = None
+            worker._batch_to_slot = torch.arange(num_gens, dtype=torch.long, device=device)
+            position_ids = torch.arange(rows, dtype=torch.int32, device=device)
+            attn_prep = SimpleNamespace(num_seqs=num_gens, num_contexts=0, num_ctx_tokens=0)
+
+            def run_with_prepare(use_fused: bool):
+                worker._ctx_len = torch.full((num_gens + 1,), 10, dtype=torch.long, device=device)
+                worker._valid_len = torch.full((num_gens + 1,), 4, dtype=torch.long, device=device)
+                worker._position_initialized = torch.ones(
+                    (num_gens + 1,), dtype=torch.bool, device=device
+                )
+                if use_fused:
+                    lg, _ = SpecDecOneEngineForCausalLM._verify_logits(
+                        model, orig_hidden, attn_prep, spec
+                    )
+                    assert lg.shape == (rows, 0)
+                else:
+                    worker._fused_target_tokens = None
+                    lg = lm_head(orig_hidden)
+                res = worker._fused_accept(
+                    lg, attn_prep, spec, vocab_sharded=False, prepare=(position_ids, rows)
+                )
+                return res[0], res[1], res[2], worker._ctx_len[:num_gens].clone()
+
+            got_acc, got_num, got_bonus, got_ctx = run_with_prepare(True)
+            want_acc, want_num, want_bonus, want_ctx = run_with_prepare(False)
+            assert torch.equal(got_acc, want_acc)
+            assert torch.equal(got_num, want_num)
+            assert torch.equal(got_bonus, want_bonus)
+            assert torch.equal(got_ctx, want_ctx)

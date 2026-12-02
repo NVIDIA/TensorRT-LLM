@@ -114,8 +114,45 @@ def _ptx(
     )
 
 
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    a_end = a_start + (a.storage_offset() * 0 + a.numel()) * a.element_size()
+    b_end = b_start + (b.storage_offset() * 0 + b.numel()) * b.element_size()
+    if not a.is_contiguous():
+        a_end = (
+            a_start
+            + (sum((s - 1) * st for s, st in zip(a.shape, a.stride())) + 1) * a.element_size()
+        )
+    if not b.is_contiguous():
+        b_end = (
+            b_start
+            + (sum((s - 1) * st for s, st in zip(b.shape, b.stride())) + 1) * b.element_size()
+        )
+    return a_start < b_end and b_start < a_end
+
+
+def _validate_keys_buf(keys: torch.Tensor, rows: int, device: torch.device) -> None:
+    if (
+        keys.dim() != 1
+        or keys.dtype != torch.int64
+        or not keys.is_contiguous()
+        or keys.device != device
+        or keys.numel() < rows
+    ):
+        raise ValueError(
+            f"keys must be 1D contiguous int64 on {device} with at least {rows} elements, "
+            f"got {keys.dtype} {tuple(keys.shape)} on {keys.device}"
+        )
+
+
 def _validate_tokens_out(
-    tokens: Optional[torch.Tensor], shape: tuple[int, ...], device: torch.device
+    tokens: Optional[torch.Tensor],
+    shape: tuple[int, ...],
+    device: torch.device,
+    keys: Optional[torch.Tensor] = None,
 ) -> None:
     if tokens is None:
         return
@@ -129,6 +166,18 @@ def _validate_tokens_out(
             f"tokens must be contiguous int64 on {device} with shape {shape}, "
             f"got {tokens.dtype} {tuple(tokens.shape)} on {tokens.device}"
         )
+    if keys is not None and _tensors_overlap(tokens, keys):
+        raise ValueError("tokens output buffer must not overlap the keys workspace")
+
+
+def _prepare_tokens_out(
+    tokens: Optional[torch.Tensor], rows: int, device: torch.device, keys: torch.Tensor
+) -> torch.Tensor:
+    _validate_tokens_out(tokens, (rows,), device, keys=keys)
+    if tokens is not None:
+        return tokens
+    with torch.cuda.device(device):
+        return torch.empty((rows,), dtype=torch.int64, device=device)
 
 
 def argmax_tokens_from_keys(
@@ -145,9 +194,9 @@ def argmax_tokens_from_keys(
     Returns:
         ``[M]`` ``torch.int64`` tensor of winning global column indices.
     """
-    if keys.dtype != torch.int64:
-        raise ValueError(f"Expected int64 keys tensor, got {keys.dtype}")
-    _validate_tokens_out(tokens, tuple(keys.shape), keys.device)
+    if keys.dim() != 1 or keys.dtype != torch.int64:
+        raise ValueError(f"Expected 1D int64 keys tensor, got {keys.dtype} {tuple(keys.shape)}")
+    _validate_tokens_out(tokens, tuple(keys.shape), keys.device, keys=keys)
     if keys.is_cuda:
         with torch.cuda.device(keys.device):
             if tokens is None:
@@ -632,16 +681,17 @@ def _u32_to_uniform01(r: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Float3
 def _gumbel_weight(
     val: cutlass.Float32,
     inv_temp_log2: cutlass.Float32,
-    neg_m_b: cutlass.Float32,
+    m_b: cutlass.Float32,
     *,
     loc=None,
     ip=None,
 ) -> cutlass.Float32:
-    """Branchless ``2**(val * inv_temp_log2 + neg_m_b)`` with exact ``T=+inf`` and ``-inf`` handling.
+    """Branchless ``2**(round(val * inv_temp_log2) - m_b)`` with exact ``T=+inf`` and ``-inf`` handling.
 
-    At ``inv_temp_log2 == 0.0`` (``T = +inf``, ``neg_m_b == 0.0``), IEEE-754 ``fma(finite, 0, 0)``
-    evaluates to ``0.0`` (weight ``1.0``) while the single ``-inf`` predicate overrides masked lanes
-    to ``-inf`` (weight ``0.0``), avoiding any branches inside the unrolled loop.
+    Separately rounding ``mul.rn.f32`` before subtracting ``m_b = round(max_z * inv_temp_log2)``
+    guarantees ``d <= 0.0`` for every finite lane (no FMA rounding overflow on huge equal logits).
+    At ``inv_temp_log2 == 0.0`` (``T = +inf``, ``m_b == 0.0``), finite logits get ``0.0`` (weight
+    ``1.0``) while masked ``-inf`` lanes are overridden to ``-inf`` (weight ``0.0``).
     """
     return cutlass.Float32(
         _ptx(
@@ -649,10 +699,11 @@ def _gumbel_weight(
             [
                 cutlass.Float32(val).ir_value(loc=loc, ip=ip),
                 cutlass.Float32(inv_temp_log2).ir_value(loc=loc, ip=ip),
-                cutlass.Float32(neg_m_b).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(m_b).ir_value(loc=loc, ip=ip),
             ],
             "{ .reg .pred pninf; .reg .f32 d; "
-            "fma.rn.f32 d, $1, $2, $3; "
+            "mul.rn.f32 d, $1, $2; "
+            "sub.rn.f32 d, d, $3; "
             "setp.eq.f32 pninf, $1, 0fFF800000; "
             "selp.f32 d, 0fFF800000, d, pninf; "
             "ex2.approx.f32 $0, d; }",
@@ -802,12 +853,11 @@ def argmax_fold_gumbel_row(
             if not (m_b + cutlass.Float32(blk_log2) + g_b < cur_f32):
                 weights = cute.make_rmem_tensor((width,), cutlass.Float32)
                 z_sum = cutlass.Float32(0.0)
-                neg_m_b = -m_b
                 for i in cutlass.range_constexpr(half):
                     lo_v = _bf16x2_unpack_lo_f32(pairs[i])
                     hi_v = _bf16x2_unpack_hi_f32(pairs[i])
-                    w_lo = _gumbel_weight(lo_v, inv_temp_log2, neg_m_b)
-                    w_hi = _gumbel_weight(hi_v, inv_temp_log2, neg_m_b)
+                    w_lo = _gumbel_weight(lo_v, inv_temp_log2, m_b)
+                    w_hi = _gumbel_weight(hi_v, inv_temp_log2, m_b)
                     weights[2 * i] = w_lo
                     weights[2 * i + 1] = w_hi
                     z_sum = z_sum + w_lo + w_hi
@@ -878,8 +928,9 @@ def argmax_add_base_fold_fast_row(
 # ------------------------------------------------------------------------------
 
 _COMPILED_HEADS: dict = {}
-_KEY_SCRATCH: dict[int, torch.Tensor] = {}
-_RETIRED_KEY_SCRATCH: list[torch.Tensor] = []
+# Per-(device_index, stream_ptr) eager key workspaces so concurrent streams never alias.
+_KEY_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
+_MAX_STREAM_SCRATCH_ENTRIES = 32
 
 
 def _pad(x: int, align: int) -> int:
@@ -897,19 +948,22 @@ def _gmem_ptr(tensor: torch.Tensor, dtype, align: int) -> cute.Pointer:
 
 
 def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
-    idx = _device_index(device)
-    keys = _KEY_SCRATCH.get(idx)
-    if keys is None or keys.numel() < rows:
-        with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Warm up fused argmax head before CUDA graph capture")
-            prev = 0
-            if keys is not None:
-                prev = keys.numel()
-                _RETIRED_KEY_SCRATCH.append(keys)
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            # Allocate from this CUDA graph's private memory pool so concurrently replayed
+            # graphs never share mutable reduction key storage.
+            return torch.zeros((rows,), dtype=torch.int64, device=device)
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        cache_key = (_device_index(device), stream_ptr)
+        keys = _KEY_SCRATCH.get(cache_key)
+        if keys is None or keys.numel() < rows:
+            prev = keys.numel() if keys is not None else 0
             cap = max(rows, prev * 2, 4096)
-            keys = _KEY_SCRATCH[idx] = torch.zeros((cap,), dtype=torch.int64, device=device)
-    return keys
+            keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+            _KEY_SCRATCH[cache_key] = keys
+            while len(_KEY_SCRATCH) > _MAX_STREAM_SCRATCH_ENTRIES:
+                _KEY_SCRATCH.pop(next(iter(_KEY_SCRATCH)))
+        return keys
 
 
 def _supports_blackwell_cuda(device: torch.device) -> bool:
@@ -1062,14 +1116,10 @@ def is_bf16_argmax_ready(
     add_base: bool = False,
     external_keys: bool = False,
 ) -> bool:
-    """Return True when the compiled BF16 kernel and scratch buffer are ready for graph capture."""
+    """Return True when the compiled BF16 kernel is cached and ready for CUDA graph capture."""
+    del external_keys
     mode = "gumbel" if gumbel else ("base" if add_base else "argmax")
-    if _bf16_cache_key(mode, rows, n, device) not in _COMPILED_HEADS:
-        return False
-    if external_keys:
-        return True
-    keys = _KEY_SCRATCH.get(_device_index(device))
-    return keys is not None and keys.numel() >= rows
+    return _bf16_cache_key(mode, rows, n, device) in _COMPILED_HEADS
 
 
 def is_mxfp8_argmax_ready(
@@ -1081,14 +1131,10 @@ def is_mxfp8_argmax_ready(
     add_base: bool = False,
     external_keys: bool = False,
 ) -> bool:
-    """Return True when the compiled MXFP8 kernel and scratch buffer are ready for graph capture."""
+    """Return True when the compiled MXFP8 kernel is cached and ready for CUDA graph capture."""
+    del external_keys
     mode = "gumbel" if gumbel else ("base" if add_base else "argmax")
-    if _mxfp8_cache_key(mode, rows, n, device) not in _COMPILED_HEADS:
-        return False
-    if external_keys:
-        return True
-    keys = _KEY_SCRATCH.get(_device_index(device))
-    return keys is not None and keys.numel() >= rows
+    return _mxfp8_cache_key(mode, rows, n, device) in _COMPILED_HEADS
 
 
 def _compile_bf16_head(mode: str, rows: int, n: int, device: torch.device, dims, ptrs):
@@ -1186,17 +1232,12 @@ def bf16_head_argmax_keys(
     x = _ensure_bf16_aligned(x)
     rows, k = x.shape
     n = weight.shape[0] if valid_n is None else int(valid_n)
-    if (
-        not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset)
-        or keys.dtype != torch.int64
-        or not keys.is_contiguous()
-        or keys.device != x.device
-        or keys.numel() < rows
-    ):
+    if not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset):
         raise ValueError(
             f"Unsupported BF16 head argmax operands: x={tuple(x.shape)} {x.dtype}, "
             f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
         )
+    _validate_keys_buf(keys, rows, x.device)
     dims = (cutlass.Int32(rows), cutlass.Int32(n), cutlass.Int32(k), cutlass.Int32(vocab_offset))
     ptrs = (
         _gmem_ptr(x, cutlass.BFloat16, 16),
@@ -1221,10 +1262,11 @@ def bf16_head_argmax(
 ) -> torch.Tensor:
     """Compute exact ``int64`` greedy tokens of ``bf16(x @ weight[:valid_n].T)`` with zero logits."""
     rows = x.shape[0]
-    _validate_tokens_out(tokens, (rows,), x.device)
     key_buf = _key_scratch(rows, x.device) if keys is None else keys
+    _validate_keys_buf(key_buf, rows, x.device)
+    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf)
     bf16_head_argmax_keys(x, weight, key_buf, valid_n=valid_n, vocab_offset=vocab_offset)
-    return argmax_tokens_from_keys(key_buf[:rows], tokens)
+    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def bf16_head_gumbel_keys(
@@ -1249,23 +1291,17 @@ def bf16_head_gumbel_keys(
         or temperatures.dtype != torch.float32
         or seeds.dtype != torch.int64
         or offsets.dtype != torch.int64
-        or keys.dtype != torch.int64
-        or not (
-            temperatures.is_contiguous()
-            and seeds.is_contiguous()
-            and offsets.is_contiguous()
-            and keys.is_contiguous()
-        )
+        or not (temperatures.is_contiguous() and seeds.is_contiguous() and offsets.is_contiguous())
         or temperatures.device != x.device
         or seeds.device != x.device
         or offsets.device != x.device
-        or keys.device != x.device
-        or min(temperatures.numel(), seeds.numel(), offsets.numel(), keys.numel()) < rows
+        or min(temperatures.numel(), seeds.numel(), offsets.numel()) < rows
     ):
         raise ValueError(
             f"Unsupported BF16 head Gumbel operands: x={tuple(x.shape)} {x.dtype}, "
             f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
         )
+    _validate_keys_buf(keys, rows, x.device)
     dims = (cutlass.Int32(rows), cutlass.Int32(n), cutlass.Int32(k), cutlass.Int32(vocab_offset))
     ptrs = (
         _gmem_ptr(x, cutlass.BFloat16, 16),
@@ -1296,8 +1332,9 @@ def bf16_head_gumbel(
 ) -> torch.Tensor:
     """Sample exact ``int64`` tokens from ``softmax(bf16(x @ weight[:valid_n].T) / T)``."""
     rows = x.shape[0]
-    _validate_tokens_out(tokens, (rows,), x.device)
     key_buf = _key_scratch(rows, x.device) if keys is None else keys
+    _validate_keys_buf(key_buf, rows, x.device)
+    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf)
     bf16_head_gumbel_keys(
         x,
         weight,
@@ -1308,7 +1345,7 @@ def bf16_head_gumbel(
         valid_n=valid_n,
         vocab_offset=vocab_offset,
     )
-    return argmax_tokens_from_keys(key_buf[:rows], tokens)
+    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def bf16_head_argmax_add_base(
@@ -1327,8 +1364,8 @@ def bf16_head_argmax_add_base(
     x = _ensure_bf16_aligned(x)
     rows, k = x.shape
     n = weight.shape[0] if valid_n is None else int(valid_n)
-    _validate_tokens_out(tokens, (rows,), x.device)
     key_buf = _key_scratch(rows, x.device) if keys is None else keys
+    _validate_keys_buf(key_buf, rows, x.device)
     if (
         not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset)
         or base.dim() != 2
@@ -1337,15 +1374,12 @@ def bf16_head_argmax_add_base(
         or base.shape[0] != rows
         or base.shape[1] < n
         or base.stride(1) != 1
-        or key_buf.dtype != torch.int64
-        or not key_buf.is_contiguous()
-        or key_buf.device != x.device
-        or key_buf.numel() < rows
     ):
         raise ValueError(
             f"Unsupported BF16 head add-base operands: x={tuple(x.shape)}, "
             f"weight={tuple(weight.shape)}, base={tuple(base.shape)} {base.dtype}, valid_n={n}"
         )
+    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf)
     dims = (
         cutlass.Int32(rows),
         cutlass.Int32(n),
@@ -1363,7 +1397,7 @@ def bf16_head_argmax_add_base(
         compiled = _compile_bf16_head("base", rows, n, x.device, dims, ptrs)
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         compiled(*dims, *ptrs, stream)
-    return argmax_tokens_from_keys(key_buf[:rows], tokens)
+    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def _validate_mxfp8_scales(
@@ -1404,17 +1438,12 @@ def mxfp8_head_argmax_keys(
 
     rows, k = act.shape
     n = weight.shape[0] if valid_n is None else int(valid_n)
-    if (
-        not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset)
-        or keys.dtype != torch.int64
-        or not keys.is_contiguous()
-        or keys.device != act.device
-        or keys.numel() < rows
-    ):
+    if not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset):
         raise ValueError(
             f"Unsupported MXFP8 head argmax operands: act={tuple(act.shape)} {act.dtype}, "
             f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
         )
+    _validate_keys_buf(keys, rows, act.device)
     sf_m, sf_n, sf_k = _validate_mxfp8_scales(
         rows, weight.shape[0], k, act_scale, weight_scale, act.device
     )
@@ -1446,12 +1475,13 @@ def mxfp8_head_argmax(
 ) -> torch.Tensor:
     """Compute exact ``int64`` greedy tokens of an MXFP8 LM head with zero logits writeback."""
     rows = act.shape[0]
-    _validate_tokens_out(tokens, (rows,), act.device)
     key_buf = _key_scratch(rows, act.device) if keys is None else keys
+    _validate_keys_buf(key_buf, rows, act.device)
+    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf)
     mxfp8_head_argmax_keys(
         act, act_scale, weight, weight_scale, key_buf, valid_n=valid_n, vocab_offset=vocab_offset
     )
-    return argmax_tokens_from_keys(key_buf[:rows], tokens)
+    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def mxfp8_head_gumbel_keys(
@@ -1477,23 +1507,17 @@ def mxfp8_head_gumbel_keys(
         or temperatures.dtype != torch.float32
         or seeds.dtype != torch.int64
         or offsets.dtype != torch.int64
-        or keys.dtype != torch.int64
-        or not (
-            temperatures.is_contiguous()
-            and seeds.is_contiguous()
-            and offsets.is_contiguous()
-            and keys.is_contiguous()
-        )
+        or not (temperatures.is_contiguous() and seeds.is_contiguous() and offsets.is_contiguous())
         or temperatures.device != act.device
         or seeds.device != act.device
         or offsets.device != act.device
-        or keys.device != act.device
-        or min(temperatures.numel(), seeds.numel(), offsets.numel(), keys.numel()) < rows
+        or min(temperatures.numel(), seeds.numel(), offsets.numel()) < rows
     ):
         raise ValueError(
             f"Unsupported MXFP8 head Gumbel operands: act={tuple(act.shape)} {act.dtype}, "
             f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
         )
+    _validate_keys_buf(keys, rows, act.device)
     sf_m, sf_n, sf_k = _validate_mxfp8_scales(
         rows, weight.shape[0], k, act_scale, weight_scale, act.device
     )
@@ -1531,8 +1555,9 @@ def mxfp8_head_gumbel(
 ) -> torch.Tensor:
     """Sample exact ``int64`` tokens from an MXFP8 LM head via Block-32/64 Gumbel-Max."""
     rows = act.shape[0]
-    _validate_tokens_out(tokens, (rows,), act.device)
     key_buf = _key_scratch(rows, act.device) if keys is None else keys
+    _validate_keys_buf(key_buf, rows, act.device)
+    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf)
     mxfp8_head_gumbel_keys(
         act,
         act_scale,
@@ -1545,7 +1570,7 @@ def mxfp8_head_gumbel(
         valid_n=valid_n,
         vocab_offset=vocab_offset,
     )
-    return argmax_tokens_from_keys(key_buf[:rows], tokens)
+    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def mxfp8_head_argmax_add_base(
@@ -1565,8 +1590,8 @@ def mxfp8_head_argmax_add_base(
 
     rows, k = act.shape
     n = weight.shape[0] if valid_n is None else int(valid_n)
-    _validate_tokens_out(tokens, (rows,), act.device)
     key_buf = _key_scratch(rows, act.device) if keys is None else keys
+    _validate_keys_buf(key_buf, rows, act.device)
     if (
         not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset)
         or base.dim() != 2
@@ -1575,10 +1600,6 @@ def mxfp8_head_argmax_add_base(
         or base.shape[0] != rows
         or base.shape[1] < n
         or base.stride(1) != 1
-        or key_buf.dtype != torch.int64
-        or not key_buf.is_contiguous()
-        or key_buf.device != act.device
-        or key_buf.numel() < rows
     ):
         raise ValueError(
             f"Unsupported MXFP8 head add-base operands: act={tuple(act.shape)}, "
@@ -1587,6 +1608,7 @@ def mxfp8_head_argmax_add_base(
     sf_m, sf_n, sf_k = _validate_mxfp8_scales(
         rows, weight.shape[0], k, act_scale, weight_scale, act.device
     )
+    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf)
     dims = (
         rows,
         n,
@@ -1609,4 +1631,4 @@ def mxfp8_head_argmax_add_base(
         compiled, _, alpha_cute = _compile_mxfp8_head("base", rows, n, act.device, dims, ptrs)
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         compiled(*dims, *ptrs, alpha_cute, stream)
-    return argmax_tokens_from_keys(key_buf[:rows], tokens)
+    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)

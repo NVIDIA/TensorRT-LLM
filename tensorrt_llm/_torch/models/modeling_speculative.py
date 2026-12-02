@@ -2245,9 +2245,10 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         plain logits processor keeps the gathered logits (the worker checks
         the processor per step), so it captures no variant it would not use.
         Configuration only: identical on every TP rank."""
-        return (self.spec_worker is not None
-                and self.spec_worker.samples_sharded_temperature
-                and type(self.logits_processor) is LogitsProcessor)
+        return self.spec_worker is not None and (
+            (self.spec_worker.samples_sharded_temperature
+             and type(self.logits_processor) is LogitsProcessor) or getattr(
+                 self.spec_worker, "samples_fused_target_temperature", False))
 
     def setup_aliases(self) -> None:
         if (self.draft_model is not None

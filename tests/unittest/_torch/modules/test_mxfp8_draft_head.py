@@ -260,11 +260,20 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
 
     # CUDA graph capture and replay re-arms the u64 scratch and updates tokens for new inputs.
+    captured_u64_keys = draft_head._gemm_u64_keys
+    initial_cap = captured_u64_keys.numel()
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
         with torch.cuda.graph(graph, stream=stream):
             graph_tokens = draft_head.sample(x)
+    # Trigger geometric key-buffer growth above initial_cap; captured graph addresses must stay valid.
+    x_big = _acts(initial_cap + 1, k=hidden, seed=34)
+    big_tokens = draft_head.sample(x_big)
+    torch.cuda.synchronize()
+    assert draft_head._gemm_u64_keys.numel() >= initial_cap * 2
+    assert big_tokens.shape == (initial_cap + 1,)
+
     x_new = _acts(rows, k=hidden, seed=33)
     x.copy_(x_new)
     graph.replay()
@@ -272,10 +281,11 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     ref_new = _ref_logits(x_new, draft_head.values, draft_head.scales)
     picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
     assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
-    assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
+    assert torch.all(captured_u64_keys[:rows] == 0)
 
-    # Signed key ordering across shards: positive winner on shard 1 must beat negative winner on shard 0.
-    shard_rows, shard_vocab = mod.MAX_ROWS + 4, 2048
+    # Signed key ordering across shards + partial-tile scale padding (2049 % 128 != 0):
+    # positive winner on shard 1 must beat negative winner on shard 0.
+    shard_rows, shard_vocab = mod.MAX_ROWS + 4, 2049
     x_s = torch.zeros((shard_rows, hidden), dtype=torch.bfloat16, device="cuda")
     x_s[:, 0] = 2.0
     h0 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
