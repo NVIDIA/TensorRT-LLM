@@ -24,3 +24,6 @@ set_property(TARGET llama4_min_latency_kernels
 set_property(TARGET llama4_min_latency_kernels
              PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 set_cuda_architectures(llama4_min_latency_kernels 90 100f)
+
+target_link_libraries(llama4_min_latency_kernels
+                      PRIVATE tllm::common_environment)

@@ -14,11 +14,17 @@
 # the License.
 
 add_tllm_kernel_library(
-  tllm_kernel_tensor_operations SOURCES convertReqIndexToGlobal.cu
-  cumsumLastDim.cu lookupKernels.cu rotateRows.cu)
+  tllm_kernel_tensor_operations
+  ON_DEMAND
+  SOURCES
+  convertReqIndexToGlobal.cu
+  cumsumLastDim.cu
+  lookupKernels.cu
+  rotateRows.cu)
 
 add_tllm_kernel_library(
   tllm_kernel_cache_indexing
+  ON_DEMAND
   SOURCES
   deepseekV4BlockTable.cu
   indexerKCacheGather.cu
@@ -28,6 +34,7 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_indexer
+  ON_DEMAND
   SOURCES
   indexerTopK.cu
   minimaxM3Fp8IndexerKernel.cu
@@ -37,6 +44,7 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_normalization
+  ON_DEMAND
   SOURCES
   layernormKernels.cu
   deepseekV4QNormKernel.cu
@@ -46,6 +54,7 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_activation_quantization
+  ON_DEMAND
   SOURCES
   arcquantFP4.cu
   fp8PerTokenQuant/fp8_per_token_quant.cu
@@ -57,6 +66,7 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_dit
+  ON_DEMAND
   SOURCES
   fusedAdaptiveLayerNormKernel.cu
   fusedDiTGateResidNormShiftScaleKernel.cu
@@ -69,11 +79,17 @@ add_tllm_kernel_library(
   tllm::common_environment)
 
 add_tllm_kernel_library(
-  tllm_kernel_ulysses SOURCES ulyssesPermuteScatterKernel.cu
-  ulyssesPostUnscatterKernel.cu LINK_LIBRARIES tllm::common_environment)
+  tllm_kernel_ulysses
+  ON_DEMAND
+  SOURCES
+  ulyssesPermuteScatterKernel.cu
+  ulyssesPostUnscatterKernel.cu
+  LINK_LIBRARIES
+  tllm::common_environment)
 
 add_tllm_kernel_library(
   tllm_kernel_attention_utilities
+  ON_DEMAND
   SOURCES
   blockCausalLayout.cu
   buildRelativeAttentionBiasKernel.cu
@@ -86,6 +102,7 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_communication
+  ON_DEMAND
   SOURCES
   communicationKernels/MiniMaxReduceRMSKernel.cu
   communicationKernels/customLowPrecisionAllReduceKernels.cu
@@ -99,6 +116,7 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_moe_prepare
+  ON_DEMAND
   SOURCES
   moe/communication/megaMoePrepareKernel.cu
   moe/communication/moeAllReduceFusionKernels.cu
@@ -110,11 +128,17 @@ add_tllm_kernel_library(
   tllm::common_environment)
 
 add_tllm_kernel_library(
-  tllm_kernel_moe_custom_routing SOURCES moe/routing/customMoeRoutingKernels.cu
-  noAuxTcKernels.cu LINK_LIBRARIES tllm::common_environment)
+  tllm_kernel_moe_custom_routing
+  ON_DEMAND
+  SOURCES
+  moe/routing/customMoeRoutingKernels.cu
+  noAuxTcKernels.cu
+  LINK_LIBRARIES
+  tllm::common_environment)
 
 add_tllm_kernel_library(
   tllm_kernel_speculative_decoding
+  ON_DEMAND
   SOURCES
   speculativeDecoding/chainSpeculativeSamplingKernels.cu
   speculativeDecoding/dynamicTreeKernels.cu
@@ -122,40 +146,58 @@ add_tllm_kernel_library(
   speculativeDecoding/mtpKernels.cu
   speculativeDecoding/suffixAutomaton/suffixAutomatonKernels.cu)
 
-add_tllm_kernel_library(tllm_kernel_recurrent SOURCES mambaConv1dKernels.cu
-                        lruKernel.cu gdnVerifyKernels.cu)
+add_tllm_kernel_library(
+  tllm_kernel_recurrent
+  ON_DEMAND
+  SOURCES
+  mambaConv1dKernels.cu
+  lruKernel.cu
+  gdnVerifyKernels.cu
+  LINK_LIBRARIES
+  tllm::common_environment)
 
-add_tllm_kernel_library(tllm_kernel_stream SOURCES delayStream.cu
+add_tllm_kernel_library(tllm_kernel_stream ON_DEMAND SOURCES delayStream.cu
                         globalTimerKernel.cu)
 
-add_tllm_kernel_library(tllm_kernel_qserve_gemm SOURCES qserveGemmPerChannel.cu
-                        qserveGemmPerGroup.cu)
+add_tllm_kernel_library(tllm_kernel_qserve_gemm ON_DEMAND SOURCES
+                        qserveGemmPerChannel.cu qserveGemmPerGroup.cu)
 
 add_tllm_kernel_library(
-  tllm_kernel_cuda_core_gemm_nvfp4 SOURCES cudaCoreGemm/cudaCoreGemmNVFP4.cu
-  LINK_LIBRARIES tllm::kernel_cutlass_headers tllm::common_environment)
+  tllm_kernel_cuda_core_gemm_nvfp4
+  ON_DEMAND
+  SOURCES
+  cudaCoreGemm/cudaCoreGemmNVFP4.cu
+  PUBLIC_LINK_LIBRARIES
+  tllm::kernel_cutlass_headers
+  LINK_LIBRARIES
+  tllm::common_environment)
 
 add_tllm_kernel_library(
   tllm_kernel_grouped_gemm
+  ON_DEMAND
   SOURCES
   cuda_graph_grouped_gemm.cu
   PUBLIC_LINK_LIBRARIES
   tllm::kernel_cutlass_headers
   LINK_LIBRARIES
   tllm::kernel_lora
-  ${TORCH_LIBRARIES})
+  torch_cpu
+  c10)
 
 add_tllm_kernel_library(
   tllm_kernel_tiny_gemm
+  ON_DEMAND
   SOURCES
   tinygemm2/tinygemm2_cuda.cu
   LINK_LIBRARIES
-  ${TORCH_LIBRARIES}
-  Python3::Python
+  torch_cpu
+  c10
+  c10_cuda
   CUDA::cuda_driver)
 
 add_tllm_kernel_library(
   tllm_kernel_minimax_m3
+  ON_DEMAND
   SOURCES
   minimaxM3/draftStep.cu
   minimaxM3/mcAllreduceNorm.cu
@@ -176,5 +218,5 @@ add_tllm_kernel_library(
   tllm::common_environment
   CUDA::cuda_driver)
 
-add_tllm_kernel_library(tllm_kernel_lm_head_argmax SOURCES
+add_tllm_kernel_library(tllm_kernel_lm_head_argmax ON_DEMAND SOURCES
                         lmHeadArgmax/lmHeadArgmax.cu)

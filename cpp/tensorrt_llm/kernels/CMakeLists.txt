@@ -61,19 +61,13 @@ if(FAST_BUILD)
 endif()
 
 include(kernelComponents.cmake)
-set(existing_kernel_components ${TLLM_KERNEL_COMPONENT_TARGETS})
 include(residualKernelComponents.cmake)
-set(residual_kernel_components ${TLLM_KERNEL_COMPONENT_TARGETS})
-list(REMOVE_ITEM residual_kernel_components ${existing_kernel_components})
-# Residual families are dependencies of kernels_src. Select their needed archive
-# members at the final link instead of retaining every kernel in every family.
-set(TLLM_KERNEL_COMPONENT_TARGETS ${existing_kernel_components})
 set(TLLM_KERNEL_COMPONENT_TARGETS
     ${TLLM_KERNEL_COMPONENT_TARGETS}
     PARENT_SCOPE)
 
-# Marlin owns its architecture-scoped translation units; kernels_src packages
-# the resulting objects for legacy aggregate consumers.
+# Marlin builds Ada/Hopper and SM12x kernels; unsupported device passes emit
+# empty stubs. kernels_src packages the objects for legacy aggregate consumers.
 add_library(
   marlin_src OBJECT
   marlin/marlin_nvfp4_dispatch_utils.cpp marlin/marlin_nvfp4_gemm.cu
@@ -101,11 +95,10 @@ set_cuda_architectures(minimax_m3_attn_src 100 103)
 
 # MiniMax-M3 sm_107 decode kernels (minimaxM3Sm107Tp{2,4,8}/): written for
 # sm_107 only (PDL griddepcontrol, sm_10x-only PTX), so they are compiled for
-# the sm_10x entries of this build's architectures only (the same targets, e.g.
-# the sm_100f family, that kernels_src compiles its sm_10x code for), not for
-# the older ones. A build without an sm_10x architecture compiles them for
-# sm_107a: their torch ops link against the host launchers, and only the sm_107
-# targets launch them.
+# the sm_10x entries of this build's architectures only, including the sm_100f
+# family, not for the older ones. A build without an sm_10x architecture
+# compiles them for sm_107a: their torch ops link against the host launchers,
+# and only the sm_107 targets launch them.
 file(GLOB MINIMAX_M3_SM107_SRC minimaxM3Sm107/*.cu minimaxM3Sm107Tp2/*.cu
      minimaxM3Sm107Tp4/*.cu minimaxM3Sm107Tp8/*.cu)
 add_library(minimax_m3_sm107_src OBJECT ${MINIMAX_M3_SM107_SRC})
@@ -145,8 +138,8 @@ target_include_directories(
   PUBLIC
     $<TARGET_PROPERTY:${INTERNAL_CUTLASS_KERNELS_TARGET},INTERFACE_INCLUDE_DIRECTORIES>
 )
-target_link_libraries(kernels_src PUBLIC ${residual_kernel_components}
-                                         trtllm_gen_fmha_interface)
+tllm_link_kernel_aggregate(kernels_src)
+# Specialized backend objects also require SM89 in the aggregate device link.
 add_cuda_architectures(kernels_src 89)
 
 include(kernelSourceOwnership.cmake)
@@ -163,10 +156,6 @@ tllm_check_kernel_source_ownership(
   ${kernel_ownership_options}
   TARGETS
   ${kernel_targets}
-  causalConv1d_src
-  groupRmsNormKernels_src
-  dsv3_min_latency_kernels
-  llama4_min_latency_kernels
   DELEGATED_DIRECTORIES
   cutlass_kernels
   contextFusedMultiHeadAttention
