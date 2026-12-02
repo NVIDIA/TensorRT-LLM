@@ -4,16 +4,20 @@
 import gc
 import os
 import re
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import pytest
 import torch
 from _torch.ray_orchestrator.single_gpu.test_llm_update_weights import (
     RefHFModelWithIPCHandles,
     compare_logits,
-    run_generate,
 )
-from transformers import AutoConfig, AutoTokenizer, Qwen3_5MoeForConditionalGeneration
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    PretrainedConfig,
+    Qwen3_5MoeForConditionalGeneration,
+)
 from utils.llm_data import llm_models_root
 from utils.torch_ref import RefHFModel
 from utils.util import skip_pre_blackwell
@@ -36,13 +40,9 @@ from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 # (the parent test module this file imports from).
 pytestmark = pytest.mark.threadleak(enabled=False)
 
-# Tokens generated per prompt before comparing logits against the HF reference. The
-# top-k overlap check does not need long generations, and the HF eager reference
-# pass scales linearly with this value.
-
 
 @pytest.fixture(autouse=True)
-def release_shared_cuda_memory():
+def release_shared_cuda_memory() -> Iterator[None]:
     """Reclaim producer-side CUDA IPC memory between parametrize IDs."""
     yield
     # Break reference cycles so the test-local hf_model actually dies now.
@@ -55,45 +55,42 @@ def release_shared_cuda_memory():
 
 
 class PiecewiseReplayProbeExtension(WorkerExtension):
-    """A ``WorkerExtension`` that counts how often a piecewise CUDA graph is replayed."""
+    """A ``WorkerExtension`` that counts the replays of the piecewise CUDA graphs captured when the
+    probe is installed. Graphs captured later, and the decode CUDA graphs, are not counted."""
 
     engine: Any  # set by the Ray worker that hosts the extension
 
     def install_piecewise_replay_probe(self) -> None:
-        counts: dict[int, int] = {}
+        backend = self.engine.model_engine._torch_compile_backend
+        counts = {
+            id(entry.cuda_graph): 0
+            for runner in backend._piecewise_runners
+            for entry in runner.entries.values()
+            if entry.cuda_graph is not None
+        }
+        assert counts, "no piecewise graph has been captured"
         replay = torch.cuda.CUDAGraph.replay
 
-        def counting_replay(graph, *args, **kwargs):
-            counts[id(graph)] = counts.get(id(graph), 0) + 1
+        def counting_replay(graph: torch.cuda.CUDAGraph, *args: Any, **kwargs: Any) -> None:
+            if id(graph) in counts:
+                counts[id(graph)] += 1
             return replay(graph, *args, **kwargs)
 
         torch.cuda.CUDAGraph.replay = counting_replay
         self._replay_counts = counts
 
     def reset_piecewise_replays(self) -> None:
-        self._replay_counts.clear()
+        for graph in self._replay_counts:
+            self._replay_counts[graph] = 0
 
     def piecewise_replays(self) -> int:
-        """Replays of the piecewise graphs only, not of the decode CUDA graphs."""
-        backend = self.engine.model_engine._torch_compile_backend
-        piecewise = {
-            id(entry.cuda_graph)
-            for runner in backend._piecewise_runners
-            for entry in runner.entries.values()
-            if entry.cuda_graph is not None
-        }
-        return sum(n for graph, n in self._replay_counts.items() if graph in piecewise)
+        return sum(self._replay_counts.values())
 
 
 _PIECEWISE_REPLAY_PROBE_EXTENSION = (
     "_torch.ray_orchestrator.multi_gpu.test_llm_update_weights_multi_gpu."
     "PiecewiseReplayProbeExtension"
 )
-
-
-def _decoder_weight_group(name: str) -> str:
-    """Group the same parameter across repeated decoder layers."""
-    return re.sub(r"^model\.layers\.\d+\.", "", name)
 
 
 def _run_multi_gpu_update_weights(
@@ -103,58 +100,34 @@ def _run_multi_gpu_update_weights(
     device_ids: List[int],
     llm_kwargs: dict,
     sampling_params: SamplingParams,
-    weight_group: Callable[[str], str] = _decoder_weight_group,
-    prompts_texts: Optional[List[str]] = None,
-    tokenizer_dir: Optional[str] = None,
-    warm_before_update: bool = False,
-    generate_fn: Callable = run_generate,
-    threshold: float = 0.9,
-    check_prefix_cache_reset: bool = False,
-    check_piecewise_replay: bool = False,
+    weight_group: Callable[[str], str],
+    prompts_texts: List[str],
+    generate_fn: Callable,
+    threshold: float,
 ) -> None:
-    """Run the shared warm/update/finalize/reference-comparison workflow.
+    """Refit an engine started with dummy weights in one bucket per ``weight_group``, and compare
+    it with the reference.
 
-    The engine, started with dummy weights, is refit in one bucket per ``weight_group`` and then
-    checked against the reference.
-
-    With ``check_prefix_cache_reset`` the prompts must span a whole KV block and ``warm_before_update``
-    must be set. The warm-up prompts are sent twice, the second time to prove that the engine reuses
-    them, and after each refit a lone request must find nothing to reuse.
-
-    With ``check_piecewise_replay`` the engine runs ``PiecewiseReplayProbeExtension``, and every rank
-    must replay a piecewise CUDA graph while serving the requests that follow each refit.
+    The prompts must span a whole KV block. They are sent twice before the refit, to prove that the
+    engine reuses them, and a lone request after it must find nothing to reuse. Every rank must
+    replay a piecewise CUDA graph while serving the requests that are compared.
     """
-    if prompts_texts is None:
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir or model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
     prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
     del tokenizer
 
     with LLM(
         model=model_dir,
-        ray_worker_extension_cls=(
-            _PIECEWISE_REPLAY_PROBE_EXTENSION
-            if check_piecewise_replay
-            else "tensorrt_llm.llmapi.rlhf_utils.WorkerExtension"
-        ),
+        ray_worker_extension_cls=_PIECEWISE_REPLAY_PROBE_EXTENSION,
         tensor_parallel_size=len(device_ids),
         load_format="dummy",
         pipeline_parallel_size=1,
         **llm_kwargs,
     ) as llm:
-        if warm_before_update:
-            llm.generate(prompts, sampling_params)
-            if check_prefix_cache_reset:
-                reused = [out.cached_tokens for out in llm.generate(prompts, sampling_params)]
-                assert all(reused), f"the warm-up prompts are not reused: {reused}"
-        if check_piecewise_replay:
-            llm._collective_rpc("install_piecewise_replay_probe")
+        llm.generate(prompts, sampling_params)
+        reused = [out.cached_tokens for out in llm.generate(prompts, sampling_params)]
+        assert all(reused), f"the warm-up prompts are not reused: {reused}"
+        llm._collective_rpc("install_piecewise_replay_probe")
 
         groups = sorted(
             {weight_group(name) for name, _ in hf_model.all_weights[hf_model.device_id]}
@@ -164,23 +137,21 @@ def _run_multi_gpu_update_weights(
                 device_ids, weight_filter=lambda name, group=group: (weight_group(name) == group)
             )
             llm._collective_rpc("update_weights", (ipc_handles,))
-
         llm._collective_rpc("update_weights", (None,))
-        if check_piecewise_replay:
-            llm._collective_rpc("reset_piecewise_replays")
-        if check_prefix_cache_reset:
-            # One request: prompts that share a prefix reuse each other's fresh blocks.
-            (out,) = llm.generate(prompts[:1], sampling_params)
-            assert out.cached_tokens == 0, (
-                f"a refit left {out.cached_tokens} cached tokens reusable"
-            )
+
+        # One request: prompts that share a prefix reuse each other's fresh blocks.
+        (out,) = llm.generate(prompts[:1], sampling_params)
+        assert out.cached_tokens == 0, f"a refit left {out.cached_tokens} cached tokens reusable"
+        # The lone request cached the shared prefix; the compared prefill should run in full.
+        llm._collective_rpc("reset_prefix_cache")
+
+        llm._collective_rpc("reset_piecewise_replays")
         llm_logits, ref_logits = generate_fn(llm, hf_model, prompts, sampling_params)
         compare_logits(llm_logits, ref_logits, threshold=threshold)
-        if check_piecewise_replay:
-            replays = llm._collective_rpc("piecewise_replays")
-            assert all(n > 0 for n in replays), (
-                f"no piecewise graph replayed after a refit: {replays}"
-            )
+        replays = llm._collective_rpc("piecewise_replays")
+        assert all(n > 0 for n in replays), (
+            f"no piecewise graph replayed after the refit: {replays}"
+        )
 
 
 _QWEN35_35B_REDUCED_LAYERS = 4
@@ -200,7 +171,7 @@ def _qwen35_35b_bf16_model_dir() -> str:
     return str(llm_models_root() / "Qwen3.5-35B-A3B")
 
 
-def _qwen35_35b_test_config(model_dir: str):
+def _qwen35_35b_test_config(model_dir: str) -> PretrainedConfig:
     """Keep the exact 35B width while reducing depth for refit-test memory."""
     config = AutoConfig.from_pretrained(model_dir)
     text_config = config.text_config
@@ -234,53 +205,6 @@ def _qwen35_35b_model_kwargs() -> dict:
     }
 
 
-class RefQwen35_35BModelWithIPCHandles(RefHFModelWithIPCHandles):
-    """Production-width BF16 35B reference model for exact-logit comparison.
-
-    Unlike the generic helper, the source-device IPC entries alias the HF
-    parameters instead of cloning them. update_weights only reads these
-    allocations, saving one complete model copy on cuda:0 while keeping the
-    reference model available for logits comparison.
-    """
-
-    def __init__(
-        self,
-        model_dir: str,
-        device_id: int = 0,
-        device_ids: Optional[List[int]] = None,
-    ):
-        self.device_id = device_id
-        config = _qwen35_35b_test_config(model_dir)
-        self.model = (
-            Qwen3_5MoeForConditionalGeneration.from_pretrained(
-                model_dir,
-                config=config,
-                torch_dtype=torch.bfloat16,
-                attn_implementation="eager",
-                low_cpu_mem_usage=True,
-            )
-            .eval()
-            .to(f"cuda:{device_id}")
-        )
-        self.all_weights = {}
-        self.device_uuid = [get_device_uuid(i) for i in range(torch.cuda.device_count())]
-        self._replicate_weights_to_devices(
-            list(range(torch.cuda.device_count())) if device_ids is None else device_ids
-        )
-
-    def _replicate_weights_to_devices(self, device_ids: List[int]) -> None:
-        source_weights = [
-            (name, parameter.detach()) for name, parameter in self.model.named_parameters()
-        ]
-        self.all_weights[self.device_id] = source_weights
-        for device_id in device_ids:
-            if device_id == self.device_id:
-                continue
-            self.all_weights[device_id] = [
-                (name, parameter.to(f"cuda:{device_id}")) for name, parameter in source_weights
-            ]
-
-
 def _qwen35_35b_weight_group(name: str) -> str:
     """Group repeated layers/experts while separating projection families.
 
@@ -295,7 +219,12 @@ def _qwen35_35b_weight_group(name: str) -> str:
     return name
 
 
-def _run_generate_qwen35_35b(llm, hf_model, prompts, sampling_params):
+def _run_generate_qwen35_35b(
+    llm: LLM,
+    hf_model: RefHFModel,
+    prompts: List[List[int]],
+    sampling_params: SamplingParams,
+) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     """Compare short generations without allocating 2K-token 248K-vocab logits."""
     llm_responses = []
     llm_logits = []
@@ -323,13 +252,16 @@ def _run_generate_qwen35_35b(llm, hf_model, prompts, sampling_params):
     return llm_logits, ref_logits
 
 
-class RefQwen35MXFP8ModelWithIPCHandles(RefQwen35_35BModelWithIPCHandles):
-    """Qwen3.5 MoE reference whose weights are quantized to MXFP8 in place.
+class RefQwen35MXFP8ModelWithIPCHandles(RefHFModelWithIPCHandles):
+    """Production-width Qwen3.5 MoE reference whose routed experts are quantized to MXFP8 in place.
 
-    Built on the Qwen3.5 reference rather than the NVFP4 one because the
-    checkpoint is a Qwen3_5MoeForConditionalGeneration: its vocab_size and
+    The checkpoint is a Qwen3_5MoeForConditionalGeneration: its vocab_size and
     num_hidden_layers live under `text_config`, so the generic
-    AutoModelForCausalLM path fails with "no attribute 'vocab_size'".
+    AutoModelForCausalLM path fails with "no attribute 'vocab_size'". The
+    source-device IPC entries alias the HF parameters instead of cloning them:
+    update_weights only reads these allocations, which saves one complete model
+    copy on cuda:0 while the reference model stays available for the logits
+    comparison.
 
     Routed MoE experts only, matching the production contract
     (FP8_BLOCK_QUANT_KWARGS.modules_to_not_convert in NeMo-RL): attention,
@@ -348,6 +280,31 @@ class RefQwen35MXFP8ModelWithIPCHandles(RefQwen35_35BModelWithIPCHandles):
     """
 
     MXFP8_BLOCK_SIZE = 32
+
+    def __init__(
+        self,
+        model_dir: str,
+        device_id: int = 0,
+        device_ids: Optional[List[int]] = None,
+    ) -> None:
+        self.device_id = device_id
+        config = _qwen35_35b_test_config(model_dir)
+        self.model = (
+            Qwen3_5MoeForConditionalGeneration.from_pretrained(
+                model_dir,
+                config=config,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="eager",
+                low_cpu_mem_usage=True,
+            )
+            .eval()
+            .to(f"cuda:{device_id}")
+        )
+        self.all_weights = {}
+        self.device_uuid = [get_device_uuid(i) for i in range(torch.cuda.device_count())]
+        self._replicate_weights_to_devices(
+            list(range(torch.cuda.device_count())) if device_ids is None else device_ids
+        )
 
     EXCLUDE_PATTERNS = [
         "embed_tokens",
@@ -378,13 +335,20 @@ class RefQwen35MXFP8ModelWithIPCHandles(RefQwen35_35BModelWithIPCHandles):
         return param.dim() >= 2 and param.shape[-1] % cls.MXFP8_BLOCK_SIZE == 0
 
     @classmethod
-    def _quantize_2d(cls, w: torch.Tensor):
+    def _quantize_2d(cls, w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """MXFP8-quantize a [..., K] tensor; blocks run along the last dim."""
         flat = w.reshape(-1, w.shape[-1]).to(torch.bfloat16)
         q, s = quant_bf16_to_mxfp8(flat, cls.MXFP8_BLOCK_SIZE)
         return (q.reshape(w.shape), s.reshape(*w.shape[:-1], w.shape[-1] // cls.MXFP8_BLOCK_SIZE))
 
-    def _emit_expert_projection(self, out, prefix, expert_id, leaf, tensor):
+    def _emit_expert_projection(
+        self,
+        out: List[Tuple[str, torch.Tensor]],
+        prefix: str,
+        expert_id: int,
+        leaf: str,
+        tensor: torch.Tensor,
+    ) -> torch.Tensor:
         """Emit one per-expert projection in NeMo-RL refit naming.
 
         Returns the dequantized tensor so the caller can restore it into the
@@ -539,9 +503,6 @@ def _run_qwen35_mxfp8_update(
             _LONG_PREFIX + "Hello, my name is",
             _LONG_PREFIX + "The future of AI is",
         ],
-        warm_before_update=True,
-        check_prefix_cache_reset=True,
-        check_piecewise_replay=True,
         generate_fn=_run_generate_qwen35_35b,
         # The engine also quantizes activations to MXFP8; the BF16 reference does not.
         threshold=0.85,
@@ -551,7 +512,7 @@ def _run_qwen35_mxfp8_update(
 @pytest.mark.gpu4
 @pytest.mark.high_cuda_memory
 @skip_pre_blackwell
-def test_llm_update_weights_qwen35_35b_mxfp8_pcg():
+def test_llm_update_weights_qwen35_35b_mxfp8_pcg() -> None:
     """Incremental MXFP8 refit of the production-width 35B model.
 
     The routed experts are quantized to MXFP8 and the rest stays BF16. The incremental refit splits

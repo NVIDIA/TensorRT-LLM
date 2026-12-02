@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import base64
 import gc
 import pickle
@@ -13,7 +28,7 @@ from utils.util import skip_pre_hopper
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig, SamplingParams
+from tensorrt_llm.llmapi import KvCacheConfig, SamplingParams
 
 # Ray-backed LLM teardown spawns the executor main-loop, GC and log/error
 # listener threads in ray-core. These are torn down only when ``ray.shutdown()``
@@ -51,14 +66,11 @@ class RefHFModelWithIPCHandles(RefHFModel):
         device_id: int = 0,
         *,
         num_hidden_layers: Optional[int] = None,
-        layers_block_type: Optional[List[str]] = None,
     ):
         self.device_id = device_id
         model_kwargs = {}
         if num_hidden_layers is not None:
             model_kwargs["num_hidden_layers"] = num_hidden_layers
-        if layers_block_type is not None:
-            model_kwargs["layers_block_type"] = layers_block_type
         self.model = AutoModelForCausalLM.from_pretrained(
             model_dir,
             torch_dtype=torch.bfloat16,
@@ -66,9 +78,7 @@ class RefHFModelWithIPCHandles(RefHFModel):
             **model_kwargs,
         ).to(f"cuda:{device_id}")
         # Hybrid configs (e.g. NemotronH) derive num_hidden_layers from
-        # ``layers_block_type`` and silently ignore the num_hidden_layers
-        # override; callers must pass a truncated ``layers_block_type`` for
-        # such models. Catch a silently ignored override loudly here.
+        # ``layers_block_type`` and silently ignore the override. Catch that loudly.
         if num_hidden_layers is not None:
             assert self.model.config.num_hidden_layers == num_hidden_layers, (
                 f"num_hidden_layers override silently ignored: "
@@ -199,7 +209,6 @@ def test_llm_update_weights(model_dir):
         pipeline_parallel_size=1,
         kv_cache_config=kv_cache_config,
         model_kwargs={"num_hidden_layers": num_hidden_layers},
-        moe_config=MoeConfig(tactic="cutlass"),
     ) as llm:
         # Generate texts from the prompts.
         prompts_texts = [
