@@ -621,6 +621,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
             "https://api.github.com/repos/nvidia/tensorrt-llm/pulls/23059",
             "https://github.com/nvidia/tensorrt-llm/pull/23059",
         ]
+        testFilter["cbts_validation_timing"] = coverageValidationPr
         def validationCollectorEnabled = true
         if (coverageValidationPr) {
             withCredentials([usernamePassword(
@@ -634,6 +635,15 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
                             https://api.github.com/repos/NVIDIA/TensorRT-LLM/pulls/23059
                     """, returnStdout: true), returnPojo: true
                 validationCollectorEnabled = !(validationPr.body ?: "").contains("<!-- cbts-collector:off -->")
+                def reusePrefix = "<!-- cbts-ab-reuse-build:"
+                def reuseLine = (validationPr.body ?: "").readLines().find {
+                    it.startsWith(reusePrefix) && it.endsWith("-->")
+                }
+                def requestedBuild = reuseLine ? reuseLine.substring(reusePrefix.length(), reuseLine.length() - 3).trim() : ""
+                if (requestedBuild.isInteger() && requestedBuild.toInteger() > 0) {
+                    testFilter["cbts_validation_reuse_build"] = requestedBuild
+                    pipeline.echo("CBTS validation will reuse compiled build #${requestedBuild}; test reuse remains disabled by the run command.")
+                }
             }
             pipeline.echo("CBTS validation collector enabled: ${validationCollectorEnabled}")
         }
@@ -3579,7 +3589,8 @@ pipeline {
                         // globalVars[CACHED_CHANGED_FILE_LIST] is only used in setupPipelineEnvironment
                         // Remove it to workaround the "Argument list too long" error
                         globalVars.remove(CACHED_CHANGED_FILE_LIST)
-                        launchStages(this, reuseBuild, testFilter, enableFailFast, globalVars)
+                        launchStages(this, testFilter["cbts_validation_reuse_build"] ?: reuseBuild,
+                            testFilter, enableFailFast, globalVars)
                     }
                 }
             }
