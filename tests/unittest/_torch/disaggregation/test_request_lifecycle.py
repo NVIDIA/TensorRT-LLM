@@ -323,23 +323,38 @@ def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
         executor._terminate_request(request)
         handler.terminate_pending_requests()
 
-    # Both ranks voted, but rank 0 must still publish its response before freeing.
+    # A response staged after both votes retains routing, but not the PP allocation.
     response = SimpleNamespace(result=SimpleNamespace())
     root, root_mocks = ranks[0]
     _, peer_mocks = ranks[1]
     root._pending_transfer_responses = [(requests[0].py_request_id, response)]
     for handler in handlers:
         handler.terminate_pending_requests()
-    root_mocks.resource_manager.free_resources.assert_not_called()
+    root_mocks.resource_manager.free_resources.assert_called_once_with(requests[0])
     peer_mocks.resource_manager.free_resources.assert_called_once_with(requests[1])
+    root_mocks.release_multimodal_resources.assert_not_called()
+    assert requests[0].py_request_resources_released
+    assert not requests[0].py_request_terminated
+    result_queue = root._response_channel.result_wait_queues[requests[0].py_request_id]
+
+    def publish(responses: list[tuple[int, SimpleNamespace]]) -> None:
+        root_mocks.resource_manager.free_resources.assert_called_once_with(requests[0])
+        root_mocks.release_multimodal_resources.assert_not_called()
+        assert not requests[0].py_request_terminated
+        assert root._response_channel.result_wait_queues[requests[0].py_request_id] is result_queue
+
+    root_mocks.enqueue_responses.side_effect = publish
     root._flush_pending_transfer_responses()
     root_mocks.enqueue_responses.assert_called_once_with([(requests[0].py_request_id, response)])
 
     assert len(sends) == 4
+    assert requests[0].py_request_id not in root._response_channel.result_wait_queues
     for (executor, mocks), request, handler in zip(ranks, requests, handlers):
         mocks.resource_manager.free_resources.assert_called_once_with(request)
+        mocks.release_multimodal_resources.assert_called_once_with(request)
         assert handler._pending_termination == {}
         assert request.py_request_pp_termination_agreed
+        assert request.py_request_terminated
 
 
 @pytest.mark.parametrize("attention_dp", [False, True], ids=["immediate", "adp-deferred"])

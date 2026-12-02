@@ -13896,15 +13896,14 @@ class PyExecutor:
         return any(req_id == request.py_request_id
                    for req_id, _ in self._pending_transfer_responses)
 
-    def _can_release_request(self, request: LlmRequest) -> bool:
-        """Whether execution owners permit teardown; PP consensus is separate.
+    def _can_release_allocation(self, request: LlmRequest) -> bool:
+        """Whether execution owners permit allocation release; PP consensus is separate.
 
         Load ownership is checked independently of load-cancellation registration.
         Legacy connector-only saves pin detached blocks and allow early teardown;
         V2 saves and transceiver sends retain the request's allocation itself.
         """
-        if self._is_preemption_pending(request) or self._has_pending_response(
-                request):
+        if self._is_preemption_pending(request):
             return False
         connector = getattr(self, "kv_connector_manager", None)
         if connector is not None and connector.has_pending_load(request):
@@ -13916,6 +13915,11 @@ class PyExecutor:
                     in transfers.requests_in_transfer()):
                 return False
         return True
+
+    def _can_release_request(self, request: LlmRequest) -> bool:
+        """Whether allocation and response owners permit terminal teardown."""
+        return (self._can_release_allocation(request)
+                and not self._has_pending_response(request))
 
     def _terminate_request(self, request: LlmRequest) -> None:
         """Record terminal intent and release once all owners permit teardown.
@@ -13993,6 +13997,11 @@ class PyExecutor:
         if request.py_request_terminated:
             return
         if not self._can_release_request(request):
+            if (request.py_request_pp_termination_agreed
+                    and self._can_release_allocation(request)):
+                # PP peers release their allocations at consensus. Buffered
+                # responses retain routing until publication, but not KV slots.
+                self._free_request_resources(request)
             self._terminate_request(request)
             return
         self._free_request_resources(request)
@@ -14017,8 +14026,8 @@ class PyExecutor:
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
         """Finish a PP-synchronized termination and any deferred recompute."""
         request_id = request.py_request_id
-        # Consensus remains valid while local response or DMA owners drain;
-        # peers may already have released and must not vote a second time.
+        # A buffered response can retain routing after allocation release.
+        # The completed vote stays valid while remaining owners drain.
         request.py_request_pp_termination_agreed = True
         if request_id not in self._pending_recompute_pause_ids:
             self._do_terminate_request(request)
