@@ -15,15 +15,13 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 
+from .dims import VISION_NORM_EPS
 from .ops.activation.gelu import gelu
 from .ops.gemm.cublas_mm__r11 import cublas_mm
 from .ops.norm.flashinfer_rmsnorm__r12 import flashinfer_rmsnorm
 from .ops.norm.layer_norm import layer_norm
 from .ops.vision.patch_embed_conv import patch_embed_conv
 from .ops.vision.pos_embed_interpolate import pos_embed_interpolate
-
-#: The eps the tower's LayerNorm and RMSNorm entries are certified at.
-VISION_NORM_EPS = 1e-5
 
 #: Most patch rows per tower call (one 2048x2048 image), the ceiling the vision entries are
 #: certified at. Calls are cut between frames.
@@ -226,14 +224,11 @@ class VisionTower:
         self.merge_dim = int(v.merge_dim)
         self.pixel_width = int(v.pixel_width)
         self.position_edge = int(v.position_edge)
-        assert abs(float(v.eps) - VISION_NORM_EPS) < 1e-12, (
-            f"the tower's norms are certified at eps {VISION_NORM_EPS}; config says {v.eps}"
-        )
         # The checkpoint's `vit.*` tensors are BF16 even in this FP8 checkpoint.
         self.dtype = w["vis_patch_w"].dtype
         self._w = _vision_views(w, int(v.depth))
         # Persistent scratch `thop_attention` grows in place.
-        self._ws: torch.Tensor | None = None
+        self._ws = torch.empty([0], dtype=torch.int8, device=w["vis_patch_w"].device)
 
     def warm_up(self) -> None:
         """Run every `WARM_UP_GRIDS` grid on zero pixels so the kernels compile at load."""
@@ -286,8 +281,6 @@ class VisionTower:
         host_types = torch.zeros([num_segments], dtype=torch.int32)
         host_total = torch.tensor([num_patches, 0], dtype=torch.int32)
         dev_lens = host_lens.to(dev)
-        if self._ws is None:
-            self._ws = torch.empty([0], dtype=torch.int8, device=dev)
 
         V = self._w
         pos = [pos_embed_interpolate(V.pos, t, h, w, self.position_edge, dt) for t, h, w in grid]

@@ -33,6 +33,12 @@ class _Md:
         self.kv_lens_cuda_runtime = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
 
 
+def _history(max_num_tokens: int = 64) -> EngramHistory:
+    history = EngramHistory(_Core(max_num_tokens))
+    history.allocate(torch.device("cuda"), PAD)
+    return history
+
+
 def _step(history, md, tokens, positions, rows):
     """One forward's columns, merged as `Hyv4FlashCore.forward` merges them."""
     tokens = torch.tensor(tokens, dtype=torch.int32, device="cuda")
@@ -46,14 +52,14 @@ def _step(history, md, tokens, positions, rows):
 
 
 def test_decode_reads_the_prompt_tail():
-    history = EngramHistory(_Core(max_num_tokens=64))
+    history = _history()
     _step(history, _Md([0], [5]), [11, 12, 13, 14, 15], [0, 1, 2, 3, 4], [0] * 5)
     assert _step(history, _Md([0], [6]), [16], [5], [0]) == [[16, 15, 14]]
     assert _step(history, _Md([0], [7]), [17], [6], [0]) == [[17, 16, 15]]
 
 
 def test_chunk_boundary_reads_the_previous_chunk():
-    history = EngramHistory(_Core(max_num_tokens=64))
+    history = _history()
     _step(history, _Md([0], [5]), [11, 12, 13, 14, 15], [0, 1, 2, 3, 4], [0] * 5)
     assert _step(history, _Md([0], [10]), [16, 17, 18, 19, 20], [5, 6, 7, 8, 9], [0] * 5) == [
         [16, 15, 14],
@@ -65,7 +71,7 @@ def test_chunk_boundary_reads_the_previous_chunk():
 
 
 def test_recycled_block_starts_empty():
-    history = EngramHistory(_Core(max_num_tokens=64))
+    history = _history()
     _step(history, _Md([0], [5]), [11, 12, 13, 14, 15], [0, 1, 2, 3, 4], [0] * 5)
     # The same block now holds a new request's prompt.
     assert _step(history, _Md([0], [3]), [31, 32, 33], [0, 1, 2], [0] * 3) == [
@@ -77,7 +83,7 @@ def test_recycled_block_starts_empty():
 
 
 def test_padding_row_writes_nothing():
-    history = EngramHistory(_Core(max_num_tokens=64))
+    history = _history()
     _step(history, _Md([0], [3]), [11, 12, 13], [0, 1, 2], [0] * 3)
     md = _Md([0, -1], [4, 0])
     assert _step(history, md, [14, 999], [3, 0], [0, 1]) == [
@@ -88,7 +94,7 @@ def test_padding_row_writes_nothing():
 
 
 def test_colliding_keys_read_pad():
-    history = EngramHistory(_Core(max_num_tokens=64))
+    history = _history()
     first, second = 42, 42 + EngramHistory.ROWS
     _step(history, _Md([first], [3]), [11, 12, 13], [0, 1, 2], [0] * 3)
     columns = _step(history, _Md([first, second], [4, 2]), [14, 21], [3, 1], [0, 1])
@@ -98,7 +104,7 @@ def test_colliding_keys_read_pad():
 
 def test_ring_wraps_by_position():
     width = 4
-    history = EngramHistory(_Core(max_num_tokens=width))
+    history = _history(width)
     _step(history, _Md([0], [1]), [11], [0], [0])
     # Position `width` shares position 0's column; the stale token is not read back.
     assert _step(history, _Md([0], [width + 1]), [50], [width], [0]) == [[50, PAD, PAD]]

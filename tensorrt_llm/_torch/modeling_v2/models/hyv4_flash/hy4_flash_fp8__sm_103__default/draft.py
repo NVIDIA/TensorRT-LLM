@@ -92,7 +92,6 @@ class Hyv4FlashDraft(nn.Module):
         self._fusion = DflyFusion()
         self._correction = DflyHiddenCorrection()
         self._rope: dict | None = None
-        self._rope_positions = 0
         # The target's logits processor and LM head, bound by the shell.
         self.logits_processor = None
         self.lm_head = None
@@ -117,12 +116,13 @@ class Hyv4FlashDraft(nn.Module):
         return None
 
     def _rope_table(self, md, device) -> dict:
-        """The target sparse layers' RoPE table, borrowed from the core and grown to fit."""
-        wanted = int(getattr(md, "max_seq_len", 0) or 0) or self.dims.max_seq_len
-        wanted = min(wanted, int(self.core.model_config.pretrained_config.max_position_embeddings))
-        if self._rope is None or wanted > self._rope_positions:
-            self._rope_positions = max(wanted, 8192)
-            self._rope = self.core._rope_tables(device, self._rope_positions, self.dims.theta)
+        """The target sparse layers' RoPE table, built by the core's recipe at the same length."""
+        if self._rope is None:
+            # MV2-EXCEPTION(modelcore): the engine settles max_seq_len after the model is loaded,
+            # so the table is sized once, at the first draft call, from the length its metadata
+            # carries; no later call rebuilds it
+            positions = self.core.rope_positions(md)
+            self._rope = self.core._rope_tables(device, positions, self.dims.theta)
         return self._rope
 
     def project_target_hidden(

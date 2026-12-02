@@ -154,6 +154,9 @@ class Hyv4FlashCacheManager(DSACacheManagerV2):
         wanted = tuple(int(layer) for layer in layers)
         state = self._draft_picks
         if state is None:
+            # MV2-EXCEPTION(modelcore): the picks state lives on the cache manager, which the engine
+            # builds after the model; it is allocated once, at the first step's call, and no later
+            # call reallocates it
             if rows is None:
                 rows = self.max_num_tokens
             if rows is None:
@@ -166,10 +169,15 @@ class Hyv4FlashCacheManager(DSACacheManagerV2):
                 )
             state = DraftPicks(wanted, int(rows), int(topk), device)
             self._draft_picks = state
-        elif wanted != state.layers or int(topk) != state.topk:
+        elif (
+            wanted != state.layers
+            or int(topk) != state.topk
+            or (rows is not None and int(rows) > state.history.shape[1])
+        ):
             raise ValueError(
                 f"this manager's picks state already holds layers {list(state.layers)} at "
-                f"topk={state.topk}; asked for {list(wanted)} at topk={topk}"
+                f"topk={state.topk} for {state.history.shape[1]} rows; asked for {list(wanted)} "
+                f"at topk={topk} for {rows} rows"
             )
         return state
 

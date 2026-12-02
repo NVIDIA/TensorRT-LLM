@@ -185,15 +185,12 @@ class EngramHistory:
         self._pos: torch.Tensor | None = None
         self._key: torch.Tensor | None = None
 
-    def _state(
-        self, device: torch.device, width: int, pad_id: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        tok = self._tok
-        if tok is None or tok.device != device or tok.shape[1] < width:
-            self._tok = torch.full((self.ROWS, width), pad_id, dtype=torch.int64, device=device)
-            self._pos = torch.full((self.ROWS, width), -1, dtype=torch.int64, device=device)
-            self._key = torch.full((self.ROWS,), -1, dtype=torch.int64, device=device)
-        return self._tok, self._pos, self._key
+    def allocate(self, device: torch.device, pad_id: int) -> None:
+        """The ring, one column per row of the step token budget; called once at load."""
+        width = int(self.core.dims.max_num_tokens)
+        self._tok = torch.full((self.ROWS, width), pad_id, dtype=torch.int64, device=device)
+        self._pos = torch.full((self.ROWS, width), -1, dtype=torch.int64, device=device)
+        self._key = torch.full((self.ROWS,), -1, dtype=torch.int64, device=device)
 
     def lookback(
         self,
@@ -212,7 +209,7 @@ class EngramHistory:
         tokens = input_ids.to(torch.int64).view(-1)
         positions = position_ids.to(torch.int64).view(-1)
         rows = row_batch.to(torch.int64)
-        tok, pos, key_of = self._state(tokens.device, int(d.max_num_tokens), pad_id)
+        tok, pos, key_of = self._tok, self._pos, self._key
         width = tok.shape[1]
         own = offsets[0][rows, 0, 0].to(torch.int64)
         live = md.kv_lens_cuda_runtime[rows] > 0
@@ -778,7 +775,6 @@ class Hyv4FlashCore(DecoderModel):
         self._dp_group = list(m.tp_group)
         self._dp_pg = m.tp_group_pg.boxed() if mpi_disabled() else None
         self._rope: dict[float, dict] | None = None
-        self._rope_positions = 0
         self._engram_history = EngramHistory(self)
         # This step's vision rows and the placeholder rows they replace, parked by the shell.
         self._vision: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -802,16 +798,17 @@ class Hyv4FlashCore(DecoderModel):
             .contiguous(),
         }
 
+    def rope_positions(self, md) -> int:
+        """The RoPE table length: the step metadata's max_seq_len, at least 8192, never past the
+        config's (1M) maximum."""
+        wanted = int(getattr(md, "max_seq_len", 0) or 0) or self.dims.max_seq_len
+        limit = int(self.model_config.pretrained_config.max_position_embeddings)
+        return min(max(wanted, 8192), limit)
+
     def post_load_weights(self) -> None:
-        cfg = self.model_config.pretrained_config
-        device = self.w["final_norm"].device
-        # Grown on demand in `forward`, never built for the config's 1M maximum up front.
-        self._rope_positions = min(int(cfg.max_position_embeddings), 8192)
-        self._rope = {
-            theta: self._rope_tables(device, self._rope_positions, theta)
-            for theta in sorted({g.theta for g in self.dims.layers})
-        }
         self._engram_constants()
+        if self.dims.engram_layers:
+            self._engram_history.allocate(self.w["final_norm"].device, self.dims.engram_pad_id)
 
     def _engram_constants(self) -> None:
         """HF's `draw_hash_multipliers` (the checkpoint stores none) and the per-head moduli.
@@ -1020,14 +1017,14 @@ class Hyv4FlashCore(DecoderModel):
         # The engine hands MRoPE models `[3, 1, N]` position ids; text positions are on every axis.
         if position_ids is not None and position_ids.dim() > 1:
             position_ids = position_ids[0].reshape(-1)
-        wanted = int(getattr(md, "max_seq_len", 0) or 0)
-        if wanted > self._rope_positions:
-            self._rope_positions = min(
-                wanted, int(self.model_config.pretrained_config.max_position_embeddings)
-            )
+        if self._rope is None:
+            # MV2-EXCEPTION(modelcore): the engine settles max_seq_len after the model is loaded,
+            # so the RoPE tables are sized once, at the first step, from the length its metadata
+            # carries; no later step rebuilds them
+            positions = self.rope_positions(md)
             self._rope = {
-                theta: self._rope_tables(self.w["final_norm"].device, self._rope_positions, theta)
-                for theta in self._rope
+                theta: self._rope_tables(self.w["final_norm"].device, positions, theta)
+                for theta in sorted({g.theta for g in self.dims.layers})
             }
         if inputs_embeds is None:
             inputs_embeds = torch.nn.functional.embedding(input_ids, self.w["embed"])
@@ -1065,11 +1062,6 @@ class Hyv4FlashCore(DecoderModel):
                 device=streams.device,
             )
             picks_rows = _picks_rows(md)
-            if int(md.num_tokens) > picks.history.shape[1]:
-                raise ValueError(
-                    f"this step carries {int(md.num_tokens)} rows and the picks state holds "
-                    f"{picks.history.shape[1]}"
-                )
         for i in range(d.num_layers):
             streams = self._layer_forward(
                 md,
