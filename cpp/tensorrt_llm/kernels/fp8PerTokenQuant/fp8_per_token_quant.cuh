@@ -33,11 +33,11 @@ void invokeVectorizedPerTokenFP8Quant(
 //!
 //! Each row's scale is max(amax / 448, 1 / (448 * 512)); values are divided with IEEE round-to-nearest.
 //! With \p enablePdl (SM90+) the kernel waits on and triggers programmatic dependent launch. Falls back to
-//! invokeVectorizedPerTokenFP8Quant when numTokens < 2 * 8 * smCount, when hiddenSize is not a multiple of one
-//! 16-byte vector, or when \p input is not 16-byte aligned.
+//! invokeVectorizedPerTokenFP8Quant when \p hiddenSize is not a multiple of one 16-byte vector or when \p input is
+//! not 16-byte aligned. The autotuner offers it only from 16 rows (2 CTAs) per SM.
 template <typename T_IN>
 void invokeWarpPerTokenFP8Quant(void* output, float* scales, T_IN const* input, int hiddenSize, int64_t numTokens,
-    int smCount, bool enablePdl, cudaStream_t stream);
+    bool enablePdl, cudaStream_t stream);
 
 } // namespace kernels
 

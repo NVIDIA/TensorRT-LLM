@@ -3954,6 +3954,19 @@ class Fp8PerTokenQuantTactic(enum.IntEnum):
 _FP8_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp8PerTokenQuantTactic)
 
 
+def _fp8_warp_quant_eligible(x: torch.Tensor) -> bool:
+    """Whether the tuner offers WARP_PDL for ``x``.
+
+    The warp kernel reads whole 16-byte vectors; on any other width the launcher
+    runs the vectorized kernel instead. With one warp per row and 8 rows per CTA,
+    WARP_PDL is offered only from 16 rows (2 CTAs) per SM. The launcher also falls
+    back on an unaligned pointer, which the tuner cannot see.
+    """
+    rows = x.numel() // x.shape[-1]
+    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
+    return x.shape[-1] % (16 // x.element_size()) == 0 and rows >= 16 * sm_count
+
+
 class Fp8PerTokenQuantRunner(TunableRunner):
     """Profiles the TRTLLM, VECTORIZED and WARP_PDL FP8 per-token quantization kernels."""
 
@@ -3972,10 +3985,12 @@ class Fp8PerTokenQuantRunner(TunableRunner):
         profile: OptimizationProfile,
         **kwargs,
     ) -> List[int]:
-        return [
-            Fp8PerTokenQuantTactic.TRTLLM, Fp8PerTokenQuantTactic.VECTORIZED,
-            Fp8PerTokenQuantTactic.WARP_PDL
+        tactics = [
+            Fp8PerTokenQuantTactic.TRTLLM, Fp8PerTokenQuantTactic.VECTORIZED
         ]
+        if _fp8_warp_quant_eligible(inputs[0]):
+            tactics.append(Fp8PerTokenQuantTactic.WARP_PDL)
+        return tactics
 
     def forward(
         self,

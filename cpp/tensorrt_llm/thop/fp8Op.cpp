@@ -455,8 +455,8 @@ std::tuple<Tensor, Tensor> warp_per_token_fp8_quant(Tensor input, bool enablePdl
     bool const usePdl = enablePdl && props->major >= 9 && getEnvEnablePDL();
     auto launch = [&](auto const* inputPtr)
     {
-        tensorrt_llm::kernels::invokeWarpPerTokenFP8Quant(outputPtr, scalePtr, inputPtr, static_cast<int>(hiddenSize),
-            numTokens, props->multiProcessorCount, usePdl, stream);
+        tensorrt_llm::kernels::invokeWarpPerTokenFP8Quant(
+            outputPtr, scalePtr, inputPtr, static_cast<int>(hiddenSize), numTokens, usePdl, stream);
     };
     if (scalarType == torch::kBFloat16)
     {

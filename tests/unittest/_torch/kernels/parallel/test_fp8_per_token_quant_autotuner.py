@@ -287,6 +287,30 @@ def test_unknown_forced_tactic_raises(monkeypatch, value):
         torch.ops.trtllm.tunable_fp8_per_token_quant(x)
 
 
+@pytest.mark.parametrize(
+    "dtype,rows_per_sm,width,expected",
+    [
+        (torch.bfloat16, 16, 3072, True),
+        (torch.bfloat16, 16, 513, False),
+        (torch.bfloat16, 15, 3072, False),
+        (torch.float32, 16, 3076, True),
+        (torch.bfloat16, 16, 3076, False),
+    ],
+)
+def test_warp_tactic_offered_only_where_eligible(dtype, rows_per_sm, width, expected):
+    """WARP_PDL is offered only for whole 16-byte vectors per row and from 16 rows per SM."""
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
+        Fp8PerTokenQuantRunner,
+        Fp8PerTokenQuantTactic,
+    )
+
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    x = torch.empty(rows_per_sm, sm_count, width, device="cuda", dtype=dtype)
+    tactics = Fp8PerTokenQuantRunner().get_valid_tactics([x], None)
+    assert (Fp8PerTokenQuantTactic.WARP_PDL in tactics) == expected
+    assert tactics[:2] == [Fp8PerTokenQuantTactic.TRTLLM, Fp8PerTokenQuantTactic.VECTORIZED]
+
+
 def _assert_quantized_parity(actual, expected):
     actual, expected = actual.float(), expected.float()
     error = actual - expected
@@ -333,15 +357,22 @@ def test_warp_fp8_quant_reference(dtype, enable_pdl):
     _assert_bitwise_equal(q, scale, reference_q, reference_scale)
 
 
-@pytest.mark.parametrize("shape,offset", [((3, 3072), 0), ((8193, 513), 0), ((8193, 512), 1)])
-def test_warp_fp8_quant_fallback(shape, offset):
-    """Small, odd-width, and unaligned inputs preserve the existing path."""
+@pytest.mark.parametrize(
+    "shape,offset,warp",
+    [((3, 3072), 0, True), ((8193, 513), 0, False), ((8193, 512), 1, False)],
+)
+def test_warp_fp8_quant_partial_cta_and_fallback(shape, offset, warp):
+    """A partial CTA runs the warp kernel, odd-width and unaligned inputs fall back; all match."""
     import tensorrt_llm  # noqa: F401
 
     torch.manual_seed(54)
     storage = torch.randn(shape[0] * shape[1] + offset, device="cuda", dtype=torch.bfloat16)
     x = storage[offset:].view(shape)
-    q, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x)
+    # The warp kernel's output equals the vectorized kernel's, so check which kernel ran.
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+        q, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x)
+    kernels = [event.name for event in profile.events()]
+    assert any("warpPerTokenFp8QuantKernel" in name for name in kernels) == warp, kernels
     reference_q, reference_scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
     _assert_bitwise_equal(q, scale, reference_q, reference_scale)
 
