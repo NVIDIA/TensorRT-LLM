@@ -22,11 +22,13 @@ H, I_FULL, LIMIT = 5120, 2304, 10.0
 
 
 def _moe():
-    from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops import (  # noqa: E501
-        moe,
-    )
+    """The ops.moe package with the submodules these tests use imported (the package imports none itself)."""
+    import importlib
 
-    return moe
+    pkg = "tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops.moe"
+    for name in ("weights", "router", "route", "persist", "pairs", "decode", "combine", "shared_tp"):
+        importlib.import_module(f"{pkg}.{name}")
+    return importlib.import_module(pkg)
 
 
 def pow2_ceil(v):
