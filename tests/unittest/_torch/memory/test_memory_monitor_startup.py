@@ -198,7 +198,7 @@ def test_memory_plan(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_steps_only_in_startup_reports(monkeypatch):
+def test_steps_only_in_startup_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     startup.set_stage_advice({"model": "Model"}, {})
     startup.record_stage("model", 100 * GIB, 99 * GIB)
     assert "Memory taken by each startup step" not in render(_frame(), capability())
@@ -213,11 +213,13 @@ def test_steps_only_in_startup_reports(monkeypatch):
     startup._stages.append(startup.StageSample("model", "Model", 100 * GIB, 100 * GIB, GIB))
     text = render(_frame(), capability(), startup_steps=True)
     assert "(this process)" in text and "+1.00 GiB  Model" in text, "per-process preferred"
+    assert startup.DEVICE_WIDE_NOTE not in text
 
     startup._stages.append(startup.StageSample("kv_cache", "KV cache", 100 * GIB, 99 * GIB, None))
     text = render(_frame(), capability(), startup_steps=True)
     assert "+1.00 GiB  KV cache (device-wide)" in text
     assert "+1.00 GiB  Model (this process)" in text
+    assert startup.DEVICE_WIDE_NOTE in text
 
     # Outside full mode, begin_stage/record_stage still build a StageSample
     # per step without mutating module-level startup state.
@@ -233,6 +235,17 @@ def test_steps_only_in_startup_reports(monkeypatch):
     assert s_sampler.format_completed() == "       -2.00 GiB  Sampler (device-wide)"
     assert s_failed.process_taken == 2 * GIB and s_failed.free_after is None
     assert not startup.stages() and startup.failed_stage() is None
+    assert startup._first is None and startup._active_stage is None
+
+    # In off mode, begin_stage skips NVML entirely and steps fall back to device-wide.
+    monkeypatch.setenv("TLLM_MEM_MONITOR", "0")
+    monkeypatch.setattr(
+        startup, "_process_used", lambda: pytest.fail("off mode must not call NVML")
+    )
+    before = startup.begin_stage("model")
+    assert before is None
+    off_sample = startup.record_stage("model", 50 * GIB, 38 * GIB, before)
+    assert off_sample.format_completed().endswith("(device-wide)")
 
 
 @pytest.mark.cpu_only
