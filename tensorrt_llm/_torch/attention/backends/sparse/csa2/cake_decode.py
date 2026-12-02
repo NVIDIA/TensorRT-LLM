@@ -297,15 +297,27 @@ class CakeDecode:
     plain `default` render (``cake_decode_plan.plan``).
     """
 
+    #: Eager-only shapes kept, least recently used first out. Eager decode rows and compressed widths
+    #: change almost every mixed (prefill + decode) step, so an unbounded per-shape cache grew without
+    #: limit (6.6 GiB per rank in 1096 shapes at concurrency 32 on DeepSeek-V4.1-Flash TP4).
+    _MAX_EAGER_SHAPES = 16
+
     def __init__(self) -> None:
+        # Dict order is the LRU order (pop and re-insert on use).
         self._buffers: dict[tuple, dict] = {}
+        # Shapes used while a CUDA graph was captured: the graph keeps their buffers, never evicted.
+        self._captured: set[tuple] = set()
 
     def _scratch(self, count, heads, swa_width, main_width, device):
         key = (count, heads, swa_width, main_width, device)
-        buffers = self._buffers.get(key)
+        capturing = torch.cuda.is_current_stream_capturing()
+        buffers = self._buffers.pop(key, None)
         if buffers is None:
-            if torch.cuda.is_current_stream_capturing():
+            if capturing:
                 raise RuntimeError("Warm up the CSA2 Cake decode shape before CUDA Graph capture")
+            eager = [k for k in self._buffers if k not in self._captured]
+            while len(eager) >= self._MAX_EAGER_SHAPES:
+                del self._buffers[eager.pop(0)]
             cdp = _plan_module()
             plan = cdp.plan(count, swa_width, main_width, cdp.num_sms(device.index))
             splits = max(cdp.num_chunks(swa_width, main_width), 1)
@@ -322,7 +334,9 @@ class CakeDecode:
                 "plan": plan,
                 "entry_trigger": count in _BODY_TRIGGER_ENTRY_COUNTS,
             }
-            self._buffers[key] = buffers
+        if capturing:
+            self._captured.add(key)
+        self._buffers[key] = buffers
         return buffers
 
     def __call__(
