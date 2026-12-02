@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Native FP8 projections and NVFP4 projections with per-expert calibration."""
+"""Weight views for FP8 and NVFP4 projections; numeric contracts live in family ops."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
 from ..moe import grouped_quantized_experts
+from ..ops.gemm.fp8 import fp8_projection
+from ..ops.gemm.nvfp4 import nvfp4_masked_gemm
 
 __all__ = ["Fp8Projection", "Nvfp4Projection", "grouped_quantized_experts"]
 
@@ -25,19 +27,7 @@ class Fp8Projection:
     def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.weight.shape[0]))
-        packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
-            x.contiguous(), self.input_scale
-        )
-        return torch.ops.trtllm.cublas_scaled_mm(
-            packed,
-            self.weight.t(),
-            scale_a=self.input_scale,
-            scale_b=self.weight_scale,
-            bias=None,
-            out_dtype=x.dtype,
-            output_buffer_kind=0,
-            group=None,
-        )
+        return fp8_projection(x, self.weight, self.input_scale, self.weight_scale)
 
 
 @dataclass
@@ -47,8 +37,6 @@ class Nvfp4Projection:
     inverse_input_scale: torch.Tensor
     alpha: torch.Tensor
     out_features: int
-    # Online placement replaces raw calibration in the same slots as the matrices.
-    live_scales: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
@@ -60,37 +48,12 @@ class Nvfp4Projection:
     def apply_experts(
         self, x: torch.Tensor, counts: torch.Tensor, start: int, end: int
     ) -> torch.Tensor:
-        from flashinfer.gemm import grouped_gemm_nt_masked
-        from flashinfer.quantization.fp4_quantization import scaled_fp4_grouped_quantize
-
-        if self.live_scales is None:
-            inverse = self.inverse_input_scale[start:end]
-            alpha = self.alpha[start:end]
-        else:
-            input_scale, weight_scale = self.live_scales
-            inverse = input_scale[start:end].reciprocal()
-            alpha = input_scale[start:end] * weight_scale[start:end]
-        lhs = scaled_fp4_grouped_quantize(x, counts, inverse, nvfp4_4over6=None)
-        w = self.weight[start:end]
-        experts, padded_n, half_k = w.shape
-        # The physical layout of these scales is already the 128x4 GPU swizzle.
-        scales = (
-            self.block_scales[start:end]
-            .view(torch.float8_e4m3fn)
-            .view(experts, padded_n // 128, half_k // 32, 32, 4, 4)
-        )
-        rhs = w.permute(1, 2, 0), scales.permute(3, 4, 1, 5, 2, 0)
-        out = x.new_empty((experts, x.shape[1], padded_n))
-        grouped_gemm_nt_masked(
-            lhs,
-            rhs,
-            out.permute(1, 2, 0),
+        out = nvfp4_masked_gemm(
+            x,
             counts,
-            ab_dtype="float4_e2m1fn",
-            sf_dtype="float8_e4m3fn",
-            c_dtype="bfloat16",
-            sf_vec_size=16,
-            alpha=alpha,
-            alpha_dtype="float32",
+            self.weight[start:end],
+            self.block_scales[start:end],
+            self.inverse_input_scale[start:end],
+            self.alpha[start:end],
         )
-        return out[:, :, : self.out_features]
+        return out[..., : self.out_features]

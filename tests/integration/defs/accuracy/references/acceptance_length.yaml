@@ -316,3 +316,8 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   # gate is not self-referential; min_al is 95% of it.
   ref_al: 3.3897
   min_al: 3.2202
+# Nemotron Shortcut NVFP4, four ranks, dense TP4 / MoE TP2 x EP2, MTP2 greedy smoke.
+# Minimum is 95% of the measured reference.
+ModelingV2NemotronShortcutNvfp4::mtp2_greedy:
+  ref_al: 2.75
+  min_al: 2.6125

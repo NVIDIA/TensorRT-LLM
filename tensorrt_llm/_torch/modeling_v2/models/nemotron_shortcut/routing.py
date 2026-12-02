@@ -21,6 +21,8 @@ from ..._router_index import (
     recurrent_state_specs,
     routes,
 )
+from .deployment import check_vision_config
+from .expert_placement import placement_slots
 
 # (world size, attention DP, MoE TP, MoE EP), all on a single node.
 _FOUR_RANK_LAYOUTS = {
@@ -78,13 +80,15 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
     if compute_capability == (10, 0):
-        # With GB200 HBM the Super weights need two ranks for NVFP4 and four for MXFP8.
+        # With GB200 HBM the checkpoint weights need two ranks for NVFP4 and four for MXFP8.
         if quant is None:
-            raise NoTarget("The BF16 Super checkpoint requires four SM103 GPUs.")
+            raise NoTarget("The BF16 Nemotron Shortcut checkpoint requires four SM103 GPUs.")
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
-            raise NoTarget("The MXFP8 Super checkpoint requires four GPUs on SM100.")
+            raise NoTarget("The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100.")
         if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 2:
-            raise NoTarget("The NVFP4 Super checkpoint requires at least two GPUs on SM100.")
+            raise NoTarget(
+                "The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100."
+            )
     kv_quant = engine_kv_cache_quant_algo(model_config, llm_args)
     if kv_quant is not None and (
         kv_quant != QuantAlgo.NVFP4 or quant != QuantAlgo.MIXED_PRECISION or cfg.index_topk is None
@@ -93,6 +97,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "Quantized KV requires the mixed-precision checkpoint with sparse attention "
             "and NVFP4 pages."
         )
+    if cfg.index_topk is not None and cfg.index_topk % 4:
+        raise NoTarget("Token-sparse attention requires a positive top-k divisible by four.")
     cache = llm_args.kv_cache_config
     if cache.enable_kv_pool_rebalance:
         raise NoTarget(
@@ -136,6 +142,15 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "Online expert placement is not supported for Nemotron Shortcut yet; use static "
             "placement (moe_config.load_balancer.layer_updates_per_iter: 0)."
         )
+    try:
+        placement_slots(
+            model_config,
+            cfg.block_types,
+            ("shortcut_moe_attn", "shortcut_moe_gdp"),
+            cfg.n_routed_experts,
+        )
+    except (ValueError, KeyError) as error:
+        raise NoTarget(f"Invalid expert placement: {error}") from error
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(
@@ -175,6 +190,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         cfg.gdp_num_heads != cfg.gdp_num_groups
         or cfg.gdp_head_dim > cfg.gdp_key_head_dim
         or cfg.gdp_key_head_dim != 128
+        or cfg.gdp_conv_kernel not in (2, 3, 4)
         or cfg.num_key_value_heads != 1
         or cfg.head_dim not in (64, 128, 256)
         or cfg.tie_word_embeddings
@@ -192,6 +208,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         mapping.moe_ep_size,
     )
     media = bool(getattr(cfg, "media_config", None))
+    if media and not llm_args.disable_mm_encoder:
+        try:
+            check_vision_config(cfg.get_media_config())
+        except ValueError as error:
+            raise NoTarget(str(error)) from error
     if quant is None:
         if layout not in _FOUR_RANK_LAYOUTS:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
@@ -208,6 +229,12 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget("The MXFP8 text decoder requires 32-element scale blocks.")
         if layout not in _QUANTIZED_LAYOUTS or mapping.world_size == 1:
             raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
+        from .mxfp8__sm_10x__default.weights import plan_weights
+
+        try:
+            plan_weights(model_config)
+        except ValueError as error:
+            raise NoTarget(str(error)) from error
         if media:
             from .mxfp8__sm_10x__default.multimodal import ShortcutMxfp8ForConditionalGeneration
 
@@ -218,6 +245,12 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if quant == QuantAlgo.MIXED_PRECISION:
         if layout not in _QUANTIZED_LAYOUTS:
             raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
+        from .nvfp4__sm_10x__default.weights import plan_weights
+
+        try:
+            plan_weights(model_config)
+        except ValueError as error:
+            raise NoTarget(str(error)) from error
         if media:
             from .nvfp4__sm_10x__default.multimodal import ShortcutNvfp4ForConditionalGeneration
 

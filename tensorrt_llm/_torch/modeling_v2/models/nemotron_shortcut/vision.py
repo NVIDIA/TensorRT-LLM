@@ -17,6 +17,7 @@ from tensorrt_llm.inputs.evs import compute_retention_mask
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 from .decoder import rms_norm
+from .deployment import check_vision_config
 from .manifest import load_unquantized, row_window
 
 _VISION_PREFIX = "model.vision_tower."
@@ -150,26 +151,14 @@ class ShortcutVisionFrontend(nn.Module):
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__()
         cfg = model_config.pretrained_config
+        check_vision_config(cfg)
         vision = cfg.vision_config
-        if (
-            vision.model_type != "pixtral"
-            or vision.hidden_act != "silu"
-            or vision.rope_parameters["rope_type"] != "axial"
-            or vision.num_channels != 3
-            or cfg.vision_feature_layer != -1
-            or cfg.multimodal_projector_bias
-        ):
-            raise ValueError(
-                "Expected a bias-free Pixtral axial image tower and final-layer projector."
-            )
         heads, hidden, inter = (
             vision.num_attention_heads,
             vision.hidden_size,
             vision.intermediate_size,
         )
         self.head_dim = vision.head_dim
-        if heads * self.head_dim != hidden or self.head_dim % 4:
-            raise ValueError("Axial vision heads must span the hidden dimension in groups of four.")
         # Reducing sharded BF16 image projections changes the checkpoint's feature rows.
         # Keep the vision tower whole; the text decoder owns its parallel mapping.
         self.num_heads = heads

@@ -1,12 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
+    WeightLayout,
+    build_manifest,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.routing import route
 from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
 from tensorrt_llm.functional import AllReduceStrategy
@@ -40,9 +46,11 @@ def _route(
     capability=(10, 3),
     spec=None,
     settings=None,
+    disable_mm_encoder=False,
+    mutate=None,
     **recipe,
 ):
-    text = NemotronShortcutTextConfig(
+    text_settings = dict(
         architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
         dtype=torch.bfloat16,
         num_attention_heads=8,
@@ -53,8 +61,9 @@ def _route(
         num_nextn_predict_layers=2,
         mtp_use_repeated_layer=True,
         moe_shortcut_disable_mtp=True,
-        **(settings or {}),
     )
+    text_settings.update(settings or {})
+    text = NemotronShortcutTextConfig(**text_settings)
     if spec is not None:
         update_spec_config_from_model_config(spec, text)
     model = ModelConfig(
@@ -72,9 +81,29 @@ def _route(
         ),
         quant_config=QuantConfig(quant_algo=quant, **recipe),
     )
+    if quant in (QuantAlgo.MIXED_PRECISION, QuantAlgo.MXFP8):
+        layout = WeightLayout.from_config(replace(model, moe_load_balancer=None))
+        manifest = build_manifest(layout)
+        excluded = []
+        mixed_recipe = {"lm_head": QuantConfig(quant_algo="FP8")}
+        for name, shape in layout.matrix_shapes().items():
+            sources = {key for key, *_ in manifest[name]}
+            if name.endswith("_router") or (quant == QuantAlgo.MXFP8 and len(shape) != 3):
+                excluded.extend(key.removesuffix(".weight") for key in sources)
+            else:
+                for key in sources:
+                    mixed_recipe[key.rsplit(".", 1)[0]] = QuantConfig(
+                        quant_algo="NVFP4", group_size=16
+                    )
+        model.quant_config.exclude_modules = excluded
+        if quant == QuantAlgo.MIXED_PRECISION:
+            model.quant_config_dict = mixed_recipe
+    if mutate is not None:
+        mutate(model)
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         modeling_v2="require",
+        disable_mm_encoder=disable_mm_encoder,
         allreduce_strategy=allreduce_strategy,
         kv_cache_config=KvCacheConfig(
             mamba_ssm_cache_dtype=state,
@@ -128,9 +157,17 @@ def test_rejects_unqualified_mapping(quant, world):
         _route(quant, world, 2)
 
 
-def test_rejects_unsupported_attention_head_size():
-    with pytest.raises(NoTarget, match="unsupported mixer, residual or expert settings"):
-        _route(None, 4, 2, settings={"head_dim": 96})
+@pytest.mark.parametrize(
+    "settings,match",
+    [
+        ({"head_dim": 96}, "unsupported mixer, residual or expert settings"),
+        ({"gdp_conv_kernel": 5}, "unsupported mixer, residual or expert settings"),
+        ({"index_topk": 10}, "top-k divisible by four"),
+    ],
+)
+def test_rejects_unsupported_mixer_geometry(settings, match):
+    with pytest.raises(NoTarget, match=match):
+        _route(None, 4, 2, settings=settings)
 
 
 def test_rejects_explicit_incompatible_mxfp8_scale_block():
@@ -159,7 +196,7 @@ def test_requires_qualified_gpu():
     "quant,world", [(None, 4), (QuantAlgo.MXFP8, 2), (QuantAlgo.MIXED_PRECISION, 1)]
 )
 def test_sm100_rejects_weights_that_exceed_hbm(quant, world):
-    with pytest.raises(NoTarget, match="Super checkpoint requires"):
+    with pytest.raises(NoTarget, match="checkpoint requires"):
         _route(quant, world, 1, capability=(10, 0))
 
 
@@ -195,6 +232,7 @@ def test_rejects_online_expert_placement():
         4,
         2,
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+        disable_mm_encoder=True,
     )
     assert vlm_cls.__name__.endswith("ForConditionalGeneration")
 
@@ -214,3 +252,51 @@ def test_force_deterministic_rejects_non_batch_invariant_modes(monkeypatch, over
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
     with pytest.raises(NoTarget, match=match):
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, **overrides)
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        (lambda model: model.quant_config_dict.pop("lm_head"), "calibrated FP8 output head"),
+        (
+            lambda model: model.quant_config.exclude_modules.append("lm_head"),
+            "calibrated FP8 output head",
+        ),
+        (
+            lambda model: setattr(model.pretrained_config, "moe_latent_size", 96),
+            "local NVFP4 K=96",
+        ),
+        (
+            lambda model: model.quant_config_dict.update(
+                {"unexpected.projection": QuantConfig(quant_algo="NVFP4", group_size=16)}
+            ),
+            "Unexpected ModelOpt text projection rules",
+        ),
+        (
+            lambda model: model.quant_config_dict.pop(
+                "model.language_model.layers.0.mixer.in_proj"
+            ),
+            "Missing ModelOpt projection recipe",
+        ),
+    ],
+)
+def test_rejects_incomplete_mixed_recipe_before_construction(change, match):
+    with pytest.raises(NoTarget, match=match):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, mutate=change)
+
+
+def test_rejects_non_covering_static_expert_placement():
+    slots = MoeLoadBalancerConfig(num_slots=8, layer_updates_per_iter=0)
+    with pytest.raises(NoTarget, match="must cover every logical expert"):
+        _route(None, 4, 2, moe_load_balancer=slots)
+
+
+def test_rejects_incompatible_vision_before_encoder_construction():
+    media = {
+        "vision_config": {"hidden_act": "gelu"},
+        "vision_feature_layer": -1,
+        "multimodal_projector_bias": False,
+        "projector_hidden_act": "gelu",
+    }
+    with pytest.raises(NoTarget, match="Pixtral axial image tower"):
+        _route(None, 4, 2, settings={"media_config": media})

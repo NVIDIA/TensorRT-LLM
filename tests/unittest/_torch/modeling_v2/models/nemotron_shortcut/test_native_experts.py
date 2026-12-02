@@ -156,9 +156,7 @@ def test_expert_calibration_and_weighted_fc2_across_ep():
 def test_separate_attention_scales_and_padded_segmented_projection():
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
-        Nvfp4Decoder,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import bind_projection
 
     device = torch.device("cuda")
     cols = 256
@@ -191,9 +189,7 @@ def test_separate_attention_scales_and_padded_segmented_projection():
         xq = (x.float() / a).clamp(-448, 448).to(torch.float8_e4m3fn).float()
         want.append((xq[:, channel + i] * (a * b)).to(x.dtype))
     views = build("qkv", (3 * rows, cols), entries, recipe, checkpoint)
-    torch.testing.assert_close(
-        Nvfp4Decoder._project(x, views), torch.cat(want, dim=1), atol=0, rtol=0
-    )
+    torch.testing.assert_close(bind_projection(views)(x), torch.cat(want, dim=1), atol=0, rtol=0)
 
     # A two-window row shard with 43 output features exercises zero-padding and
     # ensures the scales go through the row permutation before the 128x4 swizzle.
@@ -229,7 +225,7 @@ def test_separate_attention_scales_and_padded_segmented_projection():
     # An idle attention-DP rank still reaches the MoE collective with its
     # actual local width.
     for projection, width in ((views[0], rows), (views, 3 * rows), (view, 43)):
-        got = Nvfp4Decoder._project(x[:0], projection)
+        got = bind_projection(projection)(x[:0])
         assert got.shape == (0, width) and got.dtype == x.dtype and got.device == x.device
 
 
@@ -237,6 +233,8 @@ def test_separate_attention_scales_and_padded_segmented_projection():
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="masked grouped NVFP4 requires Blackwell SM100/SM103",
 )
+# MV2-EXCEPTION(unit-test): PR #22978 regression for 37-row expert batches whose
+# FP32 alpha pointer was misaligned; replay must also follow changed expert routing.
 def test_expert_graph_replay_matches_eager_after_routing_change():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
         Nvfp4Projection,

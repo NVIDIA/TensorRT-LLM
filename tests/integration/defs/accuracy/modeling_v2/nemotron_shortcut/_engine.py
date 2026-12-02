@@ -12,7 +12,7 @@ from .._env import scoped_env_overrides
 
 
 def require_four_rank_platform(precision):
-    # Only the quantized Super checkpoints fit on four GB200 GPUs.
+    # Only quantized checkpoints fit on four GB200 GPUs.
     supported_sms = (103,) if precision == "bf16" else (100, 103)
     if get_sm_version() not in supported_sms:
         pytest.skip(f"{precision} four-rank tests require SM {supported_sms}")

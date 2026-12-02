@@ -30,12 +30,37 @@ class DraftLayer:
         **kwargs: Any,
     ) -> torch.Tensor:
         core = self.core
+        rows = hidden_states.shape[0]
+        sizes = core._dp_sizes(all_rank_num_tokens, rows) if core.attn_dp else None
+        peer_active = core.attn_dp and any(all_rank_num_tokens)
+        md = attn_metadata
+        layer = core.num_layers
+        local_layer = md.kv_cache_manager.layer_offsets[layer] if rows else None
+        step = attention_step_args(md, decode=md.num_contexts == 0, n_rows=rows) if rows else None
+        plan = core.index.plan(md, rows) if rows and core.index is not None else None
+        return self.forward(
+            embed_tokens, input_ids, hidden_states, md, local_layer, step, plan, sizes, peer_active
+        )
+
+    def forward(
+        self,
+        embed_tokens: torch.Tensor,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        md: Any,
+        local_layer: int | None,
+        step: dict[str, Any] | None,
+        plan: Any,
+        sizes: list[int] | None,
+        peer_active: bool,
+    ) -> torch.Tensor:
+        """Run the MTP Target in checkpoint order on the core's prediction-layer weights."""
+        core = self.core
         weights = core.mtp
         if hidden_states.shape[0] == 0:
-            if core.attn_dp and any(all_rank_num_tokens):
-                core.moe(weights, hidden_states, hidden_states, all_rank_num_tokens, core.tp_reduce)
+            if peer_active:
+                core.moe(weights, hidden_states, hidden_states, sizes, core.tp_reduce)
             return hidden_states
-
         embedding = F.embedding(input_ids.long(), embed_tokens)
         x = core.mm(
             torch.cat(
@@ -48,12 +73,7 @@ class DraftLayer:
             weights["eh"],
         )
 
-        md = attn_metadata
         layer = core.num_layers
-        # The worker switches the active KV manager between the target and draft passes.
-        local_layer = md.kv_cache_manager.layer_offsets[layer]
-        step = attention_step_args(md, decode=md.num_contexts == 0, n_rows=x.shape[0])
-        plan = core.index.plan(md, x.shape[0]) if core.index is not None else None
         x = x + core.attention(
             local_layer,
             weights,
@@ -66,7 +86,7 @@ class DraftLayer:
         )
         # Both expert paths consume the post-attention state of this ordinary residual block.
         moe_input = rms_norm(x, weights["pre_moe_norm"], core.eps)
-        x = x + core.moe(weights, moe_input, moe_input, all_rank_num_tokens, core.tp_reduce)
+        x = x + core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
         return rms_norm(x, weights["final_norm"], core.eps)
 
 

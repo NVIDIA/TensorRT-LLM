@@ -107,7 +107,8 @@ def test_multi_adapter_generation(checkpoint, tmp_path):
             for tokens, logits in plain
         )
 
-    # Starting a fresh engine forces both adapters to reload from disk.
+    # MV2-EXCEPTION(accuracy-test): a fresh engine is required to verify disk reload;
+    # an existing engine can satisfy the request from its resident adapter cache.
     with shortcut_text_engine(checkpoint, **options) as llm:
         for adapter, expected in ((b, isolated[2]), (a, isolated[0])):
             assert result(llm.generate(prompt, sampling, lora_request=adapter))[0] == expected

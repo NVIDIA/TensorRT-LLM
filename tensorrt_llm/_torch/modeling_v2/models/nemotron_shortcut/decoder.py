@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -18,13 +19,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 
 from .attention_metadata import attention_step_args
-from .gdp import gdp_mixer
-from .indexer import IndexState
+from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
+from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
 
@@ -116,6 +118,30 @@ def _apply_candidate_rows(
     return torch.cat((op(x[:num_ctx], *args), rows)) if num_ctx else rows
 
 
+def _quantized_projection(
+    x: torch.Tensor, *, weight: Any, out_dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    return weight.apply(x)
+
+
+def _segmented_projection(
+    x: torch.Tensor,
+    *,
+    parts: tuple[Callable[..., torch.Tensor], ...],
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    return torch.cat([project(x, out_dtype=out_dtype) for project in parts], dim=-1)
+
+
+def bind_projection(weight: Any) -> Callable[..., torch.Tensor]:
+    """Bind a loaded weight format once; forwards call the resulting projection directly."""
+    if isinstance(weight, torch.Tensor):
+        return partial(ShortcutDecoder._project, weight=weight)
+    if isinstance(weight, list):
+        return partial(_segmented_projection, parts=tuple(bind_projection(part) for part in weight))
+    return partial(_quantized_projection, weight=weight)
+
+
 class ShortcutDecoder(DecoderModel):
     # Sparse prefill constructs per-request plans from host context lengths.
     supports_prefill_cuda_graph = False
@@ -135,7 +161,17 @@ class ShortcutDecoder(DecoderModel):
         self.deterministic_allreduce = force_all_reduce_deterministic()
         # A request's output is independent of the requests batched with it only under
         # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput.
+        # Off by default; enable it when exact independence from co-batched requests is required.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        self._apply_rows = self._fixed_rows if self.batch_invariant else self._direct_rows
+        self.tp_reduce = (
+            self._identity_reduce
+            if self.tp_size == 1
+            else self._deterministic_reduce
+            if self.deterministic_allreduce
+            else self._allreduce
+        )
+        self._attend = self._attention_nvfp4 if self.nvfp4_kv else self._attention_bf16
         if mapping.tp_size > 1:
             if self.tp_size > 1 and not self.deterministic_allreduce:
                 raw_strategy = getattr(model_config, "allreduce_strategy", AllReduceStrategy.AUTO)
@@ -160,6 +196,7 @@ class ShortcutDecoder(DecoderModel):
         self.dp_rank = mapping.tp_rank
         self.kinds = list(cfg.block_types)
         self.num_layers = len(self.kinds)
+        self.has_gdp = any(kind in (_GDP, _GDP_MOE) for kind in self.kinds)
         spec = getattr(model_config, "spec_config", None)
         self.mtp_enabled = spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model()
         self.hidden = cfg.hidden_size
@@ -298,6 +335,8 @@ class ShortcutDecoder(DecoderModel):
         self.w = w
         self._layers = None
         self._kv_layer = {}
+        self.prefill_target = PrefillTarget(self)
+        self.decode_target = DecodeTarget(self)
 
     def _declare_matrix(
         self,
@@ -310,7 +349,7 @@ class ShortcutDecoder(DecoderModel):
 
     def _matrix_view(self, name: str) -> Any:
         weight = self.w[name]
-        return weight.t() if weight.ndim == 2 else weight
+        return bind_projection(weight.t()) if weight.ndim == 2 else weight
 
     def _declare_attention(
         self, w: nn.ParameterDict, prefix: str, P: Callable[..., nn.Parameter]
@@ -326,7 +365,7 @@ class ShortcutDecoder(DecoderModel):
     ) -> None:
         """The post-mixer norm, router and latent / shared experts."""
         placement = self.expert_placements.get(prefix)
-        slots = len(placement.initial_local_expert_ids) if placement else self.local_experts
+        slots = placement.slots.local_slots if placement else self.local_experts
         H = self.hidden
         w[f"{prefix}pre_moe_norm"] = P(H)
         self._declare_matrix(w, f"{prefix}router", (self.num_experts, H), P)
@@ -400,6 +439,12 @@ class ShortcutDecoder(DecoderModel):
             views[name] = self._matrix_view(f"{prefix}{name}")
         for name in ("router_bias", "fc2_norm"):
             views[name] = w[f"{prefix}{name}"]
+        # Some checkpoints keep the repeated prediction layer's experts in BF16.
+        views["expert_op"] = (
+            grouped_experts
+            if isinstance(views["experts_up"], torch.Tensor)
+            else self._grouped_experts
+        )
         return views
 
     def _bind_cache_layout(self, md: Any) -> None:
@@ -436,10 +481,17 @@ class ShortcutDecoder(DecoderModel):
             return x.new_empty((0, weight.shape[1]), dtype=out_dtype or x.dtype)
         return cublas_mm(x, weight, out_dtype=out_dtype)
 
-    def _apply_rows(
-        self, op: Callable[..., torch.Tensor], x: torch.Tensor, *args: Any, **kwargs: Any
+    @staticmethod
+    def _direct_rows(
+        op: Callable[..., torch.Tensor], x: torch.Tensor, *args: Any, **kwargs: Any
     ) -> torch.Tensor:
-        if not self.batch_invariant or x.shape[0] == 0:
+        return op(x, *args, **kwargs)
+
+    @staticmethod
+    def _fixed_rows(
+        op: Callable[..., torch.Tensor], x: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
             return op(x, *args, **kwargs)
         # GEMM and RMS reductions both change their reduction tree with M.
         # Keep their launch shape identical for single and co-batched tokens.
@@ -455,28 +507,29 @@ class ShortcutDecoder(DecoderModel):
     def mm(
         self, x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
-        return self._apply_rows(self._project, x, weight, out_dtype=out_dtype)
+        return self._apply_rows(weight, x, out_dtype=out_dtype)
 
     def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return self._apply_rows(rms_norm, x, weight, self.eps)
 
     _grouped_experts = staticmethod(grouped_experts)
 
-    def tp_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        if self.tp_size == 1:
-            return x
-        x = x.contiguous()
-        if self.deterministic_allreduce:
-            # NCCL can change the reduction tree with the packed token count.
-            # Gather in rank order and use the same FP32 additions for every row.
-            gathered = allgather(x, None, self.tp_group, self.process_group)
-            ranks = gathered.view(self.tp_size, *x.shape)
-            total = ranks[0].float()
-            for contribution in ranks[1:]:
-                total = total + contribution.float()
-            return total.to(x.dtype)
+    @staticmethod
+    def _identity_reduce(x: torch.Tensor) -> torch.Tensor:
+        return x
+
+    def _deterministic_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        # Fixed rank order preserves each row's reduction tree across batch sizes.
+        gathered = allgather(x.contiguous(), None, self.tp_group, self.process_group)
+        ranks = gathered.view(self.tp_size, *x.shape)
+        total = ranks[0].float()
+        for contribution in ranks[1:]:
+            total = total + contribution.float()
+        return total.to(x.dtype)
+
+    def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
         return allreduce(
-            x,
+            x.contiguous(),
             residual=None,
             norm_weight=None,
             scale=None,
@@ -529,26 +582,50 @@ class ShortcutDecoder(DecoderModel):
         if plan is not None:
             iq, ik = self.mm(x, p["idx"]).split(self.index_dim, dim=-1)
             plan.store(layer, ik)
-        if self.nvfp4_kv:
-            out = plan.attend_nvfp4(layer, qkv, iq, p["kv_scales"], p["inv_kv_scales"])
-        else:
-            out = torch.empty(
-                x.shape[0], self.heads_q * self.head_dim, dtype=x.dtype, device=x.device
-            )
-            args = dict(
-                local_layer_idx=local_layer,
-                num_heads=self.heads_q,
-                num_kv_heads=self.heads_kv,
-                head_size=self.head_dim,
-                attention_window_size=md.max_seq_len,
-                **step,
-                **_CALL_CONSTANTS,
-            )
-            if plan is not None and plan.sparse:
-                plan.attend(qkv, out, plan.select(layer, iq), args)
-            else:
-                thop_attention(q=qkv, output=out, **args)
+        out = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
         return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
+
+    @staticmethod
+    def _attention_nvfp4(
+        local_layer: int,
+        p: dict[str, Any],
+        qkv: torch.Tensor,
+        iq: torch.Tensor | None,
+        step: dict[str, Any],
+        md: Any,
+        plan: IndexPlan,
+        layer: int,
+    ) -> torch.Tensor:
+        return plan.attend_nvfp4(layer, qkv, iq, p["kv_scales"], p["inv_kv_scales"])
+
+    def _attention_bf16(
+        self,
+        local_layer: int,
+        p: dict[str, Any],
+        qkv: torch.Tensor,
+        iq: torch.Tensor | None,
+        step: dict[str, Any],
+        md: Any,
+        plan: IndexPlan | None,
+        layer: int,
+    ) -> torch.Tensor:
+        out = torch.empty(
+            qkv.shape[0], self.heads_q * self.head_dim, dtype=qkv.dtype, device=qkv.device
+        )
+        args = dict(
+            local_layer_idx=local_layer,
+            num_heads=self.heads_q,
+            num_kv_heads=self.heads_kv,
+            head_size=self.head_dim,
+            attention_window_size=md.max_seq_len,
+            **step,
+            **_CALL_CONSTANTS,
+        )
+        if plan is not None and plan.sparse:
+            plan.attend(qkv, out, plan.select(layer, iq), args)
+        else:
+            thop_attention(q=qkv, output=out, **args)
+        return out
 
     def _mlp(
         self,
@@ -578,31 +655,27 @@ class ShortcutDecoder(DecoderModel):
         p: Mapping[str, Any],
         routed_in: torch.Tensor,
         shared_in: torch.Tensor,
-        all_rank_num_tokens: Sequence[int] | None,
+        sizes: list[int] | None,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
         weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
         latent = self.mm(routed_in, p["fc1_latent"])
-        sizes = None
         if self.attn_dp:
-            sizes = self._dp_sizes(all_rank_num_tokens, latent.shape[0])
             latent, ids, weights = [
                 allgather(x, sizes, self.tp_group, self.process_group)
                 for x in (latent, ids, weights)
             ]
-        # Some recipes keep the repeated draft expert bank in BF16.
-        expert_op = (
-            grouped_experts if isinstance(p["experts_up"], torch.Tensor) else self._grouped_experts
-        )
-        placement = p.get("placement")
-        if placement is not None:
-            ids = placement.route(ids)
-        mixed = expert_op(
-            latent, ids, weights, p["experts_up"], p["experts_down"], self.moe_ep_rank, self.clamp
-        )
-        if placement is not None:
-            placement.finish()
+        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+            mixed = p["expert_op"](
+                latent,
+                slot_ids,
+                weights,
+                p["experts_up"],
+                p["experts_down"],
+                self.moe_ep_rank,
+                self.clamp,
+            )
         mixed = (
             reducescatter(mixed, sizes, self.tp_group, self.process_group)
             if self.attn_dp
@@ -641,76 +714,143 @@ class ShortcutDecoder(DecoderModel):
     ) -> torch.Tensor:
         if spec_metadata is not None:
             raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
-        md = attn_metadata
+        rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
+        if rows and not self._kv_layer:
+            # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
+            # their fixed layer offsets become available only at the first nonempty step.
+            self._bind_cache_layout(attn_metadata)
+        target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
+        prepared = target.prepare(attn_metadata, rows)
+        return target.forward(input_ids, inputs_embeds, prepared, lora_params)
+
+
+@dataclass(frozen=True)
+class _PreparedStep:
+    metadata: Any
+    step: dict[str, Any] | None
+    plan: IndexPlan | None
+    gdp_step: GdpStep | None
+    read_streams: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+    tp_reduce: Callable[[torch.Tensor], torch.Tensor]
+    peer_active: bool
+    dp_sizes: list[int] | None
+
+
+# MV2-EXCEPTION(target): prefill and decode share the same ordered block computation;
+# their subclasses fix step preparation at load, so no mutable mode selects the forward.
+class _DecoderTarget:
+    """The ordered block computation shared by prefill and decode Targets."""
+
+    decode: bool
+
+    def __init__(self, core: ShortcutDecoder) -> None:
+        self.core = core
+
+    def prepare(self, metadata: Any, rows: int) -> _PreparedStep:
+        """Read host step geometry and prepare sparse state before the forward."""
+        core = self.core
+        step = attention_step_args(metadata, n_rows=rows, decode=self.decode) if rows else None
+        plan = core.index.plan(metadata, rows) if rows and core.index is not None else None
+        read_streams, tp_reduce = core._read_streams, core.tp_reduce
+        if step is not None and core.nvfp4_kv and step["predicted_tokens_per_seq"] > 1:
+            # Match ordinary decode rounding before the verified candidates enter FP4 KV.
+            per_candidate = partial(
+                _apply_candidate_rows, step["num_ctx_tokens"], step["predicted_tokens_per_seq"]
+            )
+            read_streams = partial(per_candidate, read_streams)
+            if core.tp_size > 1 and not core.deterministic_allreduce:
+                tp_reduce = partial(per_candidate, tp_reduce)
+        return _PreparedStep(
+            metadata,
+            step,
+            plan,
+            prepare_gdp_step(metadata, rows) if rows and core.has_gdp else None,
+            read_streams,
+            tp_reduce,
+            core.attn_dp and any(metadata.all_rank_num_tokens),
+            core._dp_sizes(metadata.all_rank_num_tokens, rows) if core.attn_dp else None,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        prepared: _PreparedStep,
+        lora_params: Any,
+    ) -> torch.Tensor:
+        core = self.core
+        md = prepared.metadata
         embedding = (
-            nn.functional.embedding(input_ids.long(), self.w["embed"])
+            nn.functional.embedding(input_ids.long(), core.w["embed"])
             if inputs_embeds is None
             else inputs_embeds
         )
         if embedding.shape[0] == 0:
             # An idle attention-DP rank still owns experts needed by its peers.
-            if self.attn_dp and any(md.all_rank_num_tokens):
-                for p in self._layers:
+            if core.attn_dp and prepared.peer_active:
+                for p in core._layers:
                     if p["kind"] in (_ATTN_MOE, _GDP_MOE):
-                        self.moe(p, embedding, embedding, md.all_rank_num_tokens, self.tp_reduce)
+                        core.moe(p, embedding, embedding, prepared.dp_sizes, core.tp_reduce)
             return embedding
-        if not self._kv_layer:
-            self._bind_cache_layout(md)
-        decode = md.num_contexts == 0
-        step = attention_step_args(md, n_rows=embedding.shape[0], decode=decode)
-        read_streams, tp_reduce = self._read_streams, self.tp_reduce
-        width = step["predicted_tokens_per_seq"]
-        if self.nvfp4_kv and width > 1:
-            # Both the FP32 stream contraction and the NCCL sum can change their
-            # reduction order with row count. Match ordinary decode before KV quantization.
-            per_candidate = partial(_apply_candidate_rows, step["num_ctx_tokens"], width)
-            read_streams = partial(per_candidate, read_streams)
-            if self.tp_size > 1 and not self.deterministic_allreduce:
-                tp_reduce = partial(per_candidate, tp_reduce)
-        streams = embedding.float()[:, None, :].expand(-1, self.streams, -1)
-        plan = None
-        if self.index is not None:
-            plan = self.index.plan(md, embedding.shape[0])
+        step, plan = prepared.step, prepared.plan
+        read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
+        streams = embedding.float()[:, None, :].expand(-1, core.streams, -1)
         pending = None
 
-        for i, p in enumerate(self._layers):
+        for i, p in enumerate(core._layers):
             kind = p["kind"]
             if kind in (_GDP, _MLP):
-                streams, (x,) = self._norm_reads(
+                streams, (x,) = core._norm_reads(
                     streams, pending, ((p["res_read"], p["norm_in"]),), read_streams
                 )
                 if kind == _GDP:
-                    u = tp_reduce(self.mm(gdp_mixer(self, p, x, md, i), p["gdp_out"]))
+                    u = tp_reduce(
+                        core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                    )
                 else:
-                    u = self._mlp(x, p["up"], p["down"], tp_reduce, i, lora_params)
+                    u = core._mlp(x, p["up"], p["down"], tp_reduce, i, lora_params)
                 pending = (u, p["res_write"], p["res_retain"])
             else:
                 # The router reads the block input, before the mixer writes.
-                streams, (routed_in, x) = self._norm_reads(
+                streams, (routed_in, x) = core._norm_reads(
                     streams,
                     pending,
                     ((p["shortcut_read"], p["shortcut_norm"]), (p["mix_read"], p["norm_in"])),
                     read_streams,
                 )
                 if kind == _ATTN_MOE:
-                    u = self.attention(
-                        self._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                    u = core.attention(
+                        core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
                     )
                 else:
-                    u = tp_reduce(self.mm(gdp_mixer(self, p, x, md, i), p["gdp_out"]))
-                streams, (shared_in,) = self._norm_reads(
+                    u = tp_reduce(
+                        core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                    )
+                streams, (shared_in,) = core._norm_reads(
                     streams,
                     (u, p["mix_write"], p["mix_retain"]),
                     ((p["moe_read"], p["pre_moe_norm"]),),
                     read_streams,
                 )
-                u = self.moe(p, routed_in, shared_in, md.all_rank_num_tokens, tp_reduce)
+                u = core.moe(p, routed_in, shared_in, prepared.dp_sizes, tp_reduce)
                 pending = (u, p["moe_write"], p["moe_retain"])
 
-        _, (out,) = self._norm_reads(
-            streams, pending, ((self._readout, self.w["final_norm"]),), read_streams
+        _, (out,) = core._norm_reads(
+            streams, pending, ((core._readout, core.w["final_norm"]),), read_streams
         )
         return out
+
+
+class PrefillTarget(_DecoderTarget):
+    """Context or mixed context/generation step on the core's loaded weights."""
+
+    decode = False
+
+
+class DecodeTarget(_DecoderTarget):
+    """Generation or MTP verification step on the same loaded weights."""
+
+    decode = True
 
 
 class ShortcutForCausalLM(DecoderModelForCausalLM):

@@ -163,29 +163,20 @@ def test_index_scores_cells(cell, certifying) -> None:  # noqa: F811
 def test_index_topk_rows_cells(cell, certifying) -> None:  # noqa: F811
     certifying(index_topk_rows)
     spec = cell.spec
-    gen = _generator(cell)
-    requests, positions, offsets, cache = _paged_keys(spec, gen)
-    lengths = positions + 1
-    rows = requests.numel()
-    block_m = 64 if spec.get("prefill") else 16
-    args = (
-        _integers((rows, DIM), gen),
-        cache,
-        offsets,
-        SLOT_SCALE,
-        LAYER_IN_POOL,
-        requests,
-        lengths,
-        *_row_tiles(spec["rows"], block_m),
-        _score_buffer(rows, int(lengths.max())),
-        torch.full((rows, TOPK), -SENTINEL, dtype=torch.int32, device=DEV),
-        torch.full((1, rows, 2, TOPK), -SENTINEL, dtype=torch.int32, device=DEV),
-        1,
-        block_m,
+    lengths = torch.tensor(spec["lengths"], device=DEV, dtype=torch.int32)
+    logits = _score_buffer(lengths.numel(), spec["width"])
+    logits.zero_()
+    # A late winner and otherwise equal scores expose cutoff tie ordering.
+    logits[0, spec["lengths"][0] - 1] = 1
+    indices = torch.full(
+        (lengths.numel(), spec["topk"]),
+        -SENTINEL,
+        device=DEV,
+        dtype=torch.int32,
     )
-    expected = index_topk_rows.reference(*args)
-    out = index_topk_rows(*args)
-    assert torch.equal(out, expected)
+    expected = index_topk_rows.reference(logits, lengths, indices)
+    actual = index_topk_rows(logits, lengths, indices)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("cell", index_pool_rows.CELLS, ids=_why)
@@ -219,51 +210,3 @@ def test_index_pool_rows_cells(cell, certifying) -> None:  # noqa: F811
     )
     out = index_pool_rows(*args)
     assert torch.equal(out, index_pool_rows.reference(*args))
-
-
-def test_cutoff_ties_keep_logical_order_under_graph_replay() -> None:
-    """One key wins and every other key ties: the selection keeps the earliest tied
-    positions in logical order, a row shorter than the top-k keeps its whole prefix, and
-    a captured call replays to the same indices and pool rows."""
-    width, topk, tpb = 2813, 2048, 64
-    pages = -(-width // tpb)
-    with torch.device(DEV):
-        keys = torch.zeros((pages, tpb, 1, DIM), dtype=torch.bfloat16)
-        keys.flatten(0, 1)[width - 1].fill_(1)
-        query = torch.ones((2, DIM), dtype=keys.dtype)
-        page = torch.arange(pages, dtype=torch.int32) * SLOT_SCALE
-        offsets = torch.stack((page, page + 1)).unsqueeze(0)
-        lengths = torch.tensor([width, 5], dtype=torch.int32)
-        scores = torch.empty((2, width + 3), dtype=torch.float32)[:, :width]
-        indices = torch.empty((2, topk), dtype=torch.int32)
-        out = torch.empty((1, 2, 2, topk), dtype=torch.int32)
-        row = torch.arange(2, dtype=torch.int32)
-        requests = torch.zeros_like(row)
-        arguments = (
-            query,
-            keys,
-            offsets,
-            SLOT_SCALE,
-            0,
-            requests,
-            lengths,
-            row,
-            torch.ones_like(row),
-            scores,
-            indices,
-            out,
-        )
-        index_topk_rows(*arguments)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            index_topk_rows(*arguments)
-        indices.fill_(-2)
-        out.fill_(-2)
-        graph.replay()
-        expected = torch.full_like(indices, -1)
-        expected[0, :-1] = torch.arange(topk - 1, dtype=torch.int32)
-        expected[0, -1] = width - 1
-        expected[1, :5] = torch.arange(5, dtype=torch.int32)
-        torch.testing.assert_close(indices, expected, atol=0, rtol=0)
-        pool_rows = index_pool_rows.reference(expected, requests, offsets, 0, tpb)
-        torch.testing.assert_close(out, pool_rows, atol=0, rtol=0)

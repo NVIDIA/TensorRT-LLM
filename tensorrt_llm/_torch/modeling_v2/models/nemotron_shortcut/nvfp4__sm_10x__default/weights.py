@@ -11,13 +11,14 @@ from typing import Any
 import torch
 
 from ..manifest import (
+    WeightLayout,
     block_columns,
+    build_manifest,
     check_checkpoint_keys,
     copy_checked,
-    dynamic_placements,
+    excluded_prefixes,
     expert_ids,
     load_unquantized,
-    pad_expert_weight,
 )
 from .ops import Fp8Projection, Nvfp4Projection
 
@@ -30,7 +31,6 @@ class Projection:
     shape: tuple
     # Source and destination windows in uncompressed matrix coordinates.
     windows: list
-    online: bool = False
 
     @property
     def is_bank(self) -> bool:
@@ -57,13 +57,19 @@ class Projection:
             weights[self.name] = P(rows, cols, dtype=torch.float8_e4m3fn)
             weights[self.name + "_weight_scale"] = P(1, dtype=torch.float32)
             return
+        self.check_shape()
         # The grouped kernel addresses 128x4-swizzled 16-value scale blocks.
-        if cols % 64:
-            raise ValueError(f"{self.source}: local NVFP4 K={cols} must divide into 64-value tiles")
         padded = (rows + 127) // 128 * 128
         weights[self.name] = P(*bank, padded, cols // 2, dtype=torch.uint8)
         weights[self.name + "_weight_scale"] = P(*bank, padded * (cols // 16), dtype=torch.uint8)
         weights[self.name + "_weight_scale_2"] = P(*scalars, dtype=torch.float32)
+
+    def check_shape(self) -> None:
+        """Validate packing dimensions before any parameter allocation."""
+        if self.algorithm == "NVFP4" and self.shape[-1] % 64:
+            raise ValueError(
+                f"{self.source}: local NVFP4 K={self.shape[-1]} must divide into 64-value tiles"
+            )
 
     def view(self, w: Mapping[str, torch.nn.Parameter]) -> Any:
         if self.algorithm == "BF16":
@@ -78,7 +84,6 @@ class Projection:
             scale.reciprocal(),
             scale * w[self.name + "_weight_scale_2"],
             self.shape[-2],
-            (scale, w[self.name + "_weight_scale_2"]) if self.online else None,
         )
 
     def module(self, expert: int | None = None) -> str:
@@ -139,6 +144,41 @@ def projection_parts(
     return parts
 
 
+def plan_weights(model_config: Any) -> tuple[dict, dict, dict[str, list[Projection]]]:
+    """Validate the mixed recipe and local packing before allocating parameters."""
+    layout = WeightLayout.from_config(model_config)
+    manifest, shapes = build_manifest(layout), layout.matrix_shapes()
+    recipe = model_config.quant_config_dict or {}
+    head = recipe.get("lm_head")
+    if (
+        head is None
+        or head.quant_algo != "FP8"
+        or model_config.quant_config.is_module_excluded_from_quantization("lm_head")
+    ):
+        raise ValueError("The mixed-precision decoder requires a calibrated FP8 output head")
+    projections = {}
+    used = {"lm_head"}
+    for name, shape in shapes.items():
+        parts = projection_parts(
+            name,
+            shape,
+            manifest[name],
+            recipe,
+            model_config.quant_config.is_module_excluded_from_quantization,
+        )
+        if parts:
+            projections[name] = parts
+        for part in parts:
+            part.check_shape()
+            used.add(part.source.rsplit(".", 1)[0])
+    check_expert_bank_formats(projections)
+    ignored = excluded_prefixes(layout.mtp_enabled)
+    extra = {key for key in recipe if not key.startswith(ignored)} - used
+    if extra:
+        raise ValueError(f"Unexpected ModelOpt text projection rules: {sorted(extra)[:8]}")
+    return manifest, shapes, projections
+
+
 def _copy_scalar(weights: Mapping[str, Any], key: str, target: torch.Tensor) -> None:
     # The checkpoint stores zero-dimensional scales. A lazy safetensors
     # slice accepts an empty index tuple for a scalar, whereas [:] is invalid.
@@ -190,32 +230,11 @@ def _load_projection(
                 source = weights[key][block_columns(win, 16)]
                 copy_checked(linear[dest].view(torch.float8_e4m3fn), source, key)
         if nvfp4:
+            # MV2-EXCEPTION(op): keep load-only scale packing beside its sharding windows;
+            # test_separate_attention_scales_and_padded_segmented_projection certifies
+            # the calibrated projection against an independent dequantized oracle.
             swizzled = torch.ops.trtllm.block_scale_interleave(linear)
             scale.copy_(swizzled.reshape(-1).view(torch.uint8))
-
-
-def _bind_expert_banks(core: Any, weights: Mapping[str, Any]) -> None:
-    for prefix, placement in dynamic_placements(core):
-        host = {}
-        for plane in ("up", "down"):
-            (part,) = core.projections[f"{prefix}experts_{plane}"]
-            ((window, _),) = part.windows
-            part.online = True
-            rows = core.w[part.name].shape[-2:]
-            for expert in range(core.num_experts):
-                key = part.module(expert)
-                weight = weights[key + ".weight"][block_columns(window[1:], 2)].cpu()
-                linear = weights[key + ".weight_scale"][block_columns(window[1:], 16)].cpu()
-                scale = torch.ops.trtllm.block_scale_interleave(
-                    linear.view(torch.uint8).contiguous()
-                )
-                host.setdefault(plane, []).append(pad_expert_weight(weight, rows))
-                host.setdefault(plane + "_weight_scale", []).append(scale.flatten())
-                for suffix in ("input_scale", "weight_scale_2"):
-                    host.setdefault(plane + "_" + suffix, []).append(
-                        weights[key + "." + suffix][()].cpu()
-                    )
-        placement.bind_weights(core.w, prefix, host)
 
 
 def _kv_scale_keys(
@@ -303,7 +322,6 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
                 _load_projection(part, core.w, weights)
             continue
         load_unquantized(core.w[name], entries, weights)
-    _bind_expert_banks(core, weights)
 
     head = model.lm_head
     if head.weight.dtype != torch.float8_e4m3fn:

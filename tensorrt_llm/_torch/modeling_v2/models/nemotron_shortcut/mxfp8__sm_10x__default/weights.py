@@ -10,15 +10,45 @@ from typing import Any
 import torch
 
 from ..manifest import (
+    WeightLayout,
     block_columns,
+    build_manifest,
     check_checkpoint_keys,
     copy_checked,
-    dynamic_placements,
     expert_ids,
     load_unquantized,
     output_head_entry,
-    pad_expert_weight,
 )
+
+
+def plan_weights(model_config: Any) -> tuple[dict, dict, dict]:
+    """Validate the deployment's quantized projections using parameter-free geometry."""
+    layout = WeightLayout.from_config(model_config)
+    manifest, shapes = build_manifest(layout), layout.matrix_shapes()
+    config = model_config.quant_config
+    if (model_config.quant_config_dict or {}).get("lm_head") is not None and not (
+        config.is_module_excluded_from_quantization("lm_head")
+    ):
+        raise ValueError("The MXFP8 text decoder requires a BF16 output head")
+    quantized_shapes = {}
+    for name, shape in shapes.items():
+        sources = {key for key, *_ in manifest[name]}
+        quantized = {
+            key
+            for key in sources
+            if not config.is_module_excluded_from_quantization(key.removesuffix(".weight"))
+        }
+        if not quantized:
+            if len(shape) == 3 and not name.startswith("mtp_"):
+                raise ValueError(f"The MXFP8 decoder requires quantized routed experts: {name}")
+            continue
+        if len(sources) != 1 or name.endswith("_router"):
+            raise ValueError(f"Unsupported MXFP8 text projection: {sorted(quantized)}")
+        rows, cols = shape[-2:]
+        if cols % 32:
+            raise ValueError(f"{name}: the local K dimension must contain complete MXFP8 blocks")
+        quantized_shapes[name] = rows, cols
+    return manifest, shapes, quantized_shapes
 
 
 def _load_projection(
@@ -55,6 +85,9 @@ def _load_projection(
                 scale_key,
             )
         dest_scales = scales if expert is None else scales[local]
+        # MV2-EXCEPTION(op): keep load-only scale packing beside its sharding windows;
+        # test_projection_windows_select_corresponding_scale_blocks certifies the shared
+        # permutation byte for byte against the plain-Torch swizzle.
         dest_scales.copy_(torch.ops.trtllm.block_scale_interleave(linear_scales).reshape(-1))
 
 
@@ -63,6 +96,8 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
     core = model.model
     manifest = core.weight_manifest
     head = model.lm_head.weight
+    # MV2-EXCEPTION(routing): a homogeneous checkpoint's head quantization is resolved
+    # from its tensor header; verify the concrete head dtype when loading its weights.
     if head.dtype != torch.bfloat16:
         raise ValueError("The MXFP8 text decoder requires a BF16 output head")
     head_entry = output_head_entry(core, head)
@@ -80,17 +115,6 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
             )
         else:
             load_unquantized(core.w[name], entries, weights)
-    for prefix, placement in dynamic_placements(core):
-        host = {}
-        for plane in ("up", "down"):
-            name = f"{prefix}experts_{plane}"
-            ((key, (_, *axes), _, _),) = manifest[name]
-            tensors = weights[key][(slice(None), *axes)].cpu()
-            host[plane] = pad_expert_weight(tensors, core.w[name].shape[-2:])
-            scales = weights[key + "_scale"][(slice(None), *block_columns(axes, 32))].cpu()
-            interleaved = torch.ops.trtllm.block_scale_interleave(scales.contiguous())
-            host[plane + "_scale"] = interleaved.view(core.num_experts, -1)
-        placement.bind_weights(core.w, prefix, host)
     load_unquantized(head, head_entry, weights)
     if head.is_cuda:
         torch.cuda.current_stream(head.device).synchronize()

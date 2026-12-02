@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -65,6 +66,8 @@ def output_head_entry(core: Any, head: torch.Tensor) -> list[tuple[Any, ...]]:
 def check_checkpoint_keys(
     weights: Mapping[str, Any], expected: set[str], *, mtp_enabled: bool
 ) -> None:
+    # MV2-EXCEPTION(routing): the loader first exposes the checkpoint's tensor-name set;
+    # compare it with the deployment plan here before reading tensor contents.
     ignored = excluded_prefixes(mtp_enabled)
     provided = {key for key in weights if not key.startswith(ignored)}
     if expected != provided:
@@ -73,29 +76,13 @@ def check_checkpoint_keys(
 
 
 def copy_checked(target: torch.Tensor, source: torch.Tensor, key: str) -> None:
+    # MV2-EXCEPTION(routing): tensor shapes and dtypes are known only after reading weights;
+    # reject incompatible checkpoint contents here before copying them.
     if source.shape != target.shape or source.dtype != target.dtype:
         raise ValueError(
             f"{key}: expected {target.shape} {target.dtype}, got {source.shape} {source.dtype}"
         )
     target.copy_(source, non_blocking=True)
-
-
-def dynamic_placements(core: Any) -> Iterator[tuple[str, Any]]:
-    return (
-        (prefix, placement)
-        for prefix, placement in core.expert_placements.items()
-        if placement.layer_load_balancer.is_dynamic_routing()
-    )
-
-
-def pad_expert_weight(weight: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
-    """Keep the checkpoint mapping when the native layout already fits."""
-    if tuple(weight.shape[-2:]) == tuple(shape):
-        return weight
-    rows, cols = weight.shape[-2:]
-    padded = weight.new_zeros((*weight.shape[:-2], *shape))
-    padded[..., :rows, :cols].copy_(weight)
-    return padded
 
 
 def expert_ids(selection: slice | Iterable[int]) -> Iterable[int]:
@@ -106,7 +93,7 @@ def load_unquantized(
     target: torch.Tensor, entries: Sequence[tuple[Any, ...]], weights: Mapping[str, Any]
 ) -> None:
     for key, window, rows, transform in entries:
-        if window and isinstance(window[0], list):
+        if window and isinstance(window[0], (list, tuple)):
             for slot, expert in enumerate(window[0]):
                 copy_checked(target[slot], weights[key][(expert, *window[1:])], key)
             continue
@@ -180,12 +167,13 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
         """The post-mixer norm (under block prefix `p`) and the MoE itself."""
         e = p + "moe."
         el, il, si = core.local_experts, core.expert_inter, core.shared_inter
-        placement = core.expert_placements.get(dst)
-        experts = (
-            placement.initial_local_expert_ids
-            if placement is not None
-            else slice(expert_rank * el, (expert_rank + 1) * el)
-        )
+        assignments = getattr(core, "expert_slot_ids", None)
+        if assignments is None:
+            assignments = {
+                prefix: placement.slots.slot_experts
+                for prefix, placement in core.expert_placements.items()
+            }
+        experts = assignments.get(dst, slice(expert_rank * el, (expert_rank + 1) * el))
         return {
             f"{dst}pre_moe_norm": [(p + "pre_moe_layernorm.weight", None, None, None)],
             f"{dst}router": [(e + "gate.weight", None, None, None)],
@@ -277,3 +265,119 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
     out["embed"] = [(_PREFIX + "embed_tokens.weight", None, None, None)]
 
     return out
+
+
+@dataclass(frozen=True)
+class WeightLayout:
+    """Parameter-free rank geometry used before allocation and by weight planning."""
+
+    slices: Mapping[str, int]
+    tp_size: int
+    hidden: int
+    kinds: Sequence[str]
+    heads_q: int
+    heads_kv: int
+    heads_kv_global: int
+    head_dim: int
+    index_dim: int
+    index_topk: int | None
+    gdp_heads: int
+    gdp_v: int
+    gdp_conv_sections: Sequence[int]
+    m: int
+    inter: int
+    shared_inter: int
+    local_experts: int
+    expert_inter: int
+    num_experts: int
+    latent: int
+    mtp_enabled: bool
+    expert_slot_ids: Mapping[str, tuple[int, ...]]
+
+    @classmethod
+    def from_config(cls, model_config: Any) -> WeightLayout:
+        from .expert_placement import placement_slots
+
+        cfg, mapping = model_config.pretrained_config, model_config.mapping
+        tp = 1 if mapping.enable_attention_dp else mapping.tp_size
+        spec = model_config.spec_config
+        slots = placement_slots(
+            model_config,
+            cfg.block_types,
+            ("shortcut_moe_attn", "shortcut_moe_gdp"),
+            cfg.n_routed_experts,
+        )
+        return cls(
+            slices=dict(
+                tp_rank=0 if mapping.enable_attention_dp else mapping.tp_rank,
+                moe_ep_rank=mapping.moe_ep_rank,
+                moe_tp_rank=mapping.moe_tp_rank,
+            ),
+            tp_size=tp,
+            hidden=cfg.hidden_size,
+            kinds=tuple(cfg.block_types),
+            heads_q=cfg.num_attention_heads // tp,
+            heads_kv=max(1, cfg.num_key_value_heads // tp),
+            heads_kv_global=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim,
+            index_dim=cfg.index_head_dim,
+            index_topk=cfg.index_topk,
+            gdp_heads=cfg.gdp_num_heads // tp,
+            gdp_v=cfg.gdp_num_heads // tp * cfg.gdp_head_dim,
+            gdp_conv_sections=tuple(width // tp for width in cfg.gdp_conv_section_widths),
+            m=cfg.gdp_num_householder,
+            inter=cfg.intermediate_size // tp,
+            shared_inter=cfg.moe_shared_expert_intermediate_size // tp,
+            local_experts=cfg.n_routed_experts // mapping.moe_ep_size,
+            expert_inter=cfg.moe_intermediate_size // mapping.moe_tp_size,
+            num_experts=cfg.n_routed_experts,
+            latent=cfg.moe_latent_size,
+            mtp_enabled=spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model(),
+            expert_slot_ids={prefix: value.slot_experts for prefix, value in slots.items()},
+        )
+
+    def matrix_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Logical local matrix dimensions, before quantized padding or packing."""
+        out = {}
+
+        def attention(prefix: str) -> None:
+            out[prefix + "qkv"] = (
+                (self.heads_q + 2 * self.heads_kv) * self.head_dim,
+                self.hidden,
+            )
+            out[prefix + "o"] = (self.hidden, self.heads_q * self.head_dim)
+            if self.index_topk is not None:
+                out[prefix + "idx"] = (2 * self.index_dim, self.hidden)
+
+        def moe(prefix: str) -> None:
+            slots = len(self.expert_slot_ids.get(prefix, ())) or self.local_experts
+            out.update(
+                {
+                    prefix + "router": (self.num_experts, self.hidden),
+                    prefix + "fc1_latent": (self.latent, self.hidden),
+                    prefix + "fc2_latent": (self.hidden, self.latent),
+                    prefix + "experts_up": (slots, self.expert_inter, self.latent),
+                    prefix + "experts_down": (slots, self.latent, self.expert_inter),
+                    prefix + "shared_up": (self.shared_inter, self.hidden),
+                    prefix + "shared_down": (self.hidden, self.shared_inter),
+                }
+            )
+
+        for i, kind in enumerate(self.kinds):
+            prefix = f"l{i}_"
+            if kind in ("linear_attention", "shortcut_moe_gdp"):
+                projected = self.gdp_v + sum(self.gdp_conv_sections) + (self.m + 1) * self.gdp_heads
+                out[prefix + "gdp_in"] = (projected, self.hidden)
+                out[prefix + "gdp_out"] = (self.hidden, self.gdp_v)
+            if kind == "shortcut_moe_attn":
+                attention(prefix)
+            if kind == "mlp":
+                out[prefix + "up"] = (self.inter, self.hidden)
+                out[prefix + "down"] = (self.hidden, self.inter)
+            if kind in ("shortcut_moe_attn", "shortcut_moe_gdp"):
+                moe(prefix)
+        if self.mtp_enabled:
+            out["mtp_eh"] = (self.hidden, 2 * self.hidden)
+            attention("mtp_")
+            moe("mtp_")
+        return out

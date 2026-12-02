@@ -100,7 +100,10 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_build_manifest_reassembles_every_rank_shard(monkeypatch):
+def test_build_manifest_reassembles_every_rank_shard(monkeypatch, tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
     from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
@@ -211,6 +214,21 @@ def test_build_manifest_reassembles_every_rank_shard(monkeypatch):
         sl = slice(ep_rank * 2, (ep_rank + 1) * 2)
         torch.testing.assert_close(up_full, full_weights[p0 + "moe.experts.up_proj"][sl])
         torch.testing.assert_close(down_full, full_weights[p0 + "moe.experts.down_proj"][sl])
+
+    # Catalog slot assignments are tuples and may reorder or replicate experts.
+    # A lazy bank supports basic tensor windows, so stream these expert rows separately.
+    bank_key = p0 + "moe.experts.up_proj"
+    bank_path = tmp_path / "expert_bank.safetensors"
+    save_file({bank_key: full_weights[bank_key]}, str(bank_path))
+    slots = (3, 1, 3)
+    window = (slots, slice(1, 5), slice(3, 8))
+    loaded = torch.empty((len(slots), 4, 5), dtype=torch.bfloat16)
+    with safe_open(str(bank_path), framework="pt", device="cpu") as checkpoint:
+        load_unquantized(
+            loaded, [(bank_key, window, None, None)], {bank_key: checkpoint.get_slice(bank_key)}
+        )
+    expected = torch.stack([full_weights[bank_key][expert, 1:5, 3:8] for expert in slots])
+    torch.testing.assert_close(loaded, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed GDP state")

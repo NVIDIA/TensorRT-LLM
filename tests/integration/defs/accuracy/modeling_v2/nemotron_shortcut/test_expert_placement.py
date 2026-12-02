@@ -3,7 +3,6 @@
 """Exercise logical-to-physical expert routing with real weight banks."""
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -47,25 +46,13 @@ def baseline_tokens():
 
 
 @pytest.mark.skip_less_device(4)
-def test_hot_expert_replica_uses_migrated_weight_planes(llm_venv):
-    from tensorrt_llm._utils import get_sm_version
-
-    from ....common import venv_mpi_check_call
-
-    if get_sm_version() not in (100, 103):
-        pytest.skip("Online placement requires host-accessible Grace Blackwell device weights")
-    worker = Path(__file__).resolve().with_name("_expert_migration.py")
-    venv_mpi_check_call(llm_venv, ["mpirun", "--allow-run-as-root", "-n", "4"], [str(worker)])
-
-
-@pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize(
-    ("checkpoint", "online"),
-    [("bf16", False), ("mxfp8", False), ("nvfp4", False)],
+    "checkpoint",
+    ["bf16", "mxfp8", "nvfp4"],
     indirect=["checkpoint"],
     ids=["bf16-static", "mxfp8-static", "nvfp4-static"],
 )
-def test_expert_placement_preserves_generation(checkpoint, online, baseline_tokens):
+def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
     if not checkpoint.is_dir():
         pytest.skip(f"Checkpoint unavailable: {checkpoint}")
     cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
@@ -78,7 +65,7 @@ def test_expert_placement_preserves_generation(checkpoint, online, baseline_toke
     config = MoeLoadBalancerConfig(
         num_slots=len(placement),
         initial_global_assignments=assignments,
-        layer_updates_per_iter=int(online),
+        layer_updates_per_iter=0,
     )
     expected = baseline_tokens(checkpoint)
     assert all(expected)

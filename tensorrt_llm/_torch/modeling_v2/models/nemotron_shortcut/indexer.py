@@ -23,6 +23,7 @@ from tensorrt_llm._utils import maybe_pin_memory
 from .attention_metadata import generation_width
 from .ops.attention.index_key_store import index_key_store
 from .ops.attention.index_pool_rows import index_pool_rows
+from .ops.attention.index_scores import index_scores
 from .ops.attention.index_topk_rows import index_topk_rows
 
 _PREFILL_ROWS = 64
@@ -160,23 +161,30 @@ class IndexPlan:
                     device=q.device,
                 )[:, : work.width]
             else:
-                logits = self.buffers.logits
-            index_topk_rows(
+                logits = self.buffers.logits[: work.end - work.start]
+            index_scores(
                 q[rows],
                 self.layout.views[layer],
-                self.offsets,
+                self.offsets[:, 0],
                 self.layout.slot_scale,
-                self.layout.layer_in_pool[layer],
                 self.requests[rows],
                 self.lengths[rows],
                 work.tile_starts,
                 work.tile_sizes,
                 logits,
-                indices[rows],
-                None if out is None else out[:, rows],
                 work.splits,
                 work.block_m,
             )
+            index_topk_rows(logits, self.lengths[rows], indices[rows])
+            if out is not None:
+                index_pool_rows(
+                    indices[rows],
+                    self.requests[rows],
+                    self.offsets,
+                    self.layout.layer_in_pool[layer],
+                    self.layout.views[layer].shape[1],
+                    out[:, rows],
+                )
         return indices[:n] if out is None else out
 
     def attend_nvfp4(

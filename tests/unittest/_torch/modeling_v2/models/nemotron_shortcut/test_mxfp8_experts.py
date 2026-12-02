@@ -16,6 +16,8 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__def
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="native MXFP8 projections require Blackwell SM100/SM103",
 )
+# MV2-EXCEPTION(unit-test): PR #22978 regression for an expert that becomes active
+# across the 128-row tile boundary after capture; full-model decode uses fewer rows.
 def test_mxfp8_block_scales_and_slot_weights_across_graph_replay():
     device = torch.device("cuda")
     experts, width, padded = 3, 160, 256
