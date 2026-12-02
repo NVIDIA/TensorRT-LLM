@@ -19,6 +19,10 @@ path must not reach MpiPoolSession (NameError: MPIPoolExecutor, #20647).
 """
 
 import multiprocessing
+import os
+import signal
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -99,6 +103,18 @@ def test_single_device_build_forwards_a_supplied_session(monkeypatch, created, o
     assert mpi_session is supplied
 
 
+def test_single_device_build_rejects_rpc_without_a_session(monkeypatch, created):
+    """The RPC proxy would build an MpiPoolSession, which needs mpi4py."""
+    calls, _ = created
+    monkeypatch.setattr(executor_module, "ENABLE_MULTI_DEVICE", False)
+    llm_args = SimpleNamespace(orchestrator_type="rpc")
+
+    with pytest.raises(ValueError, match="orchestrator_type='rpc'"):
+        GenerationExecutor.create(model_world_size=1, world_size=1, llm_args=llm_args)
+
+    assert calls == []
+
+
 def test_process_pool_session_runs_and_shuts_down():
     """The session create() falls back to must be constructible (#20647)."""
     session = ProcessPoolExecutorSession(
@@ -123,3 +139,30 @@ def test_process_pool_session_abort_kills_its_workers():
     for worker in workers:
         worker.join(timeout=30)
         assert not worker.is_alive()
+
+
+_ABANDON_WITH_A_STUCK_WORKER = """
+import multiprocessing
+import time
+
+from tensorrt_llm.executor.utils import ProcessPoolExecutorSession
+
+if __name__ == "__main__":
+    session = ProcessPoolExecutorSession(
+        n_workers=1, mp_context=multiprocessing.get_context("spawn"))
+    session.submit_sync(abs, -1)
+    session.submit(time.sleep, 600)
+    session.abandon()
+"""
+
+
+def test_process_pool_session_abandon_lets_the_interpreter_exit(tmp_path):
+    """A stuck worker must not hang interpreter exit once a dead engine is abandoned."""
+    script = tmp_path / "abandon_with_a_stuck_worker.py"
+    script.write_text(_ABANDON_WITH_A_STUCK_WORKER)
+    proc = subprocess.Popen([sys.executable, str(script)], start_new_session=True)
+    try:
+        assert proc.wait(timeout=120) == 0
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
