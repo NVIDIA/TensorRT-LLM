@@ -13,7 +13,7 @@ from tensorrt_llm._torch.configs import HYV4FlashConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, modeling_v2_resolve
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash import routing
-from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -76,21 +76,47 @@ def test_admitted_layouts_route_to_the_target(member, dfly2) -> None:
 
 
 @pytest.mark.parametrize(
-    "config_kwargs, capability, missed",
+    "config_kwargs, llm_kwargs, capability, missed",
     [
-        (dict(hidden_size=4096, **_MEMBERS["tp4"]), _SM103, "config shape"),
-        (dict(world_size=2, tp_size=2, moe_tp_size=2, moe_ep_size=1), _SM103, r"world_size=2\b"),
-        (dict(_MEMBERS["tp4"]), (10, 7), r"compute capability \(10, 7\)"),
+        (dict(hidden_size=4096, **_MEMBERS["tp4"]), {}, _SM103, "config shape"),
+        (
+            dict(world_size=2, tp_size=2, moe_tp_size=2, moe_ep_size=1),
+            {},
+            _SM103,
+            r"world_size=2\b",
+        ),
+        (dict(_MEMBERS["tp4"]), {}, (10, 7), r"compute capability \(10, 7\)"),
         (
             dict(spec_config=_dflash(speculative_model="/tmp/draft_model"), **_MEMBERS["tep4"]),
+            {},
             _SM103,
             "separate draft checkpoint",
         ),
-        (dict(vision_act="gelu_pytorch_tanh", **_MEMBERS["tp4"]), _SM103, "vision GELU"),
+        (
+            dict(spec_config=_dflash(attention_backend="TRTLLM"), **_MEMBERS["tep4"]),
+            {},
+            _SM103,
+            "attention_backend TRTLLM",
+        ),
+        (
+            dict(_MEMBERS["tep4"]),
+            dict(kv_cache_config=KvCacheConfig(tokens_per_block=64)),
+            _SM103,
+            "tokens_per_block 64",
+        ),
+        (dict(vision_act="gelu_pytorch_tanh", **_MEMBERS["tp4"]), {}, _SM103, "vision GELU"),
     ],
-    ids=["other-shape", "tp2-moe-tp2", "sm107", "separate-draft", "vision-act"],
+    ids=[
+        "other-shape",
+        "tp2-moe-tp2",
+        "sm107",
+        "separate-draft",
+        "draft-trtllm-attention",
+        "64-token-pages",
+        "vision-act",
+    ],
 )
-def test_rejected_configs_raise_no_target(config_kwargs, capability, missed) -> None:
+def test_rejected_configs_raise_no_target(config_kwargs, llm_kwargs, capability, missed) -> None:
     config = _model_config(**config_kwargs)
     with pytest.raises(NoTarget, match=missed):
-        routing.route(config, TorchLlmArgs(model=_DUMMY_MODEL), capability)
+        routing.route(config, TorchLlmArgs(model=_DUMMY_MODEL, **llm_kwargs), capability)

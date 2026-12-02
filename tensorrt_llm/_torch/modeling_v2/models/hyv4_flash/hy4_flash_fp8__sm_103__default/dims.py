@@ -384,7 +384,7 @@ def dims(core) -> SimpleNamespace:
         rms_eps=float(text.rms_norm_eps),
         #: The engine's per-step token budget.
         max_num_tokens=int(model_config.max_num_tokens),
-        # The PyTorch flow carries no `tokens_per_block` on ModelConfig; the DSA pool uses 32.
+        # The PyTorch flow carries no `tokens_per_block` on ModelConfig; routing admits only 32.
         tokens_per_block=int(getattr(model_config, "tokens_per_block", 0) or 32),
         max_seq_len=int(getattr(model_config, "max_seq_len", 0) or 0),
         max_batch=int(getattr(model_config, "max_batch_size", 0) or 0),

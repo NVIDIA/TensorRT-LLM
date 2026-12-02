@@ -53,6 +53,9 @@ _GEOMETRY = {
 
 _SPARSE_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
 
+# The page size the target's attention calls pass; the KV cache manager pages by the engine's.
+_TOKENS_PER_BLOCK = 32
+
 
 def layout(mapping: Mapping) -> Optional[str]:
     """The ``_LAYOUTS`` name of ``mapping``, or None.
@@ -111,6 +114,10 @@ def speculation_refused(spec_config, model: Optional[str] = None) -> list[str]:
         "with a draft tree": (
             spec_config.max_total_draft_tokens not in (None, spec_config.max_draft_len)
         ),
+        # The drafter attends the target's sparse pools and keeps no context cache of its own.
+        f"with attention_backend {spec_config.attention_backend} (only VANILLA)": (
+            spec_config.attention_backend != "VANILLA"
+        ),
     }
     return [name for name, present in refused.items() if present]
 
@@ -160,6 +167,12 @@ def route(
         raise NoTarget(
             f"speculative decoding {', '.join(refused)}; the target runs the checkpoint's DFly2 "
             "drafting (five drafts) or no speculative decoding"
+        )
+    tokens_per_block = llm_args.kv_cache_config.tokens_per_block
+    if tokens_per_block != _TOKENS_PER_BLOCK:
+        raise NoTarget(
+            f"kv_cache_config.tokens_per_block {tokens_per_block}; the target's attention calls "
+            f"address {_TOKENS_PER_BLOCK}-token pages"
         )
     from .hy4_flash_fp8__sm_103__default.dims import config_problems
 
