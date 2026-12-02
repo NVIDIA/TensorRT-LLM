@@ -238,6 +238,7 @@ def test_backoff_gates_agreed_need_adjustment():
 def test_rebalance_gate(xcvr, disabled, expected):
     g = types.SimpleNamespace(
         enable_kv_pool_rebalance=True,
+        _sleeping_memory_tags=set(),
         kv_cache_transceiver=xcvr,
         _disagg_rebalance_disabled=disabled,
         kv_connector_manager=None,
