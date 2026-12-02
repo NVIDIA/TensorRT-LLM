@@ -661,6 +661,26 @@ class TestOpenAIChatIntegration:
         assert postproc.chat_template_kwargs["enable_thinking"] is thinking
         assert postproc.tool_parser_grammar_constrained is True
 
+    @pytest.mark.parametrize("backend", [None, "llguidance", "xgrammar"])
+    def test_named_tool_choice_needs_xgrammar(self, required_chat_client, backend):
+        client, server, rendered = required_chat_client
+        server.generator.args.guided_decoding_backend = backend
+        body = self.required_body()
+        body["tool_choice"] = {"type": "function", "function": {"name": "ping"}}
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        if backend != "xgrammar":
+            # Only xgrammar compiles the structural tag that forces the call.
+            assert response.status_code == 400, response.text
+            assert "xgrammar" in response.text
+            assert "generation" not in rendered
+            return
+        assert response.status_code == 200, response.text
+        assert rendered["generation"]["sampling_params"].guided_decoding is not None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        assert postproc.tool_parser_grammar_constrained is True
+
     @pytest.mark.parametrize("required_chat_client", ["nemotron_h"], indirect=True)
     @pytest.mark.parametrize(
         ("thinking", "token_ids"),
