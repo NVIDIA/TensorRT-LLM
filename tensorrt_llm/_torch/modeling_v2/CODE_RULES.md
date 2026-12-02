@@ -265,21 +265,18 @@ this layer.
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
   with the reason it is there; and a test that runs every entry of `CELLS` and
   compares the result with `reference`.
-- An op wraps one kernel call and handles one weight quantization format, such
-  as FP8 or NVFP4. This is about the format of the weights, not the dtype of a
-  tensor. When one of several kernels is picked by the input shape, the choice
-  is written in the op, not in a module.
+- An op wraps one kernel call. A fused kernel, which computes in one launch what
+  several kernels would, is still one kernel, so it is one op. Code that calls
+  several kernels one after another is not an op: each of those kernels has its
+  own op, and the sequence is written in the Target's `forward` or in a module.
+  Every kernel then has its own reference and test, and `forward` shows every
+  kernel the step runs.
+- An op handles one weight quantization format, such as FP8 or NVFP4. This is
+  about the format of the weights, not the dtype of a tensor. When one of several
+  kernels is picked by the input shape, the choice is written in the op, not in a
+  module.
 - When a kernel accepts some inputs and computes a wrong result for them, the op
   rejects those inputs in `is_valid`.
-- Orchestration is not an op. Python code that calls several kernels one after
-  another is orchestration. Do not wrap it in an `OpWrapper`: write those ops out
-  one after another in the Target's `forward` or in a module, so that a reader
-  sees that they could still be fused.
-
-**Suggestions**
-
-- Fusion is encouraged. A fused kernel does in one launch what several kernels
-  did before. It is still one kernel, so it is one op.
 
 **Allowed exceptions**
 
