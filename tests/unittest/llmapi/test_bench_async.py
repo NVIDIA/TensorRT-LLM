@@ -541,3 +541,176 @@ async def test_async_benchmark_duration():
     # and finish before the deadline, which is why the CLI rejects that
     # combination.
     assert 1 <= len(stats.requests) < 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("with_adapter", [False, True])
+async def test_multi_turn_preserves_stream_mode_adapter_and_complete_tokens(
+    monkeypatch, streaming, with_adapter
+):
+    from types import SimpleNamespace
+
+    from tensorrt_llm.bench.benchmark.utils import asynchronous
+    from tensorrt_llm.executor.request import LoRARequest
+
+    now = 1
+
+    class TurnOutput:
+        def __init__(self, request_id, token_ids):
+            self.id = request_id
+            self.token_ids = token_ids
+            self.outputs = []
+            self.finished = False
+            self.decoding_iter = 0
+
+        async def aresult(self):
+            nonlocal now
+            now = self.id * 100 + 80
+            self.outputs = [SimpleNamespace(token_ids=self.token_ids)]
+            self.finished = True
+            return self
+
+        async def __aiter__(self):
+            nonlocal now
+            now = self.id * 100 + 10
+            yield self
+            now = self.id * 100 + 20
+            self.outputs = [SimpleNamespace(token_ids=self.token_ids[:1])]
+            yield self
+            await self.aresult()
+            yield self
+
+    def generate_async(*args, **kwargs):
+        request_id = llm.generate_async.call_count
+        return TurnOutput(request_id, [request_id * 2, request_id * 2 + 1])
+
+    monkeypatch.setattr(
+        asynchronous,
+        "time",
+        SimpleNamespace(perf_counter=lambda: 0, perf_counter_ns=lambda: now),
+    )
+    llm = MagicMock(spec=LLM)
+    llm.generate_async.side_effect = generate_async
+    tokenizer = MagicMock()
+    observed = []
+
+    def render(messages, **kwargs):
+        observed.append([message["content"] for message in messages])
+        return [1, 2]
+
+    tokenizer.apply_chat_template.side_effect = render
+    tokenizer.decode.side_effect = lambda ids, **_: ",".join(map(str, ids))
+    outbox = asyncio.Queue()
+    manager = LlmManager(llm, outbox, streaming=streaming, tokenizer=tokenizer)
+    adapter = (
+        LoRARequest(lora_name="test", lora_int_id=1, lora_path="/unused") if with_adapter else None
+    )
+    request = InferenceRequest(
+        task_id=0,
+        input_ids=[1, 2],
+        output_tokens=8,
+        turns=["q1", "q2"],
+        lora_request=adapter,
+    )
+
+    await manager.process_request(request, SamplingParams(), PostprocParams())
+
+    assert observed == [["q1"], ["q1", "2,3", "q2"]]
+    assert llm.generate_async.call_count == 2
+    for call in llm.generate_async.call_args_list:
+        assert call.kwargs["streaming"] is streaming
+        assert call.kwargs.get("lora_request") is request.lora_request
+    result = outbox.get_nowait()
+    assert result.time_on_first_token == (120 if streaming else 180)
+    assert result.end_timestamp == 280
+    assert result.tokens == [2, 3, 4, 5]
+    assert result.response_is_final
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_stream_failure_is_not_recorded_as_completion():
+    from types import SimpleNamespace
+
+    class TurnOutput:
+        async def aresult(self):
+            return SimpleNamespace(
+                outputs=[SimpleNamespace(token_ids=[3])], finished=True, id=0, decoding_iter=0
+            )
+
+        async def __aiter__(self):
+            yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[3])])
+            raise RuntimeError("stream failed")
+
+    llm = MagicMock(spec=LLM)
+    llm.generate_async.return_value = TurnOutput()
+    tokenizer = MagicMock()
+    tokenizer.apply_chat_template.return_value = [1, 2]
+    tokenizer.decode.return_value = "answer"
+    outbox = asyncio.Queue()
+    manager = LlmManager(llm, outbox, streaming=True, tokenizer=tokenizer)
+    request = InferenceRequest(task_id=0, input_ids=[1, 2], output_tokens=8, turns=["q1", "q2"])
+
+    with pytest.raises(RuntimeError, match="stream failed"):
+        await manager.process_request(request, SamplingParams(), PostprocParams())
+
+    assert outbox.empty()
+    llm.generate_async.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_preserves_first_token_after_an_empty_turn(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm.bench.benchmark.utils import asynchronous
+    from tensorrt_llm.bench.dataclasses.reporting import StatsKeeper
+
+    now = 1
+
+    class TurnOutput:
+        def __init__(self, request_id, token_ids):
+            self.id = request_id
+            self.token_ids = token_ids
+            self.outputs = []
+            self.finished = False
+            self.decoding_iter = 0
+
+        async def aresult(self):
+            nonlocal now
+            now = self.id * 100 + 30
+            self.outputs = [SimpleNamespace(token_ids=self.token_ids)]
+            self.finished = True
+            return self
+
+        async def __aiter__(self):
+            nonlocal now
+            now = self.id * 100
+            self.outputs = [SimpleNamespace(token_ids=self.token_ids[:1])]
+            yield self
+            await self.aresult()
+            yield self
+
+    monkeypatch.setattr(
+        asynchronous,
+        "time",
+        SimpleNamespace(perf_counter=lambda: 0, perf_counter_ns=lambda: now),
+    )
+    llm = MagicMock(spec=LLM)
+    llm.generate_async.side_effect = [TurnOutput(1, []), TurnOutput(2, [8, 9])]
+    tokenizer = MagicMock()
+    tokenizer.apply_chat_template.return_value = [1, 2]
+    tokenizer.decode.side_effect = lambda ids, **_: ",".join(map(str, ids))
+    outbox = asyncio.Queue()
+    manager = LlmManager(llm, outbox, streaming=True, tokenizer=tokenizer)
+    request = InferenceRequest(task_id=0, input_ids=[1, 2], output_tokens=8, turns=["q1", "q2"])
+
+    await manager.process_request(request, SamplingParams(), PostprocParams())
+
+    result = outbox.get_nowait()
+    assert result.time_on_first_token == 200
+    assert result.tokens == [8, 9]
+    statistics = StatsKeeper()
+    statistics.register_request_perf_item(result)
+    record = statistics.requests[result.request_id]
+    assert record.time_to_first_token == 199
+    assert record.intertoken_latency == 30

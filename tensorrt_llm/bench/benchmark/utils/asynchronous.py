@@ -212,11 +212,20 @@ class LlmManager:
                     input_ids,
                     sampling_params=sampling_params,
                     _postproc_params=post_proc_params,
-                    streaming=False)
-                response: RequestOutput = await output.aresult()
-
-                if turn_id == 0 and time_on_first_token is None:
-                    time_on_first_token = time.perf_counter_ns()
+                    streaming=self.streaming,
+                    lora_request=request.lora_request)
+                if self.streaming:
+                    async for step in output:
+                        if (time_on_first_token is None
+                                and any(beam.token_ids
+                                        for beam in step.outputs)):
+                            time_on_first_token = time.perf_counter_ns()
+                    # The iterator updates the same cumulative result in place.
+                    response = output
+                else:
+                    response = await output.aresult()
+                    if turn_id == 0:
+                        time_on_first_token = time.perf_counter_ns()
 
                 turn_tokens = list(
                     chain(*(beam.token_ids for beam in response.outputs)))

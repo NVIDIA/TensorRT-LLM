@@ -39,7 +39,7 @@ class RuntimeConfig(BaseModel):
     iteration_log: Optional[Path] = None
     explicit_cli_keys: Optional[Set[str]] = None
 
-    def get_llm_args(self) -> Dict:
+    def get_llm_args(self, *, infer_max_num_tokens: bool = False) -> Dict:
         model = self.model_path or self.model
 
         llm_args = {
@@ -55,7 +55,8 @@ class RuntimeConfig(BaseModel):
             "enable_chunked_prefill": self.settings_config.chunking,
             "decoding_config": self.decoding_config.get_decoding_config(),
             "max_batch_size": self.settings_config.max_batch_size,
-            "max_num_tokens": self.settings_config.max_num_tokens,
+            "max_num_tokens": (None if infer_max_num_tokens else
+                               self.settings_config.max_num_tokens),
         }
 
         backend_config_map = {

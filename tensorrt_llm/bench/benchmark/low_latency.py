@@ -75,7 +75,8 @@ from tensorrt_llm.sampling_params import SamplingParams
     "--max_seq_len",
     type=int,
     default=None,
-    help="Maximum sequence length.",
+    help="Maximum sequence length. Multi-turn benchmarks default to the "
+    "model's context limit, which can require larger runtime buffers.",
 )
 @optgroup.group(
     "Engine Input Configuration",
@@ -239,6 +240,11 @@ def latency_command(
 
         metadata.dataset_path = options.dataset_path
 
+    has_multi_turn = any(request.is_multi_turn for request in requests)
+    if has_multi_turn and options.modality is not None:
+        raise click.UsageError(
+            "Multi-turn latency benchmarking supports text conversations only.")
+
     if options.modality is None:
         # Log dataset info
         # NOTE: This table is only accurate for non-multimodal models.
@@ -251,9 +257,10 @@ def latency_command(
 
     exec_settings = get_settings(params, metadata, bench_env.model,
                                  bench_env.checkpoint_path)
-    kwargs_max_sql = options.max_seq_len or metadata.max_sequence_length
-    logger.info(f"Setting PyTorch max sequence length to {kwargs_max_sql}")
-    kwargs["max_seq_len"] = kwargs_max_sql
+    if not has_multi_turn:
+        kwargs_max_sql = options.max_seq_len or metadata.max_sequence_length
+        logger.info(f"Setting PyTorch max sequence length to {kwargs_max_sql}")
+        kwargs["max_seq_len"] = kwargs_max_sql
 
     exec_settings["model"] = options.model
     exec_settings["revision"] = bench_env.revision
@@ -277,15 +284,18 @@ def latency_command(
     runtime_config = RuntimeConfig(**exec_settings)
 
     llm = None
-    kwargs = kwargs | runtime_config.get_llm_args()
+    kwargs = kwargs | runtime_config.get_llm_args(
+        infer_max_num_tokens=has_multi_turn)
+    if has_multi_turn and options.max_seq_len is not None:
+        kwargs["max_seq_len"] = options.max_seq_len
     kwargs['backend'] = options.backend
     if bench_env.telemetry_config is not None:
         kwargs["telemetry_config"] = bench_env.telemetry_config
 
     runtime_config.settings_config.max_batch_size = kwargs.get(
         "max_batch_size", runtime_config.settings_config.max_batch_size)
-    runtime_config.settings_config.max_num_tokens = kwargs.get(
-        "max_num_tokens", runtime_config.settings_config.max_num_tokens)
+    if kwargs.get("max_num_tokens") is not None:
+        runtime_config.settings_config.max_num_tokens = kwargs["max_num_tokens"]
 
     # Set environment variables for setting runtime options.
     default_env_overrides = {
@@ -322,8 +332,7 @@ def latency_command(
         sampling_params = SamplingParams(**sampler_args)
 
         post_proc_params = None  # No detokenization
-        multi_turn_tokenizer = tokenizer if any(
-            request.is_multi_turn for request in requests) else None
+        multi_turn_tokenizer = tokenizer if has_multi_turn else None
 
         # Perform warmup if requested.
         if options.warmup > 0:
