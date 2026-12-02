@@ -22,7 +22,7 @@ import contextlib
 import inspect
 import json
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import nvtx
 import torch
@@ -172,12 +172,13 @@ class EngineRunner:
         assert executor.model_engine is not None and executor.resource_manager is not None
         self.model_engine = executor.model_engine
         self.resource_manager = executor.resource_manager
-        self.kv_cache_manager = self.resource_manager.get_resource_manager(
+        kv_cache_manager = self.resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        assert self.model_engine.model is not None
+        assert kv_cache_manager is not None and self.model_engine.model is not None
+        self.kv_cache_manager = kv_cache_manager
         self.model = self.model_engine.model
-        self.model_config = self.model.model_config
+        self.model_config: Any = self.model.model_config
         self._cache_regions = cache_regions(self.kv_cache_manager)
         logger.info(
             f"Layer-wise benchmarks: {len(self._cache_regions)} cache pools, "
@@ -204,8 +205,9 @@ class EngineRunner:
     def _build_batch(
         self, batch_size: int, request_id_begin: int, draft_len: int, seq_len_kv_cache: int
     ) -> ScheduledRequests:
-        assert self.model_engine._runner is not None
-        factory = self.model_engine._runner._dummy_requests
+        # The decoder runner's dummy-request factory: the batches its own CUDA-graph warmup uses.
+        runner: Any = self.model_engine._runner
+        factory = runner._dummy_requests
         config = factory._config
         width = factory.get_runtime_tokens_per_gen_step(draft_len) - 1
         add_kwargs = {}

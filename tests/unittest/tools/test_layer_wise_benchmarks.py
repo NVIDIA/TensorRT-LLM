@@ -439,6 +439,7 @@ def test_gpt_oss_gen_engine(llm_root, world_size, tmp_path):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        timeout=1800,
     )
     print(result.stdout)
     assert result.returncode == 0
