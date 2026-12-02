@@ -111,8 +111,14 @@ class SADraftEnhancer:
             # slice + .contiguous() below compacts memory so the stride
             # matches the kernel expectation.
             gen_accepted = accepted_tokens[num_contexts:, : max_draft_len + 1].contiguous()
+            gen_num_accepted = num_accepted_tokens[num_contexts:]
 
             self._ensure_stream()
+            # Keep the inputs and any replaced result buffers alive through queued SA work.
+            gen_accepted.record_stream(self._sa_stream)
+            gen_num_accepted.record_stream(self._sa_stream)
+            self.sa_match_len.record_stream(self._sa_stream)
+            self.sa_draft_tokens.record_stream(self._sa_stream)
             main_stream = torch.cuda.current_stream()
             self._sa_stream.wait_stream(main_stream)
 
@@ -121,14 +127,14 @@ class SADraftEnhancer:
                     match_len, draft_tokens_sa = sa_manager.extend_global(
                         gen_request_ids,
                         gen_accepted,
-                        num_accepted_tokens[num_contexts:],
+                        gen_num_accepted,
                         max_draft_len,
                     )
                 else:
                     match_len, draft_tokens_sa = sa_manager.extend(
                         gen_request_ids,
                         gen_accepted,
-                        num_accepted_tokens[num_contexts:],
+                        gen_num_accepted,
                         max_draft_len,
                     )
                 self.sa_match_len[:num_gens].copy_(match_len)
