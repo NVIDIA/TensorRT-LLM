@@ -33,19 +33,21 @@ in the module docstrings of `../sol_attn_backend.py` and
 ## Licensing
 
 The upstream package vendored a copy of FlashAttention's CuTe DSL helpers
-under `sol_attn/_vendor/flash_attn/cute/`. That copy is **not** carried here.
-The SM100 kernels use the installed `flash-attn-4` package. The SM120 kernel
-uses only the small reductions in `sm120/reductions.py`, adapted from the
-upstream helper's reduction formulas. FlashAttention's BSD-3-Clause license is
-retained at `sol_attn/sm100/LICENSE.flash-attention` for these reductions and
-for portions of the SM100 design scaffold.
+under `sol_attn/_vendor/flash_attn/cute/`. That copy is **not** carried here:
+the SM100 and SM120 kernels import the same helpers from the installed
+`flash-attn-4` package (pinned in `requirements.txt`). FlashAttention's
+BSD-3-Clause license is retained at `sol_attn/sm100/LICENSE.flash-attention`
+because portions of the SM100 design scaffold still derive from that project.
 
-`sm120/mainloop.py` keeps upstream's attribution: its warp-MMA/TMA execution
-skeleton and online-softmax helpers are adapted from the SM120
-block-sparse-attention kernel in
-[NVIDIA cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend) (MIT
-license). The Sol-specific routing, exact-index compaction, approximate block
-mass and mixed approximate/exact mainloop come from upstream Sana.
+The SM120 warp-MMA/TMA execution skeleton and online-softmax helpers are
+adapted from NVIDIA cuDNN Frontend's block-sparse-attention reference at commit
+`74785165de2da954a2c879a5e3e6f95411c2292d`. That source is licensed under the
+Apache License 2.0; adapted files retain the corresponding SPDX header.
+
+The vendor patch adds two CTA barriers to `sm120/mainloop.py` around the reuse
+of the Q shared-memory allocation as route scratch and as the output staging
+buffer. The fix is not yet in upstream Sana; it should be contributed upstream
+and dropped from the patch at the next re-pin.
 
 `preprocess.py` implements the routing/threshold stage in Triton, so Triton is
 a required runtime dependency on every Sol-Attn path, not only a fallback.

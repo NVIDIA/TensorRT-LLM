@@ -1,17 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
 """Fused Sol-Attn forward kernel for GeForce Blackwell SM120.
 
 The warp-MMA/TMA execution skeleton and online-softmax helpers are adapted
@@ -31,7 +19,7 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.hopper_helpers as sm90_utils
 
-from . import reductions as kernel_utils
+from flash_attn.cute import utils as kernel_utils
 from ..common import layout_utils
 from ..common.selector import (
     sol_attn_popc_b32,
@@ -189,7 +177,9 @@ class SolAttnForwardSm120:
         # Q is register-resident after the prologue.  Reuse its 16 KiB SMEM
         # allocation for route scratch until the same allocation becomes sO
         # in the epilogue.  This drops the CTA below the 2-block/SM threshold
-        # on SM120 without changing any route reduction or synchronization.
+        # on SM120.  Each hand-over of the allocation needs a CTA barrier:
+        # after every warp has copied Q to registers, and before the epilogue
+        # writes sO.
         route_f32_ptr = cute.recast_ptr(
             storage.Q_smem.data_ptr(), dtype=cutlass.Float32
         )

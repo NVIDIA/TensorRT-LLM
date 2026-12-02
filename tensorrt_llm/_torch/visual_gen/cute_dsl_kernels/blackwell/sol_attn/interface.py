@@ -7,8 +7,10 @@ import functools
 import torch
 
 BLOCK_SIZE = 64
-# The SM100 kernel serves both datacenter Blackwell steppings; RTX Blackwell
-# uses its own warp-MMA kernel.
+# The SM100 kernel serves both datacenter Blackwell steppings: the CuTe DSL JIT
+# targets the device it compiles on and the kernel body uses no SM100-exclusive
+# construct (measured identical on B200 and B300). RTX Blackwell (SM120) has no
+# tcgen05/TMEM and uses its own warp-MMA kernel.
 _CUTE_BACKENDS = {
     (10, 0): "cute_sm100",  # B200 / GB200
     (10, 3): "cute_sm100",  # B300 / GB300
@@ -175,9 +177,10 @@ def _compile_sm120(
 
     from .sm120 import make_kernel
 
+    operator = make_kernel()
     args = _to_cute_tensors(tensors)
     compiled = cute.compile(
-        make_kernel(),
+        operator,
         *args,
         scale,
         sink_start_block,
