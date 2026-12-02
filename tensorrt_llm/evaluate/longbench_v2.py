@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -452,6 +452,9 @@ class LongBenchV2(Evaluator):
                     )
 
                     try:
+                        if self.apply_chat_template:
+                            cot_ans_prompt = self.do_apply_chat_template(
+                                self.llm, cot_ans_prompt)
                         ans_output = self.llm.generate([cot_ans_prompt],
                                                        ans_sampling_params)[0]
                         final_prediction = self._post_process(
