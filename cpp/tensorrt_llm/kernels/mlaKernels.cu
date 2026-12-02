@@ -2056,6 +2056,9 @@ void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStr
     }
 }
 
+// MV2-EXCEPTION(kernel): the three windowed packed kernels below serve only the windowed MLA context
+// call in thop/attentionOp.cpp, whose comment says why they stay in shared code.
+//
 // Per sequence, the packed block keeps the newest min(kvLen, window + qLen - 1) keys (the reach of
 // its oldest query) with the queries in its last qLen rows, so the kernel's causal position
 // seqLenKv - seqLenQ + i matches the true window when both lengths are the block length.

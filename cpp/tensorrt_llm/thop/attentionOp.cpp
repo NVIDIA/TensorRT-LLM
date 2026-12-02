@@ -3627,6 +3627,12 @@ int MLA::enqueueContext(FmhaParams const& p, cudaStream_t stream)
         return 0;
     }
 
+    // MV2-EXCEPTION(kernel): the windowed MLA context repack below and its three kernels in
+    // mlaKernels.cu are code that only the hyv4_flash Modeling V2 target runs. They stay in this
+    // shared op because they run between its FP8 Q/K/V preparation and its FMHA launch, which a
+    // family library cannot reach without copying that preparation. They run only when a call's KV
+    // length exceeds its sliding window.
+    //
     // No separate-Q/K/V kernel carries a windowed mask; the packed-QKV layout does but needs
     // qLen == kvLen per sequence. So each sequence is truncated to its newest
     // min(kvLen, window + qLen - 1) keys with its queries in the last qLen rows of the block; the
