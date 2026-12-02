@@ -30,12 +30,12 @@ from test_modeling_v2_deepseek_default_shards import (
 )
 from torch import nn
 
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
     weights as D,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.modeling import (  # noqa: E501
-    DeepseekV3DefaultModelingV2,
     ModelingV2DeepseekR10528Nvfp4Sm10xDefault,
     _DpRows,
 )
@@ -232,61 +232,103 @@ def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch
                     assert torch.equal(hosting.copies[(name, e)], want), (rank, i, e, name)
 
 
-class _Closing:
-    """An EPLB layer that records its hand-back."""
+class _Recording:
+    """An online balancer layer that records each step a forward asks of it, by name."""
 
     def __init__(self, events: list, name: str):
         self.events, self.name = events, name
 
-    def close(self) -> None:
-        self.events.append(self.name)
+    def is_dynamic_routing(self) -> bool:
+        return True
+
+    def start_wait_gpu_stage(self) -> None:
+        self.events.append(f"wait {self.name}")
+
+    def done_wait_gpu_stage(self) -> None:
+        self.events.append(f"waited {self.name}")
+
+    def update_statistic_with_global_ids(self, ids, is_first_stage, is_last_stage) -> None:
+        self.events.append(f"count {self.name}")
+
+    def start_set_cpu_stage(self) -> None:
+        self.events.append(f"release {self.name}")
+
+    def done_set_cpu_stage(self) -> None:
+        self.events.append(f"join {self.name}")
 
 
 class _Core:
-    """The shell's core: records the trunk forward, and hands back its EPLB layers through
-    the target's own `close_draft_eplb`, with the last trunk layer (60) and the MTP layer
-    (61) registered."""
-
-    close_draft_eplb = DeepseekV3DefaultModelingV2.close_draft_eplb
+    """The shell's core: the last trunk layer (60) and the MTP layer (61) registered in an
+    `EplbLayers`, and a forward that stands in for the trunk -- in its own scope, as the
+    core's is, releasing layer 60 after its expert call as `_experts` does."""
 
     def __init__(self, events: list):
         self.events = events
-        self.dims = SimpleNamespace(num_layers=61)
-        self.eplb_layers = {60: _Closing(events, "close 60"), 61: _Closing(events, "close")}
+        self.eplb = EplbLayers()
+        slots = EplbSlots.without_eplb(8, 2, 0)
+        self.trunk, self.mtp = (
+            self.eplb.add(EplbLayer(_Recording(events, name), slots)) for name in ("60", "61")
+        )
 
     def __call__(self, **kwargs) -> torch.Tensor:
-        self.events.append("trunk")
+        with self.eplb.forward_scope():
+            self.events.append("trunk")
+            self.trunk.prepare()
+            self.trunk.release()
         return torch.zeros(4, 8)
 
 
-@pytest.mark.parametrize("draft_steps", [0, 3], ids=["no_draft", "three_drafts"])
-def test_the_shell_hands_the_mtp_layer_back_once_after_the_worker(draft_steps):
-    """With a spec worker the shell's forward closes the MTP layer's EPLB once per forward,
-    after the worker returns: also when the worker drafts nothing, and never between draft
-    steps. A layer left open stalls the balancer and the next forward under online EPLB."""
-    events: list = []
+def _shell_forward(events: list, draft_steps: int, fail: bool = False):
+    """The target shell's forward over a `_Core`, with a spec worker that starts the MTP
+    layer's expert call `draft_steps` times and then returns, or raises when `fail`."""
+    core = _Core(events)
 
     def worker(**kwargs):
         for _ in range(draft_steps):
+            # `_mtp_experts` starts each draft step with this; only the first one waits.
+            core.mtp.prepare()
             events.append("draft")
+        if fail:
+            raise MemoryError("the draft steps ran out of memory")
         return "outputs"
 
     shell = SimpleNamespace(
         spec_worker=worker,
-        model=_Core(events),
+        model=core,
         logits_processor=SimpleNamespace(forward=lambda *a: events.append("logits")),
         lm_head=object(),
         draft_model=object(),
     )
-    out = ModelingV2DeepseekR10528Nvfp4Sm10xDefault.forward(
+    return ModelingV2DeepseekR10528Nvfp4Sm10xDefault.forward(
         shell,
         attn_metadata=None,
         input_ids=torch.zeros(4, dtype=torch.int32),
         position_ids=torch.zeros(1, 4, dtype=torch.int32),
         spec_metadata=SimpleNamespace(gather_ids=torch.tensor([3])),
     )
-    assert out == "outputs"
-    assert events == ["trunk", "logits", *["draft"] * draft_steps, "close"]
+
+
+@pytest.mark.parametrize("draft_steps", [0, 3], ids=["no_draft", "three_drafts"])
+def test_the_shell_hands_the_mtp_layer_back_once_after_the_worker(draft_steps):
+    """The shell runs the step in one EPLB forward scope around the core's: the trunk layer
+    goes back after its experts, the MTP layer once, after the worker returns -- also when
+    the worker drafts nothing, and never between draft steps -- and the forward's stream
+    joins the balancer's at the very end. A layer left open stalls the balancer and the
+    next forward under online EPLB."""
+    events: list = []
+    assert _shell_forward(events, draft_steps) == "outputs"
+    trunk = ["trunk", "wait 60", "waited 60", "release 60", "logits"]
+    mtp = ["wait 61", *["draft"] * draft_steps] if draft_steps else ["wait 61"]
+    assert events == [*trunk, *mtp, "waited 61", "release 61", "join 60", "join 61"]
+
+
+def test_the_shell_hands_every_layer_back_when_the_worker_raises():
+    """An error the engine recovers from, raised in the draft steps, still leaves every layer
+    handed back and joined, so the balancer does not wait forever on the MTP layer."""
+    events: list = []
+    with pytest.raises(MemoryError):
+        _shell_forward(events, 2, fail=True)
+    assert events[-4:] == ["waited 61", "release 61", "join 60", "join 61"]
 
 
 @pytest.mark.parametrize(

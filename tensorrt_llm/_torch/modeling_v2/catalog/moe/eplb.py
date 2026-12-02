@@ -13,7 +13,7 @@ and this module is what they share:
    slot. Without EPLB every expert has one slot and a rank holds a contiguous
    window of them, so a target can read its experts through `EplbSlots` either
    way.
-2. `EplbLayer.register`: register the layer with the engine's balancer, at
+2. `EplbLayers.register`: register the layer with the engine's balancer, at
    construction and in the order the layers run.
 3. `eplb_call`: around each expert call, map the router's expert ids to slot
    ids for the expert GEMMs run inside it, which then take `num_slots` as their
@@ -27,16 +27,20 @@ between forwards, and the plan they yield is None.
 Online EPLB (`layer_updates_per_iter > 0`) moves experts between slots while the
 engine serves: between two forwards the balancer copies an expert's weights from
 host memory into a slot and points the routing at it. A target takes part in
-three more steps:
+four more steps:
 
 4. `EplbLayer.share_experts`, while loading: host copies of this rank's share of
    the layer's experts, every per-slot weight of each in the slot layout.
 5. `EplbLayer.bind_slots`, after loading and before any view of the slot weights
    is taken: move them to memory the balancer can write, and register each slot.
-6. `EplbLayer.close`, after the layer's last expert GEMM of a forward: hand the
-   layer back to the balancer. `eplb_call` takes it on the forward's first call
-   and records which experts the tokens chose, the statistic the balancer places
-   by.
+6. `EplbLayers.forward_scope`, around every forward: the balancer hands the
+   layers to the GPU and back once per forward, in their order, and the scope
+   keeps that order whatever the forward does, an exception included.
+7. `EplbLayer.prepare` before the layer's router and `EplbLayer.release` after
+   its last expert GEMM: the two ends of the hand-over, placed so that the
+   balancer's side of them runs beside the forward's own work. `eplb_call` takes
+   the layer on the forward's first call if `prepare` did not, and records which
+   experts the tokens chose, the statistic the balancer places by.
 
 `eplb_mode` says whether the engine runs EPLB for a deployment and in which
 mode. A target lists the modes it implements in `EPLB_MODES`, and the resolver
@@ -275,45 +279,44 @@ def _token_rows(ids: torch.Tensor, rows: Optional[Rows]) -> Optional[torch.Tenso
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
-class EplbLayer:
-    """A MoE layer registered with the engine's load balancer: its routing and, under
-    online EPLB, its part in moving experts between slots.
+class EplbLayers:
+    """The MoE layers a target registers with the engine's load balancer, in the order
+    they run, and the scope of one forward over them.
 
-    Built with `register` while the target is constructed, inside the model
-    loader's load-balancer context, once per MoE layer and in the order the
-    layers run.
+    Under online EPLB the balancer hands the layers to the GPU in that order on every
+    forward, and turns to a layer only once the forward has handed the one before it
+    back (`EplbLayer.release`). The GPU waits for a layer whose turn has not come, and
+    the balancer for a layer the forward leaves open -- and with it the next forward. A
+    target runs every forward inside `forward_scope`, which keeps the order whatever
+    the forward does:
 
-    Under online EPLB the balancer takes the layers in that order on every
-    forward: it hands a layer to the GPU, waits for the GPU to hand it back, and
-    may then rewrite the layer's slots before the next forward. The layer is
-    taken on its first `call` of a forward and handed back by `close`, so a
-    target calls `close` once per forward per layer: after the layer's last
-    expert GEMM, before the next layer's first `call`, and also on a forward
-    that ran no tokens through the layer. A layer the forward leaves open stalls
-    the balancer and, with it, the next forward.
+    * A layer's first `prepare` or `call` of a forward first hands back, in order,
+      every earlier layer the forward has not: one the forward did not run, as an MTP
+      layer that drafted nothing, or one its target did not release.
+    * Leaving the scope hands back every layer still open, in order, also when the
+      forward raised -- an error the engine recovers from, as a first out-of-memory,
+      then leaves no layer waiting -- and joins the balancer's stream back into the
+      forward's.
 
-    Attributes:
-        balancer_layer: The layer's handle in the engine's load balancer.
-        slots: The layer's slots on this rank, as loaded; under online EPLB the
-            balancer moves experts between them afterwards.
-        online: Whether the balancer moves experts between slots while serving.
+    The layers share one stream for the balancer's side of each forward, as the
+    built-in MoE's layers share theirs: each layer's wait and hand-back run on it in
+    the order the layers run, while the forward's stream goes on, and the forward's
+    stream joins it once, at the end of the scope. Without online EPLB the scope does
+    nothing.
     """
 
-    def __init__(self, balancer_layer: SingleLayerMoeLoadBalancer, slots: EplbSlots):
-        self.balancer_layer = balancer_layer
-        self.slots = slots
-        self.online = balancer_layer.is_dynamic_routing()
-        self._taken = False
-        self._count_closed = False
-        # The ids each statistic of this forward read. The balancer may count them on its
-        # own stream, which joins the forward's stream only in `close`, so they must
-        # outlive the caller's references until then.
-        self._counted_ids: list[torch.Tensor] = []
-        self._bound: Optional[dict[str, int]] = None
+    def __init__(self) -> None:
+        self._layers: list[EplbLayer] = []
+        self._stream: Optional[torch.cuda.Stream] = None
+        self._online = False
+        # Layers [0, _next) have been handed back this forward. Scopes nest, and only
+        # the outermost ends the forward.
+        self._next = 0
+        self._depth = 0
 
-    @classmethod
-    def register(cls, slots: EplbSlots, top_k: int, repeat_count: int = 1) -> "EplbLayer":
-        """Add the layer to the engine's load balancer with its initial placement.
+    def register(self, slots: EplbSlots, top_k: int, repeat_count: int = 1) -> "EplbLayer":
+        """Add the next MoE layer to the engine's load balancer with its initial placement
+        (`EplbLayer.register`), on the layers' shared stream under online EPLB.
 
         Args:
             slots: The layer's slots on this rank; its `global_assignments` are the
@@ -327,6 +330,149 @@ class EplbLayer:
                 built outside the model loader while the deployment runs EPLB.
         """
         balancer = get_moe_load_balancer()
+        if self._stream is None and balancer is not None and not balancer.is_static_routing():
+            # Made once, while the model is built: a stream created inside a graph
+            # capture is not capturable.
+            self._stream = torch.cuda.Stream()
+        return self.add(EplbLayer.register(slots, top_k, repeat_count, aux_stream=self._stream))
+
+    def add(self, layer: "EplbLayer") -> "EplbLayer":
+        """Append `layer`, already registered with the balancer, as the next layer a forward
+        runs. `register` does both; this alone serves a layer registered another way."""
+        assert layer._order is None, "the layer belongs to another EplbLayers already"
+        layer._order = (self, len(self._layers))
+        self._layers.append(layer)
+        self._online = self._online or layer.online
+        return layer
+
+    def __len__(self) -> int:
+        return len(self._layers)
+
+    def __iter__(self) -> Iterator["EplbLayer"]:
+        return iter(self._layers)
+
+    @property
+    def in_scope(self) -> bool:
+        """Whether a forward's scope is open."""
+        return self._depth > 0
+
+    def forward_scope(self) -> contextlib.AbstractContextManager[None]:
+        """The scope of one forward (see the class docstring). Scopes nest, and only the
+        outermost ends the forward, so a target can open one in its core's forward and
+        another around the draft steps that follow it in the same engine step."""
+        if not self._online:
+            return contextlib.nullcontext()
+        return self._scope()
+
+    @contextlib.contextmanager
+    def _scope(self) -> Iterator[None]:
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self._end_forward()
+
+    def _hand_back_before(self, stop: int) -> None:
+        """Hand back, in order, every layer before `stop` that this forward has not."""
+        while self._next < stop:
+            index = self._next
+            self._layers[index].release()
+            self._next = max(self._next, index + 1)
+
+    def _handed_back(self, index: int) -> None:
+        self._next = max(self._next, index + 1)
+
+    def _end_forward(self) -> None:
+        """Hand back every layer still open, join the balancer's stream, and forget the
+        forward, also when handing back fails."""
+        try:
+            self._hand_back_before(len(self._layers))
+            for layer in self._layers:
+                layer._join()
+        finally:
+            for layer in self._layers:
+                layer._reset()
+            self._next = 0
+
+
+class EplbLayer:
+    """A MoE layer registered with the engine's load balancer: its routing and, under
+    online EPLB, its part in moving experts between slots.
+
+    Built with `EplbLayers.register` while the target is constructed, inside the model
+    loader's load-balancer context, once per MoE layer and in the order the layers run.
+
+    Under online EPLB the balancer hands the layer to the GPU and back once per
+    forward, in the layers' order (see `EplbLayers`). The balancer's side of both runs
+    on its stream, so a target places the two ends around the layer's own work:
+
+    1. `prepare`, before the layer's router: start waiting for the hand-over. The
+       forward's first `call` prepares if this did not, at the cost of the overlap.
+    2. `call` (through `eplb_call`), around each expert call: finish waiting -- the
+       routing reads the placement the balancer rewrites -- record which experts the
+       tokens chose, and route them to slots.
+    3. `release`, after the layer's last expert GEMM of the forward: complete the
+       forward's statistic and hand the layer back. The balancer may rewrite the
+       layer's slots from then until the next forward takes it, so no call of the
+       layer follows in this forward.
+
+    The forward's stream joins the balancer's at the end of the forward's scope;
+    `close` joins it for one layer earlier.
+
+    Attributes:
+        balancer_layer: The layer's handle in the engine's load balancer.
+        slots: The layer's slots on this rank, as loaded; under online EPLB the
+            balancer moves experts between them afterwards.
+        online: Whether the balancer moves experts between slots while serving.
+    """
+
+    def __init__(self, balancer_layer: SingleLayerMoeLoadBalancer, slots: EplbSlots):
+        self.balancer_layer = balancer_layer
+        self.slots = slots
+        self.online = balancer_layer.is_dynamic_routing()
+        # The registry and this layer's place in it, set by `EplbLayers.register`.
+        self._order: Optional[tuple[EplbLayers, int]] = None
+        self._bound: Optional[dict[str, int]] = None
+        self._reset()
+
+    def _reset(self) -> None:
+        """Forget the forward: the next one takes the layer again."""
+        self._prepared = self._taken = self._released = self._joined = False
+        self._count_closed = False
+        # The ids each statistic of this forward read. The balancer may count them on its
+        # own stream, which joins the forward's only when the layer is closed, so they
+        # must outlive the caller's references until then.
+        self._counted_ids: list[torch.Tensor] = []
+
+    @classmethod
+    def register(
+        cls,
+        slots: EplbSlots,
+        top_k: int,
+        repeat_count: int = 1,
+        *,
+        aux_stream: Optional[torch.cuda.Stream] = None,
+    ) -> "EplbLayer":
+        """Add the layer to the engine's load balancer with its initial placement. A
+        target registers through `EplbLayers.register`, which keeps the layers' order
+        and their shared stream.
+
+        Args:
+            slots: The layer's slots on this rank; its `global_assignments` are the
+                initial placement.
+            top_k: Experts each token selects.
+            repeat_count: How many times one forward runs the layer, such as the
+                draft steps of a one-model MTP layer.
+            aux_stream: The stream the balancer's side of the layer runs on under
+                online EPLB; None gives the layer a stream of its own.
+
+        Raises:
+            RuntimeError: If no load balancer is active, which means the layer is
+                built outside the model loader while the deployment runs EPLB.
+        """
+        balancer = get_moe_load_balancer()
         if balancer is None:
             raise RuntimeError(
                 "this deployment runs EPLB, but no MoE load balancer is active: register "
@@ -334,9 +480,42 @@ class EplbLayer:
             )
         if repeat_count > 1:
             balancer.set_repeated_for_next_layer(repeat_count)
-        balancer_layer = balancer.add_layer(slots.num_experts, top_k, slots.local_slots)
+        balancer_layer = balancer.add_layer(
+            slots.num_experts, top_k, slots.local_slots, aux_stream=aux_stream
+        )
         balancer_layer.set_initial_weight_assignments(list(slots.global_assignments))
         return cls(balancer_layer, slots)
+
+    def _in_scope(self) -> Optional[tuple["EplbLayers", int]]:
+        """The registry and this layer's place in it, while one of its forward scopes is
+        open."""
+        if self._order is not None and self._order[0].in_scope:
+            return self._order
+        return None
+
+    def prepare(self) -> None:
+        """Start waiting, once per forward under online EPLB, until the balancer hands
+        the layer to the GPU. The wait runs on the balancer's stream while the forward
+        goes on, until the layer's first `call` needs it: call this before the layer's
+        router, whose work then hides the wait. Inside a forward's scope, earlier layers
+        the forward has not handed back go back first, in order, so a layer is prepared
+        only once the earlier layers have enqueued their last expert kernel. A no-op
+        without online EPLB."""
+        if not self.online or self._prepared:
+            return
+        order = self._in_scope()
+        if order is not None:
+            layers, index = order
+            layers._hand_back_before(index)
+        self.balancer_layer.start_wait_gpu_stage()
+        self._prepared = True
+
+    def _take(self) -> None:
+        """Finish waiting, once per forward, until the balancer hands the layer to the GPU."""
+        self.prepare()
+        if not self._taken:
+            self.balancer_layer.done_wait_gpu_stage()
+            self._taken = True
 
     @contextlib.contextmanager
     def call(
@@ -345,13 +524,13 @@ class EplbLayer:
         *,
         rows: Optional[Rows] = None,
         last: bool = False,
+        offset_by_ep_rank: bool = False,
     ) -> Iterator[tuple[torch.Tensor, None]]:
         """The routing of one expert call; see `eplb_call`, which a target calls instead.
 
         Yields `(slot_ids, plan)`: global expert ids `[T, top_k]` int32 routed to global
-        slot ids `[T, top_k]` int32 under the layer's placement, with
-        `offset_by_ep_rank=False`, so every rank that routes the same tokens gets the
-        same slots. `plan` is None: the slots change only between forwards.
+        slot ids `[T, top_k]` int32 under the layer's placement. `plan` is None: the
+        slots change only between forwards.
 
         Under online EPLB the first call of a forward takes the layer from the
         balancer, and every call records the experts its tokens chose. A target
@@ -363,10 +542,23 @@ class EplbLayer:
             rows: Under online EPLB, the rows of `token_selected_experts` that are
                 tokens, as `(start, stop)` ranges, when the others are padding; the
                 statistic leaves padding out. None means every row is a token.
-            last: Under online EPLB, no token of this forward follows these, which
-                completes the statistic here rather than in `close`.
+            last: Under online EPLB, no token of this pass over the layer follows
+                these, which completes the statistic here rather than in `release`.
+            offset_by_ep_rank: Offset the replica an expert's tokens go to by the rank
+                (see `EplbRoute`). Ranks that route the same gathered tokens keep it
+                False, so that they pick the same slots; ranks that each route their
+                own tokens can set it to spread them over an expert's replicas.
+
+        Raises:
+            RuntimeError: Under online EPLB, if this forward has released the layer:
+                the balancer may be rewriting its slots.
         """
         if self.online:
+            if self._released:
+                raise RuntimeError(
+                    "an expert call after the layer was released this forward: the "
+                    "balancer may be rewriting its slots, so release after the last call"
+                )
             self._take()
             ids = _token_rows(token_selected_experts, rows)
             if ids is not None:
@@ -374,13 +566,16 @@ class EplbLayer:
                 self.balancer_layer.update_statistic_with_global_ids(ids, first, last)
                 self._counted_ids.append(ids)
                 self._count_closed = last
-        yield eplb_route(token_selected_experts, self.balancer_layer, False), None
+        yield eplb_route(token_selected_experts, self.balancer_layer, offset_by_ep_rank), None
 
-    def close(self) -> None:
-        """Hand the layer back to the balancer for this forward, after its last expert
-        GEMM; the balancer may rewrite its slots from then until the next forward takes
-        it. A no-op without online EPLB."""
-        if not self.online:
+    def release(self) -> None:
+        """Hand the layer back to the balancer for this forward, under online EPLB, after
+        its last expert GEMM: complete the forward's statistic, then let the balancer
+        rewrite the layer's slots until the next forward takes it. A layer the forward
+        did not run is taken first, so that the balancer goes on to the next one. The
+        hand-back runs on the balancer's stream, which the forward's joins when the
+        layer is closed. Once per forward: a no-op after that and without online EPLB."""
+        if not self.online or self._released:
             return
         self._take()
         if self._counted_ids and not self._count_closed:
@@ -388,23 +583,35 @@ class EplbLayer:
             no_tokens = self._counted_ids[-1][:0]
             self.balancer_layer.update_statistic_with_global_ids(no_tokens, False, True)
         self.balancer_layer.start_set_cpu_stage()
-        self.balancer_layer.done_set_cpu_stage()
-        self._taken = self._count_closed = False
-        self._counted_ids.clear()
+        self._released = True
+        order = self._in_scope()
+        if order is not None:
+            layers, index = order
+            layers._handed_back(index)
 
-    def _take(self) -> None:
-        """Wait, once per forward, until the balancer hands the layer to the GPU."""
-        if not self._taken:
-            self.balancer_layer.start_wait_gpu_stage()
-            self.balancer_layer.done_wait_gpu_stage()
-            self._taken = True
+    def close(self) -> None:
+        """Release the layer if this forward has not, and join the balancer's stream back
+        into the forward's, under online EPLB. A forward's scope closes every layer when
+        it ends; a target closes one itself only to join earlier, or when it runs the
+        layer outside any scope, where closing also ends the layer's forward."""
+        if not self.online:
+            return
+        self.release()
+        self._join()
+        if self._in_scope() is None:
+            self._reset()
+
+    def _join(self) -> None:
+        """The forward's stream waits for the hand-back on the balancer's."""
+        if self._released and not self._joined:
+            self.balancer_layer.done_set_cpu_stage()
+            self._joined = True
 
     @property
     def host_experts(self) -> tuple[int, ...]:
         """The experts this rank keeps host copies of for the balancer under online EPLB:
         its share of the experts, split over the ranks on its node, so the node holds
-        every expert once. Empty
-        without online EPLB."""
+        every expert once. Empty without online EPLB."""
         if not self.online:
             return ()
         return tuple(self.balancer_layer.get_load_expert_ids())
@@ -455,6 +662,9 @@ class EplbLayer:
 
         A view taken before this call keeps reading the old storage, which the
         balancer never writes: bind first, then take the views the forward reads.
+        For the same reason each weight has to own its whole storage: the move
+        gives the tensor bound new storage and leaves every other view of the old
+        one, as a sibling slice of a shared buffer, behind.
         The slots stay registered: binding the same weights again does nothing, as
         when the model loader runs a target's post-load hook more than once.
         """
@@ -469,6 +679,12 @@ class EplbLayer:
             data = weight.detach() if isinstance(weight, nn.Parameter) else weight
             assert data.is_contiguous() and data.shape[0] == self.slots.local_slots, (
                 f"{name} {tuple(data.shape)} is not {self.slots.local_slots} contiguous slots"
+            )
+            own_bytes = data.numel() * data.element_size()
+            assert own_bytes == data.untyped_storage().nbytes(), (
+                f"{name} is {own_bytes} bytes of a {data.untyped_storage().nbytes()}-byte "
+                "storage: binding moves only this tensor, and the storage's other views "
+                "would keep reading the old copy"
             )
             self.balancer_layer.make_tensor_host_accessible(data)
             if isinstance(weight, nn.Parameter):
@@ -485,6 +701,7 @@ def eplb_call(
     *,
     rows: Optional[Rows] = None,
     last: bool = False,
+    offset_by_ep_rank: bool = False,
 ) -> Iterator[tuple[torch.Tensor, None]]:
     """The routing of one expert call, with or without EPLB.
 
@@ -494,10 +711,14 @@ def eplb_call(
     Without EPLB (`eplb` None) every expert has one slot, so the slot ids are the
     expert ids. The plan is None: static and online EPLB change slots only between
     forwards. Enqueue the call's expert kernels inside the context (see the module
-    docstring). `rows` and `last` feed online EPLB's statistic (`EplbLayer.call`).
+    docstring). `rows` and `last` feed online EPLB's statistic, and
+    `offset_by_ep_rank` picks how an expert's tokens spread over its replicas
+    (`EplbLayer.call`).
     """
     if eplb is None:
         yield token_selected_experts, None
         return
-    with eplb.call(token_selected_experts, rows=rows, last=last) as routed:
+    with eplb.call(
+        token_selected_experts, rows=rows, last=last, offset_by_ep_rank=offset_by_ep_rank
+    ) as routed:
         yield routed

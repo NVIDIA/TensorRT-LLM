@@ -31,9 +31,12 @@ registers with the engine's load balancer, its experts are loaded by slot rather
 contiguous expert window (weights.py), and `_experts` routes the router's expert ids to slot ids
 before the runner, which then works in slots. Under online EPLB the balancer also moves experts
 between slots while serving: the layers' slot weights are bound to it before the targets take
-their views (`post_load_weights`), each routed call records which experts its tokens chose, and
-each layer is handed back to the balancer once per forward -- a trunk layer after its experts
-run, the MTP layer after the last draft step (`close_draft_eplb`). See `catalog/moe/eplb.py`.
+their views (`post_load_weights`), and each engine step runs inside the layers' forward scope
+(`EplbLayers.forward_scope`, opened by the core's forward and by the shell's around the draft
+steps). A layer starts waiting for the balancer before its router (`prepare`), each routed call
+records which experts its tokens chose, and a trunk layer goes back to the balancer after its
+last expert call (`release`); the MTP layer goes back when the scope ends, after the last draft
+step. See `catalog/moe/eplb.py`.
 
 The MTP layer (one-model MTP-Eagle) is one more decoder layer, cut per rank like the others,
 and runs through the same two layout-dependent blocks: its two residual-norm slots are the
@@ -83,7 +86,13 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, Rows, eplb_call, rows_within
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
+    EplbLayer,
+    EplbLayers,
+    Rows,
+    eplb_call,
+    rows_within,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
     fp4_block_scale_moe_runner,
 )
@@ -356,11 +365,12 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         assert self.dims.eplb in (None, "static", "online"), (
             f"{self.dims.eplb} EPLB is not implemented"
         )
+        self.eplb = EplbLayers()
         self.eplb_layers: dict[int, EplbLayer] = {}
         if self.dims.eplb is not None:
             for i, slots in self.dims.slots.items():
                 repeat = model_config.spec_config.max_draft_len if i == self.dims.num_layers else 1
-                self.eplb_layers[i] = EplbLayer.register(slots, cfg.num_experts_per_tok, repeat)
+                self.eplb_layers[i] = self.eplb.register(slots, cfg.num_experts_per_tok, repeat)
 
         self._rope: dict | None = None
         self._rope_positions = 0
@@ -482,14 +492,18 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
                 md.enable_context_mla_with_cached_kv
             )
             self._derive_pending = False
-        return self._select_target(md).forward(
-            attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            lora_params=lora_params,
-            **kwargs,
-        )
+        # Under online EPLB every layer goes back to the balancer by the end of the
+        # step, whatever the step does (`EplbLayers`); the shell's scope, open around
+        # this one with MTP, ends the step after the draft steps instead.
+        with self.eplb.forward_scope():
+            return self._select_target(md).forward(
+                attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                lora_params=lora_params,
+                **kwargs,
+            )
 
     def _dp_rows(self, md, num_tokens: int) -> "_DpRows":
         """Where this rank's rows sit in the MoE round trip (`_DpRows`): the rows it pads
@@ -539,14 +553,6 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
             f"rank {self.rank} holds {rows} MTP rows, more than any rank in {counts}"
         )
         return _DpRows.of(counts, rows)
-
-    def close_draft_eplb(self) -> None:
-        """Hand the MTP layer back to the engine's load balancer for this forward, under
-        online EPLB (`EplbLayer.close`): after the last draft step, also when the spec
-        worker drafted none. The trunk's layers hand themselves back in `_experts`."""
-        eplb = self.eplb_layers.get(self.dims.num_layers)
-        if eplb is not None:
-            eplb.close()
 
 
 class _DpRows(NamedTuple):
@@ -718,10 +724,14 @@ def _experts(
     in slots: `num_slots` routing ids, of which this rank answers for its own window.
     Every rank routes the same gathered rows, so every rank picks the same slot for each
     of a token's experts, and the slots' partial sums add up to the layer. Under online
-    EPLB the routing also records the experts of the rows `tokens` names (None: every
-    row), and the layer goes back to the balancer once its last chunk has run."""
+    EPLB the layer starts waiting for the balancer before the router, whose GEMM hides
+    the wait, the routing records the experts of the rows `tokens` names (None: every
+    row), and the layer goes back to the balancer once its last chunk has run; the
+    forward's stream joins the balancer's at the end of the step."""
     cfg = core.model_config.pretrained_config
     d = core.dims
+    if L.eplb is not None:
+        L.eplb.prepare()
     chunks = torch.split(x, _MOE_MAX_T, 0)
     parts = []
     for k, chunk in enumerate(chunks):
@@ -773,7 +783,7 @@ def _experts(
                 )[0]
             )
     if L.eplb is not None:
-        L.eplb.close()
+        L.eplb.release()
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
 
@@ -861,7 +871,8 @@ def _mtp_experts(
     of the intermediate -- over `x`, at most `_MOE_MAX_T` rows a call. The result is this
     rank's partial sum, the trunk's `_experts` at a different dtype, and under EPLB routed
     to slots the same way. It runs once per draft step, so under online EPLB the layer
-    goes back to the balancer after the last of them, in `close_draft_eplb`, not here.
+    goes back to the balancer after the last of them, when the step's scope ends, not
+    here.
 
     `fused_moe` rather than the trtllm-gen runner: the checkpoint excludes
     `model.layers.61*` from NVFP4, and the runner takes NVFP4 operands only. It wants fp32
@@ -872,6 +883,8 @@ def _mtp_experts(
     FC2 bias, and there is none: the moe_tp split is in the weights' shapes alone."""
     cfg = core.model_config.pretrained_config
     d = core.dims
+    if M.eplb is not None:
+        M.eplb.prepare()
     parts = []
     for k, chunk in enumerate(torch.split(x, _MOE_MAX_T, 0)):
         topk_w, topk_ids = noaux_tc_op(
@@ -2061,33 +2074,34 @@ class ModelingV2DeepseekR10528Nvfp4Sm10xDefault(
                 lora_params,
                 **kwargs,
             )
-        hidden = self.model(
-            attn_metadata=attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            lora_params=lora_params,
-            **kwargs,
-        )
-        logits = self.logits_processor.forward(
-            nn.functional.embedding(spec_metadata.gather_ids, hidden),
-            self.lm_head,
-            attn_metadata,
-            True,
-        )
-        outputs = self.spec_worker(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden,
-            logits=logits,
-            attn_metadata=attn_metadata,
-            spec_metadata=spec_metadata,
-            draft_model=self.draft_model,
-            resource_manager=kwargs.get("resource_manager"),
-        )
-        # The worker decides how many draft steps this forward takes, none included.
-        self.model.close_draft_eplb()
-        return outputs
+        # One EPLB forward scope over the trunk and the draft steps: the worker decides how
+        # many draft steps the MTP layer runs, none included, and the scope hands the
+        # layer back to the balancer after the last of them (`EplbLayers`).
+        with self.model.eplb.forward_scope():
+            hidden = self.model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                lora_params=lora_params,
+                **kwargs,
+            )
+            logits = self.logits_processor.forward(
+                nn.functional.embedding(spec_metadata.gather_ids, hidden),
+                self.lm_head,
+                attn_metadata,
+                True,
+            )
+            return self.spec_worker(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                hidden_states=hidden,
+                logits=logits,
+                attn_metadata=attn_metadata,
+                spec_metadata=spec_metadata,
+                draft_model=self.draft_model,
+                resource_manager=kwargs.get("resource_manager"),
+            )
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.MODEL_WEIGHTS.load(self, weights)

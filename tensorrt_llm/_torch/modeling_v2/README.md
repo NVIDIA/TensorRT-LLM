@@ -424,7 +424,7 @@ MoE layers into it:
 | Model loader | Creates the balancer around the model when the deployment runs EPLB (`moe_load_balancer_mode`), and registers weight slots and finalizes it after the weights load. |
 | Executor | Wraps every forward in a balancer iteration, turns statistics and updates off during warmup, and shuts the balancer down. |
 | Resolver | Builds a ModelCore for an EPLB deployment only if the ModelCore class lists the deployment's mode in `EPLB_MODES` (see [Routing](#routing)). |
-| Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. Under online EPLB it also hands the balancer host copies of its experts, binds its slot weights to it, and hands every layer back once per forward. |
+| Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. Under online EPLB it also hands the balancer host copies of its experts, binds its slot weights to it, and runs every forward in its layers' forward scope. |
 
 A ModelCore reaches the balancer only through
 [`catalog/moe/eplb.py`](catalog/moe/eplb.py). The balancer
@@ -444,12 +444,12 @@ the example.
    slot holds. The placement can differ by layer. Without EPLB every expert
    has one slot and a rank's slots are its contiguous expert window, so one
    code path serves both.
-2. **Registration.** At construction, call
-   `EplbLayer.register(slots, top_k, repeat_count)` for every routed MoE
-   layer, in the order the layers run. That includes a draft layer from the
-   ModelCore's checkpoint, with `repeat_count` the number of times one forward
-   runs it (`max_draft_len` for one-model MTP). The loader builds the model
-   inside the balancer's context, so the registration reaches it.
+2. **Registration.** At construction, make one `EplbLayers` and call its
+   `register(slots, top_k, repeat_count)` for every routed MoE layer, in the
+   order the layers run. That includes a draft layer from the ModelCore's
+   checkpoint, with `repeat_count` the number of times one forward runs it
+   (`max_draft_len` for one-model MTP). The loader builds the model inside
+   the balancer's context, so the registration reaches it.
 3. **Weights.** Size every expert weight and per-expert scale by
    `local_slots`, and fill slot `j` from checkpoint expert `slot_experts[j]`.
    An expert in two slots is loaded twice, and a rank reads only the experts
@@ -460,9 +460,12 @@ the example.
    count and `[slot_offset, slot_offset + local_slots)` as this rank's
    window. Pass `None` for `eplb` without EPLB, and the slot ids are the
    expert ids. Every rank that routes the same tokens gets the same slots, so
-   a ModelCore that gathers its tokens before routing stays consistent. Static
-   EPLB's plan is None; the routing is a context so that a mode that places
-   replicas per call can keep its plan until the kernels are enqueued.
+   a ModelCore that gathers its tokens before routing stays consistent; a
+   ModelCore whose ranks each route their own tokens can pass
+   `offset_by_ep_rank=True`, which spreads the ranks' tokens over an
+   expert's replicas. Static EPLB's plan is None; the routing is a context so
+   that a mode that places replicas per call can keep its plan until the
+   kernels are enqueued.
 
 Then list the mode in the ModelCore class, `EPLB_MODES = frozenset({"static"})`,
 and gate the layouts in `route` on `moe_eplb_mode(model_config)`.
@@ -495,20 +498,31 @@ ModelCore does three more, and lists `"online"` in `EPLB_MODES`:
    computed while taking the views, keeps the old expert's value after a
    move. The balancer needs host-accessible device memory, which Grace
    systems have and x86 systems get from GDRCopy.
-7. **The forward.** `eplb_call(eplb, ids, rows=..., last=...)` takes the layer
-   from the balancer on its first call of a forward and records the router's
-   expert ids; its plan stays None, since the slots change only between
-   forwards. `rows` names the rows that are tokens when the rest are padding,
-   such as the rows an attention-DP gather pads, and `last` marks the last
-   call of a pass over the layer: the forward's last call of a layer that
-   runs once. Without `last`, `close` completes the statistic.
-   `EplbLayer.close()` hands the layer back after its last expert kernel of
-   the forward. The balancer takes the layers in their registration order
-   every forward and waits for each to come back, so call `close` once per
-   forward per layer, before the next layer routes. A layer the forward did
-   not run is closed as well, such as a draft layer when the worker drafts
-   nothing. A layer that runs once per draft step is closed after the last
-   draft step.
+7. **The forward.** The balancer hands the layers to the GPU in their
+   registration order every forward and turns to a layer only once the one
+   before it is back, so a layer left open stalls the next forward. Run
+   every forward inside `EplbLayers.forward_scope()`: a layer's first call
+   hands back the earlier layers the forward has not, and leaving the scope
+   hands back every layer still open, in order, also when the forward
+   raised. Scopes nest, so a ModelCore opens one in its core's forward and
+   one around the draft steps that follow in the same engine step; a layer
+   that runs once per draft step then goes back when the outer scope ends,
+   also when the worker drafts nothing. Within that, place the two ends of
+   each layer's hand-over around its own work:
+   * `EplbLayer.prepare()` before the layer's router starts waiting for the
+     hand-over on the balancer's stream, which the layers share, so the
+     router's work hides the wait.
+   * `eplb_call(eplb, ids, rows=..., last=...)` finishes the wait on its first
+     call of a forward and records the router's expert ids; its plan stays
+     None, since the slots change only between forwards. `rows` names the
+     rows that are tokens when the rest are padding, such as the rows an
+     attention-DP gather pads, and `last` marks the last call of a pass over
+     the layer: the forward's last call of a layer that runs once. Without
+     `last`, `release` completes the statistic.
+   * `EplbLayer.release()` after the layer's last expert kernel of the
+     forward hands it back, and no call of the layer may follow in that
+     forward. The forward's stream joins the balancer's when the scope ends,
+     so the hand-back runs beside the rest of the forward.
 
 ### Testing EPLB
 

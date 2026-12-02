@@ -540,8 +540,9 @@ an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
 **Target must honour.**
 - Implement the modes it lists in `EPLB_MODES`, through
   `catalog/moe/eplb.py`: `eplb_slots` for each routed layer's slots,
-  `EplbLayer.register` for each routed layer at construction in run order
-  (a one-model draft layer with `repeat_count=max_draft_len`), expert weights
+  one `EplbLayers` whose `register` takes each routed layer at construction
+  in run order (a one-model draft layer with `repeat_count=max_draft_len`),
+  expert weights
   and per-expert scales sized and loaded by slot, and each expert call run
   inside `eplb_call(eplb, topk_ids)`, which yields the slot ids (and the
   call's plan, None for static and online) after the router's top-k. The
@@ -551,9 +552,10 @@ an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
   (`moe_eplb_mode`). EPLB needs attention DP over ranks that hold whole
   experts (moe_tp 1), as the built-in MoE does.
 - A target that gathers tokens before routing routes on every rank and must
-  get the same slots on every rank: `eplb_call` does
-  (`offset_by_ep_rank=False`).
-- Online EPLB adds three duties, all through `EplbLayer`:
+  get the same slots on every rank: `eplb_call` does by default
+  (`offset_by_ep_rank=False`). A target whose ranks route their own tokens
+  passes `offset_by_ep_rank=True` to spread them over an expert's replicas.
+- Online EPLB adds three duties, through `EplbLayer` and `EplbLayers`:
   - While loading, `share_experts` hands the balancer host copies of this
     rank's share of every routed layer's experts (`host_experts`), each slot
     weight in the slot layout.
@@ -561,14 +563,17 @@ an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
     writes, before any view of them is taken. Every per-slot scalar the
     expert kernel reads is a bound slot weight, not a value recomputed in the
     forward.
-  - Per forward, `eplb_call(eplb, ids, rows=..., last=...)` records the router's
-    expert ids without the padding rows, and `close()` hands each layer back
-    once, after its last expert kernel and before the next layer routes. A draft
-    layer is closed after the worker's last draft step, also when the worker
-    drafts nothing.
+  - Per forward, the whole engine step runs inside
+    `EplbLayers.forward_scope()` (scopes nest: one in the core's forward, one
+    around the draft steps), which hands every layer back in order by the time
+    it ends, also when the step raised. Each layer calls `prepare()` before
+    its router, `eplb_call(eplb, ids, rows=..., last=...)` around each expert
+    call, which records the router's expert ids without the padding rows, and
+    `release()` after its last expert kernel. A draft layer goes back when
+    the outer scope ends, also when the worker drafts nothing.
 
 **Grep.** `EPLB_MODES`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
-`eplb_call`, `eplb_route`, `share_experts`, `bind_slots`, `close_draft_eplb`,
+`EplbLayers`, `forward_scope`, `eplb_call`, `eplb_route`, `share_experts`, `bind_slots`,
 `moe_load_balancer_mode`, `maybe_create_moe_load_balancer`,
 `MoeLoadBalancerConfig`, `initial_global_assignments`, `num_slots`,
 `layer_updates_per_iter`.
@@ -576,7 +581,8 @@ an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
 **Tests to imitate.**
 - `tests/unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py`: the slots,
   registration and each expert call's routing (`eplb_call`) on the CPU; the online protocol a layer follows with the
-  balancer, its host copies and its binding, on the CPU; the route op's
+  balancer, the order a forward scope keeps over the layers, an exception
+  included, its host copies and its binding, on the CPU; the route op's
   cells, where every EP rank must route the same ids to the same slots; a
   slot-routed layer whose windows sum to the layer without EPLB; and a real
   online balancer moving experts into bound slots.
@@ -612,8 +618,11 @@ not report the registered layers, so the target's own tests carry that.
   computed. Passing the padding ranges instead counts only the padding.
 - A layer that is registered but never runs, for example after the loader
   builds the model twice, changes nothing under static EPLB. Under online
-  EPLB the balancer waits for it, and so does every later forward: a missed
-  `close` hangs the engine rather than failing it.
+  EPLB the balancer waits for it, and so does every later forward: a step
+  run outside `forward_scope` that leaves a layer open hangs the engine
+  rather than failing it.
+- Under online EPLB, an expert call after `release` in the same forward
+  races the balancer's rewrite of the slots; `eplb_call` refuses it.
 - Under online EPLB, a view of a slot weight taken before `bind_slots`, or a
   per-slot scalar recomputed in the forward, reads stale values after the
   first move -- the score drops only once the balancer has moved experts, so
