@@ -25,6 +25,7 @@ from utils.util import skip_ray
 
 from tensorrt_llm import LLM
 from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy
+from tensorrt_llm.llmapi import RequestOutput
 from tensorrt_llm.sampling_params import SamplingParams
 
 from .llm_logprobs_test_utils import (check_llm_return_logprobs,
@@ -76,7 +77,9 @@ def _alive(llm: LLM) -> LLM:
     Returns:
         ``llm``, if its executor is neither shut down nor fatally errored.
     """
-    if llm._executor.is_shutdown():
+    # LLM.shutdown() drops the executor (None) rather than only stopping it.
+    executor = llm._executor
+    if executor is None or executor.is_shutdown():
         pytest.fail("the shared LLM died in an earlier test of this class; "
                     "that test's failure is the cause")
     return llm
@@ -301,6 +304,7 @@ class TestLlmRpcTp2:
                                                           end_id=-1))
         print(f"get result: {res}")
 
+        assert isinstance(res, RequestOutput)  # one prompt in, one output out
         assert len(res.outputs) == 1
         assert len(res.outputs[0].token_ids) == 10
 
