@@ -251,13 +251,19 @@ def _excluded_by_path_option(rest: str, test_id: str) -> bool:
     return False
 
 
+def _is_directory_id(test_id: str) -> bool:
+    return "::" not in test_id and not test_id.endswith(".py")
+
+
 def entry_covers(entry: str, test_id: str) -> bool:
     """True iff running `entry` would run the requested test `test_id`.
 
     - An entry with `[params]` covers only that exact parametrization.
     - Any other entry covers its pytest subtree: itself and every `/`, `::` or `[` descendant,
       except what its `--ignore`, `--ignore-glob` and `--deselect` options exclude.
-    - A `-k` expression must admit the test (an unparsable expression rejects nothing).
+    - A `-k` expression must admit the test (an unparsable expression rejects nothing). A
+      directory request is not checked against it: the rewritten entry keeps the `-k`, so
+      pytest runs whatever the expression selects under that directory.
     """
     target, rest = split_entry(entry)
     target = target.rstrip("/")
@@ -271,7 +277,7 @@ def entry_covers(entry: str, test_id: str) -> bool:
     if _excluded_by_path_option(rest, test_id):
         return False
     expression = _keyword_option(rest)
-    if expression is None:
+    if expression is None or _is_directory_id(test_id):
         return True
     return keyword_expression_admits(expression, test_id) is not False
 
@@ -322,6 +328,47 @@ def _pytestmark_value(statements: Sequence[ast.stmt]) -> Optional[ast.AST]:
     return None
 
 
+def _constant_id(node: ast.AST) -> Optional[str]:
+    """Pytest's id for a literal parameter value, or None for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, float, bool)):
+        return str(node.value)
+    return None
+
+
+def _param_marked_cpu_only(decorator: ast.AST, params: str) -> Optional[bool]:
+    """Whether the requested parametrization `params` gets `cpu_only` from this parametrize.
+
+    Reads `@pytest.mark.parametrize(names, [..., pytest.param(..., marks=cpu_only), ...])`.
+    True when a `cpu_only` parameter's id is one of the `-`-joined parts of `params`; False
+    when no `cpu_only` parameter's id is; None when an id cannot be read from the source.
+    """
+    if not isinstance(decorator, ast.Call) or any(k.arg == "ids" for k in decorator.keywords):
+        return None
+    values = decorator.args[1] if len(decorator.args) > 1 else None
+    if values is None:
+        values = next((k.value for k in decorator.keywords if k.arg == "argvalues"), None)
+    if not isinstance(values, (ast.List, ast.Tuple)):
+        return None
+    parts = f"-{params}-"
+    for value in values.elts:
+        if not (isinstance(value, ast.Call) and _mentions(value.func, "param")):
+            continue
+        marks = next((k.value for k in value.keywords if k.arg == "marks"), None)
+        if marks is None or not _mentions(marks, "cpu_only"):
+            continue
+        explicit = next((k.value for k in value.keywords if k.arg == "id"), None)
+        if explicit is not None:
+            param_id = _constant_id(explicit)
+        else:
+            ids = [_constant_id(arg) for arg in value.args]
+            param_id = None if None in ids else "-".join(ids)
+        if param_id is None:
+            return None
+        if f"-{param_id}-" in parts:
+            return True
+    return False
+
+
 def unittest_cpu_only(repo_root: Path, test_id: str) -> Optional[bool]:
     """Whether the `unittest/` test `test_id` carries the `cpu_only` marker.
 
@@ -332,7 +379,7 @@ def unittest_cpu_only(repo_root: Path, test_id: str) -> Optional[bool]:
     Returns:
         True or False when the file shows it; None when it cannot tell: not a unit-test file
         id, an unreadable file, a whole file or class whose tests differ, a name not defined
-        in the file, or `cpu_only` set per parametrization.
+        in the file, or a parametrization whose `cpu_only` mark cannot be read from the source.
     """
     if not test_id.startswith("unittest/"):
         return None
@@ -351,6 +398,8 @@ def unittest_cpu_only(repo_root: Path, test_id: str) -> Optional[bool]:
     if module_mark is not None and _mentions(module_mark, "cpu_only"):
         return True
     names = [name.split("[", 1)[0] for name in node_part.split("::")] if node_part else []
+    last = node_part.rsplit("::", 1)[-1]
+    params = last.split("[", 1)[1][:-1] if "[" in last and last.endswith("]") else ""
     if not names:
         return None
     scope: Sequence[ast.stmt] = tree.body
@@ -367,8 +416,13 @@ def unittest_cpu_only(repo_root: Path, test_id: str) -> Optional[bool]:
         if node is None:
             return None
         for decorator in node.decorator_list:
-            if _mentions(decorator, "cpu_only"):
-                return None if _mentions(decorator, "parametrize") else True
+            if not _mentions(decorator, "cpu_only"):
+                continue
+            if not _mentions(decorator, "parametrize"):
+                return True
+            marked = _param_marked_cpu_only(decorator, params) if params else None
+            if marked is not False:
+                return marked
         if not isinstance(node, ast.ClassDef):
             return False
         class_mark = _pytestmark_value(node.body)

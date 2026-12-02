@@ -637,6 +637,9 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = []
         pipeline.echo("CBTS is skipped for the infrastructure dry run.")
     } else {
+        if (!testFilter[(TEST_CASE_LIST)]) {
+            testFilter[(TEST_CASE_LIST)] = getTestCasesFromPrDescription(pipeline, globalVars)
+        }
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
@@ -1406,6 +1409,73 @@ def getAutoTriggerTagList(pipeline, testFilter, globalVars) {
 //   test_db_dir_override, test_db_artifact_path.
 // ============================================================================
 
+// The PR description lines between these markers name test cases, like `--test-case`, for
+// bot clients that cannot pass the flag. Bullets and backticks around a test id are ignored.
+@Field
+def TEST_CASE_DESCRIPTION_HEADER = "=== TEST CASES ==="
+@Field
+def TEST_CASE_DESCRIPTION_FOOTER = "=== END TEST CASES ==="
+
+// Pure text parsing, so it runs outside CPS. Returns null without a complete marker pair.
+@NonCPS
+def parseTestCasesFromDescription(String description, String header, String footer)
+{
+    if (!description) {
+        return null
+    }
+    def lines = description.readLines()*.trim()
+    def start = lines.indexOf(header)
+    def end = lines.indexOf(footer)
+    if (start < 0 || end <= start) {
+        return null
+    }
+    def testCases = lines.subList(start + 1, end).collect { line ->
+        line.replaceFirst(/^[-*+]\s+/, "").replaceAll('`', "").trim()
+    }.findAll { it && !it.startsWith("#") }
+    return testCases ?: null
+}
+
+// Read test cases from the PR description (see TEST_CASE_DESCRIPTION_HEADER). Fails open: a
+// description that cannot be read leaves the run unchanged.
+def getTestCasesFromPrDescription(pipeline, globalVars)
+{
+    def prApiUrl = globalVars[GITHUB_PR_API_URL]
+    if (!prApiUrl || env.JOB_NAME ==~ /.*PostMerge.*/) {
+        return null
+    }
+    try {
+        def prJson = null
+        withCredentials([
+            usernamePassword(
+                credentialsId: 'github-cred-trtllm-ci',
+                usernameVariable: 'NOT_USED_YET',
+                passwordVariable: 'GITHUB_API_TOKEN'
+            ),
+        ]) {
+            prJson = pipeline.sh(
+                label: "Read the PR description",
+                script: """
+                    curl --silent --show-error --fail --header "Authorization: Bearer \${GITHUB_API_TOKEN}" \
+                         --url "${prApiUrl}"
+                """,
+                returnStdout: true
+            )
+        }
+        def pr = readJSON text: prJson, returnPojo: true
+        def testCases = parseTestCasesFromDescription(pr.body ?: "",
+            TEST_CASE_DESCRIPTION_HEADER, TEST_CASE_DESCRIPTION_FOOTER)
+        if (testCases) {
+            pipeline.echo("Test case mode: ${testCases.size()} test case(s) from the PR description")
+        }
+        return testCases
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Test case mode: cannot read the PR description (${e.message}); ignoring it")
+        return null
+    }
+}
+
 def getTestCaseSelection(pipeline, testFilter)
 {
     def testCases = testFilter[(TEST_CASE_LIST)]
@@ -2171,6 +2241,11 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
     if (isOfficialPostMergeJob) {
         pipeline.echo("Force set ONLY_ONE_GROUP_CHANGED \"\".")
+        return ""
+    }
+    // Requested test cases run whatever the PR changes; a Docs-only PR would skip the SBSA build.
+    if (testFilter[(TEST_CASE_LIST)]) {
+        pipeline.echo("Force set ONLY_ONE_GROUP_CHANGED \"\" for --test-case.")
         return ""
     }
     // Any prefix or suffix can match a file (OR); all changed files must match the group.
@@ -3594,7 +3669,8 @@ pipeline {
         success {
             script {
                 if (!testFilter[INFRA_DRY_RUN]) {
-                    if (enableUpdateGitlabStatus) {
+                    // The PR description can add test cases after enableUpdateGitlabStatus is set.
+                    if (enableUpdateGitlabStatus && !testFilter[(TEST_CASE_LIST)]) {
                         trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "success", GITLAB_PROJECT_ID, env.gitlabCommit)
                     } else if (!GEN_POST_MERGE_BUILDS_ONLY) {
                         trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "canceled", GITLAB_PROJECT_ID, env.gitlabCommit)

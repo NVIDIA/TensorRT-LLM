@@ -8156,6 +8156,15 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // --test-case runs exactly the stages narrowStageConfigs renamed for its test cases.
     if (isTestCaseMode()) {
         parallelJobsFiltered = parallelJobs.findAll { it.key.endsWith(TEST_CASE_STAGE_SUFFIX) }
+        // Listed stages without a test-db list (sanity, docs, agent-flow) cannot narrow to test cases.
+        def notNarrowed = (testFilter[(TEST_STAGE_LIST)] ?: []).isEmpty() ? [] : parallelJobs.keySet().findAll {
+            !it.endsWith(TEST_CASE_STAGE_SUFFIX) && stageMatchesAnyPattern(it, testFilter[(TEST_STAGE_LIST)]) &&
+                !parallelJobs.containsKey(it + TEST_CASE_STAGE_SUFFIX)
+        }
+        if (notNarrowed) {
+            echo "WARNING: Test case mode: not running --stage-list stages that cannot run individual " +
+                 "test cases (or that another shard of the same stage covers): ${notNarrowed}"
+        }
         def unconfigured = (testFilter[(TEST_CASE_RESULT)]?.affected_stages ?: []).findAll { !(it in fullSet) }
         if (unconfigured) {
             echo "WARNING: Test case mode: resolved stages not configured in this pipeline: ${unconfigured}"

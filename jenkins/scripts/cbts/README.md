@@ -227,7 +227,8 @@ or new pytest options are passed in either ordinary/agent or native-sbatch runs.
 
 ## Explicit test cases (`/bot run --test-case`)
 
-`--test-case` is not a CBTS decision, but reuses its pieces: CBTS defers, and
+`--test-case` (or a `=== TEST CASES ===` block in the PR description, read by
+`getTestCasesFromPrDescription`) is not a CBTS decision, but reuses its pieces: CBTS defers, and
 `L0_Test.groovy` runs only the stages renamed with a `-fcp` suffix, each in a
 single shard, without stage or testcase reuse.
 

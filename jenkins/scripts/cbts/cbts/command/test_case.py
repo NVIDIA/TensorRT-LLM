@@ -20,7 +20,8 @@ then the stages whose test-db context holds that entry's block and whose name-de
 satisfies the block's condition (`cbts.blocks.block_matches_stage`). One stage per stage
 family runs the test (shard 1; the narrowed list fits in a single shard). When several
 variants of a platform match one block, only the plainest runs: pre-merge before
-Post-Merge, the default stage before DeepSeek/GptOss, OnDemand and Ray variants.
+Post-Merge, the default stage before DeepSeek/GptOss and Ray variants. Perf and OnDemand
+stages are never resolved.
 
 The command writes a narrowed test-db (`--output-dir`) in which each selected block holds
 only the requested tests, rewritten from their covering entries, and prints a JSON decision:
@@ -76,16 +77,19 @@ def stage_family(stage_name: str) -> str:
 
 
 def is_supported_stage(stage_name: str) -> bool:
-    """Perf stages generate their tests from the list and skip collection; not supported."""
-    return "Perf" not in stage_name
+    """Whether a resolved test may run on this stage.
+
+    Perf stages generate their tests from the list and skip collection. OnDemand stages run
+    only when named (`--stage-list` with `--test-case`), never from a resolution.
+    """
+    return "Perf" not in stage_name and "-OnDemand-" not in stage_name
 
 
-def _variant_rank(stage_name: str) -> tuple[bool, bool, bool, bool]:
+def _variant_rank(stage_name: str) -> tuple[bool, bool, bool]:
     """Lower is plainer. Compared only among stages that match the same block."""
     return (
         "Post-Merge" in stage_name,
         "-DeepSeek-" in stage_name or "-GptOss-" in stage_name,
-        "-OnDemand-" in stage_name,
         "-Ray-" in stage_name,
     )
 
@@ -220,7 +224,7 @@ def select_test_cases(
             )
             selection.errors.append(
                 f"{test_id}: listed in test-db context(s) {sorted(covering_contexts)}, but no "
-                f"supported stage{restriction} runs it (perf stages are not supported{marker})"
+                f"supported stage{restriction} runs it (perf and OnDemand stages are not resolved{marker})"
             )
         else:
             all_entries = [e for b in yaml_index.blocks for e in b.tests]
