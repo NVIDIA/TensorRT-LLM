@@ -7,8 +7,9 @@ lists of ``linear_attn_config`` (``kda_layers``, ``full_attn_layers``) as the ch
 them; the schedule checks compare only the indices below ``num_hidden_layers``.
 """
 
+import types
+
 import pytest
-from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.schedule import (  # noqa: E501
     LayerSchedule,
@@ -28,9 +29,9 @@ _SPARSE = tuple(range(3, _LAYERS, 4))
 _KDA = tuple(i for i in range(_LAYERS) if i not in _SPARSE)
 
 
-def _text(num_layers: int, kda_layers=_KDA, full_attn_layers=_SPARSE) -> PretrainedConfig:
+def _text(num_layers: int, kda_layers=_KDA, full_attn_layers=_SPARSE) -> types.SimpleNamespace:
     """The text config cut to its first ``num_layers``, the index lists left as the checkpoint has them."""
-    return PretrainedConfig(
+    return types.SimpleNamespace(
         model_type="glm5_next_text",
         num_hidden_layers=num_layers,
         layer_types=[
