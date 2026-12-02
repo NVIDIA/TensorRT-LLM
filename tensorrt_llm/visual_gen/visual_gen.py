@@ -476,6 +476,37 @@ class VisualGen:
         self.executor = None
 
     @set_api_status("prototype")
+    def get_memory_report(self, timeout: float = 30.0) -> List[Dict[str, Any]]:
+        """Explain where the GPU workers' memory is going, as JSON-compatible records.
+
+        Mirrors :meth:`tensorrt_llm.LLM.get_memory_report`: returns one
+        JSON-compatible dictionary per worker rank, rank 0 first, splitting
+        each worker's GPU memory by purpose (weights, runtime buffers, CUDA
+        graphs, communication buffers, library overhead). In the monitor's full
+        mode (``TLLM_MEM_MONITOR=1``), reports also include the startup step
+        breakdown and compare against the post-warmup baseline.
+
+        Args:
+            timeout: Maximum seconds to wait for every worker rank to reply.
+
+        Returns:
+            list[dict]: One record per rank, rank 0 first, with ``status``,
+            byte counts, or a ``reason`` when unavailable.
+        """
+        from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer
+
+        timeout = MemoryReportGatherer.validate_timeout(timeout)
+        if not hasattr(self, "executor") or self.executor is None:
+            from tensorrt_llm._torch.memory.monitor.triggers import unavailable_report
+
+            n_workers = self.args.parallel_config.n_workers
+            return [
+                unavailable_report(rank, MemoryReportGatherer.SHUTTING_DOWN)
+                for rank in range(n_workers)
+            ]
+        return self.executor.get_memory_report(timeout=timeout)
+
+    @set_api_status("prototype")
     async def get_stats_async(self, timeout: Optional[float] = None) -> AsyncIterator[Dict]:
         """Yield buffered visual-gen iteration-stats snapshots.
 

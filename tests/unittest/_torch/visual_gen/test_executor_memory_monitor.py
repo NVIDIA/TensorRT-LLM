@@ -16,6 +16,7 @@
 reports the out-of-memory errors it catches, and unregisters when it stops."""
 
 import contextlib
+import os
 import queue
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -32,7 +33,9 @@ from tensorrt_llm._torch.memory.monitor import (
     triggers,
 )
 from tensorrt_llm._torch.visual_gen import executor as executor_module
-from tensorrt_llm._torch.visual_gen.memory_monitor import WorkerMemoryMonitor
+from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
+from tensorrt_llm.visual_gen.args import ParallelConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.visual_gen import VisualGen
 
 _TORCH_OOM = (
     "CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total capacity of 79.10 GiB"
@@ -149,7 +152,7 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch):
-    """Loading registers the worker, arming follows the load, and release undoes both."""
+    """Loading registers the worker, arming follows the load and serves on-demand reports, and release undoes both."""
     startup_windows = []
     real_window = triggers.startup_snapshot_window
 
@@ -160,23 +163,72 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
             yield
 
     monkeypatch.setattr(triggers, "startup_snapshot_window", _track_window)
-    monitor = WorkerMemoryMonitor(device_id=None, rank=0, world_size=1)
-    with monitor.startup():
-        assert providers.current_executor() is not None
-    assert startup_windows == [0]
-    assert monitor.monitored and providers.monitor_held()
-    monitor.arm()
-    assert triggers._armed is not None, "the default mode arms OOM reporting once loaded"
+    key = os.urandom(32)
+    gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=2)
+    endpoint = f"tcp://127.0.0.1:{gatherer.port}"
+    monkeypatch.setattr(
+        triggers,
+        "report_now",
+        lambda tag, rank=None, **kw: {"tag": tag, "rank": rank, "status": "ok", "groups": {}},
+    )
+    monitor = WorkerMemoryMonitor(
+        device_id=None, rank=0, world_size=2, report_addr=endpoint, report_hmac_key=key
+    )
+    try:
+        with monitor.startup():
+            assert providers.current_executor() is not None
+        assert startup_windows == [0]
+        assert monitor.monitored and providers.monitor_held()
+        monitor.arm()
+        assert triggers._armed is not None, "the default mode arms OOM reporting once loaded"
 
-    monitor.release()
-    monitor.release()
+        # Rank 0 answers over the ZMQ channel; unregistered rank 1 times out with an explicit reason.
+        reports = gatherer.gather(timeout=1.0)
+        assert [r["rank"] for r in reports] == [0, 1]
+        assert reports[0]["status"] == "ok" and reports[0]["tag"] == "on_demand"
+        assert reports[1]["status"] == "unavailable"
+        assert "not registered" in reports[1]["reason"]
+
+        # DiffusionRemoteClient and VisualGen expose the gathered reports and handle failure/shutdown.
+        client = object.__new__(executor_module.DiffusionRemoteClient)
+        client.n_workers = 2
+        client._worker_failure = None
+        client._memory_report_gatherer = gatherer
+        vg = object.__new__(VisualGen)
+        vg.args = VisualGenArgs(parallel_config=ParallelConfig(cfg_size=2))
+        vg.executor = client
+        assert vg.get_memory_report(timeout=0.3)[0]["status"] == "ok"
+
+        client._worker_failure = "worker exited"
+        failed = vg.get_memory_report()
+        assert [r["reason"] for r in failed] == ["worker exited", "worker exited"]
+
+        with pytest.raises(ValueError, match="timeout"):
+            vg.get_memory_report(timeout=-1.0)
+        with pytest.raises(ValueError, match="timeout"):
+            vg.get_memory_report(timeout=float("nan"))
+
+        vg.executor = None
+        stopped = vg.get_memory_report()
+        assert [r["reason"] for r in stopped] == [
+            MemoryReportGatherer.SHUTTING_DOWN,
+            MemoryReportGatherer.SHUTTING_DOWN,
+        ]
+    finally:
+        monitor.release()
+        monitor.release()
+        gatherer.close()
     assert not providers.monitor_held()
     assert triggers._armed is None
+    assert [r["reason"] for r in gatherer.gather()] == [
+        MemoryReportGatherer.SHUTTING_DOWN,
+        MemoryReportGatherer.SHUTTING_DOWN,
+    ]
 
 
 @pytest.mark.cpu_only
 def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor(monkeypatch):
-    """The monitor follows one executor per process; a second one is not armed."""
+    """The monitor follows one executor per process; a second one is not armed and answers NOT_MONITORED."""
     startup_windows = []
     monkeypatch.setattr(
         triggers,
@@ -184,17 +236,25 @@ def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor(
         lambda rank=None: startup_windows.append(rank) or contextlib.nullcontext(),
     )
     held = providers.begin_executor()
+    key = os.urandom(32)
+    gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=1)
+    endpoint = f"tcp://127.0.0.1:{gatherer.port}"
     try:
-        monitor = WorkerMemoryMonitor(device_id=None, rank=0, world_size=1)
+        monitor = WorkerMemoryMonitor(
+            device_id=None, rank=0, world_size=1, report_addr=endpoint, report_hmac_key=key
+        )
         with monitor.startup():
             pass
         assert not monitor.monitored
         assert startup_windows == [], "unmonitored worker must not open a startup snapshot window"
         monitor.arm()
         assert triggers._armed is None
+        reports = gatherer.gather(timeout=2.0)
+        assert reports == [triggers.unavailable_report(0, providers.NOT_MONITORED)]
         monitor.release()
         assert providers.monitor_held(), "the first executor still holds the monitor"
     finally:
+        gatherer.close()
         providers.end_executor(held)
 
 
