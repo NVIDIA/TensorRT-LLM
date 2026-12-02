@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import struct
-from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -20,7 +18,7 @@ import numpy as np
 import torch
 import transformers
 from blake3 import blake3
-from PIL import Image, ImageMode
+from PIL import Image
 
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.version import __version__
@@ -81,7 +79,6 @@ class MultimodalHasher:
     """Build content hashes for multimodal requests and attached embeddings."""
 
     _HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
-    _HASH_THREAD_THRESHOLDS = (128 * 1024, 256 * 1024, 512 * 1024)
     # Hashers known to accept any bytes-like buffer in `update`. Payload views are
     # passed to these without a copy; other hashers receive `bytes`.
     _BUFFER_HASHER_TYPES = (
@@ -100,82 +97,27 @@ class MultimodalHasher:
         return image.mode
 
     @classmethod
-    def _payload_size(cls, item: object) -> int:
-        """Size of known media buffers, without decoding or consuming a custom stream."""
-        if isinstance(item, (np.ndarray, torch.Tensor)):
-            return item.nbytes
-        if isinstance(item, bytes):
-            return len(item)
-        if isinstance(item, Image.Image):
-            mode = ImageMode.getmode(cls._pixel_mode(item))
-            return item.width * item.height * len(mode.bands) * np.dtype(mode.typestr).itemsize
-        if isinstance(item, _DecodedMedia):
-            # Only extracted audio is streamed alongside a private loader's video digest.
-            return cls._payload_size(item.value.audio) if isinstance(item.value, VideoData) else 0
-        if (
-            isinstance(item, AudioData)
-            and getattr(item.update_hash, "__func__", None) is AudioData.update_hash
-        ):
-            return cls._payload_size(item.samples)
-        if (
-            isinstance(item, VideoData)
-            and getattr(item.update_hash, "__func__", None) is VideoData.update_hash
-        ):
-            return cls._payload_size(item.frames) + cls._payload_size(item.audio)
-        if isinstance(item, (tuple, list)):
-            return sum(cls._payload_size(value) for value in item)
-        if isinstance(item, dict):
-            return sum(cls._payload_size(value) for value in item.values())
-        return 0
-
-    @classmethod
-    def _hash_chunks(
-        cls, chunks: Iterable[_Chunk | BaseModalityData], hash_lib=blake3, *, payload_size: int = 0
-    ) -> Any:
-        threads = 1 + bisect_right(cls._HASH_THREAD_THRESHOLDS, payload_size)
-        if hash_lib is blake3 and threads > 1:
-            cpus = (
-                len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-            )
-            threads = min(threads, cpus or 1)
-        # Private pools avoid inheriting BLAKE3's global AUTO pool across fork.
-        hasher = hash_lib(max_threads=threads) if hash_lib is blake3 else hash_lib()
-        cls._update_chunks(hasher, chunks, pack=hash_lib is blake3 and threads > 1)
+    def _hash_chunks(cls, chunks: Iterable[_Chunk | BaseModalityData], hash_lib=blake3) -> Any:
+        hasher = hash_lib()
+        cls._update_chunks(hasher, chunks)
         return hasher
 
     @classmethod
     def _update_chunks(
-        cls,
-        hasher: ContentHasher,
-        chunks: Iterable[_Chunk | BaseModalityData],
-        *,
-        pack: bool = False,
+        cls, hasher: ContentHasher, chunks: Iterable[_Chunk | BaseModalityData]
     ) -> None:
         accepts_buffer = isinstance(hasher, cls._BUFFER_HASHER_TYPES)
-        prefix = bytearray()
         for chunk in chunks:
-            # Amortize parallel updates for short framing fields. Payload views stream directly.
-            if pack and isinstance(chunk, bytes) and len(chunk) <= 64:
-                prefix.extend(chunk)
-                if len(prefix) >= 4096:
-                    hasher.update(bytes(prefix))
-                    prefix.clear()
-                continue
-            if prefix:
-                hasher.update(bytes(prefix))
-                prefix.clear()
             if isinstance(chunk, BaseModalityData):
                 chunk.update_hash(hasher)
             else:
                 hasher.update(
                     chunk if accepts_buffer or type(chunk) is bytes else memoryview(chunk).tobytes()
                 )
-        if prefix:
-            hasher.update(bytes(prefix))
 
-    @classmethod
-    def source_digest(cls, source: bytes) -> bytes:
-        return cls._hash_chunks((source,), payload_size=len(source)).digest()
+    @staticmethod
+    def source_digest(source: bytes) -> bytes:
+        return blake3(source).digest()
 
     @classmethod
     def _settings_digest(
@@ -309,6 +251,14 @@ class MultimodalHasher:
         host.copy_(tensor)
         return host
 
+    @classmethod
+    def _array_header(cls, tag: bytes, dtype: str, shape: tuple[int, ...], nbytes: int) -> bytes:
+        return (
+            tag
+            + cls._len_prefixed(dtype.encode())
+            + struct.pack(f">B{len(shape) + 1}Q", len(shape), *shape, nbytes)
+        )
+
     @staticmethod
     def _array_payload(array: np.ndarray) -> _Chunk:
         """Return the raw bytes of a C-contiguous array, as ``array.tobytes()``.
@@ -331,14 +281,12 @@ class MultimodalHasher:
             obj = str(obj)
         if isinstance(obj, str):
             payload = obj.encode("utf-8")
-            yield cls._u8(0x01)
-            yield cls._u64(len(payload))
+            yield b"\x01" + cls._u64(len(payload))
             yield payload
             return
 
         if isinstance(obj, bytes):
-            yield cls._u8(0x02)
-            yield cls._u64(len(obj))
+            yield b"\x02" + cls._u64(len(obj))
             yield obj
             return
 
@@ -379,15 +327,10 @@ class MultimodalHasher:
         if isinstance(obj, torch.Tensor) and not cls._numpy_has_dtype(obj.dtype):
             # NumPy has no such dtype (bfloat16, float8): key the torch dtype name,
             # the shape and the raw bytes instead.
-            tensor = cls._to_host(obj)
+            tensor = cls._to_host(obj) if obj.is_cuda or obj.requires_grad else obj.contiguous()
             raw = tensor.reshape(-1).view(torch.uint8).numpy()
-            yield cls._u8(0x12)
-            yield cls._len_prefixed(str(tensor.dtype).encode("utf-8"))
-            yield cls._u8(tensor.dim())
-            for dim in tensor.shape:
-                yield cls._u64(dim)
-            yield cls._u64(raw.nbytes)
-            yield cls._array_payload(raw)
+            yield cls._array_header(b"\x12", str(tensor.dtype), tensor.shape, raw.nbytes)
+            yield memoryview(raw)
             return
 
         if isinstance(obj, (torch.Tensor, np.ndarray)):
@@ -397,12 +340,7 @@ class MultimodalHasher:
             if isinstance(obj, torch.Tensor):
                 obj = cls._to_host(obj).numpy()
             array = np.asarray(obj, order="C")
-            yield cls._u8(0x11)
-            yield cls._len_prefixed(array.dtype.str.encode("utf-8"))
-            yield cls._u8(array.ndim)
-            for dim in array.shape:
-                yield cls._u64(dim)
-            yield cls._u64(array.nbytes)
+            yield cls._array_header(b"\x11", array.dtype.str, array.shape, array.nbytes)
             yield cls._array_payload(array)
             return
 
@@ -646,11 +584,7 @@ class MultimodalHasher:
 
                     item = _encoded_media_bytes(item, modality)
                 chunks = cls._item_chunks(item, modality, scope, uuid)
-                hashes.append(
-                    cls._hash_chunks(
-                        chunks, hash_lib, payload_size=cls._payload_size(item)
-                    ).hexdigest()
-                )
+                hashes.append(cls._hash_chunks(chunks, hash_lib).hexdigest())
                 uuids.append(uuid)  # `None` when the caller didn't supply one
 
             mm_hashes[modality] = hashes
