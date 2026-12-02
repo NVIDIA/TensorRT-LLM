@@ -3586,28 +3586,32 @@ async def test_delegating_router_inline_routing_key_and_batched_finish():
         "server": "s1",
         "info": {}
     })
-    req = CompletionRequest(
-        model="m",
-        prompt="hi",
-        disaggregated_params=DisaggregatedParams(
-            request_type="generation_only", ctx_request_id=7))
+    req = CompletionRequest(model="m",
+                            prompt="hi",
+                            disaggregated_params=DisaggregatedParams(
+                                request_type="generation_only",
+                                ctx_request_id=7))
     with mock.patch("tensorrt_llm.serve.router.asyncio.to_thread",
                     side_effect=AssertionError("unexpected to_thread")):
         server, _ = await delegating.get_next_server(req)
     assert server == "s1"
 
     # CoordinatorServer.finish handles batched items payloads on POST /finish.
-    coord = SimpleNamespace(cluster_storage=None, finish=mock.AsyncMock())
+    coord = SimpleNamespace(
+        cluster_storage=None,
+        finish=mock.AsyncMock(),
+        ctx_router=SimpleNamespace(pooled=False),
+        gen_router=SimpleNamespace(pooled=False),
+    )
     coord_server = CoordinatorServer(coord)
     raw_req = mock.AsyncMock()
-    raw_req.body = mock.AsyncMock(
-        return_value=msgpack.packb(
-            {
-                "role": "generation",
-                "items": [[10, True], [11, False]],
-            },
-            use_bin_type=True,
-        ))
+    raw_req.body = mock.AsyncMock(return_value=msgpack.packb(
+        {
+            "role": "generation",
+            "items": [[10, True], [11, False]],
+        },
+        use_bin_type=True,
+    ))
     resp = await coord_server.finish(raw_req)
     assert resp.status_code == 200
     assert coord.finish.await_args_list == [
@@ -3615,10 +3619,11 @@ async def test_delegating_router_inline_routing_key_and_batched_finish():
         mock.call("generation", 11, False),
     ]
 
-    # Legacy 400 fallback replays items individually and disables batching.
+    # Legacy 400 fallback replays items individually and preserves exact payloads.
     session = mock.MagicMock()
     session.post = mock.MagicMock(side_effect=[
-        _msgpack_response(400, {"error": "body must include 'role' and 'req_id'"}),
+        _msgpack_response(400,
+                          {"error": "body must include 'role' and 'req_id'"}),
         _msgpack_response(200, {}),
         _msgpack_response(200, {}),
     ])
@@ -3626,23 +3631,194 @@ async def test_delegating_router_inline_routing_key_and_batched_finish():
     delegating._session = session
     await delegating._finish_batch_async([(10, True), (11, False)])
     assert not delegating._batch_finish_supported
-    assert session.post.call_count == 3
+    posted = [
+        msgpack.unpackb(call.kwargs["data"], raw=False)
+        for call in session.post.call_args_list
+    ]
+    assert posted == [
+        {
+            "role": "generation",
+            "items": [[10, True], [11, False]]
+        },
+        {
+            "role": "generation",
+            "req_id": 10,
+            "success": True
+        },
+        {
+            "role": "generation",
+            "req_id": 11,
+            "success": False
+        },
+    ]
 
 
 @pytest.mark.asyncio
-async def test_conversation_router_balances_pinned_sessions_across_servers():
-    """New conversations prefer servers with fewer pinned sessions within load bucket."""
+@pytest.mark.parametrize(
+    "bad_items",
+    [
+        [[10, True], [11]],
+        [[10, True], [True, True]],
+        [[10, True], [11, "yes"]],
+        [[i, True] for i in range(257)],
+    ],
+)
+async def test_coordinator_finish_batch_rejects_invalid_before_dispatch(
+        bad_items):
+    """Malformed or oversized finish batches fail 400 before releasing any ID."""
+    from tensorrt_llm.serve.coordinator_server import CoordinatorServer
+
+    coord = SimpleNamespace(
+        cluster_storage=None,
+        finish=mock.AsyncMock(),
+        ctx_router=SimpleNamespace(pooled=False),
+        gen_router=SimpleNamespace(pooled=False),
+    )
+    server = CoordinatorServer(coord)
+    raw_req = mock.AsyncMock()
+    raw_req.body = mock.AsyncMock(return_value=msgpack.packb(
+        {
+            "role": "generation",
+            "items": bad_items
+        }, use_bin_type=True))
+    resp = await server.finish(raw_req)
+    assert resp.status_code == 400
+    coord.finish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
+    """Empty and max-size batches succeed; pooled roles reject batched finishes."""
+    from tensorrt_llm.serve.coordinator_server import (
+        COORDINATOR_FINISH_BATCH_MAX, CoordinatorServer)
+
+    coord = SimpleNamespace(
+        cluster_storage=None,
+        finish=mock.AsyncMock(),
+        ctx_router=SimpleNamespace(pooled=False),
+        gen_router=SimpleNamespace(pooled=False),
+    )
+    server = CoordinatorServer(coord)
+
+    def _raw(payload):
+        req = mock.AsyncMock()
+        req.body = mock.AsyncMock(
+            return_value=msgpack.packb(payload, use_bin_type=True))
+        return req
+
+    assert (await server.finish(_raw({
+        "role": "generation",
+        "items": [],
+    }))).status_code == 200
+    coord.finish.assert_not_awaited()
+
+    max_items = [[i, True] for i in range(COORDINATOR_FINISH_BATCH_MAX)]
+    assert (await
+            server.finish(_raw({
+                "role": "generation",
+                "items": max_items,
+            }))).status_code == 200
+    assert coord.finish.await_count == COORDINATOR_FINISH_BATCH_MAX
+
+    coord.finish.reset_mock()
+    coord.gen_router.pooled = True
+    assert (await
+            server.finish(_raw({
+                "role": "generation",
+                "items": [[10, True]],
+            }))).status_code == 400
+    coord.finish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delegating_router_finish_worker_batches_and_respects_bypass():
+    """Finish worker caps batches at 64 items and keeps pooled/disabled single."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+    from tensorrt_llm.serve.router import PooledLoadBalancingRouter
+
+    async def _run_worker(local_router, count, batch_enabled=True):
+        router = CoordinatorDelegatingRouter("http://coordinator", local_router,
+                                             "generation")
+        router._batch_finish_supported = batch_enabled
+        posted = []
+
+        def _post(_url, *, data, **_kwargs):
+            posted.append(msgpack.unpackb(data, raw=False))
+            return _msgpack_response(200, {})
+
+        session = mock.MagicMock()
+        session.post = mock.MagicMock(side_effect=_post)
+        session.close = mock.AsyncMock()
+        router._session = session
+        for rid in range(count):
+            router._finish_queue.put_nowait((rid, True))
+        worker = asyncio.create_task(router._finish_worker())
+        router._finish_workers.add(worker)
+        try:
+            await asyncio.wait_for(router._finish_queue.join(), timeout=2.0)
+        finally:
+            await router.close()
+        return posted
+
+    lb = LoadBalancingRouter(server_role=None, servers=["s1"])
+    batched = await _run_worker(lb, 65, batch_enabled=True)
+    assert len(batched) == 2
+    assert len(batched[0]["items"]) == 64
+    assert batched[1] == {"role": "generation", "req_id": 64, "success": True}
+
+    disabled = await _run_worker(lb, 2, batch_enabled=False)
+    assert disabled == [
+        {
+            "role": "generation",
+            "req_id": 0,
+            "success": True
+        },
+        {
+            "role": "generation",
+            "req_id": 1,
+            "success": True
+        },
+    ]
+
+    pooled_lb = PooledLoadBalancingRouter(
+        server_role=ServerRole.GENERATION,
+        servers=["s1"],
+        max_requests_per_server=4,
+    )
+    pooled_posts = await _run_worker(pooled_lb, 2, batch_enabled=True)
+    assert pooled_posts == [
+        {
+            "role": "generation",
+            "req_id": 0,
+            "success": True
+        },
+        {
+            "role": "generation",
+            "req_id": 1,
+            "success": True
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("s2_load", "expected"),
+    [(0, "s2"), (7, "s2"), (8, "s1")],
+)
+async def test_conversation_router_balances_pinned_sessions_across_servers(
+        s2_load, expected):
+    """New conversations prefer fewer pinned sessions within the load bucket."""
     router = ConversationRouter(server_role=None,
                                 servers=["s1", "s2"],
                                 new_conversation_min_match_blocks=0)
-    # Pin 3 finished sessions on s1 and 1 on s2 (all currently idle).
+    # Pin 3 sessions on s1 and 1 on s2; test both sides of the load bucket (8).
     router._update_session("c1", "s1", [])
     router._update_session("c2", "s1", [])
     router._update_session("c3", "s1", [])
     router._update_session("c4", "s2", [])
+    router._server_content_load["s1"] = 0
+    router._server_content_load["s2"] = s2_load
 
-    req = _make_request(conversation_id="c-new", prompt="fresh prompt")
-    chosen, _ = await router.get_next_server(req)
-    assert chosen == "s2"
-    await router.finish_request(req)
-
+    chosen, _, _ = await router.get_next_server_by_key("c-new", req_id=99)
+    assert chosen == expected
+    await router.finish_request_by_id(99)

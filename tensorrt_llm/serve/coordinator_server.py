@@ -214,6 +214,11 @@ class CoordinatorServer:
         if role not in ("context", "ctx", "generation", "gen"):
             return self._response({"error": f"invalid role: {role}"}, status_code=400)
         if "items" in body:
+            if self._pooled(role):
+                return self._response(
+                    {"error": "batched finish is not supported for pooled routers"},
+                    status_code=400,
+                )
             raw_items = body["items"]
             if not isinstance(raw_items, list) or len(raw_items) > COORDINATOR_FINISH_BATCH_MAX:
                 return self._response(
@@ -375,12 +380,7 @@ class CoordinatorServer:
         # link-local resolves to fe80:: with scope id 0 -- an address the kernel
         # always refuses ("invalid argument"), since the scope id can only come
         # from an interface name.
-        kwargs = dict(
-            workers=1,
-            log_level="info",
-            access_log=logger.is_debug_enabled(),
-            timeout_keep_alive=keep_alive_timeout,
-        )
+        kwargs = dict(workers=1, log_level="info", timeout_keep_alive=keep_alive_timeout)
         if uds:
             # uvicorn.Config binds uds XOR host:port, so run two Servers: UDS for
             # the fleet (hot path) and TCP for health/external clients.
@@ -395,7 +395,12 @@ class CoordinatorServer:
                 )
             try:
                 uds_cfg = uvicorn.Config(
-                    self.app, uds=uds, lifespan="off", backlog=COORDINATOR_UDS_BACKLOG, **kwargs
+                    self.app,
+                    uds=uds,
+                    lifespan="off",
+                    backlog=COORDINATOR_UDS_BACKLOG,
+                    access_log=logger.is_debug_enabled(),
+                    **kwargs,
                 )
                 tcp_cfg = uvicorn.Config(self.app, host=host, port=port, lifespan="off", **kwargs)
                 await self._serve(
@@ -407,7 +412,13 @@ class CoordinatorServer:
             finally:
                 await self._coordinator.stop()
         else:
-            config = uvicorn.Config(self.app, host=host, port=port, **kwargs)
+            config = uvicorn.Config(
+                self.app,
+                host=host,
+                port=port,
+                access_log=logger.is_debug_enabled(),
+                **kwargs,
+            )
             await self._serve([(create_uvicorn_server(config), sockets)])
 
     async def _serve(

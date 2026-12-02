@@ -6318,8 +6318,8 @@ def test_stream_interval_knuth_stagger_preserves_first_final_and_spread() -> Non
     assert len(phases) >= 8
 
 
-def test_rank0_io_gate_blocks_until_open_and_bypasses_when_idle() -> None:
-    """Bounded Rank-0 GIL I/O gate pauses intake while closed and bypasses on idle/shutdown."""
+def test_rank0_io_gate_blocks_until_open() -> None:
+    """Bounded Rank-0 GIL I/O gate pauses intake while closed and wakes on open."""
     from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
 
     executor = object.__new__(PyExecutor)
@@ -6346,13 +6346,64 @@ def test_rank0_io_gate_blocks_until_open_and_bypasses_when_idle() -> None:
     assert finished.wait(timeout=1.0)
     thread.join(timeout=1.0)
 
-    # Idle, blocking-fetch, and shutdown paths bypass immediately even when closed.
-    executor._io_gate.close()
-    executor.active_requests = []
-    executor.wait_for_io_window()
+
+def test_rank0_io_gate_timeout_budget_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Closed gate waits only for the remaining 12 ms budget and skips wait once expired."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
+
+    clock = [100.0]
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: clock[0])
+
+    executor = object.__new__(PyExecutor)
+    executor._io_gate = _Rank0IoGate(enabled=True)
+    executor.is_shutdown = False
     executor.active_requests = [object()]
-    executor._fetch_may_block = True
-    executor.wait_for_io_window()
     executor._fetch_may_block = False
-    executor.is_shutdown = True
+    executor.previous_batch = object()
+
+    executor._io_gate.close()
+    wait_calls: list[float] = []
+    monkeypatch.setattr(executor._io_gate._open, "wait", wait_calls.append)
+
+    clock[0] = 100.004
     executor.wait_for_io_window()
+    assert len(wait_calls) == 1
+    assert wait_calls[0] == pytest.approx(0.008)
+
+    # Once the 12 ms budget is exhausted, wait_for_io_window does not block.
+    wait_calls.clear()
+    clock[0] = 100.012
+    executor.wait_for_io_window()
+    assert wait_calls == []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"active_requests": []},
+        {"_fetch_may_block": True},
+        {"is_shutdown": True},
+        {"previous_batch": None},
+    ],
+)
+def test_rank0_io_gate_bypasses_without_waiting(
+    monkeypatch: pytest.MonkeyPatch, override: dict
+) -> None:
+    """Idle, blocking-fetch, shutdown, and no-previous-batch paths skip Event.wait."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
+
+    executor = object.__new__(PyExecutor)
+    executor._io_gate = _Rank0IoGate(enabled=True, max_close_s=2.0)
+    executor.is_shutdown = False
+    executor.active_requests = [object()]
+    executor._fetch_may_block = False
+    executor.previous_batch = object()
+    for attr, value in override.items():
+        setattr(executor, attr, value)
+
+    executor._io_gate.close()
+    wait_spy = MagicMock()
+    monkeypatch.setattr(executor._io_gate._open, "wait", wait_spy)
+    executor.wait_for_io_window()
+    wait_spy.assert_not_called()

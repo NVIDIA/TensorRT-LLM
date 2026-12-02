@@ -439,6 +439,7 @@ def worker_main(
 
     logger_debug(f"Worker {mpi_rank()} entering worker_main...\n", "green")
 
+    request_queue: Optional[IpcQueue] = None
     result_queue: Optional[IpcQueue] = None
     result_queues: Optional[List[IpcQueue]] = None
     resource_governor_queue: Optional[IpcQueue] = None
@@ -675,8 +676,10 @@ def worker_main(
                     # ranks.
                     worker.engine.set_resource_governor_queue(
                         resource_governor_queue)
+                assert request_queue is not None
                 submit_gate: Optional[Callable[[], None]] = None
-                if isinstance(llm_args, TorchLlmArgs):
+                if isinstance(llm_args,
+                              TorchLlmArgs) and worker.engine is not None:
                     if llm_args.enable_client_io_during_gpu_wait:
                         # Parse each received request while the executor waits on the GPU.
                         request_queue.parse_gate = (
