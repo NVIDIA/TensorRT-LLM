@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -9,6 +10,7 @@ import click
 import pytest
 
 from tensorrt_llm.bench.benchmark import low_latency
+from tensorrt_llm.bench.benchmark.utils.asynchronous import LlmManager
 from tensorrt_llm.bench.dataclasses.general import InferenceRequest
 from tensorrt_llm.bench.dataclasses.reporting import ReportUtility
 from tensorrt_llm.executor.base_worker import BaseWorker
@@ -19,16 +21,20 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.mark.parametrize(
-    "turns, modality, cli_limit, yaml_capacity, expected_capacity",
+    "turns, modality, cli_limit, yaml_capacity, expected_capacity, beam_width, sampler_options",
     [
-        (["q1", "q2"], None, None, {}, {"max_num_tokens": 9012}),
-        (["q1", "q2"], None, 256, {}, {"max_seq_len": 256, "max_num_tokens": 128}),
+        (["q1", "q2"], None, None, {}, {"max_num_tokens": 9012}, 1, {}),
+        (["q1", "q2"], None, None, {}, {"max_num_tokens": 9020}, 2, {}),
+        (["q1", "q2"], None, None, {}, {"max_num_tokens": 9020}, 1, {"n": 2, "temperature": 0.6}),
+        (["q1", "q2"], None, 256, {}, {"max_seq_len": 256, "max_num_tokens": 128}, 1, {}),
         (
             ["q1", "q2"],
             None,
             None,
             {"max_seq_len": 256, "max_num_tokens": 240},
             {"max_seq_len": 256, "max_num_tokens": 240},
+            1,
+            {},
         ),
         (
             ["q1", "q2"],
@@ -36,19 +42,29 @@ pytestmark = pytest.mark.cpu_only
             512,
             {"max_seq_len": 256, "max_num_tokens": 240},
             {"max_seq_len": 512, "max_num_tokens": 240},
+            1,
+            {},
         ),
-        (None, None, None, {}, {"max_seq_len": 128, "max_num_tokens": 128}),
-        (["q1", "q2"], "image", None, {}, None),
+        (None, None, None, {}, {"max_seq_len": 128, "max_num_tokens": 128}, 1, {}),
+        (["q1", "q2"], "image", None, {}, None, 1, {}),
     ],
 )
 def test_latency_preserves_multi_turn_worker_inputs(
-    monkeypatch, tmp_path, turns, modality, cli_limit, yaml_capacity, expected_capacity
+    monkeypatch,
+    tmp_path,
+    turns,
+    modality,
+    cli_limit,
+    yaml_capacity,
+    expected_capacity,
+    beam_width,
+    sampler_options,
 ):
     dataset = tmp_path / "dataset.jsonl"
     dataset.touch()
     options = SimpleNamespace(
         backend="pytorch",
-        beam_width=1,
+        beam_width=beam_width,
         checkpoint_format=None,
         checkpoint_path=tmp_path,
         concurrency=1,
@@ -77,8 +93,14 @@ def test_latency_preserves_multi_turn_worker_inputs(
     use_long_prompt = bool(turns) and cli_limit is None and not yaml_capacity
     rendered_base_len = 9000 if use_long_prompt else 32
     tokenizer.apply_chat_template.side_effect = lambda messages, **_: (
-        [1] * (rendered_base_len + len(messages))
+        [1]
+        * (
+            rendered_base_len
+            + len(messages)
+            + sum(len(message["content"]) for message in messages if message["role"] == "assistant")
+        )
     )
+    tokenizer.decode.side_effect = lambda ids, **_: "x" * len(ids)
     metadata = MagicMock(max_sequence_length=128)
     runtime_config = MagicMock()
     runtime_config.settings_config.max_num_tokens = 128
@@ -102,7 +124,6 @@ def test_latency_preserves_multi_turn_worker_inputs(
         "generate_warmup_dataset": lambda *_: requests,
         "async_benchmark": benchmark,
         "update_metadata_for_multimodal": lambda metadata, _: metadata,
-        "SamplingParams": MagicMock(),
         "ReportUtility": MagicMock(),
         "generate_json_report": MagicMock(),
     }
@@ -115,7 +136,11 @@ def test_latency_preserves_multi_turn_worker_inputs(
         get_llm.assert_not_called()
         return
 
-    low_latency.latency_command.callback.__wrapped__(bench_env, sampler_options=None)
+    sampler_path = None
+    if sampler_options:
+        sampler_path = tmp_path / "sampler.yml"
+        sampler_path.write_text("".join(f"{k}: {v}\n" for k, v in sampler_options.items()))
+    low_latency.latency_command.callback.__wrapped__(bench_env, sampler_options=sampler_path)
 
     engine_args = get_llm.call_args.args[1]
     if use_long_prompt:
@@ -129,12 +154,36 @@ def test_latency_preserves_multi_turn_worker_inputs(
             ),
             _check_one_model_speculative_sampling=lambda _: None,
         )
-        LLM._check_arguments(
-            frontend,
-            rendered_base_len + 1,
-            SimpleNamespace(return_routed_experts=False),
-            is_gen_only=False,
-        )
+        expected_sequences = sampler_options.get("n", beam_width)
+        sampling_params = benchmark.await_args.args[1]
+        assert sampling_params.n == expected_sequences
+
+        def generate_async(input_ids, **kwargs):
+            LLM._check_arguments(
+                frontend, len(input_ids), kwargs["sampling_params"], is_gen_only=False
+            )
+            result = SimpleNamespace(
+                id=0,
+                decoding_iter=0,
+                finished=True,
+                outputs=[
+                    SimpleNamespace(token_ids=[1] * request.output_tokens)
+                    for _ in range(expected_sequences)
+                ],
+            )
+            return SimpleNamespace(aresult=AsyncMock(return_value=result))
+
+        llm.generate_async.side_effect = generate_async
+
+        async def run_conversation():
+            outbox = asyncio.Queue()
+            manager = LlmManager(llm, outbox, streaming=False, tokenizer=tokenizer)
+            await manager.process_request(request, sampling_params, None)
+            assert outbox.get_nowait().response_is_final
+
+        asyncio.run(run_conversation())
+        prompt_lengths = [len(call.args[0]) for call in llm.generate_async.call_args_list]
+        assert prompt_lengths == [9001, 9003 + expected_sequences * request.output_tokens]
     assert {
         key: engine_args[key] for key in ("max_seq_len", "max_num_tokens") if key in engine_args
     } == expected_capacity

@@ -49,11 +49,13 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 
 
-def _multi_turn_token_budget(requests: list[InferenceRequest], tokenizer) -> int:
+def _multi_turn_token_budget(requests: list[InferenceRequest], tokenizer,
+                             num_return_sequences: int) -> int:
     """Estimate the largest rendered prefill plus one token.
 
     Assistant turns are not available before generation. Render the known
-    prefixes and make room for each prior turn's requested output tokens.
+    prefixes and reserve the output budget of every sequence retained from
+    prior turns.
     """
     max_prompt_len = 0
     for request in requests:
@@ -65,7 +67,8 @@ def _multi_turn_token_budget(requests: list[InferenceRequest], tokenizer) -> int
             messages.append({"role": "user", "content": question})
             input_ids = tokenizer.apply_chat_template(
                 messages, add_generation_prompt=True, return_dict=False)
-            estimated_len = len(input_ids) + turn * request.output_tokens
+            history_tokens = turn * request.output_tokens * num_return_sequences
+            estimated_len = len(input_ids) + history_tokens
             max_prompt_len = max(max_prompt_len, estimated_len)
             messages.append({"role": "assistant", "content": ""})
     return max_prompt_len + 1
@@ -310,12 +313,29 @@ def latency_command(
     llm = None
     kwargs = kwargs | runtime_config.get_llm_args(
         infer_max_num_tokens=has_multi_turn)
+
+    ignore_eos = True if runtime_config.decoding_config.decoding_mode == SpeculativeDecodingMode.NONE else False
+    eos_id = tokenizer.eos_token_id if not ignore_eos else -1
+    pad_id = tokenizer.pad_token_id if not ignore_eos else -1
+
+    sampler_args = {
+        "end_id": eos_id,
+        "pad_id": pad_id,
+        "n": options.beam_width,
+        "use_beam_search": options.beam_width > 1
+    }
+
+    sampler_args = update_sampler_args_with_extra_options(
+        sampler_args, params.pop("sampler_options"))
+    sampling_params = SamplingParams(**sampler_args)
+
     if has_multi_turn:
         if options.max_seq_len is not None:
             kwargs["max_seq_len"] = options.max_seq_len
         if kwargs.get("max_num_tokens") is None:
             try:
-                token_budget = _multi_turn_token_budget(requests, tokenizer)
+                token_budget = _multi_turn_token_budget(requests, tokenizer,
+                                                       sampling_params.n)
             except Exception as exc:
                 raise click.UsageError(
                     "Cannot estimate the multi-turn token budget. "
@@ -349,21 +369,6 @@ def latency_command(
         startup_metrics = llm.startup_metrics
         engine_config = (llm._executor.get_engine_config()
                          if llm._executor else {})
-
-        ignore_eos = True if runtime_config.decoding_config.decoding_mode == SpeculativeDecodingMode.NONE else False
-        eos_id = tokenizer.eos_token_id if not ignore_eos else -1
-        pad_id = tokenizer.pad_token_id if not ignore_eos else -1
-
-        sampler_args = {
-            "end_id": eos_id,
-            "pad_id": pad_id,
-            "n": options.beam_width,
-            "use_beam_search": options.beam_width > 1
-        }
-
-        sampler_args = update_sampler_args_with_extra_options(
-            sampler_args, params.pop("sampler_options"))
-        sampling_params = SamplingParams(**sampler_args)
 
         post_proc_params = None  # No detokenization
         multi_turn_tokenizer = tokenizer if has_multi_turn else None
