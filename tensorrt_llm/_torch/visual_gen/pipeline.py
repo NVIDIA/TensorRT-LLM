@@ -5,6 +5,7 @@ import contextlib
 import itertools
 import os
 import time
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -42,11 +43,27 @@ from tensorrt_llm.visual_gen.params import MediaRole
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
-from .cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig, SharedGraphPool
+from .cuda_graph_runner import (
+    BlockCUDAGraphRunner,
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    SharedGraphPool,
+    wrap_blocks_with_cuda_graphs,
+)
 from .mapping import _VisualGenAutotuneDist
 from .modules.vae.parallel_vae_interface import ParallelVAEFactory
 from .offloading import OffloadPipelineStage, PipelineOffloader, transformer_component_offload_name
 from .profiler import VisualGenProfiler
+from .quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+    fixed_quant_config,
+)
+
+
+@dataclass
+class _TransformerQuantInputs:
+    models: dict[int, Any]
 
 
 class ExtraParamSchema(StrictBaseModel):
@@ -105,7 +122,7 @@ class RefSlotSpec(StrictBaseModel):
 
 if TYPE_CHECKING:
     from .cache import CacheAccelerator
-    from .config import DiffusionPipelineConfig
+    from .config import DiffusionModelConfig, DiffusionPipelineConfig
     from .sleep import SleepRestoreMode
 
 
@@ -117,6 +134,13 @@ class BasePipeline(nn.Module):
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
     supports_dynamic_batching: bool = False
+    # With Cache-DiT + CUDA graphs, capture each transformer block as its own graph. Block
+    # graphs are captured only during warmup, so opt in only when the warmup shapes give the
+    # block graph keys of the requests to serve (e.g. text padded to a fixed length). Blocks
+    # whose inputs warmup did not produce (another batch size or text length, or a graph key
+    # warmup did not reach, such as a later sparse-attention phase) run without graphs and
+    # log a warning once per new input.
+    supports_blockwise_cuda_graphs: bool = False
 
     @classmethod
     def resolve_variant(cls, config: "DiffusionPipelineConfig") -> Type["BasePipeline"]:
@@ -159,27 +183,35 @@ class BasePipeline(nn.Module):
         self._profiler = VisualGenProfiler(rank=self.rank)
 
         # Initialize transformer
-        self._init_transformer()
+        self._init_transformer_quant_paths()
 
         self._install_nccl_window_tensor_scope_hooks()
 
         # CUDA graph runner - wrap transformer.forward
         # Order matters: TeaCache will wrap on top of it and still call the
         # graphed transformer.forward if should_compute == True.
-        self._setup_cuda_graphs()
+        self._setup_transformer_quant_graphs()
 
     def run_inference(self, req: Any) -> Any:
         """Run model-specific inference within shared request profiler boundaries."""
         profiler_scope = (
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
-        with profiler_scope:
-            anchor_fn = getattr(self, "_nccl_window_tensor_scope_anchor", None)
-            anchor = anchor_fn() if anchor_fn is not None else None
-            if anchor is None:
-                return self.infer(req)
-            with nccl_window_tensor_scope(anchor) as scope:
-                return scope.escape(self.infer(req))
+        try:
+            with profiler_scope:
+                anchor_fn = getattr(self, "_nccl_window_tensor_scope_anchor", None)
+                anchor = anchor_fn() if anchor_fn is not None else None
+                if anchor is None:
+                    output = self.infer(req)
+                else:
+                    with nccl_window_tensor_scope(anchor) as scope:
+                        output = scope.escape(self.infer(req))
+        finally:
+            if not self._is_warmup:
+                # Without a warmup, block graphs are captured during the first request
+                # only. Close on every rank, also when the request failed on this one.
+                self._stop_block_graph_capture()
+        return output
 
     def _profile_denoise_steps(self, timesteps: Iterable[Any]) -> Iterator[Tuple[int, Any]]:
         """Enumerate a denoise loop's steps within its profiling windows.
@@ -197,25 +229,239 @@ class BasePipeline(nn.Module):
         state, for the attention recipes that follow the step schedule, and
         clears it when the loop ends.
         """
-        steps = enumerate(timesteps) if self._is_warmup else self._profiler.steps(timesteps)
-        num_steps = len(timesteps) if hasattr(timesteps, "__len__") else None
         try:
+            num_steps = len(timesteps) if hasattr(timesteps, "__len__") else None
+            if num_steps is None and getattr(self, "_transformer_quant_schedules", {}):
+                timesteps = tuple(timesteps)
+                num_steps = len(timesteps)
+            if not self._is_warmup and num_steps is not None:
+                self._validate_quant_ignore_steps(num_steps)
+            steps = enumerate(timesteps) if self._is_warmup else self._profiler.steps(timesteps)
             for i, t in steps:
                 self._publish_denoise_step(None if num_steps is None else (i, num_steps))
                 yield i, t
         finally:
             self._publish_denoise_step(None)
 
+    def _validate_quant_ignore_steps(self, num_steps: int) -> None:
+        """Validate exclusions against the active stage's local step range."""
+        offset = getattr(self, "_quant_ignore_step_offset", 0)
+        for component, schedule in getattr(self, "_transformer_quant_schedules", {}).items():
+            schedule = schedule.for_stage(offset)
+            for field, ignored in (
+                ("quant_config", schedule.linear),
+                ("attention_config.quant_attention_config", schedule.attention),
+            ):
+                invalid = sorted(step for step in ignored if step >= num_steps)
+                if invalid:
+                    raise ValueError(
+                        f"{field}.ignore_steps contains out-of-range indices {invalid} for "
+                        f"{component}: the active step schedule has {num_steps} steps. "
+                        f"Every index must be smaller than {num_steps}."
+                    )
+
     def _publish_denoise_step(self, denoise_step: Optional[Tuple[int, int]]) -> None:
-        """Record the current denoising step in each transformer component's attention state."""
-        # Partially built pipelines, as the unit tests construct them, may not resolve
-        # their component list yet; they have no attention state to publish into.
+        """Select Linear instances and publish attention's decision before forward."""
+        step = None if denoise_step is None else denoise_step[0]
+        if step is not None:
+            step += getattr(self, "_quant_ignore_step_offset", 0)
+        dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
+        schedules = getattr(self, "_transformer_quant_schedules", {})
+        forced = getattr(self, "_forced_quant_ignore_key", None)
+        # Partially constructed pipelines may not have resolved their components yet.
         for name in getattr(self, "transformer_components", None) or ():
-            model = getattr(self, name, None)
-            model_config = getattr(model, "model_config", None)
-            state = getattr(model_config, "attention_metadata_state", None)
-            if state is not None:
-                state["denoise_step"] = denoise_step
+            schedule = schedules.get(name)
+            ignore_attention = False
+            if schedule is not None and schedule.attention:
+                ignore_attention = step in schedule.attention if forced is None else forced[1]
+            if name in dispatchers:
+                dispatcher = dispatchers[name]
+                forced_linear = None if forced is None else forced[0]
+                setattr(self, name, dispatcher.select(step, force_ignore=forced_linear))
+                models = dispatcher.variants.values()
+            else:
+                models = (getattr(self, name, None),)
+            for model in models:
+                state = getattr(
+                    getattr(model, "model_config", None), "attention_metadata_state", None
+                )
+                if state is not None:
+                    state["denoise_step"] = denoise_step
+                    state["attention_quant_ignored"] = ignore_attention
+                    bf16_state = state.get("bf16_attention_metadata_state")
+                    if bf16_state is not None:
+                        bf16_state["denoise_step"] = denoise_step
+
+    def _fixed_pipeline_quant_config(self, linear_quant_ignored: bool) -> "DiffusionPipelineConfig":
+        configs = {
+            name: fixed_quant_config(
+                config,
+                linear_quant_ignored and name in self._transformer_quant_dispatchers,
+            )
+            for name, config in self.pipeline_config.model_configs.items()
+        }
+        return self._pipeline_config_with_model_configs(configs)
+
+    def _pipeline_config_with_model_configs(
+        self, configs: dict[str, "DiffusionModelConfig"]
+    ) -> "DiffusionPipelineConfig":
+        primary = configs["transformer"]
+        return self.pipeline_config.model_copy(
+            update={
+                "model_configs": configs,
+                "quant_config": primary.quant_config,
+                "quant_config_dict": primary.quant_config_dict,
+                "dynamic_weight_quant": primary.dynamic_weight_quant,
+                "force_dynamic_quantization": primary.force_dynamic_quantization,
+                "attention": primary.attention,
+            }
+        )
+
+    def _init_transformer_quant_paths(self) -> None:
+        """Build a second native Transformer only for Linear step exclusions."""
+        self._transformer_quant_dispatchers = nn.ModuleDict()
+        configs = getattr(self.pipeline_config, "model_configs", {})
+        schedules = {
+            name: TransformerQuantSchedule.from_config(config) for name, config in configs.items()
+        }
+        self._transformer_quant_schedules = schedules
+        self._quant_ignore_step_offset = 0
+        self._forced_quant_ignore_key = None
+        original = self.pipeline_config
+        models = {}
+        try:
+            if any(schedule.linear or schedule.attention for schedule in schedules.values()):
+                self.pipeline_config = self._fixed_pipeline_quant_config(False)
+            self._init_transformer()
+            self.pipeline_config = original
+            models = {name: getattr(self, name) for name in self.transformer_components}
+            schedules = {name: schedules[name] for name in models if name in schedules}
+            self._transformer_quant_schedules = schedules
+            if not any(schedule.linear for schedule in schedules.values()):
+                return
+            for name, schedule in schedules.items():
+                if schedule.linear:
+                    dispatcher = TransformerQuantDispatcher(schedule)
+                    dispatcher.add(False, models[name])
+                    self._transformer_quant_dispatchers[name] = dispatcher
+            self.pipeline_config = self._fixed_pipeline_quant_config(True)
+            self._init_transformer()
+            for name, dispatcher in self._transformer_quant_dispatchers.items():
+                dispatcher.add(True, getattr(self, name))
+        finally:
+            self.pipeline_config = original
+            for name, model in models.items():
+                setattr(self, name, model)
+        self._publish_denoise_step(None)
+
+    @contextlib.contextmanager
+    def transformer_quant_context(self, linear_quant_ignored: bool) -> Iterator[None]:
+        """Bind real Linear component models for a native lifecycle operation."""
+        dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
+        original = self.pipeline_config
+        previous = {name: getattr(self, name) for name in dispatchers}
+        try:
+            configs = dict(getattr(original, "model_configs", {}))
+            for name, dispatcher in dispatchers.items():
+                model = dispatcher.variants[dispatcher.variant_name(linear_quant_ignored)]
+                setattr(self, name, model)
+                configs[name] = model.model_config
+            if dispatchers:
+                self.pipeline_config = self._pipeline_config_with_model_configs(configs)
+            yield
+        finally:
+            self.pipeline_config = original
+            for name, model in previous.items():
+                setattr(self, name, model)
+
+    def transformer_quant_models(
+        self, component: str | None = None
+    ) -> Iterator[tuple[str, nn.Module]]:
+        """Visit every native Linear instance, or the single native component."""
+        dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
+        for name in self.transformer_components:
+            if component is not None and component != name:
+                continue
+            if name not in dispatchers:
+                yield name, getattr(self, name)
+            else:
+                for variant_name, model in dispatchers[name].models():
+                    yield f"_transformer_quant_dispatchers.{name}.variants.{variant_name}", model
+
+    def load_transformer_quant_weights(self, weights: dict) -> None:
+        """Load each native Linear instance from the original checkpoint."""
+        if not getattr(self, "_transformer_quant_dispatchers", {}):
+            self.load_weights(weights)
+            return
+        for linear_quant_ignored in (False, True):
+            with self.transformer_quant_context(linear_quant_ignored):
+                self.load_weights(weights)
+        for _, model in self.transformer_quant_models():
+            if hasattr(model, "post_load_weights"):
+                model.post_load_weights()
+
+    def _setup_transformer_quant_graphs(self) -> None:
+        self._setup_cuda_graphs()
+        dispatchers = self._transformer_quant_dispatchers
+        runners = self._cuda_graph_runners
+        if not dispatchers or not runners:
+            return
+
+        # Keep the existing runners for components whose Linear precision stays fixed.
+        self._cuda_graph_runners = {
+            name: runner for name, runner in runners.items() if name not in dispatchers
+        }
+        try:
+            with self.transformer_quant_context(True):
+                self._setup_cuda_graphs()
+            for name in dispatchers:
+                runners[f"{name}_quantized"] = runners.pop(name)
+                runners[f"{name}_bf16"] = self._cuda_graph_runners[name]
+        finally:
+            self._cuda_graph_runners = runners
+
+    @contextlib.contextmanager
+    def transformer_quant_stage(self, *, ignore_steps_offset: int) -> Iterator[None]:
+        """Translate stage-local loop indices without changing the native models."""
+        previous = getattr(self, "_quant_ignore_step_offset", 0)
+        try:
+            self._quant_ignore_step_offset = ignore_steps_offset
+            yield
+        finally:
+            self._quant_ignore_step_offset = previous
+            self._publish_denoise_step(None)
+
+    def prepare_transformer_inputs(self, method: str, **kwargs: Any) -> Any:
+        """Prepare model-dependent request inputs once for every active-stage path."""
+        if "transformer" not in getattr(self, "_transformer_quant_dispatchers", {}):
+            return getattr(self.transformer, method)(**kwargs)
+        dispatcher = self._transformer_quant_dispatchers["transformer"]
+        return _TransformerQuantInputs(
+            {id(model): getattr(model, method)(**kwargs) for _, model in dispatcher.models()}
+        )
+
+    def resolve_transformer_inputs(self, value: Any) -> Any:
+        return (
+            value.models[id(self.transformer)]
+            if isinstance(value, _TransformerQuantInputs)
+            else value
+        )
+
+    def all_offload_pipeline_components(self) -> dict[str, nn.Module]:
+        """Expose every fixed path under its original logical offload component."""
+        if not getattr(self, "_transformer_quant_dispatchers", {}):
+            return self.offload_pipeline_components()
+        components: dict[str, list[nn.Module]] = {}
+        for linear_quant_ignored in (False, True):
+            with self.transformer_quant_context(linear_quant_ignored):
+                for name, module in self.offload_pipeline_components().items():
+                    group = components.setdefault(name, [])
+                    if all(module is not other for other in group):
+                        group.append(module)
+        return {
+            name: modules[0] if len(modules) == 1 else nn.ModuleList(modules)
+            for name, modules in components.items()
+        }
 
     def _get_or_create_cuda_graph_shared_pool(self) -> SharedGraphPool:
         """Return the pipeline-owned pool shared by non-concurrent graph runners."""
@@ -235,6 +481,8 @@ class BasePipeline(nn.Module):
         triggered torch.compile's lazy compilation, so the captured graph
         contains the optimized compiled kernels. (The ``LTX2Pipeline`` override
         relies on the same ordering.)
+
+        With Cache-DiT, blocks are captured individually (_setup_blockwise_cuda_graphs).
         """
         if not self.pipeline_config.cuda_graph.enable:
             return
@@ -245,7 +493,10 @@ class BasePipeline(nn.Module):
                 "Disable either cuda_graph_config.enable or cpu_offload_config.enable."
             )
 
-        if len(self.transformer_components) > 1:
+        if self._uses_blockwise_cuda_graphs():
+            return  # Cache-DiT: blocks are captured one by one in _setup_cache_acceleration
+
+        if len(self.transformer_components) > 1 or self._transformer_quant_dispatchers:
             logger.info(
                 "CUDA graph runner: multiple transformer components, using shared graph pool"
             )
@@ -258,6 +509,8 @@ class BasePipeline(nn.Module):
             model = getattr(self, name, None)
             if model is None:
                 continue
+            if name in self._cuda_graph_runners:
+                continue
 
             runner = CUDAGraphRunner(
                 CUDAGraphRunnerConfig(use_cuda_graph=True),
@@ -267,6 +520,66 @@ class BasePipeline(nn.Module):
             logger.info(f"CUDA graph runner: wrapping {name}.forward{compile_note}")
             model.forward = runner.wrap(model.forward)
             self._cuda_graph_runners[name] = runner
+
+    def _uses_blockwise_cuda_graphs(self) -> bool:
+        """Cache-DiT picks the blocks inside ``forward``, so graphs must be per block."""
+        cfg = getattr(self, "pipeline_config", None)  # None if built without __init__
+        return (
+            self.supports_blockwise_cuda_graphs
+            and cfg is not None
+            and bool(cfg.cuda_graph.enable)
+            and cfg.cache_backend == "cache_dit"
+        )
+
+    def _stop_block_graph_capture(self) -> None:
+        """Run block graph keys first seen from now on eagerly, once block graphs exist.
+
+        Warmup decides the captured shapes, as batch sizes do for LLM CUDA graphs: a shape
+        it did not cover runs without graphs instead of adding graphs and input buffers to
+        every block for the rest of the process. Capture stays open while no block graph
+        exists, e.g. after a first request that ran with graphs disabled (a FLUX.2 edit).
+        Every rank captures the same block graphs, so every rank decides alike. Blocks that
+        are still without a graph when capture closes (a first request that failed partway
+        through capture) are logged.
+        """
+        runners = [
+            runner
+            for runner in getattr(self, "_cuda_graph_runners", {}).values()
+            if isinstance(runner, BlockCUDAGraphRunner)
+        ]
+        if any(runner.graphs for runner in runners):
+            uncaptured = [r.name for r in runners if r.allow_capture and not r.graphs]
+            if uncaptured:
+                more = ", ..." if len(uncaptured) > 1 else ""
+                logger.warning(
+                    f"Block CUDA graph capture closed with {len(uncaptured)} of {len(runners)} "
+                    f"blocks uncaptured ({uncaptured[0]}{more}); they run without CUDA graphs."
+                )
+            for runner in runners:
+                runner.allow_capture = False
+
+    def _setup_blockwise_cuda_graphs(self) -> None:
+        """Capture each block as its own graph (after torch.compile, before Cache-DiT)."""
+        if self.offloader.stages():
+            raise NotImplementedError(
+                "CUDA graphs are not supported with visual generation offloading yet. "
+                "Disable either cuda_graph_config.enable or cpu_offload_config.enable."
+            )
+
+        shared_pool = self._get_or_create_cuda_graph_shared_pool()
+        compile_note = " (with torch.compile)" if self.pipeline_config.torch_compile.enable else ""
+        for name in self.transformer_components:
+            model = getattr(self, name, None)
+            if model is None:
+                continue
+            block_attrs = self._find_transformer_blocks(model)
+            runners = wrap_blocks_with_cuda_graphs(model, block_attrs, shared_pool, name=name)
+            logger.info(
+                f"CUDA graph runner: Cache-DiT is enabled, capturing each of the "
+                f"{len(runners)} blocks in {name}.{{{', '.join(block_attrs)}}} as its "
+                f"own graph{compile_note}"
+            )
+            self._cuda_graph_runners.update(runners)
 
     @contextlib.contextmanager
     def disallow_cuda_graph_capture(self):
@@ -305,7 +618,8 @@ class BasePipeline(nn.Module):
         """Return the cache key for a given warmup shape.
 
         Image models (FLUX) override to return (height, width), ignoring
-        num_frames.  Video models use the default (height, width, num_frames).
+        num_frames, plus batch size and text length with per-block CUDA graphs.
+        Video models use the default (height, width, num_frames).
         The executor uses this to check whether a request shape was warmed up.
         """
         return (height, width, num_frames)
@@ -526,8 +840,9 @@ class BasePipeline(nn.Module):
             self.transformer.load_weights(weights)
 
     def post_load_weights(self) -> None:
-        if self.transformer is not None and hasattr(self.transformer, "post_load_weights"):
-            self.transformer.post_load_weights()
+        for _, model in self.transformer_quant_models("transformer"):
+            if model is not None and hasattr(model, "post_load_weights"):
+                model.post_load_weights()
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.
@@ -767,9 +1082,19 @@ class BasePipeline(nn.Module):
         cfg = self.pipeline_config
 
         if cfg.cache_backend == "cache_dit":
+            # Pipelines that install their own forward-level runner (LTX-2) keep it.
+            if self._uses_blockwise_cuda_graphs() and not self._cuda_graph_runners:
+                self._setup_blockwise_cuda_graphs()
             acc = CacheDiTAccelerator(self, cfg.cache_dit)
             acc.wrap()
             self.cache_accelerator = acc
+            if cfg.cuda_graph.enable and not self._uses_blockwise_cuda_graphs():
+                logger.warning(
+                    f"{type(self).__name__} has no per-block CUDA graphs: with Cache-DiT, its "
+                    "whole-forward CUDA graph freezes one cache decision, so no block is "
+                    "cached, and max_warmup_steps <= 2 can fail graph capture. Disable "
+                    "cuda_graph_config.enable to use Cache-DiT with this pipeline."
+                )
             return
 
         if cfg.cache_backend == "seacache":
@@ -855,14 +1180,10 @@ class BasePipeline(nn.Module):
         compile_mode = "default"
 
         # Compiling transformer blocks provides max performance value.
-        targets = self.transformer_components
-
-        for name in targets:
-            model = getattr(self, name, None)
+        for name, model in self.transformer_quant_models():
             if model is None:
                 logger.warning(f"torch.compile: component '{name}' not found, skipping")
                 continue
-
             blocks_attr = self._find_transformer_blocks(model)
             if blocks_attr:
                 for block_name in blocks_attr:
@@ -890,7 +1211,8 @@ class BasePipeline(nn.Module):
                     dynamic=None,
                     fullgraph=tc_config.enable_fullgraph,
                 )
-                setattr(self, name, compiled)
+                self.set_submodule(name, compiled)
+        self._publish_denoise_step(None)
         # Hooks stay outside the lazy-compiled blocks, so their opaque operations
         # execute on every invocation rather than only while Dynamo traces.
         self._install_nccl_window_tensor_scope_hooks()
@@ -941,8 +1263,7 @@ class BasePipeline(nn.Module):
         if not self._uses_nccl_window_tensors():
             return
         blocks = []
-        for name in self.transformer_components:
-            model = getattr(self, name, None)
+        for name, model in self.transformer_quant_models():
             if model is None:
                 continue
             for block_name in self._find_transformer_blocks(model):
@@ -1016,11 +1337,25 @@ class BasePipeline(nn.Module):
         self._warmed_up_shapes = set(
             self.warmup_cache_key(h, w, num_frames=f) for h, w, f in shapes
         )
+        self._stop_block_graph_capture()
         elapsed = time.time() - warmup_start
         logger.info(f"Warmup completed in {elapsed:.2f}s")
 
     def _run_warmup_pass(self, shapes, steps) -> None:
         """Run one warmup pass over all shapes (denoise loop with dummy inputs)."""
+        schedules = getattr(self, "_transformer_quant_schedules", {})
+        keys = {(False, False)} | {
+            key for schedule in schedules.values() for key in schedule.warmup_keys
+        }
+        try:
+            for key in sorted(keys):
+                self._forced_quant_ignore_key = key
+                self._run_fixed_warmup_pass(shapes, steps)
+        finally:
+            self._forced_quant_ignore_key = None
+            self._publish_denoise_step(None)
+
+    def _run_fixed_warmup_pass(self, shapes, steps) -> None:
         for height, width, num_frames in shapes:
             anchor = self._nccl_window_tensor_scope_anchor()
             if anchor is None:
@@ -1105,8 +1440,12 @@ class BasePipeline(nn.Module):
     ) -> float:
         """Per-step CFG scale, including two-stage and guidance-interval gating."""
         current = guidance_scale
+        two_stage = guidance_scale_2 is not None and boundary_timestep is not None
+        if not two_stage and guidance_interval is None:
+            # Nothing gates on t: skip .item(), a host sync on every denoise step.
+            return current
         t_scalar = t.item() if t.dim() == 0 else t[0].item()
-        if guidance_scale_2 is not None and boundary_timestep is not None:
+        if two_stage:
             if t_scalar < boundary_timestep:
                 current = guidance_scale_2
         if guidance_interval is not None:

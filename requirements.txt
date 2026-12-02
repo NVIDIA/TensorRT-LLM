@@ -22,7 +22,6 @@ openai
 polygraphy
 psutil
 nvidia-ml-py>=13
-pulp
 pandas
 h5py==3.12.1
 StrEnum
@@ -76,7 +75,7 @@ einops
 fla-core==0.5.2 # the Kimi Linear / Kimi K3 KDA layers import fla.modules and fla.ops when they load
 flashinfer-python==0.7.3
 xgrammar==0.2.8
-llguidance==0.7.29
+llguidance==1.7.6
 jsonschema
 backoff
 nvtx
@@ -96,7 +95,7 @@ blobfile
 openai-harmony==0.0.4
 # 4.8.0 is the first final release exposing Rubin/SM107 (replaces the 4.8.0.dev0 pre-release pin).
 nvidia-cutlass-dsl[cu13]==4.8.0; python_version >= "3.10" # required by PrimTS task-scheduled kernels and Rubin CuTe DSL kernels
-nvidia-matmul-heuristics==0.1.0.27; python_version >= "3.10" # analytic GEMM heuristics for CuTe DSL autotuner tactic pruning
+nvidia-matmul-heuristics==0.2.0.6; python_version >= "3.10" # analytic GEMM heuristics for CuTe DSL autotuner tactic pruning
 quack-kernels==0.5.0; python_version >= "3.10" # required for MiniMax-M3 MSA, FlashAttention 4 and the opt-in GatedMLP SwiGLU GEMM epilogue; only published release compatible with CUTLASS DSL >= 4.7
 jinja2 # required for MinimaxM3 MSA
 plotly
@@ -106,7 +105,8 @@ mcp>=1.30.0,<2.0.0 # 2.0.0 removed mcp.server.fastmcp; scaffolding still uses th
 apache-tvm-ffi==0.1.13.post2 # required by the CUTLASS DSL TVM-FFI provider
 torch-c-dlpack-ext==0.1.3 # used for reduce nvidia-cutlass-dsl host overhead, optional package for improved torch tensor calling perf
 flash-attn-4==4.0.0b19
-mistral-common>=1.10.0
+mistral-common[opencv]>=1.13.0; python_version >= "3.11"
+mistral-common[opencv]>=1.12.0; python_version < "3.11" # 1.13.0 requires Python 3.11+
 torchao>=0.14.1,<0.16.0
 cuda-core
 llist

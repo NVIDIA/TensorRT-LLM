@@ -160,8 +160,7 @@ def check_architecture_registered(
 
     `model_kwargs["architectures"]`, when set, is checked instead of the checkpoint's,
     since it overrides the config the engine builds from. A custom `checkpoint_loader`
-    is not checked: its `load_config()` decides the architecture. A modeling_v2 `@routes`
-    registration counts as an implementation unless `modeling_v2` is `off`.
+    is not checked: its `load_config()` decides the architecture.
 
     Args:
         llm_args: The resolved LLM arguments.
@@ -180,11 +179,12 @@ def check_architecture_registered(
 
     if any(is_model_arch_known(arch) for arch in architectures):
         return
-    from tensorrt_llm._torch.modeling_v2._router_index import ModelingV2Mode, registered_routes
+    if llm_args.modeling_v2 != "off":
+        from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
 
-    if ModelingV2Mode.of(llm_args) is not ModelingV2Mode.OFF:
-        routes = registered_routes()
-        if any(arch in routes for arch in architectures):
+        # An architecture served only by modeling_v2 registers no zoo class: its route builds the
+        # model or reports the deployment none of its targets fits.
+        if any(arch in registered_routes() for arch in architectures):
             return
     raise UnsupportedError(
         f"Unknown model architecture: {architectures[0]}. TensorRT-LLM has no "

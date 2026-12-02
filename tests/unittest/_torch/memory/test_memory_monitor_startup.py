@@ -19,7 +19,9 @@ report has to show *their* numbers and *their* advice, not a second opinion
 that could drift from them.
 """
 
+import sys
 import types
+from dataclasses import replace
 
 import pytest
 import torch
@@ -55,7 +57,13 @@ def _frame(free=150 * GIB, kv=16 * GIB):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the executor monitor reads the device")
 def test_executor_memory_monitor_feeds_the_report(monkeypatch):
     from tensorrt_llm._torch.memory.monitor import tagging, triggers
-    from tensorrt_llm._torch.memory.monitor.capture import _advice
+    from tensorrt_llm._torch.memory.monitor.capture import (
+        _advice,
+        capture,
+        render_capture,
+        structured_report,
+    )
+    from tensorrt_llm._torch.memory.monitor.pools import PoolUsage
     from tensorrt_llm._torch.memory.monitor.summary import Group
     from tensorrt_llm._torch.pyexecutor.py_executor_creator import _ExecutorMemoryMonitor
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
@@ -78,6 +86,44 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
         assert steps[0].name == monitor.memory_type_friendly_names[ExecutorMemoryType.SAMPLER]
     finally:
         del held
+
+    # The same capture still describes its executor after the next startup resets the monitor.
+    monkeypatch.setattr(sys.modules[capture.__module__], "read_device", lambda _: _frame().device)
+    monkeypatch.setattr(startup, "_first", startup.Reading(process=GIB, torch=0, known=0))
+    monkeypatch.setattr(tagging, "_frozen", tagging.TagSnapshot(supported=True))
+    startup.record_memory_plan(7 * GIB, GIB)
+    snapshot = capture(tag="startup_complete", startup_steps=True)
+    before = structured_report(snapshot)
+    original_text = render_capture(snapshot)
+    assert before["startup_plan"]["non_kv_peak"] == 7 * GIB
+    assert before["startup_steps"][0]["stage"] == "sampler"
+    assert before["startup_tagging_supported"]
+    assert before["group_members_bytes"]["overhead"]
+    startup.clear()
+    tagging.set_frozen_map(tagging.TagSnapshot(supported=False))
+    assert structured_report(snapshot) == before
+    startup.record_memory_plan(3 * GIB, None)
+    startup.record_stage("replacement", GIB, 0)
+    assert structured_report(snapshot) == before
+    assert render_capture(snapshot) == original_text
+
+    with monkeypatch.context() as patch:
+        source = sys.modules[capture.__module__]
+        patch.setattr(source, "read_device", lambda _: DeviceReading(80 * GIB, GIB))
+        for released_bytes in (0, GIB):
+            pool = PoolUsage((1, 0), "mempool", "model", released_bytes, 0, released=True)
+            reading = TorchReading(None, 0, (pool,))
+            patch.setattr(source, "read_torch", lambda *_: reading)
+            scene = capture(tag="on_demand", force=True)
+            report = structured_report(scene)
+            assert report["process_used_bytes"] is None and report["accounted_bytes_is_upper_bound"]
+            assert report["residual_is_upper_bound"] and report["startup_steps"] is None
+            assert (report["startup_plan"] is None) == bool(released_bytes)
+            assert ("Startup plan:" in render_capture(scene)) == (released_bytes == 0)
+
+    scene = replace(snapshot, unattributed_sites={"site": GIB})
+    structured_report(scene)["unattributed_sites"].clear()
+    assert scene.unattributed_sites == {"site": GIB}
 
     # A failed step is recorded.
     startup.clear()
@@ -103,9 +149,14 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
                 "Executor creation failed due to insufficient GPU memory."
             ) from torch.OutOfMemoryError("CUDA out of memory")
     text = texts[0]
+    assert isinstance(text, str)
     assert "STARTUP FAILED while creating: KV cache" in text
     assert "Suggestion: reduce the fraction." in text
     assert "FAILED      KV cache (free device memory before it: 3.00 GiB)" in text
+    with pytest.raises(ValueError), tagging.startup_window():
+        startup.record_failed_stage("sampler", GIB)
+        raise ValueError("invalid sampler")
+    assert texts[-1]["tag"] == "startup_failed" and texts[-1]["failed_stage"]["stage"] == "sampler"
 
 
 @pytest.mark.cpu_only
@@ -325,7 +376,7 @@ def test_failed_step_gets_its_advice_only_for_an_out_of_memory_failure(monkeypat
     failed = startup.failed_stage()
     assert (failed.process_taken, failed.residual_taken) == (3 * GIB, GIB)
     assert "this process took +3.00 GiB in it before failing" in "\n".join(
-        startup.render_stage_lines()
+        startup.render_stage_lines(startup.stages(), startup.failed_stage())
     )
 
     calls = []
@@ -333,9 +384,7 @@ def test_failed_step_gets_its_advice_only_for_an_out_of_memory_failure(monkeypat
     startup.set_stage_advice({"kv_cache": "KV cache"}, {"kv_cache": "reduce the fraction"})
     for out_of_memory, expected in ((True, "reduce the fraction"), (False, "")):
         calls.clear()
-        tagging._log_window_result(
-            tagging.TagSnapshot(supported=False), failed=True, out_of_memory=out_of_memory
-        )
+        tagging._log_window_result(failed=True, out_of_memory=out_of_memory)
         assert calls[0]["suggestion"] == expected, f"out_of_memory={out_of_memory}"
         # A failure that is not about memory gets no advice at all, not the
         # largest group's generic advice in place of the step's.
@@ -372,7 +421,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
 
-    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost, KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
@@ -396,7 +445,9 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 tokens_per_block=128,
                 max_seq_len=4096,
                 max_batch_size=8,
-                kv_cache_config=KvCacheConfig(max_tokens=1024),
+                kv_cache_config=KvCacheConfig(
+                    free_gpu_memory_fraction=0.75, max_gpu_total_bytes=100
+                ),
                 llm_args=Mock(cache_transceiver_config=None, enable_chunked_prefill=False),
                 speculative_config=None,
                 sparse_attention_config=None,
@@ -415,7 +466,8 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
         util = "tensorrt_llm._torch.pyexecutor._util"
         with (
-            patch.object(creator, "_cal_max_memory", return_value=budget) as cal,
+            # The MLA split is fractional; sizing deducts nine whole bytes.
+            patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=17)),
             patch.object(torch.cuda, "mem_get_info", return_value=(400, 1024)),
             patch.object(
                 torch.cuda,
@@ -423,34 +475,47 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 500},
             ),
             patch.object(creator, "_encode_dummy_inputs", return_value=None),
-            patch.object(creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
-            patch.object(creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(creator, "_get_multimodal_encoder_memory_reserve", return_value=7),
+            patch.object(creator, "_get_penalty_workspace_reserve", return_value=11),
+            patch.object(creator, "_get_context_kv_only_drafter_reserve", return_value=13),
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "reset_peak_memory_stats"),
-            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=17),
             # The DeepSeek-V4 indexer workspace is taken out of the KV budget.
             patch(f"{util}.get_indexer_mqa_logits_workspace_bytes", return_value=indexer),
             patch(f"{util}.get_indexer_mqa_logits_workspace_reserve", return_value=indexer),
-            patch(f"{util}.is_decode_only", return_value=True),
-            patch(f"{util}.get_mla_context_workspace_kv_len_cap", return_value=None),
+            patch(f"{util}.is_decode_only", return_value=False),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=1),
+            patch(f"{util}.get_attention_workspace_is_chunked_prefill_bounded", return_value=True),
+            patch(f"{util}.get_mla_context_workspace_kv_len_cap", return_value=9),
+            patch(f"{util}.get_attention_workspace_min_tokens", return_value=0),
+            patch(f"{util}.get_attention_workspace_profiled_tokens", return_value=0),
         ):
             creator.configure_kv_cache_capacity(py_executor)
-        assert creator._kv_cache_config.max_gpu_total_bytes == budget - indexer
-        return cal.call_args
+        assert creator._kv_cache_config.max_gpu_total_bytes == 100
 
-    sizing_pool, budget, indexer = 300, 200, 50
+    sizing_pool, indexer = 300, 50
     startup.clear()
-    call = size(skip_est=False)
-    peak, allocated = call.args[0], call.args[3]
-    assert allocated == sizing_pool
-    assert startup.memory_plan().non_kv_peak == peak - sizing_pool + indexer, (
-        "the indexer reserve is outside the KV cache, so it is part of the non-KV peak"
-    )
+    size(skip_est=False)
+    plan = startup.memory_plan()
+    assert plan is not None and plan.budget is not None
+    detail = plan.budget
+    assert detail.profiled_peak == 500 + (1024 - 400 - 128)
+    assert detail.temporary_kv == sizing_pool
+    assert (detail.encoder, detail.attention, detail.penalty) == (7, 17, 11)
+    assert (detail.drafter, detail.indexer, detail.context_mla) == (13, indexer, 9)
+    assert detail.before_fraction == 1024 - detail.profiled_peak + sizing_pool - 35
+    assert detail.fraction_budget == int(detail.before_fraction * 0.75)
+    assert detail.before_limits == detail.fraction_budget - 13 - indexer - 9
+    assert detail.before_limits - detail.final_budget == 47
+    assert plan.non_kv_peak == 1024 - detail.before_fraction + indexer + 9
+    startup.clear()
+    report = "\n".join(startup.render_plan_lines(plan, device_used=624, kv_capacity=100))
+    assert "KV sizing budget" in report and "(100 bytes)" in report
 
     # Without a profiled forward pass the "peak" is only current usage: no plan.
-    startup.clear()
     size(skip_est=True)
-    assert startup.memory_plan() is None
+    assert startup.render_plan_lines(startup.memory_plan(), device_used=624, kv_capacity=100) == []
 
 
 @pytest.mark.cpu_only

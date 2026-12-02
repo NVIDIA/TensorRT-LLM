@@ -134,6 +134,7 @@ Encoder and LLM forward Params are execution views.
 | **Attention backends** | `TorchLlmArgs.attn_backend` selects kernel: `TRTLLM` (default), `FlashInfer`, `FlashAttention` |
 | **Distributed execution** | Tensor/pipeline parallelism via `Mapping` class, multiple backends (MPI, Ray, RPC) |
 | **Auto-discovery** | Models self-register via `automodel.py`, resolved by HF config `architectures` field |
+| **Per-step device copies** | New per-step H2D/D2D copies in runtime code go through `_torch/pyexecutor/device_copy.py` with a named `CopySite`; a model opts in by declaring a `CopyPlan` (`copy_plan`). The step-input pack (`step_inputs.py`, `h2d_cache.py`, `tensorrt_llm/_device_copy.py`, `RuntimeHooks.pack_*` / `skip_unchanged_h2d`) is legacy: keep its users working, add no new ones. See [the copy plan guide](docs/source/developer-guide/device-copy-plan.md) |
 
 ## VisualGen
 
@@ -150,6 +151,7 @@ Key files:
 - `tensorrt_llm/_torch/visual_gen/ENGINEERING_CRITERIA.md`: **Engineering criteria for any change under `tensorrt_llm/visual_gen/` or `tensorrt_llm/_torch/visual_gen/`** — API discipline, feature/test/lossy-vs-lossless requirements, examples & docs rules. Read before modifying anything in those trees.
 - `tensorrt_llm/visual_gen/`: VisualGen public Python API. **User-facing surface — before modifying anything here, pause and confirm with the user that a public API change is actually intended; do not infer it from the surrounding task.**
 - `tensorrt_llm/_torch/visual_gen/`: VisualGen internal implementation. All non-user-facing code belongs here.
+- For a new VisualGen family or feature, choose the implementation using the [VisualGen Modeling V2 guide](tensorrt_llm/_torch/visual_gen/modeling_v2/README.md).
 
 ## Anti-Patterns / Gotchas
 
@@ -159,6 +161,7 @@ Key files:
 - **Copyright year** — update to current year when modifying existing files; add full header to new files.
 - **Avoid broad exception handling** — catch specific exceptions, not bare `except:` (see `CODING_GUIDELINES.md`).
 - **One concern per PR** — avoid scope creep. If a PR touches unrelated areas, split it.
+- **Replacing a shared runtime mechanism** — add the new one beside the old, opt-in and off by default, so code on the old one keeps its behavior and performance; move models in follow-up PRs and delete the old mechanism last. Do not delete or change the old API in the PR that introduces the new one.
 - **User-facing configuration classes** - when editing or defining any user-facing configuration classes (particularly `BaseLlmArgs` or any class used in its fields), you **MUST** follow the Pydantic guidelines in `CODING_GUIDELINES.md`.
 
 ## Development Workflow
@@ -203,12 +206,20 @@ See [CI overview](docs/source/developer-guide/ci-overview.md) for full details.
 
 Pass product or test Python file paths to `scripts/run_pyrefly.sh` for a file-list static
 check; pre-commit supplies these paths with `pass_filenames: true`. If none are
-eligible, the script skips the check. `--full-project` requests a scan of all
+eligible, the script skips ordinary type checking. Checker and configuration
+inputs still run registered mock checks. With no inputs the wrapper skips both
+checks.
+`--full-project` requests a scan of all
 configured Python files under `tensorrt_llm/` and `tests/`. For supplied files,
 diagnostics are filtered to added and modified lines when Git provides them and
 retained at file level otherwise.
 File-list checks print every remaining diagnostic; full-project checks save the
 report and print its absolute path.
+The pre-commit hook, direct runs, and Jenkins also check all registered mock
+interfaces, including unchanged tests. Mock diagnostics bypass diff-line and
+path/module filters. Their evidence is
+stored under `mock_interfaces` in `pyrefly_final_report.json`, with diagnostics
+also included in `result.errors`. See `tests/test_common/interface_checks.md`.
 Jenkins runs a full-project check with path/module and symbol exclusions.
 Whole-project checks always return success; file-list checks can opt into
 `--strict`. Jenkins and pre-commit checks are advisory. The `[tool.pyrefly]`

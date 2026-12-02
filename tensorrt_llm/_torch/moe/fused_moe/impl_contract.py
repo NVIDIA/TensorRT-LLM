@@ -119,6 +119,11 @@ class MoEInputRequirement:
     # output before the next chunk runs. ``FusedCommMoEScheduler`` copies no
     # chunk output, so it refuses a backend that declares this.
     run_moe_reuses_buffers: bool = False
+    # ``run_moe`` launches a persistent grid that needs all its CTAs resident
+    # at once and waits on its own progress counters. Two calls in flight on
+    # different streams can each hold part of the GPU and wait forever, so a
+    # multi-chunk forward runs every chunk on one stream.
+    run_moe_requires_coresident_grid: bool = False
 
     # No sentinel for invalid_token_expert_id: every Communication uses -1.
 
@@ -804,6 +809,7 @@ class MoEReplicaPlan:
     ready_generation: int
     reserved_sms: int
     _wait_for_routes: Callable[[], None] = field(repr=False, compare=False)
+    ready_generation_tensor: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         resident = int(self.resident_experts_per_rank)

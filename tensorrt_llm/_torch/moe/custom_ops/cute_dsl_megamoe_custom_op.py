@@ -54,6 +54,7 @@ from tensorrt_llm._torch.autotuner import (
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.utils import (
     get_last_power_of_2_num_tokens_buckets,
+    get_model_extra_attrs,
     last_positive_power_of_2,
 )
 from tensorrt_llm._utils import get_sm_version
@@ -151,7 +152,8 @@ _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 #   (mma_tiler_mnk,       # list[int] of length 3 (M decides use_2cta)
 #    cluster_shape_mnk,   # preferred list[int] of length 3
 #    fallback_cluster,    # optional fallback list[int] of length 3
-#    schedule_policy,     # ("grouped" | "phase_interleave", optional hint)
+#    schedule_policy,     # ("grouped" | "phase_interleave", optional hint) or, for the
+#                         # SM107 generation-phase kernel only, ("decode", optional FC1 lead >= 0)
 #    work_id_mode,        # "grid_stride" | "atomic_counter"
 #    token_back_mode,     # "epi_warps" | "standalone_warps" | "reuse_dispatch_warps"
 #    use_bulk_fc2_store,  # bool (epi -> peer UBLK; non-epi -> local TMA)
@@ -186,8 +188,13 @@ _AUTOTUNE_PL_SEED = 0xA107
 
 
 def _autotune_pl_alpha(helper_expert_count: int = 0) -> float:
-    """Use the balanced-rank power-law workload only for load-balanced tuning."""
-    return 0.8 if helper_expert_count > 0 else 0.0
+    """Use the balanced-rank power-law workload only for load-balanced tuning.
+
+    The exponent sets how uneven a rank's slots are: after balancing, a rank still holds a
+    few large slots (a hot expert's share), and 1.5 puts about 40% of a rank's rows in its
+    heaviest slot, as skewed layers do; 0.8 puts about 15% there.
+    """
+    return 1.5 if helper_expert_count > 0 else 0.0
 
 
 def synthesize_profiling_topk(
@@ -255,20 +262,24 @@ def _token_back_ready_granularity_choices(*, load_balance: bool = False) -> tupl
     return _TOKEN_BACK_READY_GRANULARITIES if load_balance else ("expert",)
 
 
+MEGAMOE_TUNING_OP_PREFIX = "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
+MEGAMOE_ALLOW_UNTUNED_PARENT_GRAPH_ATTR = "megamoe_allow_untuned_parent_graph"
+
+
 @functools.cache
 def _megamoe_tuning_op_name(helper_expert_count: int) -> str:
     """Separate timing caches without changing the registered op or kernel ABI.
 
     Every launch that may tune asks for it, so each name is built once.
     """
-    base = "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
+    base = MEGAMOE_TUNING_OP_PREFIX
     load_balance = helper_expert_count > 0
     alpha = _autotune_pl_alpha(helper_expert_count)
     granularities = _token_back_ready_granularity_choices(load_balance=load_balance)
     if not load_balance and alpha == 0 and granularities == ("expert",):
         return base
     return (
-        f"{base}:profile_v2:load_balance={int(load_balance)}:alpha={alpha!r}"
+        f"{base}:profile_v3:load_balance={int(load_balance)}:alpha={alpha!r}"
         f":ready={','.join(granularities)}"
     )
 
@@ -709,51 +720,6 @@ def _megamoe_weight_evict_first(
     )
 
 
-# Static default for the SM107 Kimi K3 NVFP4 generation-phase shape at EP4. The full runner
-# key matches only a runner whose max_tokens_per_rank is exactly 512 (the 512 rung of the
-# default ladder); a per-rank cap of 385-511 keeps the generic table because it was not
-# measured. With this tactic the 128, 192, 256, 384 and 1024 buckets measured no faster
-# than the generic table; 32 and 64 were not measured. K3 applies top-k after FC2, and the
-# full key keeps this tactic from reaching other shapes, EP sizes, combine formats,
-# helper-expert counts or top-k placements.
-_SM107_KIMI_K3_GENPHASE_TACTICS: dict[Tuple, Tuple] = {
-    (
-        107,
-        4,
-        16,
-        896 // 4,
-        3584,
-        3072,
-        6144,
-        max_tokens_per_rank,
-        str(torch.bfloat16),
-        False,
-        None,
-        4.0,
-        25.0,
-        False,
-        "bf16",
-        None,
-        None,
-        0,
-    ): (
-        [256, 128, 256],
-        [4, 1, 1],
-        None,
-        ("phase_interleave", phase_hint),
-        "atomic_counter",
-        "epi_warps",
-        True,
-        1,
-        1,
-        epi_flag_batch,
-    )
-    for max_tokens_per_rank, (phase_hint, epi_flag_batch) in {
-        512: (16, (2, 2)),
-    }.items()
-}
-
-
 # ---------------------------------------------------------------------------
 # Curated tuning space with staged-store and mixed-CGA candidates, filtered through
 # ``validate_megamoe_tactic``. MUST be identical on every EP rank: the MERGE
@@ -835,12 +801,17 @@ _MEGAMOE_NVFP4_COMBINE_BULK_TACTIC: Tuple = (
     (2, 1),
 )
 
+# Generation-phase kernel tactics per max_tokens_per_rank bucket. The kernel runs the decode
+# scheduler only: ("decode", L) claims FC1 tiles up to L token blocks ahead of FC2 (None: every FC1
+# tile of a stream before its FC2 tiles; 65535 keeps that order on one shared counter). Each entry
+# is the decode tactic with the best worst case over DSv4-Pro and Kimi K3 at EP4 on VR200, under
+# balanced and power-law routing.
 _SM107_GENPHASE_TACTICS: dict[int, Tuple] = {
     32: (
         [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", None),
         "atomic_counter",
         "epi_warps",
         True,
@@ -852,79 +823,79 @@ _SM107_GENPHASE_TACTICS: dict[int, Tuple] = {
         [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", 22),
         "atomic_counter",
         "epi_warps",
         True,
         1,
         1,
-        (1, 4),
+        (2, 2),
     ),
     128: (
-        [256, 256, 256],
+        [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", 27),
         "atomic_counter",
         "epi_warps",
         True,
         1,
         1,
-        (1, 4),
+        (1, 1),
     ),
     192: (
-        [256, 256, 256],
+        [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", 65535),
         "atomic_counter",
         "epi_warps",
         True,
         1,
         1,
-        (1, 4),
+        (4, 4),
     ),
     256: (
-        [256, 256, 256],
+        [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", 65535),
         "atomic_counter",
         "epi_warps",
         True,
         1,
         1,
-        (1, 1),
+        (4, 4),
     ),
     384: (
-        [256, 256, 256],
+        [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", 91),
         "atomic_counter",
         "epi_warps",
         True,
-        2,
         1,
-        (1, 1),
+        1,
+        (2, 4),
     ),
     512: (
-        [256, 256, 256],
+        [256, 128, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", 3),
+        ("decode", 91),
         "atomic_counter",
         "epi_warps",
         True,
-        2,
         1,
-        (1, 4),
+        1,
+        (2, 4),
     ),
     1024: (
         [256, 256, 256],
         [4, 1, 1],
         None,
-        ("phase_interleave", None),
+        ("decode", 14),
         "atomic_counter",
         "epi_warps",
         True,
@@ -947,6 +918,116 @@ def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
             if max_tokens_per_rank <= bucket:
                 return bucket
     return None
+
+
+# Generation-phase rows of single shapes, keyed by the full runner key with max_tokens_per_rank
+# normalized to its bucket; they replace the bucket entry above for that key only. Each row is the
+# tactic measured fastest for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144,
+# intermediate 2048, top-k weights at FC1) at EP4 and EP16, and DeepSeek-V4.1-Flash and Kimi K3.1
+# at EP16.
+def _sm107_glm52_problem_key(world_size: int, num_experts_per_rank: int, bucket: int) -> Tuple:
+    return (
+        107,
+        world_size,
+        8,
+        num_experts_per_rank,
+        6144,
+        2048,
+        4096,
+        bucket,
+        str(torch.bfloat16),
+        True,
+        None,
+        None,
+        None,
+        False,
+        "bf16",
+        None,
+        None,
+        0,
+    )
+
+
+def _sm107_dsv41_flash_problem_key(
+    world_size: int, bucket: int, swiglu: Optional[Tuple[float, float]]
+) -> Tuple:
+    return (
+        (107, world_size, 6, 384 // world_size, 5120, 2304, 4608, bucket, str(torch.bfloat16))
+        + (True, 10.0, None, None, False, "bf16")
+        + (swiglu if swiglu is not None else (None, None))
+        + (0,)
+    )
+
+
+def _sm107_kimi_k3_problem_key(world_size: int, bucket: int) -> Tuple:
+    return (
+        107,
+        world_size,
+        16,
+        896 // world_size,
+        3584,
+        3072,
+        6144,
+        bucket,
+        str(torch.bfloat16),
+    ) + (
+        False,
+        None,
+        4.0,
+        25.0,
+        False,
+        "bf16",
+        None,
+        None,
+        0,
+    )
+
+
+def _sm107_decode_tactic(
+    tile_n: int, lead: int, fc2_tma_stages: int, epi_flag_batch: Tuple[int, int]
+) -> Tuple:
+    return (
+        [256, tile_n, 256],
+        [4, 1, 1],
+        None,
+        ("decode", lead),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        fc2_tma_stages,
+        1,
+        epi_flag_batch,
+    )
+
+
+_SM107_N128_LEAD27 = _sm107_decode_tactic(128, 27, 1, (1, 1))
+_SM107_N128_LEAD14 = _sm107_decode_tactic(128, 14, 1, (2, 4))
+_SM107_N256_LEAD14 = _sm107_decode_tactic(256, 14, 2, (1, 1))
+_SM107_GENPHASE_SHAPE_TACTICS: dict[Tuple, Tuple] = {
+    **{_sm107_glm52_problem_key(4, 64, bucket): _SM107_N128_LEAD27 for bucket in (384, 512)},
+    **{_sm107_glm52_problem_key(16, 16, bucket): _SM107_N128_LEAD14 for bucket in (384, 512)},
+    **{
+        _sm107_dsv41_flash_problem_key(16, bucket, swiglu): tactic
+        for bucket, tactic in (
+            (192, _SM107_N128_LEAD14),
+            (256, _SM107_N128_LEAD14),
+            (384, _SM107_N256_LEAD14),
+            (512, _SM107_N128_LEAD14),
+        )
+        for swiglu in (None, (1.0, 0.0))
+    },
+    _sm107_kimi_k3_problem_key(16, 256): _SM107_N128_LEAD27,
+    _sm107_kimi_k3_problem_key(16, 384): _SM107_N256_LEAD14,
+    _sm107_kimi_k3_problem_key(16, 512): _SM107_N256_LEAD14,
+}
+
+
+def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """Generation-phase row of ``problem_key``'s shape at its bucket, or None."""
+    bucket = _sm107_tactic_bucket(problem_key[7]) if problem_key[0] == 107 else None
+    if bucket is None:
+        return None
+    return _SM107_GENPHASE_SHAPE_TACTICS.get(problem_key[:7] + (bucket,) + problem_key[8:])
 
 
 def _sm107_use_in_kernel_fc2_reduce(
@@ -978,6 +1059,7 @@ def _megamoe_problem_key(
     swiglu_alpha: Optional[float] = None,
     swiglu_beta: Optional[float] = None,
     helper_expert_count: int = 0,
+    ready_generation_from_device: bool = False,
 ) -> Tuple:
     return (
         int(sm_version),
@@ -999,7 +1081,7 @@ def _megamoe_problem_key(
         None if swiglu_beta is None else float(swiglu_beta),
         # The helper count changes generated code and must be part of its cache key.
         int(helper_expert_count),
-    )
+    ) + ((True,) if ready_generation_from_device else ())
 
 
 def _shape_tuned_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
@@ -1027,7 +1109,7 @@ def _default_megamoe_tactic_for_problem(
     in_kernel_fc2_reduce: bool,
     combine_format: str,
     shape_tuned_tactic: Optional[Tuple] = None,
-    genphase_shape_tuned_tactic: Optional[Tuple] = None,
+    genphase_shape_tactic: Optional[Tuple] = None,
 ) -> Tuple:
     if combine_format != "bf16":
         if sm_version == 107:
@@ -1045,8 +1127,8 @@ def _default_megamoe_tactic_for_problem(
         )
         if in_kernel_fc2_reduce != expected_in_kernel_fc2_reduce:
             return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
-        if genphase_shape_tuned_tactic is not None:
-            return _unpack_tactic(genphase_shape_tuned_tactic)
+        if genphase_shape_tactic is not None:
+            return _unpack_tactic(genphase_shape_tactic)
         return _unpack_tactic(_SM107_GENPHASE_TACTICS[bucket])
     if in_kernel_fc2_reduce:
         return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
@@ -1067,7 +1149,7 @@ def _default_megamoe_tactic_for_key(
         in_kernel_fc2_reduce=problem_key[13],
         combine_format=problem_key[14],
         shape_tuned_tactic=_shape_tuned_megamoe_tactic(problem_key),
-        genphase_shape_tuned_tactic=_SM107_KIMI_K3_GENPHASE_TACTICS.get(problem_key),
+        genphase_shape_tactic=_sm107_genphase_shape_tactic(problem_key),
     )
     if combine_dedup and _sm107_default_combine_dedup(problem_key):
         return _with_combine_dedup(tactic)
@@ -1079,7 +1161,11 @@ def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
     tactic = _unpack_tactic(tactic)
     candidates = [tactic]
     schedule_policy = tactic[3]
-    if schedule_policy[0] == "phase_interleave" and schedule_policy[1] is not None:
+    # Only the SM107 generation-phase kernel runs the decode scheduler, so a decode tactic it
+    # refuses retries the same tile on the generic kernel with phase_interleave.
+    if schedule_policy[0] == "decode" or (
+        schedule_policy[0] == "phase_interleave" and schedule_policy[1] is not None
+    ):
         auto_hint_tactic = list(tactic)
         auto_hint_tactic[3] = ("phase_interleave", None)
         candidates.append(tuple(auto_hint_tactic))
@@ -1094,16 +1180,26 @@ def _resolve_megamoe_kernel_tactic(
 ) -> Tuple[Any, Tuple]:
     """Build ``tactic``, retrying safe defaults only for heuristic selection."""
     candidates = _megamoe_default_tactic_candidates(tactic) if allow_fallback else (tactic,)
-    last_error = None
+    first_error = None
     for candidate in candidates:
         try:
-            return build(candidate), candidate
+            kernel = build(candidate)
         except ValueError as exc:
-            last_error = exc
+            if first_error is None:
+                first_error = exc
             logger.debug(f"[MegaMoE] rejected tactic {candidate!r}: {type(exc).__name__}: {exc}")
-    if last_error is None:
+            continue
+        if first_error is not None:
+            # A refused default runs slower; the query and every layer resolve it again.
+            msg = (
+                f"[MegaMoE] default tactic {candidates[0]!r} was refused "
+                f"({type(first_error).__name__}: {first_error}); running {candidate!r} instead."
+            )
+            logger.warning_once(msg, key=msg)
+        return kernel, candidate
+    if first_error is None:
         raise RuntimeError("MegaMoE default tactic resolution had no candidates")
-    raise last_error
+    raise first_error
 
 
 # group_hint saturates ~512; omission (-> ~74) is worst.
@@ -1198,10 +1294,51 @@ def _launch_cluster_configuration(
     )
 
 
+def _megamoe_ugpu_is_genphase(max_tokens_per_rank: int) -> bool:
+    """Localized launches use the same kernel family as the baseline bucket rule."""
+    bucket = _sm107_tactic_bucket(max_tokens_per_rank)
+    return bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
+
+
+# FC1 lead of the localized decode schedule: FC2 tiles of a stream may start once this many of
+# its FC1 tiles are claimed. 32 measured fastest or within 1% of it on DeepSeek-V4-Pro and Kimi K3
+# at EP4, 32-1024 tokens per rank; no lead (all FC1 first) was 2-8% slower.
+_MEGAMOE_UGPU_DECODE_LEAD = 32
+
+
+def _megamoe_ugpu_die_smid_mask() -> Optional[Tuple[int, ...]]:
+    """TensorRT-LLM local patch until the pinned CuTe DSL provides cute.arch.locality_domain_id:
+    this device's SM-to-die mask for the die-aware kernel, or None when the DSL reads the die itself."""
+    import cutlass.cute as cute
+
+    if hasattr(cute.arch, "locality_domain_id"):
+        return None
+    from ..fused_moe.mega_moe.ugpu_weights import die_smid_mask
+
+    return die_smid_mask(torch.cuda.current_device())
+
+
+def _megamoe_ugpu_tactic() -> tuple:
+    """Genphase buckets of localized weights use a geometry both consumers support, without
+    the tuning cache; generic (prefill) buckets keep the default tactic."""
+    return (
+        [256, 128, 256],
+        [4, 1, 1],
+        None,
+        ("decode", _MEGAMOE_UGPU_DECODE_LEAD),
+        "atomic_counter",
+        "epi_warps",
+        True,
+        1,
+        1,
+        (1, 1),
+    )
+
+
 def _construct_megamoe_kernel(
-    *, sm_version: int, common: dict, combine_format: str
-) -> Tuple[Any, Optional[Exception]]:
-    """Construct the active architecture kernel and report a narrow gen rejection."""
+    *, sm_version: int, common: dict, combine_format: str, ugpu_weight_layout: str = "none"
+) -> Any:
+    """Construct the kernel that runs ``common["schedule_policy"]`` on the active architecture."""
     from cutlass.cute.nvgpu import OperandMajorMode
 
     from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, ProblemDesc
@@ -1264,6 +1401,8 @@ def _construct_megamoe_kernel(
         "token_back_ready_granularity": str(common.get("token_back_ready_granularity", "expert")),
         "reduce_topk_in_kernel": bool(common["in_kernel_fc2_reduce"]),
     }
+    if common.get("ready_generation_from_device", False):
+        impl_values["ready_generation_from_device"] = True
     if sm_version == 107:
         impl_values.update(
             mma_instruction_mnk=(
@@ -1280,11 +1419,26 @@ def _construct_megamoe_kernel(
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
     genphase = bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
     if common.get("combine_dedup", False):
-        # Only the SM107 generic kernel declares the option; ImplDesc drops undeclared keys,
-        # so any other kernel would silently build without it.
+        # TensorRT-LLM enables dedup on the SM107 generic kernel only. ImplDesc drops undeclared
+        # keys, so the generation-phase kernel, which lacks the option, would build without it.
         if sm_version != 107 or genphase:
             raise ValueError("combine_dedup applies to the SM107 generic MegaMoE kernel only.")
         impl_values["combine_dedup"] = True
+    ugpu_kernel_cls = None
+    if ugpu_weight_layout != "none":
+        if _megamoe_ugpu_is_genphase(common["max_tokens_per_rank"]):
+            impl_values["die_aware"] = "on" if ugpu_weight_layout == "n_split" else "expert_half"
+            die_smid_mask = _megamoe_ugpu_die_smid_mask()
+            if die_smid_mask is not None:
+                impl_values["die_smid_mask"] = die_smid_mask
+            ugpu_kernel_cls = RubinInferenceGenphaseMegaMoE
+        else:
+            # expert_half preserves standard indexing; n_split changes only
+            # the packed W/SF banks. Logical expert and feature sizes stay full.
+            impl_values["weight_layout"] = (
+                "n_split" if ugpu_weight_layout == "n_split" else "standard"
+            )
+            ugpu_kernel_cls = RubinInferenceMegaMoE
     impl_desc = ImplDesc(impl_values)
 
     def construct(kernel_cls):
@@ -1316,14 +1470,32 @@ def _construct_megamoe_kernel(
             )
         return kernel
 
-    rejection = None
-    if genphase:
+    if ugpu_kernel_cls is not None:
+        # Never retry with a consumer that may interpret the same bank differently.
+        if ugpu_kernel_cls is RubinInferenceGenphaseMegaMoE:
+            return construct_genphase()
+        return construct(ugpu_kernel_cls)
+    schedule_policy = tuple(common["schedule_policy"])
+    if genphase and schedule_policy[0] == "decode":
+        # The generic kernel has no decode scheduler, so a refusal here is the tactic's: the
+        # resolver catches ValueError only and moves to its next candidate.
         try:
-            return construct_genphase(), None
+            return construct_genphase()
         except (ValueError, TypeError, NotImplementedError) as exc:
-            rejection = exc
+            raise ValueError(
+                f"The generation-phase kernel refused {schedule_policy!r}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
     kernel_cls = RubinInferenceMegaMoE if sm_version == 107 else BlackwellInferenceMegaMoE
-    return construct(kernel_cls), rejection
+    return construct(kernel_cls)
+
+
+def _megamoe_tmp_buffer_span(kernel: Any) -> Tuple[int, int]:
+    """Return (offset, bytes) of the kernel's tmp buffer behind its local workspace state."""
+    if not hasattr(kernel, "get_tmp_buffer_bytes"):
+        return 0, 0
+    local_bytes, _ = kernel.get_workspace_sizes()
+    return pad_up(int(local_bytes), 128), int(kernel.get_tmp_buffer_bytes())
 
 
 def _megamoe_barrier_reset_slices(kernel) -> Tuple[int, int, int, int, str]:
@@ -1473,11 +1645,23 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
     if (not isinstance(schedule_policy, (tuple, list))) or len(schedule_policy) != 2:
         raise ValueError(f"schedule_policy must be a (mode, hint) pair, got {schedule_policy!r}.")
     schedule_mode, schedule_hint = schedule_policy
-    if schedule_mode not in {"grouped", "phase_interleave"}:
+    if schedule_mode not in {"grouped", "phase_interleave", "decode"}:
         raise ValueError(
-            f"schedule_policy mode must be 'grouped' or 'phase_interleave', got {schedule_mode!r}."
+            "schedule_policy mode must be 'grouped', 'phase_interleave' or 'decode', "
+            f"got {schedule_mode!r}."
         )
-    if schedule_hint is not None and (
+    if schedule_mode == "decode":
+        # The generation-phase kernel's decode scheduler; the hint is its optional FC1 lead
+        # (0 <= lead < 65536, the scheduler's own bound).
+        if schedule_hint is not None and (
+            (not isinstance(schedule_hint, int))
+            or isinstance(schedule_hint, bool)
+            or not 0 <= schedule_hint < 65536
+        ):
+            raise ValueError(
+                f"decode schedule_policy lead must be None or an int in [0, 65536), got {schedule_hint!r}."
+            )
+    elif schedule_hint is not None and (
         (not isinstance(schedule_hint, int))
         or isinstance(schedule_hint, bool)
         or schedule_hint <= 0
@@ -1494,8 +1678,8 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
         raise ValueError(
             f"work_id_mode must be 'grid_stride' or 'atomic_counter', got {work_id_mode!r}."
         )
-    if schedule_mode == "phase_interleave" and work_id_mode != "atomic_counter":
-        raise ValueError("phase_interleave requires work_id_mode='atomic_counter'.")
+    if schedule_mode in {"phase_interleave", "decode"} and work_id_mode != "atomic_counter":
+        raise ValueError(f"{schedule_mode} requires work_id_mode='atomic_counter'.")
 
     if token_back_mode not in {"epi_warps", "standalone_warps", "reuse_dispatch_warps"}:
         raise ValueError(
@@ -1551,6 +1735,8 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
             f"{_TOKEN_BACK_READY_GRANULARITIES}, got {token_back_ready_granularity!r}."
         )
     if token_back_ready_granularity == "token_tile":  # nosec B105 -- scheduler mode name, not a credential
+        if sm_version != 107:
+            raise ValueError("Blackwell publishes expert-level token-back readiness.")
         # Mirrors the kernel's own guard (kernel_src/*/inference/mega/
         # block_scaled_swap_ab_mega_moe_kernel.py, _validate_geometry). Checking
         # it HERE is the point of putting the granularity in the tuple: the
@@ -1608,6 +1794,9 @@ def _expand_megamoe_ready_tactics(
 ) -> list[Tuple]:
     """Return canonical tactics for every legal token-back READY mode."""
     choices = _token_back_ready_granularity_choices(load_balance=load_balance)
+    if sm_version != 107:
+        # No SM100/SM103 test compares token_tile readiness with expert yet, so tune expert only.
+        choices = ("expert",)
     if sm_version == 107 and choices != ("expert",):
         # At every token bucket include a legal local-TMA/atomic-counter
         # base; the curated SM107 candidates otherwise exclude token_tile.
@@ -1616,6 +1805,8 @@ def _expand_megamoe_ready_tactics(
             ([2, 1, 1], None, ("grouped", 512), "reuse_dispatch_warps", 4, (2, 4)),
             ([2, 1, 1], None, ("grouped", 512), "standalone_warps", 1, (2, 4)),
             ([4, 1, 1], [2, 1, 1], ("phase_interleave", None), "reuse_dispatch_warps", 4, (2, 4)),
+            # Fastest on real replica-plan loads under the FP4 combine, with token_tile.
+            ([4, 1, 1], [2, 1, 1], ("phase_interleave", None), "standalone_warps", 1, (4, 1)),
         ):
             candidates.append(
                 (
@@ -1708,20 +1899,26 @@ def enumerate_megamoe_candidate_tactics(
         # Shared staged-local-TMA and mixed-CGA/phase-interleave paths
         # stay reachable without multiplying the geometry scan.
         if num_tokens >= 2048:
-            local_tma = (
-                [256, 256, 256],
-                [2, 1, 1],
-                None,
-                ("grouped", 512),
-                "grid_stride",
-                "reuse_dispatch_warps",
-                True,
-                2,
-                4,
-                tuple(epi_flag_batch),
-            )
-            validate_megamoe_tactic(local_tma, sm_version=sm_version)
-            candidates.append(local_tma)
+            # With standalone token-back warps (one dispatch flag per batch) the local store
+            # is the fastest helper-free tactic under the FP4 combine.
+            for token_back_mode, flag_batch in (
+                ("reuse_dispatch_warps", 4),
+                ("standalone_warps", 1),
+            ):
+                local_tma = (
+                    [256, 256, 256],
+                    [2, 1, 1],
+                    None,
+                    ("grouped", 512),
+                    "grid_stride",
+                    token_back_mode,
+                    True,
+                    2,
+                    flag_batch,
+                    tuple(epi_flag_batch),
+                )
+                validate_megamoe_tactic(local_tma, sm_version=sm_version)
+                candidates.append(local_tma)
         if num_tokens >= 8192:
             mixed = (
                 [256, 256, 256],
@@ -2016,12 +2213,20 @@ if IS_MEGAMOE_OP_AVAILABLE:
         if _MEGAMOE_TUNING_WORKSPACE_KEYS:
             _evict_latched_tuning_workspaces()
         local_bytes, _ = kernel.get_workspace_sizes()
+        # The kernel's caller-owned tmp buffer (per-launch data, never zeroed)
+        # is the 128-byte-aligned tail of the same allocation, so it shares the
+        # local workspace's lifetime, cache eviction and captured address.
+        tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
         # Only the atomic counters need zeroing (a stray negative byte hangs
         # spin_wait at 100% SM); the multi-GiB bulk is overwritten every launch
         # (full ``torch.zeros`` = huge wasted memset). Zero the leading counter
         # prefix plus the persisted ``nvlink_barrier_counter``, deliberately
         # OUTSIDE that prefix so the device tail-reset never touches it.
-        local_workspace = torch.empty(local_bytes, dtype=torch.uint8, device=device)
+        local_workspace = torch.empty(
+            tmp_offset + tmp_bytes if tmp_bytes else local_bytes, dtype=torch.uint8, device=device
+        )
+        if local_workspace.data_ptr() % 128 != 0:
+            raise RuntimeError("MegaMoE-CuteDSL: the local workspace must be 128-byte aligned.")
         _lead = int(kernel.require_zero_workspace_leading_bytes[0])
         local_workspace[:_lead].zero_()
         _bc_off, _bc_n, _, _, _ = _megamoe_barrier_reset_slices(kernel)
@@ -2280,6 +2485,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         output_dtype: torch.dtype,
         combine_format: str,
         shared_workspace_bytes: int,
+        ugpu_weight_layout: str = "none",
     ) -> MegaMoeSymmMemProvider:
         """Return a cached provider for (group, layout). The cache is
         keyed on the group ``group_name`` plus every layout knob that
@@ -2305,6 +2511,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             str(combine_format),
             int(shared_workspace_bytes),
         )
+        if ugpu_weight_layout != "none":
+            cache_key += (ugpu_weight_layout,)
         cached = _MEGAMOE_SYMM_PROVIDER_CACHE.get(cache_key)
         if cached is not None:
             return cached
@@ -2465,10 +2673,17 @@ if IS_MEGAMOE_OP_AVAILABLE:
         situ_linear_beta: Optional[float] = None,
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
+        ugpu_weight_layout: str = "none",
     ) -> Tuple[int, bool]:
         """Probe workspace size and direct-input support of the default kernel."""
 
         sm_version = get_sm_version()
+        if ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(max_tokens_per_rank):
+            if tactic is not None and _unpack_tactic(tactic) != _unpack_tactic(
+                _megamoe_ugpu_tactic()
+            ):
+                raise ValueError("Localized MegaMoE weights require the fixed uGPU tactic")
+            tactic = _megamoe_ugpu_tactic()
         use_default_tactic = tactic is None
         problem_key = None
         if use_default_tactic:
@@ -2528,7 +2743,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 mma_tiler_mnk=mma_tiler,
                 cluster_shape_mnk=tuple(cluster_shape),
                 use_2cta_instrs=bool(mma_tiler[0] == 256),
-                group_hint=512 if schedule_hint is None else int(schedule_hint),
+                group_hint=(
+                    512
+                    if schedule_hint is None or schedule_policy[0] == "decode"
+                    else int(schedule_hint)
+                ),
                 token_padding_block=64,
                 sf_padding_block=_SF_PADDING_BLOCK,
                 load_balance_mode=(
@@ -2571,16 +2790,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ),
                 **_LOCKED_KERNEL_KWARGS,
             )
-            probe, _ = _construct_megamoe_kernel(
+            return _construct_megamoe_kernel(
                 sm_version=sm_version,
                 common=common,
                 combine_format=combine_format,
+                ugpu_weight_layout=ugpu_weight_layout,
             )
-            return probe
 
         probe, resolved = _resolve_megamoe_kernel_tactic(
             tactic,
-            allow_fallback=use_default_tactic,
+            allow_fallback=use_default_tactic and ugpu_weight_layout == "none",
             build=build,
         )
         # The probe MUST build the SAME kernel that runs (same combine_format):
@@ -2655,6 +2874,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             shared_intermediate_size: Optional[int] = None,
             shared_gate_up_clamp: Optional[float] = None,
             helper_expert_count: int = 0,
+            ugpu_weight_layout: str = "none",
+            ready_generation_from_device: bool = False,
         ) -> None:
             super().__init__()
             if (sm_version := get_sm_version()) not in (100, 103, 107):
@@ -2669,6 +2890,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 raise ValueError(f"max_tokens_per_rank must be positive, got {max_tokens_per_rank}")
             if output_dtype != torch.bfloat16:
                 raise ValueError(f"MegaMoE NVFP4 only supports bfloat16 output; got {output_dtype}")
+            self.ugpu_weight_layout = ugpu_weight_layout
             self.sm_version = int(sm_version)
             self.world_size = int(world_size)
             self.local_rank = int(local_rank)
@@ -2724,10 +2946,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # share a compile-cache entry with the ungated baseline.  Hence it
             # is in unique_id() (which _tactic_cache_key wraps).
             self.helper_expert_count = int(helper_expert_count)
+            self.ready_generation_from_device = bool(ready_generation_from_device)
+            if self.ready_generation_from_device and self.helper_expert_count <= 0:
+                raise ValueError("Device READY generation requires helper slots")
             # Per-launch READY runtime bundle (device pointer + generation).
             # Set by the op right after construction; never a codegen input.
             self._helper_ready_flags = None
             self._helper_ready_generation = 0
+            self._helper_ready_generation_tensor = None
 
         def unique_id(self):
             # local_rank is intentionally excluded: every EP rank must run the
@@ -2747,6 +2973,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     *key,
                     ("shared_fp8", self.shared_intermediate_size, self.shared_gate_up_clamp),
                 )
+            if self.ugpu_weight_layout != "none":
+                key = (*key, self.ugpu_weight_layout)
             return key
 
         def _tactic_lookup_key(self):
@@ -2756,12 +2984,17 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 key = self._tactic_key = self._build_tactic_key()
             return key
 
-        def _build_tactic_key(self):
+        def _build_tactic_key(self, *, include_helpers: bool = True):
+            """Build the problem key; ``include_helpers=False`` keys the shape without helper slots."""
             return _megamoe_problem_key(
                 sm_version=self.sm_version,
                 world_size=self.world_size,
                 num_topk=self.num_topk,
-                num_experts_per_rank=self.num_experts_per_rank,
+                num_experts_per_rank=(
+                    self.num_experts_per_rank
+                    if include_helpers
+                    else self.num_experts_per_rank - self.helper_expert_count
+                ),
                 hidden_size=self.hidden_size,
                 intermediate_size_per_partition=self.intermediate_size_per_partition,
                 expand_intermediate_size_per_partition=(
@@ -2777,7 +3010,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 situ_linear_beta=self.situ_linear_beta,
                 in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
                 combine_format=self.combine_format,
-                helper_expert_count=self.helper_expert_count,
+                helper_expert_count=self.helper_expert_count if include_helpers else 0,
+                ready_generation_from_device=include_helpers and self.ready_generation_from_device,
             )
 
         def get_valid_tactics(
@@ -2814,14 +3048,20 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
             if default_tactic not in candidates:
                 candidates.append(default_tactic)
-            for default_tactic in (
-                _shape_tuned_megamoe_tactic(self._tactic_lookup_key()),
-                _SM107_KIMI_K3_GENPHASE_TACTICS.get(self._tactic_lookup_key()),
-            ):
-                if default_tactic is not None:
-                    default_tactic = _unpack_tactic(default_tactic)
-                    if default_tactic not in candidates:
-                        candidates.append(default_tactic)
+            # The static defaults are recorded without helper slots, so a runner with
+            # helper slots also looks its shape up under the helper-free key.
+            lookup_keys = [self._tactic_lookup_key()]
+            if self.helper_expert_count > 0:
+                lookup_keys.append(self._build_tactic_key(include_helpers=False))
+            for key in lookup_keys:
+                for default_tactic in (
+                    _shape_tuned_megamoe_tactic(key),
+                    _sm107_genphase_shape_tactic(key),
+                ):
+                    if default_tactic is not None:
+                        default_tactic = _unpack_tactic(default_tactic)
+                        if default_tactic not in candidates:
+                            candidates.append(default_tactic)
             # The provider fits a dedup default and its non-dedup base (see
             # query_megamoe_kernel_properties); no other dedup tactic is sized for.
             if _sm107_default_combine_dedup(self.unique_id()):
@@ -2937,12 +3177,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
             config = self.__dict__.get("_tuning_config")
             if config is not None:
                 return config
+            # A replica plan always launches the padded capacity of its bucket.
+            token_axis = (
+                DynamicTensorSpec(0, 0)
+                if self.helper_expert_count > 0
+                else DynamicTensorSpec(
+                    0, 0, get_last_power_of_2_num_tokens_buckets, last_positive_power_of_2
+                )
+            )
             config = self._tuning_config = TuningConfig(
-                dynamic_tensor_specs=(
-                    DynamicTensorSpec(
-                        0, 0, get_last_power_of_2_num_tokens_buckets, last_positive_power_of_2
-                    ),
-                ),
+                dynamic_tensor_specs=(token_axis,),
                 constraint_specs=(
                     ConstraintSpec(1, 0, _megamoe_autotune_num_tokens),  # activation_sf
                     ConstraintSpec(2, 0, _megamoe_autotune_num_tokens),  # topk_idx
@@ -3010,7 +3254,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 mma_tiler_mnk=tuple(mma_tiler),
                 cluster_shape_mnk=tuple(cluster_shape),
                 use_2cta_instrs=bool(mma_tiler[0] == 256),
-                group_hint=(512 if schedule_hint is None else int(schedule_hint)),
+                group_hint=(
+                    512
+                    if schedule_hint is None or schedule_policy[0] == "decode"
+                    else int(schedule_hint)
+                ),
                 token_padding_block=64,
                 sf_padding_block=_SF_PADDING_BLOCK,
                 load_balance_mode=(
@@ -3054,17 +3302,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 helper_expert_count=self.helper_expert_count,
                 **_LOCKED_KERNEL_KWARGS,
             )
-            kernel, rejection = _construct_megamoe_kernel(
+            if self.ready_generation_from_device:
+                if self.sm_version not in (100, 103):
+                    raise RuntimeError("Device READY generation is supported on SM100/103 only")
+                common["ready_generation_from_device"] = True
+            return _construct_megamoe_kernel(
                 sm_version=self.sm_version,
                 common=common,
                 combine_format=self.combine_format,
+                ugpu_weight_layout=self.ugpu_weight_layout,
             )
-            if rejection is not None:
-                logger.debug(
-                    f"[MegaMoE] gen specialization rejected tactic {tactic!r}: "
-                    f"{type(rejection).__name__}: {rejection}"
-                )
-            return kernel
 
         def _tactic_cache_key(self, tactic: Tuple) -> Tuple:
             """Hashable cache key over ``unique_id()`` + the full tactic.
@@ -3109,7 +3356,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 bool(combine_dedup),
                 launch_config,
                 self.weight_evict_first,
+                # The SM-to-die mask is per device, so it stays out of the rank-identical
+                # unique_id() but must split these process-wide caches.
+                _megamoe_ugpu_die_smid_mask() if self.ugpu_weight_layout != "none" else None,
             )
+
+        def _default_tactic(self, num_tokens: int) -> Tuple:
+            """Default tactic of this runner; a subclass with its own kernels overrides it."""
+            return _default_megamoe_tactic_for_key(self._tactic_lookup_key(), num_tokens=num_tokens)
 
         def _resolve_kernel_descriptor(
             self, tactic: Tuple, *, allow_fallback: bool
@@ -3139,12 +3393,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ) -> None:
             del kwargs
             use_default_tactic = tactic == -1 or tactic is None
-            if use_default_tactic:
-                num_tokens = int(inputs[0].shape[0])
-                tactic_t = _default_megamoe_tactic_for_key(
-                    self._tactic_lookup_key(),
-                    num_tokens=num_tokens,
-                )
+            if self.ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(
+                self.max_tokens_per_rank
+            ):
+                tactic_t = _megamoe_ugpu_tactic()
+                if not use_default_tactic and _unpack_tactic(tactic) != _unpack_tactic(tactic_t):
+                    raise ValueError("Localized MegaMoE weights require the fixed uGPU tactic")
+            elif use_default_tactic:
+                tactic_t = self._default_tactic(int(inputs[0].shape[0]))
             elif isinstance(tactic, list):
                 tactic_t = tuple(tactic)
             else:
@@ -3181,7 +3437,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
             kernel, tactic_t = self._resolve_kernel_descriptor(
                 tactic_t,
-                allow_fallback=use_default_tactic,
+                allow_fallback=use_default_tactic and self.ugpu_weight_layout == "none",
             )
 
             # form-B accumulates the top-k reduction into ``combine_output``,
@@ -3346,18 +3602,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # present K stride-1 via a transpose VIEW (DLPack carries the
             # strides); do NOT ``.contiguous()``.
             output_activation = combine_output.reshape(combine_output.shape[0], self.hidden_size)
+            # The top-k reduce stores 256-bit rows: the kernel requires the
+            # output declared 32 B aligned (from_dlpack checks the pointer).
+            output_align = 32
             if buffer_cache is None:
                 cute_activation = _to_cute(activation)
                 cute_activation_sf = _to_cute(activation_sf)
                 cute_topk_weights = _to_cute(topk_weights)
-                cute_output = _to_cute(output_activation)
+                cute_output = _to_cute(output_activation, output_align)
                 cute_topk_idx = _to_cute(topk_idx)
             else:
                 cute_activation = _to_cute_cached(buffer_cache, activation)
                 cute_activation_sf = _to_cute_cached(buffer_cache, activation_sf)
                 cute_topk_weights = _to_cute_cached(buffer_cache, topk_weights)
                 # Its live rows change per iteration, not between the layers of one.
-                cute_output = _to_cute_slot(buffer_cache, "output_activation", output_activation)
+                cute_output = _to_cute_slot(
+                    buffer_cache, "output_activation", output_activation, output_align
+                )
                 # topk_idx is the calling module's own staging buffer.
                 cute_topk_idx = _to_cute_w(topk_idx)
             runtime_kwargs = dict(
@@ -3394,6 +3655,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     # A runtime scalar, never a compile-time constant.
                     shared_num_tokens=cutlass.Int32(int(shared_num_tokens)),
                 )
+            # The gen-phase entry has no tmp_buffer operand; the others require it.
+            if hasattr(kernel, "get_tmp_buffer_bytes"):
+                tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+                runtime_kwargs["tmp_buffer"] = (
+                    _to_cute_ptr_cached(local_workspace[tmp_offset:]) if tmp_bytes else None
+                )
             runtime_kwargs.update(
                 topk_indices=cute_topk_idx,
                 topk_scores=cute_topk_weights,
@@ -3414,7 +3681,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         "hot_expert_weight_ready_flags (uint64[EP] terminal "
                         "flags); got None."
                     )
-                if not (1 <= int(self._helper_ready_generation) < (1 << 63)):
+                if not self.ready_generation_from_device and not (
+                    1 <= int(self._helper_ready_generation) < (1 << 63)
+                ):
                     raise RuntimeError(
                         "MegaMoE-CuteDSL: hot_expert_weight_ready_generation "
                         f"must be in [1, 2**63); got "
@@ -3429,12 +3698,21 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 runtime_kwargs["hot_expert_weight_ready_flags"] = _to_cute_ptr_cached(
                     self._helper_ready_flags
                 )
-                runtime_kwargs["hot_expert_weight_ready_generation"] = cutlass.Uint64(
-                    int(self._helper_ready_generation)
-                )
-            # unique_id() includes helper_expert_count, separating cached ABIs.
+                if self.ready_generation_from_device:
+                    if self._helper_ready_generation_tensor is None:
+                        raise RuntimeError("Device READY generation tensor is missing")
+                    runtime_kwargs["hot_expert_weight_ready_generation"] = _to_cute_ptr_cached(
+                        self._helper_ready_generation_tensor, assumed_align=8
+                    )
+                else:
+                    runtime_kwargs["hot_expert_weight_ready_generation"] = cutlass.Uint64(
+                        int(self._helper_ready_generation)
+                    )
+            # The cache key distinguishes helper topology and generation ABI.
             cached = self.__class__.kernel_cache.get(cache_key)
             if cached is None:
+                if _capturing and self.ready_generation_from_device and self.tactic_autotune:
+                    raise RuntimeError("Parent MegaMoE graph reached an uncompiled tuned kernel")
                 compiled = cute.compile(kernel, **runtime_kwargs)
                 self.__class__.kernel_cache[cache_key] = (compiled, kernel)
             else:
@@ -3485,6 +3763,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         helper_expert_count,
         shared_intermediate_size=None,
         shared_gate_up_clamp=None,
+        ugpu_weight_layout="none",
+        ready_generation_from_device=False,
     ):
         """Reuse a runner by its complete constructor key.
 
@@ -3512,7 +3792,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             helper_expert_count,
             shared_intermediate_size,
             shared_gate_up_clamp,
-        )
+            ugpu_weight_layout,
+        ) + ((True,) if ready_generation_from_device else ())
 
         def _make():
             return Sm100MegaMoENvfp4Runner(
@@ -3537,6 +3818,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 helper_expert_count=helper_expert_count,
                 shared_intermediate_size=shared_intermediate_size,
                 shared_gate_up_clamp=shared_gate_up_clamp,
+                ugpu_weight_layout=ugpu_weight_layout,
+                ready_generation_from_device=ready_generation_from_device,
             )
 
         # A runner that may profile owns profiling scratch, so tuning-mode calls
@@ -3606,6 +3889,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         helper_expert_count: int = 0,
         hot_expert_weight_ready_flags: Optional[torch.Tensor] = None,
         hot_expert_weight_ready_generation: int = 0,
+        ugpu_weight_layout: str = "none",
+        hot_expert_weight_ready_generation_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
@@ -3636,6 +3921,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ``shared_intermediate_size`` fuses an FP8 shared expert: MXFP8 weights and the MXFP8
         activation (``shared_num_tokens`` live rows) run as extra tiles, and its output joins the
         top-k reduction into ``combine_output``.
+
+        ``ugpu_weight_layout`` describes the localized weight allocation
+        (``none`` keeps the legacy dispatch and ABI). Genphase capacities (up
+        to 1024 tokens per rank) use the die-aware kernel, which reads each
+        SM's die in the kernel, with one fixed tactic; other capacities use the
+        generic kernel on the same allocation with the default tactic.
+        Localized runs have no fallback tactic.
         """
         sm_version = get_sm_version()
         if sm_version not in (100, 103, 107):
@@ -3650,6 +3942,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # the NVLink barrier -- a 0-row slice would build a zero grid).
         if num_tokens > 0:
             combine_output = combine_output[: min(num_tokens, combine_output.shape[0])]
+
+        ready_generation_from_device = hot_expert_weight_ready_generation_tensor is not None
+        if ready_generation_from_device:
+            generation_tensor = hot_expert_weight_ready_generation_tensor
+            if (
+                helper_expert_count <= 0
+                or not generation_tensor.is_cuda
+                or generation_tensor.dtype != torch.int64
+                or generation_tensor.shape != (1,)
+                or not generation_tensor.is_contiguous()
+                or generation_tensor.device != activation.device
+                or generation_tensor.data_ptr() % 8
+            ):
+                raise ValueError(
+                    "Device READY generation requires helper slots and an aligned "
+                    "contiguous CUDA int64[1] tensor on the activation device"
+                )
 
         runner = _megamoe_get_runner(
             world_size,
@@ -3673,11 +3982,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             helper_expert_count,
             shared_intermediate_size=shared_intermediate_size,
             shared_gate_up_clamp=shared_gate_up_clamp,
+            ugpu_weight_layout=ugpu_weight_layout,
+            ready_generation_from_device=ready_generation_from_device,
         )
         # READY inputs belong to this launch. Never regenerate them or retain stale
         # values across calls, even when the runner itself is cached.
         runner._helper_ready_flags = hot_expert_weight_ready_flags
         runner._helper_ready_generation = int(hot_expert_weight_ready_generation)
+        runner._helper_ready_generation_tensor = hot_expert_weight_ready_generation_tensor
         inputs = [
             activation,
             activation_sf,
@@ -3722,6 +4034,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # Release the cached runner reference to this generation's terminal tensor.
                 # The next call supplies fresh READY inputs.
                 runner._helper_ready_flags = None
+                runner._helper_ready_generation_tensor = None
             return
         tuner = AutoTuner.get()
         # Opt-IN: in tuning mode the MERGE lockstep sweep runs (made safe by
@@ -3759,6 +4072,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
             prof_peer_offsets = peer_offsets
             prof_shared_workspace = shared_workspace
         try:
+            if (
+                ready_generation_from_device
+                and tuner.is_tuning_mode
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError("Parent MegaMoE graph must select its tactic before capture")
             _, best_tactic = tuner.choose_one(
                 _megamoe_tuning_op_name(runner.helper_expert_count),
                 [runner],
@@ -3773,6 +4092,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             runner._profiling_scratch_factory = None
         # Real run always uses the caller's staging buffer + peer_offsets.
         try:
+            if ready_generation_from_device and best_tactic == -1:
+                attrs = get_model_extra_attrs()
+                allow_default = attrs is not None and attrs.get(
+                    MEGAMOE_ALLOW_UNTUNED_PARENT_GRAPH_ATTR, False
+                )
+                if tuner.is_tuning_mode or not allow_default:
+                    raise RuntimeError("Missing warmup tactic for the parent MegaMoE graph")
             runner(
                 inputs,
                 tactic=best_tactic,
@@ -3782,6 +4108,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
         finally:
             runner._helper_ready_flags = None
+            runner._helper_ready_generation_tensor = None
 
     # Eager callers may call ``run_cute_dsl_megamoe_nvfp4_blackwell`` directly
     # and skip the custom-op dispatch; traced code must use the registered op.
@@ -3842,5 +4169,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         helper_expert_count: int = 0,
         hot_expert_weight_ready_flags: Optional[torch.Tensor] = None,
         hot_expert_weight_ready_generation: int = 0,
+        ugpu_weight_layout: str = "none",
+        hot_expert_weight_ready_generation_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         return None
