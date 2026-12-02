@@ -2576,6 +2576,11 @@ class DecodeTarget:
     def forward(
         self, attn_metadata, input_ids, position_ids, inputs_embeds, spec_metadata, capture
     ):
+        if torch.compiler.is_compiling() or is_torch_compiling():
+            raise RuntimeError(
+                "This MiniMax-M3 target requires prefill_cuda_graph_backend='piecewise' for torch.compile; "
+                "decode must run eagerly."
+            )
         core = self.core
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)

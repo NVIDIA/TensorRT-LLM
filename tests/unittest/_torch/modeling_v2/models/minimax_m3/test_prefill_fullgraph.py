@@ -374,6 +374,23 @@ def make_meta_model(
     return make_core
 
 
+def _embedding_owner(
+    table: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    rows: int,
+    id_dtype: torch.dtype,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        table=table,
+        weight=weight,
+        eps=eps,
+        raw=table.new_empty((rows, table.shape[1])),
+        output=table.new_empty((rows, table.shape[1])),
+        use_pdl=True,
+    )
+
+
 @dataclass
 class _UnreadCaches:
     """The metadata handles ``step_args`` borrows. Compiled prefill reads them only inside the attention boundary."""
@@ -538,24 +555,8 @@ def test_shell_compiles_only_eligible_prefill(
     core = shell.model
     original_embedding = modeling.m3_embedding
 
-    def embedding_owner(
-        table: torch.Tensor,
-        weight: torch.Tensor,
-        eps: float,
-        rows: int,
-        id_dtype: torch.dtype,
-    ) -> SimpleNamespace:
-        return SimpleNamespace(
-            table=table,
-            weight=weight,
-            eps=eps,
-            raw=table.new_empty((rows, table.shape[1])),
-            output=table.new_empty((rows, table.shape[1])),
-            use_pdl=True,
-        )
-
     with monkeypatch.context() as setup:
-        setup.setattr(modeling, "DecodeEmbedding", embedding_owner)
+        setup.setattr(modeling, "DecodeEmbedding", _embedding_owner)
         core._build_embed_owners()
 
     def embedding(input_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -740,6 +741,50 @@ class _NoCounts:
 
     def __getattr__(self, name: str) -> object:
         raise AssertionError(f"the core read attn_metadata.{name}")
+
+
+@pytest.mark.parametrize("fullgraph", [False, True])
+def test_sm103_decode_rejects_whole_core_compile(
+    monkeypatch: pytest.MonkeyPatch,
+    make_meta_model: Callable[..., torch.nn.Module],
+    fullgraph: bool,
+) -> None:
+    monkeypatch.setattr(sm103_tp4, "_require", [False])
+    shell = make_meta_model(sm103_tp4, shell=True, fused_projection=True)
+    with monkeypatch.context() as setup:
+        setup.setattr(sm103_tp4, "DecodeEmbedding", _embedding_owner)
+        shell.model._build_embed_owners()
+
+    def decode_embedding(*args: object, **kwargs: object) -> torch.Tensor:
+        raise _EagerDecodeEmbedding("decode embedding boundary reached")
+
+    monkeypatch.setattr(sm103_tp4, "m3_embedding_firstnorm", decode_embedding)
+    args = TorchLlmArgs.model_construct(
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.DISABLED,
+        torch_compile_config=TorchCompileConfig(enable_fullgraph=fullgraph),
+    )
+    recorder = _GraphRecorder()
+    model, prefill_only = model_setup.apply_torch_compile(
+        shell, recorder, llm_args=args, fullgraph=fullgraph
+    )
+    assert not prefill_only
+    torch._dynamo.reset()
+    try:
+        with (
+            torch_compiling(True),
+            pytest.raises(
+                RuntimeError,
+                match="requires prefill_cuda_graph_backend='piecewise' for torch.compile",
+            ),
+        ):
+            model(
+                attn_metadata=_ShellStep(0, 8, 8),
+                input_ids=torch.empty(8, dtype=torch.long, device="meta"),
+                position_ids=torch.empty(1, 8, dtype=torch.int32, device="meta"),
+            )
+        assert not recorder.graphs
+    finally:
+        torch._dynamo.reset()
 
 
 @pytest.mark.parametrize(
