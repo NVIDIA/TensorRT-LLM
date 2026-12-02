@@ -1157,8 +1157,8 @@ class WarmupPlacementController:
             bound.fill_(-1)
         self._counting_since = None
         self._next_check = self.settings.start_step + self.settings.interval_steps
-        if self._readapt_deadline is not None:
-            remaining = max(1, self._readapt_deadline - max(0, prev_step))
+        if self._readapt_deadline is not None and prev_step >= 0:
+            remaining = max(1, self._readapt_deadline - max(self.settings.start_step, prev_step))
             self._readapt_deadline = self.settings.start_step + remaining
         self._rows_at_last_round = 0
         self._tracker.reset()
