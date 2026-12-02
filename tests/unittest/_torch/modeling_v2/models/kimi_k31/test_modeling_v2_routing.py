@@ -129,8 +129,54 @@ def _dflash2(
     return config
 
 
+def _dspark(max_draft_len=5, changes=None, layer=None, **top) -> DSparkDecodingConfig:
+    """One-engine DSpark over a drafter directory holding the speculators-format config.json of a
+    GQA drafter with a causal 2048-token sliding window (``layer`` backbone entries and ``top``
+    top-level entries on top; a None value drops the entry). ``changes`` are config fields set once
+    it read the checkpoint."""
+    path = tempfile.mkdtemp(prefix="k31_dspark_")
+    backbone = dict(
+        model_type="qwen3",
+        hidden_size=7168,
+        intermediate_size=14336,
+        num_hidden_layers=5,
+        num_attention_heads=96,
+        num_key_value_heads=16,
+        head_dim=64,
+        vocab_size=163840,
+        rms_norm_eps=1e-5,
+        attention_bias=False,
+        rope_parameters=dict(rope_theta=10000.0, rope_type="default"),
+        sliding_window=2048,
+        use_sliding_window=True,
+        layer_types=["sliding_attention"] * 5,
+    )
+    backbone.update(layer or {})
+    draft = dict(
+        architectures=["DSparkDraftModel"],
+        speculators_model_type="dspark",
+        transformer_layer_config=backbone,
+        aux_hidden_state_layer_ids=[2, 4, 6],
+        block_size=7,
+        markov_rank=512,
+        markov_head_type="vanilla",
+        enable_confidence_head=True,
+        confidence_head_with_markov=True,
+        mask_token_id=163839,
+        sliding_window_non_causal=False,
+        dtype="bfloat16",
+    )
+    draft.update(top)
+    with open(os.path.join(path, "config.json"), "w") as f:
+        json.dump({key: value for key, value in draft.items() if value is not None}, f)
+    config = DSparkDecodingConfig(max_draft_len=max_draft_len, speculative_model=path)
+    for field, value in (changes or {}).items():
+        setattr(config, field, value)
+    return config
+
+
 _DFLASH2 = _dflash2()
-_DSPARK = DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+_DSPARK = _dspark()
 
 # --- Moonshot's MXFP4 checkpoint: the general target and the sm_103 perf targets ---
 
@@ -473,7 +519,6 @@ _NEAR_MISSES = {
         dict(kv=dict(mamba_ssm_cache_dtype="bfloat16")),
         "KDA recurrent state in FP32",
     ),
-    "dspark": (dict(config_kwargs=dict(spec_config=_DSPARK)), "DSPARK"),
     "dflash1-drafter": (
         dict(
             config_kwargs=dict(
@@ -729,6 +774,170 @@ def test_routing_rejects_unsupported_execution_settings(setting, options):
     config = _model_config(_k31_config(), **_TEP8)
     with pytest.raises(ValueError, match=setting):
         modeling_v2_resolve(config, _llm_args(**options))
+
+
+# DSpark runs on the general target in every layout, the sm_103 perf layouts included (the perf targets draft with
+# DFlash2): (``_deployment`` changes).
+_DSPARK_ADMITTED = {
+    "tep8": dict(config_kwargs=dict(spec_config=_DSPARK)),
+    "tep16-moetp4ep4": dict(
+        config_kwargs=dict(mapping=_LAYOUTS["tep16-moetp4ep4"], spec_config=_DSPARK)
+    ),
+    "dep16": dict(config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK)),
+    "sm107-tep8": dict(capability=(10, 7), config_kwargs=dict(spec_config=_DSPARK)),
+    "disagg-generation": dict(
+        config_kwargs=dict(spec_config=_DSPARK), cache_transceiver_config=_DISAGG
+    ),
+    "disagg-context": dict(
+        env=dict(TRTLLM_DISAGG_ROLE="context"),
+        config_kwargs=dict(spec_config=_DSPARK),
+        cache_transceiver_config=_DISAGG,
+    ),
+    "disagg-helix8-generation": dict(
+        config_kwargs=dict(mapping=_helix(8), spec_config=_DSPARK),
+        kv=dict(enable_block_reuse=False),
+        cache_transceiver_config=_DISAGG,
+    ),
+    # A hub drafter before download: its config is checked once it is a local directory.
+    "drafter-not-local": dict(
+        config_kwargs=dict(
+            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+        )
+    ),
+    # An aggregated server drafted every block it verifies.
+    "aggregated-rejection-sampling": dict(
+        config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True)))
+    ),
+}
+
+
+@pytest.mark.parametrize("changes", list(_DSPARK_ADMITTED.values()), ids=list(_DSPARK_ADMITTED))
+def test_k31_dspark_runs_on_the_general_target(monkeypatch, changes):
+    config, args = _deployment(monkeypatch, changes)
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require", **args))) == _TARGET
+
+
+# (``_deployment`` changes, what the NoTarget names).
+_DSPARK_REFUSED = {
+    "non-causal-window": (
+        dict(config_kwargs=dict(spec_config=_dspark(sliding_window_non_causal=True))),
+        "window attention is causal",
+    ),
+    "causality-not-stated": (
+        dict(config_kwargs=dict(spec_config=_dspark(sliding_window_non_causal=None))),
+        "window attention is causal",
+    ),
+    "full-attention-layers": (
+        dict(
+            config_kwargs=dict(
+                spec_config=_dspark(layer=dict(layer_types=["full_attention"] * 5))
+            )
+        ),
+        "one sliding window over all its layers",
+    ),
+    "attention-backend-trtllm": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(attention_backend="TRTLLM")))),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "confidence-scheduling": (
+        dict(
+            config_kwargs=dict(
+                spec_config=_dspark(changes=dict(enable_confidence_scheduling=True))
+            )
+        ),
+        "no DSpark confidence scheduling",
+    ),
+    "ancestral-draft-sampling": (
+        dict(
+            config_kwargs=dict(
+                spec_config=_dspark(changes=dict(use_ancestral_draft_sampling=True))
+            )
+        ),
+        "no use_ancestral_draft_sampling",
+    ),
+    "context-recompute-tail": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(context_recompute_tail=-1)))),
+        "context_recompute_tail -1",
+    ),
+    "draft-length-8": (
+        dict(config_kwargs=dict(spec_config=_dspark(8))),
+        "max_draft_len 8",
+    ),
+    "speculation-gate": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(acceptance_rate_threshold=0.3)))),
+        "speculation gate",
+    ),
+    # 16 KV heads do not split over 32 attention TP ranks.
+    "tep32-kv-heads": (
+        dict(
+            config_kwargs=dict(
+                mapping=dict(world_size=32, tp_size=32, moe_ep_size=8, moe_tp_size=4),
+                spec_config=_DSPARK,
+            )
+        ),
+        "16 KV heads over the 32 attention TP ranks",
+    ),
+    "query-heads-over-helix8": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_helix(8),
+                spec_config=_dspark(layer=dict(num_attention_heads=36, num_key_value_heads=6)),
+            ),
+        ),
+        "its 36 query heads over the 8 Helix ranks",
+    ),
+    "context-server-without-transceiver": (
+        dict(env=dict(TRTLLM_DISAGG_ROLE="context"), config_kwargs=dict(spec_config=_DSPARK)),
+        "without cache_transceiver_config",
+    ),
+    "watermark": (
+        dict(config_kwargs=dict(spec_config=_DSPARK), watermark_config={"key": 1}),
+        "DSpark verification does not support watermark_config",
+    ),
+    # A generation request arrives with a block this server did not draft.
+    "disagg-rejection-sampling": (
+        dict(
+            config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True))),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_DSPARK_REFUSED.values()), ids=list(_DSPARK_REFUSED))
+def test_k31_dspark_refusals_name_the_setting(monkeypatch, case):
+    changes, missed = case
+    config, args = _deployment(monkeypatch, changes)
+    with pytest.raises(ValueError, match=re.escape(missed)):
+        modeling_v2_resolve(config, _llm_args("require", **args))
+
+
+def test_k31_dspark_drafter_config_refusals():
+    """What the general target reads off the drafter's own config: an MLA-shaped drafter, a backbone
+    other than Qwen3, attention biases and a Markov head other than the vanilla one are refused."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dspark_config
+
+    raw = dspark_config.dspark_checkpoint_config(_DSPARK.speculative_model)
+    assert dspark_config.dspark_drafter_mismatch(raw) is None
+    assert dspark_config.dspark_sliding_window(raw) == 2048
+    backbone = raw["transformer_layer_config"]
+
+    def refusal(top=None, layer=None):
+        changed = dict(raw, **(top or {}))
+        changed["transformer_layer_config"] = dict(backbone, **(layer or {}))
+        return dspark_config.dspark_drafter_mismatch(changed)
+
+    assert "MLA-shaped" in refusal(layer=dict(kv_lora_rank=512, qk_rope_head_dim=64))
+    assert "Qwen3 backbone" in refusal(layer=dict(model_type="llama"))
+    assert "no bias" in refusal(layer=dict(attention_bias=True))
+    assert "vanilla Markov head" in refusal(top=dict(markov_head_type="rnn"))
+    assert "do not group" in refusal(layer=dict(num_key_value_heads=7))
+    # The window fields are read from the backbone, else from the top level.
+    flat = dict(backbone, **{k: v for k, v in raw.items() if k != "transformer_layer_config"})
+    flat.pop("speculators_model_type")
+    assert dspark_config.dspark_sliding_window(flat) == 2048
 
 
 @pytest.mark.parametrize("reject", [False, True])

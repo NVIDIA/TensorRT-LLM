@@ -16,7 +16,9 @@ engine's Helix support runs it), with the TRTLLM attention backend, an FP8 laten
 KV-cache scheme), FP8 index keys, a position-free DSA indexer (``dsa_config``
 ``index_rope_dim`` 0) on the GVR / CUDA radix Top-K (no ``use_cute_dsl_topk``), an FP32 KDA recurrent
 state, and DFlash2 speculative decoding (one-engine DFlash with the DFlash2 MLA drafter, its context
-in the drafter's own dtype) or none. The text config must have the layer layout the targets build:
+in the drafter's own dtype), DSpark speculative decoding (one-engine DSpark with a standalone GQA
+drafter that decodes with one causal sliding window, ``_dspark_mismatch``; a fixed block on every
+step, no confidence scheduling) or none. The text config must have the layer layout the targets build:
 every layer KDA or MLA, every MLA layer a DSA layer, attention-residual blocks, and the latent routed
 MoE with its SiTu betas, whose experts load as MXFP4 (not excluded from quantization). Everything
 else raises ``NoTarget`` with the reason, below in the order checked.
@@ -33,8 +35,8 @@ it also admits a static expert placement from the engine's EP load balancer conf
 permutation of the experts for every routed-MoE layer, as
 ``examples/wide_ep/ep_load_balancer/generate_eplb_config.py`` writes it; a placement other than the
 identity takes ``max_num_tokens`` up to 256). Every other admitted
-deployment, every sm_107 one and every one with BF16 latents runs the general target, which takes no
-static expert placement.
+deployment, every sm_107 one, every one with BF16 latents and every one with DSpark runs the general
+target, which takes no static expert placement.
 
 The ModelOpt NVFP4 export (routed experts NVFP4, shared experts and KDA projections MXFP8, the rest
 BF16; ``config.modelopt_nvfp4_mismatch``) runs on sm_103 and sm_107; the general target and the sm_103
@@ -54,7 +56,8 @@ sm_103 also as disaggregated servers (TP8 context servers without the vision tow
 generation servers, and Helix generation servers over CP 8, ``helix8``, without block reuse); the
 CUTEDSL MoE backend (``AUTO`` when the arguments leave it unset), an FP8 latent KV cache, FP8 index
 keys, an FP32 KDA state and DFlash2 speculative decoding, whose drafter history stays in the
-drafter's BF16. Everything else is refused as not validated.
+drafter's BF16. Everything else is refused as not validated, DSpark included: the NVFP4 targets
+draft with DFlash2.
 
 ``modeling_v2="off"`` has no built-in K3.1 implementation to fall back to.
 """
@@ -70,6 +73,12 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
+from .ops.spec.dspark_config import (
+    dspark_backbone_config,
+    dspark_checkpoint_config,
+    dspark_drafter_mismatch,
+    is_standalone_dspark,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -446,6 +455,72 @@ def _dflash2_settings_mismatch(spec_config) -> Optional[str]:
     return None
 
 
+def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
+    """Why ``spec_config`` is not DSpark as the general target runs it, or None: the first check that fails.
+
+    One-engine DSpark with a standalone drafter (Kimi K3.1 has no draft embedded in the target checkpoint), which
+    decodes its block with its own attention (``attention_backend`` VANILLA; ``AUTO`` stands for it) and keeps its
+    context in the worker's ring or the unified draft cache. The target verifies a fixed block on every step, so
+    the confidence head's verification scheduling is off; sampled drafts are drawn at every position at once from
+    the greedy-chained Markov logits, so ancestral draft sampling is off; and a prefix-cache hit keeps the
+    drafter's window with the reused blocks (the draft pages), so no prompt tail is recomputed. The drafter's
+    config, once it is a local file, must be the GQA drafter the target builds
+    (``ops/spec/dspark_config.dspark_drafter_mismatch``) with heads that split over the layout's attention ranks.
+    :func:`route` also refuses rejection sampling on a disaggregated server, whose generation requests arrive
+    with a block it did not draft.
+    """
+    if not is_standalone_dspark(spec_config):
+        return (
+            "Kimi K3.1 DSpark is one-engine DSpark with a standalone drafter checkpoint "
+            "(speculative_model); the Kimi K3.1 checkpoint embeds no DSpark draft"
+        )
+    backend = getattr(spec_config, "attention_backend", "AUTO")
+    if str(backend).upper() not in ("VANILLA", "AUTO"):
+        return (
+            f"speculative_config.attention_backend {backend!r}: the Kimi K3.1 DSpark drafter decodes its block "
+            "with its own attention (VANILLA); leave attention_backend unset or set it to VANILLA"
+        )
+    if getattr(spec_config, "enable_confidence_scheduling", False):
+        return (
+            "the Kimi K3.1 target verifies a fixed block on every step (the KDA replay width): no DSpark "
+            "confidence scheduling (enable_confidence_scheduling)"
+        )
+    if getattr(spec_config, "use_ancestral_draft_sampling", False):
+        return (
+            "the Kimi K3.1 DSpark worker draws a sampled block at every position at once: no "
+            "use_ancestral_draft_sampling"
+        )
+    tail = getattr(spec_config, "context_recompute_tail", 0)
+    if tail != 0:
+        return (
+            f"speculative_config.context_recompute_tail {tail!r}: the Kimi K3.1 DSpark drafter's window stays "
+            "with the reused KV blocks (the draft pages), and no prompt tail is recomputed; leave it at 0"
+        )
+    raw = dspark_checkpoint_config(getattr(spec_config, "speculative_model", None))
+    if raw is None:
+        # A hub drafter before download: its config is checked once it is a local file.
+        return None
+    if (mismatch := dspark_drafter_mismatch(raw)) is not None:
+        return mismatch
+    backbone = dspark_backbone_config(raw)
+    heads, kv_heads = backbone["num_attention_heads"], backbone["num_key_value_heads"]
+    if mapping.has_cp_helix():
+        ranks = mapping.tp_size * mapping.cp_size
+        if heads % ranks:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter shards its {heads} query heads over the {ranks} "
+                "Helix ranks (tp x cp), which must divide them"
+            )
+    elif not mapping.enable_attention_dp and (
+        heads % mapping.tp_size or kv_heads % mapping.tp_size
+    ):
+        return (
+            f"{_layout_facts(mapping)}: the DSpark drafter splits its {heads} query heads and {kv_heads} KV heads "
+            f"over the {mapping.tp_size} attention TP ranks, which must divide both"
+        )
+    return None
+
+
 def _draft_heads_mismatch(spec_config, mapping) -> Optional[str]:
     """Why the DFlash2 drafter's attention heads do not split over the Helix ranks, or None: no
     Helix, or a drafter config.json that is not a local file yet (a hub drafter before download)."""
@@ -499,7 +574,7 @@ def _draft_cache_mismatch(
     if server_role() == "context" and not disaggregated:
         return (
             "a disaggregated context server (TRTLLM_DISAGG_ROLE=context) without "
-            "cache_transceiver_config: its DFlash2 drafter only builds the prompt's context for the "
+            "cache_transceiver_config: its drafter only builds the prompt's context for the "
             "generation server, which the cache transceiver carries; set cache_transceiver_config"
         )
     helix = mapping.has_cp_helix() or getattr(mapping, "helix_repurposed_cp_size", 1) > 1
@@ -508,12 +583,12 @@ def _draft_cache_mismatch(
     kv = llm_args.kv_cache_config
     if getattr(kv, "enable_swa_scratch_reuse", False):
         return (
-            "kv_cache_config.enable_swa_scratch_reuse: the DFlash2 drafter's context lives in the "
+            "kv_cache_config.enable_swa_scratch_reuse: the drafter's context lives in the "
             "unified draft cache here, whose draft layers take no SWA scratch reuse; turn it off"
         )
     if getattr(kv, "pool_ratio", None) is not None:
         return (
-            "kv_cache_config.pool_ratio: the DFlash2 drafter's context lives in the unified draft "
+            "kv_cache_config.pool_ratio: the drafter's context lives in the unified draft "
             "cache here, and pool_ratio has no weight for its draft layers' group; drop pool_ratio"
         )
     return None
@@ -1084,6 +1159,11 @@ def _nvfp4_default_mismatch(
     spec_config = model_config.spec_config
     if spec_config is None:
         return f"no speculative decoding: {_NOT_VALIDATED_ON_DEFAULT}; {_NVFP4_DEFAULT_RECIPE}"
+    if spec_config.spec_dec_mode.is_dspark():
+        return (
+            f"DSpark speculative decoding: {_NOT_VALIDATED_ON_DEFAULT} (the MXFP4 checkpoint's general target "
+            f"runs it); {_NVFP4_DEFAULT_RECIPE}"
+        )
     if (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
         return mismatch
     if (draft_len := spec_config.max_draft_len) not in _NVFP4_DEFAULT_DRAFT_LENS:
@@ -1198,9 +1278,10 @@ def route(
     if (
         llm_args.watermark_config is not None
         and spec is not None
-        and spec.spec_dec_mode.is_dflash()
+        and (spec.spec_dec_mode.is_dflash() or spec.spec_dec_mode.is_dspark())
     ):
-        raise NoTarget("Kimi K3.1 DFlash2 verification does not support watermark_config")
+        method = "DSpark" if spec.spec_dec_mode.is_dspark() else "DFlash2"
+        raise NoTarget(f"Kimi K3.1 {method} verification does not support watermark_config")
 
     mxfp4 = mxfp4_experts(pretrained_config)
     nvfp4 = None
@@ -1291,8 +1372,10 @@ def route(
             "recurrent state in FP32 ('auto' or 'float32')"
         )
     spec_config = model_config.spec_config
+    # DSpark runs on the general target only: the perf targets draft with DFlash2.
+    dspark = spec_config is not None and spec_config.spec_dec_mode.is_dspark()
     if spec_config is not None:
-        if (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
+        if not dspark and (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
             raise NoTarget(mismatch)
         if (draft_len := spec_config.max_draft_len) > _MAX_DRAFT_LEN:
             raise NoTarget(
@@ -1301,21 +1384,21 @@ def route(
             )
         if getattr(spec_config, "draft_len_schedule", None) is not None:
             raise NoTarget(
-                "DFlash2 verifies a fixed block (the KDA replay width): no draft_len_schedule"
+                "the Kimi K3.1 targets verify a fixed block (the KDA replay width): no draft_len_schedule"
             )
         if (
             getattr(spec_config, "acceptance_rate_window_size", None) is not None
             or getattr(spec_config, "acceptance_rate_threshold", None) is not None
         ):
             raise NoTarget(
-                "DFlash2 runs without the speculation gate (acceptance_rate_window_size / "
+                "the Kimi K3.1 targets draft without the speculation gate (acceptance_rate_window_size / "
                 "acceptance_rate_threshold): a trip turns drafting off mid-flight, which moves "
                 "helix requests to a one-token-per-step position formula (wrong positions and "
                 "KV slots, no error) and changes the KDA replay width"
             )
         if model_config.mapping.enable_attention_dp and llm_args.enable_lm_head_tp_in_adp:
             raise NoTarget(
-                "the DFlash2 candidate selector reads full-vocabulary draft logits: no "
+                "the drafter's block logits are read over the full vocabulary: no "
                 "enable_lm_head_tp_in_adp with speculative decoding"
             )
     if (mismatch := _mapping_mismatch(model_config.mapping)) is not None:
@@ -1323,10 +1406,21 @@ def route(
     if (mismatch := _kda_heads_mismatch(text, model_config.mapping)) is not None:
         raise NoTarget(mismatch)
     if spec_config is not None:
-        if (mismatch := _draft_heads_mismatch(spec_config, model_config.mapping)) is not None:
+        heads_mismatch = _dspark_mismatch if dspark else _draft_heads_mismatch
+        if (mismatch := heads_mismatch(spec_config, model_config.mapping)) is not None:
             raise NoTarget(mismatch)
         if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
             raise NoTarget(mismatch)
+        if (
+            dspark
+            and getattr(spec_config, "use_rejection_sampling", False)
+            and (_disaggregated(llm_args) or server_role() == "context")
+        ):
+            raise NoTarget(
+                "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server: a generation "
+                "request arrives with a block this server did not draft, and the worker holds no proposals to "
+                "verify it against; turn use_rejection_sampling off (sampled requests verify by exact match)"
+            )
     if model_config.mapping.has_cp_helix():
         kv = llm_args.kv_cache_config
         if "enable_block_reuse" in kv.model_fields_set and kv.enable_block_reuse:
@@ -1337,6 +1431,7 @@ def route(
         compute_capability == _PERF_COMPUTE_CAPABILITY
         and _layout(model_config.mapping) in _SM103_DEP_LAYOUTS
         and not bf16_latents
+        and not dspark
     )
     if (mismatch := _engine_mismatch(llm_args, dep_perf_layout)) is not None:
         raise NoTarget(mismatch)
@@ -1349,7 +1444,7 @@ def route(
     # `from .<target>.modeling import <Class>` lines.
     # fmt: off
     # isort: off
-    if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents:
+    if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents and not dspark:
         layout = _layout(model_config.mapping)
         if layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_mxfp4__sm_103__tep.modeling import ModelingV2KimiK31ProMxfp4Sm103Tep
