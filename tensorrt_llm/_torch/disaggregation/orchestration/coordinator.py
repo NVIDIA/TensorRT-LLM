@@ -1348,6 +1348,14 @@ class DisaggTransferCoordinator:
             self._context_cancellation_drains.add(request.py_request_id)
         return True
 
+    def detach_context_response(self, request: LlmRequest) -> None:
+        """Keep transfer ownership separate from an executor-owned response."""
+        self._context_cancellation_drains.add(request.py_request_id)
+        rid = get_unique_rid(request)
+        if rid is not None:
+            self._pending_ctx_transfer_failures.discard(rid)
+        self._pending_ctx_transfer_failures.discard(request.py_request_id)
+
     def inflight_cancel_active(self) -> bool:
         """Whether timed-out transfers are cancelled in flight."""
         if not is_disagg_inflight_cancel_enabled():
@@ -1869,6 +1877,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def request_logical_context_cancellation(self, request: LlmRequest) -> bool:
         """Reject logical context cancellation without a transceiver."""
         return False
+
+    def detach_context_response(self, request: LlmRequest) -> None:
+        return None
 
     def inflight_cancel_active(self) -> bool:
         return False

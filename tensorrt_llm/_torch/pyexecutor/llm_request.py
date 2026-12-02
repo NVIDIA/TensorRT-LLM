@@ -2030,8 +2030,6 @@ def executor_request_to_llm_request(
     # NB: Because this is called from PyExecutor._fetch_and_activate_new_requests, which does
     #     not provide per-request error handling, validation errors are deferred until
     #     raise_if_validation_failed() is called.
-    has_input_embedding_bias = (inputs.sparse_embedding_bias is not None
-                                or executor_request.embedding_bias is not None)
     embedding_bias = inputs.sparse_embedding_bias
     validation_error = None
     try:
@@ -2132,7 +2130,6 @@ def executor_request_to_llm_request(
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints
     llm_request.py_prompt_token_bound = prompt_token_bound
-    llm_request._has_input_embedding_bias = has_input_embedding_bias
     if child_req_ids:
         for child_id in child_req_ids:
             llm_request.create_child_request(child_id)

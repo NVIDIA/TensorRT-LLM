@@ -235,18 +235,6 @@ class Sampler(ABC, Generic[GenericSampleState]):
     def release_request(self, request: LlmRequest) -> None:
         """Release sampler-owned state before the request's slot is returned."""
 
-    def pause_embedding_bias(self, request: LlmRequest) -> None:
-        """Retain admitted embedding-bias ownership across a pause/recompute release."""
-
-    def prepare_embedding_bias(
-        self,
-        request: LlmRequest,
-        *,
-        vocab_size: int | None = None,
-        logit_dtype: torch.dtype | None = None,
-    ) -> None:
-        """Pre-stage a biased request's sampler resources before batched sampling."""
-
     def get_cache_indirection(self) -> torch.Tensor | None:
         return None
 
@@ -344,8 +332,8 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
     the ring hand-off, and a receiving rank would otherwise pair the compact buffer
     with an outer flag left at its default."""
     invalid_embedding_bias_requests: list[tuple[int, str]] | None = None
-    """Per-request cold-admission bias rejections discovered on the sampling stage;
-    stored here so pipeline-parallel hand-off delivers them to every stage."""
+    """Per-request embedding-bias validation or payload-allocation failures isolated on the
+    sampling stage; stored here so pipeline-parallel hand-off retires them on every stage."""
 
     def finish_reasons_list(self) -> FinishReasonsList:
         """`(num_seq_slots, num_steps)`"""
@@ -376,8 +364,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     # Text-watermark state; set by __init__ when the engine configures a watermark.
     _watermark: WatermarkHandler | None = None
     _embedding_bias_cache: EmbeddingBiasCache | None = None
-    _observed_logit_dtype: torch.dtype | None = None
-    _observed_vocab_size: int | None = None
     _last_invalid_embedding_bias_requests: list[tuple[int, str]] | None = None
 
     @override
@@ -1299,53 +1285,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         return self.max_num_sequences * self.max_beam_width * self.max_tokens
 
     @override
-    def prepare_embedding_bias(
-        self,
-        request: LlmRequest,
-        *,
-        vocab_size: int | None = None,
-        logit_dtype: torch.dtype | None = None,
-    ) -> None:
-        if not getattr(request, "py_embedding_bias", None) or not torch.cuda.is_available():
-            return
-        resolved_vocab = self._observed_vocab_size or vocab_size
-        # Only bind cache._logit_dtype to an actually observed runtime logits dtype
-        # (never an unobserved static guess such as lm_head.weight.dtype when a custom
-        # logits processor widens to float32); forward any static hint only for cold
-        # pre-staging precision and overflow validation.
-        resolved_dtype = self._observed_logit_dtype
-        if self._embedding_bias_cache is None:
-            self._embedding_bias_cache = EmbeddingBiasCache(
-                logit_dtype=resolved_dtype,
-                vocab_size=resolved_vocab,
-                max_seq_slots=self.max_num_sequences,
-                max_meta_rows=self._max_embedding_bias_rows(),
-                device=torch.device("cuda"),
-            )
-        else:
-            if self._embedding_bias_cache._vocab_size is None and resolved_vocab is not None:
-                self._embedding_bias_cache._vocab_size = resolved_vocab
-            if self._embedding_bias_cache._logit_dtype is None and resolved_dtype is not None:
-                self._embedding_bias_cache._logit_dtype = resolved_dtype
-        self._embedding_bias_cache.prepare_request(
-            request, logit_dtype=resolved_dtype or logit_dtype
-        )
-
-    @override
-    def pause_embedding_bias(self, request: LlmRequest) -> None:
-        if self._embedding_bias_cache is not None:
-            self._embedding_bias_cache.pause_request(
-                request.py_request_id,
-                seq_slot=request.py_seq_slot,
-            )
-
-    @override
     def release_request(self, request: LlmRequest) -> None:
         self._finish_reasons_handler.release_request(request)
-        if self._embedding_bias_cache is not None:
-            self._embedding_bias_cache.release_request(
-                request.py_request_id,
-                seq_slot=request.py_seq_slot,
+        if self._embedding_bias_cache is not None and request.py_seq_slot is not None:
+            self._embedding_bias_cache.release_slot(
+                request.py_seq_slot,
+                request_id=request.py_request_id,
             )
         # The staged batch is reused only by the same requests on a later step, which a released
         # request never joins again; dropping it keeps it from holding the request (and the
@@ -1468,10 +1413,25 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     self._pending_steps[slot] -= 1
 
         assert state.host is not None
+        invalid_biases = state.host.invalid_embedding_bias_requests
+        rejected_bias_ids: set[int] | None = None
+        if invalid_biases:
+            rejected_by_id = dict(invalid_biases)
+            rejected_bias_ids = set(rejected_by_id)
+            for req in state.requests:
+                err_msg = rejected_by_id.get(req.py_request_id)
+                if (
+                    err_msg is not None
+                    and getattr(req, "_embedding_bias_rejected_error", None) is None
+                ):
+                    req._embedding_bias_rejected_error = err_msg
+
         # Reuse sample_async's qualification instead of rechecking every
         # request after the asynchronous sample completes.
         if state.host.single_step_greedy:
-            self._update_requests_single_beam_single_step(state)
+            self._update_requests_single_beam_single_step(
+                state, rejected_bias_ids=rejected_bias_ids
+            )
             return
 
         new_tokens = state.host.new_tokens
@@ -1527,7 +1487,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             fastpath_ok = True
             new_tokens_step0 = new_tokens_list[0]
             for req in state.requests:
-                if req.state == LlmRequestState.GENERATION_COMPLETE:
+                if req.state == LlmRequestState.GENERATION_COMPLETE or (
+                    rejected_bias_ids is not None and req.py_request_id in rejected_bias_ids
+                ):
                     continue
                 if get_draft_token_length(req) != 0 or req.py_stop_words_list:
                     fastpath_ok = False
@@ -1556,7 +1518,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 return
 
         for req_idx, req in enumerate(state.requests):
-            if req.state == LlmRequestState.GENERATION_COMPLETE:
+            if req.state == LlmRequestState.GENERATION_COMPLETE or (
+                rejected_bias_ids is not None and req.py_request_id in rejected_bias_ids
+            ):
                 self._top_p_decay.retire_slot(req)
                 continue
 
@@ -1693,14 +1657,21 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         self._penalty_handler.update_token_counts(finalized_token_updates)
 
     @nvtx_range("_update_requests_single_beam_single_step")
-    def _update_requests_single_beam_single_step(self, state: SampleStateTorch) -> None:
+    def _update_requests_single_beam_single_step(
+        self,
+        state: SampleStateTorch,
+        *,
+        rejected_bias_ids: set[int] | None = None,
+    ) -> None:
         """Update the common greedy, single-token case without draft machinery."""
         assert state.host is not None
-        requests = [
-            request
-            for request in state.requests
-            if request.state != LlmRequestState.GENERATION_COMPLETE
-        ]
+
+        def _is_active(request: LlmRequest) -> bool:
+            return request.state != LlmRequestState.GENERATION_COMPLETE and (
+                rejected_bias_ids is None or request.py_request_id not in rejected_bias_ids
+            )
+
+        requests = [request for request in state.requests if _is_active(request)]
         if not requests:
             return
 
@@ -1711,7 +1682,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             new_tokens = [
                 new_token
                 for request, new_token in zip(state.requests, all_new_tokens)
-                if request.state != LlmRequestState.GENERATION_COMPLETE
+                if _is_active(request)
             ]
         add_new_tokens_to_requests(requests, new_tokens, DEFAULT_BEAM_IDX)
 
@@ -2721,14 +2692,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
-        # Record observed runtime logits shape/dtype (zero GPU allocation) so cold
-        # admission validates against the effective logits representation even before
-        # any biased request arrives.
-        self._observed_logit_dtype = logits_cuda.dtype
-        self._observed_vocab_size = logits_cuda.size(-1)
-        self._last_invalid_embedding_bias_requests = None
-
         # Handle embedding bias
+        self._last_invalid_embedding_bias_requests = None
         if any(req.py_embedding_bias for req in sampling_requests):
             if self._embedding_bias_cache is None:
                 self._embedding_bias_cache = EmbeddingBiasCache(
