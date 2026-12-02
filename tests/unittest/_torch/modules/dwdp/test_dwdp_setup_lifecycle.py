@@ -299,9 +299,10 @@ def test_a_page_pool_allocation_failure_releases_every_handle_once(
         assert error.__cause__ is injected
     else:
         assert error is injected
-    # Already released inside __init__ before GC; dropping the traceback must not release again.
+    # Already released inside __init__ before GC; dropping the tracebacks must not release again.
     assert created == [1000, 1001, 1002, 1003, 1004]
     assert sorted(released) == created
+    injected.__traceback__ = None
     del error
     gc.collect()
     assert sorted(released) == created
