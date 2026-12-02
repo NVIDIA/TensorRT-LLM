@@ -127,6 +127,7 @@ _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
 _PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY = 3
 _PEER_DISCONNECT_BACKOFF_INITIAL_S = 1.0
 _PEER_DISCONNECT_BACKOFF_MAX_S = 60.0
+_PEER_DISCONNECT_PROBE_HOLD_MULTIPLIER = 9.0
 _NIXL_REMOTE_DISCONNECT_STATUS = "NIXL_ERR_REMOTE_DISCONNECT"
 _RANK_INFO_AUTH_CONTEXT = b"trtllm-rank-info-request-v1\0"
 _RANK_INFO_NONCE_BYTES = 32
@@ -908,7 +909,13 @@ class Sender(SenderBase):
         # Peer name -> descriptor whose failed loads already rebuilt the agent once.
         self._peer_rebuild_descriptors: dict[str, bytes] = {}
         self._peer_disconnect_failures: dict[str, int] = {}
+        self._peer_disconnect_heard_seq: dict[str, int] = {}
+        self._peer_heard_seq: dict[str, int] = {}
+        self._peer_instance_names: dict[str, str] = {}
         self._peer_probing: set[str] = set()
+        self._instance_probing: set[str] = set()
+        self._instance_disconnect_failures: dict[str, int] = {}
+        self._instance_probe_hold_until: dict[str, float] = {}
         self._peer_transfer_counts: dict[str, int] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
@@ -1373,7 +1380,15 @@ class Sender(SenderBase):
         if pending is None or self._agent_failed or self._shutdown_requested:
             return
         descriptor, retry_at = pending
-        if self._peer_transfer_counts.get(name) or time.monotonic() < retry_at:
+        now = time.monotonic()
+        disconnects = getattr(self, "_peer_disconnect_failures", {})
+        if disconnects.get(name, 0) > 0:
+            instance = self._peer_instance_key(name)
+            if instance in getattr(self, "_instance_probing", ()):
+                return
+            if now < getattr(self, "_instance_probe_hold_until", {}).get(instance, 0.0):
+                return
+        if self._peer_transfer_counts.get(name) or now < retry_at:
             return
         try:
             if name in self._loaded_remote_agents:
@@ -1381,6 +1396,13 @@ class Sender(SenderBase):
                 self._loaded_remote_agents.discard(name)
             self._agent.load_remote_agent(name, descriptor)
         except RuntimeError as error:
+            if disconnects.get(name, 0) > 0 and not self._peer_heard_since_last_failure_locked(
+                name
+            ):
+                logger.warning(f"Reloading NIXL peer {name} after a disconnect failed: {error}")
+                getattr(self, "_peer_load_failures", {}).pop(name, None)
+                self._defer_disconnected_peer_locked(name, descriptor)
+                return
             self._deferred_remote_agents[name] = (descriptor, time.monotonic() + 1.0)
             failures = self.__dict__.setdefault("_peer_load_failures", {})
             failures[name] = failures.get(name, 0) + 1
@@ -1433,19 +1455,80 @@ class Sender(SenderBase):
     def _is_remote_disconnect_detail(detail: Optional[str]) -> bool:
         return detail is not None and _NIXL_REMOTE_DISCONNECT_STATUS in detail
 
+    def _note_peer_heard(self, name: str) -> None:
+        heard = self.__dict__.setdefault("_peer_heard_seq", {})
+        heard[name] = heard.get(name, 0) + 1
+
+    def _peer_heard_since_last_failure_locked(self, name: str) -> bool:
+        heard_seq = getattr(self, "_peer_heard_seq", {}).get(name, 0)
+        last_failure_seq = getattr(self, "_peer_disconnect_heard_seq", {}).get(name, 0)
+        return heard_seq > last_failure_seq
+
+    def _peer_instance_key(self, name: str) -> str:
+        return getattr(self, "_peer_instance_names", {}).get(name, name)
+
     def _clear_peer_disconnect_failures_locked(
-        self, names: set[str], succeeded_generation: int
+        self,
+        names: set[str],
+        succeeded_generation: int,
+        *,
+        probed_names: Optional[set[str] | frozenset[str]] = None,
     ) -> None:
         if succeeded_generation != self._agent_generation or self._agent_failed:
             return
         failures = getattr(self, "_peer_disconnect_failures", None)
-        if failures is None:
-            return
+        heard_seq = getattr(self, "_peer_disconnect_heard_seq", None)
+        instance_failures = getattr(self, "_instance_disconnect_failures", None)
+        instance_holds = getattr(self, "_instance_probe_hold_until", None)
         for name in names:
-            if name not in self._deferred_remote_agents:
+            if name in self._deferred_remote_agents:
+                continue
+            if failures is not None:
                 failures.pop(name, None)
+            if heard_seq is not None:
+                heard_seq.pop(name, None)
+            if probed_names is not None and name in probed_names:
+                instance = self._peer_instance_key(name)
+                if instance_failures is not None:
+                    instance_failures.pop(instance, None)
+                if instance_holds is not None:
+                    instance_holds.pop(instance, None)
 
-    def _handle_peer_disconnect_locked(self, name: str, failed_generation: int) -> None:
+    def _defer_disconnected_peer_locked(
+        self, name: str, descriptor: bytes, *, wait_s: float = 0.0
+    ) -> None:
+        now = time.monotonic()
+        failures = self.__dict__.setdefault("_peer_disconnect_failures", {})
+        attempt = failures.get(name, 0) + 1
+        failures[name] = attempt
+        heard_seq = getattr(self, "_peer_heard_seq", {}).get(name, 0)
+        self.__dict__.setdefault("_peer_disconnect_heard_seq", {})[name] = heard_seq
+        backoff_s = min(
+            _PEER_DISCONNECT_BACKOFF_INITIAL_S * (1 << min(attempt - 1, 16)),
+            _PEER_DISCONNECT_BACKOFF_MAX_S,
+        )
+        instance = self._peer_instance_key(name)
+        instance_failures = self.__dict__.setdefault("_instance_disconnect_failures", {})
+        instance_attempt = instance_failures.get(instance, 0) + 1
+        instance_failures[instance] = instance_attempt
+        hold_s = (
+            _PEER_DISCONNECT_PROBE_HOLD_MULTIPLIER * wait_s
+            if instance_attempt >= 2 and wait_s > 0.0
+            else 0.0
+        )
+        if hold_s > 0.0:
+            holds = self.__dict__.setdefault("_instance_probe_hold_until", {})
+            holds[instance] = max(holds.get(instance, 0.0), now + hold_s)
+        if attempt == 1:
+            logger.warning(
+                f"NIXL peer {name} disconnected; scheduling peer metadata refresh in "
+                f"{max(backoff_s, hold_s):.1f}s"
+            )
+        self._deferred_remote_agents[name] = (descriptor, now + backoff_s)
+
+    def _handle_peer_disconnect_locked(
+        self, name: str, failed_generation: int, *, wait_s: float = 0.0
+    ) -> None:
         if (
             failed_generation != self._agent_generation
             or self._agent_failed
@@ -1456,18 +1539,7 @@ class Sender(SenderBase):
         descriptor = self._remote_agent_descriptors.get(name)
         if descriptor is None:
             return
-        failures = self.__dict__.setdefault("_peer_disconnect_failures", {})
-        attempt = failures.get(name, 0) + 1
-        failures[name] = attempt
-        backoff_s = min(
-            _PEER_DISCONNECT_BACKOFF_INITIAL_S * (1 << min(attempt - 1, 16)),
-            _PEER_DISCONNECT_BACKOFF_MAX_S,
-        )
-        if attempt == 1:
-            logger.warning(
-                f"NIXL peer {name} disconnected; scheduling peer metadata refresh in {backoff_s:.1f}s"
-            )
-        self._deferred_remote_agents[name] = (descriptor, time.monotonic() + backoff_s)
+        self._defer_disconnected_peer_locked(name, descriptor, wait_s=wait_s)
 
     @contextmanager
     def _peer_transfers(
@@ -1475,18 +1547,27 @@ class Sender(SenderBase):
         requests: tuple[TransferRequest, ...],
         *,
         on_release: Optional[Callable[[], None]] = None,
-    ) -> Iterator[None]:
+    ) -> Iterator[frozenset[str]]:
         """Track per-peer active transfers; ``on_release`` runs under ``_loaded_remote_agents_lock``
         after counts and probe leases are released and before drained peers reload."""
         names = {request.remote_name for request in requests}
         probed: set[str] = set()
+        probed_instances: set[str] = set()
         with self._loaded_remote_agents_lock:
             probing = self.__dict__.setdefault("_peer_probing", set())
+            instance_probing = self.__dict__.setdefault("_instance_probing", set())
             disconnect_failures = getattr(self, "_peer_disconnect_failures", {})
+            instance_holds = getattr(self, "_instance_probe_hold_until", {})
+            now = time.monotonic()
             for name in names:
-                if name in probing:
+                instance = self._peer_instance_key(name)
+                if name in probing or instance in instance_probing:
                     raise _TransferNotSubmittedError(
                         f"NIXL peer {name} is probing after disconnect"
+                    )
+                if disconnect_failures.get(name, 0) > 0 and now < instance_holds.get(instance, 0.0):
+                    raise _TransferNotSubmittedError(
+                        f"NIXL peer {name} is awaiting disconnect probe backoff"
                     )
                 self._load_deferred_peer_locked(name)
                 if name in self._deferred_remote_agents:
@@ -1495,17 +1576,21 @@ class Sender(SenderBase):
                     )
             for name in names:
                 if disconnect_failures.get(name, 0) > 0:
-                    if self._peer_transfer_counts.get(name, 0) > 0:
+                    instance = self._peer_instance_key(name)
+                    if self._peer_transfer_counts.get(name, 0) > 0 or instance in probed_instances:
                         raise _TransferNotSubmittedError(
                             f"NIXL peer {name} is probing after disconnect"
                         )
                     probed.add(name)
+                    probed_instances.add(instance)
             for name in probed:
                 probing.add(name)
+            for instance in probed_instances:
+                instance_probing.add(instance)
             for name in names:
                 self._peer_transfer_counts[name] = self._peer_transfer_counts.get(name, 0) + 1
         try:
-            yield
+            yield frozenset(probed)
         finally:
             with self._loaded_remote_agents_lock:
                 drained: list[str] = []
@@ -1517,6 +1602,9 @@ class Sender(SenderBase):
                 probing = getattr(self, "_peer_probing", None)
                 if probing is not None:
                     probing.difference_update(probed)
+                instance_probing = getattr(self, "_instance_probing", None)
+                if instance_probing is not None:
+                    instance_probing.difference_update(probed_instances)
                 if on_release is not None:
                     on_release()
                 for name in drained:
@@ -1535,8 +1623,10 @@ class Sender(SenderBase):
         assert recover is not None
         retirement_event = None
         disconnected_peer: Optional[str] = None
+        disconnected_wait_s = 0.0
         succeeded_peers: set[str] = set()
         peer_state_generation: Optional[int] = None
+        probed_peers: set[str] = set()
 
         def finalize_peer_state() -> None:
             if peer_state_generation is None:
@@ -1547,14 +1637,19 @@ class Sender(SenderBase):
                 else succeeded_peers
             )
             if cleared:
-                self._clear_peer_disconnect_failures_locked(cleared, peer_state_generation)
+                self._clear_peer_disconnect_failures_locked(
+                    cleared, peer_state_generation, probed_names=probed_peers
+                )
             if disconnected_peer is not None:
-                self._handle_peer_disconnect_locked(disconnected_peer, peer_state_generation)
+                self._handle_peer_disconnect_locked(
+                    disconnected_peer, peer_state_generation, wait_s=disconnected_wait_s
+                )
 
         with (
-            self._peer_transfers(requests, on_release=finalize_peer_state),
+            self._peer_transfers(requests, on_release=finalize_peer_state) as active_probes,
             self._agent_operation_gate.transfer(),
         ):
+            probed_peers.update(active_probes)
             generation = self._agent_generation
             if agent_generation is not None and agent_generation != generation:
                 return False, "transfer belongs to a retired NIXL agent generation"
@@ -1605,6 +1700,8 @@ class Sender(SenderBase):
                                 break
                         status = None
                         retired = True
+                        wait_s = 0.0
+                        submit_started_at = time.monotonic()
                         try:
                             status = self._agent.submit_transfer_requests(member)
                             if index == 0 and on_submitted is not None:
@@ -1614,9 +1711,11 @@ class Sender(SenderBase):
                                 timeout_ms=max(1, int(self._retirement_timeout_s * 1000)),
                                 stop_requested=lambda: self._agent_failed,
                             )
+                            wait_s = max(0.0, time.monotonic() - submit_started_at)
                             if not completed:
                                 detail = status.last_status_str()
                         except RuntimeError as error:
+                            wait_s = max(0.0, time.monotonic() - submit_started_at)
                             completed, detail = False, str(error)
                         finally:
                             if status is not None:
@@ -1637,6 +1736,7 @@ class Sender(SenderBase):
                         if not completed:
                             if retired and self._is_remote_disconnect_detail(detail):
                                 disconnected_peer = member.remote_name
+                                disconnected_wait_s = wait_s
                                 peer_state_generation = generation
                             break
                         succeeded_peers.add(member.remote_name)
@@ -2825,6 +2925,7 @@ class Sender(SenderBase):
         CUASSERT(cudart.cudaSetDevice(self._device_id))
         ri: RankInfo = RankInfo.from_bytes(message[1])
         agent_name = ri.instance_name + str(ri.instance_rank)
+        self._note_peer_heard(agent_name)
         logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
         # NIXL serializes descriptor load against submit internally. This lock
         # closes the load-vs-shutdown window. Native direct senders also use
@@ -2833,6 +2934,7 @@ class Sender(SenderBase):
             if self._shutdown_requested:
                 return
             self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+            self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
             refresh_enabled = (
                 getattr(self, "_peer_refresh_enabled", False)
                 or getattr(self, "_recover_agent", None) is not None
@@ -2864,7 +2966,20 @@ class Sender(SenderBase):
                         self._deferred_remote_agents[agent_name] = (descriptor, 0.0)
                         # Earlier failures describe a descriptor the peer replaced.
                         getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
-                        getattr(self, "_peer_disconnect_failures", {}).pop(agent_name, None)
+                        disconnects = getattr(self, "_peer_disconnect_failures", None)
+                        if disconnects is not None:
+                            disconnects.pop(agent_name, None)
+                        getattr(self, "_peer_disconnect_heard_seq", {}).pop(agent_name, None)
+                        if not any(
+                            self._peer_instance_key(peer) == ri.instance_name
+                            for peer in (disconnects or ())
+                        ):
+                            getattr(self, "_instance_disconnect_failures", {}).pop(
+                                ri.instance_name, None
+                            )
+                            getattr(self, "_instance_probe_hold_until", {}).pop(
+                                ri.instance_name, None
+                            )
                     self._load_deferred_peer_locked(agent_name)
         logger.debug(
             f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
@@ -3016,6 +3131,7 @@ class Sender(SenderBase):
         if len(message) != 3:
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
+        self._note_peer_heard(info.instance_name + str(info.instance_rank))
         # _sessions_lock prevents a race between session lookup and req_info save.
         # session.lock atomically saves peer info and snapshots tasks against send().
         received_timestamp = None
@@ -6675,7 +6791,19 @@ class TransferWorker:
                                 _retry_at,
                             ) in sender._deferred_remote_agents.items()
                         }
+                        now = time.monotonic()
+                        disconnect_failures = getattr(sender, "_peer_disconnect_failures", {})
+                        instance_holds = getattr(sender, "_instance_probe_hold_until", {})
                         for name, descriptor in descriptors.items():
+                            pending = sender._deferred_remote_agents.get(name)
+                            if pending is not None and disconnect_failures.get(name, 0) > 0:
+                                effective_retry_at = max(
+                                    pending[1],
+                                    instance_holds.get(sender._peer_instance_key(name), 0.0),
+                                )
+                                if now < effective_retry_at:
+                                    sender._loaded_remote_agents.discard(name)
+                                    continue
                             try:
                                 agent.load_remote_agent(name, descriptor)
                             except RuntimeError as error:
@@ -6703,7 +6831,6 @@ class TransferWorker:
                 receiver._sender_ep_instance_map.clear()
                 sender._agent_generation += 1
                 sender._agent_failed = False
-                getattr(sender, "_peer_disconnect_failures", {}).clear()
                 logger.warning(
                     f"Recovered NIXL agent {agent.name}, generation={sender._agent_generation}"
                 )
