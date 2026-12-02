@@ -14,6 +14,10 @@ models. For example, the DeepSeek R1 ModelCore loads its own weights and calls i
 MLA projections, normalization, RoPE and attention operations directly in its
 forward pass, so it can be optimized without affecting any other model.
 
+The [code rules](CODE_RULES.md) say what Modeling V2 code has to satisfy when it
+merges. They apply when a pull request is cleaned up for merging, not while the
+code is being written and its performance explored.
+
 ## Using it
 
 The `modeling_v2` LLM API option selects the implementation:

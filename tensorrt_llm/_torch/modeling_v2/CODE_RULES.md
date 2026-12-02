@@ -1,0 +1,501 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Modeling V2 code rules
+
+These rules say what Modeling V2 code looks like when it merges into `main`.
+They are for the people and agents who prepare or review a Modeling V2 pull
+request. The [README](README.md) explains how Modeling V2 works and how to add a
+family or a ModelCore. This file only says what merged code has to satisfy.
+
+Modeling V2 holds model implementations written for specific deployments. Its
+goals are performance, flexibility and isolation between models. The rules follow
+the layers of the code: five code layers and two kinds of tests.
+
+## When the rules apply
+
+- While you write code and explore performance, nothing here restricts you. You
+  can copy code and add switches.
+- The rules have to hold when a pull request is cleaned up for merging.
+- The rules describe merged code, not how to produce it. How to write the code,
+  how to clean it up and which tests to run afterwards are decided by the author
+  of the pull request and the model owner.
+- The rules apply to newly merged code. Code that was on `main` before these
+  rules existed may not follow them and carries no exception comments. When that
+  code is brought in line is outside this document.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Deployment | One launch of `trtllm-serve`: one checkpoint, one GPU architecture, one parallel layout and one set of options fixed at load. In a test, one model load is one deployment. |
+| GPU architecture | Written `sm_103` or `sm_107` in directory names and code, for CUDA compute capability 10.3 and 10.7. `sm_10x` means the code serves several 10.x architectures; it declares which ones. |
+| Parallel layout | How the model is split over GPUs. `tp`: attention and MoE are both split by tensor parallelism. `tep`: attention by tensor parallelism, MoE by expert. `dep`: attention by data parallelism, MoE by expert. The number is the GPU count, as in `tp4`, `tep8`, `dep16`. |
+| Family | The directory `models/<family>/`. It usually matches one model architecture, which is `architectures[0]` in the checkpoint's `config.json`. |
+| ModelCore | The directory `models/<family>/<model_core>/`: one complete model implementation. A ModelCore can serve several deployments: `sm_10x` in its name means several GPU architectures, and `default` means every parallel layout that routing hands it. |
+| Step | One call of the model's forward by the engine. A step that processes the prompt is prefill. A step that generates tokens is decode. |
+| Row | One token computed in a step. Prompt tokens are context rows. Generated tokens are generation rows. Tokens that speculative decoding predicted and has not verified yet are draft rows. |
+| Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
+| Module | In this document, a method of a Target or a function of a ModelCore that groups the op calls of one block of the model, such as attention or MoE. It is not an `nn.Module` and not an op. |
+| Op | A class that wraps one kernel call: a subclass of `OpWrapper`. The README calls it an operation. |
+| Kernel | GPU code written for the purpose: CuTe DSL or Triton code in `kernels/`, C++/CUDA code in `csrc/`, and the shared TensorRT-LLM kernels reached through `torch.ops.trtllm.*`. |
+| `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
+| Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
+| Acceptance length | With speculative decoding on, the average number of tokens accepted per step. |
+| Model owner | The person responsible for the family or the ModelCore. |
+| pre-merge, post-merge, QA | The three CI stages: before merging, after merging, and before a release. |
+
+## Rules, suggestions and exceptions
+
+Every layer below is written the same way:
+
+- **Purpose**: why the layer exists and what it has to guarantee.
+- **Rules**: what merged code must satisfy.
+- **Suggestions**: recommended, not required. How code is organized, which file
+  it is in and what it is called mostly belong here, and are decided by the
+  author and the model owner. Code that does not follow a suggestion needs no
+  comment and no explanation.
+- **Allowed exceptions**: cases where code may break a rule.
+
+Exceptions apply to rules only. A piece of code that breaks a rule is allowed
+when both of these hold, and it needs no approval:
+
+1. It serves the purpose of its layer.
+2. An explicit comment at that place says that this is an exception, which
+   purpose it serves and why the rule does not fit there.
+
+The comment starts with a fixed prefix, so that one search finds every exception:
+
+```python
+# MV2-EXCEPTION(<layer>): <which purpose it serves; why the rule does not fit here>
+```
+
+`<layer>` is one of `routing`, `modelcore`, `target`, `op`, `kernel`,
+`unit-test` and `accuracy-test`. A comment without a reason is not an exception.
+The cases listed under "Allowed exceptions" are the ones seen so far, not a
+closed list, and they need the comment too.
+
+Exceptions are recorded in one of two places:
+
+| Where the exception is | How it is recorded |
+|---|---|
+| In model code | An `MV2-EXCEPTION` comment next to the code. |
+| Where an automated check would fail | An entry with its reason in a table in the test file that makes the check. The test fails when an entry is no longer needed. Two such tables exist, both in `tests/unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py`: `_WAIVED_ACCURACY_TARGETS` for ModelCores without accuracy tests, and `_NO_CI_STAGE` for unit tests that no CI stage can run. |
+
+Some things are never allowed, with or without a comment:
+
+- The cases each layer lists as "Not an exception".
+- A regression in accuracy or acceptance length, that is, a failing accuracy
+  test: a result below the registered reference, or an acceptance length below
+  the registered threshold.
+- Importing code from a sibling ModelCore or from another family. CI selects
+  tests by directory, and the existing checks fail on such an import.
+
+## The layers
+
+A deployment uses the five code layers below, from loading the model to
+computing each step. Unit tests mainly check ops. Accuracy tests check a whole
+deployment. The last column gives only the main rule of each layer. The sections
+after the table give all of them.
+
+| Layer | Code | What it does | Main rule |
+|---|---|---|---|
+| Routing | `_router_index.py`, `models/<family>/routing.py` | Runs once when the model is loaded. Picks the ModelCore that serves the deployment, or says why none does. | A deployment that a ModelCore does not support is declined at routing. |
+| ModelCore | `<model_core>/modeling.py`, `weights.py` | One complete model implementation: says which deployments it serves, loads and shards the weights, prepares the state each step uses, connects to the runtime, and picks a Target on each step. | Which kernel runs, which path each row count takes and what each switch is set to are fixed once at load. |
+| Target | `PrefillTarget`, `DecodeTarget` in `modeling.py` | The whole forward pass of one kind of step. | One Target per kind of step. Its `forward` calls the step's modules and ops in execution order. |
+| Op | `ops/`, `catalog/` | Wraps one kernel call and states its reference and the input configurations it was verified on. | Every op has a reference in plain PyTorch, `CELLS`, and a test that compares the two. |
+| Kernel | `kernels/`, `csrc/` | Computes on the GPU. | Identical kernel and op code exists once in a family. Copies that stay separate say why. |
+| Unit tests | `tests/unittest/_torch/modeling_v2/` | On the GPU, compare each op with its reference. On the CPU, check routing and the contracts between layers. | One test per op, over all of its `CELLS`. |
+| Accuracy tests | `tests/integration/defs/accuracy/modeling_v2/` | Load a whole model and check the accuracy and the acceptance length of a deployment. | List the features to verify, then cover them with as few deployments as possible. |
+
+`ops/`, `kernels/` and `csrc/` can exist both in a family and in a ModelCore:
+
+```text
+modeling_v2/
+├── _router_index.py            # routing: the part every family shares
+├── catalog/<category>/         # ops used by several families
+└── models/<family>/
+    ├── routing.py              # routing: this family's route()
+    ├── ops/ kernels/ csrc/     # ops and kernels shared by the family's ModelCores
+    └── <model_core>/
+        ├── modeling.py weights.py   # ModelCore and Targets
+        └── ops/ kernels/ csrc/      # ops and kernels only this ModelCore uses
+```
+
+## Routing
+
+**Purpose.** Before any weight is loaded, routing settles which ModelCore serves
+the deployment. For a deployment that no ModelCore serves, the outcome is
+explicit: Modeling V1 under `auto`, an error with the reason under `require`. The
+user does not meet the problem halfway through loading or while serving.
+
+**Rules**
+
+- A deployment that a ModelCore does not support is declined at routing. It does
+  not fail later, when weights are read or at run time. The refusal names the
+  requirement that is not met.
+- A deployment that a ModelCore could serve only through a slow path is declined
+  too. Switching to a slow path and logging one line is not enough.
+- Every requirement that the ModelCore's constructor and `post_load_weights` put
+  on the configuration is checked at routing first. The README's Routing section
+  asks for the same.
+
+**Suggestions**
+
+- Keep `routing.py` thin: it holds the checks the whole family shares, and the
+  checks that concern one ModelCore live in that ModelCore's own code. Keeping
+  all checks in `routing.py` is acceptable.
+
+**Allowed exceptions**
+
+- Some conditions are known only after the weights are read, such as the shape
+  of a tensor in the checkpoint. They can be checked at load and raise an error
+  with the reason. At that point there is no way back to Modeling V1, so keep
+  such checks few. Raise an exception that carries the reason, not a bare
+  `assert`.
+
+  ```python
+  # MV2-EXCEPTION(routing): this shape is known only after the weights are read, so the
+  # deployment is declined here with the reason; there is no fallback to V1 at this point
+  ```
+
+**Not an exception**
+
+- Falling back to a slow path with only a log line. The user does not know that
+  the slow path is in use, which defeats the purpose of this layer.
+
+## ModelCore
+
+**Purpose.** A ModelCore is one complete model implementation and the unit of
+isolation: a change to one ModelCore does not affect another. Every choice is
+made at load, and each step only computes. The code a step runs is therefore
+known in advance, and a performance test takes the same path as serving.
+
+**Rules**
+
+- Which kernel runs, which path each row count takes and what each switch is set
+  to are fixed once at load and do not change afterwards. The code that runs on
+  every step, which is the per-step functions of the ModelCore, the Targets and
+  the modules, does not read environment variables, does not test whether a
+  kernel exists, and has no mode flag that is rewritten on every step.
+- Picking a Target by the row count of the step, or picking a kernel inside an
+  op by the input shape, uses a boundary fixed at load, such as the row count up
+  to which a kernel is used. The boundary is a constant, or the ModelCore fixes
+  it at load and passes it to the op as an argument. Applying that boundary on
+  each step is not a per-step decision.
+- Environment-variable switches can stay, for example switches that trade
+  accuracy, acceptance length and speed against each other. Whether a switch
+  stays is the model owner's decision. Each switch that stays has an explicit
+  comment where it is defined that says three things: why it exists, whether it
+  is on or off by default, and when to turn it on (for a switch that is on by
+  default, when to turn it off). When switches are registered in one table, the
+  three things can be in the table entry instead. A switch that does not stay is
+  deleted together with the old path it guards and that path's tests.
+- A ModelCore does not import code from a sibling ModelCore or from another
+  family. Code that several ModelCores need lives in the family directory.
+  `test_only_routing_reaches_into_targets` and
+  `test_families_do_not_reach_each_other` check this.
+
+**Suggestions**
+
+- Whether code that is identical in several ModelCores moves to the family's
+  shared part is the model owner's decision. It weighs code reuse against
+  optimizing each ModelCore on its own. Code that has nothing to do with
+  performance, such as reading the checkpoint, parsing the configuration and
+  validation, can usually be shared.
+
+**Allowed exceptions**
+
+- A value that is known only at first use, such as a buffer sized by the first
+  row count seen, can be fixed and stored at first use and stay unchanged after
+  that.
+
+  ```python
+  # MV2-EXCEPTION(modelcore): the row count is known only at the first step; it is decided
+  # once here and no later step checks it again
+  ```
+
+**Not an exception**
+
+- A flag that is rewritten on every step.
+- An environment-variable switch without the comment.
+
+## Target
+
+**Purpose.** The whole computation of one kind of step is in one place, written
+in execution order. A person or an agent who reads `forward` and the modules it
+calls knows which kernels the step runs, and can find what to fuse or replace.
+Optimizing one kind of step does not affect another.
+
+**Rules**
+
+- One Target per kind of step. Prefill and decode are the usual two. A ModelCore
+  can divide further, for example a second decode Target for larger row counts.
+- `forward` calls the step's modules and ops from top to bottom in execution
+  order. A module calls its ops in execution order too. This holds for every
+  forward entry of a Target, such as `forward` and an `mtp_forward` used with
+  MTP.
+- An `if` in `forward` only decides what the step computes: by model structure,
+  such as the layer index or whether MTP is present, or by the step's input, such
+  as the attention metadata or the row count. Which kernel performs a
+  computation is not decided in `forward`. Picking a kernel by shape belongs in
+  the op (see Op). Whether a kernel exists and what a switch is set to were fixed
+  at load (see ModelCore).
+- There are no branches that can never run.
+
+**Suggestions**
+
+- When several Targets have identical parts, whether they share modules or each
+  keep their own is the model owner's decision. It weighs code reuse against
+  optimizing each kind of step on its own.
+
+**Allowed exceptions**
+
+- Two kinds of step that differ in one or two op calls can share one Target
+  class: build two instances, each with a constant fixed at load, and branch in
+  `forward` on that constant.
+
+  ```python
+  # MV2-EXCEPTION(target): the two kinds of step differ in this one op; the branch uses a
+  # constant fixed at load, and the kernel order still reads top to bottom
+  ```
+
+- Assertions and checks that run only when a diagnostic switch is on.
+
+**Not an exception**
+
+- A kernel choice written in a module. Picking a kernel by shape belongs in the
+  op, and every other choice is made at load.
+
+## Op
+
+**Purpose.** There are two. First, every kernel call has an explicit contract:
+what it computes, which inputs it must not get, and which input configurations
+it was verified on. When a kernel is replaced or fused, what has to change is
+then clear. Second, every kernel has a reference written in plain PyTorch, so
+each kernel can be checked numerically on its own. An accuracy test of the whole
+model does not detect small numerical errors, so the numerical check is made at
+this layer.
+
+**Rules**
+
+- Model code calls kernels only through ops, which are subclasses of
+  `OpWrapper`. An op has no state. Weights and configuration are passed as
+  arguments.
+- Every op has three things: `reference`, a reference implementation in plain
+  PyTorch that runs; `CELLS`, the input configurations it is verified on, each
+  with the reason it is there; and a test that runs every entry of `CELLS` and
+  compares the result with `reference`.
+- An op wraps one kernel call and handles one weight quantization format, such
+  as FP8 or NVFP4. This is about the format of the weights, not the dtype of a
+  tensor. When one of several kernels is picked by the input shape, the choice
+  is written in the op, not in a module.
+- When a kernel accepts some inputs and computes a wrong result for them, the op
+  rejects those inputs in `is_valid`.
+- Orchestration is not an op. Python code that calls several kernels one after
+  another is orchestration. Do not wrap it in an `OpWrapper`: write those ops out
+  one after another in the Target's `forward` or in a module, so that a reader
+  sees that they could still be fused.
+
+**Suggestions**
+
+- Fusion is encouraged. A fused kernel does in one launch what several kernels
+  did before. It is still one kernel, so it is one op.
+
+**Allowed exceptions**
+
+- An op whose main path is a fused kernel and which also has a fallback path that
+  calls several kernels in sequence. Which path runs is fixed at load, or picked
+  by a shape boundary.
+- An op that calls a helper kernel which must run together with the main kernel,
+  such as quantization or metadata handling.
+- When `reference` needs data the op cannot get, the reference can live in the
+  test, and the op says where it is:
+
+  ```python
+  def reference(self, *args, **kwargs):
+      raise NotImplementedError("the test builds the fp32 reference from the dequantized weight")
+  ```
+
+**Not an exception**
+
+- An op that has a reference neither in the op nor in its test. It cannot be
+  checked numerically.
+- An op that handles several quantization formats through a parameter.
+
+## Kernel
+
+**Purpose.** Performance comes mostly from kernels, so a kernel can be written
+for one deployment, or copied for one deployment and then changed. What has to
+be avoided is an unexplained copy: the original changes, and nobody knows that a
+second copy needs the same change. When identical code exists once, one change
+reaches every ModelCore that uses it, and its test is written once.
+
+**Rules**
+
+- Two kernel or op files in one family whose code is identical, or differs in
+  one parameter only, are merged into one. Differing in one parameter means the
+  code is the same except for one constant, such as a size. In that case add a
+  parameter, or pick by shape in the op. When two files are compared, only the
+  code counts, not the comments.
+- C++/CUDA code that belongs to a model lives in the `csrc/` of its family or
+  ModelCore, not in `cpp/tensorrt_llm/kernels/` or `cpp/tensorrt_llm/thop/`.
+
+**Suggestions**
+
+- Where a kernel or an op lives is decided by the author, by whom it serves: in
+  the ModelCore directory when only that ModelCore uses it, and in the family
+  directory, imported by the ModelCores, when several of them use it.
+- Add to `catalog/` with care. Every family shares it, so a change there affects
+  every model.
+- When an existing kernel or op needs a change, the author decides whether to
+  change it in place or to make a dedicated copy. When several families need the
+  same kernel, each family keeps its own copy, because families cannot import
+  each other.
+- A copy that was changed after copying should say at the top of the file, in a
+  sentence or two, why it is separate.
+
+**Allowed exceptions**
+
+Two kernel or op files that are identical or differ in one parameter, and that
+are kept separate, are the exceptions of this layer. Each copy says at the top
+of the file which file it matches or how it differs, and why the two are not
+merged. A copy that was changed in more than one parameter is not an exception
+and needs no `MV2-EXCEPTION` comment. The cases seen so far:
+
+- Variants that differ in a size constant only, where a parameter would cost
+  performance, for example because the constant has to be expanded at compile
+  time.
+
+  ```python
+  # MV2-EXCEPTION(kernel): differs from <path of the other copy> only in TILE_M; as a
+  # parameter it adds a branch and measured <number> slower
+  ```
+
+- Identical copies that cannot simply move to the family. Four reasons have come
+  up: the file keeps state of its own ModelCore in module-level variables; other
+  code loads it by file path; it imports a file from its own directory that
+  differs between the ModelCores; the place it would move to in the family
+  already holds a different variant with the same name. Op files are treated the
+  same way.
+
+  ```python
+  # MV2-EXCEPTION(kernel): same code as <path of the other copy>; not moved to the family
+  # because it imports .report, which differs between the ModelCores
+  ```
+
+- Two copies that are identical now and will be tuned separately for different
+  GPU architectures.
+
+  ```python
+  # MV2-EXCEPTION(kernel): same code as <path of the sm_103 copy>; sm_107 is tuned separately,
+  # so the two are kept apart
+  ```
+
+**Not an exception**
+
+- Two files that are identical or differ in one parameter, with no comment that
+  says why they are not merged. When the original gets a bug fix, the copy does
+  not.
+
+## Unit tests
+
+**Purpose.** Unit tests prove that every op computes the right result on its
+`CELLS`, and they notice when the result changes after a kernel or the hardware
+is replaced. Op tests occupy a GPU, so they test this one thing.
+
+**Rules**
+
+- A test file lives in the directory that mirrors its code, and it is listed in
+  a `test-db` list. `test_unit_test_directories_mirror_source` and
+  `test_every_test_is_in_a_test_list` check both.
+- Every op has one reference test, which compares the op's result with
+  `reference` over all of the op's `CELLS`. Do not write one test function per
+  dtype or per shape.
+- Do not test implementation details that do not change the result, such as the
+  number of kernel launches, whether an internal cache was hit, or which tiling
+  was used.
+- Test an input check only when leaving it out would let the op compute a wrong
+  result silently or make the kernel fault.
+- A ModelCore has one CUDA graph test: capture one forward step as a CUDA graph,
+  replay it on new inputs, and compare with the result without the graph. Do not
+  write one per op.
+- The test of an op that a family shares exists once, at family level. When an
+  op moves to the family, its test moves with it. Test files are not copied.
+
+**Allowed exceptions**
+
+- A test of behavior that does not belong to one op, such as communication
+  between ranks. When no CI stage can run it, register it in `_NO_CI_STAGE` with
+  the reason.
+- A regression test for a boundary case that once computed wrong. The comment
+  names the pull request or the bug.
+
+  ```python
+  # MV2-EXCEPTION(unit-test): regression test; this shape computed wrong in #<PR number>
+  ```
+
+- A test that an op is bit-identical to another implementation, when
+  bit-identity is the op's contract, as for ops that reorder, gather or pack and
+  do no floating-point arithmetic.
+- A test of one ModelCore's configuration, such as its shapes or its layout, can
+  stay in that ModelCore's test directory even when the family shares the op.
+
+**Not an exception**
+
+- A test that asserts on source text. It fails when the code is written another
+  way, and it may pass when the behavior is wrong.
+- The same test file placed in the test directories of several ModelCores.
+
+## Accuracy tests
+
+**Purpose.** Accuracy tests prove that the accuracy and the acceptance length of
+a whole deployment have not regressed. They are the most expensive tests: every
+deployment that starts occupies GPUs and loads the model once. So the features
+to verify are covered with as few deployments as possible, and each case is put
+in the stage that fits its cost and its value.
+
+**Rules**
+
+- A deployment is one launch of `trtllm-serve`, and in a test it is one model
+  load. Two sets of options fixed at load are two deployments. Speculative
+  decoding on and off, for example, are two deployments.
+- Every ModelCore has at least one accuracy case.
+  `test_every_routed_target_has_accuracy_tests` checks this.
+- An accuracy test loads the model with `modeling_v2="require"`, so that it
+  cannot test Modeling V1 without an error. The README asks for the same.
+- A test loads the model once per deployment and verifies as many features as
+  possible in that one load: GSM8K, acceptance length, long context and other
+  checks run one after another.
+- List the features to verify first, then pick the fewest deployments that cover
+  them. A feature is one way the model is used, such as speculative decoding,
+  long context or multimodal input. Every feature is covered by at least one
+  deployment. Combinations of features do not all have to be tested.
+- A case is listed in one stage only.
+
+**Suggestions**
+
+- Whether a case runs pre-merge, post-merge or in QA is the model owner's
+  decision. It weighs what the case can catch, how much GPU time it takes and how
+  often the code changes.
+- The acceptance-length threshold is set by the model owner. The existing
+  practice registers it in
+  `tests/integration/defs/accuracy/references/acceptance_length.yaml`, and the
+  test reads it with `assert_acceptance_length`.
+
+**Allowed exceptions**
+
+- The same case runs in a second stage because the hardware differs. The comment
+  goes on that line of the CI list.
+
+  ```yaml
+  # MV2-EXCEPTION(accuracy-test): post-merge already runs this case; this QA entry runs it on sm_107
+  ```
+
+- A deployment that no CI stage can start is registered in
+  `_WAIVED_ACCURACY_TARGETS` with the reason.
+
+**Not an exception**
+
+- A separate deployment for one feature that an existing deployment could verify
+  as well.
