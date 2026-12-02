@@ -555,27 +555,31 @@ class DiffusionExecutor:
             logger.error(f"Worker {self.device_id}: Failed to load pipeline: {e}")
             raise
 
-        self.memory_monitor.arm()
-        logger.info(f"Worker {self.device_id}: Pipeline ready")
+        try:
+            self.memory_monitor.arm()
+            logger.info(f"Worker {self.device_id}: Pipeline ready")
 
-        # Sync all workers
-        dist.barrier()
+            # Sync all workers
+            dist.barrier()
 
-        # Send READY signal with pipeline metadata for the client.
-        if self.rank == 0:
-            logger.info(f"Worker {self.device_id}: Sending READY")
-            self.response_queue.put(
-                DiffusionResponse(
-                    request_id=-1,
-                    output={
-                        "status": "READY",
-                        "default_generation_params": self.pipeline.default_generation_params,
-                        "extra_param_specs": self.pipeline.extra_param_specs,
-                        "supports_image_edit": self.pipeline.supports_image_edit,
-                        "ref_slot_specs": self.pipeline.ref_slot_specs,
-                    },
+            # Send READY signal with pipeline metadata for the client.
+            if self.rank == 0:
+                logger.info(f"Worker {self.device_id}: Sending READY")
+                self.response_queue.put(
+                    DiffusionResponse(
+                        request_id=-1,
+                        output={
+                            "status": "READY",
+                            "default_generation_params": self.pipeline.default_generation_params,
+                            "extra_param_specs": self.pipeline.extra_param_specs,
+                            "supports_image_edit": self.pipeline.supports_image_edit,
+                            "ref_slot_specs": self.pipeline.ref_slot_specs,
+                        },
+                    )
                 )
-            )
+        except BaseException:
+            self.memory_monitor.release()
+            raise
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
         """Send one request from rank0 to every rank.
@@ -984,11 +988,14 @@ class DiffusionRemoteClient:
             # Generate shared HMAC keys for IPC authentication and bind the
             # on-demand report gatherer before drawing inference ports so
             # find_free_port() cannot return the gatherer's bound port.
+            # Single-node workers all live on loopback; multi-node external
+            # launchers connect from sibling nodes over the cluster network.
             self.req_hmac_key = os.urandom(32)
             self.resp_hmac_key = os.urandom(32)
             self.report_hmac_key = os.urandom(32)
+            report_bind = "tcp://127.0.0.1:*" if ext is None else "tcp://0.0.0.0:*"
             self._memory_report_gatherer: Optional[MemoryReportGatherer] = MemoryReportGatherer(
-                "tcp://0.0.0.0:*", self.report_hmac_key, self.n_workers
+                report_bind, self.report_hmac_key, self.n_workers
             )
 
             if ext is None:
@@ -1026,7 +1033,7 @@ class DiffusionRemoteClient:
                 self.req_addr_connect = f"tcp://{master_addr}:{req_port}"
                 self.resp_addr_connect = f"tcp://{master_addr}:{resp_port}"
 
-            report_host = self.host_ip if ext is None else self.master_addr
+            report_host = "127.0.0.1" if ext is None else self.master_addr
             self.report_addr_connect = f"tcp://{report_host}:{self._memory_report_gatherer.port}"
 
             # IPC setup
