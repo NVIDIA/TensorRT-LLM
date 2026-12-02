@@ -8499,6 +8499,22 @@ class PyExecutor:
         self._consume_previous_batch_for_rebalance()
         self._rebalance_kv_pools_now()
 
+    def _check_reserved_execution_row(self, mgr) -> None:
+        """Check over the TP group that every rank still holds its reserved
+        conditional attention-DP execution row after a KV pool rebalance.
+
+        A collective: every rank in the rebalance enters it, whether or not it
+        suspended its requests.
+        """
+        dummy = self.model_engine.cuda_graph_runner.padding_dummy_requests.get(
+            0)
+        reserved = dummy is not None and mgr.is_request_active(
+            dummy.py_request_id)
+        if not all(self.dist.tp_allgather(reserved)):
+            raise RuntimeError(
+                "KV pool rebalance could not preserve the reserved "
+                "conditional attention-DP execution row on every rank")
+
     def _rebalance_kv_pools_now(self) -> None:
         """Suspend every active request, ``adjust()``, resume.
 
@@ -8521,6 +8537,11 @@ class PyExecutor:
                 mgr.impl.adjust()
             except OutOfPagesError as e:
                 logger.warning(f"KV pool adjust() failed: {e!r}")
+            if getattr(self, "_enable_remote_tail_adp", False):
+                # adjust_needs_suspend is decided per rank, and a rank can be here on a peer's
+                # need. A peer that suspended gathers the reserved row below, so this rank joins
+                # that gather too, with its own row, which nothing here released.
+                self._check_reserved_execution_row(mgr)
             self._kv_cache_capacity = self._read_kv_cache_capacity()
             return
 
@@ -8541,14 +8562,7 @@ class PyExecutor:
             # Preserve the one execution-only row before real requests reclaim
             # the resized pools. It is required even when a rank is at capacity.
             self._resume_padding_dummies_after_rebalance(mgr, paused_dummies)
-            dummy = self.model_engine.cuda_graph_runner.padding_dummy_requests.get(
-                0)
-            reserved = dummy is not None and mgr.is_request_active(
-                dummy.py_request_id)
-            if not all(self.dist.tp_allgather(reserved)):
-                raise RuntimeError(
-                    "KV pool rebalance could not preserve the reserved "
-                    "conditional attention-DP execution row on every rank")
+            self._check_reserved_execution_row(mgr)
         for req in paused:
             mgr.resume_request(req)
         if not remote_tail_adp:
