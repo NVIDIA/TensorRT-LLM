@@ -1134,6 +1134,8 @@ moe_model_arch_list = [
     'GlmMoeDsaForCausalLM',
     'GptOssForCausalLM',
     'KimiK25ForConditionalGeneration',
+    'KimiK3ForConditionalGeneration',
+    'KimiLinearForCausalLM',
     'MixtralForCausalLM',
     'Llama4ForConditionalGeneration',
     'NemotronHForCausalLM',
