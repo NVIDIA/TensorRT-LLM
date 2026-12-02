@@ -32,8 +32,9 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (
-    SSMStatePoolGeometry, is_nemotron_hybrid, load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
+                                                         is_nemotron_hybrid,
+                                                         load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
