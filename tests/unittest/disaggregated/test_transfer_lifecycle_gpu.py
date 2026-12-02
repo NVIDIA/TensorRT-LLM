@@ -631,6 +631,8 @@ def _worker(args: argparse.Namespace) -> None:
     executor._is_kv_manager_v2 = True
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     executor._response_channel = ResponseChannel()
     world.Barrier()
     if rank == 1 and not context_first:
