@@ -29,7 +29,8 @@ class DraftModel(nn.Module):
     _uses_worker_attention_backend = False
     _paged_ctx_cache = True
     _kv_factor = 1
-    _dspark_shift_label = True
+    shift_label = True
+    reads_helix_sharded_ctx_pages = False
     has_markov_head = True
 
     def __init__(self, shell, draft_config, *, cublas_op=None):
@@ -54,6 +55,13 @@ class DraftModel(nn.Module):
         self._runtime_position_ceiling = None
         self._rope = None
         self._layers = None
+
+    def reads_managed_ctx_pages(self, tokens_per_block: int) -> bool:
+        """Return whether native decode can gather context from pages of this size.
+
+        The gather indexes the page table using the KV pool's page size.
+        """
+        return tokens_per_block > 0
 
     @property
     def core(self):

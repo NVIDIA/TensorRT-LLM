@@ -36,6 +36,30 @@ def _draft(modeling, core):
     return modeling.DraftModel(shell, SimpleNamespace(pretrained_config=SimpleNamespace()))
 
 
+def test_native_drafter_cache_and_block_contract():
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import draft as draft_mod
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import (
+        MistralLarge4DSparkWorker,
+    )
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    draft = _draft(draft_mod, SimpleNamespace(heads=2, lat_dim=4))
+    creator = object.__new__(KvCacheCreator)
+    creator._speculative_config = SimpleNamespace(
+        spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+        draft_is_embedded_in_target=False,
+    )
+    creator._model_engine = SimpleNamespace(model=SimpleNamespace(draft_model=draft))
+    creator._tokens_per_block = 64
+    assert creator._unified_drafter_reads_paged_kv(draft.dflash_attention_backend)
+    assert not creator._unified_drafter_reads_helix_pages()
+
+    worker = object.__new__(MistralLarge4DSparkWorker)
+    worker.spec_config = SimpleNamespace(max_draft_len=draft.block_size)
+    assert worker._draft_block_width(draft) == draft.block_size
+
+
 @pytest.mark.parametrize("next_n", [1, 4])
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("max_seq_len", [32768, 1048576])
