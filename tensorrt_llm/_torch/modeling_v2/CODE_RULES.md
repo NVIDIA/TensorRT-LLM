@@ -46,7 +46,7 @@ below names where its code is, and the README's
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
 | Module | In this document, code that groups the op calls of one block of the model, such as attention or MoE: for example a method of a Target or a function of a ModelCore. A module is not an op. |
 | Op | A class that wraps one kernel call: a subclass of `OpWrapper`. The README calls it an operation. |
-| Kernel | GPU code written for the purpose: CuTe DSL or Triton code, usually in `kernels/`, C++/CUDA code in `csrc/`, and the shared TensorRT-LLM kernels reached through `torch.ops.trtllm.*`. |
+| Kernel | GPU code written for the purpose: CuTe DSL or Triton code, usually in `kernels/`, C++/CUDA code in `csrc/`, and shared TensorRT-LLM kernels, such as those reached through `torch.ops.trtllm.*`, wherever they are in TensorRT-LLM. |
 | `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
 | Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
 | Acceptance length | With speculative decoding on, the average number of tokens accepted per step. |
@@ -187,7 +187,15 @@ known in advance, and a performance test takes the same path as serving.
 - A ModelCore computes the model with ops and kernels, not with the model
   classes and layers of Modeling V1: it does not import, subclass or call them.
   Other TensorRT-LLM code, such as runtime interfaces, types, sampling and
-  logits processing, can be used.
+  logits processing, can be used. What counts is what the code does, not where
+  it is: a base class or an interface through which the engine runs the model
+  is a runtime interface and can be subclassed, and code that computes part of
+  the model, such as a layer, an attention backend or fused MoE, is Modeling V1
+  model code. A kernel is a kernel wherever it is, and is called through an op.
+  This holds in every part of the ModelCore, including the paths for shapes a
+  fast path does not cover and weight loading. Every kernel the ModelCore runs
+  then has an op with a reference, and a change to Modeling V1 does not change
+  what the ModelCore computes.
 
 **Suggestions**
 
