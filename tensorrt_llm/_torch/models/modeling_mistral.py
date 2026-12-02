@@ -911,8 +911,9 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         images = self.processor.image_list(
             inputs.get("multi_modal_data", {}).get("image"))
         if not images:
-            if self._has_vision_encoder() and not set(
-                    self.get_mm_token_ids().tolist()).isdisjoint(token_ids):
+            mm_token_ids = self.get_mm_token_ids()
+            if mm_token_ids is not None and not set(
+                    mm_token_ids.tolist()).isdisjoint(token_ids):
                 raise ValueError("Image tokens require image data")
             return token_ids, None
         processed = self.processor(text="", images=images)
