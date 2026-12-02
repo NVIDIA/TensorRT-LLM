@@ -376,29 +376,59 @@ class RunPytestTest(unittest.TestCase):
             )
 
     def test_collection_timeout_cancelled_after_collection_completes(self) -> None:
-        (rc, _, _), _ = self._run(
-            "import time; print('collected 1 item', flush=True); time.sleep(0.5); print('ok')",
-            collection_timeout=0.25,
-        )
-        self.assertEqual(rc, 0)
+        release = _tmp_dir(self) / "cancelled"
+        cancelled = []
 
-    def test_extract_target_files_deduplicates_and_falls_back_on_missing(self) -> None:
-        from ci_test_runner.commands import extract_target_files
+        class _ControlledTimer:
+            def __init__(self, interval, fn):
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                cancelled.append(True)
+                release.write_text("ok")
+
+            def join(self, timeout=None):
+                pass
+
+        # Child emits the collection-complete line and waits (with a protective 5s
+        # bound) for timer.cancel() to create `release`, proving cancellation runs
+        # on collection completion rather than only in finally:.
+        script = (
+            "import pathlib, sys, time\n"
+            f"flag = pathlib.Path({str(release)!r})\n"
+            "print('collected 1 item', flush=True)\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not flag.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "sys.exit(0 if flag.exists() else 1)\n"
+        )
+        with mock.patch.object(execution.threading, "Timer", _ControlledTimer):
+            (rc, _, _), _ = self._run(script, collection_timeout=10.0)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(cancelled), 1)
+
+    def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
+        extract_target_files = sys.modules["ci_test_runner.commands"].extract_target_files
 
         work = _tmp_dir(self)
         (work / "test_unittests.py").write_text("")
-        (work / "sub").mkdir()
-        (work / "sub" / "test_a.py").write_text("")
+        (work / "disaggregated").mkdir()
+        (work / "disaggregated" / "test_server_start_timeout.py").write_text("")
 
-        valid_list = work / "regular.txt"
-        valid_list.write_text(
-            "test_unittests.py::test_unittests_v2[a]\n"
+        mixed_list = work / "regular.txt"
+        mixed_list.write_text(
+            "unittest/_torch/sampler/test_beam_search.py\n"
             "test_unittests.py::test_unittests_v2[b]\n"
-            "sub/test_a.py::test_one\n"
+            "disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout\n"
         )
         self.assertEqual(
-            extract_target_files(str(valid_list), str(work)),
-            ["test_unittests.py", "sub/test_a.py"],
+            extract_target_files(str(mixed_list), str(work)),
+            ["test_unittests.py", "disaggregated/test_server_start_timeout.py"],
         )
 
         missing_list = work / "missing.txt"

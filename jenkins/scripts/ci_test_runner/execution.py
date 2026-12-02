@@ -203,6 +203,10 @@ def run_pytest(
             collection_done = True
         if timer is not None:
             timer.cancel()
+            if collection_timed_out.is_set():
+                # Wait for _kill_process_tree() (1s + 10s + 5s max waits) so
+                # descendants are reaped before raising SetupError / exiting.
+                timer.join(timeout=20)
 
     rc = proc.returncode
     elapsed = time.monotonic() - t0
