@@ -54,7 +54,7 @@ ${indentedContainers}
 
 def createScanPodConfig(scanParams = params)
 {
-    // Scan pod is released before Manual License Review; 4h covers Prepare + 120m scan + 60m processing.
+    // Scan pod is released before Manual License Review; 4h covers Prepare (30m) + Scan (120m) + Processing (60m).
     def scannerSleepSeconds = '14400'
     def enableSourceScan = (scanParams?.runSourceCodeScanning != null) ? scanParams.runSourceCodeScanning : true
     def enableContainerOss = (scanParams?.runContainerOssScanning != null) ? scanParams.runContainerOssScanning : true
@@ -920,6 +920,7 @@ pipeline {
     options {
         skipDefaultCheckout()
         timestamps()
+        disableRestartFromStage()
     }
     environment {
         REF = "${params.ref}"
@@ -939,6 +940,7 @@ pipeline {
             }
             stages {
                 stage("Prepare Environment") {
+                    options { timeout(time: 30, unit: 'MINUTES') }
                     steps {
                         script {
                             container("cpu") {
