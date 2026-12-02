@@ -49,6 +49,7 @@ from .helix_key_shard import (
     helix_key_shard_verify_enabled,
     helix_key_shard_verify_full,
     helix_local_topk,
+    helix_local_topk_runs_alone,
     kept_scores,
     reference_local_topk,
 )
@@ -2981,11 +2982,17 @@ class Indexer(nn.Module):
                 kv_evict_first=_DSL_LOGITS_EVICT_FIRST,
             )
         scored = getattr(metadata, "dsa_scored_event", None)
-        if scored is not None and not _SCORED_EVENT_AFTER_TOPK:
+        local_rows = metadata.key_shard_local_topk[:rows]
+        # A GEMM beside the self-sampling Top-K of a Helix rank doubles that kernel's time: the caller's query
+        # projection then starts behind the Top-K.
+        scored_after_topk = scored is not None and (
+            _SCORED_EVENT_AFTER_TOPK
+            or (helix and helix_local_topk_runs_alone(logits[:, :local_len], local_rows.shape[1]))
+        )
+        if scored is not None and not scored_after_topk:
             # The caller projects its MLA query behind the score kernel (MLA._launch_deferred_mla_q).
             scored.record()
             metadata.dsa_scored_event = None
-        local_rows = metadata.key_shard_local_topk[:rows]
         # Exact local Top-L by score over each row's owned keys. The CuTe radix is fast on these short rows (context
         # / tp) and insensitive to ties; the merge certificate compares scores only, so its tie order is irrelevant.
         if helix:
@@ -2995,7 +3002,7 @@ class Indexer(nn.Module):
             torch.ops.trtllm.cute_dsl_indexer_topk_decode(
                 logits[:, :local_len], row_lens, local_rows, merge.local_k, 1
             )
-        if scored is not None and _SCORED_EVENT_AFTER_TOPK:
+        if scored_after_topk:
             scored.record()
             metadata.dsa_scored_event = None
         if not helix:

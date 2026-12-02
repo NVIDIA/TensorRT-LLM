@@ -808,45 +808,203 @@ def test_helix_verify_score_comparison_ignores_ties():
 
 
 @skip_no_cute_topk
-@pytest.mark.parametrize("batch", ["one_sequence", "above_sm_count"])
-def test_helix_local_topk_matches_reference(batch):
-    """The Helix local Top-L keeps each row's largest scores: for one sequence (6 rows) and for more rows than
-    SMs (the kernel's other occupancy variant), for empty, short and full rows, a run of equal scores across
-    the cut-off, and scores read from rows that are wider than the scored width (the merge workspace)."""
+@pytest.mark.parametrize("kernel", ["radix", "gvr", "gvr_nondet"])
+@pytest.mark.parametrize("batch", ["one_row", "one_sequence", "above_sm_count"])
+def test_helix_local_topk_matches_reference(batch, kernel, monkeypatch):
+    """The Helix local Top-L keeps each row's largest scores: for one row, one sequence (6 rows) and more rows
+    than SMs (the radix kernel's other occupancy variant), for empty, short and full rows, a run of equal scores
+    across the cut-off, and scores read from rows that are wider than the scored width (the merge workspace).
+    Eagerly, and from a CUDA graph replayed on new scores and lengths.
+
+    ``kernel``: the choice of TRTLLM_DSA_HELIX_LOCAL_TOPK. The self-sampling engine takes the calls of up to its
+    row limit, the radix kernel the others (checked by counting the engine's launches); which of equal scores is
+    kept is free.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import helix_key_shard
     from tensorrt_llm._torch.attention.backends.sparse.dsa.helix_key_shard import (
         helix_local_topk,
+        helix_local_topk_runs_alone,
         kept_scores,
         reference_local_topk,
     )
+    from tensorrt_llm._torch.kernels.blackwell.top_k import (
+        gvr_topk_decode_self_sampling_host as host,
+    )
 
+    row_limit = 48
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK", kernel)
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK_GVR_MAX_ROWS", row_limit)
+    engine_launches = []
+    run_varlen = host.run_varlen
+
+    def counted_run_varlen(*args, **kwargs):
+        engine_launches.append(1)
+        return run_varlen(*args, **kwargs)
+
+    monkeypatch.setattr(host, "run_varlen", counted_run_varlen)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
-    rows = 6 if batch == "one_sequence" else sms + 1
+    rows = {"one_row": 1, "one_sequence": 6, "above_sm_count": sms + 1}[batch]
     gen = torch.Generator(device="cuda")
     gen.manual_seed(rows)
     width, stride, local_k = 16448, 16640, 512
-    workspace = torch.randn(rows + 1, stride, device="cuda", generator=gen)
+    workspace = torch.empty(rows + 1, stride, device="cuda")
     logits = workspace[:rows, :width]
-    lens = [0, 1, 511, 513, width]
-    lens += torch.randint(0, width + 1, (rows - len(lens),), device="cuda", generator=gen).tolist()
-    # The last row: 100 scores near 20, then 3000 equal scores that straddle the 512th place.
-    lens[-1] = width
-    logits[-1, :3000] = 7.0
-    logits[-1, 3000:3100] += 20.0
-    row_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
-    out = torch.full((rows, local_k), 2**30, dtype=torch.int32, device="cuda")
-    helix_local_topk(logits, row_lens, out)
+    row_lens = torch.empty(rows, dtype=torch.int32, device="cuda")
+    out = torch.empty((rows, local_k), dtype=torch.int32, device="cuda")
 
-    want = reference_local_topk(logits, row_lens, local_k)
-    kept = out >= 0
-    assert ((out == -1) | kept).all()
-    assert torch.equal(kept.sum(1), row_lens.clamp(max=local_k).long())
-    assert (out < row_lens[:, None]).all()
-    order = torch.where(kept, out, torch.full_like(out, 2**30)).sort(dim=1).values
-    assert ((order[:, 1:] != order[:, :-1]) | (order[:, 1:] == 2**30)).all()  # no position twice
-    assert torch.equal(
-        kept_scores(logits, out).sort(dim=1, descending=True).values,
-        kept_scores(logits, want).sort(dim=1, descending=True).values,
+    def fill():
+        workspace.copy_(torch.randn(workspace.shape, device="cuda", generator=gen))
+        lens = [0, 1, 511, 513, width][:rows]
+        if rows > len(lens):
+            lens += torch.randint(
+                0, width + 1, (rows - len(lens),), device="cuda", generator=gen
+            ).tolist()
+        # The last row: 100 scores near 20, then 3000 equal scores that straddle the 512th place.
+        lens[-1] = width
+        logits[-1, :3000] = 7.0
+        logits[-1, 3000:3100] += 20.0
+        row_lens.copy_(torch.tensor(lens, dtype=torch.int32, device="cuda"))
+        out.fill_(2**30)
+
+    def check():
+        want = reference_local_topk(logits, row_lens, local_k)
+        kept = out >= 0
+        assert ((out == -1) | kept).all()
+        assert torch.equal(kept.sum(1), row_lens.clamp(max=local_k).long())
+        assert (out < row_lens[:, None]).all()
+        order = torch.where(kept, out, torch.full_like(out, 2**30)).sort(dim=1).values
+        assert (
+            (order[:, 1:] != order[:, :-1]) | (order[:, 1:] == 2**30)
+        ).all()  # no position twice
+        assert torch.equal(
+            kept_scores(logits, out).sort(dim=1, descending=True).values,
+            kept_scores(logits, want).sort(dim=1, descending=True).values,
+        )
+
+    on_engine = kernel != "radix" and rows <= row_limit
+    assert helix_local_topk_runs_alone(logits, local_k) == on_engine
+    # The warm-up behind that answer launches the engine once per band: counted from here.
+    engine_launches.clear()
+    fill()
+    helix_local_topk(logits, row_lens, out)
+    check()
+    assert len(engine_launches) == int(on_engine)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert helix_local_topk_runs_alone(logits, local_k) == on_engine
+        helix_local_topk(logits, row_lens, out)
+    assert len(engine_launches) == 2 * int(on_engine)
+    for _ in range(2):
+        fill()
+        graph.replay()
+        check()
+
+
+@skip_no_cute_topk
+def test_helix_local_topk_unwarmed_geometry_stays_on_radix_in_a_graph(monkeypatch):
+    """A geometry that first shows up while a CUDA graph is being captured runs on the radix kernel in that
+    graph, and the caller is told so (its query projection keeps its place behind the score kernel). The next
+    eager call warms the engine up and runs on it."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import helix_key_shard
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.helix_key_shard import (
+        helix_local_topk,
+        helix_local_topk_runs_alone,
+        kept_scores,
+        reference_local_topk,
     )
+    from tensorrt_llm._torch.kernels.blackwell.top_k import (
+        gvr_topk_decode_self_sampling_host as host,
+    )
+
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK_GVR_MAX_ROWS", 12)
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK_GVR_WARM", set())
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK_GVR_FAILED", set())
+    engine_launches = []
+    run_varlen = host.run_varlen
+
+    def counted_run_varlen(*args, **kwargs):
+        engine_launches.append(1)
+        return run_varlen(*args, **kwargs)
+
+    monkeypatch.setattr(host, "run_varlen", counted_run_varlen)
+
+    rows, width, local_k = 6, 8192, 512
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(3)
+    logits = torch.randn(rows, width, device="cuda", generator=gen)
+    row_lens = torch.tensor([0, 1, 511, 513, 4000, width], dtype=torch.int32, device="cuda")
+    out = torch.full((rows, local_k), 2**30, dtype=torch.int32, device="cuda")
+
+    def check():
+        want = reference_local_topk(logits, row_lens, local_k)
+        assert torch.equal((out >= 0).sum(1), row_lens.clamp(max=local_k).long())
+        assert torch.equal(
+            kept_scores(logits, out).sort(dim=1, descending=True).values,
+            kept_scores(logits, want).sort(dim=1, descending=True).values,
+        )
+
+    # The radix kernel of this geometry is compiled before the capture.
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK", "radix")
+    helix_local_topk(logits, row_lens, out)
+    check()
+
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK", "gvr")
+    out.fill_(2**30)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert not helix_local_topk_runs_alone(logits, local_k)
+        helix_local_topk(logits, row_lens, out)
+    graph.replay()
+    check()
+    assert not engine_launches
+
+    out.fill_(2**30)
+    assert helix_local_topk_runs_alone(logits, local_k)
+    # The warm-up launched the engine once per band: counted from here.
+    engine_launches.clear()
+    helix_local_topk(logits, row_lens, out)
+    check()
+    assert len(engine_launches) == 1
+
+
+def test_helix_local_topk_choice(monkeypatch):
+    """TRTLLM_DSA_HELIX_LOCAL_TOPK: ``radix`` when unset, ``<kernel>[:<max rows>]`` otherwise."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import helix_key_shard
+
+    monkeypatch.delenv(helix_key_shard.HELIX_LOCAL_TOPK_ENV, raising=False)
+    assert helix_key_shard._read_local_topk() == ("radix", 12)
+    for raw, want in (
+        ("gvr", ("gvr", 12)),
+        ("gvr:12", ("gvr", 12)),
+        (" GVR_NONDET:96 ", ("gvr_nondet", 96)),
+        ("radix", ("radix", 12)),
+    ):
+        monkeypatch.setenv(helix_key_shard.HELIX_LOCAL_TOPK_ENV, raw)
+        assert helix_key_shard._read_local_topk() == want
+    for raw in ("fast", "gvr:many", "gvr:-1", "radix:x"):
+        monkeypatch.setenv(helix_key_shard.HELIX_LOCAL_TOPK_ENV, raw)
+        with pytest.raises(ValueError):
+            helix_key_shard._read_local_topk()
+
+
+def test_self_sampling_engine_takes(monkeypatch):
+    """The self-sampling engine takes fp32 scores in float4-aligned rows of up to its row limit. With the
+    default kernel it is never asked, so no call runs alone."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import helix_key_shard
+
+    takes = helix_key_shard._self_sampling_takes
+    scores = torch.zeros(12, 1024)
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK_GVR_MAX_ROWS", 12)
+    assert takes(scores)
+    assert takes(scores[:1])
+    assert not takes(torch.zeros(13, 1024))  # more rows than the limit
+    assert not takes(scores.double())  # not fp32
+    assert not takes(torch.zeros(12, 1026)[:, :1024])  # row stride not a multiple of 4
+    assert not takes(scores[:, ::2])  # not contiguous within a row
+
+    monkeypatch.setattr(helix_key_shard, "_LOCAL_TOPK", "radix")
+    assert not helix_key_shard.helix_local_topk_runs_alone(scores, 512)
 
 
 def test_key_shard_local_k():
