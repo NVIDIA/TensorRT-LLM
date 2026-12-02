@@ -19,6 +19,7 @@ by the token-sharded collective GPU tests. These CPU checks protect workspace ow
 and the allocation addresses held by captured graphs.
 """
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -141,6 +142,63 @@ def test_workspace_recovers_before_next_boundary(recoverable):
             workspace.open(1, [(1, 1)])
         assert ce.events[-1] == "recover"
         assert not any(workspace._in_flight)
+
+
+@pytest.mark.parametrize("failure_at", ["open", "body", "done"])
+def test_workspace_boundary_propagates_interrupt_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, failure_at: str
+) -> None:
+    workspace, ce = _workspace()
+    interruption = KeyboardInterrupt("injected boundary interruption")
+    operation = workspace.done if failure_at == "done" else workspace.open
+    original_open = workspace.open
+
+    def interrupt(slot: int, expected: list[tuple[int, int]] | None = None) -> None:
+        if failure_at == "open":
+            original_open(slot, expected or [])
+        raise interruption
+
+    if failure_at != "body":
+        monkeypatch.setattr(workspace, failure_at, interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        with workspace.boundary(0):
+            workspace.open(0, [(1, 0)])
+            if failure_at == "body":
+                raise interruption
+    assert caught.value is interruption
+    assert not any(workspace._in_flight)
+    assert workspace._boundary is None and workspace._needs_recovery
+    assert ce.events == [("open", ((1, 0),)), "interrupted"]
+    if failure_at != "body":
+        monkeypatch.setattr(workspace, failure_at, operation)
+    workspace.drain()
+    assert ce.events[-1] == "recover" and not workspace._needs_recovery
+    with workspace.boundary(1):
+        workspace.open(1, [(1, 1)])
+    assert ce.events[-2:] == [("open", ((1, 1),)), "completion fence"]
+
+
+def test_workspace_boundary_preserves_interrupt_when_reset_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, ce = _workspace()
+    interruption = KeyboardInterrupt("injected boundary interruption")
+
+    @contextmanager
+    def boundary(expected: list[tuple[int, int]]) -> Iterator[None]:
+        try:
+            yield
+        finally:
+            raise RuntimeError("boundary cleanup failed")
+
+    monkeypatch.setattr(ce, "boundary", boundary)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        with workspace.boundary(0):
+            workspace.open(0, [])
+            raise interruption
+    assert caught.value is interruption
+    assert not any(workspace._in_flight)
+    assert workspace._boundary is None and workspace._needs_recovery
 
 
 def test_workspace_capture_blocks_growth_and_recovery(monkeypatch):

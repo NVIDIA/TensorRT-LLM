@@ -691,17 +691,14 @@ def ce_gather_gemms_impl(
     ]
     slot = state.next_slot()
     try:
-        transport.issue(x_fp8, x_sf, slot)
-        for src in (tp_rank, *transport.consume_order):
-            a_fp8, a_sf = transport.chunk(src, slot)
-            for weight, scale, out in zip(weights, weight_scales, outputs):
-                fp8_block_gemm_out(a_fp8, a_sf, weight, scale, out[src * m : (src + 1) * m])
-        transport.done(slot)
+        with transport.boundary(slot):
+            transport.issue(x_fp8, x_sf, slot)
+            for src in (tp_rank, *transport.consume_order):
+                a_fp8, a_sf = transport.chunk(src, slot)
+                for weight, scale, out in zip(weights, weight_scales, outputs):
+                    fp8_block_gemm_out(a_fp8, a_sf, weight, scale, out[src * m : (src + 1) * m])
     except CeUnavailableError as exc:
         state.disable(str(exc))
-        raise
-    except Exception:
-        transport.reset()
         raise
     outputs = [drop_padding(out, batch_size, seq_len, padded_seq_len) for out in outputs]
     return [out if out.is_contiguous() else out.contiguous() for out in outputs]

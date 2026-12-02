@@ -841,23 +841,20 @@ def ce_gemm_reduce_scatter_impl(
         for start in range(0, m, chunk_rows):
             count = min(chunk_rows, m - start)
             slot = state.next_slot()
-            transport.begin(slot, Bf16RowsRegionLayout(count, n))
-            for i, dst in enumerate(transport.dest_order):
-                rows = slice(dst * m + start, dst * m + start + count)
-                block = staging[i * chunk_rows : i * chunk_rows + count]
-                fp8_block_gemm_out(x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, block)
-                transport.push(dst, slot, block)
-            rows = slice(tp_rank * m + start, tp_rank * m + start + count)
-            fp8_block_gemm_out(
-                x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, transport.own_view(slot)
-            )
-            transport.wait_all(slot)
-            fixed_order_reduce_bf16(transport.partials(slot), bias, out[start : start + count])
-            transport.done(slot)
+            with transport.boundary(slot):
+                transport.begin(slot, Bf16RowsRegionLayout(count, n))
+                for i, dst in enumerate(transport.dest_order):
+                    rows = slice(dst * m + start, dst * m + start + count)
+                    block = staging[i * chunk_rows : i * chunk_rows + count]
+                    fp8_block_gemm_out(x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, block)
+                    transport.push(dst, slot, block)
+                rows = slice(tp_rank * m + start, tp_rank * m + start + count)
+                fp8_block_gemm_out(
+                    x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, transport.own_view(slot)
+                )
+                transport.wait_all(slot)
+                fixed_order_reduce_bf16(transport.partials(slot), bias, out[start : start + count])
     except CeUnavailableError as exc:
         state.disable(str(exc))
-        raise
-    except Exception:
-        transport.reset()
         raise
     return out

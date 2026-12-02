@@ -557,6 +557,8 @@ def test_rs_op_chunks_destination_rows(tp, m, monkeypatch):
     for rank in range(tp):
 
         class Transport:
+            boundary = ce_workspace.CeWorkspace.boundary
+
             tp_size = tp
 
             def __init__(self):
@@ -724,6 +726,7 @@ def _state_logic(rank, world_size, device):
 
     state.effective = True
     state.transport = SimpleNamespace(
+        boundary=lambda slot: ce_workspace.CeWorkspace.boundary(state.transport, slot),
         tp_size=world_size,
         rank=rank,
         covers=lambda layout: True,
