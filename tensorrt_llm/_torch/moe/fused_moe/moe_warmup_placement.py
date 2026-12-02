@@ -996,7 +996,11 @@ class WarmupPlacementController:
         rows and the rows of generation requests with fewer than ``min_pos`` generated tokens are
         masked out. The masks go up through a pinned ring on the current stream."""
         if not self._counting():
-            if self.frozen and self._can_readapt():
+            if (
+                self.frozen
+                and self._can_readapt()
+                and self._step % self.settings.count_every_steps == 0
+            ):
                 self._post_freeze_rows.append(real_rows_of(requests, draft_len))
             return
         if self._step % self.settings.count_every_steps:
@@ -1063,6 +1067,9 @@ class WarmupPlacementController:
             not self._can_readapt()
             or self._next_readapt_check is None
             or step < self._next_readapt_check
+            or self._comm is None
+            or self._hist is None
+            or self._flag is None
         ):
             return
         from mpi4py import MPI
@@ -1119,6 +1126,7 @@ class WarmupPlacementController:
             self._maybe_readapt(step)
             return
         if self._counting_since is None and step >= self.settings.start_step:
+            assert self._flag is not None
             self._flag.fill_(1)
             self._counting_since = step
             logger.info(f"{_LOG} counters on at step {step}")
@@ -1135,19 +1143,23 @@ class WarmupPlacementController:
         resources); the placement and the rounds done stay."""
         if not self._finalized:
             return
+        prev_step = self._step
         self._step = -1
         if self.frozen:
             if self._can_readapt() and self._next_readapt_check is not None:
                 self._next_readapt_check = self.drift_config.readapt_cooldown_steps
                 self._post_freeze_rows.clear()
             return
+        assert self._flag is not None and self._hist is not None
         self._flag.fill_(0)
         self._hist.zero_()
         for bound in self._bounds:
             bound.fill_(-1)
         self._counting_since = None
         self._next_check = self.settings.start_step + self.settings.interval_steps
-        self._readapt_deadline = None
+        if self._readapt_deadline is not None:
+            remaining = max(1, self._readapt_deadline - max(0, prev_step))
+            self._readapt_deadline = self.settings.start_step + remaining
         self._rows_at_last_round = 0
         self._tracker.reset()
         for rows in self._live_rows.values():
@@ -1241,8 +1253,10 @@ class WarmupPlacementController:
                 plan = None
         plan = self._comm.bcast(plan, root=0)
         if plan is None:
-            decayed_glob = self._decay_counters(rows, glob, local)
+            decayed_glob = self._decay_counters(rows, local)
             if self.ep_rank == 0:
+                # Use configured settings.decay for float64 EMA forgetting (decoupled from int32
+                # overflow halving); decayed_glob already matches the exact post-decay counter base.
                 self._tracker.on_counters_decayed(decayed_glob, decay=self.settings.decay)
                 self._tracker.commit_probs(next_prob)
             logger.info(
@@ -1258,7 +1272,7 @@ class WarmupPlacementController:
         if applied is None:
             return  # skipped on every rank: the next boundary or the deadline tries again
         moved, nbytes = applied
-        decayed_glob = self._decay_counters(rows, glob, local)
+        decayed_glob = self._decay_counters(rows, local)
         if self.ep_rank == 0:
             self._tracker.on_counters_decayed(decayed_glob, decay=self.settings.decay)
             self._tracker.commit_probs(next_prob)
@@ -1273,9 +1287,7 @@ class WarmupPlacementController:
         if self.migrations_done >= self.settings.max_migrations:
             self._freeze(step)
 
-    def _decay_counters(
-        self, rows: int, glob: np.ndarray, local: np.ndarray
-    ) -> Optional[np.ndarray]:
+    def _decay_counters(self, rows: int, local: np.ndarray) -> Optional[np.ndarray]:
         """Every counter keeps ``decay`` of its value, so later rounds follow recent traffic; the
         next round's fresh rows count from here. A counter near the int32 limit on any rank halves
         them all (the planners use only their ratios). Collective on the EP group.
@@ -1284,6 +1296,7 @@ class WarmupPlacementController:
         matrix on rank 0 (None on other ranks) so per-rank floor rounding never drops counts."""
         from mpi4py import MPI
 
+        assert self._comm is not None and self._hist is not None
         first = self.layers[0]
         decay = self.settings.decay
         peak = self._comm.allreduce(int(local.max(initial=0)), op=MPI.MAX)
@@ -1293,11 +1306,12 @@ class WarmupPlacementController:
         if decay >= 1.0:
             return None
         self._hist.copy_(torch.floor(self._hist.double() * decay).to(torch.int32))
-        kept = np.floor(glob[0, : first.num_experts] * decay).sum()
-        self._rows_at_last_round = int(kept) // max(1, first.top_k)
+        decayed_local = np.floor(local.astype(np.float64) * decay).astype(np.int64)
+        kept_local = int(decayed_local[0, : first.num_experts].sum())
+        kept = int(self._comm.allreduce(kept_local, op=MPI.SUM))
+        self._rows_at_last_round = kept // max(1, first.top_k)
         if not self._tracker.uses_ema:
             return None
-        decayed_local = np.floor(local.astype(np.float64) * decay).astype(np.int64)
         decayed_glob = np.empty_like(decayed_local) if self.ep_rank == 0 else None
         self._comm.Reduce(decayed_local, decayed_glob, op=MPI.SUM, root=0)
         return decayed_glob
