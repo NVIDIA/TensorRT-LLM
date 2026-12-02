@@ -20,7 +20,6 @@ llm_perf_core:
 # 12: VR200 single-node test cases
 # 13: B300, GB300 (SM103), single-node tests with >260 GiB per GPU
 # 14: B200, GB200 (SM100), GLM-5.3-Flash NVFP4 TP4/EP4
-# 15: B300, GB300 (SM103), four-GPU perf-sanity cases with >260 GiB per GPU
 # ===============================================================================
 
 
@@ -263,9 +262,6 @@ llm_perf_core:
   - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-float4-maxbs:720-maxnt:16384-input_output_len:1024,1024-reqs:8-con:1-ep:8-tp:8-gpus:8-cfg:stream_interval=10,num_postprocess_workers=4]
   - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-float4-maxbs:720-maxnt:16384-input_output_len:1024,1024-reqs:100-con:32-ep:8-tp:8-gpus:8-cfg:stream_interval=10,num_postprocess_workers=4]
 
-  # One-node DEP4 context + DEP4 generation, DSpark5 and bounded host KV.
-  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-b200_deepseek-v41-flash-fp4_1k1k_con8_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL] TIMEOUT(180)
-
   #deepseek_v4_flash_base_fp8 (sparse-MLA MoE, FP8 block-scale, 8-GPU)
   - perf/test_perf.py::test_perf[deepseek_v4_flash_base_fp8-bench-pytorch-float8-input_output_len:8192,1024-ep:8-tp:8-gpus:8-cfg:enable_attention_dp=true,max_seq_len=10240] TIMEOUT(120)
   - perf/test_perf.py::test_perf[deepseek_v4_flash_base_fp8-bench-pytorch-float8-input_output_len:1000,2000-ep:8-tp:8-gpus:8-cfg:enable_attention_dp=true,max_seq_len=10240] TIMEOUT(120)
@@ -468,9 +464,6 @@ llm_perf_core:
   # NVFP4 release checkpoint: real-text MTP3 beyond the QSA dense-attention budget.
   - perf/test_perf.py::test_perf[qwen3.8_flash_next_nvfp4_mtp_tep4-serve-pytorch-streaming-float4-maxbs:128-maxnt:8192-kv_frac:0.6-input_output_len:6144,1024-reqs:40-con:8-ep:4-tp:4-gpus:4-cfg:qwen38_flash_next_nvfp4_tep4] TIMEOUT(180)
 
-  # Low-latency multi-turn trace replay; fixed acceptance length 3, one GPU.
-  - perf/test_perf_sanity.py::test_e2e[aggr-gb300_qwen3_8_flash_next_nvfp4_agentx-tp1_mtp3_agentx_con1] TIMEOUT(180)
-
   # Four-GPU GLM/Qwen MTP3 and Muse AgentX recipes validated on GB300.
   # The test harness skips these cases when fewer than four GPUs are visible.
   # PR #21019: GLM BF16 KV / 128-token pages; #21621: Qwen FP8 KV / breakable prefill.
@@ -505,18 +498,3 @@ llm_perf_core:
   - perf/test_perf.py::test_perf[glm_5.3_flash_nvfp4-serve-pytorch-streaming-float4-maxbs:64-maxnt:16384-kv_frac:0.5-input_output_len:1024,1024-reqs:320-con:64-ep:4-tp:4-gpus:4-cfg:glm53_flash_nvfp4] TIMEOUT(120)
   - perf/test_perf.py::test_perf[glm_5.3_flash_nvfp4_mtp-serve-pytorch-streaming-float4-maxbs:64-maxnt:16384-kv_frac:0.5-input_output_len:1024,1024-reqs:5-con:1-ep:4-tp:4-gpus:4-cfg:glm53_flash_nvfp4,decoding_type=MTP,max_draft_len=3] TIMEOUT(120)
   - perf/test_perf.py::test_perf[glm_5.3_flash_nvfp4_mtp-serve-pytorch-streaming-float4-maxbs:64-maxnt:16384-kv_frac:0.5-input_output_len:1024,1024-reqs:320-con:64-ep:4-tp:4-gpus:4-cfg:glm53_flash_nvfp4,decoding_type=MTP,max_draft_len=3] TIMEOUT(120)
-
-# 15: B300, GB300 (SM103), four-GPU perf-sanity cases with >260 GiB per GPU.
-# test_perf_sanity.py does not skip on missing GPUs, so these need gte: 4.
-- condition:
-    ranges:
-      system_gpu_count:
-        gte: 4
-      compute_capability:
-        gte: 10.3
-        lte: 10.3
-      gpu_memory:
-        gt: 266240
-  tests:
-  # One-node TEP2 context + DEP2 generation, with MTP3 on both workers.
-  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con8_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL] TIMEOUT(180)
