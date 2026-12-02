@@ -22,6 +22,9 @@ from types import SimpleNamespace
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
+from cbts.command import dryrun
+from cbts.command.native_common import native_impact_lines, native_inputs
+from cbts.coverage.collection.compact_db import merge_databases, write_leaf_database
 from cbts.coverage.collection.compiled_ops import (
     ANY_BACKEND,
     COMPILED_OPS_CASE_SUFFIX,
@@ -73,6 +76,7 @@ from cbts.coverage.selection.native_modeling_v2 import (
 )
 from cbts.coverage.selection.native_reference_index import NativeReferenceIndex
 from cbts.coverage.selection.native_scopes import EXTERNAL_NAMESPACES
+from cbts.coverage.selection.native_selection import UNCHANGED_SINCE_DB
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
     import_time_qualnames,
@@ -80,6 +84,8 @@ from cbts.coverage.selection.python_change_analysis import (
     qualname_source,
 )
 from cbts.coverage.selection.python_receivers import HOLE, Module, ReceiverIndex
+from cbts.coverage.selection.selector import CoverageSelector
+from cbts.coverage.selection.touch_db import TouchDB
 
 pytestmark = pytest.mark.cpu_only
 
@@ -540,3 +546,84 @@ def test_step4_hole_pattern_matching_and_python_bridge(tmp_path: Path) -> None:
     assert [b.key() for b in res_nb.fallbacks.ordered()] == [
         "bound_class:bindings.BasePeftCacheManager"
     ]
+
+
+def test_step5_selector_modes_borrowing_and_unchanged_no_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leaf1 = tmp_path / "leaf1.sqlite"
+    leaf2 = tmp_path / "leaf2.sqlite"
+    db_path = tmp_path / "cbts_touchmap.sqlite"
+    pad_touches = {("tensorrt_llm/pad.py", f"f{i}") for i in range(30)}
+    write_leaf_database(
+        leaf1,
+        stage="A10-PyTorch-1",
+        process_uid="p1",
+        touches={
+            "test_a.py::test_ok": {
+                ("tensorrt_llm/mod.py", "used_fn"),
+                ("tensorrt_llm/_torch/pyexecutor/py_executor.py", "PyExecutor.run"),
+            }
+            | pad_touches,
+            "test_b.py::test_safe": {("tensorrt_llm/other.py", "other_fn")} | pad_touches,
+        },
+        outcomes={
+            "test_a.py::test_ok": "passed",
+            "test_b.py::test_safe": "passed",
+        },
+    )
+    write_leaf_database(
+        leaf2,
+        stage="H100_PCIe-PyTorch-Ray-1",
+        process_uid="p2",
+        touches={
+            "test_b.py::test_safe": {("tensorrt_llm/other.py", "other_fn")},
+        },
+        outcomes={
+            "test_b.py::test_safe": "passed",
+        },
+    )
+    merge_databases([leaf1, leaf2], db_path)
+    (tmp_path / "tensorrt_llm").mkdir(parents=True, exist_ok=True)
+    mod_src = "def used_fn():\n    return 1\ndef unused_zero_row():\n    return 2\n"
+    (tmp_path / "tensorrt_llm/mod.py").write_text(mod_src, encoding="utf-8")
+
+    db = TouchDB.open(str(db_path))
+    sel_en = CoverageSelector(db, tmp_path, native_mode="enabled")
+    sel_enh = CoverageSelector(db, tmp_path, native_mode="enhanced")
+    monkeypatch.setattr(sel_enh, "_collection_source", lambda _p: mod_src)
+
+    diff = "@@ -3,2 +3,2 @@\n def unused_zero_row():\n-    return 1\n+    return 2\n"
+    cov_en = sel_en.decide(["tensorrt_llm/mod.py"], {"tensorrt_llm/mod.py": diff})
+    assert cov_en.ok
+    assert "A10-PyTorch" in cov_en.skippable
+    assert "test_b.py::test_safe" in cov_en.skippable["A10-PyTorch"]
+    assert "H100_PCIe-PyTorch-Ray" not in cov_en.skippable or (
+        "test_b.py::test_safe" not in cov_en.skippable["H100_PCIe-PyTorch-Ray"]
+    )
+
+    cov_enh = sel_enh.decide(["tensorrt_llm/mod.py"], {"tensorrt_llm/mod.py": diff})
+    assert cov_enh.ok
+    assert cov_enh.no_data_funcs == [f"tensorrt_llm/mod.py::unused_zero_row{UNCHANGED_SINCE_DB}"]
+    assert "test_b.py::test_safe" in cov_enh.skippable["H100_PCIe-PyTorch-Ray"]
+
+    lines = native_impact_lines(
+        {
+            "path": "cpp/a.cu",
+            "status": "mapped",
+            "case_count": 2,
+            "entries": ["torch_op:trtllm::x"],
+        }
+    )
+    assert lines[0] == "cpp/a.cu: mapped, 2 case(s)"
+    assert dryrun._fmt_native_impact([{"path": "cpp/a.cu", "status": "no_op"}])[0].startswith(
+        "native_impact"
+    )
+
+    (tmp_path / "native_prebuilt_imports.json").write_text('{"format": 3}\n', encoding="utf-8")
+    (tmp_path / "native_build_record_x86_64.json").write_text(
+        '{"format": 2, "arch": "x86_64"}\n', encoding="utf-8"
+    )
+    recs, man = native_inputs(coverage_db=db_path)
+    assert man == tmp_path / "native_prebuilt_imports.json"
+    assert recs == [tmp_path / "native_build_record_x86_64.json"]
