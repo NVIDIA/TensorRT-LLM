@@ -264,6 +264,7 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     import weakref
     from unittest.mock import patch
 
+    assert draft_head._gemm_u64_keys is not None and draft_head._gemm_signed_keys is not None
     u64_ref = weakref.ref(draft_head._gemm_u64_keys)
     signed_ref = weakref.ref(draft_head._gemm_signed_keys)
     initial_cap = draft_head._gemm_u64_keys.numel()
@@ -282,6 +283,7 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     # Restored growth succeeds and production retains retired buffers for the captured graph.
     big_tokens = draft_head.sample(x_big)
     torch.cuda.synchronize()
+    assert draft_head._gemm_u64_keys is not None
     assert draft_head._gemm_u64_keys.numel() >= initial_cap * 2
     assert big_tokens.shape == (initial_cap + 1,)
     gc.collect()
@@ -294,7 +296,9 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     ref_new = _ref_logits(x_new, draft_head.values, draft_head.scales)
     picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
     assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
-    assert torch.all(u64_ref()[:rows] == 0)
+    retired_u64 = u64_ref()
+    assert retired_u64 is not None
+    assert torch.all(retired_u64[:rows] == 0)
 
     # Signed key ordering across shards + partial-tile scale padding (2049 % 128 != 0):
     # positive winner on shard 1 must beat negative winner on shard 0.

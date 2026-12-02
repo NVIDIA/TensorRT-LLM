@@ -899,10 +899,13 @@ def argmax_add_base_fold_fast_row(
     vocab_offset: cutlass.Int32,
     best: cute.Tensor,
     width: cutlass.Constexpr,
+    scale_alpha: cutlass.Float32 = cutlass.Float32(1.0),
+    apply_alpha: cutlass.Constexpr = False,
 ):
-    """Bitwise-exact ``argmax(base + bf16(values))`` with balanced ``max.NaN.f32`` tree and skip."""
+    """Bitwise-exact ``argmax(base + bf16(values * alpha))`` with balanced ``max.NaN.f32`` tree."""
     for j in cutlass.range_constexpr(width):
-        values[j] = _add_round_bf16(base[j].to(cutlass.Float32), values[j])
+        val = values[j] * scale_alpha if cutlass.const_expr(apply_alpha) else values[j]
+        values[j] = _add_round_bf16(base[j].to(cutlass.Float32), val)
     if col0 + width > n:
         for j in cutlass.range_constexpr(width):
             if col0 + j >= n:

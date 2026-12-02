@@ -2010,6 +2010,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                             s_my_v[None, real_si * 4 + am_v],
                                             am_base_vec[None, am_v],
                                         )
+                                    am_apply_alpha: cutlass.Constexpr = (
+                                        self.sf_vec_size == 16)
                                     argmax_add_base_fold_fast_row(
                                         am_values,
                                         am_base_flat,
@@ -2018,6 +2020,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                         vocab_offset,
                                         am_best,
                                         32,
+                                        scale_alpha=alpha_f32,
+                                        apply_alpha=am_apply_alpha,
                                     )
                             cute.arch.barrier(
                                 barrier_id=self.epilog_sync_bar_id,
