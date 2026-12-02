@@ -212,3 +212,141 @@ def test_runner_variable_split_matches_uniform_split(
         torch.testing.assert_close(
             log_partition[finite], ref_log_partition[finite], rtol=1e-4, atol=1e-4
         )
+
+
+def _plan_runner_forward_factory(batch_size: int, seq_len_q: int, num_heads: int):
+    """Build inputs and a ``run(split_kv)`` closure for a uniform-split
+    comparison case; KV slots 0..page_size*blocks-1 hold distinct random
+    values, so any dropped split changes the result."""
+    import cutlass
+
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLNVMlaDecodeBlackwellRunner
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    latent_dim, rope_dim, page_size = 512, 64, 64
+    blocks_per_sequence = 1024
+    num_pages = batch_size * blocks_per_sequence
+    softmax_scale = 1.0 / math.sqrt(latent_dim + rope_dim)
+    q_storage = (
+        torch.randn(batch_size, seq_len_q, num_heads, latent_dim + rope_dim, device=device) * 0.1
+    ).to(torch.float8_e4m3fn)
+    cache_storage = (
+        torch.randn(num_pages, page_size, latent_dim + rope_dim, device=device) * 0.1
+    ).to(torch.float8_e4m3fn)
+    q_latent = q_storage[..., :latent_dim].permute(2, 3, 1, 0)
+    q_rope = q_storage[..., latent_dim:].permute(2, 3, 1, 0)
+    c_latent = cache_storage[..., :latent_dim].permute(1, 2, 0)
+    c_rope = cache_storage[..., latent_dim:].permute(1, 2, 0)
+    page_table = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .view(batch_size, blocks_per_sequence)
+        .transpose(0, 1)
+    )
+    cache_seqs = torch.full(
+        (batch_size,), blocks_per_sequence * page_size, dtype=torch.int32, device=device
+    )
+    kv_bounds = cache_seqs.repeat_interleave(seq_len_q).contiguous()
+    runner = CuteDSLNVMlaDecodeBlackwellRunner(
+        in_dtype=cutlass.Float8E4M3FN,
+        num_heads=num_heads,
+        seq_len_q=seq_len_q,
+        page_size=page_size,
+        max_batch_size=batch_size,
+        emit_softmax_stats=True,
+    )
+    workspace = torch.empty(
+        runner.get_max_padded_workspace_size(
+            num_heads, seq_len_q, latent_dim, batch_size, cutlass.Float32
+        ),
+        device=device,
+        dtype=torch.uint8,
+    )
+
+    def run(split_kv):
+        output_storage = torch.full(
+            (batch_size, seq_len_q, num_heads, latent_dim),
+            7.0,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        stats = torch.zeros(batch_size * seq_len_q, num_heads, 2, device=device)
+        inputs = [
+            q_latent,
+            q_rope,
+            c_latent,
+            c_rope,
+            page_table,
+            cache_seqs,
+            output_storage.permute(2, 3, 1, 0),
+            workspace,
+            stats,
+            kv_bounds,
+            torch.tensor([softmax_scale], device=device),
+            torch.tensor([1.0], device=device),
+        ]
+        runner.forward(inputs, tactic=((128, 128), (128, 256), split_kv, False))
+        torch.cuda.synchronize()
+        return output_storage.float(), stats
+
+    return run
+
+
+def _assert_matches_unsplit(out, ref_out, stats, ref_stats):
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+    log_partition = stats[:, :, 0] + stats[:, :, 1].log()
+    ref_log_partition = ref_stats[:, :, 0] + ref_stats[:, :, 1].log()
+    finite = torch.isfinite(ref_log_partition)
+    assert torch.equal(torch.isfinite(log_partition), finite)
+    torch.testing.assert_close(
+        log_partition[finite], ref_log_partition[finite], rtol=1e-4, atol=1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    "num_heads, seq_len_q, split_kv",
+    [
+        (32, 1, 8),
+        (64, 1, 8),
+    ],
+    ids=["4-band-lt48-rows", "2-band-48..128-rows"],
+)
+def test_runner_uniform_split_covers_every_reducer_band(
+    num_heads: int, seq_len_q: int, split_kv: int
+) -> None:
+    """The fp8 kernel's parallel reduction spans 4, 2 and 1 D-band tiles for
+    packed query rows below 48, 48..128 and above 128. Each band must reduce
+    a uniformly split long request to the same result as the unsplit one.
+
+    The two cases here cover the 4-band (32 rows) and 2-band (64 rows)
+    kernels; the 1-band kernel needs 129+ packed rows, which no single
+    request can pack (num_heads <= 128), so it is covered by the multi-row
+    case below. The output is sentinel-initialized so a reduction that skips
+    any of its partials fails the comparison instead of passing on stale
+    zeros.
+    """
+    run = _plan_runner_forward_factory(1, seq_len_q, num_heads)
+    ref_out, ref_stats = run(1)
+    out, stats = run(split_kv)
+    _assert_matches_unsplit(out, ref_out, stats, ref_stats)
+
+
+def test_runner_multi_row_split_reduces_over_one_band() -> None:
+    """256 packed query rows (H=128, seq_len_q=2) run the single-D-band
+    reduction kernel; its full 32-way uniform split must match the unsplit
+    output over all 512 latent dims."""
+    run = _plan_runner_forward_factory(1, 2, 128)
+    ref_out, ref_stats = run(1)
+    out, stats = run(32)
+    _assert_matches_unsplit(out, ref_out, stats, ref_stats)
+
+
+def test_runner_64_slot_uniform_split_matches_unsplit() -> None:
+    """A single long request uses the fp8 kernel's full 64-slot uniform split
+    (the cap widened in this change); with no ``block_split_kvs`` every slot
+    must contribute, and the result must match the unsplit reference."""
+    run = _plan_runner_forward_factory(1, 1, 128)
+    ref_out, ref_stats = run(1)
+    out, stats = run(64)
+    _assert_matches_unsplit(out, ref_out, stats, ref_stats)

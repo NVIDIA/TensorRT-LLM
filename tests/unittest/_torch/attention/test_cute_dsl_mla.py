@@ -108,6 +108,29 @@ def test_mla_decode_uniform_split_cap_follows_kernel_dtype(monkeypatch) -> None:
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
+def test_mla_decode_multi_row_tiles_keep_the_multi_row_split_cap(monkeypatch) -> None:
+    """A single batch whose query rows span two M tiles (B == 1, B*S != 1)
+    stays under the multi-row cap even on the fp8 kernel whose cap is 64.
+
+    ``get_default_split_kv`` widens to ``_MAX_SPLIT_KV`` only for a lone
+    query-tile row (B * num_q_tiles == 1); any larger row count must clamp to
+    ``_MULTI_ROW_MAX_SPLIT_KV`` so the grid isn't over-provisioned for the
+    batch's dominant single-tile rows. num_heads=128, seq_len_q=2 packs the
+    256 query rows into two 128-row M tiles.
+    """
+    import cutlass
+
+    runner_cls = _mla_decode_runner_cls()
+    monkeypatch.setattr(runner_cls, "_get_max_active_blocks", classmethod(lambda cls: 296))
+    fp8 = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=2, page_size=32)
+    assert runner_cls.get_num_q_tiles(128, 2) == 2
+    assert fp8.default_tactic(1)[2] == runner_cls._MULTI_ROW_MAX_SPLIT_KV
+    # The widening still applies to a true single-tile request.
+    fp8_s1 = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=1, page_size=32)
+    assert fp8_s1.default_tactic(1)[2] == runner_cls._MAX_SPLIT_KV
+
+
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
 @pytest.mark.parametrize("num_heads", [8, 128])
 def test_mla_decode_split_kv_workspace_rows_cover_every_bucket(num_heads: int) -> None:
     """The CUDA-graph workspace is sized once, so its row bound must cover every
