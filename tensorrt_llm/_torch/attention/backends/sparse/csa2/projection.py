@@ -7,15 +7,31 @@ powers of two: the same E4M3 weight then has exact UE8M0 1x32 scales, and the at
 to MXFP8 instead of 1x128 FP8 blocks.
 """
 
+import os
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm import _jit_share as jit_share
+from tensorrt_llm._torch.autotuner import (
+    AutoTuner,
+    BuildStrategy,
+    DistributedTuningStrategy,
+    OptimizationProfile,
+    TunableRunner,
+    TuningConfig,
+    autotune,
+)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import mxfp8_gemm_autotuned
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modules.mxfp8_swapab import (
+    alloc_tma_padded,
+    can_tma_pad_input,
+    tma_padded_row_target,
+)
 from tensorrt_llm._utils import get_sm_version
 
 if TYPE_CHECKING:
@@ -304,7 +320,7 @@ def rms_norm_mxfp8(
     if quantize:
         # The scale layout's padding rows are written too.
         programs = triton.cdiv(rows, 128) * 128
-        quantized = torch.empty((rows, width), device=x.device, dtype=torch.float8_e4m3fn)
+        quantized, _ = alloc_tma_padded(rows, width, dtype=torch.float8_e4m3fn, device=x.device)
         scales = torch.empty(programs * (width // 32), device=x.device, dtype=torch.uint8)
     if rows:
         pdl = _pdl()
@@ -354,7 +370,7 @@ def mxfp8_quantize_rows(
         )
     rows, width = x.shape
     padded_rows = triton.cdiv(rows, 128) * 128
-    quantized = torch.empty((rows, width), device=x.device, dtype=torch.float8_e4m3fn)
+    quantized, _ = alloc_tma_padded(rows, width, dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty(padded_rows * (width // 32), device=x.device, dtype=torch.uint8)
     if rows:
         pdl = _pdl()
@@ -391,6 +407,14 @@ def projection_backends(rows: int, allowed_backends: tuple[str, ...]) -> tuple[s
     """The MXFP8 GEMM candidates of a ``rows``-row projection (``PROJECTION_CUTE_DSL_ROWS``)."""
     if rows <= PROJECTION_CUTE_DSL_ROWS:
         kept = tuple(backend for backend in allowed_backends if backend != "flashinfer_cutlass")
+        if (
+            12 <= rows <= PROJECTION_CUTE_DSL_ROWS
+            and "cutedsl_dense" in kept
+            and "cutedsl_splitk" not in kept
+            and get_sm_version() in (100, 103)
+            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+        ):
+            kept = (*kept, "cutedsl_splitk")
         if kept:
             return kept
     return allowed_backends
@@ -1115,7 +1139,207 @@ def _kernel_type() -> type:
     return GroupedOutputGemm
 
 
+CSA2_GROUPED_OUTPUT_AUTOTUNED_OP = "trtllm::csa2_grouped_output_mxfp8"
+_COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
 _COMPILED = {}
+
+
+class _GroupedOutputTactic(NamedTuple):
+    tile: tuple[int, int]
+    cluster: tuple[int, int]
+    swizzle_size: int = 1
+    raster_along_m: bool = True
+    b_evict_first: bool = False
+    early_pdl_mode: int = 0
+    pdl_prefetch_b: int = 0
+
+
+# Curated Low-M / Mid-M / High-M (M693 / M519 / M322) grouped O-A persistent CuTe DSL tactics.
+# Includes both pfb=0 and pfb>0 so AutoTuner decouples PDL prefetch from fast epilogue v2.
+_GROUPED_OUTPUT_TACTICS: tuple[_GroupedOutputTactic, ...] = (
+    # Low-M (rows <= 128)
+    _GroupedOutputTactic((128, 64), (1, 1), 1, True, True, 0, 0),
+    _GroupedOutputTactic((128, 64), (1, 1), 1, False, True, 1, 8),
+    _GroupedOutputTactic((128, 128), (1, 1), 1, True, True, 0, 0),
+    _GroupedOutputTactic((128, 128), (1, 1), 1, True, True, 1, 4),
+    # Mid-M / High-M (rows > 128, including M693 256x128 rm=False & 256x192 / 256x256)
+    _GroupedOutputTactic((256, 128), (2, 1), 1, True, False, 0, 0),
+    _GroupedOutputTactic((256, 128), (2, 1), 1, False, False, 0, 0),
+    _GroupedOutputTactic((256, 128), (2, 1), 1, False, True, 1, 4),
+    _GroupedOutputTactic((256, 128), (2, 1), 1, False, False, 2, 0),
+    _GroupedOutputTactic((256, 192), (2, 1), 1, True, True, 0, 0),
+    _GroupedOutputTactic((256, 256), (2, 1), 1, True, False, 0, 0),
+    _GroupedOutputTactic((256, 256), (2, 1), 8, False, False, 0, 0),
+    _GroupedOutputTactic((256, 256), (2, 2), 1, True, False, 0, 0),
+    _GroupedOutputTactic((256, 256), (2, 2), 1, True, True, 2, 0),
+)
+
+
+def _default_grouped_output_tactic(rows: int) -> _GroupedOutputTactic:
+    if rows <= 128:
+        return _GroupedOutputTactic((128, 64), (1, 1), 1, True, True, 0, 0)
+    return _GroupedOutputTactic((256, 128), (2, 1), 1, True, False, 0, 0)
+
+
+def _run_grouped_output_mxfp8(
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    *,
+    quantize_output: bool,
+    tactic: _GroupedOutputTactic,
+    cache: dict | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    import cutlass
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+
+    groups, rows, depth = quantized.shape
+    rank = weight.shape[1]
+    tile, cluster = tactic.tile, tactic.cluster
+    reclaim_sc = quantize_output
+    wide_fp8_epi = quantize_output and tile[1] % 64 == 0 and rank % 64 == 0
+    store = cache if isinstance(cache, jit_share.SharedKernelCache) else _COMPILED
+    key = (
+        quantized.device.index,
+        tile,
+        cluster,
+        tactic.swizzle_size,
+        tactic.raster_along_m,
+        tactic.b_evict_first,
+        tactic.early_pdl_mode,
+        tactic.pdl_prefetch_b,
+        reclaim_sc,
+        wide_fp8_epi,
+        rank,
+        depth,
+        groups,
+        quantize_output,
+    )
+    if key not in store and torch.cuda.is_current_stream_capturing():
+        return None
+    sf_rows = triton.cdiv(rows, 128) * 128
+    if quantize_output:
+        projected, _ = alloc_tma_padded(
+            rows, groups * rank, dtype=torch.float8_e4m3fn, device=quantized.device
+        )
+        projected_scale = torch.empty(
+            sf_rows * groups * rank // 32, device=quantized.device, dtype=torch.uint8
+        )
+    else:
+        projected = torch.empty(
+            (rows, groups * rank), device=quantized.device, dtype=torch.bfloat16
+        )
+        projected_scale = projected
+    tensors = (quantized, weight, scales, weight_scale, projected, projected_scale)
+    if key not in store:
+        dtypes = (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            cutlass.Float8E8M0FNU,
+            cutlass.Float8E4M3FN if quantize_output else cutlass.BFloat16,
+            cutlass.Uint8,
+        )
+        pointers = [
+            make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+            for tensor, dtype in zip(tensors, dtypes)
+        ]
+        kernel = _kernel_type()(
+            32,
+            tile,
+            cluster,
+            use_prefetch=False,
+            swizzle_size=tactic.swizzle_size,
+            raster_along_m=tactic.raster_along_m,
+            mxfp8_out=quantize_output,
+            reclaim_sc=reclaim_sc,
+            b_evict_first=tactic.b_evict_first,
+            wide_fp8_epi=wide_fp8_epi,
+            early_pdl=tactic.early_pdl_mode > 0,
+            early_pdl_mode=tactic.early_pdl_mode if tactic.early_pdl_mode > 0 else 1,
+            pdl_prefetch_b=tactic.pdl_prefetch_b,
+        )
+        active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
+        store[key] = cute.compile(
+            kernel.wrapper_grouped,
+            rows,
+            sf_rows // 128,
+            rank,
+            depth,
+            groups,
+            *pointers,
+            cute.runtime.from_dlpack(alpha),
+            active,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--opt-level 2 --enable-tvm-ffi",
+        )
+    store[key](rows, sf_rows // 128, *(tensor.data_ptr() for tensor in tensors), alpha)
+    return (projected, projected_scale) if quantize_output else projected
+
+
+class GroupedOutputMXFP8Runner(TunableRunner):
+    """AutoTuner runner for the grouped MXFP8 O-A projection with Fast Epilogue v2."""
+
+    tuning_config = TuningConfig(
+        cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+        build_strategy=BuildStrategy.SHARED,
+    )
+    kernel_cache: ClassVar[dict] = _COMPILED
+    primes_cached_tactics: ClassVar[bool] = True
+
+    def __init__(self, quantize_output: bool) -> None:
+        self.quantize_output = quantize_output
+
+    def unique_id(self) -> tuple[bool]:
+        return (self.quantize_output,)
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list[int]:
+        quantized, scales, weight, weight_scale, alpha = inputs
+        rows = quantized.shape[1]
+        rank = weight.shape[1]
+        valid: list[int] = []
+        for idx, tactic in enumerate(_GROUPED_OUTPUT_TACTICS):
+            tile, cluster = tactic.tile, tactic.cluster
+            if rows <= 128:
+                if tile[0] > 128:
+                    continue
+            else:
+                if tile[0] <= 128:
+                    continue
+                if tile[1] == 256 and rank % 256 != 0:
+                    continue
+                if cluster[1] > 1 and rank < tile[1] * cluster[1]:
+                    continue
+                if tactic.swizzle_size > 1 and rows < 2048:
+                    continue
+                if tactic.early_pdl_mode == 2 and not self.quantize_output:
+                    continue
+            valid.append(idx)
+        return valid
+
+    def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1):
+        quantized, scales, weight, weight_scale, alpha = inputs
+        if tactic == -1:
+            cfg = _default_grouped_output_tactic(quantized.shape[1])
+        else:
+            cfg = _GROUPED_OUTPUT_TACTICS[tactic]
+        return _run_grouped_output_mxfp8(
+            quantized,
+            scales,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=self.quantize_output,
+            tactic=cfg,
+            cache=self.kernel_cache,
+        )
 
 
 def grouped_output_mxfp8(
@@ -1128,6 +1352,7 @@ def grouped_output_mxfp8(
     *,
     quantize_output: bool = False,
     prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    tune: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Grouped O-A of BF16 attention output with inverse RoPE, as MXFP8 GEMMs.
 
@@ -1139,11 +1364,6 @@ def grouped_output_mxfp8(
     CUTLASS-swizzled UE8M0 scales as ``mxfp8_quantize`` lays them out. Returns None while
     a graph capture would have to compile the GEMM.
     """
-    import cutlass
-    import cutlass.cute as cute
-
-    from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-
     rows = output.shape[0]
     groups, rank, depth = weight.shape
     if (
@@ -1168,69 +1388,74 @@ def grouped_output_mxfp8(
         or rank % 128
     ):
         raise ValueError("CSA2 grouped MXFP8 O-A projection got an unsupported input")
-    # Measured on GB300: up to 128 rows the GEMM streams the weight, which one-CTA 128x64
-    # tiles spread over twice the SMs of 128x128 ones; 2-CTA 256x128 tiles beyond.
-    if rows <= 128:
-        tile, cluster = (128, 64), (1, 1)
-    else:
-        tile, cluster = (256, 128), (2, 1)
-    key = (output.device.index, tile, rank, depth, groups, quantize_output)
-    if key not in _COMPILED and torch.cuda.is_current_stream_capturing():
-        return None
-    sf_rows = triton.cdiv(rows, 128) * 128
     quantized, scales = (
         prequantized
         if prequantized is not None
         else inverse_rope_mxfp8(output, positions, cos_sin, groups)
     )
-    if quantize_output:
-        projected = torch.empty(
-            (rows, groups * rank), device=output.device, dtype=torch.float8_e4m3fn
-        )
-        projected_scale = torch.empty(
-            sf_rows * groups * rank // 32, device=output.device, dtype=torch.uint8
-        )
+    if tune is None:
+        from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
+
+        tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
+    runner = GroupedOutputMXFP8Runner(quantize_output)
+    inputs = [quantized, scales, weight, weight_scale, alpha]
+    tuner = AutoTuner.get()
+    if tune:
+        with autotune(tune_mode=True, skip_dynamic_tuning_buckets=True, quiet=True):
+            _, tactic = tuner.choose_one(
+                CSA2_GROUPED_OUTPUT_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
+            )
     else:
-        projected = torch.empty((rows, groups * rank), device=output.device, dtype=torch.bfloat16)
-        projected_scale = projected
-    tensors = (quantized, weight, scales, weight_scale, projected, projected_scale)
-    if key not in _COMPILED:
-        dtypes = (
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E8M0FNU,
-            cutlass.Float8E8M0FNU,
-            cutlass.Float8E4M3FN if quantize_output else cutlass.BFloat16,
-            cutlass.Uint8,
+        hit, _, tactic, _ = tuner.profiling_cache.search_cache(
+            CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+            [runner],
+            tuple(t.shape for t in inputs),
+            runner.tuning_config,
+            apply_map_to_tuning_buckets=False,
         )
-        pointers = [
-            make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-            for tensor, dtype in zip(tensors, dtypes)
-        ]
-        kernel = _kernel_type()(32, tile, cluster, mxfp8_out=quantize_output)
-        active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
-        _COMPILED[key] = cute.compile(
-            kernel.wrapper_grouped,
-            rows,
-            sf_rows // 128,
-            rank,
-            depth,
-            groups,
-            *pointers,
-            cute.runtime.from_dlpack(alpha),
-            active,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--opt-level 2 --enable-tvm-ffi",
-        )
-    _COMPILED[key](rows, sf_rows // 128, *(tensor.data_ptr() for tensor in tensors), alpha)
-    return (projected, projected_scale) if quantize_output else projected
+        if not hit:
+            tactic = -1
+    return runner(inputs, tactic=tactic)
 
 
 _DENSE_TILE, _DENSE_CLUSTER = (256, 256), (2, 2)
 
 
-def _dense_key(device: torch.device, columns: int, depth: int) -> tuple:
-    return ("dense", device.index, _DENSE_TILE, _DENSE_CLUSTER, columns, depth)
+def _dense_key(
+    device: torch.device,
+    columns: int,
+    depth: int,
+    tile: tuple[int, int] = _DENSE_TILE,
+    cluster: tuple[int, int] = _DENSE_CLUSTER,
+    swizzle_size: int = 1,
+    raster_along_m: bool = True,
+    b_evict_first: bool = False,
+    early_pdl_mode: int = 0,
+    pdl_prefetch_b: int = 0,
+) -> tuple:
+    if (
+        tile == _DENSE_TILE
+        and cluster == _DENSE_CLUSTER
+        and swizzle_size == 1
+        and raster_along_m
+        and not b_evict_first
+        and early_pdl_mode == 0
+        and pdl_prefetch_b == 0
+    ):
+        return ("dense", device.index, tile, cluster, columns, depth)
+    return (
+        "dense",
+        device.index,
+        tile,
+        cluster,
+        swizzle_size,
+        raster_along_m,
+        b_evict_first,
+        early_pdl_mode,
+        pdl_prefetch_b,
+        columns,
+        depth,
+    )
 
 
 def dense_mxfp8_gemm_compiled(device: torch.device, columns: int, depth: int) -> bool:
@@ -1246,6 +1471,15 @@ def dense_mxfp8_gemm(
     weight_scale: torch.Tensor,
     alpha: torch.Tensor,
     out: torch.Tensor | None = None,
+    *,
+    tile: tuple[int, int] = _DENSE_TILE,
+    cluster: tuple[int, int] = _DENSE_CLUSTER,
+    swizzle_size: int = 1,
+    raster_along_m: bool = True,
+    b_evict_first: bool = False,
+    early_pdl: bool = False,
+    early_pdl_mode: int = 1,
+    pdl_prefetch_b: int = 0,
 ) -> torch.Tensor:
     """BF16 ``activation @ weight.T`` of MXFP8 operands on the persistent CuTe DSL GEMM.
 
@@ -1268,7 +1502,7 @@ def dense_mxfp8_gemm(
         or weight.dtype != torch.float8_e4m3fn
         or weight.shape[1] != depth
         or depth % 128
-        or columns % 256
+        or columns % 128
         or activation_scale.dtype != torch.uint8
         or activation_scale.numel() != triton.cdiv(rows, 128) * 128 * depth // 32
         or weight_scale.dtype != torch.uint8
@@ -1281,20 +1515,36 @@ def dense_mxfp8_gemm(
         )
     ):
         raise ValueError("CSA2 dense MXFP8 GEMM got an unsupported input")
-    tile, cluster = _DENSE_TILE, _DENSE_CLUSTER
-    key = _dense_key(activation.device, columns, depth)
-    sf_rows = triton.cdiv(rows, 128) * 128
-    if (
+    epdl_mode = early_pdl_mode if early_pdl else 0
+    key = _dense_key(
+        activation.device,
+        columns,
+        depth,
+        tile=tile,
+        cluster=cluster,
+        swizzle_size=swizzle_size,
+        raster_along_m=raster_along_m,
+        b_evict_first=b_evict_first,
+        early_pdl_mode=epdl_mode,
+        pdl_prefetch_b=pdl_prefetch_b,
+    )
+    use_caller_out = (
         out is not None
         and out.shape == (rows, columns)
         and out.dtype == torch.bfloat16
         and out.device == activation.device
         and out.is_contiguous()
         and out.data_ptr() % 16 == 0
-    ):
+    )
+    target_rows = tma_padded_row_target(rows)
+    rows_exec = (
+        target_rows if (not use_caller_out and can_tma_pad_input(activation, target_rows)) else rows
+    )
+    sf_rows = triton.cdiv(rows_exec, 128) * 128
+    if out is not None and use_caller_out:
         output = out
     else:
-        output = torch.empty((rows, columns), device=activation.device, dtype=torch.bfloat16)
+        output = torch.empty((rows_exec, columns), device=activation.device, dtype=torch.bfloat16)
     tensors = (activation, weight, activation_scale, weight_scale, output, output)
     if key not in _COMPILED:
         dtypes = (
@@ -1310,11 +1560,22 @@ def dense_mxfp8_gemm(
             for tensor, dtype in zip(tensors, dtypes)
         ]
         # One group of the grouped O-A kernel is a plain [M, N] GEMM.
-        kernel = _kernel_type()(32, tile, cluster)
+        kernel = _kernel_type()(
+            32,
+            tile,
+            cluster,
+            use_prefetch=False,
+            swizzle_size=swizzle_size,
+            raster_along_m=raster_along_m,
+            b_evict_first=b_evict_first,
+            early_pdl=early_pdl,
+            early_pdl_mode=early_pdl_mode,
+            pdl_prefetch_b=pdl_prefetch_b,
+        )
         active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
         _COMPILED[key] = cute.compile(
             kernel.wrapper_grouped,
-            rows,
+            rows_exec,
             sf_rows // 128,
             columns,
             depth,
@@ -1325,8 +1586,8 @@ def dense_mxfp8_gemm(
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--opt-level 2 --enable-tvm-ffi",
         )
-    _COMPILED[key](rows, sf_rows // 128, *(tensor.data_ptr() for tensor in tensors), alpha)
-    return output
+    _COMPILED[key](rows_exec, sf_rows // 128, *(tensor.data_ptr() for tensor in tensors), alpha)
+    return output[:rows] if rows_exec != rows else output
 
 
 @cache

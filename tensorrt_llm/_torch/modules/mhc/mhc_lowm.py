@@ -134,6 +134,36 @@ def _compiled_post_collapse_norm(
     )
 
 
+# Static 2-slot pre-zeroed MXFP8 scale-factor ping-pong ring for low-M non-128-aligned steps
+# (ZERO_SF): padding rows [M, pad_up(M, 128)) remain permanently zero without per-step memset.
+_STATIC_MXFP8_SF_RING: dict[tuple[int, int, int], list] = {}
+_ZERO_SF_MAX_TOKENS = 256
+
+
+def _get_mxfp8_scale_buffer(m: int, hidden: int, device: torch.device) -> torch.Tensor:
+    sf_row_bytes = hidden // 32
+    padded_rows = pad_up(m, 128)
+    nbytes = padded_rows * sf_row_bytes
+    if m % 128 == 0:
+        return torch.empty((nbytes,), dtype=torch.uint8, device=device)
+    if m <= _ZERO_SF_MAX_TOKENS and _device_supported():
+        key = (device.index, m, hidden)
+        entry = _STATIC_MXFP8_SF_RING.get(key)
+        if entry is None and not torch.cuda.is_current_stream_capturing():
+            entry = _STATIC_MXFP8_SF_RING[key] = [
+                torch.zeros((nbytes,), dtype=torch.uint8, device=device),
+                torch.zeros((nbytes,), dtype=torch.uint8, device=device),
+                0,
+            ]
+        if entry is not None:
+            sf = entry[entry[2]]
+            entry[2] ^= 1
+            return sf
+    sf = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+    sf[(m // 128) * 128 * sf_row_bytes :].zero_()
+    return sf
+
+
 def _quantized_outputs(
     m: int, hidden: int, device: torch.device, mxfp8: bool, nvfp4_scale: torch.Tensor | None
 ) -> tuple[str | None, tuple[torch.Tensor, torch.Tensor] | None, int]:
@@ -141,12 +171,12 @@ def _quantized_outputs(
     (``torch.ops.trtllm.mxfp8_quantize(x, True)`` / ``fp4_quantize(x, scale, 16, False, False)``),
     and the global-scale address."""
     if mxfp8:
+        from ..mxfp8_swapab import alloc_tma_padded
+
+        q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
         return (
             "mxfp8",
-            (
-                torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=device),
-                torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device),
-            ),
+            (q, _get_mxfp8_scale_buffer(m, hidden, device)),
             0,
         )
     if nvfp4_scale is not None:

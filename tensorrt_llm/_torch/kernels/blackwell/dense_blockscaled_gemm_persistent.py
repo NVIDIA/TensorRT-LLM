@@ -52,13 +52,83 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
+from cutlass._mlir import ir as _mlir_ir
+from cutlass._mlir.dialects import arith as _mlir_arith
+from cutlass._mlir.dialects import builtin as _mlir_builtin
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._utils import get_sm_version
+
 from .custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
+from .ptx_helpers import _policy_evict_first, _policy_evict_last
 from .utils import (TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents,
                     griddepcontrol_wait, is_power_of_2)
+
+
+@dsl_user_op
+def _st_global_u32_na(addr: cutlass.Int64,
+                      val: cutlass.Uint32,
+                      *,
+                      loc=None,
+                      ip=None) -> None:
+    """Store 32 bits to global memory bypassing L1 allocation."""
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip),
+         val.ir_value(loc=loc, ip=ip)],
+        "st.global.L1::no_allocate.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _f32_to_e4m3_u8(val: cutlass.Float32,
+                    *,
+                    loc=None,
+                    ip=None) -> cutlass.Uint8:
+    """Convert one FP32 value to a saturated E4M3FN byte."""
+    u16 = cutlass.Uint16(
+        llvm.inline_asm(
+            cutlass.Uint16.mlir_type,
+            [val.ir_value(loc=loc, ip=ip)],
+            "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $1;",
+            "=h,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        ))
+    return cutlass.Uint8(u16 & cutlass.Uint16(0xFF))
+
+
+@dsl_user_op
+def _e4m3_u8_to_f32(byte_val: cutlass.Uint8,
+                    *,
+                    loc=None,
+                    ip=None) -> cutlass.Float32:
+    """Convert one E4M3FN byte to FP32."""
+    u16 = cutlass.Uint16(byte_val)
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [u16.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 h2; .reg .b16 h0, h1; "
+            "cvt.rn.f16x2.e4m3x2 h2, $1; mov.b32 {h0, h1}, h2; cvt.f32.f16 $0, h0; }",
+            "=f,h",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        ))
 
 
 @dsl_user_op
@@ -137,6 +207,243 @@ def _bf16x2_abs_max(a: cutlass.Uint32,
             ip=ip))
 
 
+# SM103 NVFP4 K=96 tcgen05 instruction descriptor field shifts.
+_U96_BIT_B_SF_ID = 4
+_U96_BIT_A_FORMAT = 7
+_U96_BIT_B_FORMAT = 10
+_U96_BIT_A_MAJOR = 15
+_U96_BIT_B_MAJOR = 16
+_U96_BIT_N_DIM = 17
+_U96_BIT_SCALE_FORMAT = 23
+_U96_BIT_M_DIM = 24
+_U96_BIT_A_SF_ID = 29
+_U96_BIT_K_SIZE = 31
+
+
+def _u96_build_idesc(
+    umma_m: int,
+    umma_n: int,
+    scale_format: int,
+    k_size_bit: int,
+    a_sf_id: int = 0,
+    b_sf_id: int = 0,
+) -> int:
+    """Build an SM103 tcgen05.mma block16 instruction descriptor for K=96/K=64."""
+    desc = 0
+    desc |= (1 & 0x7) << _U96_BIT_A_FORMAT
+    desc |= (1 & 0x7) << _U96_BIT_B_FORMAT
+    desc |= (0 & 0x1) << _U96_BIT_A_MAJOR
+    desc |= (0 & 0x1) << _U96_BIT_B_MAJOR
+    desc |= ((umma_n >> 3) & 0x3F) << _U96_BIT_N_DIM
+    desc |= (scale_format & 0x1) << _U96_BIT_SCALE_FORMAT
+    desc |= ((umma_m >> 4) & 0x1F) << _U96_BIT_M_DIM
+    desc |= (a_sf_id & 0x3) << _U96_BIT_A_SF_ID
+    desc |= (b_sf_id & 0x3) << _U96_BIT_B_SF_ID
+    desc |= (k_size_bit & 0x1) << _U96_BIT_K_SIZE
+    return desc & 0xFFFFFFFF
+
+
+def _u96_smem_desc_to_i64(val: _mlir_ir.Value) -> _mlir_ir.Value:
+    return _mlir_builtin.unrealized_conversion_cast(
+        [_mlir_ir.IntegerType.get_signless(64)], [val])
+
+
+def _u96_tmem_ptr_to_i32(val: _mlir_ir.Value) -> _mlir_ir.Value:
+    return _mlir_builtin.unrealized_conversion_cast(
+        [_mlir_ir.IntegerType.get_signless(32)], [val])
+
+
+def _u96_as_val(it) -> _mlir_ir.Value:
+    return it.value if hasattr(it, "value") else it
+
+
+@dsl_user_op
+def _u96_tcgen05_mma_nvfp4(
+    *,
+    cta_group: int,
+    d_tmem_i32,
+    a_desc_i64,
+    b_desc_i64,
+    idesc_i32,
+    enable_input_d_i32,
+    sfa_tmem_i32,
+    sfb_tmem_i32,
+    loc=None,
+    ip=None,
+) -> None:
+    """Issue a single SM103 NVFP4 block16 tcgen05.mma instruction."""
+    llvm.inline_asm(
+        None,
+        [
+            d_tmem_i32,
+            a_desc_i64,
+            b_desc_i64,
+            idesc_i32,
+            enable_input_d_i32,
+            sfa_tmem_i32,
+            sfb_tmem_i32,
+        ],
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, $4, 0;\n\t"
+        f"tcgen05.mma.cta_group::{cta_group}.kind::mxf4nvf4.block_scale.block16 "
+        "[$0], $1, $2, $3, [$5], [$6], p;\n\t"
+        "}\n",
+        "r,l,l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _u96_issue_tile_256(
+    *,
+    cta_group: int,
+    umma_m: int,
+    umma_n: int,
+    scale_format: int,
+    tCtAcc,
+    tCrA,
+    tCrB,
+    tCtSFA,
+    tCtSFB_mma,
+    ab_stage_idx,
+    k_block,
+    loc=None,
+    ip=None,
+) -> None:
+    """Issue 3 SM103 block16 MMA instructions (K=96+96+64) covering one K=256 tile."""
+    i64_ty = _mlir_ir.IntegerType.get_signless(64)
+    c3 = _mlir_arith.constant(i64_ty, 3)
+
+    a_desc_0 = _u96_smem_desc_to_i64(
+        _u96_as_val(tCrA[(None, 0, 0, ab_stage_idx)].iterator))
+    b_desc_0 = _u96_smem_desc_to_i64(
+        _u96_as_val(tCrB[(None, 0, 0, ab_stage_idx)].iterator))
+    a_desc_48 = _mlir_arith.addi(a_desc_0, c3)
+    b_desc_48 = _mlir_arith.addi(b_desc_0, c3)
+    a_desc_96 = _u96_smem_desc_to_i64(
+        _u96_as_val(tCrA[(None, 0, 3, ab_stage_idx)].iterator))
+    b_desc_96 = _u96_smem_desc_to_i64(
+        _u96_as_val(tCrB[(None, 0, 3, ab_stage_idx)].iterator))
+
+    sfa_0 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtSFA[(None, 0, 0)].iterator))
+    sfb_0 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtSFB_mma[(None, 0, 0)].iterator))
+    sfa_1 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtSFA[(None, 0, 1)].iterator))
+    sfb_1 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtSFB_mma[(None, 0, 1)].iterator))
+    sfa_3 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtSFA[(None, 0, 3)].iterator))
+    sfb_3 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtSFB_mma[(None, 0, 3)].iterator))
+    acc_i32 = _u96_tmem_ptr_to_i32(_u96_as_val(tCtAcc[(None, 0, 0)].iterator))
+
+    idesc_0 = cutlass.Int32(
+        _u96_build_idesc(umma_m, umma_n, scale_format, 1, 0, 0))
+    idesc_1 = cutlass.Int32(
+        _u96_build_idesc(umma_m, umma_n, scale_format, 1, 2, 2))
+    idesc_2 = cutlass.Int32(
+        _u96_build_idesc(umma_m, umma_n, scale_format, 0, 0, 0))
+
+    en_0 = cutlass.Int32(cutlass.Boolean(k_block != 0)).ir_value(loc=loc, ip=ip)
+    en_1 = cutlass.Int32(1).ir_value(loc=loc, ip=ip)
+
+    with cute.arch.elect_one():
+        _u96_tcgen05_mma_nvfp4(
+            cta_group=cta_group,
+            d_tmem_i32=acc_i32,
+            a_desc_i64=a_desc_0,
+            b_desc_i64=b_desc_0,
+            idesc_i32=idesc_0.ir_value(loc=loc, ip=ip),
+            enable_input_d_i32=en_0,
+            sfa_tmem_i32=sfa_0,
+            sfb_tmem_i32=sfb_0,
+        )
+        _u96_tcgen05_mma_nvfp4(
+            cta_group=cta_group,
+            d_tmem_i32=acc_i32,
+            a_desc_i64=a_desc_48,
+            b_desc_i64=b_desc_48,
+            idesc_i32=idesc_1.ir_value(loc=loc, ip=ip),
+            enable_input_d_i32=en_1,
+            sfa_tmem_i32=sfa_1,
+            sfb_tmem_i32=sfb_1,
+        )
+        _u96_tcgen05_mma_nvfp4(
+            cta_group=cta_group,
+            d_tmem_i32=acc_i32,
+            a_desc_i64=a_desc_96,
+            b_desc_i64=b_desc_96,
+            idesc_i32=idesc_2.ir_value(loc=loc, ip=ip),
+            enable_input_d_i32=en_1,
+            sfa_tmem_i32=sfa_3,
+            sfb_tmem_i32=sfb_3,
+        )
+
+
+@cute.jit
+def _absmax_tree_16(values: cute.Tensor,
+                    base: cutlass.Constexpr) -> cutlass.Float32:
+    """Balanced 4-way FP32 abs-max reduction over 16 consecutive elements."""
+    a0 = cute.arch.fmax(
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 0].to(cutlass.Float32),
+                           -values[base + 0].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 1].to(cutlass.Float32),
+                           -values[base + 1].to(cutlass.Float32)),
+        ),
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 2].to(cutlass.Float32),
+                           -values[base + 2].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 3].to(cutlass.Float32),
+                           -values[base + 3].to(cutlass.Float32)),
+        ),
+    )
+    a1 = cute.arch.fmax(
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 4].to(cutlass.Float32),
+                           -values[base + 4].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 5].to(cutlass.Float32),
+                           -values[base + 5].to(cutlass.Float32)),
+        ),
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 6].to(cutlass.Float32),
+                           -values[base + 6].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 7].to(cutlass.Float32),
+                           -values[base + 7].to(cutlass.Float32)),
+        ),
+    )
+    a2 = cute.arch.fmax(
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 8].to(cutlass.Float32),
+                           -values[base + 8].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 9].to(cutlass.Float32),
+                           -values[base + 9].to(cutlass.Float32)),
+        ),
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 10].to(cutlass.Float32),
+                           -values[base + 10].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 11].to(cutlass.Float32),
+                           -values[base + 11].to(cutlass.Float32)),
+        ),
+    )
+    a3 = cute.arch.fmax(
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 12].to(cutlass.Float32),
+                           -values[base + 12].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 13].to(cutlass.Float32),
+                           -values[base + 13].to(cutlass.Float32)),
+        ),
+        cute.arch.fmax(
+            cute.arch.fmax(values[base + 14].to(cutlass.Float32),
+                           -values[base + 14].to(cutlass.Float32)),
+            cute.arch.fmax(values[base + 15].to(cutlass.Float32),
+                           -values[base + 15].to(cutlass.Float32)),
+        ),
+    )
+    return cute.arch.fmax(cute.arch.fmax(a0, a1), cute.arch.fmax(a2, a3))
+
+
 class Sm100BlockScaledPersistentDenseGemmKernel:
     """Implements batched matrix multiplication (C = A x SFA x B x SFB) with support for various data types
     and Blackwell GPU architectural features, including persistent tile scheduling and warp specialization.
@@ -182,10 +489,20 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         indexer_transform_warps: int = 4,
         q_rope_fusion: bool = False,
         mxfp8_out: bool = False,
+        nvfp4_out: bool = False,
         q_fp8_amax: bool = False,
         q_fp8_only: bool = False,
         split_k: int = 1,
         use_sm107_mma: bool = False,
+        reclaim_sc: bool = False,
+        b_evict_first: bool = False,
+        a_evict_first: bool = False,
+        wide_fp8_epi: bool = False,
+        use_ultra96: bool = False,
+        early_pdl: bool = False,
+        early_pdl_mode: int = 1,
+        pdl_prefetch_b: int = 0,
+        pdl_prefetch_a: int = 0,
     ):
         """Initializes the configuration for a Blackwell dense GEMM kernel.
 
@@ -214,6 +531,12 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 MXFP8 into ``q_fp8_tensor`` with UE8M0 scales in ``out_scale_tensor``, laid
                 out as the CUTLASS 128x4 activation scales of a ``[M, N * L]`` operand, and
                 skip the BF16 store.
+            nvfp4_out (bool): Quantize each BF16 output row's 16-column blocks to packed
+                E2M1 in ``out_fp4_tensor`` (via 2D TMA store) with UE4M3 scales in
+                ``out_scale_tensor``, skipping the BF16 store. When paired with
+                ``wide_fp8_epi=True`` (``epi_tile_n=64``) and 64-aligned N, uses the fast
+                v2 epilogue (4-way tree abs-max, Uint64 SMEM stores, packed 32-bit
+                non-allocating UE4M3 scale stores).
             q_fp8_amax (bool): With ``q_rope_fusion``, store only the unit-scale E4M3
                 output into ``q_fp8_tensor`` (no BF16 store) and raise ``q_amax_tensor[0]``
                 to the FP32 bits of the largest rotated BF16 magnitude (one atomic max per
@@ -227,10 +550,36 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 ``split_k=1``.
             use_sm107_mma (bool): Use SM107 K64 MXFP8 instructions, keeping the
                 K128 pipeline stage and query epilogue unchanged.
+            reclaim_sc (bool): Skip allocating the unused BF16 ``sC`` shared-memory stage
+                when only FP8 or NVFP4 output is stored, returning its SMEM to A/B stages.
+            b_evict_first (bool): Mark TMA loads of B/SFB as L2 evict-first and A/SFA as
+                L2 evict-last (for normal GEMMs where B holds streamed weights).
+            a_evict_first (bool): Mark TMA loads of A/SFA as L2 evict-first and B/SFB as
+                L2 evict-last (for swap-AB GEMMs where A holds streamed weights).
+            wide_fp8_epi (bool): Use a 128x64 epilogue subtile for ``mxfp8_out``,
+                ``q_fp8_only``, or ``nvfp4_out`` to halve epilogue iterations and barriers.
+            use_ultra96 (bool): SM103-only lossless 3-instruction K=96+96+64 NVFP4 MMA
+                schedule for K=256 tiles. Fail-closed on non-SM103 devices.
+            early_pdl (bool): Signal PDL dependent launches earlier than kernel exit
+                (mode 1: after each warp's persistent tile loop; mode 2: immediately after
+                ``griddepcontrol_wait``).
+            early_pdl_mode (int): Early PDL mode (1 or 2) when ``early_pdl=True``.
+            pdl_prefetch_b (int): Number of initial K-blocks of B/SFB to TMA-prefetch into
+                L2 before ``griddepcontrol_wait`` (valid only when B is static weights).
+            pdl_prefetch_a (int): Number of initial K-blocks of A/SFA to TMA-prefetch into
+                L2 before ``griddepcontrol_wait`` (valid only when A is static weights).
         """
 
         if use_sm107_mma and (not q_rope_fusion or sf_vec_size != 32):
             raise ValueError("SM107 MMA requires an MXFP8 query projection")
+        if a_evict_first and b_evict_first:
+            raise ValueError(
+                "a_evict_first and b_evict_first are mutually exclusive")
+        if early_pdl_mode not in (1, 2):
+            raise ValueError(
+                f"early_pdl_mode must be 1 or 2, got {early_pdl_mode}")
+        if pdl_prefetch_a < 0 or pdl_prefetch_b < 0:
+            raise ValueError("pdl_prefetch_a and pdl_prefetch_b must be >= 0")
         self.use_sm107_mma = use_sm107_mma
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -244,16 +593,34 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         self.indexer_q_fusion = indexer_q_fusion
         self.q_rope_fusion = q_rope_fusion
         self.mxfp8_out = mxfp8_out
+        self.nvfp4_out = nvfp4_out
         self.q_fp8_amax = q_fp8_amax
         self.q_fp8_only = q_fp8_only or q_fp8_amax
+        self.reclaim_sc = bool(reclaim_sc)
+        self.b_evict_first = bool(b_evict_first)
+        self.a_evict_first = bool(a_evict_first)
+        self.wide_fp8_epi = bool(wide_fp8_epi)
+        self.use_ultra96 = bool(use_ultra96)
+        self.early_pdl = (bool(early_pdl) and TRTLLM_ENABLE_PDL
+                          and not indexer_q_fusion)
+        self.early_pdl_mode = int(early_pdl_mode) if self.early_pdl else 0
+        self.pdl_prefetch_b = (int(pdl_prefetch_b) if
+                               (TRTLLM_ENABLE_PDL
+                                and not indexer_q_fusion) else 0)
+        self.pdl_prefetch_a = (int(pdl_prefetch_a) if
+                               (TRTLLM_ENABLE_PDL
+                                and not indexer_q_fusion) else 0)
         self.indexer_transform_warps = indexer_transform_warps
         if split_k < 1:
             raise ValueError(f"split_k must be >= 1, got {split_k}")
         if indexer_q_fusion and split_k > 1:
             raise ValueError("The indexer-Q epilogue does not support split-K")
-        if (mxfp8_out or q_rope_fusion) and split_k > 1:
+        if (mxfp8_out or nvfp4_out or q_rope_fusion) and split_k > 1:
             raise ValueError(
-                "The MXFP8 and Q-RoPE epilogues do not support split-K")
+                "The MXFP8, NVFP4, and Q-RoPE epilogues do not support split-K")
+        if nvfp4_out and (mxfp8_out or q_rope_fusion or indexer_q_fusion):
+            raise ValueError(
+                "nvfp4_out cannot combine with other fused epilogues")
         self.split_k = split_k
         if self.indexer_q_fusion and (sf_vec_size != 32 or mma_tiler_mn[0]
                                       != 128 or mma_tiler_mn[1] != 16
@@ -404,32 +771,51 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         self.is_sfb_mcast = self.num_mcast_ctas_sfb > 1
 
         # Compute epilogue subtile
-        self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
-            self.cta_tile_shape_mnk,
-            self.use_2cta_instrs,
-            self.c_layout,
-            self.c_dtype,
-        )
+        if (self.wide_fp8_epi
+                and (self.mxfp8_out or self.q_fp8_only or self.nvfp4_out)):
+            self.epi_tile = (128, 64)
+        else:
+            self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
+                self.cta_tile_shape_mnk,
+                self.use_2cta_instrs,
+                self.c_layout,
+                self.c_dtype,
+            )
 
         self.epi_tile_n = cute.size(self.epi_tile[1])
-        if self.q_rope_fusion and (
-                self.indexer_q_fusion or self.sf_vec_size != 32
-                or self.c_layout != utils.LayoutEnum.ROW_MAJOR
-                or self.c_dtype != cutlass.BFloat16
-                or cute.size(self.epi_tile[0]) != 128 or self.epi_tile_n != 32):
+        if self.q_rope_fusion and (self.indexer_q_fusion
+                                   or self.sf_vec_size not in (16, 32) or
+                                   self.c_layout != utils.LayoutEnum.ROW_MAJOR
+                                   or self.c_dtype != cutlass.BFloat16
+                                   or cute.size(self.epi_tile[0]) != 128
+                                   or self.epi_tile_n not in (32, 64)):
             raise ValueError(
-                "Q RoPE fusion requires row-major BF16 MXFP8 with 128x32-aligned epilogue tiles"
-            )
+                "Q RoPE fusion requires row-major BF16 block-scaled operands "
+                "with 128x32/64-aligned epilogue tiles")
         if self.mxfp8_out and (self.indexer_q_fusion or self.q_rope_fusion
                                or self.c_layout != utils.LayoutEnum.ROW_MAJOR
                                or self.c_dtype != cutlass.BFloat16
                                or cute.size(self.epi_tile[0]) != 128
-                               or self.epi_tile_n != 32):
+                               or self.epi_tile_n not in (32, 64)):
             raise ValueError(
-                "MXFP8 output requires row-major BF16 with 128x32 epilogue tiles"
+                "MXFP8 output requires row-major BF16 with 128x32/64 epilogue tiles"
+            )
+        if self.nvfp4_out and (self.c_layout != utils.LayoutEnum.ROW_MAJOR
+                               or self.c_dtype != cutlass.BFloat16
+                               or cute.size(self.epi_tile[0]) != 128
+                               or self.epi_tile_n not in (32, 64)):
+            raise ValueError(
+                "NVFP4 output requires row-major BF16 with 128x32/64 epilogue tiles"
             )
         if self.q_fp8_only and (not self.q_rope_fusion or self.mxfp8_out):
             raise ValueError("Q FP8-only output requires the Q RoPE fusion")
+        if self.use_ultra96 and (self.sf_vec_size != 16
+                                 or self.a_dtype != cutlass.Float4E2M1FN
+                                 or self.mma_tiler[2] != 256
+                                 or self.mma_tiler[1] < 128):
+            raise ValueError(
+                "use_ultra96 requires NVFP4 (sf_vec_size=16, Float4E2M1FN), "
+                "K=256 MMA tile, and mma_tiler_mn[1] >= 128")
         expected_indexer_epi_n = min(self.mma_tiler[1], 32)
         if (self.indexer_q_fusion
                 and (cute.size(self.epi_tile[0]) != 128
@@ -440,6 +826,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 "BF16 stage")
 
         # Setup A/B/C stage count in shared memory and ACC stage count in tensor memory
+        self._skip_bf16_sc = bool(
+            self.reclaim_sc
+            and (self.mxfp8_out or self.q_fp8_only or self.nvfp4_out))
         self.num_acc_stage, self.num_ab_stage, self.num_c_stage = self._compute_stages(
             tiled_mma,
             self.mma_tiler,
@@ -455,6 +844,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             self.smem_capacity,
             self.occupancy,
             self.q_fp8_fusion,
+            self.nvfp4_out,
+            self._skip_bf16_sc,
         )
 
         # Compute A/B/SFA/SFB/C shared memory layout
@@ -490,11 +881,23 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         )
         self.q_fp8_smem_size = 0
         self.q_fp8_smem_layout = None
+        self.nvfp4_smem_layout = None
+        self.nvfp4_epi_tile = None
         if self.q_fp8_fusion:
             self.q_fp8_smem_layout = sm100_utils.make_smem_layout_epi(
                 cutlass.Float8E4M3FN, self.c_layout, self.epi_tile,
                 self.num_c_stage)
             self.q_fp8_smem_size = cute.cosize(self.q_fp8_smem_layout.outer)
+        elif self.nvfp4_out:
+            self.nvfp4_epi_tile = (cute.size(self.epi_tile[0]),
+                                   self.epi_tile_n // 2)
+            self.nvfp4_smem_layout = cute.make_layout(
+                (self.nvfp4_epi_tile[0], self.nvfp4_epi_tile[1],
+                 self.num_c_stage),
+                stride=(self.nvfp4_epi_tile[1], 1,
+                        self.nvfp4_epi_tile[0] * self.nvfp4_epi_tile[1]),
+            )
+            self.q_fp8_smem_size = cute.cosize(self.nvfp4_smem_layout)
 
         self.overlapping_accum = self.num_acc_stage == 1
         if self.indexer_q_fusion and self.overlapping_accum:
@@ -537,6 +940,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         cos_sin_cache_tensor: Optional[cute.Tensor] = None,
         q_fp8_tensor: Optional[cute.Tensor] = None,
         out_scale_tensor: Optional[cute.Tensor] = None,
+        out_fp4_tensor: Optional[cute.Tensor] = None,
+        out_a_gs: cutlass.Float32 = cutlass.Float32(1.0),
         q_amax_tensor: Optional[cute.Tensor] = None,
     ):
         """Execute the GEMM operation in steps:
@@ -581,6 +986,17 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 "Q FP8 amax output requires the E4M3 output and the amax word")
         if cutlass.const_expr(self.q_fp8_only and q_fp8_tensor is None):
             raise ValueError("Q FP8-only output requires the E4M3 output")
+        if cutlass.const_expr(self.nvfp4_out and self.q_fp8_fusion):
+            raise ValueError("nvfp4_out cannot combine with q_fp8_tensor")
+        if cutlass.const_expr(
+                self.nvfp4_out
+                and (out_fp4_tensor is None or out_scale_tensor is None)):
+            raise ValueError(
+                "NVFP4 output requires out_fp4_tensor and out_scale_tensor")
+        if cutlass.const_expr(self.use_ultra96 and get_sm_version() != 103):
+            raise RuntimeError(
+                "use_ultra96 requires SM103 (GB300); unsupported on SM%d" %
+                get_sm_version())
 
         if cutlass.const_expr(
                 self.indexer_q_fusion and
@@ -721,6 +1137,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 cpasync.CopyBulkTensorTileS2GOp(), q_fp8_tensor,
                 cute.slice_(self.q_fp8_smem_layout, (None, None, 0)),
                 self.epi_tile)
+        tma_atom_nvfp4 = None
+        tma_tensor_nvfp4 = None
+        if cutlass.const_expr(self.nvfp4_out):
+            tma_atom_nvfp4, tma_tensor_nvfp4 = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileS2GOp(), out_fp4_tensor,
+                cute.slice_(self.nvfp4_smem_layout, (None, None, 0)),
+                self.nvfp4_epi_tile)
 
         # Compute grid size
         self.tile_sched_params, grid = self._compute_grid(
@@ -734,6 +1157,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         )
 
         self.buffer_align_bytes = 1024
+        self._sc_mem_elems = (1 if self._skip_bf16_sc else cute.cosize(
+            self.c_smem_layout_staged.outer))
 
         # Define shared storage for kernel
         @cute.struct
@@ -752,7 +1177,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             sC: cute.struct.Align[
                 cute.struct.MemRange[
                     self.c_dtype,
-                    cute.cosize(self.c_smem_layout_staged.outer),
+                    self._sc_mem_elems,
                 ],
                 self.buffer_align_bytes,
             ]
@@ -810,7 +1235,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cos_sin_cache_tensor,
             tma_atom_q_fp8,
             tma_tensor_q_fp8,
+            tma_atom_nvfp4,
+            tma_tensor_nvfp4,
             out_scale_tensor,
+            out_a_gs,
             q_amax_tensor,
             self.cluster_layout_vmnk,
             self.cluster_layout_sfb_vmnk,
@@ -820,6 +1248,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             self.sfb_smem_layout_staged,
             self.c_smem_layout_staged,
             self.q_fp8_smem_layout,
+            self.nvfp4_smem_layout,
             self.epi_tile,
             self.tile_sched_params,
             epilogue_op,
@@ -857,7 +1286,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         mCosSinCache: Optional[cute.Tensor],
         tma_atom_q_fp8: Optional[cute.CopyAtom],
         mQFp8: Optional[cute.Tensor],
+        tma_atom_nvfp4: Optional[cute.CopyAtom],
+        mNvfp4_mnl: Optional[cute.Tensor],
         mOutScale: Optional[cute.Tensor],
+        out_a_gs: cutlass.Float32,
         mQAmax: Optional[cute.Tensor],
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
@@ -867,6 +1299,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         sfb_smem_layout_staged: cute.Layout,
         c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         q_fp8_smem_layout: Optional[cute.ComposedLayout],
+        nvfp4_smem_layout: Optional[cute.Layout],
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
@@ -875,7 +1308,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         """
         GPU device kernel performing the Persistent batched GEMM computation.
         """
-        alpha_value = alpha[0].to(self.c_dtype)
+        alpha_f32 = alpha[0]
+        alpha_value = alpha_f32.to(self.c_dtype)
 
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -888,9 +1322,12 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cpasync.prefetch_descriptor(tma_atom_b)
             cpasync.prefetch_descriptor(tma_atom_sfa)
             cpasync.prefetch_descriptor(tma_atom_sfb)
-            cpasync.prefetch_descriptor(tma_atom_c)
+            if cutlass.const_expr(not self._skip_bf16_sc):
+                cpasync.prefetch_descriptor(tma_atom_c)
             if cutlass.const_expr(self.q_fp8_fusion):
                 cpasync.prefetch_descriptor(tma_atom_q_fp8)
+            if cutlass.const_expr(self.nvfp4_out):
+                cpasync.prefetch_descriptor(tma_atom_nvfp4)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 
@@ -966,11 +1403,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         # Setup smem tensor A/B/SFA/SFB/C
         #
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
-        sC = storage.sC.get_tensor(c_smem_layout_staged.outer,
-                                   swizzle=c_smem_layout_staged.inner)
+        sC = None
+        if cutlass.const_expr(not self._skip_bf16_sc):
+            sC = storage.sC.get_tensor(c_smem_layout_staged.outer,
+                                       swizzle=c_smem_layout_staged.inner)
         if cutlass.const_expr(self.q_fp8_fusion):
             sQFp8 = storage.sQFp8.get_tensor(q_fp8_smem_layout.outer,
                                              swizzle=q_fp8_smem_layout.inner)
+        if cutlass.const_expr(self.nvfp4_out):
+            sNvfp4 = storage.sQFp8.get_tensor(nvfp4_smem_layout)
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer,
                                    swizzle=a_smem_layout_staged.inner)
@@ -1025,6 +1466,20 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         gC_mnl = cute.local_tile(mC_mnl,
                                  cute.slice_(self.mma_tiler, (None, None, 0)),
                                  (None, None, None))
+        if cutlass.const_expr(self.nvfp4_out):
+            gNvfp4_mnl = cute.local_tile(
+                mNvfp4_mnl,
+                (self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1] // 2),
+                (None, None, None),
+            )
+            gNvfp4_epi = cute.flat_divide(gNvfp4_mnl, self.nvfp4_epi_tile)
+            bSG_sNv4, bSG_gNv4_all = cpasync.tma_partition(
+                tma_atom_nvfp4,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sNvfp4, 0, 2),
+                cute.group_modes(gNvfp4_epi, 0, 2),
+            )
         k_block_cnt = cutlass.Int32(cute.size(gA_mkl, mode=[3]))
 
         #
@@ -1142,7 +1597,62 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cute.arch.barrier(barrier_id=self.cta_sync_bar_id,
                               number_of_threads=self.threads_per_cta)
 
+        # Pre-wait TMA L2 prefetch of static operands under PDL.
+        if cutlass.const_expr(self.pdl_prefetch_b > 0
+                              or self.pdl_prefetch_a > 0):
+            if warp_idx == self.tma_warp_id:
+                pre_sched = utils.StaticPersistentTileScheduler.create(
+                    tile_sched_params, cute.arch.block_idx(),
+                    cute.arch.grid_dim())
+                pre_wt = pre_sched.initial_work_tile_info()
+                if pre_wt.is_valid_tile:
+                    pre_coord = pre_wt.tile_idx
+                    pre_mnl = (
+                        pre_coord[0] // cute.size(tiled_mma.thr_id.shape),
+                        pre_coord[1],
+                        pre_coord[2],
+                    )
+                    pre_kb, pre_kcnt = self._split_k_range(
+                        k_block_cnt, pre_mnl[2])
+                    if cutlass.const_expr(self.split_k > 1):
+                        pre_mnl = (
+                            pre_mnl[0],
+                            pre_mnl[1],
+                            pre_mnl[2] // self.split_k,
+                        )
+                    if cutlass.const_expr(self.pdl_prefetch_b > 0):
+                        pre_b_slice = tBgB[(None, pre_mnl[1], None, pre_mnl[2])]
+                        pre_sn = (pre_mnl[1] // 2 if cutlass.const_expr(
+                            self.cta_tile_shape_mnk[1] == 64) else pre_mnl[1])
+                        pre_sfb_slice = tBgSFB[(None, pre_sn, None, pre_mnl[2])]
+                        for pf_k in cutlass.range(0,
+                                                  min(self.pdl_prefetch_b,
+                                                      pre_kcnt),
+                                                  unroll=1):
+                            pf_kc = (pre_kb + pf_k if cutlass.const_expr(
+                                self.split_k > 1) else pf_k)
+                            cute.prefetch(tma_atom_b,
+                                          pre_b_slice[(None, pf_kc)])
+                            cute.prefetch(tma_atom_sfb,
+                                          pre_sfb_slice[(None, pf_kc)])
+                    if cutlass.const_expr(self.pdl_prefetch_a > 0):
+                        pre_a_slice = tAgA[(None, pre_mnl[0], None, pre_mnl[2])]
+                        pre_sfa_slice = tAgSFA[(None, pre_mnl[0], None,
+                                                pre_mnl[2])]
+                        for pf_k in cutlass.range(0,
+                                                  min(self.pdl_prefetch_a,
+                                                      pre_kcnt),
+                                                  unroll=1):
+                            pf_kc = (pre_kb + pf_k if cutlass.const_expr(
+                                self.split_k > 1) else pf_k)
+                            cute.prefetch(tma_atom_a,
+                                          pre_a_slice[(None, pf_kc)])
+                            cute.prefetch(tma_atom_sfa,
+                                          pre_sfa_slice[(None, pf_kc)])
+
         griddepcontrol_wait()
+        if cutlass.const_expr(self.early_pdl and self.early_pdl_mode == 2):
+            griddepcontrol_launch_dependents()
 
         #
         # Specialized TMA load warp
@@ -1157,6 +1667,16 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage)
+
+            a_cache_policy = None
+            b_cache_policy = None
+            if cutlass.const_expr(self.b_evict_first or self.a_evict_first):
+                if cutlass.const_expr(self.a_evict_first):
+                    a_cache_policy = _policy_evict_first()
+                    b_cache_policy = _policy_evict_last()
+                else:
+                    a_cache_policy = _policy_evict_last()
+                    b_cache_policy = _policy_evict_first()
 
             while work_tile.is_valid_tile:
 
@@ -1242,38 +1762,77 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         k_coord = k_block_begin + ab_producer_state.count
 
                     # TMA load A/B/SFA/SFB
-                    cute.copy(
-                        tma_atom_a,
-                        tAgA_slice[(None, k_coord)],
-                        tAsA[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(
-                            ab_producer_state),
-                        mcast_mask=a_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_b,
-                        tBgB_slice[(None, k_coord)],
-                        tBsB[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(
-                            ab_producer_state),
-                        mcast_mask=b_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_sfa,
-                        tAgSFA_slice[(None, k_coord)],
-                        tAsSFA[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(
-                            ab_producer_state),
-                        mcast_mask=sfa_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_sfb,
-                        tBgSFB_slice[(None, k_coord)],
-                        tBsSFB[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(
-                            ab_producer_state),
-                        mcast_mask=sfb_full_mcast_mask,
-                    )
+                    if cutlass.const_expr(self.b_evict_first
+                                          or self.a_evict_first):
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, k_coord)],
+                            tAsA[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=a_full_mcast_mask,
+                            cache_policy=a_cache_policy,
+                        )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, k_coord)],
+                            tBsB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=b_full_mcast_mask,
+                            cache_policy=b_cache_policy,
+                        )
+                        cute.copy(
+                            tma_atom_sfa,
+                            tAgSFA_slice[(None, k_coord)],
+                            tAsSFA[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=sfa_full_mcast_mask,
+                            cache_policy=a_cache_policy,
+                        )
+                        cute.copy(
+                            tma_atom_sfb,
+                            tBgSFB_slice[(None, k_coord)],
+                            tBsSFB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=sfb_full_mcast_mask,
+                            cache_policy=b_cache_policy,
+                        )
+                    else:
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, k_coord)],
+                            tAsA[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=a_full_mcast_mask,
+                        )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, k_coord)],
+                            tBsB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=b_full_mcast_mask,
+                        )
+                        cute.copy(
+                            tma_atom_sfa,
+                            tAgSFA_slice[(None, k_coord)],
+                            tAsSFA[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=sfa_full_mcast_mask,
+                        )
+                        cute.copy(
+                            tma_atom_sfb,
+                            tBgSFB_slice[(None, k_coord)],
+                            tBsSFB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state),
+                            mcast_mask=sfb_full_mcast_mask,
+                        )
 
                     # Prefetch: Rolling prefetch for next tiles
                     if cutlass.const_expr(self.use_prefetch):
@@ -1310,6 +1869,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
+            if cutlass.const_expr(self.early_pdl and self.early_pdl_mode == 1):
+                griddepcontrol_launch_dependents()
             #
             # Wait A/B buffer empty
             #
@@ -1482,37 +2043,57 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         )
 
                         # tCtAcc += tCrA * tCrSFA * tCrB * tCrSFB
-                        num_kphases = cute.size(tCrA, mode=[2])
-                        for kphase_idx in cutlass.range(num_kphases,
-                                                        unroll_full=True):
-                            kphase_coord = (
-                                None,
-                                None,
-                                kphase_idx,
-                                ab_consumer_state.index,
+                        if cutlass.const_expr(
+                                self.use_ultra96 and self.sf_vec_size == 16
+                                and self.a_dtype == cutlass.Float4E2M1FN
+                                and self.mma_tiler[2] == 256
+                                and self.mma_tiler[1] >= 128):
+                            _u96_issue_tile_256(
+                                cta_group=(2 if self.use_2cta_instrs else 1),
+                                umma_m=self.mma_tiler[0],
+                                umma_n=self.mma_tiler[1],
+                                scale_format=(0 if self.sf_dtype
+                                              == cutlass.Float8E4M3FN else 1),
+                                tCtAcc=tCtAcc,
+                                tCrA=tCrA,
+                                tCrB=tCrB,
+                                tCtSFA=tCtSFA,
+                                tCtSFB_mma=tCtSFB_mma,
+                                ab_stage_idx=ab_consumer_state.index,
+                                k_block=k_block,
                             )
+                        else:
+                            num_kphases = cute.size(tCrA, mode=[2])
+                            for kphase_idx in cutlass.range(num_kphases,
+                                                            unroll_full=True):
+                                kphase_coord = (
+                                    None,
+                                    None,
+                                    kphase_idx,
+                                    ab_consumer_state.index,
+                                )
 
-                            # Set SFA/SFB tensor to tiled_mma
-                            sf_kphase_coord = (None, None, kphase_idx)
-                            tiled_mma.set(
-                                tcgen05.Field.SFA,
-                                tCtSFA[sf_kphase_coord].iterator,
-                            )
-                            tiled_mma.set(
-                                tcgen05.Field.SFB,
-                                tCtSFB_mma[sf_kphase_coord].iterator,
-                            )
+                                # Set SFA/SFB tensor to tiled_mma
+                                sf_kphase_coord = (None, None, kphase_idx)
+                                tiled_mma.set(
+                                    tcgen05.Field.SFA,
+                                    tCtSFA[sf_kphase_coord].iterator,
+                                )
+                                tiled_mma.set(
+                                    tcgen05.Field.SFB,
+                                    tCtSFB_mma[sf_kphase_coord].iterator,
+                                )
 
-                            cute.gemm(
-                                tiled_mma,
-                                tCtAcc,
-                                tCrA[kphase_coord],
-                                tCrB[kphase_coord],
-                                tCtAcc,
-                            )
+                                cute.gemm(
+                                    tiled_mma,
+                                    tCtAcc,
+                                    tCrA[kphase_coord],
+                                    tCrB[kphase_coord],
+                                    tCtAcc,
+                                )
 
-                            # Enable accumulate on tCtAcc after first kphase
-                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                # Enable accumulate on tCtAcc after first kphase
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
 
                         # Async arrive AB buffer empty
                         ab_pipeline.consumer_release(ab_consumer_state)
@@ -1538,6 +2119,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
+            if cutlass.const_expr(self.early_pdl and self.early_pdl_mode == 1):
+                griddepcontrol_launch_dependents()
             #
             # Wait for accumulator buffer empty
             #
@@ -1586,11 +2169,22 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                                     epi_tile, use_2cta_instrs))
 
             tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.c_dtype)
-            tiled_copy_r2s, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(
-                tiled_copy_t2r, tTR_rC, epi_tidx, sC)
-            tma_atom_c, bSG_sC, bSG_gC_partitioned = (
-                self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c, tCgC,
-                                                    epi_tile, sC))
+            if cutlass.const_expr(self._skip_bf16_sc):
+                copy_atom_r2s_d = sm100_utils.get_smem_store_op(
+                    self.c_layout, self.c_dtype, self.acc_dtype, tiled_copy_t2r)
+                tiled_copy_r2s = cute.make_tiled_copy_D(copy_atom_r2s_d,
+                                                        tiled_copy_t2r)
+                tRS_rC = tiled_copy_r2s.retile(tTR_rC)
+                tRS_sC = None
+                bSG_sC = None
+                bSG_gC_partitioned = None
+            else:
+                tiled_copy_r2s, tRS_rC, tRS_sC = (
+                    self.epilog_smem_copy_and_partition(tiled_copy_t2r, tTR_rC,
+                                                        epi_tidx, sC))
+                tma_atom_c, bSG_sC, bSG_gC_partitioned = (
+                    self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c,
+                                                        tCgC, epi_tile, sC))
             if cutlass.const_expr(self.q_fp8_fusion):
                 tTR_rQFp8 = cute.make_rmem_tensor(tTR_rAcc.shape,
                                                   cutlass.Float8E4M3FN)
@@ -1657,15 +2251,19 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 # Slice to per mma tile index
                 #
                 # ((ATOM_V, REST_V), EPI_M, EPI_N)
-                bSG_gC = bSG_gC_partitioned[(
-                    None,
-                    None,
-                    None,
-                    *mma_tile_coord_mnl,
-                )]
+                bSG_gC = None
+                if cutlass.const_expr(not self._skip_bf16_sc):
+                    bSG_gC = bSG_gC_partitioned[(
+                        None,
+                        None,
+                        None,
+                        *mma_tile_coord_mnl,
+                    )]
                 if cutlass.const_expr(self.q_fp8_fusion):
                     bSG_gQFp8 = bSG_gQFp8_partitioned[(None, None, None,
                                                        *mma_tile_coord_mnl)]
+                if cutlass.const_expr(self.nvfp4_out):
+                    bSG_gNv4 = bSG_gNv4_all[(None, None, None, *cur_tile_coord)]
 
                 if cutlass.const_expr(self.overlapping_accum):
                     acc_stage_index = acc_consumer_state.phase
@@ -1694,10 +2292,14 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 acc_pipeline.consumer_wait(acc_consumer_state)
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-                bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
+                if cutlass.const_expr(not self._skip_bf16_sc):
+                    bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
                 if cutlass.const_expr(self.q_fp8_fusion):
                     bSG_gQFp8 = cute.group_modes(bSG_gQFp8, 1,
                                                  cute.rank(bSG_gQFp8))
+                if cutlass.const_expr(self.nvfp4_out):
+                    bSG_gNv4 = cute.group_modes(bSG_gNv4, 1,
+                                                cute.rank(bSG_gNv4))
 
                 #
                 # Store accumulator to global memory in sub-tiles
@@ -1732,8 +2334,12 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     # Convert to C type
                     #
                     acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
-                    acc_vec = epilogue_op(alpha_value *
-                                          acc_vec.to(self.c_dtype))
+                    if cutlass.const_expr(self.sf_vec_size == 16):
+                        acc_vec = epilogue_op(
+                            (alpha_f32 * acc_vec).to(self.c_dtype))
+                    else:
+                        acc_vec = epilogue_op(alpha_value *
+                                              acc_vec.to(self.c_dtype))
                     tRS_rC.store(acc_vec)
                     if cutlass.const_expr(self.q_rope_fusion):
                         self._q_rope_transform(tRS_rC, cur_tile_coord[0],
@@ -1748,15 +2354,29 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                                   mOutScale)
                     if cutlass.const_expr(self.q_fp8_amax):
                         q_amax = self._q_amax_update(tRS_rC, cur_tile_coord[0],
-                                                     mC_mnl, q_amax)
+                                                     mPositionIds.shape[0],
+                                                     q_amax)
 
                     #
                     # Store C to shared memory
                     #
                     c_buffer = (num_prev_subtiles +
                                 subtile_idx) % self.num_c_stage
-                    if cutlass.const_expr(not (
-                            self.mxfp8_out or self.q_fp8_only)):
+                    if cutlass.const_expr(self.nvfp4_out):
+                        self._nvfp4_out_transform_smem(
+                            tRS_rC,
+                            cur_tile_coord[0],
+                            cur_tile_coord[1],
+                            cur_tile_coord[2],
+                            real_subtile_idx,
+                            mC_mnl,
+                            sNvfp4,
+                            c_buffer,
+                            mOutScale,
+                            out_a_gs,
+                        )
+                    if cutlass.const_expr(not (self.mxfp8_out or self.q_fp8_only
+                                               or self.nvfp4_out)):
                         cute.copy(
                             tiled_copy_r2s,
                             tRS_rC,
@@ -1800,7 +2420,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     else:
                         if warp_idx == self.epilog_warp_id[0]:
                             if cutlass.const_expr(not (
-                                    self.mxfp8_out or self.q_fp8_only)):
+                                    self.mxfp8_out or self.q_fp8_only
+                                    or self.nvfp4_out)):
                                 cute.copy(
                                     tma_atom_c,
                                     bSG_sC[(None, c_buffer)],
@@ -1810,6 +2431,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                 cute.copy(tma_atom_q_fp8,
                                           bSG_sQFp8[(None, c_buffer)],
                                           bSG_gQFp8[(None, real_subtile_idx)])
+                            if cutlass.const_expr(self.nvfp4_out):
+                                cute.copy(tma_atom_nvfp4,
+                                          bSG_sNv4[(None, c_buffer)],
+                                          bSG_gNv4[(None, real_subtile_idx)])
                             # Fence and barrier to make sure shared memory store is visible to TMA store
                             c_pipeline.producer_commit()
                             c_pipeline.producer_acquire()
@@ -1848,6 +2473,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 if cute.arch.lane_idx() == 0 and largest > 0:
                     cute.arch.atomic_max(mQAmax.iterator, largest)
 
+            if cutlass.const_expr(self.early_pdl and self.early_pdl_mode == 1):
+                griddepcontrol_launch_dependents()
             #
             # Dealloc the tensor memory buffer
             #
@@ -1919,7 +2546,142 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
 
-        griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.early_pdl):
+            griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _nvfp4_out_transform_smem(
+        self,
+        rC: cute.Tensor,
+        tile_m: cutlass.Int32,
+        tile_n: cutlass.Int32,
+        tile_l: cutlass.Int32,
+        subtile: cutlass.Int32,
+        mC: cute.Tensor,
+        sNvfp4: cute.Tensor,
+        c_buffer: cutlass.Int32,
+        scales: cute.Tensor,
+        out_a_gs: cutlass.Float32,
+    ):
+        """Quantize this thread's 32/64 BF16 values to packed E2M1 in SMEM + UE4M3 scales."""
+        thread = cute.arch.thread_idx()[0]
+        row = tile_m * self.cta_tile_shape_mnk[0] + thread
+        width = mC.shape[1]
+        groups = mC.shape[2]
+        base_first = tile_n * self.cta_tile_shape_mnk[
+            1] + subtile * self.epi_tile_n
+        values = cute.make_tensor(rC.iterator,
+                                  cute.make_layout(self.epi_tile_n))
+        blocks16 = width * groups // 16
+        valid_row = row < mC.shape[0]
+        valid_sf_row = row < (mC.shape[0] + 127) // 128 * 128
+        inv_6 = out_a_gs * cutlass.Float32(1.0 / 6.0)
+        if cutlass.const_expr(self.epi_tile_n == 64):
+            sf_packed = cutlass.Uint32(0)
+            s_u64 = cute.make_tensor(
+                cute.recast_ptr(sNvfp4.iterator, dtype=cutlass.Uint64),
+                cute.make_layout((128, 4, self.num_c_stage),
+                                 stride=(4, 1, 512)),
+            )
+            for blk in cutlass.range_constexpr(4):
+                b0 = blk * 16
+                amax = _absmax_tree_16(values, b0)
+                sf_u8 = _f32_to_e4m3_u8(amax * inv_6)
+                sf_q = _e4m3_u8_to_f32(sf_u8)
+                recip = cutlass.Float32(0.0)
+                if sf_q > cutlass.Float32(0.0):
+                    recip = out_a_gs / sf_q
+                q0 = _indexer_q_pack_fp4x4(
+                    values[b0 + 0].to(cutlass.Float32) * recip,
+                    values[b0 + 1].to(cutlass.Float32) * recip,
+                    values[b0 + 2].to(cutlass.Float32) * recip,
+                    values[b0 + 3].to(cutlass.Float32) * recip,
+                )
+                q1 = _indexer_q_pack_fp4x4(
+                    values[b0 + 4].to(cutlass.Float32) * recip,
+                    values[b0 + 5].to(cutlass.Float32) * recip,
+                    values[b0 + 6].to(cutlass.Float32) * recip,
+                    values[b0 + 7].to(cutlass.Float32) * recip,
+                )
+                q2 = _indexer_q_pack_fp4x4(
+                    values[b0 + 8].to(cutlass.Float32) * recip,
+                    values[b0 + 9].to(cutlass.Float32) * recip,
+                    values[b0 + 10].to(cutlass.Float32) * recip,
+                    values[b0 + 11].to(cutlass.Float32) * recip,
+                )
+                q3 = _indexer_q_pack_fp4x4(
+                    values[b0 + 12].to(cutlass.Float32) * recip,
+                    values[b0 + 13].to(cutlass.Float32) * recip,
+                    values[b0 + 14].to(cutlass.Float32) * recip,
+                    values[b0 + 15].to(cutlass.Float32) * recip,
+                )
+                lo32 = cutlass.Uint32(q0) | (
+                    cutlass.Uint32(q1) << cutlass.Uint32(16))
+                hi32 = cutlass.Uint32(q2) | (
+                    cutlass.Uint32(q3) << cutlass.Uint32(16))
+                s_u64[thread, blk,
+                      c_buffer] = (cutlass.Uint64(lo32)
+                                   |
+                                   (cutlass.Uint64(hi32) << cutlass.Uint64(32)))
+                sf_store = sf_u8 if valid_row else cutlass.Uint8(0)
+                sf_packed = sf_packed | (
+                    cutlass.Uint32(sf_store) << cutlass.Uint32(blk * 8))
+            if valid_sf_row & (base_first < width):
+                block16_0 = (tile_l * width + base_first) // 16
+                if width % 64 == 0:
+                    if base_first + 64 <= width:
+                        off0 = ((row // 128) * blocks16 * 128 +
+                                (block16_0 // 4) * 512 + (row % 32) * 16 +
+                                ((row % 128) // 32) * 4)
+                        scales_ptr = (
+                            scales.iterator.toint().to(cutlass.Int64) +
+                            cutlass.Int64(off0))
+                        _st_global_u32_na(scales_ptr, sf_packed)
+                else:
+                    for blk in cutlass.range_constexpr(4):
+                        first = base_first + blk * 16
+                        if first < width:
+                            block16 = block16_0 + blk
+                            offset = ((row // 128) * blocks16 * 128 +
+                                      (block16 // 4) * 512 + (row % 32) * 16 +
+                                      ((row % 128) // 32) * 4 + block16 % 4)
+                            scales[offset] = cutlass.Uint8(
+                                (sf_packed >> cutlass.Uint32(blk * 8))
+                                & cutlass.Uint32(0xFF))
+        else:
+            u16_per_row = self.epi_tile_n // 4
+            s_u16 = cute.make_tensor(
+                cute.recast_ptr(sNvfp4.iterator, dtype=cutlass.Uint16),
+                cute.make_layout(
+                    (128, u16_per_row, self.num_c_stage),
+                    stride=(u16_per_row, 1, 128 * u16_per_row),
+                ),
+            )
+            for blk in cutlass.range_constexpr(self.epi_tile_n // 16):
+                first = base_first + blk * 16
+                in_n = first < width
+                block16 = (tile_l * width + first) // 16
+                amax = _absmax_tree_16(values, blk * 16)
+                sf_u8 = _f32_to_e4m3_u8(amax * inv_6)
+                sf_q = _e4m3_u8_to_f32(sf_u8)
+                recip = cutlass.Float32(0.0)
+                if sf_q > cutlass.Float32(0.0):
+                    recip = out_a_gs / sf_q
+                for q4 in cutlass.range_constexpr(4):
+                    c0 = blk * 16 + q4 * 4
+                    p16 = _indexer_q_pack_fp4x4(
+                        values[c0].to(cutlass.Float32) * recip,
+                        values[c0 + 1].to(cutlass.Float32) * recip,
+                        values[c0 + 2].to(cutlass.Float32) * recip,
+                        values[c0 + 3].to(cutlass.Float32) * recip,
+                    )
+                    s_u16[thread, blk * 4 + q4, c_buffer] = p16
+                sf_store_fb = sf_u8 if valid_row else cutlass.Uint8(0)
+                if valid_sf_row & in_n:
+                    offset = ((row // 128) * blocks16 * 128 +
+                              (block16 // 4) * 512 + (row % 32) * 16 +
+                              ((row % 128) // 32) * 4 + block16 % 4)
+                    scales[offset] = sf_store_fb
 
     @cute.jit
     def _mxfp8_out_transform(
@@ -1932,7 +2694,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         mC: cute.Tensor,
         scales: cute.Tensor,
     ):
-        """Scale this thread's 32 BF16 row values to E4M3 range and store their UE8M0 byte.
+        """Scale this thread's 32/64 BF16 row values to E4M3 range and store UE8M0 bytes.
 
         The scaled values are exact in BF16; the FP8 store converts them. Rows past M
         up to the next multiple of 128 store a zero scale; rows beyond, and columns past
@@ -1941,57 +2703,64 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         thread = cute.arch.thread_idx()[0]
         row = tile_m * self.cta_tile_shape_mnk[0] + thread
         width = mC.shape[1]
-        first = tile_n * self.cta_tile_shape_mnk[1] + subtile * self.epi_tile_n
-        block = (tile_l * width + first) // 32
-        values = cute.make_tensor(rC.iterator, cute.make_layout(32))
-        amax = cutlass.Float32(0.0)
-        for column in cutlass.range_constexpr(32):
-            value = values[column].to(cutlass.Float32)
-            amax = cute.arch.fmax(amax, cute.arch.fmax(value, -value))
-        bits = cutlass.Uint32(
-            llvm.bitcast(cutlass.Uint32.mlir_type,
-                         (amax * cutlass.Float32(1.0 / 448.0)).ir_value()))
-        exponent = (bits >> 23) & cutlass.Uint32(255)
-        if bits & cutlass.Uint32(0x7FFFFF) != cutlass.Uint32(0):
-            exponent = exponent + cutlass.Uint32(1)
-        if exponent > cutlass.Uint32(254):
-            exponent = cutlass.Uint32(254)
-        reciprocal = cutlass.Float32(
-            llvm.bitcast(cutlass.Float32.mlir_type,
-                         ((cutlass.Uint32(254) - exponent) << 23).ir_value()))
-        if amax == cutlass.Float32(0.0):
-            reciprocal = cutlass.Float32(0.0)
-        for column in cutlass.range_constexpr(32):
-            values[column] = (values[column].to(cutlass.Float32) *
-                              reciprocal).to(cutlass.BFloat16)
-        if row >= mC.shape[0]:
-            exponent = cutlass.Uint32(0)
+        base_first = tile_n * self.cta_tile_shape_mnk[
+            1] + subtile * self.epi_tile_n
+        values = cute.make_tensor(rC.iterator,
+                                  cute.make_layout(self.epi_tile_n))
         blocks = width * mC.shape[2] // 32
-        offset = ((row // 128) * blocks * 128 + (block // 4) * 512 +
-                  (row % 32) * 16 + ((row % 128) // 32) * 4 + block % 4)
-        # A tile may run past the group's columns; their scales stay unwritten.
-        if (row < (mC.shape[0] + 127) // 128 * 128) & (first < width):
-            scales[offset] = cutlass.Uint8(exponent)
+        for blk in cutlass.range_constexpr(self.epi_tile_n // 32):
+            first = base_first + blk * 32
+            block = (tile_l * width + first) // 32
+            amax = cute.arch.fmax(
+                _absmax_tree_16(values, blk * 32),
+                _absmax_tree_16(values, blk * 32 + 16),
+            )
+            bits = cutlass.Uint32(
+                llvm.bitcast(cutlass.Uint32.mlir_type,
+                             (amax * cutlass.Float32(1.0 / 448.0)).ir_value()))
+            exponent = (bits >> 23) & cutlass.Uint32(255)
+            if bits & cutlass.Uint32(0x7FFFFF) != cutlass.Uint32(0):
+                exponent = exponent + cutlass.Uint32(1)
+            if exponent > cutlass.Uint32(254):
+                exponent = cutlass.Uint32(254)
+            reciprocal = cutlass.Float32(
+                llvm.bitcast(
+                    cutlass.Float32.mlir_type,
+                    ((cutlass.Uint32(254) - exponent) << 23).ir_value()))
+            if amax == cutlass.Float32(0.0):
+                reciprocal = cutlass.Float32(0.0)
+            for column in cutlass.range_constexpr(32):
+                values[blk * 32 + column] = (
+                    values[blk * 32 + column].to(cutlass.Float32) *
+                    reciprocal).to(cutlass.BFloat16)
+            if row >= mC.shape[0]:
+                exponent = cutlass.Uint32(0)
+            offset = ((row // 128) * blocks * 128 + (block // 4) * 512 +
+                      (row % 32) * 16 + ((row % 128) // 32) * 4 + block % 4)
+            # A tile may run past the group's columns; their scales stay unwritten.
+            if (row < (mC.shape[0] + 127) // 128 * 128) & (first < width):
+                scales[offset] = cutlass.Uint8(exponent)
 
     @cute.jit
     def _q_amax_update(
         self,
         rC: cute.Tensor,
         tile_m: cutlass.Int32,
-        mC: cute.Tensor,
+        real_m: cutlass.Int32,
         largest: cutlass.Uint32,
     ) -> cutlass.Uint32:
-        """Fold this thread's 32 BF16 row values into the BF16 pair ``largest``.
+        """Fold this thread's 32/64 BF16 row values into the BF16 pair ``largest``.
 
-        Rows past M do not count.
+        Rows past ``real_m`` (including TMA padding rows) do not count.
         """
         thread = cute.arch.thread_idx()[0]
         result = largest
-        if tile_m * self.cta_tile_shape_mnk[0] + thread < mC.shape[0]:
+        if tile_m * self.cta_tile_shape_mnk[0] + thread < real_m:
             pairs = cute.recast_tensor(
-                cute.make_tensor(rC.iterator, cute.make_layout(32)),
+                cute.make_tensor(rC.iterator,
+                                 cute.make_layout(self.epi_tile_n)),
                 cutlass.Uint32)
-            for index in cutlass.range_constexpr(16):
+            for index in cutlass.range_constexpr(self.epi_tile_n // 2):
                 result = _bf16x2_abs_max(result, pairs[index])
         return result
 
@@ -2022,17 +2791,30 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         positions: cute.Tensor,
         rope: cute.Tensor,
     ):
-        """Rotate the 32 contiguous BF16 Q channels owned by each epilogue thread."""
+        """Rotate the 32/64 contiguous BF16 Q channels owned by each epilogue thread."""
         thread = cute.arch.thread_idx()[0]
-        column_base = tile_n * self.cta_tile_shape_mnk[
+        base_col = tile_n * self.cta_tile_shape_mnk[
             1] + subtile * self.epi_tile_n
         token = tile_m * self.cta_tile_shape_mnk[0] + thread
-        values = cute.make_tensor(rC.iterator, cute.make_layout(32))
+        values = cute.make_tensor(rC.iterator,
+                                  cute.make_layout(self.epi_tile_n))
         if token < positions.shape[0]:
-            if column_base % 512 >= 480:
-                self._q_rope_rotate(values, rope, 16)
-            elif column_base % 512 >= 448:
-                self._q_rope_rotate(values, rope, 0)
+            if cutlass.const_expr(self.epi_tile_n == 64):
+                if base_col % 512 >= 448:
+                    for pair in cutlass.range_constexpr(32):
+                        x = values[2 * pair].to(cutlass.Float32)
+                        y = values[2 * pair + 1].to(cutlass.Float32)
+                        cosine = rope[pair]
+                        sine = rope[pair + 32]
+                        values[2 * pair] = _q_rope_mul_add(
+                            cosine, x, -sine, y).to(cutlass.BFloat16)
+                        values[2 * pair + 1] = _q_rope_mul_add(
+                            sine, x, cosine, y).to(cutlass.BFloat16)
+            else:
+                if base_col % 512 >= 480:
+                    self._q_rope_rotate(values, rope, 16)
+                elif base_col % 512 >= 448:
+                    self._q_rope_rotate(values, rope, 0)
 
     @cute.jit
     def _q_rope_rotate(self, values: cute.Tensor, rope: cute.Tensor,
@@ -2367,6 +3149,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         smem_capacity: int,
         occupancy: int,
         q_fp8_fusion: bool = False,
+        nvfp4_out: bool = False,
+        skip_bf16_sc: bool = False,
     ) -> Tuple[int, int, int]:
         """Computes the optimal number of pipeline stages for operands.
 
@@ -2439,29 +3223,31 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cute.size_in_bytes(sf_dtype, sfa_smem_layout_staged_one) +
             cute.size_in_bytes(sf_dtype, sfb_smem_layout_staged_one))
         mbar_helpers_bytes = 1024
-        c_bytes_per_stage = cute.size_in_bytes(c_dtype,
-                                               c_smem_layout_staged_one)
+        c_bytes_per_stage = (0 if skip_bf16_sc else cute.size_in_bytes(
+            c_dtype, c_smem_layout_staged_one))
         if q_fp8_fusion:
             c_bytes_per_stage += cute.size_in_bytes(
                 cutlass.Float8E4M3FN,
                 sm100_utils.make_smem_layout_epi(cutlass.Float8E4M3FN, c_layout,
                                                  epi_tile, 1))
+        elif nvfp4_out:
+            c_bytes_per_stage += cute.size(
+                epi_tile[0]) * (cute.size(epi_tile[1]) // 2)
         c_bytes = c_bytes_per_stage * num_c_stage
 
-        # Calculate A/B/SFA/SFB stages:
-        # Start with total smem per CTA (capacity / occupancy)
-        # Subtract reserved bytes and initial C stages bytes
-        # Divide remaining by bytes needed per A/B/SFA/SFB stage
-        num_ab_stage = (smem_capacity // occupancy -
-                        (mbar_helpers_bytes + c_bytes)) // ab_bytes_per_stage
+        # Account for 1024-byte alignment padding when sC is reclaimed.
+        align_slack = 2048 if skip_bf16_sc else 0
+        num_ab_stage = (
+            smem_capacity // occupancy -
+            (mbar_helpers_bytes + align_slack + c_bytes)) // ab_bytes_per_stage
 
-        # Refine epilogue stages:
-        # Calculate remaining smem after allocating for A/B/SFA/SFB stages and reserved bytes
-        # Add remaining unused smem to epilogue
-        num_c_stage += (
-            smem_capacity - occupancy * ab_bytes_per_stage * num_ab_stage -
-            occupancy *
-            (mbar_helpers_bytes + c_bytes)) // (occupancy * c_bytes_per_stage)
+        if c_bytes_per_stage > 0:
+            num_c_stage += max(
+                0,
+                (smem_capacity - occupancy * ab_bytes_per_stage * num_ab_stage -
+                 occupancy * (mbar_helpers_bytes + align_slack + c_bytes)) //
+                (occupancy * c_bytes_per_stage),
+            )
 
         return num_acc_stage, num_ab_stage, num_c_stage
 

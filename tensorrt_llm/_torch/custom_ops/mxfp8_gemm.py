@@ -24,15 +24,20 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
-from ..modules.mxfp8_swapab import MXFP8SwapABGemmRunner
+from ..modules.mxfp8_swapab import (
+    MXFP8DenseCuTeDSLRunner,
+    MXFP8SplitKCuTeDSLRunner,
+    MXFP8SwapABGemmRunner,
+)
 
 MXFP8_DEFAULT_BACKENDS = (
     "flashinfer_cutlass",
     "flashinfer_cute_dsl",
     "cutedsl_swap_ab",
+    "cutedsl_dense",
     "trtllm_cutlass",
 )
-_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107")
+_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk", "cutedsl_sm107")
 # Decode-graph GEMMs read their weights from HBM on every use: profile with a cold L2.
 _COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
 
@@ -319,6 +324,10 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             backend: (
                 MXFP8SwapABGemmRunner(output_dtype)
                 if backend == "cutedsl_swap_ab"
+                else MXFP8DenseCuTeDSLRunner(output_dtype)
+                if backend == "cutedsl_dense"
+                else MXFP8SplitKCuTeDSLRunner(output_dtype)
+                if backend == "cutedsl_splitk"
                 else TrtllmMXFP8GemmRunner(output_dtype)
                 if backend == "trtllm_cutlass"
                 else Sm107MXFP8GemmRunner(output_dtype)
@@ -360,7 +369,14 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             for backend, runner in self.runners.items():
                 supported = (
                     bool(runner.get_valid_tactics(inputs, None))
-                    if backend in ("cutedsl_swap_ab", "trtllm_cutlass", "cutedsl_sm107")
+                    if backend
+                    in (
+                        "cutedsl_swap_ab",
+                        "cutedsl_dense",
+                        "cutedsl_splitk",
+                        "trtllm_cutlass",
+                        "cutedsl_sm107",
+                    )
                     else runner._supports(inputs)
                 )
                 if supported:
@@ -371,16 +387,25 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
 
 def agree_mxfp8_tactics(custom_op: str) -> None:
-    """Make the tuner's tensor-parallel ranks hold the tactics most of them chose for ``custom_op``
-    and the MXFP8 quantizer tuned with it, since a step waits for its slowest rank. Collective.
+    """Make the tuner's tensor-parallel ranks hold the tactics most of them chose for ``custom_op``,
+    the MXFP8 quantizer, and the CSA2 dense projection ops tuned with it, since a step waits for
+    its slowest rank. Collective.
 
     The GEMM's PARALLEL tuning already left every rank of the group the fastest entry of each
     profile that all of them tuned; the vote settles the quantizer, which each rank tunes on its
     own, and any GEMM profile only some ranks tuned."""
+    from ..attention.backends.sparse.csa2.projection import CSA2_GROUPED_OUTPUT_AUTOTUNED_OP
+    from ..attention.backends.sparse.csa2.query_projection import CSA2_FP8_QUERY_AUTOTUNED_OP
     from .torch_custom_ops import _MXFP8_QUANTIZE_AUTOTUNED_OP
 
     changed = AutoTuner.get().post_tune_merge_tactics(
-        {custom_op, _MXFP8_QUANTIZE_AUTOTUNED_OP}, majority=True
+        {
+            custom_op,
+            _MXFP8_QUANTIZE_AUTOTUNED_OP,
+            CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+            CSA2_FP8_QUERY_AUTOTUNED_OP,
+        },
+        majority=True,
     )
     if changed:
         logger.info(f"[MXFP8] {changed} quantize/GEMM tactics set to the ranks' majority")

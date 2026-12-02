@@ -131,6 +131,7 @@ class _FP8Query:
     positions: torch.Tensor
     quant_q: torch.Tensor
     word: torch.Tensor | None
+    padded_rows: int = 0
     applied: bool = False
 
 
@@ -849,7 +850,7 @@ class DeepseekV41Attention(nn.Module):
             if fp8_query is not None:
                 fp8_query.quant_q.record_stream(late_stream)
         with torch.cuda.stream(late_stream):
-            if fused and fp8_query is not None and not tune:
+            if fused and fp8_query is not None:
                 from .query_projection import fp8_query_gemm
 
                 fp8_query.applied = fp8_query_gemm(
@@ -862,6 +863,8 @@ class DeepseekV41Attention(nn.Module):
                     self.rotary_emb.rotary_cos_sin,
                     fp8_query.quant_q,
                     fp8_query.word,
+                    output_padded_rows=fp8_query.padded_rows,
+                    tune=tune,
                 )
             if fp8_query is not None and fp8_query.applied:
                 q = None
@@ -926,12 +929,15 @@ class DeepseekV41Attention(nn.Module):
             word = self._q_amax_word(hidden_states.device)
             if word is None:
                 return None
-        quant_q = torch.empty(
-            (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim),
+        from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+        quant_q, padded_rows = alloc_tma_padded(
+            hidden_states.shape[0],
+            self.num_heads_tp * self.qk_head_dim,
             dtype=torch.float8_e4m3fn,
             device=hidden_states.device,
         )
-        return _FP8Query(positions.reshape(-1), quant_q, word)
+        return _FP8Query(positions.reshape(-1), quant_q, word, padded_rows=padded_rows)
 
     def _row_transform(self, positions, norm=None) -> RowTransform:
         """Norm and RoPE to apply while cache rows are quantized (interleaved RoPE only)."""

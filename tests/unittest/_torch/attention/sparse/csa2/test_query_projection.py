@@ -274,3 +274,74 @@ def test_sm107_fp8_query_changed_input_graph_fp32_reference(m, with_amax):
                 assert torch.equal(word, high.reshape(1))
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("with_amax", [False, True])
+@torch.inference_mode()
+def test_fp8_query_gemm_tma_pad_and_autotuner_bitwise(monkeypatch, with_amax):
+    """M720 TMA row padding (M=48->64) and AutoTuner tactics match query_gemm_rope bit for bit,
+    including amax exclusion of NaN padding rows and safe unpadded-buffer guard."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        FP8QueryGemmRunner,
+        fp8_query_gemm,
+        query_gemm_rope,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+    m, heads, k = 48, 8, 256
+    inputs = _problem(m, heads, k=k, seed=48 + int(with_amax), nan_padding=True)
+    activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin = inputs
+    q_ref, expected = query_gemm_rope(*inputs, quantize=True)
+    assert expected is not None
+    expected_amax = q_ref.float().abs().max().view(torch.int32).item()
+
+    # Over-allocate backing storage for activation and quant_q with NaN padding rows.
+    act_padded, act_backed = alloc_tma_padded(
+        m, k, dtype=torch.float8_e4m3fn, device=activation.device
+    )
+    act_padded.copy_(activation)
+    if act_backed > m:
+        torch.empty((0,), dtype=torch.uint8, device=activation.device).set_(
+            act_padded.untyped_storage(), 0, (act_backed, k)
+        )[m:].fill_(0x7F)
+
+    quant_q, q_backed = alloc_tma_padded(
+        m, heads * 512, dtype=torch.float8_e4m3fn, device=activation.device
+    )
+    padded_inputs = (act_padded, activation_scale, weight, weight_scale, alpha, positions, cos_sin)
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    word = torch.zeros(1, dtype=torch.int32, device="cuda") if with_amax else None
+    assert fp8_query_gemm(*padded_inputs, quant_q, word, output_padded_rows=q_backed, tune=True)
+    assert torch.equal(quant_q.view(torch.uint8), expected.view(torch.uint8))
+    if word is not None:
+        assert word.item() == expected_amax
+
+    # Every valid runner tactic is bitwise exact.
+    runner = FP8QueryGemmRunner(with_amax, positions.dtype)
+    for tactic in runner.get_valid_tactics(list(padded_inputs), None):
+        quant_q.fill_(float("nan"))
+        if word is not None:
+            word.zero_()
+        assert runner(
+            list(padded_inputs),
+            tactic=tactic,
+            quant_q=quant_q,
+            amax=word,
+            output_padded_rows=q_backed,
+        )
+        assert torch.equal(quant_q.view(torch.uint8), expected.view(torch.uint8)), tactic
+        if word is not None:
+            assert word.item() == expected_amax, tactic
+
+    # Calling without output_padded_rows must never touch trailing storage past row m.
+    sentinel_buf = torch.full((64, heads * 512), 0x5A, dtype=torch.uint8, device="cuda")
+    sliced_out = sentinel_buf[:m].view(torch.float8_e4m3fn)
+    if word is not None:
+        word.zero_()
+    assert fp8_query_gemm(*padded_inputs, sliced_out, word, output_padded_rows=0, tune=False)
+    assert torch.equal(sliced_out.view(torch.uint8), expected.view(torch.uint8))
+    assert bool((sentinel_buf[m:] == 0x5A).all())

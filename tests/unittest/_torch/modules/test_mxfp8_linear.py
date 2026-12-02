@@ -1617,3 +1617,284 @@ def test_sm107_mxfp8_o_b_loaded_tactic_graph(monkeypatch, tmp_path, rows):
     torch.testing.assert_close(captured.float(), expected, atol=2e-2, rtol=2e-2)
     assert selected and all(tactic == tactics[0] for tactic in selected)
     reloaded._profile_single_kernel.assert_not_called()
+
+
+@pytest.mark.skipif(
+    not _mxfp8_cutlass_op_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 and native MXFP8 GEMM",
+)
+@pytest.mark.parametrize("rows,n,k", [(24, 1792, 5120), (48, 5120, 8192), (1024, 5120, 8192)])
+@torch.inference_mode()
+def test_mxfp8_dense_cutedsl_and_tma_pad_bitwise(rows, n, k):
+    """All cutedsl_dense tactics (M605 a_evict_first, b_evict_first, PDL, M693 High-M) and M720
+    zero-copy TMA row padding (24->32, 48->64) match native CUTLASS MXFP8 bit for bit."""
+    from tensorrt_llm._torch.modules.mxfp8_swapab import (
+        MXFP8DenseCuTeDSLRunner,
+        MXFP8SwapABGemmRunner,
+        alloc_tma_padded,
+        can_tma_pad_input,
+        tma_padded_row_target,
+    )
+
+    torch.manual_seed(rows + n)
+    inputs = _mxfp8_swapab_inputs(rows, n, k)
+    act, act_scale, weight, weight_scale = inputs
+    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    native = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner
+    expected = native.run_gemm(act, act_scale, weight, weight_scale, alpha, -1)
+
+    # Test with explicit TMA-padded backing storage whose trailing padding rows are filled with
+    # NaN bytes to verify padding rows never leak into output rows 0..rows-1.
+    target = tma_padded_row_target(rows)
+    padded_act, backed_rows = alloc_tma_padded(
+        rows, k, dtype=torch.float8_e4m3fn, device=act.device
+    )
+    padded_act.copy_(act)
+    if backed_rows > rows:
+        full_view = torch.empty((0,), dtype=torch.uint8, device=act.device).set_(
+            padded_act.untyped_storage(), 0, (backed_rows, k)
+        )
+        full_view[rows:].fill_(0x7F)
+        assert can_tma_pad_input(padded_act, target)
+    assert not can_tma_pad_input(act.clone(), target)
+
+    padded_inputs = [padded_act, act_scale, weight, weight_scale]
+    dense_runner = MXFP8DenseCuTeDSLRunner(torch.bfloat16)
+    tactics = dense_runner.get_valid_tactics(padded_inputs, None)
+    assert tactics
+    for tactic in tactics:
+        out_padded = dense_runner(padded_inputs, tactic=tactic)
+        assert torch.equal(out_padded, expected), (rows, n, k, tactic)
+        out_unpadded = dense_runner(inputs, tactic=tactic)
+        assert torch.equal(out_unpadded, expected), (rows, n, k, tactic)
+
+    # Swap-AB with M605 a_evict_first and M720 TMA pad matches bit for bit under CUDA graph replay.
+    swapab_runner = MXFP8SwapABGemmRunner(torch.bfloat16)
+    warm = swapab_runner(padded_inputs, tactic=4)
+    assert torch.equal(warm, expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = swapab_runner(padded_inputs, tactic=4)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, expected)
+
+
+@pytest.mark.skipif(
+    not _mxfp8_cutlass_op_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 and native MXFP8 GEMM",
+)
+@torch.inference_mode()
+def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch):
+    """Low-M Split-K CuTe DSL tactics match native MXFP8 accurately, replay in CUDA graphs,
+    and fail closed when FORCE_DETERMINISTIC=1."""
+    import torch.nn.functional as F
+
+    from tensorrt_llm._torch.modules.mxfp8_swapab import MXFP8SplitKCuTeDSLRunner, alloc_tma_padded
+
+    torch.manual_seed(24)
+    rows, n, k = 24, 1792, 5120
+    act, act_scale, weight, weight_scale = _mxfp8_swapab_inputs(rows, n, k)
+    padded_act, _ = alloc_tma_padded(rows, k, dtype=torch.float8_e4m3fn, device=act.device)
+    padded_act.copy_(act)
+    inputs = [padded_act, act_scale, weight, weight_scale]
+    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    expected = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner.run_gemm(
+        act, act_scale, weight, weight_scale, alpha, -1
+    )
+
+    runner = MXFP8SplitKCuTeDSLRunner(torch.bfloat16)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    assert runner.get_valid_tactics(inputs, None) == []
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    tactics = runner.get_valid_tactics(inputs, None)
+    assert tactics
+    for tactic in tactics:
+        actual = runner(inputs, tactic=tactic)
+        cos = F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0)
+        assert cos.item() > 0.9999, (tactic, cos.item())
+
+    # CUDA graph capture and replay on a warmed tactic.
+    tactic = tactics[0]
+    runner(inputs, tactic=tactic)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = runner(inputs, tactic=tactic)
+    graph.replay()
+    torch.cuda.synchronize()
+    cos = F.cosine_similarity(captured.float().flatten(), expected.float().flatten(), dim=0)
+    assert cos.item() > 0.9999
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 Blackwell GPU",
+)
+@torch.inference_mode()
+def test_nvfp4_fast_epilogue_v2_and_ultra96_bitwise():
+    """O-A Fast Epilogue v2 (epi_tile_n=64, 4-way fmax, Uint64 SMEM, packed u32 NA scale store)
+    is 100% bitwise identical to the generic epi_tile_n=32 path, and SM103 use_ultra96 is lossless."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    from tensorrt_llm._torch.kernels.blackwell.dense_blockscaled_gemm_persistent import (
+        Sm100BlockScaledPersistentDenseGemmKernel,
+    )
+
+    class _Nvfp4OutTestGemm(Sm100BlockScaledPersistentDenseGemmKernel):
+        @cute.jit
+        def run_nvfp4_out(
+            self,
+            m: cutlass.Int64,
+            sf_m: cutlass.Int64,
+            n: cutlass.Constexpr,
+            k: cutlass.Constexpr,
+            groups: cutlass.Constexpr,
+            a: cute.Pointer,
+            b: cute.Pointer,
+            sa: cute.Pointer,
+            sb: cute.Pointer,
+            c: cute.Pointer,
+            c_scale: cute.Pointer,
+            alpha: cute.Tensor,
+            out_a_gs: cutlass.Float32,
+            max_active_clusters: cutlass.Constexpr,
+            stream: cuda.CUstream,
+        ):
+            a_t = cute.make_tensor(a, cute.make_ordered_layout((m, k, groups), order=(1, 0, 2)))
+            b_t = cute.make_tensor(b, cute.make_ordered_layout((n, k, groups), order=(1, 0, 2)))
+            c_layout = cute.make_layout((m, n, groups), stride=(groups * n, 1, n))
+            nv4_layout = cute.make_layout(
+                (m, n // 2, groups), stride=(groups * (n // 2), 1, n // 2)
+            )
+            sa_t = cute.make_tensor(
+                sa,
+                cute.make_ordered_layout(
+                    (32, 4, sf_m, 4, k // 64, groups), order=(2, 1, 4, 0, 3, 5)
+                ),
+            )
+            sb_t = cute.make_tensor(
+                sb,
+                cute.make_ordered_layout(
+                    (32, 4, n // 128, 4, k // 64, groups), order=(2, 1, 4, 0, 3, 5)
+                ),
+            )
+            self(
+                a_t,
+                b_t,
+                sa_t,
+                sb_t,
+                cute.make_tensor(cute.recast_ptr(c, dtype=cutlass.BFloat16), c_layout),
+                alpha,
+                max_active_clusters,
+                stream,
+                out_scale_tensor=cute.make_tensor(
+                    c_scale, cute.make_layout((sf_m * 128 * groups * n // 16,))
+                ),
+                out_fp4_tensor=cute.make_tensor(
+                    cute.recast_ptr(c, dtype=cutlass.Float8E4M3FN), nv4_layout
+                ),
+                out_a_gs=out_a_gs,
+            )
+
+    torch.manual_seed(7)
+    rows, groups, rank, depth = 130, 2, 128, 256
+    sf_rows = ((rows + 127) // 128) * 128
+    # Build valid NVFP4 operands via native fp4_quantize.
+    a_gs = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    b_gs = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    a_bf16 = torch.randn(groups, rows, depth, dtype=torch.bfloat16, device="cuda") * 0.5
+    b_bf16 = torch.randn(groups, rank, depth, dtype=torch.bfloat16, device="cuda") * 0.5
+    a_fp4_list, a_sf_list, b_fp4_list, b_sf_list = [], [], [], []
+    for g in range(groups):
+        af, asf = torch.ops.trtllm.fp4_quantize(a_bf16[g], a_gs, 16, False, True)
+        bf, bsf = torch.ops.trtllm.fp4_quantize(b_bf16[g], b_gs, 16, False, True)
+        a_fp4_list.append(af)
+        a_sf_list.append(asf.view(torch.uint8).reshape(-1))
+        b_fp4_list.append(bf)
+        b_sf_list.append(bsf.view(torch.uint8).reshape(-1))
+    act_fp4 = torch.stack(a_fp4_list).contiguous()
+    act_sf = torch.cat(a_sf_list).contiguous()
+    w_fp4 = torch.stack(b_fp4_list).contiguous()
+    w_sf = torch.cat(b_sf_list).contiguous()
+    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    out_a_gs = 16.0
+
+    def run_variant(*, wide_fp8_epi: bool, reclaim_sc: bool, use_ultra96: bool):
+        out_fp4 = torch.empty((rows, groups * rank // 2), dtype=torch.uint8, device="cuda")
+        out_sf = torch.full(
+            (sf_rows * groups * rank // 16,), 0xAA, dtype=torch.uint8, device="cuda"
+        )
+        kern = _Nvfp4OutTestGemm(
+            16,
+            (128, 128),
+            (1, 1),
+            nvfp4_out=True,
+            reclaim_sc=reclaim_sc,
+            wide_fp8_epi=wide_fp8_epi,
+            use_ultra96=use_ultra96,
+            b_evict_first=True,
+        )
+        active = cutlass.utils.HardwareInfo().get_max_active_clusters(1)
+        ptrs = (
+            make_ptr(
+                cutlass.Float4E2M1FN, act_fp4.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+            ),
+            make_ptr(
+                cutlass.Float4E2M1FN, w_fp4.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN, act_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN, w_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN, out_fp4.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(cutlass.Uint8, out_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        )
+        compiled = cute.compile(
+            kern.run_nvfp4_out,
+            rows,
+            sf_rows // 128,
+            rank,
+            depth,
+            groups,
+            *ptrs,
+            cute.runtime.from_dlpack(alpha),
+            out_a_gs,
+            active,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--opt-level 2 --enable-tvm-ffi",
+        )
+        compiled(
+            rows,
+            sf_rows // 128,
+            act_fp4.data_ptr(),
+            w_fp4.data_ptr(),
+            act_sf.data_ptr(),
+            w_sf.data_ptr(),
+            out_fp4.data_ptr(),
+            out_sf.data_ptr(),
+            alpha,
+            out_a_gs,
+        )
+        return out_fp4, out_sf
+
+    ref_fp4, ref_sf = run_variant(wide_fp8_epi=False, reclaim_sc=False, use_ultra96=False)
+    fast_fp4, fast_sf = run_variant(wide_fp8_epi=True, reclaim_sc=True, use_ultra96=False)
+    assert torch.equal(fast_fp4, ref_fp4)
+    assert torch.equal(fast_sf, ref_sf)
+
+    if torch.cuda.get_device_capability() == (10, 3):
+        u96_fp4, u96_sf = run_variant(wide_fp8_epi=True, reclaim_sc=True, use_ultra96=True)
+        assert torch.equal(u96_fp4, ref_fp4)
+        assert torch.equal(u96_sf, ref_sf)
+    else:
+        with pytest.raises(RuntimeError, match="use_ultra96 requires SM103"):
+            run_variant(wide_fp8_epi=True, reclaim_sc=True, use_ultra96=True)
