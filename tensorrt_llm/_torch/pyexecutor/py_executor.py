@@ -2411,9 +2411,7 @@ class PyExecutor:
             self.disagg.release_transfer(request)
             return
         if self.async_transfer_manager.end_transfer(request):
-            if not (self.force_terminate_ctx_for_partial_reuse and getattr(
-                    request, "py_request_terminated", False) is True):
-                self._terminate_request(request)
+            self._terminate_request(request)
 
     def _flush_pending_transfer_responses(self, merge: bool = False):
         """Enqueue responses buffered by rank-divergent executor paths.
@@ -2449,8 +2447,7 @@ class PyExecutor:
             requests: Iterable[LlmRequest]) -> None:
         """Publish at the caller's collective boundary before removing routing."""
         self._enqueue_responses(responses)
-        for request in requests:
-            self._terminate_request(request)
+        self._terminate_requests(requests)
 
     def _flush_iter_stats_synced(self):
         """ADP-safe drain of the TLLM_METRICS_ALL_RANKS dict-gather collective.
@@ -14221,7 +14218,7 @@ class PyExecutor:
     def _can_release_request(self, request: LlmRequest) -> bool:
         """Whether execution owners permit teardown; PP consensus is separate.
 
-        Connector loads register their deferred termination before this check.
+        Load ownership is checked independently of load-cancellation registration.
         Legacy connector-only saves pin detached blocks and allow early teardown;
         V2 saves and transceiver sends retain the request's allocation itself.
         """
@@ -14240,6 +14237,13 @@ class PyExecutor:
         return True
 
     def _terminate_request(self, request: LlmRequest) -> None:
+        """Record terminal intent and release once all owners permit teardown.
+
+        The coordinator retries retained receives, connector completion retries
+        loads and preemption saves, and the final transfer claim retries saves
+        and sends. Staged responses retry after publication. PP consensus calls
+        `_on_disagg_pp_termination`; its agreement survives any remaining owner.
+        """
         if request.py_request_terminated:
             return
         request.py_request_termination_requested = True
