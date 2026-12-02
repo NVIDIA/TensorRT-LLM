@@ -451,6 +451,14 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   headroom `KvCache::resume()` needs below `maxUtilForResume`; the group is the
   region's alone because that gate reads each pool group's utilization. Cold
   tiers are sized as before.
+- With pool rebalancing, `KVCacheManagerV2._raise_rebalance_floors()` raises
+  `mHotMinSlots` once after construction (`raiseHotMinSlots()`), when
+  `max_seq_len` has been clamped to the initial split: to one `max_seq_len`
+  request at its last prefill chunk, at the beam width, capped at the slot count
+  construction gave each group. Floors never drop. `needAdjustment()` allows one
+  `adjust()` per target-ratio generation, which `tryUpdateTargetRatios()` and
+  setting the targets bump; `adjust()` records its attempt even when it throws, so
+  a target the pools cannot reach waits for the next recompute.
 - `NodeRef` is a stable `std::list` iterator, but only within the exact
   `LRUEvictionPolicy` that issued it. Iterators from different lists are not
   comparable or interchangeable.
