@@ -26,7 +26,7 @@ from .ops.gemm.bmm_out__r16 import bmm_out
 from .ops.gemm.cublas_mm__r11 import cublas_mm
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .ops.spec.dfly_block_prepare import BLOCK_WIDTH, MASK_TOKEN_ID
-from .ops.spec.dfly_fusion import DflyFusion, DflyHiddenCorrection
+from .ops.spec.dfly_confidence import dfly_confidence
 
 #: The checkpoint namespace the draft read keeps.
 DRAFT_KEY_PREFIX = "model.dfly_layers."
@@ -89,8 +89,6 @@ class Hyv4FlashDraft(nn.Module):
         # Rows per request the reused MLA layer reads off its host: the whole block.
         self.gen_width = self.dims.block_width
         self.layers = [MlaLayer(self, i) for i in range(self.dims.num_layers)]
-        self._fusion = DflyFusion()
-        self._correction = DflyHiddenCorrection()
         self._rope: dict | None = None
         # The target's logits processor and LM head, bound by the shell.
         self.logits_processor = None
@@ -128,17 +126,20 @@ class Hyv4FlashDraft(nn.Module):
     def project_target_hidden(
         self, anchors: torch.Tensor, target_hidden: torch.Tensor
     ) -> torch.Tensor:
-        """The column-0 fusion of the anchor embedding with the target's hidden state."""
-        d = self.dims
-        return self._fusion(
-            anchors,
-            target_hidden,
-            self.w["fusion_enorm"],
-            self.w["fusion_hnorm"],
-            self.w["fusion_eh_proj"],
-            self.w["fusion_gate"],
-            d.rms_eps,
+        """The column-0 fusion of the anchor embedding with the target's hidden state:
+        `anchors + gate * eh_proj(cat(enorm(anchors), hnorm(target_hidden)))`."""
+        d, w = self.dims, self.w
+        fused = cublas_mm(
+            torch.cat(
+                (
+                    _rms(anchors, w["fusion_enorm"], d.rms_eps),
+                    _rms(target_hidden, w["fusion_hnorm"], d.rms_eps),
+                ),
+                -1,
+            ),
+            w["fusion_eh_proj"].t(),
         )
+        return anchors + w["fusion_gate"] * fused
 
     def apply_draft_logit_transform(self, logits: torch.Tensor) -> torch.Tensor:
         return logits
@@ -329,22 +330,28 @@ class Hyv4FlashDraft(nn.Module):
     def hidden_correction(
         self, hidden: torch.Tensor, previous_tokens: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`(hidden + mlp([norm(h) | norm(embed(prev))]), confidence)` for one block column."""
+        """`(hidden + mlp([norm(h) | norm(embed(prev))]), confidence)` for one block column.
+
+        `mlp` is `down(silu(gate(c)) * up(c))`; `confidence` is the confidence head's logit per row,
+        before the sigmoid.
+        """
         d = self.dims
         w = self.w
         previous = torch.nn.functional.embedding(previous_tokens.long(), self.embed_tokens_weight)
-        return self._correction(
-            hidden,
-            previous,
-            w["corr_hidden_norm"],
-            w["corr_embed_norm"],
-            w["corr_gate"],
-            w["corr_up"],
-            w["corr_down"],
-            w["conf_proj"],
-            w["conf_bias"],
-            d.rms_eps,
+        combined = torch.cat(
+            (
+                _rms(hidden, w["corr_hidden_norm"], d.rms_eps),
+                _rms(previous, w["corr_embed_norm"], d.rms_eps),
+            ),
+            -1,
         )
+        delta = cublas_mm(
+            torch.nn.functional.silu(cublas_mm(combined, w["corr_gate"].t()))
+            * cublas_mm(combined, w["corr_up"].t()),
+            w["corr_down"].t(),
+        )
+        corrected = hidden + delta
+        return corrected, dfly_confidence(corrected, w["conf_proj"], w["conf_bias"])
 
     def block_logits(self, hidden: torch.Tensor, attn_metadata) -> torch.Tensor:
         """The target's LM head, through its logits processor, on a corrected (already normed) row."""
