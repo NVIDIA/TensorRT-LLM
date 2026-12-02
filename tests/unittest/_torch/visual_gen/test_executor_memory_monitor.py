@@ -129,6 +129,9 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
         def arm(self):
             events.append("arm")
 
+        def release(self):
+            events.append("release")
+
     pipeline = torch.nn.Linear(2, 2)
 
     class _Loader:
@@ -150,6 +153,16 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
     executor._load_pipeline()
 
     assert events == ["startup", "load", ("claim", pipeline), "loaded", "arm"]
+
+    # If the post-arm barrier raises, _load_pipeline releases the monitor so
+    # the background listener is not leaked (critical for external-launch rank 0).
+    events.clear()
+    monkeypatch.setattr(
+        executor_module.dist, "barrier", lambda: (_ for _ in ()).throw(RuntimeError("barrier boom"))
+    )
+    with pytest.raises(RuntimeError, match="barrier boom"):
+        executor._load_pipeline()
+    assert events == ["startup", "load", ("claim", pipeline), "loaded", "arm", "release"]
 
 
 @pytest.mark.cpu_only

@@ -76,6 +76,11 @@ class MemoryReportGatherer:
             name="visualgen-memory-report-router",
             use_hmac_encryption=True,
         )
+        # Bound queued incoming/outgoing control messages per peer (override
+        # ZeroMqQueue's unlimited default) so a burst cannot grow coordinator
+        # host memory without bound.
+        if self._queue.socket is not None:
+            self._queue.socket.set_hwm(max(64, 4 * max(1, world_size)))
         # ``ZeroMqQueue`` binds immediately on ``__init__``; ``bind_endpoint``
         # records the OS-assigned port when ``bind_addr`` uses ``:*``.
         self.bind_endpoint: str = self._queue.address_endpoint
@@ -105,12 +110,17 @@ class MemoryReportGatherer:
     def _is_valid_rank(self, rank: Any) -> bool:
         return isinstance(rank, int) and not isinstance(rank, bool) and 0 <= rank < self._world_size
 
-    def _drain_registrations(self) -> None:
-        """Consume any pending worker hello messages without blocking."""
+    def _drain_registrations(self, deadline: float) -> None:
+        """Consume pending worker hello messages up to ``deadline`` or stop."""
         if self._queue is None:
             return
         self._queue.setup_lazily()
-        while self._queue.socket is not None and self._queue.socket.poll(timeout=0):
+        max_drain = max(16, 4 * max(1, self._world_size))
+        for _ in range(max_drain):
+            if self._stop.is_set() or time.monotonic() >= deadline:
+                break
+            if self._queue.socket is None or not self._queue.socket.poll(timeout=0):
+                break
             try:
                 msg, identity = self._queue._recv_data(return_identity=True)
             except Exception as exc:
@@ -139,7 +149,7 @@ class MemoryReportGatherer:
                     triggers.unavailable_report(rank, self._stop_reason)
                     for rank in range(self._world_size)
                 ]
-            self._drain_registrations()
+            self._drain_registrations(deadline)
             sequence = next(self._sequence)
             replies: dict[int, dict] = {}
             pending: set[int] = set()
@@ -194,6 +204,7 @@ class MemoryReportGatherer:
                         reply_seq != sequence
                         or not self._is_valid_rank(rank)
                         or rank not in pending
+                        or identity != self._peers.get(rank)
                     ):
                         continue
                     replies[rank] = (
@@ -333,11 +344,23 @@ class WorkerMemoryMonitor:
         )
         self._report_thread.start()
 
-    def _stop_report_listener(self) -> None:
+    def _stop_report_listener(self) -> bool:
+        """Signal the listener thread to stop; return True once it is not running."""
         self._report_stop.set()
-        thread, self._report_thread = self._report_thread, None
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2 * _POLL_S + 2.0)
+        thread = self._report_thread
+        if thread is None:
+            return True
+        if thread is threading.current_thread():
+            return False
+        thread.join(timeout=2 * _POLL_S + 2.0)
+        if thread.is_alive():
+            logger.warning(
+                f"memory monitor: VisualGen rank {self._rank} report listener did not stop "
+                f"within {2 * _POLL_S + 2.0:g} s"
+            )
+            return False
+        self._report_thread = None
+        return True
 
     def _report_loop(self) -> None:
         if self._report_addr is None or self._report_hmac_key is None:
