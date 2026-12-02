@@ -651,8 +651,84 @@ def _make_nixl_agent(name: str, backend_params: dict) -> "NixlTransferAgent":
     return NixlTransferAgent(config)
 
 
-# Linux <linux/mempolicy.h> policy mode (architecture-independent UAPI).
+# Linux <linux/mempolicy.h> policy modes and flags (architecture-independent UAPI).
+_MPOL_DEFAULT = 0
 _MPOL_PREFERRED = 1
+_MPOL_BIND = 2
+_MPOL_LOCAL = 4
+_MPOL_PREFERRED_MANY = 5
+_MPOL_MODE_FLAGS_MASK = 0x1FFF  # mode flags start at bit 13 (MPOL_F_NUMA_BALANCING)
+_MPOL_F_MEMS_ALLOWED = 1 << 2
+
+
+def _mask_node_set(mask: Any, n_words: int, bits_per_long: int) -> set[int]:
+    """Decode a Linux ``get_mempolicy`` unsigned-long bitmask into NUMA node IDs."""
+    nodes: set[int] = set()
+    for word_idx in range(n_words):
+        word = int(mask[word_idx])
+        base = word_idx * bits_per_long
+        while word:
+            lsb = word & -word
+            nodes.add(base + lsb.bit_length() - 1)
+            word ^= lsb
+    return nodes
+
+
+def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[bool]:
+    """Whether the current thread's NUMA memory policy allows automatic ``MPOL_PREFERRED``
+    placement on `node`.
+
+    Returns ``True`` when the launcher left the default/local policy (and `node` is permitted by
+    cpuset) or bound/preferred memory across all host memory nodes including `node` (e.g.,
+    ``numactl -m 0,1`` on a two-socket host). Returns ``False`` when the launcher set an explicit
+    policy that must be preserved (e.g., ``--interleave``, ``--preferred``, ``--membind`` excluding
+    `node` or restricting to a subset of host nodes, or a single-node ``--membind``). Returns
+    ``None`` when libnuma or ``get_mempolicy`` is unavailable.
+    """
+    if node < 0:
+        return False
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    except OSError:
+        return None
+    if libnuma.numa_available() < 0:
+        return None
+    bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+    max_node_id = max([node, *host_nodes], default=node)
+    # 16 words cover up to 1024 NUMA nodes on 64-bit Linux, avoiding EINVAL from undersized masks.
+    n_words = max(16, max_node_id // bits_per_long + 1)
+    maxnode = ctypes.c_ulong(n_words * bits_per_long + 1)
+    libnuma.get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    libnuma.get_mempolicy.restype = ctypes.c_long
+
+    mode = ctypes.c_int(-1)
+    policy_mask = (ctypes.c_ulong * n_words)()
+    if (
+        libnuma.get_mempolicy(ctypes.pointer(mode), policy_mask, maxnode, None, ctypes.c_ulong(0))
+        != 0
+    ):
+        return None
+    allowed_mask = (ctypes.c_ulong * n_words)()
+    if libnuma.get_mempolicy(
+        None, allowed_mask, maxnode, None, ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED)
+    ) == 0 and node not in _mask_node_set(allowed_mask, n_words, bits_per_long):
+        return False
+
+    policy_mode = mode.value & _MPOL_MODE_FLAGS_MASK
+    if policy_mode in (_MPOL_DEFAULT, _MPOL_LOCAL):
+        return True
+    if policy_mode in (_MPOL_BIND, _MPOL_PREFERRED_MANY):
+        policy_nodes = _mask_node_set(policy_mask, n_words, bits_per_long)
+        if node not in policy_nodes or len(policy_nodes) <= 1:
+            return False
+        return bool(host_nodes) and set(host_nodes).issubset(policy_nodes)
+    return False
 
 
 def _prefer_numa_node(address: int, nbytes: int, node: int) -> bool:
@@ -798,7 +874,13 @@ class AgentDonorTransport(DonorTransport):
         else:
             target_numa = _resolve_donor_numa_node(donor)
             if target_numa is not None:
-                if _prefer_numa_node(self._address, donor.nbytes, target_numa):
+                allowed = _launcher_allows_auto_numa(target_numa, host_numa_nodes())
+                if allowed is False:
+                    _log(
+                        f"{donor.name}: preserving process NUMA policy instead of "
+                        f"preferring GPU-local node {target_numa}"
+                    )
+                elif allowed and _prefer_numa_node(self._address, donor.nbytes, target_numa):
                     bound_numa = target_numa
                 else:
                     _log(
