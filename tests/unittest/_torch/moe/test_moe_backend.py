@@ -7380,8 +7380,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 
 
 # =====================================================================
-# TRTLLM-Gen shared-expert fusion (migrated from deprecated
-# tests/unittest/_torch/moe/kernels/serial/test_moe.py::TestMoeFP8 fusion coverage)
+# TRTLLM-Gen shared-expert fusion
 # =====================================================================
 # TRTLLMGenFusedMoE can fold n_shared_experts into the routed grouped GEMM as
 # always-selected experts (opt-in via TLLM_MOE_ENABLE_SHARED_EXPERT_FUSION=1;
@@ -7389,8 +7388,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 # experts occupy trailing weight slots [num_experts, num_experts+n_fused) and
 # receive routing weight 1.0, applied after routed_scaling_factor.
 
-# (num_experts, n_group, topk_group, top_k, n_fused) — shapes taken from the
-# deprecated thop test's expert_info parametrization (n_fused > 0 variants).
+# (num_experts, n_group, topk_group, top_k, n_fused)
 FUSED_SHARED_EXPERT_INFOS = [
     (32, 8, 4, 8, 1),
     (256, 8, 4, 8, 2),
