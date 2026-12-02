@@ -565,11 +565,10 @@ def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path
         )
     summary = records.summarize(ledger.load(), problems, protocol.PROTOCOL_ID)
     assert records.verdict(summary, 2)["passed"]
-    if expected is None:
-        with pytest.raises(ValueError, match="missing valid DFlash counters"):
-            records.measured_acceptance_length(summary)
-    else:
-        assert records.measured_acceptance_length(summary) == expected
+    assert records.verdict(summary, 2, 2.0)["passed"] == (expected is not None)
+    assert not records.verdict(summary, 2, 2.01)["passed"]
+    if expected is not None:
+        assert summary["speculative_decoding"]["mean_acceptance_length"] == expected
 
 
 def test_reasoning_only_reply_is_a_visible_parse_failure():
