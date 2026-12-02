@@ -895,6 +895,11 @@ def torch_multi_arange(
     return seq
 
 
+def helix_agg_schedule_check_requested() -> bool:
+    """Whether TLLM_HELIX_AGG_CHECK_SCHEDULE=1 asks for the aggregated Helix cross-rank checks."""
+    return os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE", "0") == "1"
+
+
 # ---------------------------------------------------------------------------
 # Helix CP round-robin ledger
 # ---------------------------------------------------------------------------
