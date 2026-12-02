@@ -724,6 +724,10 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 "kv_cache_bounce_size_mb (the transfer-agent bounce buffer) is only supported by "
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
+        if cache_transceiver_config.nixl_num_workers is not None:
+            logger.warning(
+                "nixl_num_workers is only supported by the Python (v2) transceiver; "
+                "ignored on the C++ transceiver path")
 
         self.impl = CacheTransceiverCpp(
             kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,

@@ -951,6 +951,9 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         kv_transfer_sender_future_timeout_ms=1_000,
         kv_cache_bounce_size_mb=0,
         agent_bounce_params=None,
+        nixl_progress_thread_delay_us=2000,
+        nixl_num_workers=None,
+        enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
     )
     fields.update(overrides)
@@ -1147,6 +1150,29 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     )
     assert worker_config.agent_buffer_size_mb == bounce_size_mb
     assert worker_config.agent_bounce_params == params
+
+
+@pytest.mark.parametrize(
+    ("delay_us", "num_workers", "enable_numa"),
+    [
+        (2000, None, True),
+        (0, 4, False),
+    ],
+)
+def test_transceiver_routes_nixl_tuning_to_worker_config(
+    monkeypatch, delay_us: int, num_workers: Optional[int], enable_numa: bool
+) -> None:
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(
+            nixl_progress_thread_delay_us=delay_us,
+            nixl_num_workers=num_workers,
+            enable_nixl_numa_affinity=enable_numa,
+        ),
+    )
+    assert worker_config.agent_progress_thread_delay_us == delay_us
+    assert worker_config.agent_num_workers == num_workers
+    assert worker_config.agent_enable_numa_affinity is enable_numa
 
 
 def test_transceiver_rejects_unset_transfer_timeout() -> None:

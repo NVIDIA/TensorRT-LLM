@@ -142,31 +142,46 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         world_size: int | None = None,
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
+        progress_thread_delay_us: int = 0,
+        num_workers: int | None = None,
+        enable_numa_affinity: bool = True,
+        numa_node: int | None = None,
         **kwargs,
     ):
+        if progress_thread_delay_us < 0:
+            raise ValueError(
+                f"progress_thread_delay_us must be non-negative, got {progress_thread_delay_us}"
+            )
+        if num_workers is not None and num_workers <= 0:
+            raise ValueError(f"num_workers must be positive, got {num_workers}")
+
         backend_params = kwargs
         for key, value in backend_params.items():
             backend_params[key] = str(value)
         backend_params["num_threads"] = str(num_threads)
-        # C++ reads "num_workers" (not "num_threads") for progress threads. It is set only from
-        # TRTLLM_NIXL_NUM_WORKERS; otherwise the backend default (1) applies.
-        # Validate at the boundary: only a positive int reaches the backend.
-        nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
-        if nixl_num_workers is not None:
-            try:
-                workers = int(nixl_num_workers)
-            except ValueError:
-                workers = 0
-            if workers > 0:
-                backend_params["num_workers"] = str(workers)
-            else:
-                logger.warning(
-                    f"Ignoring invalid TRTLLM_NIXL_NUM_WORKERS={nixl_num_workers!r} "
-                    "(expected a positive integer)"
-                )
 
-        # Bounce config stays OUT of backend_params: backend_params is forwarded verbatim to the
-        # NIXL backend plugin, while the bounce knobs ride their own BaseAgentConfig fields.
+        # Resolve UCX worker count: explicit num_workers > TRTLLM_NIXL_NUM_WORKERS env var >
+        # backend_params["num_workers"] / backend default (1).
+        resolved_num_workers = 0
+        if num_workers is not None:
+            resolved_num_workers = int(num_workers)
+        else:
+            nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
+            if nixl_num_workers is not None:
+                try:
+                    workers = int(nixl_num_workers)
+                except ValueError:
+                    workers = 0
+                if workers > 0:
+                    resolved_num_workers = workers
+                else:
+                    logger.warning(
+                        f"Ignoring invalid TRTLLM_NIXL_NUM_WORKERS={nixl_num_workers!r} "
+                        "(expected a positive integer)"
+                    )
+
+        # Agent-level tuning knobs ride their own BaseAgentConfig fields rather than
+        # backend_params (which is forwarded verbatim to the NIXL backend plugin).
         config = BaseAgentConfig(
             name,
             use_prog_thread,
@@ -178,6 +193,10 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             world_size=world_size,
             agent_buffer_size_mb=agent_buffer_size_mb,
             bounce_params=agent_bounce_params or {},
+            progress_thread_delay_us=progress_thread_delay_us,
+            num_workers=resolved_num_workers,
+            enable_numa_affinity=enable_numa_affinity,
+            numa_node=numa_node,
         )
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
@@ -187,6 +206,10 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"enable_telemetry={enable_telemetry} backend_params={backend_params} "
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
             f"agent_bounce_params={agent_bounce_params or {}} "
+            f"progress_thread_delay_us={progress_thread_delay_us} "
+            f"num_workers={resolved_num_workers or 'default'} "
+            f"enable_numa_affinity={enable_numa_affinity} "
+            f"numa_node={self.numa_node} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
@@ -247,6 +270,21 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     def bounce_reject_counts(self) -> dict[str, int]:
         """Per-reason rejection counts, keyed by the C++ BounceRejectReason snake_case name."""
         return self._cpp_agent.bounce_reject_counts
+
+    @property
+    def progress_thread_delay_us(self) -> int:
+        """Effective NIXL progress thread event-wait delay in microseconds."""
+        return getattr(self._cpp_agent, "progress_thread_delay_us", 0)
+
+    @property
+    def num_workers(self) -> int:
+        """Effective number of NIXL/UCX workers configured on this agent."""
+        return getattr(self._cpp_agent, "num_workers", 1)
+
+    @property
+    def numa_node(self) -> int | None:
+        """Effective host NUMA node applied during agent initialization, if any."""
+        return getattr(self._cpp_agent, "numa_node", None)
 
     def get_local_agent_desc(self) -> bytes:
         """Get the local agent descriptor as bytes."""

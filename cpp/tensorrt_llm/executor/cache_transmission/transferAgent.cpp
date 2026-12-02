@@ -116,6 +116,17 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
+    if (!mDramRegions.empty())
+    {
+        size_t const numDramRegions = mDramRegions.size();
+        su::serialize(numDramRegions, os);
+        for (auto const& r : mDramRegions)
+        {
+            su::serialize(r.baseAddr, os);
+            su::serialize(r.totalLen, os);
+            su::serialize(r.chunkSize, os);
+        }
+    }
     return os.str();
 }
 
@@ -147,27 +158,34 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
         return bytes;
     };
     auto backendAgentDesc = readBytes("backend descriptor");
-    auto const numRegions = readSize("region table");
     constexpr size_t regionBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
-    TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
-        "AgentDesc::deserialize failed: %zu regions declared but the record holds %zu more bytes (data size=%zu)",
-        numRegions, remainingBytes(), data.size());
-    std::vector<VramRegionMeta> regions;
-    regions.reserve(numRegions);
-    for (size_t i = 0; i < numRegions; ++i)
+    auto const readRegions = [&](char const* field)
     {
-        auto baseAddr = su::deserialize<uintptr_t>(is);
-        auto totalLen = su::deserialize<size_t>(is);
-        auto chunkSize = su::deserialize<size_t>(is);
-        // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
-        // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
-        TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
-            "AgentDesc::deserialize failed: region %zu declares a chunk size of %zu bytes (must be 0 or at least %zu)",
-            i, chunkSize, kMinRegionChunkBytes);
-        TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
-            "AgentDesc::deserialize failed: region %zu ends beyond the address space", i);
-        regions.push_back({baseAddr, totalLen, chunkSize});
-    }
+        auto const numRegions = readSize(field);
+        TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
+            "AgentDesc::deserialize failed: %zu regions declared in %s but the record holds %zu more bytes "
+            "(data size=%zu)",
+            numRegions, field, remainingBytes(), data.size());
+        std::vector<VramRegionMeta> out;
+        out.reserve(numRegions);
+        for (size_t i = 0; i < numRegions; ++i)
+        {
+            auto const baseAddr = su::deserialize<uintptr_t>(is);
+            auto const totalLen = su::deserialize<size_t>(is);
+            auto const chunkSize = su::deserialize<size_t>(is);
+            // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
+            // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
+            TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
+                "AgentDesc::deserialize failed: %s region %zu declares a chunk size of %zu bytes (must be 0 or at "
+                "least %zu)",
+                field, i, chunkSize, kMinRegionChunkBytes);
+            TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
+                "AgentDesc::deserialize failed: %s region %zu ends beyond the address space", field, i);
+            out.push_back({baseAddr, totalLen, chunkSize});
+        }
+        return out;
+    };
+    auto regions = readRegions("region table");
     // Peers built before the handshake field existed end the stream right after the regions. An empty handshake
     // means "bounce not advertised" and the peer stays on standard NIXL (registerPeerHandshake treats it that way).
     std::string bounceHandshake;
@@ -175,7 +193,13 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
-    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake)};
+    std::vector<VramRegionMeta> dramRegions;
+    if (is.peek() != std::char_traits<char>::eof())
+    {
+        dramRegions = readRegions("DRAM region table");
+    }
+    return AgentDesc{
+        std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──
@@ -236,8 +260,14 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     MemoryDescs const& dstDescs, VramRegionMap const& localRegionMap, VramRegionMap const& remoteRegionMap,
     bool enableCoalesce)
 {
-    if (srcDescs.getType() != MemoryType::kVRAM)
+    bool const isVram = (srcDescs.getType() == MemoryType::kVRAM);
+    bool const isDramCoalesceEligible
+        = (srcDescs.getType() == MemoryType::kDRAM && dstDescs.getType() == MemoryType::kDRAM && enableCoalesce
+            && !localRegionMap.empty() && !remoteRegionMap.empty());
+    if (!isVram && !isDramCoalesceEligible)
+    {
         return {srcDescs, dstDescs};
+    }
 
     auto const& srcVec = srcDescs.getDescs();
     auto const& dstVec = dstDescs.getDescs();
