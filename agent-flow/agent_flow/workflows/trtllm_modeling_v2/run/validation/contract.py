@@ -245,6 +245,7 @@ def landing_budget(
     required = contract.required()
     landing = [c for c in required if c.stage == STAGE_LANDING]
     delivery = [c for c in required if c.stage == STAGE_DELIVERY]
+    landing_keys = {c.key for c in landing}
 
     estimated = 0.0
     unestimated = 0
@@ -252,7 +253,8 @@ def landing_budget(
     thinking_hits: list[str] = []
 
     for check in landing:
-        if check.answered_by:
+        # An answer that runs only at delivery does not run at landing, so the check runs itself.
+        if check.answered_by in landing_keys:
             continue
         test = tests.get((check.unit, check.gate))
         if test is None:

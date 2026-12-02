@@ -322,6 +322,22 @@ def test_the_ci_accuracy_test_is_the_generated_e2e_test_and_test_db_is_read_by_p
     (db / "l0_x.yml").write_text("  - accuracy/modeling_v2/gpt\n", encoding="utf-8")
     checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, accuracy_test)}
     assert checks == {"tests:accuracy-file": True, "tests:test-db": False}
+    # A list that names the test but is not valid YAML is one CI cannot read: no registration.
+    (db / "l0_x.yml").write_text(
+        f"l0_x:\n- condition: [\n  tests:\n  - accuracy/{accuracy_test}::TestT::test_e2e[one]\n",
+        encoding="utf-8",
+    )
+    broken = {c.name: c for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+    assert not broken["tests:test-db"].passed
+    assert "l0_x.yml" in broken["tests:test-db"].detail
+    assert "not valid YAML" in broken["tests:test-db"].detail
+    # A malformed list that does not name the test says nothing about its registration.
+    (db / "l0_x.yml").write_text(
+        f"  - accuracy/{accuracy_test}::TestT::test_e2e[one]\n", encoding="utf-8"
+    )
+    (db / "l0_y.yml").write_text("l0_y:\n- condition: [\n", encoding="utf-8")
+    checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, accuracy_test)}
+    assert checks == {"tests:accuracy-file": True, "tests:test-db": True}
 
 
 def test_e2e_registration_rejects_whole_file_past_two_cases_and_reports_stages(tmp_path):

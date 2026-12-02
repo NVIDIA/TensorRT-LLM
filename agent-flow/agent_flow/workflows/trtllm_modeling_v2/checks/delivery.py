@@ -772,13 +772,19 @@ def _iter_test_db_blocks(parsed: Any) -> list[dict[str, Any]]:
 
 
 def _test_db_matches(yml: Path, wanted: str) -> list[tuple[str, str]]:
-    """Matching ``(stage, selector)`` pairs in ``yml`` that select ``wanted``."""
+    """Matching ``(stage, selector)`` pairs in ``yml`` that select ``wanted``.
+
+    Raises:
+        ValueError: ``yml`` names ``wanted`` but is not valid YAML, so CI cannot read it.
+    """
     text = yml.read_text(encoding="utf-8")
     raw_pairs: list[tuple[str, str]] = []
     try:
         parsed = yaml.safe_load(text)
-    except yaml.YAMLError:
-        parsed = None
+    except yaml.YAMLError as exc:
+        if wanted in text:
+            raise ValueError(f"{yml.name} names {wanted} but is not valid YAML: {exc}") from exc
+        return []
     blocks = _iter_test_db_blocks(parsed)
     if blocks:
         for block in blocks:
@@ -822,7 +828,11 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     by_stage: dict[str, list[str]] = {}
     if db.is_dir():
         for yml in sorted(db.glob("*.yml")):
-            matches = _test_db_matches(yml, wanted)
+            try:
+                matches = _test_db_matches(yml, wanted)
+            except ValueError as exc:
+                checks.append(Check(name="tests:test-db", passed=False, detail=str(exc)))
+                return checks
             if not matches:
                 continue
             listed.append(yml.name)
