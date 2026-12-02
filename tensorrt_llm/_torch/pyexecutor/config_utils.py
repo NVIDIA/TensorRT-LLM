@@ -1428,9 +1428,9 @@ def load_pretrained_config(model_name_or_path: str,
                         f"rope_scaling.rope_theta ({rope_theta}) differs from "
                         f"config rope_theta ({user_top_level}); keeping the "
                         f"top-level value.")
-                    model_config.rope_theta = user_top_level
+                    setattr(model_config, "rope_theta", user_top_level)
                 else:
-                    model_config.rope_theta = rope_theta
+                    setattr(model_config, "rope_theta", rope_theta)
             model_config.rope_scaling = None
 
     return model_config

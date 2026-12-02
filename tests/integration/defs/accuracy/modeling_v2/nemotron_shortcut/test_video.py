@@ -18,6 +18,9 @@ def test_decoded_video_frames(model_root, precision, tmp_path):
     import cv2
     from transformers import AutoTokenizer
 
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.input_processor import (
+        ShortcutInputProcessor,
+    )
     from tensorrt_llm.inputs.media_io import VideoMediaIO
     from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
     from tensorrt_llm.inputs.registry import (
@@ -29,7 +32,9 @@ def test_decoded_video_frames(model_root, precision, tmp_path):
     if not model.is_dir():
         pytest.skip(f"Checkpoint unavailable: {model}")
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    assert tokenizer is not None
     processor = create_input_processor(str(model), tokenizer, video_pruning_rate=0.5)
+    assert isinstance(processor, ShortcutInputProcessor)
     text = {"prompt": "A photo of"}
     assert processor({**text, "multi_modal_data": {"video": []}}, SamplingParams()) == processor(
         text, SamplingParams()
@@ -37,7 +42,8 @@ def test_decoded_video_frames(model_root, precision, tmp_path):
     frames = np.zeros((8, 56, 56, 3), dtype=np.uint8)
     frames[:, :, :, :] = np.arange(8)[:, None, None, None]
     clip = tmp_path / "frames.avi"
-    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 4, (56, 56))
+    fourcc = getattr(cv2, "VideoWriter_fourcc")(*"MJPG")
+    writer = cv2.VideoWriter(str(clip), fourcc, 4, (56, 56))
     try:
         assert writer.isOpened()
         for frame in frames:

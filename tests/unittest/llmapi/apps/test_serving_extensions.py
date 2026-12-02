@@ -107,9 +107,11 @@ class TestStructuredOutputDispatch:
             reasoning_parser=parser,
             chat_template_kwargs=kwargs,
         )
+        assert params is not None
         if thinking is False:
             assert params.regex == "answer" and params.structural_tag is None
         else:
+            assert params.structural_tag is not None
             tokenizer = xgrammar.TokenizerInfo(
                 [bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256]
             )
@@ -128,6 +130,7 @@ class TestStructuredOutputDispatch:
                     SimpleNamespace(type="json_schema", schema_={"type": "object"}),
                     reasoning_parser=parser,
                 )
+                assert resp_params is not None and resp_params.structural_tag is not None
                 assert '"begin":"<think>"' in resp_params.structural_tag
 
     def test_registered_parser_returns_bound_hook(self, scratch_extension) -> None:
