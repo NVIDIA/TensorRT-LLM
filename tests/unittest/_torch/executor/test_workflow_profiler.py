@@ -295,6 +295,7 @@ def test_executor_forward_preserves_replay_and_diagnostic_order(
                 == int(context_tokens > 0) + generation_requests
             )
             assert fields["workflow.batch.scheduled_context_tokens"] == context_tokens
+        assert trace is not None
         chrome_path = tmp_path / "forward-chrome.json"
         trace.export_chrome_trace(str(chrome_path))
         names = {event.get("name") for event in json.loads(chrome_path.read_text())["traceEvents"]}
@@ -920,7 +921,8 @@ def test_executor_pp_loop_passes_consecutive_slots(
     owner._can_queue = Mock(return_value=(True, True))
     owner.executed_batch_queue = SimpleNamespace(put=owner.executed_batch_response_queue.put)
     if last_pp_rank:
-        owner.dist.recv_object = Mock(side_effect=[0, 1])
+        assert isinstance(owner.dist, Mock)
+        owner.dist.recv_object.side_effect = [0, 1]
     for name in (
         "_add_inflight_ids",
         "_prepare_disagg_gen_transmission_complete",
@@ -1164,14 +1166,13 @@ def test_overlap_sampling_uses_forward_replay_label(
     monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
     """Keep the pre-forward recovery count in both active overlap annotations."""
-    from _torch.misc.test_guided_decoder_errors import _loop_executor
+    from _torch.misc.test_guided_decoder_errors import _batch, _loop_executor
 
     from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 
     replay = EncoderReplay(request_id=1, cache_identity=7, global_end=9, start=0)
-    batch = py_executor.ScheduledRequests()
+    batch = _batch(batch_no=1)
     batch.context_requests_chunking = [_request(context_chunk_size=3, py_ced_replay=replay)]
-    batch.batch_no = 1
     owner = _loop_executor(monkeypatch, None, [batch], [])
     del owner._step_scope, owner._build_step_scope_label  # Use the real profiling hooks.
     owner._profile_controller = SimpleNamespace(enabled=enabled)

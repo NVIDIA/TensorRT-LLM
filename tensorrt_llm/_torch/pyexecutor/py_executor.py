@@ -5037,6 +5037,7 @@ class PyExecutor:
         # Ranks receiving a schedule run their scheduler outside the traced _schedule.
         schedule_local = traced_schedule = None
         if not self._pp_rank_schedules():
+            assert self.scheduler is not None
             schedule_local = self.scheduler.schedule_request
             if custom_region_enabled("workflow"):
                 traced_schedule = record_workflow_scope("trtllm::schedule")(
@@ -9157,6 +9158,7 @@ class PyExecutor:
             iter_start_time = time.time()
             iter_stats = None
             previous_tensors_device = None
+            forward_scope = None
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
