@@ -300,3 +300,111 @@ def test_one_cluster_route_matches_the_cute_kernel(scope, num_tokens, monkeypatc
     _assert_same_tables(
         captured_tables, want_tables, captured[0], TOP_K, local_start, ROUTING_TABLE_TILES
     )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k,hidden,splits,weights_dtype",
+    [
+        (1, 384, 6, 5120, 10, torch.bfloat16),
+        (24, 384, 6, 5120, 10, torch.float32),
+        (48, 384, 6, 5120, 8, torch.bfloat16),
+        (192, 384, 6, 5120, 10, torch.bfloat16),
+        (256, 384, 6, 5120, 4, torch.float32),
+        (16, 256, 8, 4096, 8, torch.bfloat16),
+        (12, 128, 4, 2048, 2, torch.float32),
+    ],
+)
+@torch.inference_mode()
+def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
+    num_tokens, num_experts, top_k, hidden, splits, weights_dtype, monkeypatch
+):
+    """SM103 M-way parallel Split-K Route+Quant is bitwise identical to the CuTe DSL kernel
+    across splits, parameterized (E, H, K), staged tail clearing, counters, and CUDA graph replay."""
+    from tensorrt_llm._torch.custom_ops import router_logit_partials as rlp
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+
+    if not decode_moe.sm103_lowm_moe_supported():
+        pytest.skip("Requires SM103 build and GB300 GPU")
+
+    gen = torch.Generator(device="cuda").manual_seed(42 + num_tokens + num_experts + splits)
+    parts = torch.randn(splits, num_tokens, num_experts, device="cuda", generator=gen) * 1.5
+    if num_tokens >= 6:
+        parts[0, 0] = 0.5
+        parts[0, 1, 3] = float("nan")
+        parts[0, 2, : top_k + 2] = float("inf")
+    bias = torch.randn(num_experts, device="cuda", generator=gen) * 0.5
+    x = (torch.randn(num_tokens, hidden, device="cuda", generator=gen) * 3).bfloat16()
+    if num_tokens >= 6:
+        x[3, :32] = 0
+        x[4, 16:32] = 1e-40
+    global_scale = torch.tensor([448.0 * 6.0 / 20.0], device="cuda")
+
+    bucket = num_tokens + 17
+    staged_ids_sm103 = torch.full((bucket, top_k), 99, dtype=torch.int32, device="cuda")
+    staged_w_sm103 = torch.full((bucket, top_k), 7.0, dtype=weights_dtype, device="cuda")
+    staged_fp4_sm103 = torch.empty((bucket, hidden // 2), dtype=torch.uint8, device="cuda")
+    staged_sf_sm103 = torch.empty((bucket, hidden // 16), dtype=torch.uint8, device="cuda")
+    hist_sm103 = torch.zeros(num_experts, dtype=torch.int32, device="cuda")
+    flag = torch.ones(1, dtype=torch.int32, device="cuda")
+    bound = torch.tensor([num_tokens], dtype=torch.int32, device="cuda")
+    slot = torch.randperm(num_experts, dtype=torch.int32, device="cuda")
+
+    staged_ids_ref = staged_ids_sm103.clone()
+    staged_w_ref = staged_w_sm103.clone()
+    staged_fp4_ref = torch.empty_like(staged_fp4_sm103)
+    staged_sf_ref = torch.empty_like(staged_sf_sm103)
+    hist_ref = torch.zeros_like(hist_sm103)
+
+    partials = rlp.RouterLogitPartials(parts)
+    got = dsv4_route_nvfp4_quant(
+        partials,
+        bias,
+        x,
+        global_scale,
+        top_k,
+        SCALING,
+        weights_dtype,
+        staged=(staged_ids_sm103, staged_w_sm103, staged_fp4_sm103, staged_sf_sm103),
+        slot_of_expert=slot,
+        counters=(hist_sm103, flag, bound, None, 0),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
+        want = dsv4_route_nvfp4_quant(
+            partials,
+            bias,
+            x,
+            global_scale,
+            top_k,
+            SCALING,
+            weights_dtype,
+            staged=(staged_ids_ref, staged_w_ref, staged_fp4_ref, staged_sf_ref),
+            slot_of_expert=slot,
+            counters=(hist_ref, flag, bound, None, 0),
+        )
+    _assert_equal(got[:4], want[:4])
+    _assert_equal(
+        (staged_ids_sm103, staged_w_sm103, hist_sm103), (staged_ids_ref, staged_w_ref, hist_ref)
+    )
+
+    # CUDA Graph capture & replay with mutated inputs.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_got = dsv4_route_nvfp4_quant(
+            rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
+        )
+    parts.copy_(torch.randn_like(parts) * 1.5)
+    x.copy_((torch.randn_like(x.float()) * 3).bfloat16())
+    graph.replay()
+    with monkeypatch.context() as mp:
+        mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
+        cg_want = dsv4_route_nvfp4_quant(
+            rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
+        )
+    _assert_equal(cg_got[:4], cg_want[:4])
+
+    # Verify router_logit_partials split policy stays divisible for both H=5120 and H=4096.
+    assert rlp.num_splits(24, 384, 5120) == 10
+    assert rlp.num_splits(48, 384, 5120) == 8
+    assert rlp.num_splits(24, 384, 4096) == 8

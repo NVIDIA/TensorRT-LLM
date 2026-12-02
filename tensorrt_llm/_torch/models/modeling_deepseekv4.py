@@ -1744,8 +1744,10 @@ def full_tp_shared_expert_forward(
     x: torch.Tensor, weights, swiglu_limit: Optional[float]
 ) -> torch.Tensor:
     """One rank's piece of the shared expert: its unscaled share of the TP all-reduce's sum."""
+    from ..flashinfer_utils import get_env_enable_pdl
     from ..modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
     from ..modules.swiglu import swiglu
+    from ..moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
     w13, s13, w2, s2 = weights
     sm107_fusion = (
@@ -1758,6 +1760,34 @@ def full_tp_shared_expert_forward(
     if (is_blackwell_datacenter() or sm107_fusion) and swiglu_out_supported(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
+        if (
+            sm103_lowm_moe_supported(x.device)
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] == 5120
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+            and w13.dtype == torch.float8_e4m3fn
+            and w13.is_contiguous()
+            and w13.data_ptr() % 16 == 0
+            and w13.shape[0] % 16 == 0
+            and s13.dtype == torch.uint8
+            and s13.is_contiguous()
+            and s13.shape == (w13.shape[0], 160)
+        ):
+            hidden = torch.empty(
+                (x.shape[0], w13.shape[0] // 2), dtype=torch.bfloat16, device=x.device
+            )
+            torch.ops.trtllm.sm103_fast_shared_fc1_swiglu(
+                x,
+                w13.view(torch.uint8),
+                s13,
+                float(swiglu_limit),
+                hidden,
+                enable_pdl=bool(get_env_enable_pdl()),
+                release_after_wait=True,
+            )
+            return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
         hidden = mxfp8_lowm_linear(
             x,

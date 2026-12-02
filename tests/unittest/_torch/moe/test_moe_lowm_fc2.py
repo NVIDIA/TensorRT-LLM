@@ -768,3 +768,157 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     (placeholder,) = op(*args, True, **buffered)
     assert placeholder.numel() == 0
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2, 6, 24, 48])
+@torch.inference_mode()
+def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch):
+    """SM103 Low-M tcgen05 FC1 (compact M<=2 & a13) + both FC2 frontier variants (3-CTA/SM &
+    2-CTA/SM) match the TRTLLM-Gen cubin bit for bit, replay in CUDA graphs, handle empty local
+    routing, and fail closed on non-SM103."""
+    from tensorrt_llm._torch.autotuner import autotune
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP4BlockScaleMoEInputs,
+        FP4BlockScaleMoERunner,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    if not decode_moe.sm103_lowm_moe_supported():
+        pytest.skip("Requires SM103 build and GB300 GPU")
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    shape = _DSV41_EP_RANK
+    inputs, table_kwargs = _dsv41_inputs(num_tokens, shape, local_offset=0, seed=500 + num_tokens)
+    tactic = list(_bitwise_tactics(_runner(), num_tokens, shape)[0])
+    cubin = FP4BlockScaleMoERunner(
+        shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+        _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=0,
+    )  # fmt: skip
+    expected = cubin.forward(inputs, tactic=tactic, **table_kwargs)
+    args = FP4BlockScaleMoEInputs(*inputs)
+    tile_k = decode_moe.fc2_cubin_tile_k(cubin.get_runner(), 0, tactic)
+
+    # Verify both FC2 frontier variants with SM103 FC1 (a13 / compact M<=2).
+    for variant in (decode_moe.SM103_FC2_COMPACT_3CTA, decode_moe.SM103_FC2_PIPELINED_2CTA):
+        fc1_out = decode_moe.run_sm103_lowm_fc1(
+            args,
+            top_k=shape.top_k,
+            local_expert_offset=0,
+            local_num_experts=shape.local,
+            routing_tables=table_kwargs.get("routing_tables"),
+            routing_tiles=table_kwargs.get("routing_tiles", ()),
+            routing_max_ctas=0,
+            prerouted=None,
+            lamport_out=None,
+        )
+        got = decode_moe.run_sm103_lowm_fc2(
+            fc1_out, args, None, cubin_tile_k=tile_k, variant_override=variant
+        )
+        _assert_same_table_rows(got, expected, table_kwargs, num_tokens, shape.top_k)
+
+    if num_tokens == 6:
+        # Exercise AutoTuner selection between the two FC2 frontier variants + CUDA Graph replay.
+        sm103_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=128,
+        )  # fmt: skip
+        with autotune(True, quiet=True):
+            tuned_out = sm103_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        _assert_same_table_rows(tuned_out, expected, table_kwargs, num_tokens, shape.top_k)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = sm103_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        new_inputs, new_tables = _dsv41_inputs(num_tokens, shape, local_offset=0, seed=900)
+        for dst, src in zip(inputs, new_inputs):
+            if dst is not None and dst.data_ptr() != src.data_ptr():
+                dst.copy_(src)
+        if table_kwargs:
+            table_kwargs["routing_tables"].copy_(new_tables["routing_tables"])
+        graph.replay()
+        expected2 = cubin.forward(inputs, tactic=tactic, **table_kwargs)
+        _assert_same_table_rows(captured, expected2, table_kwargs, num_tokens, shape.top_k)
+
+        # Boundary: all routes map to remote experts (num_ctas == 0) must not crash or hang.
+        remote_ids = torch.full(
+            (num_tokens, shape.top_k), shape.local, dtype=torch.int32, device="cuda"
+        )
+        remote_inputs = list(inputs)
+        remote_inputs[-1] = remote_ids
+        remote_args = FP4BlockScaleMoEInputs(*remote_inputs)
+        empty_fc1 = decode_moe.run_sm103_lowm_fc1(
+            remote_args,
+            top_k=shape.top_k,
+            local_expert_offset=0,
+            local_num_experts=shape.local,
+            routing_tables=None,
+            routing_tiles=(),
+            routing_max_ctas=0,
+            prerouted=None,
+            lamport_out=None,
+        )
+        assert int(empty_fc1[7].item()) == 0
+        decode_moe.run_sm103_lowm_fc2(empty_fc1, remote_args, None, cubin_tile_k=tile_k)
+        torch.cuda.synchronize()
+
+        # Non-SM103 fail-closed fallback check.
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "get_sm_version", lambda: 100)
+            assert not decode_moe.sm103_lowm_moe_supported()
+            assert not decode_moe.sm103_lowm_fc1_applies(
+                args,
+                0,
+                top_k=shape.top_k,
+                local_num_experts=shape.local,
+                routing_tables=None,
+                routing_tiles=(),
+                prerouted=None,
+                use_dp=False,
+                do_finalize=False,
+                output=None,
+            )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2, 6, 8])
+@torch.inference_mode()
+def test_sm103_fast_shared_fc1_swiglu_parity_and_cuda_graph(num_tokens, monkeypatch):
+    """SM103 swap-AB shared-expert FC1+SwiGLU matches CuTe DSL mxfp8_lowm_linear and replays in
+    a CUDA graph with zero precision loss."""
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import full_tp_shared_expert_forward
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    if not decode_moe.sm103_lowm_moe_supported():
+        pytest.skip("Requires SM103 build and GB300 GPU")
+
+    gen = torch.Generator(device="cuda").manual_seed(700 + num_tokens)
+    hidden, half_n = 5120, 320
+    x = (torch.randn(num_tokens, hidden, device="cuda", generator=gen) * 0.5).bfloat16()
+    w13 = (torch.randn(2 * half_n, hidden, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    s13 = torch.randint(
+        124, 130, (2 * half_n, hidden // 32), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    w2 = (torch.randn(hidden, half_n, device="cuda", generator=gen) * 0.5).to(torch.float8_e4m3fn)
+    s2 = torch.randint(
+        124, 130, (hidden, half_n // 32), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    weights = (w13, s13, w2, s2)
+    swiglu_limit = 7.0
+
+    got = full_tp_shared_expert_forward(x, weights, swiglu_limit)
+    with monkeypatch.context() as mp:
+        mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
+        ref = full_tp_shared_expert_forward(x, weights, swiglu_limit)
+    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    if num_tokens == 6:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_got = full_tp_shared_expert_forward(x, weights, swiglu_limit)
+        x.copy_((torch.randn_like(x.float()) * 0.5).bfloat16())
+        graph.replay()
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
+            cg_ref = full_tp_shared_expert_forward(x, weights, swiglu_limit)
+        torch.testing.assert_close(cg_got, cg_ref, rtol=0, atol=0)
