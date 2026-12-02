@@ -730,6 +730,8 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "gemma4": "gemma4",
     # GLM-4.5/4.6; GLM-4.7 shares the type and is told apart by its template.
     "glm4_moe": "glm45",
+    # GLM-4.7-Flash, with the GLM-4.7 template.
+    "glm4_moe_lite": "glm47",
     "glm_moe_dsa": "glm_moe_dsa",
     "kimi_k2": "kimi_k2",
     "kimi_k25": "kimi_k25",
@@ -853,6 +855,9 @@ def _generation_prompt_source(chat_template: str) -> str:
 
 def _resolve_glm4_moe_reasoning_parser(model: str) -> AutoReasoningParserResult:
     """Tell GLM-4.7 from GLM-4.5/4.6; all report ``glm4_moe``.
+
+    GLM-4.7-Flash (``glm4_moe_lite``) ships the GLM-4.7 template and is
+    resolved the same way.
 
     GLM-4.7 prefills ``<think>`` in the generation prompt (``glm47``).
     GLM-4.5/4.6 write at most an empty ``<think></think>`` there, to turn
@@ -997,7 +1002,7 @@ def detect_auto_reasoning_parser(model: str) -> AutoReasoningParserResult:
     if model_type in _QWEN3_MODEL_TYPES:
         return _resolve_qwen3_reasoning_parser(model)
 
-    if model_type == "glm4_moe":
+    if model_type in ("glm4_moe", "glm4_moe_lite"):
         return _resolve_glm4_moe_reasoning_parser(model)
 
     return AutoReasoningParserResult(
