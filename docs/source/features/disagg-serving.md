@@ -585,12 +585,16 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
-* `NCCL_GRAPH_MIXING_SUPPORT`: TensorRT-LLM now initializes common NCCL communicators with graph
-  mixing support off by default to reduce launch overhead for CUDA graph-captured NCCL operations.
-  This assumes the communicator is not used by parallel graph launches or by uncaptured NCCL calls
-  while a graph launch is outstanding. Set `NCCL_GRAPH_MIXING_SUPPORT=1` to restore NCCL's default
-  graph mixing behavior if your workload needs it. For more details, see the
-  [NCCL_GRAPH_MIXING_SUPPORT documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-graph-mixing-support).
+* `NCCL_GRAPH_MIXING_SUPPORT`: Controls NCCL support for overlapping CUDA-graph-captured NCCL
+  launches with parallel graph launches or uncaptured NCCL calls on the same communicator.
+  TensorRT-LLM keeps NCCL's default (`1`, enabled) on common NCCL communicators because serving
+  workloads can capture multiple CUDA graphs and mix captured graphs with eager collectives.
+  Setting `NCCL_GRAPH_MIXING_SUPPORT=0` disables graph-mixing support (note that this disables
+  mixing rather than selecting `ncclConfig_t::graphUsageMode = 1`) and can reduce captured-graph
+  NCCL launch overhead, but is safe only when the workload guarantees no parallel graph launches
+  on unserialized streams and no uncaptured NCCL calls while a graph launch is outstanding
+  (generation-only serving does not by itself guarantee nonoverlapping launches). For more details,
+  see the [NCCL_GRAPH_MIXING_SUPPORT documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-graph-mixing-support).
 
 * `UCX_MAX_RNDV_RAILS`: With the default value 2, UCX attempts to use two InfiniBand (IB) NIC devices per GPU for Rendezvous (RNDV) transfers. When both the context and generation instances enable tensor- and expert-parallel (TEP), multiple TP ranks may transfer KV cache concurrently. Because each TP rank can use up to two NIC devices, some NIC devices can be shared across GPUs, causing contention and reduced throughput. Setting UCX_MAX_RNDV_RAILS=1 can reduce contention in this case.
 
@@ -683,9 +687,11 @@ A. Yes, TRT-LLM supports using GPU direct RDMA for inter-node KV cache transfer.
 
 *Q. How do I debug a suspected hang from overlapping NCCL graph operations?*
 
-A. TensorRT-LLM turns graph mixing support off by default for common NCCL communicators. To check if
-a hang might be related to NCCL graph mixing support, set `NCCL_GRAPH_MIXING_SUPPORT=1` to restore
-NCCL's default graph mixing behavior.
+A. Common NCCL communicators keep NCCL's default graph-mixing support enabled
+(`NCCL_GRAPH_MIXING_SUPPORT=1`). If `NCCL_GRAPH_MIXING_SUPPORT=0` is set in your environment,
+unset it or set `NCCL_GRAPH_MIXING_SUPPORT=1` to check whether disabling graph mixing caused the
+hang (generation-only serving does not by itself guarantee nonoverlapping graph and non-graph
+launches).
 
 *Q. What causes the substantial bandwidth fluctuations in kvCache transfers, especially during the first few requests following service initialization?*
 
