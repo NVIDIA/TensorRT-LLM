@@ -261,7 +261,8 @@ def test_cake_decode_matches_flashinfer_and_reference(count, dual):
 
 def test_scratch_cache_bounds_eager_shapes_and_keeps_captured(monkeypatch):
     """Eager decode shapes change every mixed step: the scratch cache keeps at most _MAX_EAGER_SHAPES of
-    them (LRU), never evicts a shape a CUDA graph captured, and returns the same buffers on a repeat."""
+    them (LRU), never evicts a shape a CUDA graph captured, returns the same buffers on a repeat, and is
+    one cache for every layer's CakeDecode."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import cake_decode as cd
@@ -270,7 +271,9 @@ def test_scratch_cache_bounds_eager_shapes_and_keeps_captured(monkeypatch):
     monkeypatch.setattr(cd, "_plan_module", lambda: fake)
     capturing = [False]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
-    dec = cd.CakeDecode()
+    monkeypatch.setattr(cd.CakeDecode, "_SHARED_BUFFERS", {})
+    monkeypatch.setattr(cd.CakeDecode, "_SHARED_CAPTURED", set())
+    dec, other_layer = cd.CakeDecode(), cd.CakeDecode()
     cpu = torch.device("cpu")
     graph_shape = (8, 16, _SWA_WIDTH, _MAIN_WIDTH)
     first = dec._scratch(*graph_shape, cpu)
@@ -285,3 +288,5 @@ def test_scratch_cache_bounds_eager_shapes_and_keeps_captured(monkeypatch):
     assert dec._scratch(*graph_shape, cpu) is first          # the captured shape survived the eager churn
     again = dec._scratch(9, 16, _SWA_WIDTH, 40, cpu)
     assert again is dec._scratch(9, 16, _SWA_WIDTH, 40, cpu)
+    assert other_layer._scratch(9, 16, _SWA_WIDTH, 40, cpu) is again      # every layer shares one set
+    assert other_layer._scratch(*graph_shape, cpu) is first

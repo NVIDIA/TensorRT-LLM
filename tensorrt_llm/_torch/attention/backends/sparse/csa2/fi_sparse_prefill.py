@@ -321,9 +321,13 @@ class FISharedPrefill:
     """Per-shape int32 index scratch, one FullBF16 wrapper per cache form, and the launch."""
 
     _MAX_SHAPES = 8
+    # One LRU of index / LSE scratch per shape for every layer (each layer's backend owns an instance):
+    # layers run one after another on one stream and the scratch never outlives a call (``out`` is
+    # returned). Per-layer copies multiplied it by the layer count (0.8 GiB per rank on DeepSeek-V4.1).
+    _SHARED_BUFFERS: dict[tuple, dict[str, torch.Tensor]] = {}
 
     def __init__(self) -> None:
-        self._buffers: dict[tuple, dict[str, torch.Tensor]] = {}
+        self._buffers = FISharedPrefill._SHARED_BUFFERS
         self._wrappers: dict[tuple, object] = {}
         self._views: dict[str, tuple] = {}
 

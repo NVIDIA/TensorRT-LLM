@@ -301,12 +301,18 @@ class CakeDecode:
     #: change almost every mixed (prefill + decode) step, so an unbounded per-shape cache grew without
     #: limit (6.6 GiB per rank in 1096 shapes at concurrency 32 on DeepSeek-V4.1-Flash TP4).
     _MAX_EAGER_SHAPES = 16
+    # One scratch set per shape for every layer (each layer's backend owns a CakeDecode). The layers'
+    # decode calls run one after another on one stream, and the scratch (index rows, split partials,
+    # LSE) never outlives a call: only ``out``, the caller's, does. Per-layer copies multiplied the
+    # scratch by the layer count (960 sets, 6.45 GiB per rank, with a per-layer bound of 16).
+    # Dict order is the LRU order (pop and re-insert on use).
+    _SHARED_BUFFERS: dict[tuple, dict] = {}
+    # Shapes used while a CUDA graph was captured: the graph keeps their buffers, never evicted.
+    _SHARED_CAPTURED: set[tuple] = set()
 
     def __init__(self) -> None:
-        # Dict order is the LRU order (pop and re-insert on use).
-        self._buffers: dict[tuple, dict] = {}
-        # Shapes used while a CUDA graph was captured: the graph keeps their buffers, never evicted.
-        self._captured: set[tuple] = set()
+        self._buffers = CakeDecode._SHARED_BUFFERS
+        self._captured = CakeDecode._SHARED_CAPTURED
 
     def _scratch(self, count, heads, swa_width, main_width, device):
         key = (count, heads, swa_width, main_width, device)
