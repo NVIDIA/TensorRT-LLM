@@ -268,7 +268,7 @@ def test_http_status_probe_enforces_total_timeout_on_trickle_response() -> None:
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
             try:
-                assert site._server is not None and site._server.sockets
+                assert isinstance(site._server, asyncio.Server) and site._server.sockets
                 port = site._server.sockets[0].getsockname()[1]
                 result = await disagg_test_utils._wait_for_disagg_server_status(
                     port, ready=True, request_timeout=req_timeout

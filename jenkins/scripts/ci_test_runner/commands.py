@@ -128,7 +128,11 @@ def extract_target_files(test_list_path, working_dir):
         entry = raw.strip()
         if not entry:
             continue
-        rel_path = entry.split("::", 1)[0].strip().split()[0]
+        rel_path = (
+            "test_unittests.py"
+            if entry.startswith("unittest/")
+            else entry.split("::", 1)[0].strip().split()[0]
+        )
         if not rel_path or not (base / rel_path).is_file():
             return []
         if rel_path not in seen:
