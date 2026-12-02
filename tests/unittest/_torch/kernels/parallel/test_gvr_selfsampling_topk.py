@@ -4730,7 +4730,7 @@ def test_selfsampling_topk_main_sampling_exactness():
 
 
 def test_selfsampling_sm103_clus_push_fused_dispatch_policy(monkeypatch) -> None:
-    """SM103 FP32 non-deterministic clus (CS >= 3, n > 65536) enables DSMEM push + fused
+    """SM103 FP32 non-deterministic clus (CS >= 4, n > 65536) enables DSMEM push + fused
     merge automatically with zero env knobs, while keeping CS == 2, deterministic mode,
     and non-SM103 targets (Hopper, SM100, Rubin) isolated."""
     from types import SimpleNamespace
@@ -4755,7 +4755,7 @@ def test_selfsampling_sm103_clus_push_fused_dispatch_policy(monkeypatch) -> None
         assert compile_spy.call_count == 1
         return lc, compile_spy.call_args.kwargs
 
-    # SM103 FP32 CS=4 and CS=8 long-ISL enable both push_merge_bf16 and fused_merge_bf16.
+    # SM103 FP32 CS=4 and CS=8 long-ISL enable both push_merge and fused_merge.
     for rows, n, k, r_cap in (
         (24, 65540, 512, 0),
         (6, 167000, 512, 4),
@@ -4764,8 +4764,8 @@ def test_selfsampling_sm103_clus_push_fused_dispatch_policy(monkeypatch) -> None
     ):
         lc, kw = _launch(rows, n, k, 152, 103, r_cap=r_cap)
         assert lc[0] == "clus"
-        assert kw.get("push_merge_bf16") is True
-        assert kw.get("fused_merge_bf16") is True
+        assert kw.get("push_merge") is True
+        assert kw.get("fused_merge") is True
 
     # CS=2 on SM103, deterministic mode, and non-SM103 targets (Hopper/SM100/Rubin) stay off.
     for rows, n, k, sms, sm, det, r_cap in (
@@ -4777,27 +4777,28 @@ def test_selfsampling_sm103_clus_push_fused_dispatch_policy(monkeypatch) -> None
     ):
         lc, kw = _launch(rows, n, k, sms, sm, det=det, r_cap=r_cap)
         assert lc[0] == "clus"
-        assert not kw.get("push_merge_bf16", False)
-        assert not kw.get("fused_merge_bf16", False)
+        assert not kw.get("push_merge", False)
+        assert not kw.get("fused_merge", False)
 
 
 @pytest.mark.parametrize(
     "r_cap,use_finalize",
-    [(4, False), (8, True)],
-    ids=["cs4_plain", "cs8_finalize_pdl"],
+    [(4, False), (8, False), (8, True)],
+    ids=["cs4_plain", "cs8_plain", "cs8_finalize_pdl"],
 )
 def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
     r_cap: int, use_finalize: bool
 ) -> None:
     """Long-ISL FP32 clustered streaming (covering SM103 DSMEM push+fused) stays exact
-    across mixed varlen lengths (short row, uniform, retry-triggering skew, heavy-tail
-    with -inf holes, boundary ties), PDL, paged finalize fold, and CUDA graph replay."""
-    rows, top_k, n_long = 6, 512, 668000
+    across mixed varlen lengths (short row, uniform, multi-attempt retry, heavy-tail
+    with -inf holes, boundary ties, whole-row exit-barrier skip), PDL, paged finalize
+    fold, and CUDA graph replay."""
+    rows, top_k, n_long = 7, 512, 668000
     npad = (n_long + 63) // 64 * 64
     page_size = 64
     gen = torch.Generator(device=_DEV).manual_seed(20260598 + r_cap)
 
-    row_lens = [256, n_long, n_long, n_long, n_long - 3, n_long]
+    row_lens = [256, n_long, n_long, n_long, n_long - 3, n_long, n_long]
     logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
     # Row 0: short row (nv <= k) verifies cluster-uniform short bypass without deadlock.
     logits[0, : row_lens[0]] = torch.randn((row_lens[0],), generator=gen, device=_DEV)
@@ -4828,6 +4829,15 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
     r5[1000 : 1000 + top_k - 32] = 2.0
     r5[200000 : 200000 + 256] = 1.0
     logits[5, : row_lens[5]] = r5
+    # Row 6: exactly top_k tied highs spread across all 8 chunk ranks above a [0, 1)
+    # background, landing alone in the top bin (above=0, m=top_k -> whole == 1) to
+    # exercise the non-fin FP32 exit-barrier skip across every rank.
+    r6 = torch.rand((row_lens[6],), generator=gen, device=_DEV)
+    per_chunk = top_k // 8
+    for chunk in range(8):
+        start = chunk * 32768 + 1000
+        r6[start : start + per_chunk] = 2.0
+    logits[6, : row_lens[6]] = r6
 
     kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
     indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
@@ -4864,7 +4874,7 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
             head0 = out[0, : row_lens[0]].to(torch.int64).sort().values
             assert torch.equal(head0, torch.arange(row_lens[0], device=_DEV))
             assert bool((out[0, row_lens[0] :] == -1).all())
-        # Rows 1..5 (long rows)
+        # Rows 1..6 (long rows)
         for r in range(1, rows):
             n_r = row_lens[r]
             ref_vals = torch.topk(logits[r : r + 1, :n_r], top_k, dim=1, largest=True).values
@@ -4885,6 +4895,15 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
     )
     torch.cuda.synchronize()
     _verify(indices, fin_eager)
+
+    if getSMVersion() == 103:
+        key = _varlen_cache_key(rows, npad, top_k, n_long, 1, 1) + ss_host._varlen_key_flags(
+            False, False, use_finalize, r_cap
+        )
+        lc = ss_host._VARLEN_CACHE[key]
+        assert lc[0] == "clus"
+        opts = lc[3][1]
+        assert opts["push_merge"] and opts["fused_merge"]
 
     # CUDA graph capture and replay on mutated input scores.
     fin_graph = _make_finalize()
