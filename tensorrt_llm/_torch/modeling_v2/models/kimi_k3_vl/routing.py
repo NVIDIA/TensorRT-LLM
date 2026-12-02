@@ -412,6 +412,11 @@ def _check_sm107_ull(llm_args: TorchLlmArgs, mapping: Mapping) -> None:
             f"the sm107 Kimi K3 ULL target verifies 1 + {_ULL_DRAFT_LEN} tokens, got max_draft_len "
             f"{draft_len}"
         )
+    if getattr(spec, "enable_confidence_scheduling", False):
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target requires fixed-length DSpark; "
+            "enable_confidence_scheduling is unsupported"
+        )
     for field in (
         "acceptance_rate_window_size",
         "acceptance_rate_threshold",
