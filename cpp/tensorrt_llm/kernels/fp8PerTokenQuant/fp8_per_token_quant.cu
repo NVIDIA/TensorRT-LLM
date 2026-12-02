@@ -15,6 +15,7 @@
  */
 
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/fp8PerTokenQuant/fp8_per_token_quant.cuh"
 #include "vectorized_fp8_per_token_quant_kernel.cuh"
 #include "warp_fp8_per_token_quant_kernel.cuh"
@@ -54,26 +55,9 @@ void invokeWarpPerTokenFP8Quant(void* output, float* scales, T_IN const* input, 
     dim3 const grid(
         static_cast<unsigned>((numTokens + detail::kFp8QuantRowsPerBlock - 1) / detail::kFp8QuantRowsPerBlock));
     dim3 const block(detail::kFp8QuantBlockSize);
-    if (enablePdl)
-    {
-        cudaLaunchConfig_t config{};
-        config.gridDim = grid;
-        config.blockDim = block;
-        config.stream = stream;
-        cudaLaunchAttribute attribute{};
-        attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attribute.val.programmaticStreamSerializationAllowed = 1;
-        config.attrs = &attribute;
-        config.numAttrs = 1;
-        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, detail::warpPerTokenFp8QuantKernel<T_IN, true>,
-            static_cast<uint8_t*>(output), scales, input, hiddenSize, numTokens));
-    }
-    else
-    {
-        detail::warpPerTokenFp8QuantKernel<T_IN, false>
-            <<<grid, block, 0, stream>>>(static_cast<uint8_t*>(output), scales, input, hiddenSize, numTokens);
-        TLLM_CUDA_CHECK(cudaGetLastError());
-    }
+    tensorrt_llm::common::launchWithPdl("warpPerTokenFp8Quant", enablePdl,
+        enablePdl ? detail::warpPerTokenFp8QuantKernel<T_IN, true> : detail::warpPerTokenFp8QuantKernel<T_IN, false>,
+        grid, block, 0, stream, static_cast<uint8_t*>(output), scales, input, hiddenSize, numTokens);
 }
 
 template void invokeWarpPerTokenFP8Quant<__nv_bfloat16>(
