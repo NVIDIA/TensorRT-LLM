@@ -5,6 +5,7 @@
 import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -26,6 +27,8 @@ _SAMPLING_KEYS = (
 def video_sampling_options(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """Read sampling controls from either HF scope. Resize options keep their original scope."""
     nested = kwargs.get("videos_kwargs", {})
+    if not isinstance(nested, Mapping):
+        raise ValueError("videos_kwargs must be a mapping")
     options = {}
     for key in _SAMPLING_KEYS:
         if key in kwargs and key in nested:
@@ -55,6 +58,15 @@ def video_sampling_options(kwargs: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Video sampling num_frames must be a positive integer")
         if count is not None and fps is not None:
             raise ValueError("Specify only one of fps and num_frames for video sampling")
+    for key in ("min_frames", "max_frames"):
+        limit = options.get(key)
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
+        ):
+            raise ValueError(f"Video sampling {key} must be a positive integer")
+    min_frames, max_frames = options.get("min_frames"), options.get("max_frames")
+    if min_frames is not None and max_frames is not None and min_frames > max_frames:
+        raise ValueError("Video sampling min_frames must not exceed max_frames")
     return options
 
 
@@ -70,6 +82,16 @@ def video_sampling_enabled(video_processor: Any, options: Mapping[str, Any]) -> 
 
 def uniform_video_frame_indices(total: int, count: int) -> list[int]:
     return np.linspace(0, total - 1, count, dtype=int).tolist()
+
+
+def validate_video_frame_indices(indices: list[int], frame_count: int, frame_budget: int) -> None:
+    """Require a nonempty, bounded, nondecreasing schedule. Repeated frames are allowed."""
+    if not 0 < len(indices) <= frame_budget:
+        raise ValueError(f"Video frame selection must return between 1 and {frame_budget} indices.")
+    if any(
+        isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < frame_count for i in indices
+    ) or any(a > b for a, b in pairwise(indices)):
+        raise ValueError("Selected video frame indices must be ordered integers within the source.")
 
 
 def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
@@ -136,7 +158,9 @@ def prepare_video_inputs(
 ) -> tuple[list, dict[str, Any]]:
     """Select within the delivered frame count of a full clip and preserve sparse clips."""
     options = video_sampling_options(kwargs)
-    records = options.get("video_metadata", [getattr(video, "metadata", {}) for video in videos])
+    records = options.get("video_metadata")
+    if records is None:
+        records = [getattr(video, "metadata", {}) for video in videos]
     records = video_metadata_records(records, len(videos))
     frames = []
     metadata = []
@@ -153,6 +177,7 @@ def prepare_video_inputs(
             indices = selector(
                 video_processor, {**options, "video_metadata": source}, count, source["fps"], count
             )
+            validate_video_frame_indices(indices, count, count)
             if indices != source["frames_indices"]:
                 if isinstance(pixels, (np.ndarray, torch.Tensor)):
                     pixels = pixels[indices]

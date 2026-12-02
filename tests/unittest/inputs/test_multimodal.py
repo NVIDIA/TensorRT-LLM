@@ -28,8 +28,38 @@ from tensorrt_llm.inputs.registry import (
     create_input_processor_with_hash,
     maybe_compute_mm_embed_cumsum,
 )
+from tensorrt_llm.inputs.video import prepare_video_inputs, video_sampling_options
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_video_sampling_options_reject_null_nested_options() -> None:
+    assert video_sampling_options({"num_frames": 4}) == {"num_frames": 4}
+    with pytest.raises(ValueError, match="videos_kwargs must be a mapping"):
+        video_sampling_options({"num_frames": 4, "videos_kwargs": None})
+
+
+def test_null_video_metadata_preserves_attached_source_timing() -> None:
+    metadata = {"fps": 30, "total_num_frames": 20, "frames_indices": [0, 5, 10, 15]}
+    video = VideoData(np.zeros((4, 2, 2, 3), dtype=np.uint8), metadata=metadata)
+
+    _, omitted = prepare_video_inputs([video], {})
+    _, explicit_null = prepare_video_inputs([video], {"video_metadata": None})
+
+    assert explicit_null == omitted
+    assert omitted["video_metadata"][0]["frames_indices"] == [0, 5, 10, 15]
+    assert omitted["video_metadata"][0]["fps"] == 30
+
+
+def test_predecoded_video_selector_rejects_negative_indices_and_allows_repeats() -> None:
+    video = VideoData(np.arange(24, dtype=np.uint8).reshape(2, 2, 2, 3), metadata={})
+    options = {"num_frames": 2}
+    with pytest.raises(ValueError, match="ordered integers"):
+        prepare_video_inputs([video], options, selector=lambda *_: [-1])
+
+    frames, prepared = prepare_video_inputs([video], options, selector=lambda *_: [0, 0])
+    np.testing.assert_array_equal(frames[0], video.frames[[0, 0]])
+    assert prepared["video_metadata"][0]["frames_indices"] == [0, 0]
 
 
 @pytest.mark.parametrize("axis", [0, 1, -1])
