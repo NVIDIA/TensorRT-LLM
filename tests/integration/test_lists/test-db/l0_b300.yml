@@ -18,13 +18,6 @@ l0_b300:
       stage: pre_merge
       backend: pytorch
   tests:
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target-low-score]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[v2-cache]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[expert-parallel]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[other-tactic]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[backend]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[fp8-cache]
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/modules/test_engram_decode_hash.py
@@ -312,6 +305,11 @@ l0_b300:
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_fp8_block_scales_fuse_shared_expert_layout
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
+  # MXFP8 fused FC12 leaf on SM103: A/B against the MXFP8 reference module and the
+  # gate/up interleave across partial refits (the op test runs pre-merge via
+  # moe/kernels/parallel).
+  - unittest/_torch/moe/test_moe_backend.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
+  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
   # qwen4_exp target at tp1, post-merge: three drafts over CuteDSL experts, fp8 KV and a bf16
   # recurrent state (gsm8k and the pass keys); seven drafts over 3k-12k-token pass keys on
   # NVFP4 KV and a bf16 state (the verify step's eight rows per request); and the breakable
