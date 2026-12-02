@@ -4310,8 +4310,10 @@ SlotCount StorageManager::slotIdUpperBound(PoolGroupIndex pgIdx, PoolIndex poolI
     if (!isHotArenaGroup(pgIdx))
     {
         // VMM pools share the group's slot ids, and a pool may hold more slots than the group uses (the group's
-        // count is the minimum over its pools): views over any pool of the group cover the group's slots.
-        return numSlots(pgIdx, kHotLevel);
+        // count is the minimum over its pools): views over any pool of the group cover the group's slots. With
+        // locality domains those ids run past the slot count, over the unmapped holes between the domains' chunks,
+        // so the bound is one past the highest usable id rather than the count.
+        return slotIndexUpperBound(pgIdx, kHotLevel);
     }
     // Arena pools have arena-relative ids of their own; the bound is the pool's (the arena end).
     return mLevels.at(kHotLevel).storage->poolGroup(pgIdx).slotIdUpperBound(poolIdx);
@@ -4327,7 +4329,11 @@ TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> StorageManager::hotPoo
         TypedVec<PoolIndex, SlotWindow> pools;
         for (PoolIndex poolIdx{0}; poolIdx < pg.numPools(); ++poolIdx)
         {
-            pools.push_back(isHotArenaGroup(pgIdx) ? pg.arenaPool(poolIdx).window() : pg.slotAllocator().window());
+            // Outside an arena a pool covers the group's global ids, [0, slotIndexUpperBound): with locality
+            // domains slotAllocator() is one domain's allocator, in that domain's local ids.
+            pools.push_back(isHotArenaGroup(pgIdx)
+                    ? pg.arenaPool(poolIdx).window()
+                    : SlotWindow{SlotId{0}, SlotId{0} + slotIndexUpperBound(pgIdx, kHotLevel)});
         }
         result.push_back(std::move(pools));
     }
