@@ -148,6 +148,7 @@ from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+    is_unkeyed_request,
     rewind_context_after_cache_drop,
 )
 from ..resource_manager import (
@@ -7300,6 +7301,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """Page priority callback for a context request's new cache; None keeps the default."""
         return None
 
+    def _reuse_enabled_for(self, req: LlmRequest) -> bool:
+        return self.enable_block_reuse and not is_unkeyed_request(req)
+
     def probe_context_reuse(self, req: LlmRequest) -> int | None:
         """Reusable prefix depth for this pool, without claiming pages.
 
@@ -7308,7 +7312,7 @@ class KVCacheManagerV2(BaseResourceManager):
         the common usable depth. ``None``: nothing to probe -- reuse is off, or the
         request already holds a settled cache claim.
         """
-        if not self.enable_block_reuse or req.py_request_id in self.kv_cache_map:
+        if not self._reuse_enabled_for(req) or req.py_request_id in self.kv_cache_map:
             return None
         return self.impl.probe_reuse(
             ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)),
@@ -7361,7 +7365,8 @@ class KVCacheManagerV2(BaseResourceManager):
         match lets the scheduler check both pools agree.
         """
         if req.is_first_context_chunk:
-            if self.conversation_manager is not None:
+            reuse = self._reuse_enabled_for(req)
+            if reuse and self.conversation_manager is not None:
                 self.conversation_manager.prepare_request(req)
             kv_cache = self.kv_cache_map.get(req.py_request_id)
             self._place_on_allocation_stream(req, kv_cache)
@@ -7369,7 +7374,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
             if kv_cache is None:
-                if self.enable_block_reuse:
+                if reuse:
                     # Empty (not None) for a zero limit: lookup is off, but
                     # newly computed blocks may still be committed.
                     tokens = self._context_reuse_tokens(req, reuse_limit)
@@ -7423,7 +7428,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
 
-            if not self.enable_block_reuse or getattr(req, "py_unkeyed_generation", False) is True:
+            if not reuse:
                 kv_cache.stop_committing()
             else:
                 self._record_branch_snapshot_point(req, kv_cache, num_lookup_tokens)
@@ -9774,9 +9779,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def try_commit_blocks(self, request: LlmRequest) -> None:
         should_block_reuse = (
-            self.enable_block_reuse
+            self._reuse_enabled_for(request)
             and self._can_publish_block_reuse
-            and getattr(request, "py_unkeyed_generation", False) is not True
             and not request.is_dummy_request
         )
         if not should_block_reuse:
@@ -9804,7 +9808,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def _can_commit_generation_blocks(self, request: LlmRequest) -> bool:
         """Whether decode KV remains a valid reusable logical prefix."""
         return (
-            self.enable_block_reuse
+            self._reuse_enabled_for(request)
             and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
             and not self.kv_compression_manages_history
             # The overlap loop can hand page IDs to an async connector save
@@ -9816,7 +9820,6 @@ class KVCacheManagerV2(BaseResourceManager):
             and not self.is_draft
             # Committed blocks keep only beam 0, but beams diverge in decode.
             and self.max_beam_width == 1
-            and getattr(request, "py_unkeyed_generation", False) is not True
             and not request.is_dummy_request
             and not request.is_context_only_request
         )
@@ -11003,7 +11006,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache.enable_swa_scratch_reuse = False
                 continue
             should_block_reuse = (
-                self.enable_block_reuse
+                self._reuse_enabled_for(req)
                 and self._can_publish_block_reuse
                 and not req.is_dummy_request
             )
@@ -11436,7 +11439,7 @@ class KVCacheManagerV2(BaseResourceManager):
         when the first contributed block is not full -- there is no committed
         block to key on yet.
         """
-        if not self.enable_block_reuse:
+        if not self._reuse_enabled_for(req):
             return None
         tokens = self._context_reuse_tokens(req)
         # Length test rather than truthiness: on the C++ backend this is the
@@ -11460,6 +11463,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # Prefetch holds storage without claiming a request's retention interval.
         success = True
         for req in requests:
+            if is_unkeyed_request(req):
+                continue
             tokens = self._context_reuse_tokens(req)
             # Use the same salt derivation as _create_kv_cache so the transient
             # cache hits the same radix-tree blocks.

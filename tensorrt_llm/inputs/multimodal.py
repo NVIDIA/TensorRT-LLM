@@ -16,8 +16,8 @@ from enum import Enum, auto
 from itertools import accumulate
 from operator import itemgetter
 from pathlib import Path
-from typing import (Any, Container, Dict, Hashable, List, NamedTuple, Optional,
-                    Sequence, Tuple, Union, cast)
+from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
+                    Optional, Sequence, Tuple, Union, cast)
 from urllib.parse import urlparse
 
 import numpy as np
@@ -34,6 +34,26 @@ from .multimodal_data import VideoData as VideoData  # noqa: F401
 
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
+
+_MM_SPAN_FIELDS = ("multimodal_positions", "multimodal_lengths")
+_MM_OCCURRENCE_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
+                         "multimodal_run_positions", "multimodal_run_lengths")
+
+
+def _mm_fields_conflict(bound,
+                        supplied,
+                        fields: Iterable[str] = _MM_OCCURRENCE_FIELDS) -> bool:
+    for name in fields:
+        actual, expected = getattr(bound, name), getattr(supplied, name)
+        if actual is not None and expected is not None and actual != expected:
+            return True
+    return False
+
+
+def warn_unkeyed_multimodal_request(reason: str) -> None:
+    logger.warning_once(
+        f"Disabling KV block reuse for this multimodal request: {reason}",
+        key="unkeyed_multimodal_request")
 
 
 class MultimodalItemPartition(NamedTuple):
@@ -628,6 +648,30 @@ def _validate_multimodal_runs(
                     "within each item")
 
 
+def _validate_multimodal_run_order(positions: list[int] | None,
+                                   offsets: list[int] | None,
+                                   starts: list[int] | None,
+                                   sizes: list[int] | None,
+                                   prompt_len: int) -> None:
+    if starts is None:
+        return
+    if sizes is not None and len(starts) != len(sizes):
+        raise ValueError(
+            "Multimodal run positions and lengths must have the same size")
+    previous_end = 0
+    for i, start in enumerate(starts):
+        size = sizes[i] if sizes is not None else 1
+        if size <= 0 or start < previous_end or start + size > prompt_len:
+            raise ValueError(
+                "Multimodal token runs must follow prompt order within the prompt"
+            )
+        previous_end = start + size
+    if positions is not None and offsets is not None and sizes is not None:
+        if positions != [starts[i] for i in offsets[:-1]]:
+            raise ValueError(
+                "Multimodal token runs must start at their item positions")
+
+
 def strip_mm_data_for_generation(mm_data: Dict[str, Any]) -> None:
     """Clear `mm_data` in place, retaining only `mrope_config.mrope_position_deltas`.
 
@@ -720,32 +764,24 @@ class MultimodalInput:
         if not isinstance(self.multimodal_hashes, list):
             raise TypeError("multimodal_hashes must be a list")
 
-        # Check that hashes are lists of consistent length containing integers
         if not all(isinstance(h, list) for h in self.multimodal_hashes):
             raise TypeError("Each element in multimodal_hashes must be a list")
 
-        # Check consistent length of hash arrays
-        hash_lengths = [len(h) for h in self.multimodal_hashes]
-        if min(hash_lengths) != max(hash_lengths):
-            raise ValueError(
-                f"All hash arrays must have the same length, got lengths: {hash_lengths}"
-            )
-
-        _validate_multimodal_positions_and_lengths(
-            self.multimodal_positions,
-            self.multimodal_lengths,
-            len(self.multimodal_hashes),
-            "multimodal_hashes",
-        )
+        # A producer can supply item geometry even when hashing failed.
+        num_items = len(self.multimodal_hashes or self.multimodal_positions)
+        _validate_multimodal_positions_and_lengths(self.multimodal_positions,
+                                                   self.multimodal_lengths,
+                                                   num_items,
+                                                   "multimodal items")
 
         # Validate multimodal_uuids if provided
         if self.multimodal_uuids is not None:
             if not isinstance(self.multimodal_uuids, list):
                 raise TypeError("multimodal_uuids must be a list")
-            if len(self.multimodal_uuids) != len(self.multimodal_hashes):
+            if len(self.multimodal_uuids) != num_items:
                 raise ValueError(
                     f"multimodal_uuids length ({len(self.multimodal_uuids)}) must match "
-                    f"multimodal_hashes length ({len(self.multimodal_hashes)})")
+                    f"the number of multimodal items ({num_items})")
             for i, uuid in enumerate(self.multimodal_uuids):
                 if uuid is not None and not isinstance(uuid, str):
                     raise TypeError(
@@ -753,7 +789,7 @@ class MultimodalInput:
                     )
 
         _validate_multimodal_runs(
-            len(self.multimodal_hashes),
+            num_items,
             self.multimodal_lengths,
             self.multimodal_item_run_cu_offsets,
             self.multimodal_run_positions,

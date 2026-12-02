@@ -992,6 +992,26 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
 
 @pytest.mark.parametrize("reuse", [False, True])
 def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
+    from tensorrt_llm.bindings.executor import Request
+
+    def decode(request_id, **handoff):
+        params = DisaggregatedParams(
+            request_type="generation_only",
+            ctx_request_id=request_id,
+            first_gen_tokens=[1],
+            **handoff,
+        )
+        native = Request(
+            [5, 7, 5, 7, 5],
+            1,
+            type=params.get_request_type(),
+            context_phase_params=params.get_context_phase_params(),
+        )
+        envelope = ExecutorRequest.adapt(native)
+        envelope.inputs.disaggregated_params = params
+        return executor_request_to_llm_request(request_id, envelope, [], False)
+
     def request(request_id, **options):
         return LlmRequest(
             request_id=request_id,
@@ -1014,21 +1034,15 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
     missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
     generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
-    gen = request(3, llm_request_type=generation_only)
-    gen.py_disaggregated_params = DisaggregatedParams(
-        request_type="generation_only", multimodal_positions=[1], multimodal_lengths=[2]
-    )
+    gen = decode(3, multimodal_positions=[1], multimodal_lengths=[2])
     wrong_runs = request(
         4,
         py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
         **{**record, "multimodal_run_positions": [1, 2]},
     )
-    mrope = request(5, llm_request_type=generation_only)
-    mrope.py_disaggregated_params = DisaggregatedParams(
-        request_type="generation_only", mrope_position_ids_handle={"tensor_size": (3, 5)}
-    )
+    mrope = decode(5, mrope_position_ids_handle={"tensor_size": (3, 5)})
     prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
-    conflicting = request(7, **record)
+    conflicting = request(7, **{**record, "multimodal_run_lengths": None})
     conflicting.py_disaggregated_params = DisaggregatedParams(
         request_type="generation_only", multimodal_hashes=[[2] * 8]
     )
@@ -1045,13 +1059,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
             "multimodal_embed_mask_cumsum": torch.zeros_like(mask),
         },
     )
-    isolated = request(
-        10,
-        llm_request_type=generation_only,
-        cache_salt="private",
-        py_multimodal_data={"_unkeyed_decode_salt": "private"},
-    )
-    isolated.py_disaggregated_params = gen.py_disaggregated_params
+    missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
     positions_only = request(11, llm_request_type=generation_only, multimodal_positions=[0])
     mask_only = request(
         12,
@@ -1068,7 +1076,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         conflicting,
         framed,
         text,
-        isolated,
+        missing_runs,
         positions_only,
         mask_only,
     ]
@@ -1080,8 +1088,15 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         call.kwargs["requests"][0].request_id: call.args[0]
         for call in executor._handle_errors.call_args_list
     }
-    assert admitted == ([sparse, prepared, framed, text, isolated] if reuse else requests), errors
-    assert list(errors) == ([2, 3, 4, 5, 7, 11, 12] if reuse else [])
+    rejected = [wrong_runs, conflicting] if reuse else []
+    assert admitted == [req for req in requests if req not in rejected], errors
+    if reuse:
+        assert "embedding slots" in errors[wrong_runs.request_id]
+        assert "handoff" in errors[conflicting.request_id]
+        private = [missing, gen, mrope, missing_runs, positions_only, mask_only]
+        salts = {req.cache_salt for req in private}
+        assert len(salts) == len(private) and None not in salts
+        assert all(req.cache_salt is None for req in (sparse, prepared, framed, text))
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:

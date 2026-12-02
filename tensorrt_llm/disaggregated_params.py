@@ -160,7 +160,6 @@ class DisaggregatedParams:
                 )
                 for mm_hash in self.multimodal_hashes:
                     assert isinstance(mm_hash, list), "mm_hash must be a list"
-                    assert len(mm_hash) == 8, "mm_hash must be a list of 8 integers"
                     assert all(isinstance(x, int) for x in mm_hash), "mm_hash must contain integers"
             else:
                 assert len(self.multimodal_embedding_handles) > 0, (

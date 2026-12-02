@@ -10,6 +10,7 @@ This module tests the ExecutorRequestQueue class functionality including:
 """
 
 import datetime
+import pickle
 import queue
 import threading
 import time
@@ -103,6 +104,32 @@ def test_enqueue_request_single(executor_queue):
     assert req_id == 8
     assert executor_queue.next_request_id == 9
     assert req_id in executor_queue.start_times
+
+
+def test_unkeyed_submissions_receive_private_salts_before_broadcast(
+        executor_queue):
+    from tensorrt_llm._torch.pyexecutor.llm_request import \
+        executor_request_to_llm_request
+    from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
+    from tensorrt_llm.bindings.executor import Request
+    from tensorrt_llm.executor.request import GenerationRequest
+
+    original = ExecutorRequest.adapt(Request([11, 12], 1, cache_salt="tenant"))
+    original.inputs.multimodal_data = {"image": {"pixel_values": [1]}}
+    salts = set()
+    for req_id in executor_queue.enqueue_requests([original, original]):
+        item = executor_queue.request_queue.get_nowait()
+        request = executor_request_to_llm_request(req_id, item.request, [],
+                                                  False)
+        salt = item.request.cache_salt
+        assert request.cache_salt == salt
+        assert salt is not None and len(
+            salt) > GenerationRequest.MAX_CACHE_SALT_LEN
+        replica = pickle.loads(pickle.dumps(item.request))
+        assert executor_request_to_llm_request(req_id, replica, [],
+                                               False).cache_salt == salt
+        salts.add(salt)
+    assert len(salts) == 2 and original.cache_salt == "tenant"
 
 
 @pytest.mark.parametrize("n_children", [0, 1, 2])

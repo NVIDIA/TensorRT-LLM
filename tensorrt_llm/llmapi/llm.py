@@ -19,7 +19,6 @@ import os
 import socket
 import threading
 import time
-import uuid
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -34,7 +33,10 @@ from transformers import PreTrainedTokenizerBase
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+from tensorrt_llm.inputs.multimodal import (_MM_OCCURRENCE_FIELDS,
+                                            MultimodalInput, MultimodalParams,
+                                            _mm_fields_conflict,
+                                            _validate_multimodal_run_order)
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.kv_hints import KvHintsInput
@@ -365,10 +367,6 @@ class PreprocessedInputs:
     prompt_token_ids: List[int]
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
-
-
-class _UnkeyedDecodeSalt(str):
-    """One-submission cache scope for a relay carrying media without its identity."""
 
 
 class _PreparedDecode(PreprocessedInputs):
@@ -922,23 +920,15 @@ class BaseLLM:
                                                      disaggregated_params)
 
         if (disaggregated_params is not None and is_gen_only
-                and (isinstance(cache_salt, _UnkeyedDecodeSalt)
-                     or multimodal_params is not None
-                     or disaggregated_params.multimodal_positions
-                     or disaggregated_params.multimodal_hashes
-                     or disaggregated_params.multimodal_input_layout
-                     or disaggregated_params.multimodal_embedding_handles)
-                and (multimodal_params is None
-                     or multimodal_params.multimodal_input is None) and
+                and disaggregated_params.multimodal_positions is None
+                and multimodal_params is not None
+                and multimodal_params.multimodal_input is None and
                 not _multimodal_params_have_encoder_features(multimodal_params)
-                and self.args.kv_cache_config.enable_block_reuse):
-            # Both cache managers scope lookups and stored blocks by salt.
-            cache_salt = str(cache_salt) if isinstance(
-                cache_salt, _UnkeyedDecodeSalt) else uuid.uuid4().hex
-            multimodal_params = replace(
-                multimodal_params or MultimodalParams(),
-                multimodal_data={**(multimodal_params.multimodal_data if multimodal_params else {}),
-                                 "_unkeyed_decode_salt": cache_salt})
+            ):
+            # A decode handoff can retain only expanded tokens after dropping local media.
+            disaggregated_params = replace(disaggregated_params,
+                                           multimodal_positions=[],
+                                           multimodal_lengths=[])
 
         if (not self.args.mm_encoder_only and disaggregated_params is not None
                 and disaggregated_params.multimodal_input_layout is not None
@@ -1216,10 +1206,11 @@ class BaseLLM:
         if disaggregated_params is not None and layout is not None:
             mm_input = multimodal_params.multimodal_input if multimodal_params else None
             hashes = disaggregated_params.multimodal_hashes
-            occurrence_fields = ("multimodal_positions", "multimodal_lengths",
-                                 "multimodal_item_run_cu_offsets",
-                                 "multimodal_run_positions",
-                                 "multimodal_run_lengths")
+            _validate_multimodal_run_order(
+                layout.multimodal_positions,
+                layout.multimodal_item_run_cu_offsets,
+                layout.multimodal_run_positions, layout.multimodal_run_lengths,
+                len(layout.prompt_token_ids))
             typed_layout = None
             if prepared is not None and mm_input is not None and layout.item_types is not None:
                 assert hasattr(self.input_processor,
@@ -1227,22 +1218,22 @@ class BaseLLM:
                 assert multimodal_params is not None
                 typed_layout = self.input_processor.get_disagg_prefill_inputs(
                     prompt_token_ids, multimodal_params)
-            if (prompt_token_ids != layout.prompt_token_ids
-                    or (typed_layout is not None and typed_layout != layout)
-                    or (mm_input is not None and any(
-                        getattr(mm_input, name) != getattr(layout, name)
-                        for name in occurrence_fields))):
+            if (prompt_token_ids != layout.prompt_token_ids or
+                (typed_layout is not None
+                 and _mm_fields_conflict(typed_layout, layout, vars(layout)))
+                    or (mm_input is not None
+                        and _mm_fields_conflict(mm_input, layout))):
                 if self.args.kv_cache_config.enable_block_reuse:
                     raise ValueError(
                         "Multimodal handoff differs from the processed prompt or item runs"
                     )
-            elif (is_gen_only and mm_input is None and hashes is not None
+            elif (is_gen_only and mm_input is None and hashes
                   and layout.multimodal_item_run_cu_offsets is not None
                   and self.args.kv_cache_config.enable_block_reuse):
                 supplied = MultimodalInput(multimodal_hashes=hashes,
                                            **{
                                                name: getattr(layout, name)
-                                               for name in occurrence_fields
+                                               for name in _MM_OCCURRENCE_FIELDS
                                            })
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),

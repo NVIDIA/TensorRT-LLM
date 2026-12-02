@@ -300,6 +300,10 @@ def test_context_result_preserves_multimodal_spans() -> None:
 
 
 def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
+                                                            LlmResult)
     from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
                                          RequestOutput)
 
@@ -316,9 +320,21 @@ def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
         kv_cache_config=SimpleNamespace(enable_block_reuse=True),
         mm_encoder_only=False,
         return_perf_metrics=False)
-    params = DisaggregatedParams(request_type="generation_only",
-                                 multimodal_positions=[1],
-                                 multimodal_lengths=[1])
+    context = GenerationResultBase(42, SamplingParams(max_tokens=1))
+    context._disaggregated_params = DisaggregatedParams(
+        request_type="context_only")
+    response = create_rsp(17, finished=True)
+    response.result.context_phase_params = tllm.ContextPhaseParams([17], 42,
+                                                                   None, None,
+                                                                   None, None)
+    py_result = SimpleNamespace(**dict.fromkeys(LlmResult.py_result_properties))
+    wrapped = LlmResult(response.result, py_result, is_final=True)
+    wrapped.unkeyed_request = True
+    context._handle_response(LlmResponse(42, result=wrapped, client_id=42))
+    params = context.outputs[0].disaggregated_params
+    assert params is not None
+    assert params.multimodal_positions == [] and params.multimodal_lengths == []
+    params = replace(params, request_type="generation_only")
     ids = [1, 7, 2]
     local = PreprocessedInputs(
         ids,
@@ -330,19 +346,21 @@ def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
     sampling = SamplingParams(max_tokens=1)
     llm._prepare_sampling_params = Mock(return_value=sampling)
     with patch.object(RequestOutput, "_from_generation_result"):
-        for _ in range(2):
+        for handoff in (params,
+                        replace(params,
+                                multimodal_positions=[1],
+                                multimodal_lengths=[1])):
             llm.generate_async(local,
                                sampling,
-                               disaggregated_params=params,
+                               disaggregated_params=handoff,
                                cache_salt="tenant")
-    salts = set()
-    for call in llm._executor.generate_async.call_args_list:
-        submitted = call.kwargs["multimodal_params"]
-        assert submitted.multimodal_input is None
-        assert call.kwargs["cache_salt"] == submitted.multimodal_data[
-            "_unkeyed_decode_salt"]
-        salts.add(call.kwargs["cache_salt"])
-    assert len(salts) == 2 and "tenant" not in salts
+    for call, positions in zip(llm._executor.generate_async.call_args_list,
+                               ([], [1]),
+                               strict=True):
+        assert call.kwargs["multimodal_params"].multimodal_input is None
+        assert call.kwargs[
+            "disaggregated_params"].multimodal_positions == positions
+        assert call.kwargs["cache_salt"] == "tenant"
     assert local.multimodal_params is not None
     assert local.multimodal_params.multimodal_input is not None
     assert local.multimodal_params.multimodal_input.multimodal_hashes == [[9] *
