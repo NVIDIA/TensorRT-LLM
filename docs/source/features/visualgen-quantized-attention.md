@@ -78,7 +78,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `q_block_size` | int ≥ 1 | unset | Q tokens per SageAttention quantization block; unset, that of the GPU's recommended recipe (2 on SM90, 1 on SM100 and SM103). `SageQuantAttentionConfig` only. |
 | `k_block_size` | int ≥ 1 | unset | K tokens per SageAttention quantization block; unset, 16. `SageQuantAttentionConfig` only. |
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
-| `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Applied where attention runs on the PrimTS kernels; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
+| `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Requires the PrimTS kernels, and attention calls they cannot serve raise an error; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
 | `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCQuantAttentionConfig` only. |
 | `ignore` | list of strings | `[]` | Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. Every config. |
 | `ignore_steps` | list of integers ≥ 0 | `[]` | Steps that use the selected backend's native BF16/FP16 attention for every layer. Step 0 is the first denoising step. Every config. |
@@ -130,7 +130,7 @@ attention_config:
 - On H100/H200/H800/H20, only one recipe with fixed `qk_dtype: "int8"` is supported.
 - On B200/GB200, it is recommended to use the `qk_dtype: "int8"` recipes.
 - On B300/GB300, use `qk_dtype: "fp8"` and evaluate output quality because it can be less accurate than the INT8 Q/K recipe on B200/GB200.
-- `smooth_v` needs a kernel that adds the V mean back to the output. The PrimTS kernels behind VSA and SOL do; with `smooth_v`, dense attention calls (dense layers and timesteps, or a dense model) also run on PrimTS where their shape allows. The trtllm-gen kernels quantize V without the mean and log a warning once. PrimTS runs on B200/GB200 and B300/GB300 only, so H100/H200/H800/H20 reject `smooth_v`.
+- `smooth_v` needs a kernel that adds the V mean back to the output. The PrimTS kernels behind VSA and SOL do; with `smooth_v`, dense attention calls (dense layers and timesteps, or a dense model) also run on PrimTS where their shape allows. No other kernel adds the mean back, so a call PrimTS cannot serve fails with an error that names the PrimTS library instead of running without the mean. PrimTS runs on B200/GB200 and B300/GB300 only, so H100/H200/H800/H20 reject `smooth_v`.
 
 **Configuration.**
 

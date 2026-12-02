@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import torch
 
-from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import (
     BaseQuantAttentionConfig,
     QuantAttentionConfig,
@@ -52,6 +51,7 @@ class H3PrimTS:
 
     def __init__(self, recipe: BaseQuantAttentionConfig | None, metadata_state: dict) -> None:
         from tensorrt_llm._torch.attention.backends.fmha.registry import (
+            FMHA_LIB_GROUPS,
             FMHA_LIBS,
             get_enabled_fmha_lib_classes,
         )
@@ -59,17 +59,14 @@ class H3PrimTS:
         self.recipe = recipe
         self.metadata_state = metadata_state
         enabled = get_enabled_fmha_lib_classes()
-        fallback = FMHA_LIBS["fallback"]
-        sparse = FMHA_LIBS["prims_ts_block_sparse"]
         self._enabled = enabled
         self._available: dict[str, bool] = {}
-        self.fallback_enabled = fallback in enabled
+        self.fallback_enabled = any(
+            FMHA_LIBS[name] in enabled for name in FMHA_LIB_GROUPS["fallback"]
+        )
         self.dense_explicitly_enabled = FMHA_LIBS["prims_ts"] in enabled and any(
             token.strip().removeprefix("+").strip() == "prims_ts"
             for token in os.environ.get("TLLM_FMHA_LIBS", "").split(",")
-        )
-        self.smooth_v_plan = sparse in enabled and (
-            not self.fallback_enabled or enabled.index(sparse) < enabled.index(fallback)
         )
         if isinstance(recipe, VCQuantAttentionConfig) and not self._has_prims("prims_ts"):
             raise RuntimeError(
@@ -128,19 +125,15 @@ class H3PrimTS:
                 raise ValueError("Per-tensor and VC PrimTS attention require dense attention.")
             return self._dense_fp8(q, k, v)
         if recipe.smooth_v:
-            if (
-                self.smooth_v_plan
-                and not skip_threshold_active
-                and self._has_prims("prims_ts_block_sparse")
-            ):
+            if not skip_threshold_active and self._has_prims("prims_ts_block_sparse"):
                 out = self._block_sparse(q, k, v, None)
                 if out is not None:
                     return out
-            if self.fallback_enabled:
-                logger.warning_once(
-                    "The attention op quantizes V without the V smoothing this SageAttention recipe requests.",
-                    key="fallback_fmha_sage_attn_smooth_v",
-                )
+            raise RuntimeError(
+                "SageAttention V smoothing needs the PrimTS FMHA library "
+                "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not enabled or does not "
+                "support this request."
+            )
         return None
 
     def _block_sparse(self, q, k, v, routes):

@@ -60,22 +60,21 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("value", "explicit_dense", "sparse_first"),
+    ("value", "explicit_dense"),
     [
-        (None, False, True),
-        ("fallback,prims_ts_block_sparse", False, False),
-        ("fallback,prims_ts,prims_ts_block_sparse", True, False),
-        ("-prims_ts", False, True),
-        ("+prims_ts,-fallback", True, True),
+        (None, False),
+        ("fallback,prims_ts_block_sparse", False),
+        ("fallback,prims_ts,prims_ts_block_sparse", True),
+        ("-prims_ts", False),
+        ("+prims_ts,-fallback", True),
     ],
 )
-def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_dense, sparse_first):
+def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_dense):
     if value is None:
         monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
     else:
         monkeypatch.setenv("TLLM_FMHA_LIBS", value)
     recipe = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
-    assert prims.H3PrimTS(None, {}).smooth_v_plan is sparse_first
     q = torch.empty(1, 16, 1, 128, dtype=torch.bfloat16)
     monkeypatch.setattr(prims, "prims_dense_attention", lambda q, k, v, **kwargs: v)
     if explicit_dense:
@@ -126,7 +125,8 @@ def test_optional_sage_plan_fallback(monkeypatch, prims_available):
         "prims_routed_attention",
         lambda *a, **kw: pytest.fail("unsupported head dimension reached compiler"),
     )
-    assert instance(x, x, x, None, skip_softmax=False, skip_threshold_active=False) is None
+    with pytest.raises(RuntimeError, match="SageAttention V smoothing needs the PrimTS"):
+        instance(x, x, x, None, skip_softmax=False, skip_threshold_active=False)
 
     def broken(*a, **kw):
         raise ValueError("compiler error after profile admission")

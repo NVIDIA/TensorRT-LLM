@@ -212,8 +212,7 @@ class SageQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Subtract the per-channel V mean before quantizing V and add it back to the output. "
-            "Applied where the attention runs on the PrimTS kernels, while the trtllm-gen kernels "
-            "quantize V without it."
+            "Requires the PrimTS kernels, and attention calls they cannot serve raise an error."
         ),
     )
 
