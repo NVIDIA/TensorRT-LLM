@@ -474,6 +474,14 @@ def test_tensor_without_numpy_dtype_pinned_digests(dtype: torch.dtype, expected:
     assert MultimodalHasher.apply_mm_hashes({"image": [tensor]}).hashes["image"] == [expected]
 
 
+def test_bfloat16_hash_above_numpy_rank_limit() -> None:
+    tensor = torch.ones([1] * 65, dtype=torch.bfloat16)
+    result = MultimodalHasher.apply_mm_hashes({"image": [tensor]})
+    assert result.hashes["image"] == [
+        "6589aa7e415dbcb87aefceb14b6e1ff210693588805663e13c2a4b354b67c533"
+    ]
+
+
 @pytest.mark.parametrize("uuids", [None, {"image": ["client"]}])
 def test_encoded_media_identity_uses_file_contents(tmp_path, uuids) -> None:
     path = tmp_path / "item"
