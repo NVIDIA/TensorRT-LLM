@@ -513,6 +513,7 @@ def _worker(args: argparse.Namespace) -> None:
 
     from tensorrt_llm import Mapping
     from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+    from tensorrt_llm._torch.disaggregation.native.transfer import RxSession, TxSession
     from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
     from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import (
         AsyncTransferManager,
@@ -780,13 +781,10 @@ def _worker(args: argparse.Namespace) -> None:
             session = transceiver._send_sessions[args.unique_id]
             assert request.context_phase_params.req_id == args.unique_id
             _record(directory, "ctx.published")
-        assert session._enforce_physical_ownership and session._retirement is not None
-        assert session._retirement.timeout_s == timeout, (
-            case,
-            role,
-            session._retirement.timeout_s,
-            timeout,
-        )
+        assert isinstance(session, (RxSession, TxSession)), (case, role, type(session))
+        retirement = session._retirement
+        assert session._enforce_physical_ownership and retirement is not None
+        assert retirement.timeout_s == timeout, (case, role, retirement.timeout_s, timeout)
         assert session._need_aux == (not context_first)
         _exercise_live_session(
             args,
@@ -982,11 +980,7 @@ def _exercise_live_session(
             if role == "gen" and peer_first:
                 _wait(lambda: session.cancelled_by_peer, "GEN received CTX cancellation")
             elif role == "ctx" and not peer_first:
-                rank_dirs = _evidence_directories(Path(args.directory), context_first)
-                _wait(
-                    lambda: all((path / "gen.cancelled.json").exists() for path in rank_dirs),
-                    "every active GEN rank accepted local cancellation",
-                )
+                _wait_for_gen_cancellation(args)
             previous_drain = retirement._drain_started
             assert executor._try_cancel_request(request) is cancel_before_retirement
             assert session.status == SessionStatus.CANCELLED, (session.status, retirement._reason)
@@ -1237,6 +1231,15 @@ def _evidence_directories(directory: Path, context_first: bool, endpoint_size: i
     )
 
 
+def _wait_for_gen_cancellation(args: argparse.Namespace) -> None:
+    """Wait for local cancellation on each active GEN rank before CTX cancels."""
+    rank_dirs = _evidence_directories(Path(args.directory), args.context_first, args.endpoint_size)
+    _wait(
+        lambda: all((path / "gen.cancelled.json").exists() for path in rank_dirs),
+        "every active GEN rank accepted local cancellation",
+    )
+
+
 def _run_transfer_lifecycle_gpu(
     case: str, tmp_path: Path, context_first: bool, *, endpoint_size: int = 2
 ) -> None:
@@ -1246,14 +1249,14 @@ def _run_transfer_lifecycle_gpu(
         case: Distinct baseline, cancellation, late-settlement or containment contract.
         tmp_path: Persistent-per-test logs and rendezvous artifacts.
         context_first: BF16 profile rather than generation-first FP4 ADP.
-        endpoint_size: Ranks per endpoint; the TP1 pilot covers only late KV cancellation.
+        endpoint_size: Ranks per endpoint; TP1 covers only late KV cancellation.
     """
     import torch
 
     assert sys.platform == "linux" and shutil.which("mpirun"), "requires Linux and mpirun"
     if endpoint_size == 1:
-        assert case == "cancel_late_kv", "the TP1 pilot only qualifies late KV cancellation"
-        assert torch.cuda.device_count() == 2, "the TP1 pilot requires exactly two visible GPUs"
+        assert case == "cancel_late_kv", "TP1 only qualifies late KV cancellation"
+        assert torch.cuda.device_count() == 2, "TP1 requires exactly two visible GPUs"
     else:
         assert endpoint_size == 2 and torch.cuda.device_count() >= 4, (
             "requires four visible GPUs; missing hardware is not a pass"

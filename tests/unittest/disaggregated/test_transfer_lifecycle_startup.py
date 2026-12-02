@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for GPU qualification clock margins and independent wait limits."""
 
+import argparse
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import test_transfer_lifecycle_gpu as qualification
+import test_transfer_lifecycle_tp1_gpu as tp1
 
 pytestmark = pytest.mark.cpu_only
 
@@ -47,17 +49,25 @@ def test_only_expiry_cases_use_short_clocks(case: str) -> None:
         assert max(ctx_timeout, gen_timeout) - min(ctx_timeout, gen_timeout) > 15.0 + 30.0 + 15.0
 
 
-def test_phase_baseline_startup_and_pytest_timeout_values() -> None:
-    """Pin the harness timeout constants and both profiles' outer pytest limits."""
+def test_phase_baseline_startup_and_pytest_timeout_values(request: pytest.FixtureRequest) -> None:
+    """Pin the harness clocks and the outer timeout on each GPU entry point.
+
+    Args:
+        request: Active pytest session used to read the functions' own markers.
+    """
     assert qualification._PHASE_TIMEOUT_S == 30.0
     assert qualification._TIMEOUT_S == 120.0
     assert qualification._WORKER_TIMEOUT_S == 600.0
+    module = request.node.getparent(pytest.Module)
+    assert module is not None
     for test in (
         qualification.test_transfer_lifecycle_gpu,
         qualification.test_context_first_bf16_lifecycle_gpu,
+        tp1.test_cancel_late_kv_tp1,
     ):
-        timeout = next(mark for mark in test.pytestmark if mark.name == "timeout")
-        assert timeout.args == (1080.0,)
+        item = pytest.Function.from_parent(module, name=test.__name__, callobj=test)
+        timeouts = [mark.args for mark in item.own_markers if mark.name == "timeout"]
+        assert timeouts == [(1080.0,)], test.__name__
 
 
 @pytest.fixture
@@ -188,7 +198,7 @@ def mpi_gpu_count(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.usefixtures("mpi_gpu_count")
 def test_tp1_rejects_four_visible_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A two-rank pilot on a four-device host cannot qualify the two-GPU measurement."""
+    """A two-rank run on a four-device host cannot qualify the two-GPU measurement."""
     launcher = Mock(side_effect=AssertionError("unexpected MPI launch"))
     monkeypatch.setattr(qualification.subprocess, "Popen", launcher)
     with pytest.raises(AssertionError, match="exactly two visible GPUs"):
@@ -196,6 +206,24 @@ def test_tp1_rejects_four_visible_gpus(tmp_path: Path, monkeypatch: pytest.Monke
             "cancel_late_kv", tmp_path, context_first=False, endpoint_size=1
         )
     launcher.assert_not_called()
+
+
+@pytest.mark.usefixtures("clock")
+def test_context_first_waits_for_cancellation_on_exactly_the_active_gen_ranks(
+    tmp_path: Path,
+) -> None:
+    """Rank 0 is sufficient for TP1, but TP2 must also observe rank 1."""
+    args = argparse.Namespace(directory=tmp_path, context_first=True, endpoint_size=1)
+    for rank in (0, 1):
+        (tmp_path / str(rank)).mkdir()
+    (tmp_path / "0" / "gen.cancelled.json").touch()
+    qualification._wait_for_gen_cancellation(args)
+
+    args.endpoint_size = 2
+    with pytest.raises(AssertionError, match="every active GEN rank"):
+        qualification._wait_for_gen_cancellation(args)
+    (tmp_path / "1" / "gen.cancelled.json").touch()
+    qualification._wait_for_gen_cancellation(args)
 
 
 @pytest.mark.usefixtures("mpi_gpu_count")
