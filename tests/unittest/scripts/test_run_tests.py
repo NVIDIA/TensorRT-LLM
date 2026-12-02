@@ -368,6 +368,43 @@ class RunPytestTest(unittest.TestCase):
 
         self.assertEqual(log.read_text(), "995\n996\n997\n998\n999\n")
 
+    def test_collection_timeout_raises_setup_error_before_first_test(self) -> None:
+        with self.assertRaisesRegex(run_tests.SetupError, "collection timed out"):
+            self._run(
+                "import time; print('timeout func_only: False', flush=True); time.sleep(30)",
+                collection_timeout=0.3,
+            )
+
+    def test_collection_timeout_cancelled_after_collection_completes(self) -> None:
+        (rc, _, _), _ = self._run(
+            "import time; print('collected 1 item', flush=True); time.sleep(0.5); print('ok')",
+            collection_timeout=0.25,
+        )
+        self.assertEqual(rc, 0)
+
+    def test_extract_target_files_deduplicates_and_falls_back_on_missing(self) -> None:
+        from ci_test_runner.commands import extract_target_files
+
+        work = _tmp_dir(self)
+        (work / "test_unittests.py").write_text("")
+        (work / "sub").mkdir()
+        (work / "sub" / "test_a.py").write_text("")
+
+        valid_list = work / "regular.txt"
+        valid_list.write_text(
+            "test_unittests.py::test_unittests_v2[a]\n"
+            "test_unittests.py::test_unittests_v2[b]\n"
+            "sub/test_a.py::test_one\n"
+        )
+        self.assertEqual(
+            extract_target_files(str(valid_list), str(work)),
+            ["test_unittests.py", "sub/test_a.py"],
+        )
+
+        missing_list = work / "missing.txt"
+        missing_list.write_text("test_unittests.py::test_a\ndoes_not_exist.py::test_b\n")
+        self.assertEqual(extract_target_files(str(missing_list), str(work)), [])
+
 
 class CheckAndRerunTest(unittest.TestCase):
     def _check_and_rerun(self, output_dir, fake_generate, fake_run_pytest):
