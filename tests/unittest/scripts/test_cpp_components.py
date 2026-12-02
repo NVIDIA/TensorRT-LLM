@@ -434,3 +434,50 @@ def test_subdirectory_ownership_and_delegation(tmp_path: Path, case: str) -> Non
             else "Delegated kernel build was not added: child"
         )
         assert message in result.stderr
+
+
+def test_torch_family_product_reuses_dependency_graph(tmp_path: Path) -> None:
+    if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++", "nm")):
+        pytest.skip("CMake, Ninja, a C++ compiler, and nm are required")
+    module = _REPO_ROOT / "cpp/tensorrt_llm/thop/thopComponents.cmake"
+    for name, source in {
+        "dependency": "int dependency() { return 7; }",
+        "backend": "int backend() { return 5; }",
+        "facade": "int facade() { return 0; }",
+        "family": "int dependency(); int backend(); int family() { return dependency() + backend(); }",
+        "product": "int family(); int product() { return family(); }",
+        "main": "int product(); int main() { return product() == 12 ? 0 : 1; }",
+    }.items():
+        (tmp_path / f"{name}.cpp").write_text(source + "\n")
+    (tmp_path / "CMakeLists.txt").write_text(
+        f'''cmake_minimum_required(VERSION 3.27)
+project(torch_family LANGUAGES CXX)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_library(utils INTERFACE)
+add_library(tllm::torch_utils ALIAS utils)
+include("{module.as_posix()}")
+add_library(dependency STATIC dependency.cpp)
+add_library(backend OBJECT backend.cpp)
+add_library(facade SHARED facade.cpp $<TARGET_OBJECTS:backend>)
+add_th_common_family(family SOURCES family.cpp)
+tllm_extend_th_common_family(family LINK_LIBRARIES dependency OBJECT_LIBRARIES backend)
+add_library(product SHARED product.cpp $<TARGET_OBJECTS:family>)
+target_link_libraries(product PRIVATE facade)
+tllm_link_th_common_families(product)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE product)
+'''
+    )
+    build_dir = tmp_path / "build"
+    for command in (
+        ["cmake", "-S", str(tmp_path), "-B", str(build_dir), "-G", "Ninja"],
+        ["cmake", "--build", str(build_dir)],
+    ):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    executable = "consumer.exe" if sys.platform == "win32" else "consumer"
+    subprocess.run([str(build_dir / executable)], check=True, timeout=30)
+    product = next(build_dir.glob("*product.*"))
+    symbols = subprocess.check_output(["nm", "-C", str(product)], text=True, timeout=30)
+    assert " T dependency()" in symbols
+    assert " T backend()" not in symbols
