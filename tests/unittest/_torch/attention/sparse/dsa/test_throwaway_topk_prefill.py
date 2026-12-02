@@ -921,6 +921,9 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
         pieces_prealigned.append((qs, pr, pw, stage_off))
         stage_off += ((pw + 255) // 256) * 256
 
+    # Plant a stale invalid UE8M0 byte in the gap [1456, 1536) between piece 1 and piece 2:
+    # multi-range prealigned validation must skip inter-piece gaps.
+    runner._k_scale_stage[1500, 0] = 200
     out_pre = torch.full((total_q, top_k), -2, dtype=torch.int32, device="cuda")
     assert runner.run_batch(
         q,
@@ -959,6 +962,24 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
             f"run_batch prealigned req={idx}",
         )
         q_cursor += pr
+
+    # Multi-range prealigned path must still reject an invalid scale inside a live range.
+    saved_scale_byte = int(runner._k_scale_stage[1536 + 5, 0].item())
+    runner._k_scale_stage[1536 + 5, 0] = 200
+    out_pre_bad = torch.full((total_q, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q,
+        weights,
+        runner._k_stage,
+        runner._k_scale_stage,
+        out_pre_bad,
+        pieces_with_koff=pieces_prealigned,
+        q_scale=q_scale,
+    )
+    torch.cuda.synchronize()
+    assert bool((out_pre_bad == -1).all())
+    assert int(runner._wrapper.repair_error.item()) & 16 != 0
+    runner._k_scale_stage[1536 + 5, 0] = saved_scale_byte
 
     # Overlapping non-zero-offset slice of _k_stage must not raise self-copy RuntimeError.
     alias_k = runner._k_stage[256 : 256 + 1200]

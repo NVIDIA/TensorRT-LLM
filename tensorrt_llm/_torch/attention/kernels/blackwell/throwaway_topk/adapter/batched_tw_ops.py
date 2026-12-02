@@ -171,26 +171,50 @@ def _pack_k_validate_kernel(
         tl.store(k_dst_ptr + dst_idx, k_val)
 
 
-@triton.jit(do_not_specialize=["num_kblocks"])
-def _validate_k_only_kernel(
+@triton.jit(do_not_specialize=["k_base", "k_len"])
+def _validate_k_range_kernel(
     ksf_ptr,  # [num_keys] int32
-    kb_meta_ptr,  # [num_kblocks, 2] int32: (k_src_base, valid_keys)
     bad_flag_ptr,  # [1] int32
-    num_kblocks,
+    k_base,
+    k_len,
+    BLOCK: tl.constexpr,
 ):
-    kb = tl.program_id(0)
-    if kb >= num_kblocks:
-        return
-    k_base = tl.load(kb_meta_ptr + kb * 2 + 0)
-    valid_keys = tl.load(kb_meta_ptr + kb * 2 + 1)
-    k_offs = tl.arange(0, 256)
-    in_k = k_offs < valid_keys
-    ksf_val = tl.load(ksf_ptr + (k_base + k_offs).to(tl.int64), mask=in_k, other=0)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < k_len
+    ksf_val = tl.load(ksf_ptr + (k_base + offs).to(tl.int64), mask=mask, other=0)
     b0 = (ksf_val & 0xFF) > 159
     b1 = ((ksf_val >> 8) & 0xFF) > 159
     b2 = ((ksf_val >> 16) & 0xFF) > 159
     b3 = ((ksf_val >> 24) & 0xFF) > 159
-    any_bad = tl.sum(((b0 | b1 | b2 | b3) & in_k).to(tl.int32))
+    any_bad = tl.sum(((b0 | b1 | b2 | b3) & mask).to(tl.int32))
+    if any_bad != 0:
+        tl.atomic_or(bad_flag_ptr, 1)
+
+
+@triton.jit(do_not_specialize=["num_ranges"])
+def _validate_k_ranges_kernel(
+    ksf_ptr,  # [num_keys] int32
+    ranges_ptr,  # [num_ranges, 2] int32: (k_base, k_len)
+    bad_flag_ptr,  # [1] int32
+    num_ranges,
+    BLOCK: tl.constexpr,
+):
+    r_idx = tl.program_id(1)
+    if r_idx >= num_ranges:
+        return
+    r_base = tl.load(ranges_ptr + r_idx * 2 + 0)
+    r_len = tl.load(ranges_ptr + r_idx * 2 + 1)
+    blk_start = tl.program_id(0).to(tl.int64) * BLOCK
+    if blk_start >= r_len:
+        return
+    offs = blk_start + tl.arange(0, BLOCK)
+    mask = offs < r_len
+    ksf_val = tl.load(ksf_ptr + (r_base + offs).to(tl.int64), mask=mask, other=0)
+    b0 = (ksf_val & 0xFF) > 159
+    b1 = ((ksf_val >> 8) & 0xFF) > 159
+    b2 = ((ksf_val >> 16) & 0xFF) > 159
+    b3 = ((ksf_val >> 24) & 0xFF) > 159
+    any_bad = tl.sum(((b0 | b1 | b2 | b3) & mask).to(tl.int32))
     if any_bad != 0:
         tl.atomic_or(bad_flag_ptr, 1)
 
@@ -310,18 +334,36 @@ def pack_k_and_validate(
 
 def validate_k_only(
     ksf_stage: torch.Tensor,
-    kb_meta: torch.Tensor,
     bad_flag: torch.Tensor,
-    num_kblocks: int,
+    *,
+    kb_meta: torch.Tensor | None = None,
+    num_ranges: int = 0,
+    max_range_len: int = 0,
+    k_base: int = 0,
+    k_len: int = 0,
 ) -> None:
     """Validate live pre-aligned key-scale ranges already resident in staging storage."""
-    if num_kblocks <= 0:
+    block = 1024
+    if kb_meta is None:
+        if k_len <= 0:
+            return
+        _validate_k_range_kernel[(triton.cdiv(k_len, block),)](
+            ksf_stage.view(torch.int32),
+            bad_flag,
+            k_base,
+            k_len,
+            BLOCK=block,
+            num_warps=4,
+        )
         return
-    _validate_k_only_kernel[(num_kblocks,)](
+    if num_ranges <= 0 or max_range_len <= 0:
+        return
+    _validate_k_ranges_kernel[(triton.cdiv(max_range_len, block), num_ranges)](
         ksf_stage.view(torch.int32),
         kb_meta,
         bad_flag,
-        num_kblocks,
+        num_ranges,
+        BLOCK=block,
         num_warps=4,
     )
 

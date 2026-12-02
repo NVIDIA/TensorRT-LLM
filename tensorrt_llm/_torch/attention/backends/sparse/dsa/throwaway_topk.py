@@ -23,6 +23,7 @@ are eligible; everything else keeps using the existing path.
 
 from __future__ import annotations
 
+import array
 import os
 import weakref
 from typing import Dict, Optional, Set, Tuple
@@ -409,17 +410,17 @@ class ThrowawayPrefillTopK:
 
     def _stage_meta_to_device(
         self,
-        rows: list[Tuple[int, ...]],
+        flat_vals: array.array,
+        num_rows: int,
         ring_cpu: list[torch.Tensor],
         ring_ev: list[Optional[torch.cuda.Event]],
         slot: int,
         cols: int,
     ) -> torch.Tensor:
-        num_rows = len(rows)
         ev = ring_ev[slot]
         if ev is not None and not ev.query():
             ev.synchronize()
-        arr = torch.tensor(rows, dtype=torch.int32)
+        arr = torch.frombuffer(flat_vals, dtype=torch.int32).view(num_rows, cols)
         cpu_buf = ring_cpu[slot][:num_rows]
         cpu_buf.copy_(arr)
         gpu_buf = torch.empty((num_rows, cols), dtype=torch.int32, device=self._device)
@@ -504,41 +505,69 @@ class ThrowawayPrefillTopK:
         assert self._qb_ring_cpu is not None and self._qb_ring_ev is not None
         assert self._kb_ring_cpu is not None and self._kb_ring_ev is not None
         for batch in sub_batches:
-            qb_rows: list[Tuple[int, ...]] = []
-            kb_rows: list[Tuple[int, ...]] = []
+            qb_flat = array.array("i")
+            kb_flat = array.array("i")
+            num_qblocks = 0
+            direct_ok = len(sub_batches) == 1
+            k_val_range: Optional[Tuple[int, int]] = None
+            max_k_range_len = 0
             if k_prealigned:
                 max_k_end = 0
-                tile_vk: Dict[int, int] = {}
+                raw_ranges: list[Tuple[int, int]] = []
                 for q_s, qs, pr, pw, k_off in batch:
                     pad_pw = max(256, ((pw + 255) // 256) * 256)
                     if k_off + pad_pw > max_k_end:
                         max_k_end = k_off + pad_pw
-                    base_tile = k_off // 256
-                    n_kb = (pw + 255) // 256
-                    for kb in range(n_kb):
-                        vk = min(256, pw - kb * 256)
-                        tile = base_tile + kb
-                        if vk > tile_vk.get(tile, 0):
-                            tile_vk[tile] = vk
+                    if pw > 0:
+                        raw_ranges.append((k_off, k_off + pw))
                     n_qb = (pr + 7) // 8
                     for b in range(n_qb):
                         vr = min(8, pr - b * 8)
+                        row_src = q_s + b * 8
                         vis_last = min(pw, (qs + b * 8 + vr) // cr)
-                        qb_rows.append((q_s + b * 8, vr, qs + b * 8, pw, k_off, vis_last))
-                kb_rows = [(tile * 256, vk) for tile, vk in sorted(tile_vk.items())]
+                        if direct_ok and (row_src != num_qblocks * 8 or vr != 8 or k_off != 0):
+                            direct_ok = False
+                        qb_flat.extend((row_src, vr, qs + b * 8, pw, k_off, vis_last))
+                        num_qblocks += 1
                 n_pad = min(max_k, max_k_end)
-                num_kblocks = len(kb_rows)
-                if num_kblocks > 0:
-                    kslot = self._kb_ring_idx % self._kb_ring_slots
-                    self._kb_ring_idx += 1
-                    kb_meta = self._stage_meta_to_device(
-                        kb_rows, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
-                    )
+                # Merge overlapping/adjacent live key intervals so prealigned scale
+                # validation skips gaps/padding with minimal metadata (zero H2D when
+                # all live pieces form a single contiguous range).
+                if raw_ranges:
+                    if len(raw_ranges) > 1:
+                        raw_ranges.sort()
+                    merged: list[Tuple[int, int]] = [raw_ranges[0]]
+                    for lo, hi in raw_ranges[1:]:
+                        prev_lo, prev_hi = merged[-1]
+                        if lo <= prev_hi:
+                            if hi > prev_hi:
+                                merged[-1] = (prev_lo, hi)
+                        else:
+                            merged.append((lo, hi))
+                    if len(merged) == 1:
+                        lo, hi = merged[0]
+                        k_val_range = (lo, hi - lo)
+                        kb_meta = None
+                        num_kblocks = 0
+                    else:
+                        for lo, hi in merged:
+                            r_len = hi - lo
+                            if r_len > max_k_range_len:
+                                max_k_range_len = r_len
+                            kb_flat.extend((lo, r_len))
+                        num_kblocks = len(merged)
+                        kslot = self._kb_ring_idx % self._kb_ring_slots
+                        self._kb_ring_idx += 1
+                        kb_meta = self._stage_meta_to_device(
+                            kb_flat, num_kblocks, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
+                        )
                 else:
                     kb_meta = None
+                    num_kblocks = 0
             else:
                 k_map: Dict[Tuple[int, int], int] = {}
                 k_dst_cur = 0
+                num_kblocks = 0
                 for q_s, qs, pr, pw, k_off in batch:
                     k_key = (k_off, pw)
                     k_dst = k_map.get(k_key)
@@ -549,39 +578,47 @@ class ThrowawayPrefillTopK:
                         n_kb = pad_pw // 256
                         for kb in range(n_kb):
                             vk = min(256, max(0, pw - kb * 256))
-                            kb_rows.append((k_off + kb * 256, vk))
+                            kb_flat.extend((k_off + kb * 256, vk))
+                        num_kblocks += n_kb
                         k_dst_cur += pad_pw
                     n_qb = (pr + 7) // 8
                     for b in range(n_qb):
                         vr = min(8, pr - b * 8)
+                        row_src = q_s + b * 8
                         vis_last = min(pw, (qs + b * 8 + vr) // cr)
-                        qb_rows.append((q_s + b * 8, vr, qs + b * 8, pw, k_dst, vis_last))
+                        if direct_ok and (row_src != num_qblocks * 8 or vr != 8 or k_dst != 0):
+                            direct_ok = False
+                        qb_flat.extend((row_src, vr, qs + b * 8, pw, k_dst, vis_last))
+                        num_qblocks += 1
                 n_pad = k_dst_cur
-                num_kblocks = len(kb_rows)
                 kslot = self._kb_ring_idx % self._kb_ring_slots
                 self._kb_ring_idx += 1
                 kb_meta = self._stage_meta_to_device(
-                    kb_rows, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
+                    kb_flat, num_kblocks, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
                 )
 
-            num_qblocks = len(qb_rows)
             m_pad = num_qblocks * 8
             slot = self._ring_idx % self._ring_slots
             self._ring_idx += 1
             qb_meta = self._stage_meta_to_device(
-                qb_rows, self._qb_ring_cpu, self._qb_ring_ev, slot, 6
+                qb_flat, num_qblocks, self._qb_ring_cpu, self._qb_ring_ev, slot, 6
             )
             # Direct copy to caller out is valid only when rows are contiguous,
             # unpadded, and use k_dst == 0 (so global indices equal request-local indices).
-            direct_out = (
-                len(sub_batches) == 1
-                and m_pad == total_q
-                and all(
-                    qb_rows[i][0] == i * 8 and qb_rows[i][1] == 8 and qb_rows[i][4] == 0
-                    for i in range(num_qblocks)
+            direct_out = direct_ok and m_pad == total_q
+            plans.append(
+                (
+                    qb_meta,
+                    num_qblocks,
+                    m_pad,
+                    n_pad,
+                    kb_meta,
+                    num_kblocks,
+                    direct_out,
+                    k_val_range,
+                    max_k_range_len,
                 )
             )
-            plans.append((qb_meta, num_qblocks, m_pad, n_pad, kb_meta, num_kblocks, direct_out))
         return plans
 
     def run_batch(
@@ -607,10 +644,29 @@ class ThrowawayPrefillTopK:
             return False
         if not pieces_with_koff:
             return True
-        if any(qs < 0 or pr < 0 or pw < 0 or k_off < 0 for qs, pr, pw, k_off in pieces_with_koff):
-            raise ValueError("pieces_with_koff entries must be nonnegative")
-        total_rows = sum(pr for _, pr, _, _ in pieces_with_koff)
-        if tuple(out.shape) != (total_rows, self._index_topk) or out.dtype != torch.int32:
+        if k.ndim != 2 or k.shape[1] != _HEAD_DIM // 2:
+            raise ValueError("k shape does not match MXFP4 runner geometry")
+        k_rows = k.shape[0]
+        k_scale_bytes = k_scale.numel() * k_scale.element_size()
+        if k_scale_bytes & 3:
+            raise ValueError("k_scale byte length must be a multiple of 4")
+        k_scale_rows = k_scale_bytes >> 2
+        num_keys = self.num_keys
+        total_rows = 0
+        exceeds_cap = False
+        all_prealigned = True
+        for qs, pr, pw, k_off in pieces_with_koff:
+            if qs < 0 or pr < 0 or pw < 0 or k_off < 0:
+                raise ValueError("pieces_with_koff entries must be nonnegative")
+            total_rows += pr
+            if k_off + pw > k_rows or k_off + pw > k_scale_rows:
+                raise ValueError("pieces_with_koff key ranges exceed k/k_scale rows")
+            pad_pw = 256 if pw <= 256 else ((pw + 255) & ~255)
+            if pad_pw > num_keys:
+                exceeds_cap = True
+            if (k_off & 255) or k_off + pad_pw > num_keys:
+                all_prealigned = False
+        if out.shape != (total_rows, self._index_topk) or out.dtype != torch.int32:
             raise ValueError("out must be int32 [sum(pr), index_topk]")
         if not out.is_contiguous():
             raise ValueError("out must be contiguous")
@@ -625,23 +681,9 @@ class ThrowawayPrefillTopK:
             raise ValueError("q shape does not match MXFP4 runner geometry")
         if weights.ndim != 2 or weights.shape[1] != self._n_heads:
             raise ValueError("weights shape does not match runner geometry")
-        if k.ndim != 2 or k.shape[1] != _HEAD_DIM // 2:
-            raise ValueError("k shape does not match MXFP4 runner geometry")
-        q_scale_bytes = q_scale.numel() * q_scale.element_size()
-        if q_scale_bytes != num_q * self._n_heads * 4:
+        if q_scale.numel() * q_scale.element_size() != num_q * self._n_heads * 4:
             raise ValueError("q_scale size does not match q rows and heads")
-        k_scale_bytes = k_scale.numel() * k_scale.element_size()
-        if k_scale_bytes % 4 != 0:
-            raise ValueError("k_scale byte length must be a multiple of 4")
-        k_scale_rows = k_scale_bytes // 4
-        if any(
-            k_off + pw > k.shape[0] or k_off + pw > k_scale_rows
-            for _, _, pw, k_off in pieces_with_koff
-        ):
-            raise ValueError("pieces_with_koff key ranges exceed k/k_scale rows")
-        if any(
-            max(256, ((pw + 255) // 256) * 256) > self.num_keys for _, _, pw, _ in pieces_with_koff
-        ):
+        if exceeds_cap:
             return False
         if not self._pool_prepared:
             # Prepare pool directly without overwriting caller-staged K/k_scale buffers.
@@ -657,25 +699,33 @@ class ThrowawayPrefillTopK:
                 return False
             self._pool_prepared = True
             self._planned_key = None
-        weights = weights.float().contiguous()
-        q_u8 = q.contiguous().view(torch.uint8)
-        q_sf = q_scale.contiguous().view(torch.int32).reshape(num_q, q.shape[1])
+        if weights.dtype != torch.float32:
+            weights = weights.float()
+        if not weights.is_contiguous():
+            weights = weights.contiguous()
+        q_u8 = (q if q.is_contiguous() else q.contiguous()).view(torch.uint8)
+        q_sf = (
+            (q_scale if q_scale.is_contiguous() else q_scale.contiguous())
+            .view(torch.int32)
+            .reshape(num_q, self._n_heads)
+        )
 
-        k_in_stage = (
-            k.is_contiguous()
-            and k_scale.is_contiguous()
+        k_prealigned = (
+            all_prealigned
             and k.data_ptr() == self._k_stage.data_ptr()
             and k_scale.data_ptr() == self._k_scale_stage.data_ptr()
-        )
-        k_prealigned = k_in_stage and all(
-            (k_off % 256 == 0) and (k_off + max(256, ((pw + 255) // 256) * 256) <= self.num_keys)
-            for _, _, pw, k_off in pieces_with_koff
+            and k.is_contiguous()
+            and k_scale.is_contiguous()
         )
         if not k_prealigned:
-            k_u8 = k.contiguous().view(torch.uint8)
+            k_u8 = (k if k.is_contiguous() else k.contiguous()).view(torch.uint8)
             if _tensors_overlap(k_u8, self._k_stage):
                 k_u8 = k_u8.clone()
-            ksf_i32 = k_scale.contiguous().view(torch.int32).reshape(-1)
+            ksf_i32 = (
+                (k_scale if k_scale.is_contiguous() else k_scale.contiguous())
+                .view(torch.int32)
+                .reshape(-1)
+            )
             if _tensors_overlap(ksf_i32, self._k_scale_stage):
                 ksf_i32 = ksf_i32.clone()
         else:
@@ -686,7 +736,7 @@ class ThrowawayPrefillTopK:
             "batched",
             self._device,
             self.max_chunk_size,
-            self.num_keys,
+            num_keys,
             self._compress_ratio,
             tuple(pieces_with_koff),
             k_prealigned,
@@ -710,6 +760,8 @@ class ThrowawayPrefillTopK:
             kb_meta,
             num_kblocks,
             direct_out,
+            k_val_range,
+            max_k_range_len,
         ) in enumerate(plans):
             self._wrapper.run_batch_fast(
                 q_u8,
@@ -728,6 +780,8 @@ class ThrowawayPrefillTopK:
                 ksf_src=ksf_i32,
                 direct_out=direct_out,
                 reset_status=(sub_idx == 0),
+                k_val_range=k_val_range,
+                max_k_range_len=max_k_range_len,
             )
         return True
 

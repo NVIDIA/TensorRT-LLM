@@ -555,6 +555,8 @@ class _CapacitySelectiveTopKPlan:
         ksf_src=None,
         direct_out: bool = False,
         reset_status: bool = True,
+        k_val_range: tuple[int, int] | None = None,
+        max_k_range_len: int = 0,
     ):
         """Run a packed multi-request batch in a single dynamic K1..K4 launch."""
         from .batched_tw_ops import (
@@ -608,8 +610,21 @@ class _CapacitySelectiveTopKPlan:
                     self._batch_bad_flag,
                     num_kblocks,
                 )
+            elif k_val_range is not None:
+                validate_k_only(
+                    k_scale_stage,
+                    self._batch_bad_flag,
+                    k_base=k_val_range[0],
+                    k_len=k_val_range[1],
+                )
             elif kb_meta is not None and num_kblocks > 0:
-                validate_k_only(k_scale_stage, kb_meta, self._batch_bad_flag, num_kblocks)
+                validate_k_only(
+                    k_scale_stage,
+                    self._batch_bad_flag,
+                    kb_meta=kb_meta,
+                    num_ranges=num_kblocks,
+                    max_range_len=max_k_range_len,
+                )
             fail_closed_clamp(
                 self._starts,
                 self._ends,
