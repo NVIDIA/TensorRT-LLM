@@ -28,6 +28,9 @@ Meets the rules:
   before it returns the class.
 - An accepted layout. All checks of every ModelCore of a family are in the
   family's `routing.py`.
+- A clean-up moves a check from a ModelCore's constructor to routing. A
+  deployment that used to fail when the weights were loaded is now declined
+  with the reason, and under `auto` it runs on Modeling V1.
 
 Does not meet the rules:
 
@@ -159,11 +162,15 @@ def test_certified_cells(cell) -> None:
     torch.testing.assert_close(out, op.reference(x))
 ```
 
+Also accepted: a reference test that runs a sample of a long `CELLS` list, for
+example the smallest, the median and the largest input of each dtype, to keep
+test time down. This is for judging tests that already sample. It does not ask
+a clean-up to reduce what a test runs.
+
 Does not meet the rules:
 
 - The same test file in the test directories of several ModelCores.
 - A test that reads the source of a kernel and asserts on how it is written.
-- A test that runs two of an op's `CELLS` and leaves the others unverified.
 
 ## Accuracy tests
 
