@@ -1867,24 +1867,19 @@ def run_case(case: Mapping[str, Any]) -> None:
     Args:
         case: One case from :func:`load_cases`.
     """
+    from tensorrt_llm import LLM, SamplingParams
+
     from ...conftest import llm_models_root
     from ._env import scoped_env_overrides
 
     env = expand_models_root(case.get("env", {}), llm_models_root)
-    with scoped_env_overrides(env):
-        _run_case(case, llm_models_root, env)
-
-
-def _run_case(case: Mapping[str, Any], models_root: Callable[[], str], env: dict[str, str]) -> None:
-    from tensorrt_llm import LLM, SamplingParams
-
     references = parse_references(os.environ.get(REFERENCES_ENV))
-    expanded = select_datasets(expand_case(case, models_root), os.environ.get(DATASETS_ENV))
+    expanded = select_datasets(expand_case(case, llm_models_root), os.environ.get(DATASETS_ENV))
     base = SamplingParams(**expanded["sampling"])
     options = dict(expanded["llm"])
     if env:
         options["env_overrides"] = {**(options.get("env_overrides") or {}), **env}
-    with LLM(model=expanded["model_dir"], **options) as llm:
+    with scoped_env_overrides(env), LLM(model=expanded["model_dir"], **options) as llm:
         dataset_results: list[DatasetResult] = []
         lines = run_datasets(
             expanded, partial(_run_dataset, llm, expanded, base, references), dataset_results
