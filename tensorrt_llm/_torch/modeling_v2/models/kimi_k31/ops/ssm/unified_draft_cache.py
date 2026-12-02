@@ -148,15 +148,8 @@ class DraftHistoryUpdate:
                 # A later context chunk can publish its history on the host
                 # while this forward's readback is still queued.
                 published = self.manager.get_draft_history(request_id)
-                if published is not None:
-                    if position < published.position:
-                        continue
-                    if position == published.position and length != published.valid_length:
-                        logger.warning(
-                            f"Draft history for request {request_id} at position {position}: "
-                            f"readback length {length} differs from published length "
-                            f"{published.valid_length}"
-                        )
+                if published is not None and position < published.position:
+                    continue
                 self.manager.set_draft_history(request_id, length, position)
 
 

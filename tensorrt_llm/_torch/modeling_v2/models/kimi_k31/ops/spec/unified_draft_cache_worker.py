@@ -71,6 +71,7 @@ class UnifiedDraftCacheWorkerMixin:
         self._managed_request_ids = ()
         self._managed_snapshot_slots: Optional[torch.Tensor] = None
         self._ctx_block_counts_host: Optional[list[int]] = None
+        # Per-forward context histories, cleared at prepare and consumed at snapshot.
         self._context_histories: dict[int, StandaloneDraftHistory] = {}
         # The position offsets a context store records, uploaded once after it.
         self._context_position_offsets: dict[int, int] = {}
@@ -235,8 +236,11 @@ class UnifiedDraftCacheWorkerMixin:
     def _drop_overflowing_chunk(
         self, req_id: int, slot: int, chunk_end: int, ctx_len_updates: dict
     ) -> bool:
-        """With a unified draft cache a chunk its history cannot hold is dropped: the slot is emptied and the request
-        keeps it, at the absolute position ``chunk_end``, so later chunks stay aligned. The engine's otherwise."""
+        """Drop an overflowing unified-cache chunk and record its empty history at ``chunk_end``.
+
+        The request keeps its slot and absolute position so later chunks stay aligned.
+        With other caches, defer to the engine.
+        """
         if not self._has_unified_draft_cache():
             return super()._drop_overflowing_chunk(req_id, slot, chunk_end, ctx_len_updates)
         ctx_len_updates[slot] = 0
@@ -247,7 +251,7 @@ class UnifiedDraftCacheWorkerMixin:
         return True
 
     def _after_context_chunk(self, req_id: int, slot: int, end: int) -> None:
-        """With a unified draft cache, the slot's position offset after the chunk and the request's binding."""
+        """Record the stored chunk's history, slot position offset, and cache binding."""
         if not self._has_unified_draft_cache():
             super()._after_context_chunk(req_id, slot, end)
             return
