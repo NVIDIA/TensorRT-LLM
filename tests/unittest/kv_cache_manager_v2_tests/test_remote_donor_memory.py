@@ -283,10 +283,37 @@ class TestAgentDonorPlacement(unittest.TestCase):
         with mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma):
             self.assertTrue(remote_donor._prefer_numa_node(0x1000, size, 1))
         bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+        mpol_preferred = 1  # Linux <linux/mempolicy.h> MPOL_PREFERRED
         self.assertEqual(
             mbind_calls,
-            [(0x1000, size, remote_donor._MPOL_PREFERRED, 1 << 1, bits_per_long + 1, 0)],
+            [(0x1000, size, mpol_preferred, 1 << 1, bits_per_long + 1, 0)],
         )
+
+        fallback_calls = []
+        logs = []
+        failing_libnuma = types.SimpleNamespace(numa_available=lambda: 0, mbind=lambda *_args: -1)
+        transport = remote_donor.AgentDonorTransport()
+        donor = remote_donor.RemoteMemDonor(directory, size, transport, chunk_bytes=size, device=2)
+        with (
+            mock.patch.dict(sys.modules, {binding.__name__: binding}),
+            mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
+            mock.patch.object(remote_donor, "_resolve_donor_numa_node", return_value=1),
+            mock.patch.object(remote_donor.ctypes, "CDLL", return_value=failing_libnuma),
+            mock.patch.object(
+                remote_donor,
+                "populate",
+                side_effect=lambda _r, addr, nbytes: fallback_calls.append((addr, nbytes)),
+            ),
+            mock.patch.object(remote_donor, "_log", side_effect=logs.append),
+        ):
+            donor.start()
+            ready_exists = os.path.exists(donor._path("ready"))
+            mapped_address = transport._address
+            donor.close()
+        self.assertTrue(ready_exists)
+        self.assertEqual(fallback_calls, [(mapped_address, size)])
+        self.assertTrue(any("NUMA preference unavailable" in msg for msg in logs))
+        self.assertFalse(any("numa=" in msg for msg in logs))
 
 
 if __name__ == "__main__":
