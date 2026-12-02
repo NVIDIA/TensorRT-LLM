@@ -75,7 +75,7 @@ _MTP_LAYOUTS = frozenset(
     }
 )
 
-# The layouts at which static EPLB was measured. EPLB balances attention DP over
+# The layouts at which static and online EPLB were measured. EPLB balances attention DP over
 # expert-parallel ranks that each hold whole experts, which is the built-in
 # model's requirement too, so only attention-DP layouts with moe_tp 1 qualify.
 _EPLB_LAYOUTS = frozenset(
