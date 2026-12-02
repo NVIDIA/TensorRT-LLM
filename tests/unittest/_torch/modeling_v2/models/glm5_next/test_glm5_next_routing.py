@@ -417,6 +417,15 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         (dict(lm_head_output_dtype="float32"), r"lm_head_output_dtype=float32 \(only auto\)"),
         (dict(allreduce_strategy="NCCL"), r"allreduce_strategy=NCCL \(only AUTO or ONESHOT\)"),
         (dict(kv_cache_config={"dtype": "fp8_ds_mla"}), r"KV cache fp8_ds_mla \(only FP8\)"),
+        (
+            dict(
+                kv_cache_config={
+                    "use_kv_cache_manager_v2": True,
+                    "mamba_state_config": {"kda_2fp4_replay": True},
+                }
+            ),
+            r"KDA 2FP4 replay \(only FP32 KDA states\)",
+        ),
     ],
     ids=[
         "breakable-prefill-graphs",
@@ -426,6 +435,7 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         "fp32-logits",
         "nccl-allreduce",
         "fp8-ds-mla-cache",
+        "kda-2fp4",
     ],
 )
 def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
@@ -709,6 +719,20 @@ def test_tp4_engine_routes_to_the_tp4_target(mode, sm, spec_config, layout, monk
         (None, _TP4, dict(max_batch_size=512), _SPLIT, "max_batch_size 512"),
         # a step's rows are split over the 4 ranks
         (None, _TP4, dict(max_num_tokens=8190), _SPLIT, "max_num_tokens 8190"),
+        # its KDA layers keep FP32 states; the default targets' stock KDA layers pack them
+        (
+            None,
+            _TP4,
+            dict(
+                kv_cache_config=KvCacheConfig(
+                    tokens_per_block=128,
+                    use_kv_cache_manager_v2=True,
+                    mamba_state_config={"kda_2fp4_replay": True},
+                )
+            ),
+            _SPLIT,
+            "KDA 2FP4 replay",
+        ),
     ],
     ids=[
         "attention-dp",
@@ -720,6 +744,7 @@ def test_tp4_engine_routes_to_the_tp4_target(mode, sm, spec_config, layout, monk
         "pool-rebalance",
         "batch-512",
         "max-num-tokens-8190",
+        "kda-2fp4",
     ],
 )
 def test_what_the_tp4_target_declines_goes_to_the_default_targets(

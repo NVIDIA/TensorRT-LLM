@@ -718,6 +718,15 @@ def test_k31_mapping_rules(monkeypatch, mapping, missed, widened):
     "setting, options",
     [
         ("enable_return_routed_experts", {"enable_return_routed_experts": True}),
+        (
+            "kda_2fp4_replay",
+            {
+                "kv": {
+                    "use_kv_cache_manager_v2": True,
+                    "mamba_state_config": {"kda_2fp4_replay": True},
+                }
+            },
+        ),
         ("TRTLLM_ENABLE_PDL", {"env_overrides": {"TRTLLM_ENABLE_PDL": "0"}}),
         (
             "TRTLLM_DISABLE_FUSED_DSA_METADATA",

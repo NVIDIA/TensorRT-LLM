@@ -326,6 +326,8 @@
 # CACHE MANAGER section.
 /tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
+# The KDA 2FP4 kernels, beside the KDA kernels in attention/kernels/blackwell/kimi_k3_kda.
+/tensorrt_llm/_torch/custom_ops/cute_dsl_kda_2fp4_* @NVIDIA/trt-llm-torch-attention-devs
 /tests/microbenchmarks/cute_dsl_kernels/paged_mqa_logits @NVIDIA/trt-llm-torch-attention-devs
 /scripts/trtllm_gen_fmha_stage_kv @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/attention @NVIDIA/trt-llm-torch-attention-devs

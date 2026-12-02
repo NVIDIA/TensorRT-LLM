@@ -105,6 +105,19 @@ through hooks that name no family:
 | A standalone drafter's KV layers | `KimiK3HybridCacheManager` (`accepts_appended_draft_layers`) | `_append_layers()` extends the layer masks, `_bind_appended_layers()` maps them to local layers |
 | GDN in-forward snapshots | `Qwen35HybridCacheManager` owns `InforwardSnapshots` (`modules/fla/inforward_snapshot.py`); `GDNMambaMetadata` plans the split | `_setup_model_state()`, `prepare_resources()`, `shutdown()`; the executor and scheduler read `inforward_snapshot_rows` (0 on `KVCacheManagerV2`) |
 | GDN mixer state (iteration context, state-reset gate, aligned decode slots) | `GDNMambaMetadata` | `prepare()`, `prepare_steady_gen_step()` |
+| KDA 2FP4 history table | `KDA2Fp4LiveHistory` (`modules/kimi_kda/replay_region.py`): one row per resident request, plus one scratch row shared by the context-only requests of disaggregated serving | `_get_reserved_device_bytes()` and its estimate twin `_estimate_reserved_device_bytes()` (see below) |
+
+State beside the pools reaches the memory budget in one of three ways:
+
+| Hook of `KVCacheManagerV2` | Bytes it covers | When they are subtracted |
+|---|---|---|
+| A declared region | A fixed number of slots inside the native pools | With the fixed region quota (`_fixed_region_quota()`) |
+| `_get_external_cache_bytes(cache)` | Storage outside the pools whose size follows the pools' capacity (for example `KDAReplayState.external_gpu_bytes`) | From the capacity the pools are sized for |
+| `_get_reserved_device_bytes()` | Storage outside the pools whose size does not depend on their capacity | From the device budget before the pools are sized; `get_kv_cache_stats().allocated_bytes` counts it, so the memory estimate adds it back |
+
+A family picks the hook by how its state scales. For the hybrid managers, the estimate before
+construction mirrors them: `MambaHybridCacheManagerV2._estimate_fixed_region_bytes()` for regions and
+`_estimate_reserved_device_bytes()` for reserved bytes.
 
 `tests/unittest/_torch/pyexecutor/kv_cache/test_replay_decoupling.py` checks that the shared
 modules name none of this state and import none of the families' modules.

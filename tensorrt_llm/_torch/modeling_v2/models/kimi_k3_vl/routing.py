@@ -221,6 +221,11 @@ def _unmet_settings(
             f"kv_cache_config.mamba_ssm_cache_dtype {kv_cache_config.mamba_ssm_cache_dtype}: "
             "the targets' KDA kernels keep fp32 recurrent states"
         )
+    if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        unmet.append(
+            "kv_cache_config.mamba_state_config.kda_2fp4_replay true: the targets' KDA kernels keep "
+            "fp32 recurrent states, not packed 2FP4 checkpoints"
+        )
 
     moe_backend = str(model_config.moe_backend).upper()
     if moe_backend not in _engine_settings.MOE_BACKENDS:
