@@ -13,9 +13,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Inkling's typed-content format: its control tokens, its block grammar and its reasoning parser.
+"""Inkling 2's typed-content format: its control tokens, its block grammar and its reasoning parser.
 
-Inkling writes each message of a turn as a block:
+Inkling 2 writes each message of a turn as a block:
 
     <|message_model|><|content_thinking|>reasoning<|end_message|>
     <|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>
@@ -32,6 +32,7 @@ inkling_tool_parser.py`) both read the token alphabet and the grammar from this 
 one of them did not know would leak framing into the visible answer.
 """
 
+import json
 import re
 from typing import Any, Optional
 
@@ -50,21 +51,16 @@ INKLING_CONTENT_TEXT = "<|content_text|>"
 INKLING_CONTENT_IMAGE = "<|content_image|>"
 INKLING_CONTENT_MODEL_END_SAMPLING = "<|content_model_end_sampling|>"
 INKLING_CONTENT_THINKING = "<|content_thinking|>"
-INKLING_CONTENT_AUDIO_INPUT = "<|content_audio_input|>"
 INKLING_CONTENT_TOOL_ERROR = "<|content_tool_error|>"
 INKLING_CONTENT_XML = "<|content_xml|>"
 INKLING_END_MESSAGE = "<|end_message|>"
-INKLING_AUDIO_END = "<|audio_end|>"
 INKLING_INVOKE_TOOL_JSON = "<|content_invoke_tool_json|>"
 INKLING_INVOKE_TOOL_TEXT = "<|content_invoke_tool_text|>"
-INKLING_INVOKE_TOOL = "<|content_invoke_tool|>"
-INKLING_MODEL_TRIGGER_GENERATION = "<|model_trigger_generation|>"
 
-#: Every control token the model can write, as SGLang's `INKLING_CONTROL_TOKENS` lists them. The
-#: list spans both Inkling generations: the audio tokens, `<|content_invoke_tool|>` and
-#: `<|model_trigger_generation|>` are not in the Inkling 2 vocabulary, and a token that never
-#: appears never matches. Each is `<|`, lowercase letters and underscores, then `|>`, so no token
-#: overlaps another or holds a `<` past its first character.
+#: The Inkling 2 special tokens the parsers treat as framing. Each is `<|`, lowercase letters and
+#: underscores, then `|>`, so no token overlaps another or holds a `<` past its first character.
+#: The vocabulary's other special tokens, `<|begin_of_text|>` and the `<|unused…|>` placeholders,
+#: are left out on purpose: answers quote Llama 3's `<|begin_of_text|>` as text.
 INKLING_CONTROL_TOKENS = frozenset(
     {
         INKLING_ENDOFTEXT,
@@ -76,15 +72,11 @@ INKLING_CONTROL_TOKENS = frozenset(
         INKLING_CONTENT_IMAGE,
         INKLING_CONTENT_MODEL_END_SAMPLING,
         INKLING_CONTENT_THINKING,
-        INKLING_CONTENT_AUDIO_INPUT,
         INKLING_CONTENT_TOOL_ERROR,
         INKLING_CONTENT_XML,
         INKLING_END_MESSAGE,
-        INKLING_AUDIO_END,
         INKLING_INVOKE_TOOL_JSON,
         INKLING_INVOKE_TOOL_TEXT,
-        INKLING_INVOKE_TOOL,
-        INKLING_MODEL_TRIGGER_GENERATION,
     }
 )
 
@@ -97,25 +89,23 @@ INKLING_CONTROL_RE = re.compile(
 
 #: The kind of block each content marker opens. A thinking block is reasoning; a text block, a tool
 #: error and a text tool invocation are content; a JSON tool invocation is a tool call, which the
-#: tool parser reads; image, audio and XML blocks are not text and are dropped. The checkpoint's
+#: tool parser reads; image and XML blocks are not text and are dropped. The checkpoint's
 #: `response_template` routes them the same way.
 INKLING_BLOCK_KINDS = {
     INKLING_CONTENT_THINKING: "reasoning",
     INKLING_CONTENT_TEXT: "content",
     INKLING_CONTENT_TOOL_ERROR: "content",
     INKLING_INVOKE_TOOL_TEXT: "content",
-    INKLING_INVOKE_TOOL: "content",
     INKLING_INVOKE_TOOL_JSON: "tool",
     INKLING_CONTENT_IMAGE: "drop",
-    INKLING_CONTENT_AUDIO_INPUT: "drop",
     INKLING_CONTENT_XML: "drop",
 }
 
 #: The content marker of a tool call.
 (INKLING_TOOL_CALL_MARKER,) = (m for m, kind in INKLING_BLOCK_KINDS.items() if kind == "tool")
 
-#: The tokens that close a reasoning, content or dropped block. A tool call closes only at
-#: `<|end_message|>`, the end of its payload.
+#: The tokens that close a reasoning, content or dropped block. A tool call ends as
+#: `InklingInvocation` decides.
 INKLING_END_TOKENS = frozenset({INKLING_END_MESSAGE, INKLING_CONTENT_MODEL_END_SAMPLING})
 
 #: A message header: `<|message_model|>` and the sender's name, up to the next control token or the
@@ -143,32 +133,176 @@ def inkling_partial_control_length(text: str) -> int:
     return 0
 
 
-# The text one parsing step takes at most. Dropping a control token from an open block copies the
-# step's text, so bounded steps keep the work linear in the output however many tokens it drops.
-_STEP_CHARS = 4096
+# A JSON string's escape, or a character that opens or closes a string, an object or an array.
+_JSON_LEX_RE = re.compile(r'\\.|[\\"{}\[\]]', re.DOTALL)
+_END_MESSAGE_RE = re.compile(re.escape(INKLING_END_MESSAGE))
+
+
+class InklingInvocation:
+    """Where one JSON tool invocation ends, for its payload fed in order.
+
+    The invocation ends at the first `<|end_message|>` after which its payload is a complete JSON
+    value: one inside a JSON string, or before the outer object closes, is text of the payload. A
+    payload that can no longer become valid JSON ends at its first `<|end_message|>`, as the
+    checkpoint's `response_template` ends every invocation, and the text after that token is
+    output again. When the output ends with the invocation open, a final
+    `<|content_model_end_sampling|>` ends it if the payload before it is complete JSON, and
+    otherwise its first `<|end_message|>` does; without either it is unfinished.
+
+    Only the characters that open or close strings, objects and arrays are read until an
+    `<|end_message|>` could end the payload, so a payload is parsed as JSON at most once.
+    """
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+        self._length = 0
+        # The end of the fed text, held back while it may grow into an `<|end_message|>`.
+        self._carry = ""
+        self._in_string = False
+        self._pending_escape = False
+        self._depth = 0
+        # The payload cannot become valid JSON any more.
+        self._doomed = False
+        self._first_end: Optional[int] = None
+        #: Offset in the fed text of the token that ends the invocation, once known.
+        self.end: Optional[int] = None
+        #: That token: `<|end_message|>`, or a final `<|content_model_end_sampling|>`.
+        self.end_token = ""
+
+    @property
+    def text(self) -> str:
+        """All the text fed so far."""
+        if len(self._parts) > 1:
+            self._parts = ["".join(self._parts)]
+        return self._parts[0] if self._parts else ""
+
+    @property
+    def payload(self) -> str:
+        """The payload, up to the token that ends it, or all of it while it is unfinished."""
+        return self.text if self.end is None else self.text[: self.end]
+
+    @property
+    def rest(self) -> str:
+        """The text fed after the token that ends the invocation."""
+        return "" if self.end is None else self.text[self.end + len(self.end_token) :]
+
+    def feed(self, text: str) -> None:
+        """Read more of the payload; sets `end` once a token ends the invocation."""
+        if self.end is not None:
+            self._parts.append(text)
+            self._length += len(text)
+            return
+        window = self._carry + text
+        base = self._length - len(self._carry)
+        self._parts.append(text)
+        self._length += len(text)
+        pos = 0
+        for match in _END_MESSAGE_RE.finditer(window):
+            self._lex(window[pos : match.start()])
+            if self._at_end_message(base + match.start()):
+                self._carry = ""
+                return
+            # An `<|end_message|>` that does not end the payload: only a pending escape reads it.
+            self._pending_escape = False
+            pos = match.end()
+        rest = window[pos:]
+        held = 0
+        for length in range(min(len(rest), len(INKLING_END_MESSAGE) - 1), 0, -1):
+            if INKLING_END_MESSAGE.startswith(rest[-length:]):
+                held = length
+                break
+        self._lex(rest[: len(rest) - held])
+        self._carry = rest[len(rest) - held :]
+
+    def finish(self) -> None:
+        """The output ended with the invocation open: end it if a token can, as described above."""
+        if self.end is not None:
+            return
+        text = self.text
+        if text.endswith(INKLING_CONTENT_MODEL_END_SAMPLING):
+            body = text[: -len(INKLING_CONTENT_MODEL_END_SAMPLING)]
+            if self._is_json(body):
+                self.end, self.end_token = len(body), INKLING_CONTENT_MODEL_END_SAMPLING
+                return
+        if self._first_end is not None:
+            self.end, self.end_token = self._first_end, INKLING_END_MESSAGE
+
+    def _at_end_message(self, offset: int) -> bool:
+        """Whether the `<|end_message|>` at `offset` ends the invocation, or an earlier one does."""
+        if self._first_end is None:
+            self._first_end = offset
+        if not self._doomed and not self._in_string and self._depth == 0:
+            if self._is_json(self.text[:offset]):
+                self.end, self.end_token = offset, INKLING_END_MESSAGE
+                return True
+            self._doomed = True
+        if self._doomed:
+            self.end, self.end_token = self._first_end, INKLING_END_MESSAGE
+            return True
+        return False
+
+    def _lex(self, segment: str) -> None:
+        if self._doomed or not segment:
+            return
+        start = 0
+        if self._pending_escape:
+            self._pending_escape = False
+            start = 1
+        for match in _JSON_LEX_RE.finditer(segment, start):
+            char = match.group()
+            if self._in_string:
+                if char == '"':
+                    self._in_string = False
+                elif char == "\\":
+                    # The escaped character comes with the next text.
+                    self._pending_escape = True
+            elif char == '"':
+                self._in_string = True
+            elif char in "{[":
+                self._depth += 1
+            elif char in "}]" and self._depth > 0:
+                self._depth -= 1
+            else:
+                # A backslash outside a string, or a closing bracket with none open.
+                self._doomed = True
+                return
+
+    @staticmethod
+    def _is_json(text: str) -> bool:
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        return True
 
 
 @register_reasoning_parser("inkling")
 class InklingReasoningParser(BaseReasoningParser):
-    """Reasoning parser for Inkling's typed-content blocks.
+    """Reasoning parser for Inkling 2's typed-content blocks.
 
     Each block goes where its content marker sends it (`INKLING_BLOCK_KINDS`). Thinking blocks are
     reasoning. Text, tool-error and text tool-invocation blocks are content. A JSON tool
     invocation goes to content whole, with its header, marker and end token, because trtllm-serve
-    runs the tool parser on this parser's content and the tool parser matches on that framing.
-    Image, audio and XML blocks are dropped. Message headers and text between blocks are framing
-    and are dropped too. Text before the first control token is content, so output without
-    Inkling's markers passes through unchanged.
+    runs the tool parser on this parser's content and the tool parser matches on that framing; it
+    ends where `InklingInvocation` says, so an `<|end_message|>` inside a JSON string of its
+    arguments stays in its payload. Image and XML blocks are dropped. Message headers and text
+    between blocks are framing and are dropped too. Text before the first control token is content,
+    so output without Inkling's markers passes through unchanged.
 
-    A block closes only at an end token. `<|end_message|>` closes any block, and
-    `<|content_model_end_sampling|>` closes any block but a tool invocation. With
-    `skip_special_tokens` off, a control token's text that the model writes inside a block decodes
-    exactly like the token: `<|endoftext|>` in an answer about tokenizers is an example. Inside an
-    open reasoning, content or dropped block, a control token other than an end token is therefore
-    not structure. It is dropped and the block stays open. A token that dropping it splices
-    together from the text on either side is dropped as well; dropping that one splices nothing
-    further. A tool invocation keeps such text as part of its payload, up to its first
-    `<|end_message|>`, which ends it even inside a JSON string.
+    A reasoning, content or dropped block closes only at an end token, `<|end_message|>` or
+    `<|content_model_end_sampling|>`. With `skip_special_tokens` off, a control token's text that the
+    model writes inside a block decodes exactly like the token: `<|endoftext|>` in an answer about
+    tokenizers is an example. Inside an open block such a token is therefore not structure, and a
+    space stands for it, so that the text on either side cannot join into another token. For the
+    same reason, a block's text starts with a space when its channel's text so far ends in the start
+    of a control token. Content never carries control-token text, except a tool invocation's.
+
+    Limits of the format: `ThinkingBudgetLogitsProcessor` cannot budget the thought, so a thinking
+    budget is rejected on every route; Anthropic clients send thinking "adaptive" or set the effort
+    through `output_config`, and "disabled" changes nothing, since the chat template reads only the
+    reasoning effort. Structured output (a `response_format` other than a structural tag, a
+    Responses `text.format` or an Anthropic `output_config.format`) opens with a thinking block,
+    also at reasoning effort none.
 
     `needs_raw_special_tokens` makes the OpenAI server disable `skip_special_tokens` for requests
     using this parser. Otherwise the markers are stripped from the decoded text before this parser
@@ -204,12 +338,16 @@ class InklingReasoningParser(BaseReasoningParser):
         # other framing, None before the first control token.
         self._kind: Optional[str] = None
         # A header is held until its block's kind is known: only a tool invocation keeps it.
-        self._header = ""
+        self._header_parts: list[str] = []
         # Text held back while a later delta may still turn it into a control token.
         self._buffer = ""
-        # Where in `_buffer` a control token was dropped from the open block, when the text before
-        # that point may still join the text after it into a spliced token.
-        self._seam: Optional[int] = None
+        # The open JSON tool invocation and the framing it is replayed with.
+        self._invocation: Optional[InklingInvocation] = None
+        self._invocation_head = ""
+        # The last characters of each channel's text, tool framing aside, and whether a block
+        # opened since: its first text is kept apart from the start of a control token there.
+        self._tails = {"content": "", "reasoning": ""}
+        self._opened = False
 
     def parse(self, text: str) -> ReasoningParserResult:
         self._reset()
@@ -223,99 +361,97 @@ class InklingReasoningParser(BaseReasoningParser):
     def parse_delta(self, delta_text: str) -> ReasoningParserResult:
         content: list[str] = []
         reasoning: list[str] = []
-        for begin in range(0, len(delta_text), _STEP_CHARS):
-            text, self._buffer = self._buffer + delta_text[begin : begin + _STEP_CHARS], ""
-            self._consume(text, content, reasoning, final=False)
+        text, self._buffer = self._buffer + delta_text, ""
+        self._consume(text, content, reasoning, final=False)
         return ReasoningParserResult(content="".join(content), reasoning_content="".join(reasoning))
 
     def finish(self) -> ReasoningParserResult:
-        """Route the text held back at the end of the stream; the next stream starts afresh."""
+        """Route what the stream left; the next stream starts afresh."""
         content: list[str] = []
         reasoning: list[str] = []
         text, self._buffer = self._buffer, ""
         self._consume(text, content, reasoning, final=True)
+        while (invocation := self._invocation) is not None:
+            invocation.finish()
+            rest = self._close_invocation(invocation, content)
+            if rest is None:
+                break
+            self._consume(rest, content, reasoning, final=True)
         self._reset()
         return ReasoningParserResult(content="".join(content), reasoning_content="".join(reasoning))
 
     def _consume(self, text: str, content: list[str], reasoning: list[str], *, final: bool) -> None:
         """Route `text`, holding back its end unless `final` while a later delta may change it."""
-        seam = self._seam
-        # Routed text ends at `pos`. No token starts before `settled`: it follows the last
-        # control token that was structure or that dropping another one spliced together.
-        pos = search = settled = 0
-        while (match := INKLING_CONTROL_RE.search(text, search)) is not None:
-            start, end = match.span()
-            if seam is not None and start < seam < end:
-                # Completed across a dropped token that a previous delta ended at: drop it too.
-                text = text[:start] + text[end:]
-                search = settled = start
-                seam = None
+        pos = 0
+        while True:
+            invocation = self._invocation
+            if invocation is not None:
+                invocation.feed(text[pos:])
+                if invocation.end is None:
+                    return
+                text, pos = self._close_invocation(invocation, content) or "", 0
                 continue
+            match = INKLING_CONTROL_RE.search(text, pos)
+            if match is None:
+                break
+            start, end = match.span()
             token = match.group()
             if self._kind in self._TEXT_KINDS and token not in INKLING_END_TOKENS:
-                # Not structure inside an open block: drop it. A token spliced together across the
-                # gap starts at the last `<` before it.
-                text = text[:start] + text[end:]
-                search = seam = start
-                left = text.rfind("<", max(settled, start - _LONGEST_PREFIX), start)
-                spliced = INKLING_CONTROL_RE.match(text, left) if left >= 0 else None
-                if spliced is not None and spliced.end() > start:
-                    text = text[:left] + text[spliced.end() :]
-                    search = settled = left
-                    seam = None
-                continue
-            self._route(text[pos:start], content, reasoning)
-            self._apply(token, content)
-            pos = search = settled = end
-            seam = None
-        # A later delta can only complete a token that starts after `settled`; a token spliced
-        # across the last dropped one starts at most `_LONGEST_PREFIX` characters before it.
-        floor = settled if seam is None else max(settled, seam - _LONGEST_PREFIX)
-        held = (
-            0 if final else self._held_length(text[floor:], None if seam is None else seam - floor)
-        )
-        held_from = len(text) - held
+                self._route(text[pos:start] + " ", content, reasoning)
+            else:
+                self._route(text[pos:start], content, reasoning)
+                self._apply(token)
+            pos = end
+        held_from = len(text) - (0 if final else inkling_partial_control_length(text[pos:]))
         self._route(text[pos:held_from], content, reasoning)
         self._buffer = text[held_from:]
-        self._seam = seam - held_from if seam is not None and seam > held_from else None
 
-    def _held_length(self, text: str, seam: Optional[int]) -> int:
-        """How much of the end of the unrouted `text` a later delta may still change."""
-        held = inkling_partial_control_length(text)
-        if self._kind in self._TEXT_KINDS and (seam is None or seam <= len(text) - held):
-            # The partial token may complete into one this block drops, which would join the text
-            # before it to the text after it: a partial token right before it is held as well.
-            held += inkling_partial_control_length(text[: len(text) - held])
-        return held
+    def _close_invocation(self, invocation: InklingInvocation, content: list[str]) -> Optional[str]:
+        """Replay a JSON tool invocation for the tool parser; returns the text after its end.
+
+        An unfinished invocation is replayed without an end token, and nothing follows it.
+        """
+        self._invocation = None
+        content.append(self._invocation_head + invocation.payload + invocation.end_token)
+        self._invocation_head = ""
+        self._kind = "between"
+        return None if invocation.end is None else invocation.rest
 
     def _route(self, segment: str, content: list[str], reasoning: list[str]) -> None:
         """Send text where the current block's kind sends it."""
         if not segment:
             return
-        if self._kind in (None, "content", "tool"):
-            content.append(segment)
-        elif self._kind == "reasoning":
-            reasoning.append(segment)
-        elif self._kind == "header":
-            self._header += segment
-
-    def _apply(self, token: str, content: list[str]) -> None:
-        """Apply a control token that is structure."""
-        if self._kind == "tool":
-            # The tool parser reads the invocation whole, up to and including its end token.
-            content.append(token)
-            if token == INKLING_END_MESSAGE:
-                self._kind, self._header = "between", ""
+        if self._kind == "header":
+            self._header_parts.append(segment)
             return
+        if self._kind in (None, "content"):
+            channel, out = "content", content
+        elif self._kind == "reasoning":
+            channel, out = "reasoning", reasoning
+        else:
+            return
+        tail = self._tails[channel]
+        if self._opened:
+            self._opened = False
+            if inkling_partial_control_length(tail):
+                segment = " " + segment
+        out.append(segment)
+        self._tails[channel] = (tail + segment)[-_LONGEST_PREFIX:]
+
+    def _apply(self, token: str) -> None:
+        """Apply a control token that is structure."""
+        self._opened = False
         kind = INKLING_BLOCK_KINDS.get(token)
         if kind is None:
             # An end token closes the open block, `<|message_model|>` starts a header, and any
             # other token is framing between blocks.
             if token == INKLING_MESSAGE_MODEL:
-                self._kind, self._header = "header", token
+                self._kind, self._header_parts = "header", [token]
             else:
-                self._kind, self._header = "between", ""
+                self._kind, self._header_parts = "between", []
             return
         if kind == "tool":
-            content.append(self._header + token)
-        self._kind, self._header = kind, ""
+            self._invocation = InklingInvocation()
+            self._invocation_head = "".join(self._header_parts) + token
+        self._kind, self._header_parts = kind, []
+        self._opened = kind in ("content", "reasoning")

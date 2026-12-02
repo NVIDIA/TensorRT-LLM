@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
-import re
 from collections.abc import Mapping
 from typing import NoReturn, Optional
 
@@ -25,6 +24,7 @@ from tensorrt_llm.llmapi.reasoning.inkling import (
     INKLING_MESSAGE_HEADER_RE,
     INKLING_MESSAGE_MODEL,
     INKLING_TOOL_CALL_MARKER,
+    InklingInvocation,
     inkling_partial_control_length,
 )
 from tensorrt_llm.logger import logger
@@ -33,9 +33,11 @@ from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import StreamingParseResult, StructureInfo, ToolCallItem, _GetInfoFunc
 
-# The characters of a pending header or an open payload that a token split across deltas may
-# start in: one fewer than the longest control token.
+# The characters of a pending header that a control token split across deltas may start in: one
+# fewer than the longest control token.
 _SPLIT_TOKEN_TAIL = len(INKLING_CONTENT_MODEL_END_SAMPLING) - 1
+# How much of a model-written string a log line quotes.
+_LOGGED_CHARS = 200
 
 
 def _reject_constant(name: str) -> NoReturn:
@@ -43,7 +45,7 @@ def _reject_constant(name: str) -> NoReturn:
 
 
 class InklingToolParser(BaseToolParser):
-    """Tool parser for Inkling's JSON tool invocations.
+    """Tool parser for Inkling 2's JSON tool invocations.
 
     The model writes a call as
 
@@ -55,14 +57,15 @@ class InklingToolParser(BaseToolParser):
     JSON object with such a name and an object `args`, or that holds a value JSON cannot carry
     (NaN, an infinity, a lone surrogate), drops its own invocation only.
 
-    An invocation ends at the first `<|end_message|>` after its marker, as in the
-    `response_template`, even inside a JSON string: an argument that quotes this framing ends the
-    payload early, and the call is dropped. At the very end of the output,
-    `<|content_model_end_sampling|>` ends an open invocation too. Any other invocation that the
-    output leaves unfinished is dropped.
+    An invocation ends where `InklingInvocation` says: at the first `<|end_message|>` after which
+    its payload is complete JSON, so one inside a string of the arguments stays in the arguments. A
+    payload that can no longer become valid JSON ends at its first `<|end_message|>`, and the text
+    after that token is output again; while the payload's JSON is still open, that is known only
+    when the output ends. An invocation that the output leaves unfinished is dropped.
 
     Text before, between and after the invocations is content. Message headers and control tokens
-    are framing and are removed from it, from each text segment on its own and in one pass.
+    are framing and are removed from it, from each text segment on its own and in one pass. The
+    one-shot parse is the streaming parse of the whole text.
     """
 
     # The delimiters are registered special tokens, so the serving layer has to
@@ -73,52 +76,37 @@ class InklingToolParser(BaseToolParser):
         super().__init__()
         self.bot_token = INKLING_TOOL_CALL_MARKER
         self.eot_token = INKLING_END_MESSAGE
-        self.tool_call_regex = re.compile(
-            re.escape(self.bot_token) + r"(.*?)" + re.escape(self.eot_token), re.DOTALL
-        )
         # Streaming: the name in the header of the open invocation, if it had one.
         self._current_header_name: Optional[str] = None
-        # While a header waits for the control token that ends its name, the name so far; while an
-        # invocation waits for its end token, the payload so far. Each is kept in pieces and joined
-        # once, when its end arrives; None while not waiting.
+        # While a header waits for the control token that ends its name, the name so far, in
+        # pieces joined once that token arrives, and its last characters, which the next delta is
+        # searched with for a token split across the two; None while no header waits.
         self._header_parts: Optional[list[str]] = None
-        self._payload_parts: Optional[list[str]] = None
-        # The last characters of the pending header or payload, which the next delta is searched
-        # with for a token split across the two.
-        self._tail = ""
+        self._header_tail = ""
+        # The open invocation, if any.
+        self._invocation: Optional[InklingInvocation] = None
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
-        """Parse a whole response into the calls and the content that streaming reports for it."""
-        normal: list[str] = []
-        calls: list[ToolCallItem] = []
-        pos = 0
-        # An invocation ends at an end token, so no complete one lies past the last end token.
-        last_end = text.rfind(self.eot_token)
-        end_pos = last_end + len(self.eot_token) if last_end >= 0 else 0
-        for match in self.tool_call_regex.finditer(text, 0, end_pos):
-            segment, header_name = self._split_trailing_tool_header(text[pos : match.start()])
-            normal.append(self._clean_normal_text(segment))
-            pos = match.end()
-            call = self._decode_invocation(match.group(1), tools, len(calls), header_name)
-            if call is not None:
-                calls.append(call)
-        tail = text[pos:]
-        marker = tail.find(self.bot_token)
-        segment, header_name = self._split_trailing_tool_header(
-            tail if marker < 0 else tail[:marker]
+        """Parse a whole response: the calls and content that streaming reports for it."""
+        parser = type(self)()
+        streamed = parser.parse_streaming_increment(text, tools)
+        tail = parser.finish(tools)
+        names: dict[int, str] = {}
+        arguments: dict[int, str] = {}
+        for delta in streamed.calls + tail.calls:
+            if delta.name:
+                names[delta.tool_index] = delta.name
+            arguments[delta.tool_index] = arguments.get(delta.tool_index, "") + delta.parameters
+        return StreamingParseResult(
+            normal_text=streamed.normal_text + tail.normal_text,
+            calls=[
+                ToolCallItem(tool_index=index, name=name, parameters=arguments[index])
+                for index, name in sorted(names.items())
+            ],
         )
-        normal.append(self._clean_normal_text(segment))
-        if marker >= 0:
-            payload = tail[marker + len(self.bot_token) :]
-            if payload.endswith(INKLING_CONTENT_MODEL_END_SAMPLING):
-                payload = payload[: -len(INKLING_CONTENT_MODEL_END_SAMPLING)]
-                call = self._decode_invocation(payload, tools, len(calls), header_name)
-                if call is not None:
-                    calls.append(call)
-        return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
     def parse_streaming_increment(self, new_text: str, tools: list[Tool]) -> StreamingParseResult:
         """Report the content and every call that the text so far completes."""
@@ -126,10 +114,12 @@ class InklingToolParser(BaseToolParser):
         calls: list[ToolCallItem] = []
         text: Optional[str] = new_text
         while text is not None:
-            if self._payload_parts is not None:
-                text = self._feed_payload(text, tools, calls)
-            elif self._header_parts is not None:
-                text = self._feed_header(text, normal)
+            invocation, header_parts = self._invocation, self._header_parts
+            if invocation is not None:
+                invocation.feed(text)
+                text = None if invocation.end is None else self._close(invocation, tools, calls)
+            elif header_parts is not None:
+                text = self._feed_header(header_parts, text, normal)
             else:
                 text = self._feed_text(text, normal)
         return StreamingParseResult(normal_text="".join(normal), calls=calls)
@@ -137,23 +127,26 @@ class InklingToolParser(BaseToolParser):
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
         """Report what the stream left when generation ended.
 
-        A held partial control token is text. An open invocation that the output ends with
-        `<|content_model_end_sampling|>` is a call. A pending tool header and any other unfinished
-        invocation are dropped.
+        An open invocation ends as `InklingInvocation.finish` decides, and the text after it is
+        parsed as more output. A held partial control token is text. A pending tool header and an
+        unfinished invocation are dropped.
         """
-        normal = ""
+        normal: list[str] = []
         calls: list[ToolCallItem] = []
-        if self._payload_parts is not None:
-            payload = "".join(self._payload_parts)
-            if payload.endswith(INKLING_CONTENT_MODEL_END_SAMPLING):
-                payload = payload[: -len(INKLING_CONTENT_MODEL_END_SAMPLING)]
-                calls = self._report_call(payload, tools, self._current_header_name)
-        elif self._header_parts is None:
-            normal = self._clean_normal_text(self._buffer)
-        self._buffer = self._tail = ""
-        self._header_parts = self._payload_parts = None
+        while (invocation := self._invocation) is not None:
+            invocation.finish()
+            rest = self._close(invocation, tools, calls)
+            if rest is None:
+                break
+            result = self.parse_streaming_increment(rest, tools)
+            normal.append(result.normal_text)
+            calls.extend(result.calls)
+        if self._header_parts is None:
+            normal.append(self._clean_normal_text(self._buffer))
+        self._buffer = self._header_tail = ""
+        self._header_parts = None
         self._current_header_name = None
-        return StreamingParseResult(normal_text=normal, calls=calls)
+        return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
     def _feed_text(self, text: str, normal: list[str]) -> Optional[str]:
         """Text outside invocations: report it, up to the first header or invocation marker."""
@@ -163,57 +156,50 @@ class InklingToolParser(BaseToolParser):
         if marker >= 0 and (header < 0 or marker < header):
             # An invocation without a header.
             normal.append(self._clean_normal_text(text[:marker]))
-            self._open_payload(None)
+            self._open(None)
             return text[marker + len(self.bot_token) :]
         if header >= 0:
             normal.append(self._clean_normal_text(text[:header]))
-            self._header_parts, self._tail = [], ""
+            self._header_parts, self._header_tail = [], ""
             return text[header + len(INKLING_MESSAGE_MODEL) :]
         held_from = len(text) - inkling_partial_control_length(text)
         normal.append(self._clean_normal_text(text[:held_from]))
         self._buffer = text[held_from:]
         return None
 
-    def _feed_header(self, text: str, normal: list[str]) -> Optional[str]:
+    def _feed_header(self, parts: list[str], text: str, normal: list[str]) -> Optional[str]:
         """A header's name: it ends at the next control token, which says whether it names a tool."""
-        window = self._tail + text
+        window = self._header_tail + text
         match = INKLING_CONTROL_RE.search(window)
-        self._header_parts.append(text)
+        parts.append(text)
         if match is None:
-            self._tail = window[-_SPLIT_TOKEN_TAIL:]
+            self._header_tail = window[-_SPLIT_TOKEN_TAIL:]
             return None
-        whole = "".join(self._header_parts)
+        whole = "".join(parts)
         token_start = len(whole) - len(window) + match.start()
         name, rest = whole[:token_start], whole[token_start:]
-        self._header_parts, self._tail = None, ""
+        self._header_parts, self._header_tail = None, ""
         if match.group() == self.bot_token:
-            self._open_payload(name.strip() or None)
+            self._open(name.strip() or None)
             return rest[len(self.bot_token) :]
-        # The header opens a block that is not a call: it is framing, as in the one-shot parse.
+        # The header opens a block that is not a call: it is framing.
         normal.append(self._clean_normal_text(INKLING_MESSAGE_MODEL + name))
         return rest
 
-    def _feed_payload(
-        self, text: str, tools: list[Tool], calls: list[ToolCallItem]
-    ) -> Optional[str]:
-        """An invocation's payload: it ends at the first end token."""
-        window = self._tail + text
-        found = window.find(self.eot_token)
-        self._payload_parts.append(text)
-        if found < 0:
-            self._tail = window[-_SPLIT_TOKEN_TAIL:]
-            return None
-        whole = "".join(self._payload_parts)
-        payload_end = len(whole) - len(window) + found
-        payload, rest = whole[:payload_end], whole[payload_end + len(self.eot_token) :]
-        self._payload_parts, self._tail = None, ""
-        header_name, self._current_header_name = self._current_header_name, None
-        calls.extend(self._report_call(payload, tools, header_name))
-        return rest
-
-    def _open_payload(self, header_name: Optional[str]) -> None:
+    def _open(self, header_name: Optional[str]) -> None:
         self._current_header_name = header_name
-        self._payload_parts, self._tail = [], ""
+        self._invocation = InklingInvocation()
+
+    def _close(
+        self, invocation: InklingInvocation, tools: list[Tool], calls: list[ToolCallItem]
+    ) -> Optional[str]:
+        """Report an invocation's call; returns the text after its end, None if it is unfinished."""
+        self._invocation = None
+        header_name, self._current_header_name = self._current_header_name, None
+        if invocation.end is None:
+            return None
+        calls.extend(self._report_call(invocation.payload, tools, header_name))
+        return invocation.rest
 
     def _report_call(
         self, payload: str, tools: list[Tool], header_name: Optional[str]
@@ -258,7 +244,9 @@ class InklingToolParser(BaseToolParser):
         except (ValueError, RecursionError) as exc:
             # ValueError covers malformed JSON, the integer-digit limit, NaN and infinities, and
             # lone surrogates; RecursionError, nesting deeper than the decoder recurses.
-            logger.warning(f"Dropping an Inkling tool call ({exc}): {payload_text[:200]!r}")
+            logger.warning(
+                f"Dropping an Inkling tool call ({exc}): {payload_text[:_LOGGED_CHARS]!r}"
+            )
             return None
 
     def _tool_call_item(
@@ -273,8 +261,8 @@ class InklingToolParser(BaseToolParser):
             name = header_name
         elif header_name is not None and header_name != name:
             logger.warning(
-                f"Inkling tool header {header_name!r} names another tool than its payload "
-                f"{name!r}; the call uses the payload's name"
+                f"Inkling tool header {header_name[:_LOGGED_CHARS]!r} names another tool than its "
+                f"payload {name[:_LOGGED_CHARS]!r}; the call uses the payload's name"
             )
         args = payload.get("args")
         if not name or not isinstance(args, Mapping):
@@ -290,7 +278,7 @@ class InklingToolParser(BaseToolParser):
             # tool: the harness gets a structured call, returns a tool error and
             # the model can correct itself. Dropping it instead degrades the
             # invocation into terminal answer text.
-            logger.warning(f"Surfacing Inkling call to undeclared tool: {name}")
+            logger.warning(f"Surfacing Inkling call to undeclared tool: {name[:_LOGGED_CHARS]!r}")
 
         return ToolCallItem(tool_index=call_index, name=name, parameters=parameters)
 
@@ -301,23 +289,6 @@ class InklingToolParser(BaseToolParser):
             self.prev_tool_call_arr.append({})
         while len(self.streamed_args_for_tool) <= self.current_tool_id:
             self.streamed_args_for_tool.append("")
-
-    def _split_trailing_tool_header(self, text: str) -> tuple[str, Optional[str]]:
-        """Split a trailing header from `text`: the text before it, and its name if not blank."""
-        message_pos = self._pending_tool_header_start(text)
-        if message_pos is None:
-            return text, None
-        header = text[message_pos + len(INKLING_MESSAGE_MODEL) :]
-        return text[:message_pos], header.strip() or None
-
-    def _pending_tool_header_start(self, text: str) -> Optional[int]:
-        """Start of a trailing `<|message_model|>` that no control token follows yet."""
-        message_pos = text.rfind(INKLING_MESSAGE_MODEL)
-        if message_pos < 0:
-            return None
-        if INKLING_CONTROL_RE.search(text, message_pos + len(INKLING_MESSAGE_MODEL)):
-            return None
-        return message_pos
 
     def _clean_normal_text(self, text: str) -> str:
         return INKLING_CONTROL_RE.sub("", INKLING_MESSAGE_HEADER_RE.sub("", text))

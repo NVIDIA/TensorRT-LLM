@@ -1628,20 +1628,30 @@ INK_IT = "<|content_invoke_tool_json|>"
         # A JSON tool invocation goes to content whole, for the tool parser.
         (f'{INK_MM}f{INK_IT}{{"s":"{INK_EOT}{INK_END}"}}{INK_EM}{INK_END}',
          f'{INK_MM}f{INK_IT}{{"s":"{INK_EOT}{INK_END}"}}{INK_EM}', ""),
-        # Inside an open block, a control token's text is not structure: it is dropped and the
-        # block stays open until an end token.
+        # Inside an open block, a control token's text is not structure: a space stands for it,
+        # and the block stays open until an end token.
         (f"{INK_MM}{INK_CT}GPT-2 separates documents with {INK_EOT} and Qwen reuses it."
-         f"{INK_EM}", "GPT-2 separates documents with  and Qwen reuses it.", ""
+         f"{INK_EM}", "GPT-2 separates documents with   and Qwen reuses it.", ""
          ),
         (f"{INK_CH}quote {INK_MM}{INK_CT}here{INK_EM}{INK_CT}answer{INK_EM}",
-         "answer", "quote here"),
+         "answer", "quote   here"),
         (f"{INK_CT}Answer<|content_image|>not text{INK_EM}{INK_END}tail",
-         "Answernot text", ""),
-        # A token that dropping another splices together is dropped too, and splices nothing
-        # further.
-        (f"{INK_CT}a<|message_model{INK_EOT}|>b{INK_EM}", "ab", ""),
+         "Answer not text", ""),
+        # The space keeps the text on either side of a quoted token from joining into another
+        # token, and a block's text from joining the start of one its channel ends with.
+        (f"{INK_CT}a<|message_model{INK_EOT}|>b{INK_EM}",
+         "a<|message_model |>b", ""),
         (f"{INK_CT}a<|end_<|endof{INK_CT}text|>message|>b{INK_EM}",
-         f"a{INK_EM}b", ""),
+         "a<|end_<|endof text|>message|>b", ""),
+        (f"{INK_CT}a<|end{INK_EM}{INK_MM}{INK_CT}_message|>b{INK_EM}",
+         "a<|end _message|>b", ""),
+        # Inkling v1's audio and text-tool tokens are not Inkling 2 tokens: they are text.
+        (f'{INK_CT}INKLING_AUDIO_END = "<|audio_end|>"{INK_EM}',
+         'INKLING_AUDIO_END = "<|audio_end|>"', ""),
+        # An `<|end_message|>` in a string of a tool call's arguments stays in its payload.
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}{INK_END}',
+         f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}',
+         ""),
     ],
     ids=[
         "thought_then_answer",
@@ -1657,8 +1667,11 @@ INK_IT = "<|content_invoke_tool_json|>"
         "token_text_in_an_answer",
         "header_text_in_a_thought",
         "image_marker_in_an_answer",
-        "token_spliced_by_a_drop",
-        "token_spliced_by_a_spliced_drop",
+        "token_split_by_a_quoted_token",
+        "tokens_nested_in_quoted_tokens",
+        "token_split_across_blocks",
+        "inkling_v1_token_is_text",
+        "end_token_in_a_tool_call_argument",
     ])
 def test_inkling_reasoning_parser(text: str, content: str, reasoning: str):
     parser = ReasoningParserFactory.create_reasoning_parser("inkling")
@@ -1692,6 +1705,7 @@ def test_inkling_structured_output_constrains_the_answer_block():
 
     params = _response_format_to_guided_decoding_params(
         ResponseFormat(type="json_object"), reasoning_parser="inkling")
+    assert params is not None
     reasoning, answer = json.loads(params.structural_tag)["format"]["elements"]
     assert (reasoning["begin"],
             reasoning["end"]) == (f"{INK_MM}{INK_CH}",
@@ -1755,6 +1769,9 @@ _INK_STREAM_CASES = [
     f"{INK_MM}python<|content_invoke_tool_text|>print(1){INK_EM}{INK_MM}<|content_xml|>x{INK_EM}",
     f"{INK_CT}GPT-2 uses {INK_EOT} and {INK_MM}, then <|end_<|endof{INK_CT}text|>message|>.{INK_EM}",
     f"{INK_CT}a<|message_model{INK_EOT}|>b<|end{INK_EOT}_message|>c{INK_EM}",
+    f"{INK_CT}Quote: <|content_invoke_tool{INK_EM}{INK_CT}_json|>x<|end{INK_EM}{INK_CT}_message|> end.{INK_EM}",
+    f'{INK_MM}f{INK_IT}{{"args":{{"s":"a{INK_EM}{INK_MM}{INK_CT}b{INK_EM}"}}}}{INK_EM}{INK_MM}{INK_CT}ok{INK_EM}',
+    f'{INK_MM}f{INK_IT}{{"args":{{"x":"abc}}}}{INK_EM}{INK_MM}{INK_CT}The answer{INK_EM}{INK_END}',
     "plain answer without any markers",
 ]
 
@@ -1818,7 +1835,19 @@ def test_inkling_reasoning_parser_drops_many_tokens_in_linear_time():
     began = time.perf_counter()
     result = parser.parse(text)
     assert time.perf_counter() - began < 2.0
-    assert result.content == "x" * 100
+    assert result.content == "x" * 100 + " " * 100_000
+
+
+def test_inkling_reasoning_parser_streams_a_long_header_in_linear_time():
+    """A header that no control token ends is held in pieces, not copied at every delta."""
+    text = INK_MM + "x" * 1_600_000
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    for start in range(0, len(text), 4):
+        parser.parse_delta(text[start:start + 4])
+    result = parser.finish()
+    assert time.perf_counter() - began < 3.0
+    assert (result.content, result.reasoning_content) == ("", "")
 
 
 def test_inkling_reasoning_parser_tool_and_repetition_segmentation():
