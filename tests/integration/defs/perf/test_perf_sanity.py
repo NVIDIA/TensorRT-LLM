@@ -35,6 +35,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
+import psutil
 import pytest
 import yaml
 from test_common.error_utils import report_error
@@ -1926,6 +1927,23 @@ def _cache_footprint(cold_dir: str) -> Dict[str, int]:
 
 #: Seconds a cold-start server gets to exit after SIGTERM before it is killed.
 SERVER_STOP_TIMEOUT = 300
+
+
+def _terminate_descendants(skip_pids: set, timeout: float = 30) -> None:
+    """Terminate this process's descendants except ``skip_pids``, then kill stragglers."""
+    procs = [p for p in psutil.Process().children(recursive=True) if p.pid not in skip_pids]
+    for proc in procs:
+        try:
+            proc.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(procs, timeout=timeout)
+    for proc in alive:
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+    psutil.wait_procs(alive, timeout=timeout)
 
 
 def stop_server(server_proc: subprocess.Popen, server_name: str) -> None:
@@ -4690,6 +4708,7 @@ class DisaggTestCmds(NamedTuple):
         if os.path.exists(benchmark_status_file):
             os.remove(benchmark_status_file)
 
+        preexisting_pids = {p.pid for p in psutil.Process().children(recursive=True)}
         errors: List[Exception] = []
         threads = []
         role_cmds = []
@@ -4743,6 +4762,11 @@ class DisaggTestCmds(NamedTuple):
             join_timeout = 120 if errors or benchmark_errors else None
             for thread in threads:
                 thread.join(timeout=join_timeout)
+            if benchmark_thread.is_alive():
+                # A role failed mid-run: the benchmark client and any server
+                # descendants left behind would keep running past the test.
+                _terminate_descendants(preexisting_pids)
+                benchmark_thread.join(timeout=join_timeout)
         if errors:
             raise errors[0]
         if benchmark_errors:
