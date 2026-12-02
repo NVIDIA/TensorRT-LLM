@@ -9,9 +9,13 @@ metadata:
 # Modeling V2 code rules
 
 The rules are in `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md`. This skill
-does not repeat them. It says when they apply, what has to be true at the end,
-and how to find the places to look at. Read `CODE_RULES.md` in full first; it is
-short. Where this skill and that file disagree, the file wins.
+does not repeat them. It says when they apply and what has to be true at the
+end. Read `CODE_RULES.md` in full first; it is short. Where this skill and that
+file disagree, the file wins.
+
+How to find the code and the tests that a rule concerns, and how to judge
+whether they need a change, is up to you. Follow the code as it is: families
+and ModelCores are organized differently, and the rules leave that open.
 
 ## When to use it
 
@@ -35,7 +39,8 @@ The clean-up changes neither what the model computes nor how fast it runs.
 2. Suggestions were left to the author and the model owner. Point them out when
    useful. Do not change code only to follow a suggestion, and do not report code
    that ignores a suggestion as a defect.
-3. The pull request description says what the last section of this skill lists.
+3. The pull request description says what the "Pull request description" section
+   below lists.
 4. The tests that the author and the model owner chose pass after the clean-up,
    with no regression in accuracy or acceptance length. The rules do not say
    which tests to run. If nobody has said, ask.
@@ -53,58 +58,9 @@ The clean-up changes neither what the model computes nor how fast it runs.
 - Write `MV2-EXCEPTION` only where a rule is broken. Code that does not follow a
   suggestion is not an exception, and neither is a kernel copy that was changed
   in more than one parameter.
-- Do not delete a test because of its name. Read what it compares first.
-
-## Finding the places to look at
-
-`scripts/mv2_rules_check.py` reads the source tree and prints candidates. It
-imports and runs nothing from the tree, and it needs no GPU.
-
-```bash
-python3 .agents/skills/modeling-v2-code-rules/scripts/mv2_rules_check.py --repo . --family <family>
-```
-
-Without `--family` it reads every family and the catalog. `--check <name>` runs
-one check and can be repeated. `--json` prints one list.
-
-| Check | Rule it serves | A finding means | What it cannot tell |
-|---|---|---|---|
-| `ops` | Op: reference, `CELLS` and a test | An op class has no `CELLS` or no `reference`, its `reference` only raises, or no test names the op's file together with `CELLS` | Whether the test builds the reference itself, which is allowed |
-| `copies` | Kernel: identical code exists once in a family | Two kernel or op files of a family have the same code, comments aside | Files that differ in one parameter; whether a copy has a reason to stay |
-| `test-copies` | Unit tests: test files are not copied | Two test files of a family are byte-identical | Copies that differ in a name |
-| `sampled-cells` | Unit tests: the test runs all `CELLS` | A test file slices `CELLS` or passes it to a sampling helper | Whether the remaining entries run elsewhere |
-| `targets` | Target: one Target per kind of step | A ModelCore has no class named `*Target`, or a Target's `forward` does little besides calling another `forward` | Whether a `forward` that passes this check is written in execution order |
-| `step-env` | ModelCore: per-step code reads no environment variable | `os.environ` or `os.getenv` inside a Target or inside a function named `forward` or `mtp_forward` | Reads that happen in a function the step calls |
-| `accuracy` | Accuracy tests: a case is listed in one stage | A case that several lists name. It also prints test functions that no list selects: no rule forbids them, but they never run in CI | Whether those lists are the same stage or different hardware |
-
-Every finding is a candidate. Read the code before changing it:
-
-- A short Target is not necessarily a shell, and a long one is not necessarily
-  wrong. Read what `forward` calls.
-- A test's name does not say what it tests. A test called "bitwise" can be the
-  op's only numerical test, and "replay" or "cache" in a name can refer to model
-  state rather than to CUDA graphs or implementation details.
-- Reading an environment variable is not the same as defining a switch.
-  TensorRT-LLM's own variables read at routing or in a constructor are fine.
-- A function that builds or precompiles kernels at load does not call a kernel
-  outside an op.
-- Identical files can have a reason to stay where they are. `CODE_RULES.md`
-  lists the ones seen so far under Kernel.
-
-The script does not cover these rules. They need reading:
-
-- Routing: whether every requirement of the constructor and `post_load_weights`
-  is checked at routing, and whether a slow path is taken silently.
-- ModelCore: mode flags rewritten on every step, kernel-existence tests in
-  per-step code, and the three-part comment on each switch that stays.
-- Target: whether `forward` and the modules call ops in execution order, whether
-  an `if` picks a kernel, and branches that cannot run.
-- Op: one kernel call and one quantization format per op, `is_valid`, and
-  orchestration wrapped as an op.
-- Unit tests: tests of implementation details, input checks that need no test,
-  and the CUDA graph test of the ModelCore.
-- Accuracy tests: `modeling_v2="require"`, one load per deployment, and whether
-  every feature is covered.
+- Judge code by what it does, not by a name, a length or a text pattern. Read
+  the code and its tests before deciding that something breaks a rule, and
+  before deleting or rewriting it.
 
 ## Exceptions
 
