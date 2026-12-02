@@ -269,6 +269,8 @@ def test_kimi_fp8_low_m_dispatch_uses_full_weight_only(monkeypatch, rubin):
     def _mock_rubin_mxfp8_is_available() -> bool:
         return rubin
 
+    # Patch the helper on its module. Fp8BlockScaleWeightReadLinear and the
+    # Kimi K3 loader both call it through this module.
     monkeypatch.setattr(weight_read, "_rubin_mxfp8_is_available", _mock_rubin_mxfp8_is_available)
     weight = torch.empty((256, 128), dtype=torch.float8_e4m3fn)
     scale = (

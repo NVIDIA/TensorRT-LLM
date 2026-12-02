@@ -46,10 +46,8 @@ from torch import nn
 from ..._utils import is_sm_100f
 from ...logger import logger
 from ...models.modeling_utils import QuantAlgo
-from ..modules.fp8_block_scale_weight_read_linear import (
-    Fp8BlockScaleWeightReadLinear,
-    _rubin_mxfp8_is_available,
-)
+from ..modules import fp8_block_scale_weight_read_linear
+from ..modules.fp8_block_scale_weight_read_linear import Fp8BlockScaleWeightReadLinear
 from ..modules.gated_mlp import GatedMLP
 from ..modules.kimi_kda import KimiKDALinearAttention
 from ..modules.linear import Linear as TrtllmLinear
@@ -1365,7 +1363,7 @@ class KimiK3WeightLoaderMixin:
             f"Kimi K3: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
         )
         if self._mxfp8_shared_expert:
-            if _rubin_mxfp8_is_available():
+            if fp8_block_scale_weight_read_linear._rubin_mxfp8_is_available():
                 converted, kept = _convert_shared_experts_to_mxfp8(self.model)
                 kept_note = (
                     f"; {sum(kept.values())} kept their previous path: {kept}" if kept else ""
