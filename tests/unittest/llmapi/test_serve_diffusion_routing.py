@@ -23,6 +23,9 @@ must route to the regular model path rather than VisualGen.
 
 import json
 
+import pytest
+
+from tensorrt_llm.commands import utils as commands_utils
 from tensorrt_llm.commands.utils import get_is_diffusion_only_model
 
 # `is_diffusers_model_path` only checks for `_diffusers_version`, and
@@ -57,3 +60,15 @@ def test_dual_checkpoint_prefers_registered_model(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(_REGISTERED_ARCH_CONFIG))
 
     assert get_is_diffusion_only_model(str(tmp_path)) is False
+
+
+@pytest.mark.parametrize("uri", ["s3://bucket/model", "gs://bucket/model", "az://container/model"])
+def test_object_storage_uri_routes_to_the_llm_without_a_hub_download(uri, monkeypatch):
+    # An object-storage URI is not a Hugging Face Hub ID: serving it must not try
+    # to download a config from the Hub, and it is never a diffusion checkpoint.
+    def fail_download(*args, **kwargs):
+        raise AssertionError("a Hub download was attempted for an object-storage URI")
+
+    monkeypatch.setattr(commands_utils, "download_hf_partial", fail_download)
+
+    assert get_is_diffusion_only_model(uri) is False

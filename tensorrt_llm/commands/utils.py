@@ -7,6 +7,7 @@ from typing import Iterable, Mapping, Optional, Set
 import click
 from click.core import ParameterSource
 
+from tensorrt_llm.llmapi.object_storage import is_object_storage_uri
 from tensorrt_llm.llmapi.utils import download_hf_partial
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,11 @@ def _maybe_download_model(
     """
     if os.path.exists(model_name_or_path):
         logger.info("Model already exists locally")
+        return model_name_or_path
+
+    # An object-storage URI is not a Hugging Face Hub ID. Its config files are
+    # copied by the LLM API, so there is nothing to download here.
+    if is_object_storage_uri(model_name_or_path):
         return model_name_or_path
 
     if not download:
