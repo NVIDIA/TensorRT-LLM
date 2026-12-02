@@ -14997,10 +14997,7 @@ class PyExecutor:
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:
             req.pause(self.max_input_len)
-            req.py_request_resources_released = False
-            req.py_request_termination_requested = False
-            req.py_request_terminated = False
-            req.py_request_pp_termination_agreed = False
+            req.reset_teardown_state(clear_terminal_intent=True)
 
     def _pause_recompute_request(self, req: LlmRequest) -> None:
         req.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
