@@ -10,6 +10,10 @@ import pytest
 
 from tensorrt_llm.bench.benchmark import low_latency
 from tensorrt_llm.bench.dataclasses.general import InferenceRequest
+from tensorrt_llm.bench.dataclasses.reporting import ReportUtility
+from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.llmapi.llm import LLM
+from tensorrt_llm.llmapi.llm_args import BaseLlmArgs
 
 pytestmark = pytest.mark.cpu_only
 
@@ -17,8 +21,8 @@ pytestmark = pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "turns, modality, cli_limit, yaml_capacity, expected_capacity",
     [
-        (["q1", "q2"], None, None, {}, {"max_num_tokens": None}),
-        (["q1", "q2"], None, 256, {}, {"max_seq_len": 256, "max_num_tokens": None}),
+        (["q1", "q2"], None, None, {}, {"max_num_tokens": 9012}),
+        (["q1", "q2"], None, 256, {}, {"max_seq_len": 256, "max_num_tokens": 128}),
         (
             ["q1", "q2"],
             None,
@@ -70,8 +74,14 @@ def test_latency_preserves_multi_turn_worker_inputs(
     request = InferenceRequest(task_id=0, input_ids=[1, 2], output_tokens=8, turns=turns)
     requests = [request]
     tokenizer = MagicMock()
+    use_long_prompt = bool(turns) and cli_limit is None and not yaml_capacity
+    rendered_base_len = 9000 if use_long_prompt else 32
+    tokenizer.apply_chat_template.side_effect = lambda messages, **_: (
+        [1] * (rendered_base_len + len(messages))
+    )
     metadata = MagicMock(max_sequence_length=128)
     runtime_config = MagicMock()
+    runtime_config.settings_config.max_num_tokens = 128
     runtime_config.get_llm_args.side_effect = lambda *, infer_max_num_tokens=False: {
         "max_num_tokens": None if infer_max_num_tokens else 128,
         **yaml_capacity,
@@ -108,6 +118,23 @@ def test_latency_preserves_multi_turn_worker_inputs(
     low_latency.latency_command.callback.__wrapped__(bench_env, sampler_options=None)
 
     engine_args = get_llm.call_args.args[1]
+    if use_long_prompt:
+        args = BaseLlmArgs.model_construct(max_num_tokens=engine_args["max_num_tokens"])
+        args.normalize_optional_fields_to_defaults()
+        frontend = SimpleNamespace(
+            args=SimpleNamespace(
+                enable_chunked_prefill=False,
+                max_num_tokens=args.max_num_tokens,
+                parallel_config=SimpleNamespace(cp_size=1),
+            ),
+            _check_one_model_speculative_sampling=lambda _: None,
+        )
+        LLM._check_arguments(
+            frontend,
+            rendered_base_len + 1,
+            SimpleNamespace(return_routed_experts=False),
+            is_gen_only=False,
+        )
     assert {
         key: engine_args[key] for key in ("max_seq_len", "max_num_tokens") if key in engine_args
     } == expected_capacity
@@ -116,3 +143,37 @@ def test_latency_preserves_multi_turn_worker_inputs(
     for args, kwargs in benchmark.await_args_list:
         assert args[3] == requests
         assert kwargs.get("tokenizer") is expected
+
+
+@pytest.mark.parametrize("requested_capacity", [None, 10000])
+def test_report_prefers_resolved_engine_capacity(monkeypatch, requested_capacity):
+    worker = SimpleNamespace(
+        engine=SimpleNamespace(
+            model_engine=SimpleNamespace(
+                max_num_tokens=9216,
+                model=SimpleNamespace(model_config=SimpleNamespace(torch_dtype=None)),
+            )
+        )
+    )
+    report = ReportUtility.__new__(ReportUtility)
+    report.engine_config = BaseWorker.get_engine_config(worker)
+    report.kwargs = {"max_num_tokens": requested_capacity, "kv_cache_config": {}}
+    report.rt_cfg = SimpleNamespace(
+        model="test-model",
+        model_path=None,
+        revision=None,
+        sw_version="test",
+        mapping={"tp_size": 1, "pp_size": 1, "moe_ep_size": 1, "world_size": 1},
+        settings_config=SimpleNamespace(
+            max_batch_size=1, max_num_tokens=128, scheduler_policy=None
+        ),
+        decoding_config=None,
+    )
+    report.startup_metrics = None
+    report.dataset_metadata = MagicMock()
+    report.statistics = MagicMock(total_energy=None, batch_full_output_throughput_tok_ns=None)
+    report.statistics.request_latency_percentiles.model_dump.return_value = {}
+    report.streaming = False
+    monkeypatch.setattr(ReportUtility, "_query_gpu_info", lambda _: None)
+
+    assert report.get_statistics_dict()["world_info"]["max_num_tokens"] == 9216

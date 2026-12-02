@@ -29,7 +29,8 @@ from tensorrt_llm.bench.benchmark import (collect_explicit_cli_keys,
 from tensorrt_llm.bench.benchmark.utils.asynchronous import async_benchmark
 from tensorrt_llm.bench.benchmark.utils.general import generate_warmup_dataset
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
-from tensorrt_llm.bench.dataclasses.general import BenchmarkEnvironment
+from tensorrt_llm.bench.dataclasses.general import (BenchmarkEnvironment,
+                                                    InferenceRequest)
 from tensorrt_llm.bench.dataclasses.reporting import ReportUtility
 from tensorrt_llm.commands._telemetry import TelemetryCommand
 from tensorrt_llm.llmapi import CapacitySchedulerPolicy
@@ -48,6 +49,28 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 
 
+def _multi_turn_token_budget(requests: list[InferenceRequest], tokenizer) -> int:
+    """Estimate the largest rendered prefill plus one token.
+
+    Assistant turns are not available before generation. Render the known
+    prefixes and make room for each prior turn's requested output tokens.
+    """
+    max_prompt_len = 0
+    for request in requests:
+        if not request.is_multi_turn:
+            max_prompt_len = max(max_prompt_len, len(request.input_ids or []))
+            continue
+        messages = []
+        for turn, question in enumerate(request.turns):
+            messages.append({"role": "user", "content": question})
+            input_ids = tokenizer.apply_chat_template(
+                messages, add_generation_prompt=True, return_dict=False)
+            estimated_len = len(input_ids) + turn * request.output_tokens
+            max_prompt_len = max(max_prompt_len, estimated_len)
+            messages.append({"role": "assistant", "content": ""})
+    return max_prompt_len + 1
+
+
 @click.command(name="latency", cls=TelemetryCommand, telemetry_llm_startup=True)
 @optgroup.group("Engine run configuration",
                 help="Runtime settings for executing a TensorRT LLM model.")
@@ -59,7 +82,8 @@ from tensorrt_llm.sampling_params import SamplingParams
     default=None,
     help="Path to a YAML configuration file. Explicit CLI flags take precedence "
     "over values in this file. Can be specified as either --config or "
-    "--extra_llm_api_options.")
+    "--extra_llm_api_options. For multi-turn datasets, set max_num_tokens "
+    "in this file to override the estimated prefill token budget.")
 @optgroup.option(
     "--backend",
     type=click.Choice(ALL_SUPPORTED_BACKENDS),
@@ -286,8 +310,18 @@ def latency_command(
     llm = None
     kwargs = kwargs | runtime_config.get_llm_args(
         infer_max_num_tokens=has_multi_turn)
-    if has_multi_turn and options.max_seq_len is not None:
-        kwargs["max_seq_len"] = options.max_seq_len
+    if has_multi_turn:
+        if options.max_seq_len is not None:
+            kwargs["max_seq_len"] = options.max_seq_len
+        if kwargs.get("max_num_tokens") is None:
+            try:
+                token_budget = _multi_turn_token_budget(requests, tokenizer)
+            except Exception as exc:
+                raise click.UsageError(
+                    "Cannot estimate the multi-turn token budget. "
+                    "Set max_num_tokens in --config.") from exc
+            kwargs["max_num_tokens"] = max(
+                token_budget, runtime_config.settings_config.max_num_tokens)
     kwargs['backend'] = options.backend
     if bench_env.telemetry_config is not None:
         kwargs["telemetry_config"] = bench_env.telemetry_config
