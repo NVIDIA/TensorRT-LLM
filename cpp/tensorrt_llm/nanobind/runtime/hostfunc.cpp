@@ -184,15 +184,29 @@ static void cudaSleepHostFuncTrampoline(void* userData)
 
 void launchSleepHostFunc(uintptr_t streamPtr, DeviceSleepCtl const& ctl, double durationSec, double spinSec)
 {
-    if (!std::isfinite(durationSec) || durationSec < 0.0)
+    // Cap finite timings so conversion to steady_clock::duration and
+    // steady_clock::now() + duration cannot overflow signed integer bounds.
+    constexpr double kMaxSleepSec
+        = std::chrono::duration<double>(std::chrono::steady_clock::duration::max() / 4).count();
+    if (!std::isfinite(durationSec) || durationSec < 0.0 || durationSec > kMaxSleepSec)
     {
-        throw std::invalid_argument("duration_s must be finite and non-negative.");
+        throw std::invalid_argument("duration_s must be finite, non-negative, and representable.");
     }
-    if (!std::isfinite(spinSec) || spinSec <= 0.0)
+    if (!std::isfinite(spinSec) || spinSec <= 0.0 || spinSec > kMaxSleepSec)
     {
-        throw std::invalid_argument("spin_s must be finite and positive.");
+        throw std::invalid_argument("spin_s must be finite, positive, and representable.");
     }
     auto const stream = reinterpret_cast<cudaStream_t>(streamPtr);
+    cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
+    cudaError_t const captureErr = cudaStreamIsCapturing(stream, &captureStatus);
+    if (captureErr != cudaSuccess)
+    {
+        throw std::runtime_error("Failed to query CUDA stream capture status.");
+    }
+    if (captureStatus != cudaStreamCaptureStatusNone)
+    {
+        throw std::runtime_error("launch_sleep_hostfunc cannot be used during CUDA graph capture.");
+    }
     auto userData = std::make_unique<SleepHostFuncUserData>(SleepHostFuncUserData{ctl.state(), durationSec, spinSec});
     cudaError_t const err = cudaLaunchHostFunc(stream, cudaSleepHostFuncTrampoline, userData.get());
     if (err != cudaSuccess)

@@ -1426,6 +1426,62 @@ class TestProcessTelemetrySession:
         with patch.object(usage_lib, "_send_to_gxt") as send:
             assert usage_lib.report_exit(usage_lib.TerminalOutcome(termination_kind="unknown"))
             send.assert_called_once()
+        # Terminal sender thread must be fully joined before report_exit returns
+        # so pytest-threadleak never observes a lingering daemon thread.
+        session = usage_lib._SESSION
+        assert session is not None
+        assert isinstance(session.terminal_thread, threading.Thread)
+        assert not session.terminal_thread.is_alive()
+
+    def test_report_exit_joins_terminal_thread_after_completion(
+        self, monkeypatch, enable_telemetry
+    ):
+        """report_exit must wait for the sender thread to exit even after completion is signaled."""
+        self._reset_session(monkeypatch)
+        assert usage_lib.apply_usage_session_config(default_usage_context="llm_class")
+        completion_signaled = threading.Event()
+        join_entered = threading.Event()
+        release_exit = threading.Event()
+        real_sender = usage_lib._terminal_sender
+        real_join = threading.Thread.join
+
+        def held_sender(session):
+            real_sender(session)
+            completion_signaled.set()
+            release_exit.wait(timeout=5)
+
+        def tracked_join(self, timeout=None):
+            if self.name == "trtllm-usage-terminal":
+                join_entered.set()
+            return real_join(self, timeout=timeout)
+
+        monkeypatch.setattr(usage_lib, "_terminal_sender", held_sender)
+        monkeypatch.setattr(usage_lib, "_send_to_gxt", lambda _payload: None)
+        monkeypatch.setattr(threading.Thread, "join", tracked_join)
+
+        exit_returned = threading.Event()
+
+        def call_exit():
+            assert usage_lib.report_exit(usage_lib.TerminalOutcome(termination_kind="unknown"))
+            exit_returned.set()
+
+        caller = threading.Thread(target=call_exit)
+        caller.start()
+        try:
+            assert completion_signaled.wait(timeout=2)
+            # Without terminal_thread.join(), report_exit returns immediately
+            # without entering join(). Waiting on join_entered proves report_exit
+            # blocks on the real join rather than relying on a sleep window.
+            assert join_entered.wait(timeout=2)
+            assert not exit_returned.is_set()
+        finally:
+            release_exit.set()
+            caller.join(timeout=5)
+        assert exit_returned.is_set()
+        session = usage_lib._SESSION
+        assert session is not None
+        assert isinstance(session.terminal_thread, threading.Thread)
+        assert not session.terminal_thread.is_alive()
 
     def test_terminal_wait_is_bounded(self, monkeypatch, enable_telemetry):
         """A blocked network send cannot hold shutdown past the configured bound."""
