@@ -14,7 +14,7 @@
 // limitations under the License.
 
 @Library(['trtllm-jenkins-shared-lib@main']) _
-import groovy.json.JsonSlurper
+import groovy.json.JsonSlurperClassic
 
 PLC_CPU_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 PLC_PREAPPROVE_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/python:3.12-slim"
@@ -601,7 +601,7 @@ def pulseLicenseScanContainer(llmRepo, ref) {
     container("cpu") {
         def output = imageKeyToTagOutput()
         println("Container image key-to-tag mapping for branch '${params.ref}':\n${output}")
-        def containerTagMap = new JsonSlurper().parseText(output)
+        def containerTagMap = new JsonSlurperClassic().parseText(output)
         imageTags["release_amd64"] = [image: containerTagMap["NGC Release Image amd64"], platform: "linux/amd64"]
         imageTags["release_arm64"] = [image: containerTagMap["NGC Release Image arm64"], platform: "linux/arm64"]
 
@@ -674,7 +674,7 @@ def pulseMalwareScanContainer(llmRepo, ref) {
     container("cpu") {
         def output = imageKeyToTagOutput()
         println("Container image key-to-tag mapping for branch '${params.ref}':\n${output}")
-        def containerTagMap = new JsonSlurper().parseText(output)
+        def containerTagMap = new JsonSlurperClassic().parseText(output)
         imageTags["release_amd64"] = [image: containerTagMap["NGC Release Image amd64"], platform: "linux/amd64"]
         imageTags["release_arm64"] = [image: containerTagMap["NGC Release Image arm64"], platform: "linux/arm64"]
         imageTags["devel_amd64"] = [image: containerTagMap["NGC Devel Image amd64"], platform: "linux/amd64"]
@@ -735,7 +735,7 @@ def pulseMalwareScanContainer(llmRepo, ref) {
                         throw new Exception("No malware_report_*.json files found in ${outputDir} for ${entry.image}")
                     }
                     reportFiles.each { reportFile ->
-                        def report = new JsonSlurper().parseText(readFile(reportFile.path))
+                        def report = new JsonSlurperClassic().parseText(readFile(reportFile.path))
                         def success = report.success
                         def status = report.data?.status
                         echo "Malware scan result for ${entry.image} (${reportFile.name}): success=${success}, status=${status}"
@@ -807,7 +807,7 @@ def processScanResults(ref) {
                             --scan-mode ${params.scanMode}${skipArgs}
                     """, returnStdout: true).trim()
                 }
-                def result = new JsonSlurper().parseText(output)
+                def result = new JsonSlurperClassic().parseText(output)
                 if (result.status == "unstable") {
                     echo "New risks detected: ${result.detail}"
                     if (result.needs_manual_review) {
