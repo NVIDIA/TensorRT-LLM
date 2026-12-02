@@ -108,7 +108,9 @@ Some things are never allowed:
 - Importing code from a sibling ModelCore or from another family, or loading it
   by file path. CI selects tests by directory and by import, so the tests of the
   code that uses it would not run when it changes. The existing checks fail on
-  such an import.
+  such an import. They read import statements and `import_module` and
+  `__import__` calls only, so a load by file path is not caught by them and has
+  to be caught in review.
 
 ## Routing
 
@@ -513,10 +515,11 @@ in the stage that fits its cost and its value.
 - List the features to verify first, then pick the fewest deployments that cover
   them. A feature is one way the model is used, such as speculative decoding or
   long context. For a model that accepts them, image, video and audio input are
-  three features. Every feature is covered by at least one deployment. Combinations of features do not all have to be tested. Parallel
-  layouts and GPU architectures are not features: the case of each ModelCore
-  covers its own. For a ModelCore that serves several, which of them get a case
-  is the model owner's decision.
+  three features. Every feature is covered by at least one deployment.
+  Combinations of features do not all have to be tested. Parallel layouts and
+  GPU architectures are not features: the case of each ModelCore covers its own.
+  For a ModelCore that serves several, which of them get a case is the model
+  owner's decision.
 - A case is listed in one stage only.
 
 **Suggestions**
