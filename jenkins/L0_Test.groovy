@@ -690,8 +690,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
             """
         }
 
-        // Collect coverage before packaging results.
-        if (isCbtsStage(stageName)) {
+        // Collect coverage and validation timing records before packaging results.
+        def validationTiming = testFilter["cbts_validation_timing"] && functionalMultiNodeCoverageTopology(stageName)
+        if (isCbtsStage(stageName) || validationTiming) {
             boolean interruptionWasActualInsideTimeout = false
             try {
                 timeout(time: 5, unit: 'MINUTES') {
@@ -701,8 +702,15 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             def cbtsLocalDir = "${stageName}/cbts${postTag}"
                             def cbtsArchive = "cbts_coverage_${stageName}.tar.gz"
                             sh "mkdir -p ${cbtsLocalDir}"
+                            def collectionPatterns = []
+                            if (isCbtsStage(stageName)) {
+                                collectionPatterns.add(".cbtscov.${stageName}*.sqlite")
+                            }
+                            if (validationTiming) {
+                                collectionPatterns.add("collector-ab-timing.*.json")
+                            }
                             def archiveScript = "cd '${remoteWs}' && { sleep 2; " +
-                                "if tar czf '${cbtsArchive}' .cbtscov.${stageName}*.sqlite; then " +
+                                "if tar czf '${cbtsArchive}' ${collectionPatterns.join(' ')}; then " +
                                 "tar tzf '${cbtsArchive}' >/dev/null; else rm -f '${cbtsArchive}'; exit 1; fi; }"
                             def archiveScriptB64 = archiveScript.bytes.encodeBase64().toString()
                             def archiveStatus = Utils.exec(
@@ -2038,6 +2046,8 @@ def getPytestBaseCommandLine(
         "COLUMNS=300",
         extraInternalEnv,
         portEnvVars,
+        testFilter["cbts_validation_timing"] && functionalMultiNodeCoverageTopology(stageName)
+            ? "bash ${llmSrc}/jenkins/scripts/collector_ab_timer.sh" : "",
         pytestUtil,
         cbtsMode && stageName.contains("_Nodes") ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
@@ -4064,6 +4074,7 @@ def testFilter = [
     (DETAILED_LOG): false,
     (CBTS_RESULT): null,
     (CBTS_COVERAGE): false,
+    ("cbts_validation_timing"): false,
     (INFRA_DRY_RUN): false,
 ]
 
