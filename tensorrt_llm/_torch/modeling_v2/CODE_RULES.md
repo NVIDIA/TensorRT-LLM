@@ -173,6 +173,10 @@ known in advance, and a performance test takes the same path as serving.
   family. Code that several ModelCores need lives in the family directory.
   `test_only_routing_reaches_into_targets` and
   `test_families_do_not_reach_each_other` check this.
+- A ModelCore computes the model with ops and kernels, not with the model
+  classes and layers of Modeling V1: it does not import, subclass or call them.
+  Other TensorRT-LLM code, such as runtime interfaces, types, sampling and
+  logits processing, can be used.
 
 **Suggestions**
 
