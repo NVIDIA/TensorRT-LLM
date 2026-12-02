@@ -34,8 +34,9 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm.executor import base_worker
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
+from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.result import GenerationResult, LogProbsResult
+from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
@@ -64,7 +65,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         SimpleNamespace(sampling_params=SimpleNamespace(
             return_perf_metrics=return_metrics))
     }
-    monkeypatch.setattr("tensorrt_llm.executor.result._build_perf_metrics_dict",
+    monkeypatch.setattr("tensorrt_llm.executor.utils._build_perf_metrics_dict",
                         lambda value: value)
 
     wrapped = base_worker._maybe_wrap_response(
