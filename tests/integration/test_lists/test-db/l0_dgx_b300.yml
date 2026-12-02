@@ -95,12 +95,10 @@ l0_dgx_b300:
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_accuracy.py::TestModelingV2Glm53FlashFp8Sm10xTp4::test_gsm8k_mtp3
   # hyv4_flash target: GSM8K per 4-GPU layout, DFly2, and the KV/scheduling variants.
   - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_gsm8k[tp4] TIMEOUT (120)
-  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_gsm8k[tep4] TIMEOUT (120)
   - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_gsm8k[dep4] TIMEOUT (120)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_chunked_reuse_gsm8k TIMEOUT (120)
   - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_dflash_gsm8k TIMEOUT (120)
-  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_kv_fp8_gsm8k TIMEOUT (240)
-  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_chunked_gsm8k TIMEOUT (240)
-  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_reuse_gsm8k TIMEOUT (240)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__default/test_accuracy.py::TestModelingV2Hy4FlashFp8Sm103Default::test_kv_fp8_gsm8k TIMEOUT (120)
 - condition:
     ranges:
       system_gpu_count:

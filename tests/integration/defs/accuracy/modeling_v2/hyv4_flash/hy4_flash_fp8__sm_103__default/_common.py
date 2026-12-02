@@ -14,17 +14,12 @@
 # limitations under the License.
 """Engine options and GSM8K protocol shared by the HY4-Flash sm_103 accuracy tests."""
 
-import math
-import os
-
 import pytest
 
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi import CudaGraphConfig, DFlashDecodingConfig, KvCacheConfig, SamplingParams
 from tensorrt_llm.quantization import QuantAlgo
-
-from ....accuracy_core import GSM8K
 
 skip_not_sm103 = pytest.mark.skipif(
     get_sm_version() != 103, reason="target is certified on sm_103 only"
@@ -77,11 +72,6 @@ def sampling() -> SamplingParams:
     return SamplingParams(max_tokens=1024, truncate_prompt_tokens=4096, temperature=0.0)
 
 
-def gsm8k_samples() -> int:
-    """Sample count ``AccuracyTask.evaluate`` uses (one under ``INTEGRATION_TEST``)."""
-    return 1 if os.getenv("INTEGRATION_TEST", "0") == "1" else GSM8K.NUM_SAMPLES
-
-
 def assert_target_engine(llm) -> None:
     """Assert the modeling_v2 route and set the quant key the reference rows are stored under.
 
@@ -91,9 +81,3 @@ def assert_target_engine(llm) -> None:
     assert llm.args.modeling_v2 == "require"
     assert llm.args.quant_config.quant_algo in (None, QuantAlgo.FP8_BLOCK_SCALES)
     llm.args.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
-
-
-def relative_band(score: float, samples: int, k: float = 2.0) -> float:
-    """``k`` standard errors of the difference of two binomial measurements of ``score``."""
-    p = min(max(score / 100.0, 0.5 / samples), 1.0 - 0.5 / samples)
-    return k * math.sqrt(2.0) * 100.0 * math.sqrt(p * (1.0 - p) / samples)

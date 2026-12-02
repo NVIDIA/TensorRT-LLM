@@ -720,3 +720,7 @@ tencent/Hy4-flash-FP8:
   - quant_algo: FP8_BLOCK_SCALES
     spec_dec_algo: DFlash
     accuracy: 89.69
+  # FP8 KV cache: held to the BF16-KV reference.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: FP8
+    accuracy: 89.69
