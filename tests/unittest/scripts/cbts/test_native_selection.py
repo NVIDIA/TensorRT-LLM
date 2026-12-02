@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +42,7 @@ from cbts.coverage.selection.native_boxes import (
     TemplateSite,
     ToolFile,
 )
+from cbts.coverage.selection.native_build import BuildRecords, record_name
 from cbts.coverage.selection.native_change_analysis import (
     NANOBIND_SUBMODULE_DIRS,
     check_nanobind_submodules,
@@ -50,6 +52,9 @@ from cbts.coverage.selection.native_change_analysis import (
     is_native_path,
     parse_cpp,
 )
+from cbts.coverage.selection.native_checkout import NativeCheckout
+from cbts.coverage.selection.native_cmake_change import cmake_box, cmake_change
+from cbts.coverage.selection.native_jit import check_jit_contract, fix_jit_contract
 from cbts.coverage.selection.native_modeling_v2 import (
     Mv2Owner,
     identifier,
@@ -253,3 +258,102 @@ def test_step1_parse_cpp_and_decompose_diff(tmp_path: Path) -> None:
     nca_tmp.write_text(nca_src.replace('    "thop": "thop",\n', ""), encoding="utf-8")
     assert fix_nanobind_submodules(_REPO_ROOT, target_file=nca_tmp)
     assert '    "thop": "thop",\n' in nca_tmp.read_text(encoding="utf-8")
+
+
+def test_step2_cmake_change_and_build_records(tmp_path: Path) -> None:
+    assert record_name("x86_64") == "native_build_record_x86_64.json"
+    rec_file = tmp_path / record_name("x86_64")
+    rec_file.write_text(
+        json.dumps(
+            {
+                "format": 2,
+                "arch": "x86_64",
+                "generated_files": {"cpp/gen.h": "int genFunc();\n"},
+                "outside_names": ["cutlass"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    records = BuildRecords.load([rec_file])
+    assert records.loaded
+    assert records.generated_files["cpp/gen.h"] == "int genFunc();\n"
+    assert records.spelled_outside("cutlass") is True
+    assert records.spelled_outside("MyInternalClass") is False
+
+    cmake_post = "# comment\nadd_library(my_target STATIC a.cpp b.cu)\n"
+    noop_diff = "@@ -1,1 +1,2 @@\n+# comment\n add_library(my_target STATIC a.cpp b.cu)\n"
+    assert cmake_change("cpp/sub/CMakeLists.txt", cmake_post, noop_diff).no_op
+
+    cmake_post2 = "add_library(my_target STATIC a.cpp b.cu)\n"
+    box_diff = "@@ -1,1 +1,1 @@\n-add_library(my_target STATIC a.cpp)\n+add_library(my_target STATIC a.cpp b.cu)\n"
+    files = {
+        "cpp/sub/CMakeLists.txt": cmake_post2,
+        "cpp/sub/a.cpp": "void funcA() {}\n",
+        "cpp/sub/b.cu": "void funcB() {}\n",
+    }
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    co = NativeCheckout(tmp_path, read_source=files.get)
+    box_res = cmake_box("cpp/sub/CMakeLists.txt", cmake_post2, box_diff, co.cmake_build)
+    assert not box_res.declined
+    assert box_res.box == CMakeDirectory("cpp/sub")
+    assert box_res.sources == {"cpp/sub/a.cpp", "cpp/sub/b.cu"}
+    fmha2_sys = next(s for s in co.jit_systems if s.name == "fmha_v2")
+    assert [seed.name for seed in fmha2_sys.entry_seeds] == ["FusedMHARunnerV2"]
+
+    # Guard: real checkout CMake build has zero unresolved linker version scripts
+    real_co = NativeCheckout(_REPO_ROOT)
+    assert real_co.cmake_build.unresolved_linker_scripts == set()
+    assert (
+        "cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version"
+        in real_co.cmake_build.linker_scripts
+    )
+    assert any(
+        p.startswith("cpp/kernels/fmha_v2/") for p in set().union(*real_co._word_index.values())
+    )
+    ct_cf = real_co.parsed("cpp/tensorrt_llm/nanobind/batch_manager/cacheTransceiver.cpp")
+    assert ct_cf is not None and "allgather" in ct_cf.class_members.get(
+        ("nanobind", "bindings", "CacheTransceiverComm"), set()
+    )
+
+    # Guard & closed-loop auto-fix test for C++ runtime JIT compiler callers
+    jit_err = check_jit_contract(_REPO_ROOT)
+    assert jit_err is None, jit_err
+    fake_files = {
+        **files,
+        "cpp/tensorrt_llm/kernels/new_jit/compiler.cpp": (
+            "void compileNew() { nvrtcCreateProgram(nullptr, nullptr, nullptr, 0, nullptr, nullptr); }\n"
+        ),
+    }
+    jit_drift = check_jit_contract(
+        tmp_path,
+        read_source=fake_files.get,
+        tracked_files=fake_files.keys(),
+    )
+    assert jit_drift is not None
+    assert "python3 -m cbts.coverage.selection.native_jit --fix" in jit_drift
+    jit_src = (_REPO_ROOT / "jenkins/scripts/cbts/cbts/coverage/selection/native_jit.py").read_text(
+        encoding="utf-8"
+    )
+    jit_tmp = tmp_path / "native_jit.py"
+    jit_tmp.write_text(jit_src, encoding="utf-8")
+    assert fix_jit_contract(
+        tmp_path,
+        target_file=jit_tmp,
+        read_source=fake_files.get,
+        tracked_files=fake_files.keys(),
+    )
+    assert '"cpp/tensorrt_llm/kernels/new_jit/compiler.cpp": "nvrtcCreateProgram"' in (
+        jit_tmp.read_text(encoding="utf-8")
+    )
+    assert (
+        check_jit_contract(
+            tmp_path,
+            read_source=fake_files.get,
+            tracked_files=fake_files.keys(),
+            pending_callers={"cpp/tensorrt_llm/kernels/new_jit/compiler.cpp": "nvrtcCreateProgram"},
+        )
+        is None
+    )
