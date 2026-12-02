@@ -102,7 +102,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
 )
 from .native import native_ops  # target-owned C++ ops
 from .ops.comm.ipc import ipc_combine
-from .ops.moe import weights_raw_scales
+from .ops.moe import weights as czie_moe_weights
 from .ops.moe.prefill import prepare_routed_moe_prefill, routed_moe_prefill, warmup_routed_moe_prefill
 
 # Decode MoE all-reduce early trigger (idea 208). At decode M <= 8 the MoE output all-reduce
@@ -2127,11 +2127,12 @@ class DeepseekV4MoE(nn.Module):
                     lin.transform_weights()
 
     def prepare_czie_prefill(self, warm: bool = False) -> bool:
-        """Raw routed-expert scale copy (shared with the decode path) + native TMA descriptors; eager, before the
-        KV-cache budget and any capture (ops/moe/INTEGRATION_PREFILL.md). ``warm``: compile the prefill buckets."""
+        """Routed-expert weight / scale views (no device memory: TRT-LLM's swizzled scales are read in place) +
+        native TMA descriptors; eager, before the KV-cache budget and any capture (ops/moe/INTEGRATION_PREFILL.md).
+        ``warm``: compile the prefill buckets."""
         if self.use_dp or torch.cuda.is_current_stream_capturing():
             return False
-        weights_raw_scales.invalidate(getattr(self.experts, "backend", self.experts))
+        czie_moe_weights.invalidate(getattr(self.experts, "backend", self.experts))
         ready = prepare_routed_moe_prefill(self.experts) is not None
         if ready and warm:
             warmup_routed_moe_prefill(self.experts)

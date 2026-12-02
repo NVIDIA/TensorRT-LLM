@@ -83,8 +83,8 @@ override when set), `modules/engram/engram.py` (`decode_hash_hook`, default None
 1. IPC collectives (collective over TP, eager self-check on every rank);
 2. the routed backend's and the shared GatedMLP's `transform_weights` (idempotent; the loader runs this model's
    `post_load_weights` before its submodules');
-3. per MoE layer: raw expert-scale copy + native TMA descriptors (`prepare_czie_prefill`), then one prefill warmup
-   (`warmup_routed_moe_prefill`, shared by every layer);
+3. per MoE layer: routed-expert weight / scale views (no copy) + native TMA descriptors (`prepare_czie_prefill`),
+   then one prefill warmup (`warmup_routed_moe_prefill`, shared by every layer);
 4. per layer: `ops/linear` attention projections and dense shared expert (each warms M 9/16/17/32/33/128),
    then `linear_bf16_smallm.warm`;
 5. per MoE layer: `prepare_czie_decode` (decode MoE, router, gate-route fold, shared-expert split) warmed at the
@@ -98,11 +98,18 @@ each batch size makes that call before capturing.
 
 ## Costs and follow-ups
 
-- **Raw expert-scale copy.** czie's kernels read raw `[E, N, K/32]` UE8M0 scales; TensorRT-LLM stores them
-  128x4-swizzled. `ops/moe/weights_raw_scales.py` keeps one raw copy per MoE layer and rank, shared by the decode
-  and prefill paths: 101.25 MiB per layer per rank, about 4 GiB per rank over the model. It is built in
-  `post_load_weights`, so the KV-cache budget sees it. Follow-up: the swizzle-direct addressing
-  (`helpers.sf_off`, `scale_layout="swizzled"`, tested bitwise but unmeasured) would drop it.
+- **Routed-expert scales: read in place, no copy.** czie's kernels read raw `[E, N, K/32]` UE8M0 scales;
+  TensorRT-LLM stores each expert's scales 128x4-swizzled (`block_scale_interleave`). The first port kept one raw
+  copy per MoE layer and rank (101.25 MiB, ~4.3 GiB per rank over the model: weights 81.3 GiB per rank vs 77.0 GiB
+  before the port on the GPU run, and the server ran out of memory at startup with `max_batch_size` 128). Every
+  routed-MoE port now addresses the swizzled bytes directly (`ops/moe/weights.py` module note): the Triton decode
+  and prefill kernels through `helpers.sf_off` / `sf_blk` + `sf_kstep`, the native prefill kernels through
+  `sf128x4Word` (one 4-byte word per weight row and K step, `+ kt * 512`). The same scale bytes reach every MMA, so
+  outputs are bitwise the raw-copy path's (tests: decode persist / pairs raw == swizzled, prefill every bucket raw
+  == swizzled, Triton and native; CPU: the addressing inverts TensorRT-LLM's swizzle). Weights per rank are back to
+  the pre-port ~77 GiB; the operands are views (`RoutedExpertWeights.from_module`, `MoeFp4Weights`). The access
+  pattern differs from what czie measured (scale words 16 B apart within a 32-row group instead of K/32 B apart:
+  fewer sectors per warp, but unmeasured): check decode / prefill MoE times in the first GPU sweep.
 - **FlashInfer decode chain's scale copy.** The SM12x FlashInfer chain keeps its own re-laid copy of the same size
   for its M <= 32 paths (`Sm12xW4a8DecodeState.extra_bytes`). With M 9..32 now on czie only the M <= 8 graphs (and
   its captured-prefill use) need it; once those move too, that copy can go.

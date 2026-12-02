@@ -2856,13 +2856,13 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
 
         1. IPC collectives (collective over TP, with an eager self-check), before anything that captures;
         2. routed-expert / shared-expert weight transforms;
-        3. routed-MoE prefill: the raw expert-scale copy (shared with the decode path) + TMA descriptors per layer,
-           then one prefill warmup (the compiled kernels are shared by every layer);
+        3. routed-MoE prefill: weight / scale views (no copy) + TMA descriptors per layer, then one prefill warmup
+           (the compiled kernels are shared by every layer);
         4. ops/linear: attention projections and shared expert per layer (each warms itself), BF16 indexer GEMVs;
         5. routed-MoE decode + router + shared-expert TP split per layer, warmed at the graph sizes in 9..128
            (shared_tp runs ops/linear's kernels, hence after 4);
         6. mHC: per-layer coefficient weight split, boundary forms and hc_mixes at the graph sizes in 9..128;
-        7. L2 prefetch tables (after 3, they list the raw expert scales).
+        7. L2 prefetch tables (after 5, they list the decode path's routed weights and swizzled scales).
         The row-parallel indexer warms itself on its first eager decode call per index-page owner
         (RowParIndexerOverride), which the CUDA-graph runner's eager warmup makes before each capture."""
         if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
@@ -2886,7 +2886,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         # 2. The final routed-expert scales and shared-expert FP8 storage.
         for moe in moes:
             moe.ensure_czie_weights_transformed()
-        # 3. Routed-MoE prefill (ops/moe/INTEGRATION_PREFILL.md): +101.25 MiB per layer and rank (raw scales).
+        # 3. Routed-MoE prefill (ops/moe/INTEGRATION_PREFILL.md): views of TRT-LLM's weights and swizzled scales.
         warmed = False
         for moe in moes:
             warmed = moe.prepare_czie_prefill(warm=not warmed) or warmed

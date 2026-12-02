@@ -35,7 +35,12 @@ namespace kernels
 //! - weights: packed E2M1 (low nibble = even k) read by TMA through `CUtensorMap`s that live in GLOBAL memory
 //!   (2-D maps over the stored weight rows, 16U4_ALIGN16B, SWIZZLE_128B, box {128 elements, BN rows}); expert e's
 //!   weight row n is map row e * expertRows + n;
-//! - weight scales: raw UE8M0 bytes, expert e's row n at scale + (e * expertRows + n) * (K / 32).
+//! - weight scales: TRT-LLM's stored UE8M0 bytes, read in place: per expert one 128x4-swizzled block
+//!   (torch.ops.trtllm.block_scale_interleave, kernels/quantization.cuh get_sf_out_offset_128x4) of
+//!   expertRows x K/32 bytes, so expert e's block starts at scale + e * expertRows * (K / 32) and row n's 4-byte word
+//!   of K step kt (k32 blocks 4 kt .. 4 kt + 3) at (n / 128) * 128 * (K / 32) + kt * 512 + (n % 32) * 16
+//!   + ((n % 128) / 32) * 4 of it. The scale pointer of a row-slice operand points at its first row, which must
+//!   start a 128-row tile (the binding checks expertRows % 128, N % 128 and the view's offset).
 //! `expertRows` (rows between consecutive experts in storage) lets the w1 / w3 operands be row-slice views of a
 //! fused [E, 2N, K/2] w3_w1 stack (expertRows = 2N); a contiguous [E, N, K/2] stack has expertRows = N.
 constexpr int32_t kCzieMoeMxBM = 64;     //!< pair rows per tile of the device tile table
@@ -51,15 +56,15 @@ struct CzieMoeMxW13Params
     uint8_t const* xs;        //!< UE8M0 [T, K/32]
     int32_t const* rows;      //!< [P] token of sorted pair p
     int32_t const* tiles;     //!< [3 * nTiles] (expert, row start, row end) at BM 64
-    uint8_t const* s1;        //!< w1 scales (see expertRows)
-    uint8_t const* s3;        //!< w3 scales
+    uint8_t const* s1;        //!< w1 scales, swizzled (see "weight scales" above)
+    uint8_t const* s3;        //!< w3 scales, swizzled
     float const* wsel;        //!< [P] route weight of sorted pair p
     uint8_t* hq;              //!< out: E4M3 [P, N]
     uint8_t* hs;              //!< out: UE8M0 [P, N/32]
     float limit;              //!< SwiGLU clamp (applied when > 0)
     int32_t n;                //!< N (inter columns of w1 / w3)
     int32_t k;                //!< K (hidden)
-    int32_t expertRows;       //!< rows per expert in the w1 / w3 / s1 / s3 storage
+    int32_t expertRows;       //!< rows per expert in the w1 / w3 / s1 / s3 storage (a multiple of 128)
     int64_t nTiles;
 };
 
@@ -69,11 +74,11 @@ struct CzieMoeMxW2Params
     uint8_t const* hq;        //!< E4M3 [P, K] (sorted pairs, contiguous rows)
     uint8_t const* hs;        //!< UE8M0 [P, K/32]
     int32_t const* tiles;     //!< [3 * nTiles] at BM 64
-    uint8_t const* s2;        //!< w2 scales
+    uint8_t const* s2;        //!< w2 scales, swizzled
     float* out;               //!< FP32 [P, outStride]: block nb0 + j's columns at j * 128
     int32_t n;                //!< N (full hidden width of w2)
     int32_t k;                //!< K (inter)
-    int32_t expertRows;       //!< rows per expert in the w2 / s2 storage
+    int32_t expertRows;       //!< rows per expert in the w2 / s2 storage (a multiple of 128)
     int32_t nb0;              //!< first N-block of the chunk
     int32_t nbc;              //!< N-blocks in the chunk
     int32_t outStride;        //!< row stride of out (elements)

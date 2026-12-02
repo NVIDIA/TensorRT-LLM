@@ -3,7 +3,11 @@
 """The czie routed-MoE prefill port (ops/moe/prefill_mx.py, prefill_native.py, csrc/czieMoeMxPrefill*) against a
 plain-torch reference, mirroring czie's tests/deepseek_v41/check_ops.py MoE checks:
 
-* the raw-scale helper inverts TRT-LLM's 128x4 scale swizzle (CPU) and matches ``block_scale_interleave`` (GPU);
+* the kernels' scale addressing (helpers.sf_off / sf_blk + sf_kstep, czieMoeMxPrefill.cu sf128x4Word) inverts
+  TRT-LLM's 128x4 swizzle exactly (CPU: ``block_scale_interleave`` when built, plus a transliteration of
+  ``get_sf_out_offset_128x4``), and the layer's operands are views of TRT-LLM's storage (no scale copy);
+* swizzled scales (served: TRT-LLM's blocks in place) give bitwise the output of raw [E, N, K/32] scales (czie's
+  layout, built only here) in every bucket, Triton and native;
 * ``quant_act`` codes x 2^(e - 127) are bitwise the reference qdq_fp8; the GEMMs' E2M1 -> E4M3 widening is exact;
 * every bucket (small / mid / large / xlarge) is within REL_L2_MAX of the reference (summation order only);
 * the native kernels are bitwise the Triton tiles (czie's "on == off" checks), runs are repeat-bitwise, the chunked
@@ -34,10 +38,10 @@ _needs_sm120 = pytest.mark.skipif(
 _needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
-def _wrs():
+def _wts():
     import importlib
 
-    return importlib.import_module(f"{_T}.ops.moe.weights_raw_scales")
+    return importlib.import_module(f"{_T}.ops.moe.weights")
 
 
 def _mx():
@@ -53,26 +57,90 @@ def _native_available() -> bool:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# raw scales (CPU)
+# swizzled scales (CPU)
 # ---------------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("rows, cols", [(256, 40), (2304, 160), (200, 38)])
-def test_unswizzle_inverts_the_128x4_swizzle(rows, cols):
-    wrs = _wrs()
+def _trtllm_swizzle(raw):
+    """TRT-LLM's swizzle of raw uint8 [B, rows, cols] -> flat bytes: the op itself on CPU when it is built, else a
+    variable-for-variable transliteration of cpp/tensorrt_llm/kernels/quantization.cuh get_sf_out_offset_128x4 (the
+    index BlockScaleInterleave's CPU loop (thop/fp8Op.h computeSFIndex) and CUDA kernel write each byte to)."""
+    if hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "block_scale_interleave"):
+        from tensorrt_llm.quantization.utils.fp4_utils import float4_sf_dtype
+
+        return torch.ops.trtllm.block_scale_interleave(raw.view(float4_sf_dtype)).view(torch.uint8).reshape(-1)
+    num_b, rows, cols = raw.shape
+    b_idx = torch.arange(num_b).view(-1, 1, 1)
+    m_idx = torch.arange(rows).view(1, -1, 1)
+    k_idx = torch.arange(cols).view(1, 1, -1)
+    inner_k_idx = k_idx % 4
+    inner_k_stride = 1
+    inner_m_idx = (m_idx % (32 * 4)) // 32
+    inner_m_stride = 4 * inner_k_stride
+    outer_m_idx = m_idx % 32
+    outer_m_stride = 4 * inner_m_stride
+    k_tile_idx = k_idx // 4
+    k_tile_stride = 32 * outer_m_stride
+    num_k_tiles = (cols + 4 - 1) // 4
+    m_tile_idx = m_idx // (32 * 4)
+    m_tile_stride = num_k_tiles * k_tile_stride
+    num_m_tiles = (rows + 128 - 1) // 128
+    b_tile_stride = num_m_tiles * m_tile_stride
+    sf_offset = (b_idx * b_tile_stride + m_tile_idx * m_tile_stride + k_tile_idx * k_tile_stride
+                 + outer_m_idx * outer_m_stride + inner_m_idx * inner_m_stride + inner_k_idx * inner_k_stride)
+    out = torch.zeros(num_b * b_tile_stride, dtype=torch.uint8)
+    out[sf_offset.reshape(-1)] = raw.reshape(-1)
+    return out
+
+
+def _sf_kstep(k0):
+    """helpers.sf_kstep(k0, SWZ=True) in torch."""
+    return (k0 // 128) * 512 + (k0 // 32) % 4
+
+
+def _sf128x4_word(n, ks):
+    """czieMoeMxPrefill.cu sf128x4Word in Python."""
+    return (n >> 7) * (ks << 7) + ((n & 31) << 4) + (((n >> 5) & 3) << 2)
+
+
+@pytest.mark.parametrize("rows, cols", [(256, 40), (2304, 160), (5120, 36), (200, 38)])
+def test_swizzle_addressing_inverts_trtllm_swizzle(rows, cols):
+    """On random bytes: every address form the kernels use reads back each raw scale from TRT-LLM's bytes."""
+    w = _wts()
     g = torch.Generator().manual_seed(rows + cols)
-    raw = torch.randint(0, 256, (3, rows, cols), generator=g, dtype=torch.uint8)
-    sw = wrs.swizzle_128x4(raw)
-    r = torch.arange(rows).view(-1, 1).expand(rows, cols)
-    c = torch.arange(cols).view(1, -1).expand(rows, cols)
-    off = wrs.swizzled_offset(r, c, cols)
-    for b in range(3):
-        assert torch.equal(sw[b][off], raw[b])
-    assert torch.equal(wrs.unswizzle_128x4(sw, 3, rows, cols), raw)
+    raw = torch.randint(0, 256, (2, rows, cols), generator=g, dtype=torch.uint8)
+    flat = _trtllm_swizzle(raw)
+    rows_p, cols_p = w.round_up(rows, 128), w.round_up(cols, 4)
+    blk = rows_p * cols_p
+    assert torch.equal(w.swizzle_128x4(raw).reshape(-1), flat)  # the pure-torch swizzle the tests build
+    assert torch.equal(w.unswizzle_128x4(flat, 2, rows, cols), raw)
+    r = torch.arange(rows).view(-1, 1)
+    c = torch.arange(cols).view(1, -1)
+    off = w.swizzled_offset(r, c, cols)  # helpers.sf_off / sf_blk (SWZ) in torch
+    for e in range(2):
+        assert torch.equal(flat[e * blk + off], raw[e])
+    # the Triton kernels' hoisted form: offsets of a tile at k = 0 + sf_kstep(k0), every BK they can take
+    for bk in (64, 128, 256):
+        kq = torch.arange(bk // 32).view(1, -1)
+        for k0 in range(0, cols * 32 - bk + 1, bk):
+            got = flat[blk + w.swizzled_offset(r, kq, cols) + _sf_kstep(k0)]
+            assert torch.equal(got, raw[1][:, k0 // 32:k0 // 32 + bk // 32]), (bk, k0)
+    # the native kernels' 4-byte words (K/32 % 4 == 0 there): word of row n, K step kt = blocks 4 kt .. 4 kt + 3
+    if cols % 4 == 0 and rows % 128 == 0:
+        n = torch.arange(rows)
+        for kt in range(cols // 4):
+            base = blk + _sf128x4_word(n, cols) + kt * 512
+            for i in range(4):
+                assert torch.equal(flat[base + i], raw[1][:, 4 * kt + i])
+        # a row-tile-aligned row slice (w1 = rows [I, 2I) of the fused w3_w1 block) is the swizzle of those rows
+        if rows % 256 == 0:
+            half = rows // 2
+            s = w.scale_rows(flat.view(2, blk), half, rows, cols)
+            assert torch.equal(w.unswizzle_128x4(s.contiguous(), 2, half, cols), raw[:, half:])
 
 
 def _fake_moe_module(e=2, inter=128, hidden=256, slot_start=2, device="cpu"):
-    wrs = _wrs()
+    w = _wts()
     g = torch.Generator(device=device).manual_seed(7)
     w13 = torch.randint(0, 256, (e, 2 * inter, hidden // 2), generator=g, dtype=torch.uint8, device=device)
     w2 = torch.randint(0, 256, (e, hidden, inter // 2), generator=g, dtype=torch.uint8, device=device)
@@ -82,25 +150,38 @@ def _fake_moe_module(e=2, inter=128, hidden=256, slot_start=2, device="cpu"):
         expert_size_per_partition=e, intermediate_size_per_partition=inter, hidden_size=hidden,
         slot_start=slot_start,
         w3_w1_weight=w13.view(torch.int64), w2_weight=w2.view(torch.int64),
-        w3_w1_weight_scale=wrs.swizzle_128x4(s13).view(torch.int32).reshape(e, 2 * inter, hidden // 128),
-        w2_weight_scale=wrs.swizzle_128x4(s2).view(torch.int32).reshape(e, hidden, inter // 128))
+        w3_w1_weight_scale=w.swizzle_128x4(s13).view(torch.int32).reshape(e, 2 * inter, hidden // 128),
+        w2_weight_scale=w.swizzle_128x4(s2).view(torch.int32).reshape(e, hidden, inter // 128))
     return mod, w13, w2, s13, s2
 
 
-def test_moe_fp4_weights_views_and_raw_scales():
-    wrs = _wrs()
+def test_expert_operands_are_views_of_trtllm_storage():
+    """Prefill (MoeFp4Weights) and decode (RoutedExpertWeights) operands alias the module's weights and swizzled
+    scales: no scale copy, and the views hold exactly the raw scales' bytes."""
+    w = _wts()
     mod, w13, w2, s13, s2 = _fake_moe_module()
-    w = wrs.moe_fp4_weights(mod)
-    inter = mod.intermediate_size_per_partition
+    inter, hidden, e = mod.intermediate_size_per_partition, mod.hidden_size, mod.expert_size_per_partition
+    ks13, ks2 = hidden // 32, inter // 32
+    pw = w.moe_fp4_weights(mod)
     # weights are views of the module's storage: w3 rows first, then w1 (gate)
-    assert w.w1.data_ptr() == mod.w3_w1_weight.data_ptr() + inter * w13.shape[2]
-    assert w.w3.data_ptr() == mod.w3_w1_weight.data_ptr() and w.w2.data_ptr() == mod.w2_weight.data_ptr()
-    assert torch.equal(w.w1, w13[:, inter:]) and torch.equal(w.w3, w13[:, :inter]) and torch.equal(w.w2, w2)
-    assert torch.equal(w.s1, s13[:, inter:]) and torch.equal(w.s3, s13[:, :inter]) and torch.equal(w.s2, s2)
-    assert w.e0 == 2 and w.n_local == 2 and w.extra_bytes == s13.numel() + s2.numel()
-    assert wrs.moe_fp4_weights(mod) is w  # cached
-    wrs.invalidate(mod)
-    assert wrs.moe_fp4_weights(mod, create=False) is None
+    assert pw.w1.data_ptr() == mod.w3_w1_weight.data_ptr() + inter * w13.shape[2]
+    assert pw.w3.data_ptr() == mod.w3_w1_weight.data_ptr() and pw.w2.data_ptr() == mod.w2_weight.data_ptr()
+    assert torch.equal(pw.w1, w13[:, inter:]) and torch.equal(pw.w3, w13[:, :inter]) and torch.equal(pw.w2, w2)
+    # scales: views of the swizzled parameters, w1 rows a row-tile slice of the fused block
+    sp13, sp2 = mod.w3_w1_weight_scale.data_ptr(), mod.w2_weight_scale.data_ptr()
+    assert pw.s3.data_ptr() == sp13 and pw.s1.data_ptr() == sp13 + inter * ks13 and pw.s2.data_ptr() == sp2
+    assert pw.s1.stride(0) == 2 * inter * ks13 and pw.s1.shape == (e, inter * ks13)
+    assert torch.equal(w.unswizzle_128x4(pw.s1.contiguous(), e, inter, ks13), s13[:, inter:])
+    assert torch.equal(w.unswizzle_128x4(pw.s3.contiguous(), e, inter, ks13), s13[:, :inter])
+    assert torch.equal(w.unswizzle_128x4(pw.s2, e, hidden, ks2), s2)
+    assert pw.e0 == 2 and pw.n_local == 2
+    assert w.moe_fp4_weights(mod) is pw  # cached
+    w.invalidate(mod)
+    assert w.moe_fp4_weights(mod, create=False) is None
+    rw = w.RoutedExpertWeights.from_module(mod, swiglu_limit=10.0)
+    assert rw.sf_swizzled and rw.s13.data_ptr() == sp13 and rw.s2.data_ptr() == sp2
+    assert rw.w13.data_ptr() == mod.w3_w1_weight.data_ptr() and rw.w2.data_ptr() == mod.w2_weight.data_ptr()
+    assert rw.s13.shape == (e, 2 * inter * ks13) and rw.s13.is_contiguous()  # L2 prefetch: [n_local, ...]
 
 
 @_needs_cuda
@@ -109,12 +190,14 @@ def test_swizzle_matches_block_scale_interleave():
         pytest.skip("torch.ops.trtllm.block_scale_interleave not built")
     from tensorrt_llm.quantization.utils.fp4_utils import float4_sf_dtype
 
-    wrs = _wrs()
+    w = _wts()
     g = torch.Generator(device="cuda").manual_seed(3)
     raw = torch.randint(100, 140, (4, 2304, 160), generator=g, dtype=torch.uint8, device="cuda")
+    # the loader's (CUDA) interleave == the CPU one the addressing test checks == the tests' pure-torch swizzle
     ref = torch.ops.trtllm.block_scale_interleave(raw.view(float4_sf_dtype)).view(torch.uint8).reshape(-1)
-    assert torch.equal(wrs.swizzle_128x4(raw).reshape(-1), ref)
-    assert torch.equal(wrs.unswizzle_128x4(ref, 4, 2304, 160), raw)
+    assert torch.equal(ref.cpu(), _trtllm_swizzle(raw.cpu()))
+    assert torch.equal(w.swizzle_128x4(raw).reshape(-1), ref)
+    assert torch.equal(w.unswizzle_128x4(ref, 4, 2304, 160), raw)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -140,7 +223,9 @@ def test_e2m1_widening_is_exact():
     n, k = 256, 512
     codes = torch.arange(n * k // 2, device="cuda", dtype=torch.int64) % 256
     w = codes.to(torch.uint8).view(n, k // 2)  # every byte (both nibbles) many times
-    s = (torch.arange(n * k // 32, device="cuda") % 249).to(torch.uint8).view(n, k // 32)  # scale bytes 0..248
+    # scale bytes 2..248: every product stays a normal FP32 (Triton's exp2 flushes the 2^-127 subnormal;
+    # a checkpoint's UE8M0 scales never get near it)
+    s = (2 + torch.arange(n * k // 32, device="cuda") % 247).to(torch.uint8).view(n, k // 32)
     assert torch.equal(mx.decode_mx_test(w, s), mx.dequant_fp4(w, s))
 
 
@@ -149,14 +234,21 @@ def test_e2m1_widening_is_exact():
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _layer(seed=0):
+def _layer(seed=0, swizzled=True):
+    """One layer as the model passes it: TRT-LLM's fused stack, w3 (up) rows [0, I), w1 (gate) rows [I, 2I) ->
+    row-slice views (expert stride 2I), scales in TRT-LLM's 128x4 swizzle (weights.MoeFp4Weights' views).
+    swizzled=False: the same bytes with raw [E, N, K/32] scales (czie's layout; references and the bitwise check)."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     w13 = torch.randint(0, 256, (_E, 2 * _I, _D // 2), generator=g, device="cuda", dtype=torch.uint8)
     s13 = torch.randint(118, 124, (_E, 2 * _I, _D // 32), generator=g, device="cuda", dtype=torch.uint8)
     w2 = torch.randint(0, 256, (_E, _D, _I // 2), generator=g, device="cuda", dtype=torch.uint8)
     s2 = torch.randint(118, 124, (_E, _D, _I // 32), generator=g, device="cuda", dtype=torch.uint8)
-    # TRT-LLM's fused stack: w3 (up) rows [0, I), w1 (gate) rows [I, 2I) -> row-slice views (expert stride 2I)
-    return dict(w1=w13[:, _I:], s1=s13[:, _I:], w3=w13[:, :_I], s3=s13[:, :_I], w2=w2, s2=s2)
+    if not swizzled:
+        return dict(w1=w13[:, _I:], s1=s13[:, _I:], w3=w13[:, :_I], s3=s13[:, :_I], w2=w2, s2=s2)
+    w = _wts()
+    z13 = w.swizzle_128x4(s13)
+    return dict(w1=w13[:, _I:], s1=w.scale_rows(z13, _I, 2 * _I, _D // 32), w3=w13[:, :_I],
+                s3=w.scale_rows(z13, 0, _I, _D // 32), w2=w2, s2=w.swizzle_128x4(s2))
 
 
 def _inputs(t, seed=1):
@@ -184,13 +276,14 @@ def test_prefill_moe_matches_reference(bucket):
     mx = _mx()
     t = _BUCKET_T[bucket]
     assert mx.mx_bucket_name(t * _TOPK / _NR) == ("large" if bucket == "xlarge" else bucket)
-    lw = _layer()
+    lw, lr = _layer(), _layer(swizzled=False)
     x, wts, idx = _inputs(t)
-    ref = mx.moe_prefill_reference(x, wts, idx, _E0, lw["w1"], lw["s1"], lw["w3"], lw["s3"], lw["w2"], lw["s2"],
+    ref = mx.moe_prefill_reference(x, wts, idx, _E0, lr["w1"], lr["s1"], lr["w3"], lr["s3"], lr["w2"], lr["s2"],
                                    _LIMIT, partial_fp32=True)
     y = _run(x, wts, idx, lw, native=_native_available())
     assert y.dtype == torch.bfloat16 and y.shape == (t, _D)
-    assert _rel_l2(y, ref) <= REL_L2_MAX
+    # y is BF16: compare with the BF16-rounded FP32 reference (the output rounding alone is ~1e-3 rel-L2).
+    assert _rel_l2(y, ref.to(torch.bfloat16)) <= REL_L2_MAX
     assert torch.equal(y, _run(x, wts, idx, lw, native=_native_available()))  # repeat-bitwise
     # tokens with no local expert are exactly 0
     none_local = ((idx >= _E0) & (idx < _E0 + _E)).sum(dim=1) == 0
@@ -206,6 +299,19 @@ def test_fused_w3_w1_views_are_bitwise_contiguous_stacks(bucket):
     x, wts, idx = _inputs(t)
     native = _native_available()
     assert torch.equal(_run(x, wts, idx, lw, native=native), _run(x, wts, idx, cont, native=native))
+
+
+@_needs_sm120
+@pytest.mark.parametrize("bucket", ["small", "mid", "large", "xlarge"])
+def test_swizzled_scales_are_bitwise_raw(bucket):
+    """The served swizzled-in-place scales (Triton, and native where it serves) == czie's raw [E, N, K/32] scales
+    (a copy built only here, Triton) == swizzled on Triton only: every scale byte reaching an MMA is the same."""
+    t = _BUCKET_T[bucket]
+    x, wts, idx = _inputs(t)
+    y_raw = _run(x, wts, idx, _layer(swizzled=False), native=False)
+    lw = _layer()
+    assert torch.equal(_run(x, wts, idx, lw, native=_native_available()), y_raw)
+    assert torch.equal(_run(x, wts, idx, lw, native=False), y_raw)
 
 
 @_needs_sm120

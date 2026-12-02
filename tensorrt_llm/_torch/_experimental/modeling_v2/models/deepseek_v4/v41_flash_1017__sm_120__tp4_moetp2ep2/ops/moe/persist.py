@@ -28,7 +28,8 @@ The kernel (G = SMs x resident programs per SM, each pulling tickets from an ato
     (= increasing local expert id), FP32; no atomics.
 
 Weights are read in TensorRT-LLM's storage (weights.RoutedExpertWeights): w1 / w3 are row ranges of
-w3_w1_weight, scales raw or 128x4-swizzled (same products either way).
+w3_w1_weight, and the UE8M0 scales are TensorRT-LLM's 128x4-swizzled bytes, read in place (SWZ; the raw
+[E, rows, K/32] layout stays for the tests' bitwise raw == swizzled check: same products either way).
 
 Numerics (engine class "reordered" vs the reference moe_experts; the engine checks fp4_decode_persist bitwise
 equal to fp4_decode, and within rel_l2 1e-3 of the reference): every product is the reference's exact product
@@ -50,7 +51,7 @@ import triton.language as tl
 
 from ..common import counters as _cnt
 from . import pdl as _pdl
-from .helpers import _e2m1x2_to_e4m3, _swiglu_q_tile, sf_off
+from .helpers import _e2m1x2_to_e4m3, _swiglu_q_tile, sf_kstep, sf_off
 from .route import (DECODE_MAX_PAIRS, N_ROUTED, RouteDecode, decode_plan, route_decode_q, route_shapes,
                     tile_fallback)
 from .weights import RoutedExpertWeights
@@ -78,12 +79,10 @@ def _widen(b, s, BN: tl.constexpr, BK: tl.constexpr):
 
 
 @triton.jit
-def _scales(s_ptr, s_base, e, srow, kq, k0, EROWS, NCOLS, SWZ: tl.constexpr):
-    """[BN, BK/32] scale bytes of rows srow at K offset k0 (raw: s_base + k0/32, the engine's addressing)."""
-    if SWZ:
-        return tl.load(s_ptr + sf_off(e, srow[:, None], k0 // 32 + kq[None, :], EROWS, NCOLS, True))
-    else:
-        return tl.load(s_ptr + s_base + k0 // 32)
+def _scales(s_ptr, s_base, k0, SWZ: tl.constexpr):
+    """[BN, BK/32] scale bytes of a weight tile at K offset k0: s_base = sf_off(e, rows, kq) at k = 0, plus
+    sf_kstep(k0) (raw: + k0/32, the engine's addressing; swizzled: TensorRT-LLM's 128x4 blocks read in place)."""
+    return tl.load(s_ptr + s_base + sf_kstep(k0, SWZ))
 
 
 @triton.jit
@@ -111,7 +110,8 @@ def _persist_kernel(a_ptr, as_ptr, rows_ptr, t13_ptr, w_ptr, v_ptr, s13_ptr, h_p
                     TMA: tl.constexpr = False):
     # w_ptr / v_ptr: w1 (gate) / w3 (up) storage, rows W_R0 / V_R0 + n of each expert's W13R stored rows (both
     # may be the same w3_w1 tensor); TMA: tensor descriptors over [E * W13R, K13/2] (same bytes, same tiles,
-    # bitwise the pointer path). s13_ptr: their scales (rows as the weight rows), sf_off addressing.
+    # bitwise the pointer path). s13_ptr: their scales (rows as the weight rows), sf_off + sf_kstep addressing (SWZ:
+    # TensorRT-LLM's 128x4-swizzled bytes in place, the served layout; raw [E, rows, K/32]: tests).
     # PDL: USE_PDL = edge E_PERSIST, the wait is the FIRST statement of every program, above the tile-table
     # read, the ticket atomic, every hready / cell-counter access and every load (R1, R2).
     if USE_PDL:
@@ -161,8 +161,8 @@ def _persist_kernel(a_ptr, as_ptr, rows_ptr, t13_ptr, w_ptr, v_ptr, s13_ptr, h_p
             else:
                 w_off = (e * W13R + wsr[:, None]) * KH + kh[None, :]
                 v_off = (e * W13R + vsr[:, None]) * KH + kh[None, :]
-            ws_base = sf_off(e, wsr[:, None], kq[None, :], W13R, KS13, False)
-            vs_base = sf_off(e, vsr[:, None], kq[None, :], W13R, KS13, False)
+            ws_base = sf_off(e, wsr[:, None], kq[None, :], W13R, KS13, SWZ)
+            vs_base = sf_off(e, vsr[:, None], kq[None, :], W13R, KS13, SWZ)
             acc = tl.zeros([BM, BN13], dtype=tl.float32)
             acc2 = tl.zeros([BM, BN13], dtype=tl.float32)
             if SPLIT > 1:
@@ -174,14 +174,14 @@ def _persist_kernel(a_ptr, as_ptr, rows_ptr, t13_ptr, w_ptr, v_ptr, s13_ptr, h_p
             for k0 in tl.range(k_lo, k_hi, BK13, num_stages=ST13):
                 a = tl.load(a_ptrs + k0)
                 sa = tl.load(as_ptrs + k0 // 32)
-                sw = _scales(s13_ptr, ws_base, e, wsr, kq, k0, W13R, KS13, SWZ)
+                sw = _scales(s13_ptr, ws_base, k0, SWZ)
                 if TMA:
                     wb = w_ptr.load([wrow, k0 // 2])
                 else:
                     wb = tl.load(w_ptr + w_off + k0 // 2)
                 w8, sw8 = _widen(wb, sw, BN13, BK13)
                 acc = tl.dot_scaled(a, sa, "e4m3", tl.trans(w8), sw8, "e4m3", acc=acc)
-                sv = _scales(s13_ptr, vs_base, e, vsr, kq, k0, W13R, KS13, SWZ)
+                sv = _scales(s13_ptr, vs_base, k0, SWZ)
                 if TMA:
                     vb = v_ptr.load([vrow, k0 // 2])
                 else:
@@ -231,7 +231,7 @@ def _persist_kernel(a_ptr, as_ptr, rows_ptr, t13_ptr, w_ptr, v_ptr, s13_ptr, h_p
                 w2row = (e2 * N2 + nb2 * BN2).to(tl.int32)
             else:
                 w2_off = (e2 * N2 + n2[:, None]) * KH2 + kh2[None, :]
-            s2_base = sf_off(e2, n2[:, None], kq2[None, :], N2, KS2, False)
+            s2_base = sf_off(e2, n2[:, None], kq2[None, :], N2, KS2, SWZ)
             ready = tl.atomic_add(hr_ptr + tile2, 0, sem="acquire", scope="gpu")
             while ready < NB13:
                 ready = tl.atomic_add(hr_ptr + tile2, 0, sem="acquire", scope="gpu")
@@ -243,7 +243,7 @@ def _persist_kernel(a_ptr, as_ptr, rows_ptr, t13_ptr, w_ptr, v_ptr, s13_ptr, h_p
                 # line with another tile's rows: no stale L1 line can be read
                 a2v = tl.load(a2_ptrs + kz)
                 sa2v = tl.load(as2_ptrs + kz // 32)
-                s2v = _scales(s2_ptr, s2_base, e2, n2, kq2, kz, N2, KS2, SWZ)
+                s2v = _scales(s2_ptr, s2_base, kz, SWZ)
                 if TMA:
                     wb2 = w2_ptr.load([w2row, kz // 2])
                 else:

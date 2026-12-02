@@ -13,7 +13,7 @@ native kernels `moe_fp4_native_ws.cu` and `moe_fp4_native_w2.cu`, the device rou
 
 | File | What |
 |---|---|
-| `ops/moe/weights_raw_scales.py` | Shared with the decode port: weight views + ONE raw (unswizzled) UE8M0 scale copy per layer |
+| `ops/moe/weights.py` | Shared with the decode port: `MoeFp4Weights`, views of the layer's weights and TRT-LLM's 128x4-swizzled UE8M0 scales (no copy) |
 | `ops/moe/prefill_mx.py` | Triton: `quant_act`, `route_device` (2-launch counting sort, czie landing 410), grouped block-scaled GEMMs (plain / TMA / chunked), pair reduces, buckets, `moe_prefill_mx` (= czie `_mx_device`), plain-torch reference |
 | `ops/moe/prefill_native.py` | Python wrappers of the native ops (`w13_native_ws`, `w2_chunk`, `prepare_maps`, `available`) |
 | `ops/moe/prefill.py` | Entry points and gates (`routed_moe_prefill`, `routed_moe_prefill_routed`, `prepare_routed_moe_prefill`, `warmup_routed_moe_prefill`) |
@@ -67,34 +67,43 @@ TRT-LLM's FP4 weight bytes are czie's bytes (E2M1, low nibble = even k), so the 
 Every kernel takes the expert stride of its operands (the one change to czie's kernels; a contiguous stack gives
 czie's addresses).
 
-The scales are in TRT-LLM's 128x4 swizzle; czie's kernels read raw `[E, N, K/32]`. `weights_raw_scales.moe_fp4_weights(backend)`
-builds ONE raw copy per layer, shared with the decode port:
+The scales are TRT-LLM's own, read in place (czie's kernels read a raw `[E, N, K/32]` copy; the first port kept one,
+101.25 MiB per layer and rank, and it is gone). Layout (`weights.py` module note; `block_scale_interleave` per expert,
+`cpp/tensorrt_llm/kernels/quantization.cuh` `get_sf_out_offset_128x4`): one `rows_p x cols_p` block per expert, byte
+(n, c) at `(n // 128) * (cols_p * 128) + (c // 4) * 512 + (n % 32) * 16 + ((n % 128) // 32) * 4 + c % 4`.
+`weights.moe_fp4_weights(backend)` (cached views, no device memory):
 
-- `s13` uint8 `[192, 2304, 160]` = 67.5 MiB, `s2` uint8 `[192, 5120, 36]` = 33.75 MiB: **101.25 MiB per MoE layer per rank**
-  (the swizzled originals stay for CUTLASS and the FlashInfer decode chain).
-- It must be built after the scales are loaded and swizzled, before the KV cache is sized and before any graph capture.
-  Hook it into `DeepseekV4MoE` in `_v4.py` (the loader walks every module's `post_load_weights` after
-  `transform_weights` / `cache_derived_state`):
+- `s13` = `w3_w1_weight_scale` as uint8 `[192, 2304 * 160]`, `s3` / `s1` its row-tile slices `[:, :I * 160]` /
+  `[:, I * 160:]` (a row slice starting on a 128-row tile is itself the 128x4 block of those rows; I = 1152 = 9 x
+  128), `s2` = `w2_weight_scale` as uint8 `[192, 5120 * 36]`. Expert stride 2I * 160 / 5120 * 36 bytes.
+- Triton (`prefill_mx`): each tile's scale offsets at k = 0 are `e * SES + helpers.sf_blk(n, kq)`, advanced per K step
+  by `helpers.sf_kstep(k0)` (`(k0 // 128) * 512 + (k0 // 32) % 4`, exact for every BK the buckets use: 64 / 128 / 256).
+  The kernels still accept raw `[E, N, K/32]` scales (3-D operand; `scales_swizzled`) for the tests' bitwise check.
+- Native (`csrc/czieMoeMxPrefill.cu`): the producer warp loads one 4-byte word per weight row and BK = 128 step by
+  `cp.async`; in the swizzle that word is the 4-byte group at `sf128x4Word(n) + kt * 512` of the expert's block
+  (`sf128x4Word(n) = (n // 128) * (KS * 128) + (n % 32) * 16 + ((n % 128) // 32) * 4`), holding k32 blocks
+  4 kt .. 4 kt + 3 in order, i.e. the word czie read at `n * KS + 4 kt`. The smem slot, the consumers and the MMA
+  byte-ids are unchanged. The binding requires the swizzled operand (`[E, N * K/32]`, expert stride `ES * K/32`,
+  `ES % 128 == N % 128 == 0`, `K/32 % 4 == 0`, view on a row tile); raw scales stay on Triton
+  (`prefill_native.w13_supported` / `w2_supported`).
+- Bitwise: same scale bytes into the same MMAs (`test_swizzled_scales_are_bitwise_raw`, all buckets, Triton and
+  native; `test_swizzle_addressing_inverts_trtllm_swizzle`, CPU).
+- Build them after the scales are loaded and swizzled; the TMA descriptors before any graph capture. `_v4.py`
+  `DeepseekV4MoE.prepare_czie_prefill` (called from the model's `post_load_weights` via `_prepare_czie_ports`):
 
 ```python
-    def post_load_weights(self):
-        # czie routed-MoE paths: raw scale copy (101.25 MiB) + native TMA descriptors, rebuilt on every (re)load
-        weights_raw_scales.invalidate(getattr(self.experts, "backend", self.experts))
-        prepare_routed_moe_prefill(self.experts)
+    def prepare_czie_prefill(self, warm: bool = False) -> bool:
+        czie_moe_weights.invalidate(getattr(self.experts, "backend", self.experts))
+        ready = prepare_routed_moe_prefill(self.experts) is not None   # views + native TMA descriptors
+        ...
 ```
 
-  If the decode port's own preparation already calls `moe_fp4_weights` for the layer, keep a single `invalidate` and
-  call both preparations after it (they share the cached copy).
-- Without the hook, the first eager call of a layer still builds its copy and descriptors (lazily, never during
-  capture), but that memory then lands after the KV cache was sized. The GMS-materialized load path
-  (`model_loader.py`, `_walk_cache_state` without `_walk_full_post_load`) does not call `post_load_weights`, so
-  there the lazy build is what runs.
-- After an in-place weight update (online EPLB, weight reload) call `weights_raw_scales.invalidate(backend)` and
-  prepare again; the cache key is the tensors' addresses, not their contents. The TMA descriptor cache is keyed by
-  weight address and shape and stays valid.
-- Zero-copy alternative (not implemented): the native kernels load one u32 scale word per weight row per BK = 128
-  step, which in the 128x4 swizzle is the 4-byte group at `(n // 128) * (KS * 128) + kt * 512 + (n % 32) * 16 + ((n % 128) // 32) * 4`,
-  so they could read the swizzled scales directly; the Triton tiles would need the same addressing.
+- Without the hook, the first eager call of a layer still builds its views and descriptors (lazily, descriptors
+  never during capture). The GMS-materialized load path (`model_loader.py`, `_walk_cache_state` without
+  `_walk_full_post_load`) does not call `post_load_weights`, so there the lazy build is what runs.
+- After an in-place weight update (online EPLB, weight reload) call `weights.invalidate(backend)` and prepare again;
+  the cache key is the tensors' addresses. The TMA descriptor cache is keyed by weight address and shape and stays
+  valid.
 
 ## Hook in TRT-LLM's MoE dispatch
 
@@ -146,7 +155,7 @@ Replacement:
 with, next to `_v4.py`'s other target imports (`from .native import native_ops`):
 
 ```python
-from .ops.moe import weights_raw_scales
+from .ops.moe import weights as czie_moe_weights
 from .ops.moe.prefill import prepare_routed_moe_prefill, routed_moe_prefill, warmup_routed_moe_prefill
 ```
 
@@ -223,8 +232,9 @@ Same classes as czie (*exact* / *reordered* / *precision*, `PORTING_CZIE.md`):
 - Within the port, bitwise: native w13 == Triton w13 (czie ideas 420 / 714 / 725), native w2 chunks == Triton chunks
   (623 / 736), chunked w2 + reduce == one launch + one reduce (413 / 672), xlarge BN128 == large BN256, fused-stack
   views == contiguous stacks, counting-sort routing == sort routing (685). All are deterministic (no atomics) and repeat-bitwise.
-- Unit tests: `REL_L2_MAX = 1e-3` against a plain-torch reference with FP64 GEMMs, the bitwise identities above, raw
-  scales vs `block_scale_interleave`, `quant_act` bitwise `qdq_fp8`, and exact E2M1 -> E4M3 widening.
+- Unit tests: `REL_L2_MAX = 1e-3` against a plain-torch reference with FP64 GEMMs, the bitwise identities above,
+  swizzled scales == raw scales (every bucket), the scale addressing vs `block_scale_interleave` (CPU), `quant_act`
+  bitwise `qdq_fp8`, and exact E2M1 -> E4M3 widening.
 
 ## Not ported
 
@@ -243,12 +253,14 @@ Same classes as czie (*exact* / *reordered* / *precision*, `PORTING_CZIE.md`):
 
 ## Risks
 
-- Never compiled or run. The CUDA was transcribed from czie with only the expert-stride change, but includes,
-  `120f` acceptance of the block-scale `mma` / `ldmatrix b4x16_p64`, and the `TLLM_*` macros still need a build.
+- Never compiled or run. The CUDA was transcribed from czie with only the expert-stride and swizzled-scale-address
+  changes, but includes, `120f` acceptance of the block-scale `mma` / `ldmatrix b4x16_p64`, and the `TLLM_*` macros
+  still need a build.
 - TMA over row-slice views: each descriptor spans `(E - 1) * 2I + I` rows from the view's first byte, and a box never
   crosses an expert (N % BN == 0). Verified by `test_fused_w3_w1_views_are_bitwise_contiguous_stacks` once it runs.
-- Memory: +101.25 MiB per MoE layer per rank for the raw scales, unless the swizzle-direct addressing above replaces
-  them.
+- Speed of the swizzled scale reads (unmeasured; czie measured raw rows): a warp's 32 scale words are now 16 B apart
+  (one 512-byte span) instead of K/32 B apart, so fewer sectors per load; the address math is hoisted out of the K
+  loops. Compare prefill MoE times in the first GPU sweep.
 - JIT stalls on unseen Triton specializations (see Warmup).
 - Hidden size: `FALLBACK_TILES` is keyed on (5120, 1152). Another hidden size would take the generic tile fallback,
   which can turn off the 'mid' chunking (still correct, possibly slower).

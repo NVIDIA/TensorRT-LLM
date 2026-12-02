@@ -70,15 +70,21 @@ int64_t expertRows(torch::Tensor const& w, char const* name)
     return w.stride(0) / kh;
 }
 
-//! s: 1-byte [E, N, K/32] raw UE8M0 scales with contiguous rows and the same expert stride (in rows) as the weight.
+//! s: the weight's UE8M0 scales as TRT-LLM stores them, 128x4-swizzled per expert (block_scale_interleave), viewed
+//! as 1-byte [E, N * K/32]: expert stride es * K/32 bytes (es = the weight's rows per expert, a multiple of 128), N a
+//! multiple of 128, K/32 a multiple of 4 (no padding), and the view starting on a 128-row tile of its storage (a
+//! row-slice operand such as w1 = rows [I, 2I) of the fused w3_w1 block needs I % 128 == 0).
 void checkScales(torch::Tensor const& s, torch::Tensor const& w, int64_t es, char const* name)
 {
     int64_t const ks = w.size(2) * 2 / 32;
-    TORCH_CHECK(s.is_cuda() && s.dim() == 3 && s.element_size() == 1 && s.size(0) == w.size(0)
-            && s.size(1) == w.size(1) && s.size(2) == ks,
-        name, " must be 1-byte [E, N, K/32] raw UE8M0 scales matching its weight");
-    TORCH_CHECK(s.stride(2) == 1 && s.stride(1) == ks && s.stride(0) == es * ks, name,
-        " rows must be contiguous with the weight's expert stride");
+    int64_t const tile = 128 * ks;
+    TORCH_CHECK(ks % 4 == 0 && es % 128 == 0 && w.size(1) % 128 == 0, name,
+        ": the swizzled scale path needs K/32 % 4 == 0 and 128-row-aligned experts and rows");
+    TORCH_CHECK(s.is_cuda() && s.dim() == 2 && s.element_size() == 1 && s.size(0) == w.size(0)
+            && s.size(1) == w.size(1) * ks,
+        name, " must be 1-byte [E, N * K/32] 128x4-swizzled UE8M0 scales matching its weight");
+    TORCH_CHECK(s.stride(1) == 1 && s.stride(0) == es * ks && s.storage_offset() % tile == 0, name,
+        " must have the weight's expert stride and start on a 128-row tile");
     TORCH_CHECK(reinterpret_cast<uintptr_t>(s.data_ptr()) % 4 == 0, name, " must be 4-byte aligned");
 }
 
@@ -158,7 +164,8 @@ T const* cptr(torch::Tensor const& t)
 //! rank's sorted pairs with czie's fused epilogue (bf16 g / u, clamped SwiGLU, x route weight, bf16, 1x32 FP8 quant).
 //! @param xq E4M3 [T, K] (1-byte view), @param xs UE8M0 [T, K/32]; @param rows int32 [P], @param tiles int32
 //! [3 * nTiles] (route_device's w13 table at BM 64); @param w1, w3 1-byte [E, N, K/2] packed E2M1 (gate, up; row-slice
-//! views of the fused w3_w1 stack are fine), @param s1, s3 their raw UE8M0 [E, N, K/32] (same expert stride);
+//! views of the fused w3_w1 stack are fine), @param s1, s3 their 128x4-swizzled UE8M0 scales [E, N * K/32] (see
+//! checkScales);
 //! @param wsel float32 [P]; @param limit SwiGLU clamp (none when <= 0).
 void czieMoeMxW13(torch::Tensor const& xq, torch::Tensor const& xs, torch::Tensor const& rows,
     torch::Tensor const& tiles, int64_t nTiles, torch::Tensor const& w1, torch::Tensor const& s1,
@@ -213,7 +220,8 @@ void czieMoeMxW13(torch::Tensor const& xq, torch::Tensor const& xs, torch::Tenso
 
 //! One w2 chunk: out[p, j * 128 + c] (FP32, j < nbc) = sum_k hq[p, k] * W2[e, (nb0 + j) * 128 + c, k] for the rows of
 //! every non-empty tile. @param hq E4M3 [P, K] (1-byte view), @param hs UE8M0 [P, K/32]; @param tiles route_device's w2
-//! table at BM 64; @param w2 1-byte [E, N, K/2], @param s2 raw UE8M0 [E, N, K/32]; @param out float32 [>= P, >= nbc*128].
+//! table at BM 64; @param w2 1-byte [E, N, K/2], @param s2 its 128x4-swizzled UE8M0 scales [E, N * K/32]; @param out
+//! float32 [>= P, >= nbc*128].
 void czieMoeMxW2Chunk(torch::Tensor const& hq, torch::Tensor const& hs, torch::Tensor const& tiles, int64_t nTiles,
     torch::Tensor const& w2, torch::Tensor const& s2, torch::Tensor const& out, int64_t nb0, int64_t nbc)
 {

@@ -7,8 +7,8 @@ Port of the cz-inference-engine (czie) DeepSeek-V4.1 decode MoE at engine main 0
 (`gate 'bf16_f32out'`, the gate-route fold), the routed experts at decode sizes (`moe_experts 'auto'`:
 `pairs` for T * 6 <= 47, `fp4_decode_persist` for 48 .. 2048 pairs) and the shared expert split over the four TP
 ranks (`shared_tp`). Nothing is wired in yet; this note gives the hooks. Prefill-size routed MoE (T * 6 > 2048)
-is the sibling port in `prefill*.py` (INTEGRATION_PREFILL.md); both share `weights_raw_scales.py` and
-`ops/common/counters.py`.
+is the sibling port in `prefill*.py` (INTEGRATION_PREFILL.md); both share `weights.py` (views of TensorRT-LLM's
+expert weights and swizzled scales, no copies) and `ops/common/counters.py`.
 
 | File | From czie (recipes/deepseek_v41/...) | What |
 |---|---|---|
@@ -20,8 +20,8 @@ is the sibling port in `prefill*.py` (INTEGRATION_PREFILL.md); both share `weigh
 | `pdl.py` | `kernels/moe_pdl.py`, `kernels/pdl.py` | PDL edge table of the chain |
 | `shared_tp.py` | `kernels/shared_tp.py` (+ `ops/linear` = the port of `linear_fp8_smallm.py` / `linear_epi.py`) | shared-expert column slice, FP32 partial |
 | `combine.py` | (new) | `bf16(routed + shared)` for the existing BF16 all-reduce |
-| `weights.py` | (new) | `RoutedExpertWeights`, `SharedTPWeights` load-time views |
-| `helpers.py` | `quant_kernels.py`, `ffn.py`, `moe_fp4_mx.py` Triton helpers | + `sf_off` (raw / 128x4-swizzled scale address) |
+| `weights.py` | (new) | `RoutedExpertWeights`, `MoeFp4Weights` (prefill), `SharedTPWeights` load-time views; the 128x4 swizzle helpers |
+| `helpers.py` | `quant_kernels.py`, `ffn.py`, `moe_fp4_mx.py` Triton helpers | + `sf_off` / `sf_blk` / `sf_kstep` (128x4-swizzled or raw scale address) |
 
 Tests: `tests/unittest/_torch/modeling_v2/models/deepseek_v4/v41_flash_1017__sm_120__tp4_moetp2ep2/`
 `test_modeling_v2_dsv41_flash_moe_decode.py` and `test_modeling_v2_dsv41_flash_shared_tp.py` (SM120-skipped).
@@ -129,17 +129,21 @@ the KV sizing). Memory per MoE layer and rank:
 
 | Object | Built by | Memory |
 |---|---|---|
-| routed raw scales `s13` [192, 2304, 160] + `s2` [192, 5120, 36] uint8 | `weights_raw_scales.moe_fp4_weights(backend)` (cached on the backend; shared with the prefill port: one copy) | **101.25 MiB** (0 with `scale_layout="swizzled"`) |
+| routed scales `s13` [192, 2304 * 160] + `s2` [192, 5120 * 36] uint8 | `RoutedExpertWeights.from_module`: views of `w3_w1_weight_scale` / `w2_weight_scale` (TensorRT-LLM's 128x4 swizzle, read in place) | 0 |
 | routed weights | views of `w3_w1_weight` / `w2_weight` | 0 |
 | shared raw 32x32 scales | `ops/linear/weights.raw32_from_block128` | 11.25 + 5.6 KiB |
 | counter pool (per device, all ports) | `ops/common/counters.ensure_pool` | 2 MiB |
 | TMA descriptors | host objects, lazily | 0 device |
 
-`scale_layout="swizzled"` reads TensorRT-LLM's 128x4-swizzled scales in place (address math in `helpers.sf_off`,
-tested bitwise against "raw") and saves the 101.25 MiB per layer, but its access pattern was never measured in
-czie; measure before choosing it. The SM12x FlashInfer decode chain keeps its own re-laid scale copy of the same
-size (`Sm12xW4a8DecodeState.extra_bytes`); if this port replaces that chain for every decode size it serves and the
-chain's captured-prefill use (`fi_prefill_takes`) is also retired, that copy can be dropped.
+The kernels read TensorRT-LLM's 128x4-swizzled scales in place (`helpers.sf_off` builds each tile's offsets once,
+`helpers.sf_kstep` advances them per K step; layout in `weights.py`): every MMA gets the same scale byte as with
+czie's raw `[E, rows, K/32]` copy, which is gone (it cost 101.25 MiB per layer and rank, ~4.3 GiB per rank). The raw
+layout stays accepted (`RoutedExpertWeights.from_raw(swizzle=False)`) for the tests' bitwise raw == swizzled check.
+The swizzled access pattern (a tile's rows 16 B apart within each 32-row group, the next 4 K/32 columns 512 B on)
+was not measured in czie; compare the decode MoE time in the first GPU sweep. The SM12x FlashInfer decode chain
+keeps its own re-laid scale copy of the same size (`Sm12xW4a8DecodeState.extra_bytes`); if this port replaces that
+chain for every decode size it serves and the chain's captured-prefill use (`fi_prefill_takes`) is also retired,
+that copy can be dropped.
 
 Add to `DeepseekV4MoE` (`_v4.py`, next to `_setup_shared_decode_split`, ~line 2120):
 
@@ -189,7 +193,7 @@ Add to `DeepseekV4MoE` (`_v4.py`, next to `_setup_shared_decode_split`, ~line 21
 `_v4.py`.) Then in `DeepseekV41ForCausalLM.post_load_weights` (`modeling.py:2642`), after the existing body:
 
 ```python
-        # czie decode MoE (ops/moe/INTEGRATION.md): raw scale copy + slices + warm-up, before KV sizing / capture.
+        # czie decode MoE (ops/moe/INTEGRATION.md): weight / scale views + slices + warm-up, before KV sizing / capture.
         graph_sizes = (8, 16, 32, 128)      # the served cuda_graph_config.batch_sizes within [8, 128]
         for layer in layers:
             mlp = getattr(layer, "mlp", None)
@@ -199,7 +203,7 @@ Add to `DeepseekV4MoE` (`_v4.py`, next to `_setup_shared_decode_split`, ~line 21
 
 Use the configured `cuda_graph_config.batch_sizes` (PORTING_CZIE.md serves `[1, 2, 4, 8, 16, 32, 128]`) restricted
 to `[8, 128]`: Triton specializes on T, so a size that was not warmed compiles during capture. A later in-place
-weight update must call `weights_raw_scales.invalidate(backend)` and `prepare_czie_decode` again.
+weight update must call `weights.invalidate(backend)` (the prefill views) and `prepare_czie_decode` again.
 
 ## Call-site hook in `_v4.py`
 

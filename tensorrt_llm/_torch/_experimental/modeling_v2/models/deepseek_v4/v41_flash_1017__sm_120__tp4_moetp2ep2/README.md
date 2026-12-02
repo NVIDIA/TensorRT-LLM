@@ -50,8 +50,8 @@ trust_remote_code: true
 
 The ported decode paths serve 9..128 rows (batch 1..8 keeps the c1/c2/c4 kernels) and are warmed at the
 configured graph sizes before capture. `PORTING_CZIE.md` maps what came from czie, where it is wired, its
-numerics class, its memory cost (about 4 GiB per rank for the raw expert-scale copy) and what is still owed
-(nothing of it has run on a GPU yet).
+numerics class, its memory cost (the routed-MoE ports read TensorRT-LLM's own expert weights and swizzled scales
+in place: no copy) and what is still owed (nothing of it has run on a GPU yet).
 
 No environment variables are needed. Importing the target sets the shared-kernel opt-ins it was
 measured with (`__init__.py`, see `NATIVE_OPS.md`); an explicit setting in the environment wins.

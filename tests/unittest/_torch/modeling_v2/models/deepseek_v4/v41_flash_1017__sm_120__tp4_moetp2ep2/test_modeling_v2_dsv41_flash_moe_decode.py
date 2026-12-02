@@ -7,7 +7,8 @@ Mirrors cz-inference-engine 04989526 tests/deepseek_v41/check_ops.py (moe_expert
 fp4_decode_persist, layout=half, dsv41.gate bf16_f32out) and experiments/czeo/persist_check_175.py:
   * every decode path within rel_l2 1e-3 of the reference with FP32 w2 rows (class reordered; the K-partial rows
     of sharded experts are not rounded to BF16, so the reference keeps them FP32 too);
-  * persist: repeat-bitwise, TMA on == off, PDL launch == plain launch, raw == swizzled scales, routing folded
+  * persist: repeat-bitwise, TMA on == off, PDL launch == plain launch, swizzled scales (served: TRT-LLM's 128x4
+    blocks read in place) == raw [E, rows, K/32] scales (built only here) on the pointer and TMA paths, routing folded
     into the router == route_decode_q, deferred reduce == reduce, pad rows == indices -1, add == y + add, counters
     left at zero; pairs: cvt decode / 8 warps == ALU decode / 4 warps;
   * route_decode_q: tile tables, positions, rows, weights and the activation quant bitwise a torch reference;
@@ -104,8 +105,9 @@ def rel_l2(a, b):
 _W = {}
 
 
-def experts(swizzle=False):
-    """Synthetic MXFP4 experts at the target's per-rank shapes (16 of the 192 local experts), engine layout."""
+def experts(swizzle=True):
+    """Synthetic MXFP4 experts at the target's per-rank shapes (16 of the 192 local experts) -> (raw stacks,
+    RoutedExpertWeights). swizzle: scales in TRT-LLM's 128x4 swizzle (served); False: raw (the bitwise check)."""
     if "raw" not in _W:
         g = torch.Generator(device="cuda").manual_seed(0)
 
@@ -119,7 +121,7 @@ def experts(swizzle=False):
         s1, s3 = sc(E_LOCAL, I_LOCAL, H // 32), sc(E_LOCAL, I_LOCAL, H // 32)
         w2, s2 = fp4(E_LOCAL, H, I_LOCAL // 2), sc(E_LOCAL, H, I_LOCAL // 32)
         _W["raw"] = (w1, s1, w3, s3, w2, s2)
-    key = "swz" if swizzle else "obj"
+    key = "swz" if swizzle else "raw_obj"
     if key not in _W:
         _W[key] = _moe().weights.RoutedExpertWeights.from_raw(*_W["raw"], e0=E0, limit=LIMIT, swizzle=swizzle)
     return _W["raw"], _W[key]
@@ -158,13 +160,14 @@ def test_persist_bitwise_variants(t):
     moe = _moe()
     P = moe.persist
     _, w = experts()
-    _, wz = experts(swizzle=True)
+    _, wr = experts(swizzle=False)
     x, wts, ids = inputs(t, 100 + t)
     base = P.routed_decode_persist(x, ids, wts, w, enable_pdl=False, tma=False, capturing=False)
     assert base is not None
     for kw in (dict(tma=True), dict(capturing=True), dict(capturing=True, tma=True)):
         assert torch.equal(P.routed_decode_persist(x, ids, wts, w, **kw), base), kw
-    assert torch.equal(P.routed_decode_persist(x, ids, wts, wz, tma=False), base)
+    for kw in (dict(tma=False), dict(capturing=True, tma=True)):     # raw scales: the same bytes reach every MMA
+        assert torch.equal(P.routed_decode_persist(x, ids, wts, wr, **kw), base), kw
     add = torch.randn(x.shape, device="cuda")
     assert torch.equal(P.routed_decode_persist(x, ids, wts, w, add=add), base + add)
     assert torch.equal(P.routed_decode_persist(x, ids, wts, w, out_dtype=torch.bfloat16), base.to(torch.bfloat16))
@@ -187,12 +190,12 @@ def test_persist_bitwise_variants(t):
 def test_pairs_bitwise_alu_decode(t):
     moe = _moe()
     raw, w = experts()
-    _, wz = experts(swizzle=True)
+    _, wr = experts(swizzle=False)
     x, wts, ids = inputs(t, 200 + t)
     y = moe.pairs.routed_decode_pairs(x, ids, wts, w)
     alu = moe.pairs.routed_decode_pairs(x, ids, wts, w, cfg={"dec": 0, "nw1": 4, "nw2": 4})
     assert torch.equal(y, alu)
-    assert torch.equal(moe.pairs.routed_decode_pairs(x, ids, wts, wz), y)
+    assert torch.equal(moe.pairs.routed_decode_pairs(x, ids, wts, wr), y)
     add = torch.randn(x.shape, device="cuda")
     assert torch.equal(moe.pairs.routed_decode_pairs(x, ids, wts, w, add=add), y + add)
 

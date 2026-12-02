@@ -5,9 +5,9 @@
 Adapted from cz-inference-engine 04989526: recipes/deepseek_v41/quant_kernels.py (_pow2_ceil_exp,
 _INV_FP8_MAX), kernels/ffn.py (_swiglu_math, _add_rn, _pick), kernels/moe_fp4_mx.py (_e2m1x2_to_e4m3,
 _swiglu_q_tile). Expressions and constants are the engine's, byte for
-byte; the only addition is ``sf_off``, the scale-byte address of a weight block in either the raw
-``[E, rows, K/32]`` layout or TensorRT-LLM's per-expert 128x4 swizzle (cpp/tensorrt_llm/kernels/
-quantization.cuh get_sf_out_offset_128x4), so the kernels can read the routed experts' scales in place.
+byte; the only additions are ``sf_off`` / ``sf_blk`` / ``sf_kstep``, the scale-byte address of a weight block in
+either the raw ``[E, rows, K/32]`` layout (tests) or TensorRT-LLM's per-expert 128x4 swizzle (cpp/tensorrt_llm/
+kernels/quantization.cuh get_sf_out_offset_128x4), so the kernels read the routed experts' scales in place.
 """
 
 from __future__ import annotations
@@ -100,13 +100,35 @@ def sf_off(e, r, c, EROWS, NCOLS, SWZ: tl.constexpr):
     (0 <= c < NCOLS = K/32) in a stacked per-expert scale tensor.
     SWZ False: raw row-major [E, EROWS, NCOLS] (the checkpoint's layout).
     SWZ True: TensorRT-LLM's batched 128x4 swizzle (block_scale_interleave of [E, EROWS, NCOLS]): per expert
-    [ceil(EROWS/128), ceil(NCOLS/4), 32, 4, 4] = (row tile, col tile, r % 32, (r % 128) // 32, c % 4)."""
+    [ceil(EROWS/128), ceil(NCOLS/4), 32, 4, 4] = (row tile, col tile, r % 32, (r % 128) // 32, c % 4)
+    (cpp/tensorrt_llm/kernels/quantization.cuh get_sf_out_offset_128x4; weights.py module note)."""
     e = e.to(tl.int64)
+    if SWZ:
+        ncp = (NCOLS + 3) // 4 * 4
+        erp = (EROWS + 127) // 128 * 128
+        return e * erp * ncp + sf_blk(r, c, NCOLS, True)
+    return e * EROWS * NCOLS + sf_blk(r, c, NCOLS, False)
+
+
+@triton.jit
+def sf_blk(r, c, NCOLS, SWZ: tl.constexpr):
+    """int64 offset of scale (r, c) inside ONE expert's scale block (r counted from the block's first row, which
+    for a swizzled block must be a row-tile boundary; the caller adds the expert's base offset). SWZ False: raw
+    r * NCOLS + c. SWZ True: TensorRT-LLM's 128x4 swizzle with NCOLS padded to 4 (weights.swizzled_offset)."""
     r = r.to(tl.int64)
     c = c.to(tl.int64)
     if SWZ:
         ncp = (NCOLS + 3) // 4 * 4
-        erp = (EROWS + 127) // 128 * 128
-        return (e * erp * ncp + (r // 128) * (ncp * 128) + (c // 4) * 512 + (r % 32) * 16
-                + ((r % 128) // 32) * 4 + (c % 4))
-    return (e * EROWS + r) * NCOLS + c
+        return (r // 128) * (ncp * 128) + (c // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (c % 4)
+    return r * NCOLS + c
+
+
+@triton.jit
+def sf_kstep(k0, SWZ: tl.constexpr):
+    """What a K step at k0 adds to a weight tile's scale offsets built at k = 0 (columns kq = arange(BK / 32)): k0 is
+    a multiple of BK, a power of two >= 32. Raw: k0 / 32. Swizzled: (k0 / 128) * 512 + (k0 / 32) % 4, exact because
+    BK either divides 128 (the tile's columns stay inside one 4-column group) or is a multiple of 128 (k0 / 32 is a
+    multiple of 4). Lets the kernels keep the address math out of their K loops."""
+    if SWZ:
+        return (k0 // 128) * 512 + (k0 // 32) % 4
+    return k0 // 32

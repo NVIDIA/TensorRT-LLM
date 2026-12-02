@@ -150,9 +150,19 @@ def test_boundary_forms_bitwise_and_trt_compatible(m):
     assert join is None
     torch.testing.assert_close(res_c, h0, rtol=0, atol=0)
     torch.testing.assert_close(li_c, y0, rtol=0, atol=0)
-    torch.testing.assert_close(pre_c, pre_t, rtol=1e-4, atol=1e-5)
-    torch.testing.assert_close(post_c, post_t, rtol=1e-4, atol=1e-5)
-    torch.testing.assert_close(comb_c, comb_t, rtol=1e-3, atol=1e-4)
+    # Coefficients: the oracle is the FP32-accurate reference of the same stream. TensorRT-LLM's fused
+    # boundary may take a TF32 tactic (~1e-3), so it is reported against the reference, not asserted.
+    rpre, rpost, rcomb = mixes.hc_mixes_reference(h0, mhc.fn, mhc.scale, mhc.base, _EPS, _ITERS, _EPS)
+    torch.testing.assert_close(pre_c.reshape(rpre.shape), rpre, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(post_c.reshape(rpost.shape), rpost, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(comb_c.reshape(rcomb.shape), rcomb, rtol=1e-4, atol=1e-5)
+
+    def _rel(a, ref):
+        return ((a.reshape(ref.shape).float() - ref).abs().max() / ref.abs().max()).item()
+
+    print(f"[mhc boundary m={m}] max rel vs FP32 reference: port pre {_rel(pre_c, rpre):.2e} "
+          f"post {_rel(post_c, rpost):.2e} comb {_rel(comb_c, rcomb):.2e}; TensorRT-LLM fused pre "
+          f"{_rel(pre_t, rpre):.2e} post {_rel(post_t, rpost):.2e} comb {_rel(comb_t, rcomb):.2e}")
 
 
 @_needs_sm120

@@ -19,9 +19,13 @@
 // cz-inference-engine main 04989526 (recipes/deepseek_v41/kernels/moe_fp4_native_ws.cu: w13_ws_epi_kernel at its
 // served instance <64, 3, HAND, RCP>; moe_fp4_native_w2.cu: w2_ws_kernel<128, 3, 8>). Device code is czie's, line
 // for line, except:
-//   * the weight / scale row of expert e is e * expertRows + n (czie: e * N + n), so w1 / w3 can be row-slice views
-//     of TRT-LLM's fused [E, 2N, K/2] w3_w1 stack (expertRows = 2N); a contiguous stack (expertRows = N) gives
-//     czie's addresses;
+//   * the weight row of expert e is e * expertRows + n (czie: e * N + n), so w1 / w3 can be row-slice views of
+//     TRT-LLM's fused [E, 2N, K/2] w3_w1 stack (expertRows = 2N); a contiguous stack (expertRows = N) gives czie's
+//     addresses;
+//   * the weight scales are TRT-LLM's 128x4-swizzled UE8M0 blocks, read in place (czie: a raw [E, N, K/32] copy):
+//     the producer's 4-byte scale word of weight row n and K step kt sits at sf128x4Word(n) + kt * 512 of the expert's
+//     block instead of (e * N + n) * K/32 + 4 kt. Same four bytes in the same order, same smem slot, so every MMA
+//     takes the same scale value as czie's (the consumers are unchanged);
 //   * the probe hooks and the unserved instances (w13_native_kernel, w13_ws_kernel, epilogue modes 0..2, w2 cfgs
 //     other than 0) are not ported.
 //
@@ -32,7 +36,8 @@
 //     MMA reads an e2m1 container at bits [5:2]) -> mma.sync m16n8k32 kind::mxf8f6f4.block_scale .scale_vec::1X
 //     .e4m3.e2m1 with the stored UE8M0 weight scale.
 //   A: E4M3 rows (gathered by rows[p] for w13, contiguous for w2) by cp.async 16 B, XOR-swizzled; UE8M0 bytes by
-//     cp.async 4 B (one word = the 4 k32 blocks of a BK = 128 step; the MMA's byte-id picks the block).
+//     cp.async 4 B (one word = the 4 k32 blocks of a BK = 128 step; the MMA's byte-id picks the block). W scales: the
+//     same 4-byte words by cp.async from the swizzled blocks (sf128x4Word).
 //   K order: k0 ascending by BK = 128, the four K = 32 MMAs ascending, one FP32 chain per element (per matrix). The
 //   e4m3 x e2m1 MMA at scale s is bitwise the e4m3 x widened-e4m3 MMA at s + 6, so every output is bitwise czie's
 //   Triton tile (prefill_mx._mx_grouped_tma_kernel) at the same tile table.
@@ -91,6 +96,17 @@ __device__ __forceinline__ int swz(int r, int ch)
 {
     return ch ^ (r & 7);
 } // SWIZZLE_128B, 128-byte rows
+
+// Weight scales in TRT-LLM's 128x4 swizzle (torch.ops.trtllm.block_scale_interleave per expert, i.e.
+// cpp/tensorrt_llm/kernels/quantization.cuh get_sf_out_offset_128x4): byte (n, c) of one expert's [rows, ks] UE8M0
+// matrix sits at (n / 128) * (ks * 128) + (c / 4) * 512 + (n % 32) * 16 + ((n % 128) / 32) * 4 + c % 4 (ks % 4 == 0
+// here, so no column padding). sf128x4Word(n, ks) = the byte offset of weight row n's 4-byte word of K step 0 (k32
+// blocks 0..3); the word of K step kt (blocks 4 kt .. 4 kt + 3, BK = 128) is + kt * 512. Its bytes are blocks
+// 4 kt + 0..3 in order, the same word czie's raw layout holds at n * ks + 4 kt: the MMA's byte-id picks the same scale.
+__device__ __forceinline__ int64_t sf128x4Word(int n, int ks)
+{
+    return static_cast<int64_t>(n >> 7) * (ks << 7) + ((n & 31) << 4) + (((n >> 5) & 3) << 2);
+}
 
 __device__ __forceinline__ void mma_e2m1(float (&d)[4], uint32_t const (&a)[4], uint32_t const b0, uint32_t const b1,
     uint32_t sfa, uint32_t sfb, uint16_t bid)
@@ -598,12 +614,14 @@ __global__ void __launch_bounds__(W13Cfg<BN>::THREADS, 1) czie_moe_mx_w13_kernel
                 int64_t const tok = v ? rows[r0 + r] : 0;
                 asp[j] = xs + tok * KS;
             }
+            // W scale words: expert e's swizzled block (ES * KS bytes per expert; czie: raw rows (e * N + n) * KS)
+            int64_t const sbase = static_cast<int64_t>(e) * ES * KS;
             uint8_t const* wsp[C::SW_PER_L];
 #pragma unroll
             for (int j = 0; j < C::SW_PER_L; ++j)
             {
                 int const r = lane + 32 * j; // w1 rows [0, BN), then w3 rows [BN, 2 BN)
-                wsp[j] = (r < BN ? s1 : s3) + (int64_t) (wrow + (r % BN)) * KS;
+                wsp[j] = (r < BN ? s1 : s3) + sbase + sf128x4Word(nb * BN + (r % BN), KS);
             }
             for (int kt = 0; kt < KT; ++kt, ++it)
             {
@@ -634,7 +652,7 @@ __global__ void __launch_bounds__(W13Cfg<BN>::THREADS, 1) czie_moe_mx_w13_kernel
 #pragma unroll
                 for (int j = 0; j < C::SW_PER_L; ++j)
                 {
-                    cp_async4(sSW + slot * C::SW_BYTES + (lane + 32 * j) * 4, wsp[j] + (k0 >> 5), true);
+                    cp_async4(sSW + slot * C::SW_BYTES + (lane + 32 * j) * 4, wsp[j] + (kt << 9), true);
                 }
 #pragma unroll
                 for (int j = 0; j < C::SA_PER_L; ++j)
@@ -943,11 +961,13 @@ __global__ void __launch_bounds__(W2Cfg<BN, NW>::THREADS, 1) czie_moe_mx_w2_kern
                 asm_ |= (v ? 1u : 0u) << j;
                 asp[j] = hs + (int64_t) (v ? r0 + r : r0) * KS;
             }
+            // W scale words: expert e's swizzled block (ES * KS bytes per expert; czie: raw rows (e * N + n) * KS)
+            int64_t const sbase = static_cast<int64_t>(e) * ES * KS;
             uint8_t const* wsp[C::SW_PER_L];
 #pragma unroll
             for (int j = 0; j < C::SW_PER_L; ++j)
             {
-                wsp[j] = s2 + (int64_t) (wrow + lane + 32 * j) * KS;
+                wsp[j] = s2 + sbase + sf128x4Word(nb * BN + lane + 32 * j, KS);
             }
             for (int kt = 0; kt < KT; ++kt, ++it)
             {
@@ -995,7 +1015,7 @@ __global__ void __launch_bounds__(W2Cfg<BN, NW>::THREADS, 1) czie_moe_mx_w2_kern
 #pragma unroll
                 for (int j = 0; j < C::SW_PER_L; ++j)
                 {
-                    cp_async4(sSW + slot * C::SW_BYTES + (lane + 32 * j) * 4, wsp[j] + (k0 >> 5), true);
+                    cp_async4(sSW + slot * C::SW_BYTES + (lane + 32 * j) * 4, wsp[j] + (kt << 9), true);
                 }
 #pragma unroll
                 for (int j = 0; j < C::SA_PER_L; ++j)

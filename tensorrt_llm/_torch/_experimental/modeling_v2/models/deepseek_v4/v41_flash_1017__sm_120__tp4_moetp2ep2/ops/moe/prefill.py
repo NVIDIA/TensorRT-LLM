@@ -5,8 +5,9 @@
 Gate-and-fallback: every entry returns None when it does not apply, and the caller then runs the existing
 CUTLASS ``fused_moe`` path unchanged. See INTEGRATION_PREFILL.md for the hook.
 
-* ``prepare_routed_moe_prefill(experts)`` (load time, outside capture): the raw-scale copy
-  (``weights_raw_scales``, 101.25 MiB per layer here) and the native TMA descriptors. Returns the weights or None.
+* ``prepare_routed_moe_prefill(experts)`` (load time, outside capture): the weight / scale views
+  (``weights.MoeFp4Weights``, no device memory: the kernels read TRT-LLM's swizzled scales in place) and the native
+  TMA descriptors. Returns the views or None.
 * ``warmup_routed_moe_prefill(experts)`` (before serving, outside capture): runs every bucket once so the Triton
   specializations are compiled before a request needs them.
 * ``routed_moe_prefill(experts, x, router_logits, input_ids)``: routes with the layer's own routing method and
@@ -28,7 +29,7 @@ from typing import Optional
 import torch
 
 from . import prefill_mx as _mx
-from . import weights_raw_scales as _wrs
+from . import weights as _wts
 
 _READY_ATTR = "_czie_prefill_ready"
 _REASON_ATTR = "_czie_prefill_reason"
@@ -107,14 +108,14 @@ def _layer_reason(experts, backend) -> str:
     return ""
 
 
-def prepare_routed_moe_prefill(experts) -> Optional[_wrs.MoeFp4Weights]:
+def prepare_routed_moe_prefill(experts) -> Optional[_wts.MoeFp4Weights]:
     """Load-time preparation (after the layer's weights and scales are loaded and swizzled, before KV-cache sizing
-    and CUDA-graph capture): the raw-scale copy and the native TMA descriptors. None when the layer is not
+    and CUDA-graph capture): the weight / scale views and the native TMA descriptors. None when the layer is not
     eligible."""
     if prefill_layer_reason(experts):
         return None
     backend = _backend(experts)
-    w = _wrs.moe_fp4_weights(backend)
+    w = _wts.moe_fp4_weights(backend)
     if w is None:
         return None
     from . import prefill_native as _nat
@@ -125,7 +126,7 @@ def prepare_routed_moe_prefill(experts) -> Optional[_wrs.MoeFp4Weights]:
     return w
 
 
-def _ready(backend, w: _wrs.MoeFp4Weights) -> bool:
+def _ready(backend, w: _wts.MoeFp4Weights) -> bool:
     return getattr(backend, _READY_ATTR, None) == w.src_key
 
 
@@ -144,7 +145,7 @@ def takes_prefill(experts, x: torch.Tensor) -> bool:
     if prefill_layer_reason(experts):
         return False
     if torch.cuda.is_current_stream_capturing():
-        w = _wrs.moe_fp4_weights(backend, create=False)
+        w = _wts.moe_fp4_weights(backend, create=False)
         return w is not None and _ready(backend, w)
     return True
 
@@ -156,7 +157,7 @@ def routed_moe_prefill_routed(experts, x: torch.Tensor, token_selected_experts: 
     if not takes_prefill(experts, x):
         return None
     backend = _backend(experts)
-    w = _wrs.moe_fp4_weights(backend)
+    w = _wts.moe_fp4_weights(backend)
     if w is None:
         return None
     if not _ready(backend, w) and not torch.cuda.is_current_stream_capturing():

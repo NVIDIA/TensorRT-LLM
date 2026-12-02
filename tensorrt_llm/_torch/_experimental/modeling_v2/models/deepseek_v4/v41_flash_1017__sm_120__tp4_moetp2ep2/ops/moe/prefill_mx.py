@@ -25,10 +25,12 @@ Pipeline (one call = one rank's routed experts, global expert ids e0 .. e0 + E -
      dtype. 'mid' / 'large' / 'xlarge' run w2 + reduce in NC column chunks of D (the partial stays in L2);
      'large' / 'xlarge' chunks run the native persistent kernel.
 
-Weights: czie's operand layout, from ``weights_raw_scales.MoeFp4Weights``: w1 / w3 are row-slice views of
-TRT-LLM's fused ``w3_w1_weight`` (expert stride 2I rows), so every kernel here takes the expert stride of its
-weight and scale operands instead of assuming contiguous [E, N, ...] stacks (the only change to czie's kernels;
-for contiguous stacks the stride is N rows and the addresses are czie's).
+Weights: views of TRT-LLM's storage, from ``weights.MoeFp4Weights``: w1 / w3 are row-slice views of the fused
+``w3_w1_weight`` (expert stride 2I rows), so every kernel here takes the expert stride of its weight and scale
+operands instead of assuming contiguous [E, N, ...] stacks; the UE8M0 scales are TRT-LLM's 128x4-swizzled blocks,
+read in place (``helpers.sf_blk`` / ``sf_kstep``; czie read raw [E, N, K/32] rows, which the kernels still accept
+for the tests' raw == swizzled check). Those two are the only changes to czie's kernels: every scale byte reaching
+an MMA is the same, so every output is bitwise czie's.
 
 Numerics (czie's classes, unchanged): every product is the exact FP8 x FP4 product with power-of-two scales,
 FP32 tensor-core accumulation, so vs czie's reference ``moe_experts`` (dequantized GEMMs) the class is
@@ -47,6 +49,8 @@ try:
     from triton.language.extra import libdevice  # type: ignore[import]
 except ImportError:  # older layout
     from triton.language.extra.cuda import libdevice  # type: ignore[import]
+
+from .helpers import sf_blk, sf_kstep
 
 # T * top_k above which a call is prefill-sized (czie moe_fp4_decode.DECODE_MAX_PAIRS: 'auto' sends
 # n <= 2048 pairs to the decode paths, T <= 341 at top-6).
@@ -368,11 +372,11 @@ def _e2m1x2_to_e4m3(b):
 
 
 @triton.jit
-def _w_tile(w_ptr, s_ptr, w_off, s_off, k0, BN: tl.constexpr, BK: tl.constexpr):
+def _w_tile(w_ptr, s_ptr, w_off, s_off, k0, BN: tl.constexpr, BK: tl.constexpr, SWZ: tl.constexpr = False):
     """[BN, BK/2] stored bytes + [BN, BK/32] UE8M0 -> E4M3 [BN, BK] (k = 2*byte + nibble) and the matching scale
-    bytes (+6)."""
+    bytes (+6). s_off: the tile's scale offsets at k = 0 (helpers.sf_blk), advanced by helpers.sf_kstep."""
     b = tl.load(w_ptr + w_off + k0 // 2)
-    s = tl.load(s_ptr + s_off + k0 // 32)
+    s = tl.load(s_ptr + s_off + sf_kstep(k0, SWZ))
     lo, hi = _e2m1x2_to_e4m3(b)
     w8 = tl.reshape(tl.join(lo, hi), [BN, BK]).to(tl.float8e4nv, bitcast=True)
     return w8, (s.to(tl.int32) + 6).to(tl.uint8)
@@ -439,10 +443,11 @@ def _mx_epilogue(acc, acc2, pm, mmask, n, nb, o_ptr, os_ptr, wsel_ptr, limit, N,
 def _mx_grouped_kernel(a_ptr, as_ptr, rows_ptr, tiles_ptr, w_ptr, s_ptr, v_ptr, t_ptr, o_ptr, os_ptr,
                        wsel_ptr, limit, N, K, NB, WES, SES,
                        DUAL: tl.constexpr, GATHER: tl.constexpr, CLAMP: tl.constexpr,
-                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SWZ: tl.constexpr = False):
     """o[p, n] = sum_k A[p, k] * W[e, n, k] for the BM pair rows of one tile (all of expert e), A as E4M3 codes
     a_ptr[row] with UE8M0 bytes as_ptr[row] (row = rows[p] if GATHER else p). WES / SES: the expert stride (bytes)
-    of the weight / scale operands (rows of one expert are KH / KS bytes apart). DUAL (w13): g with (w, s), u with
+    of the weight / scale operands (weight rows of one expert are KH bytes apart; scales: one block per expert,
+    raw rows KS bytes apart or, SWZ, TensorRT-LLM's 128x4 swizzle read in place). DUAL (w13): g with (w, s), u with
     (v, t); the epilogue stores qdq codes o [P, N] E4M3 and their exponent bytes os [P, N/32] of
     swiglu(g, u) * wsel[p]. Else o [P, N] in o's dtype. A tile with r1 <= r0 (padding) does nothing.
     czie's _mx_grouped_kernel at SPLIT = 1 (the prefill buckets never split K)."""
@@ -468,16 +473,16 @@ def _mx_grouped_kernel(a_ptr, as_ptr, rows_ptr, tiles_ptr, w_ptr, s_ptr, v_ptr, 
         a_ptrs = a_ptr + arow[:, None] * K + kk[None, :]
         as_ptrs = as_ptr + arow[:, None] * KS + kq[None, :]
         w_off = e * WES + n[:, None] * KH + kh[None, :]
-        s_off = e * SES + n[:, None] * KS + kq[None, :]
+        s_off = e * SES + sf_blk(n[:, None], kq[None, :], KS, SWZ)
         acc = tl.zeros([BM, BN], dtype=tl.float32)
         acc2 = tl.zeros([BM, BN], dtype=tl.float32)
         for k0 in range(0, K, BK):
             a = tl.load(a_ptrs + k0)
             sa = tl.load(as_ptrs + k0 // 32)
-            wb, sw = _w_tile(w_ptr, s_ptr, w_off, s_off, k0, BN, BK)
+            wb, sw = _w_tile(w_ptr, s_ptr, w_off, s_off, k0, BN, BK, SWZ)
             acc = tl.dot_scaled(a, sa, "e4m3", tl.trans(wb), sw, "e4m3", acc=acc)
             if DUAL:
-                vb, tv = _w_tile(v_ptr, t_ptr, w_off, s_off, k0, BN, BK)
+                vb, tv = _w_tile(v_ptr, t_ptr, w_off, s_off, k0, BN, BK, SWZ)
                 acc2 = tl.dot_scaled(a, sa, "e4m3", tl.trans(vb), tv, "e4m3", acc=acc2)
         _mx_epilogue(acc, acc2, pm, mmask, n, nb, o_ptr, os_ptr, wsel_ptr, limit, N, DUAL, CLAMP, BM, BN)
 
@@ -487,7 +492,8 @@ def _mx_grouped_tma_kernel(a_ptr, as_ptr, rows_ptr, tiles_ptr, w_desc, s_ptr, v_
                            wsel_ptr, limit, N, K, NB, WES_ROWS, SES,
                            DUAL: tl.constexpr, GATHER: tl.constexpr, CLAMP: tl.constexpr,
                            BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, A_TMA: tl.constexpr = False,
-                           NB0=0, ON=0, CHUNK: tl.constexpr = False, EVICT: tl.constexpr = ""):
+                           NB0=0, ON=0, CHUNK: tl.constexpr = False, EVICT: tl.constexpr = "",
+                           SWZ: tl.constexpr = False):
     """_mx_grouped_kernel with the packed E2M1 weight bytes fetched by TMA (descriptors over the stored weight rows,
     block [BN, BK/2]; expert e's row n is descriptor row e * WES_ROWS + n). Same tiles, products, K order and
     epilogue: bitwise _mx_grouped_kernel's output for equal BM/BN/BK.
@@ -495,7 +501,7 @@ def _mx_grouped_tma_kernel(a_ptr, as_ptr, rows_ptr, tiles_ptr, w_desc, s_ptr, v_
     loaded at row r0; rows past r1 only reach masked rows, never stored.
     CHUNK (w2 only): this launch covers the NB N-blocks NB0 .. NB0 + NB - 1 of the full width N and stores block
     nb0 + j's columns at j * BN of an output with row stride ON (the chunk's [P, ON] K-partial).
-    EVICT: the eviction policy of the non-DUAL output store."""
+    EVICT: the eviction policy of the non-DUAL output store. SWZ: scales as in _mx_grouped_kernel."""
     pid = tl.program_id(0)
     tile = pid // NB
     nb = pid - tile * NB
@@ -519,7 +525,7 @@ def _mx_grouped_tma_kernel(a_ptr, as_ptr, rows_ptr, tiles_ptr, w_desc, s_ptr, v_
         if not A_TMA:
             a_ptrs = a_ptr + arow[:, None] * K + kk[None, :]
         as_ptrs = as_ptr + arow[:, None] * KS + kq[None, :]
-        s_off = e * SES + n[:, None] * KS + kq[None, :]
+        s_off = e * SES + sf_blk(n[:, None], kq[None, :], KS, SWZ)
         wrow = (e * WES_ROWS + nb * BN).to(tl.int32)
         acc = tl.zeros([BM, BN], dtype=tl.float32)
         acc2 = tl.zeros([BM, BN], dtype=tl.float32)
@@ -530,13 +536,13 @@ def _mx_grouped_tma_kernel(a_ptr, as_ptr, rows_ptr, tiles_ptr, w_desc, s_ptr, v_
                 a = tl.load(a_ptrs + k0)
             sa = tl.load(as_ptrs + k0 // 32)
             b = w_desc.load([wrow, k0 // 2])
-            sw = (tl.load(s_ptr + s_off + k0 // 32).to(tl.int32) + 6).to(tl.uint8)
+            sw = (tl.load(s_ptr + s_off + sf_kstep(k0, SWZ)).to(tl.int32) + 6).to(tl.uint8)
             lo, hi = _e2m1x2_to_e4m3(b)
             wb = tl.reshape(tl.join(lo, hi), [BN, BK]).to(tl.float8e4nv, bitcast=True)
             acc = tl.dot_scaled(a, sa, "e4m3", tl.trans(wb), sw, "e4m3", acc=acc)
             if DUAL:
                 vb_ = v_desc.load([wrow, k0 // 2])
-                tv = (tl.load(t_ptr + s_off + k0 // 32).to(tl.int32) + 6).to(tl.uint8)
+                tv = (tl.load(t_ptr + s_off + sf_kstep(k0, SWZ)).to(tl.int32) + 6).to(tl.uint8)
                 lo2, hi2 = _e2m1x2_to_e4m3(vb_)
                 vb = tl.reshape(tl.join(lo2, hi2), [BN, BK]).to(tl.float8e4nv, bitcast=True)
                 acc2 = tl.dot_scaled(a, sa, "e4m3", tl.trans(vb), tv, "e4m3", acc=acc2)
@@ -689,10 +695,20 @@ def _expert_rows(w: torch.Tensor) -> int:
     return w.stride(0) // kh
 
 
-def _check_scales(s: torch.Tensor, w: torch.Tensor) -> None:
+def scales_swizzled(s: torch.Tensor, w: torch.Tensor) -> bool:
+    """Layout of the scale operand of weight w (uint8 [E, N, K/2]), checked: True for TensorRT-LLM's swizzled
+    [E, B] (B = round_up(N, 128) * round_up(K/32, 4), unit last stride, expert stride a whole number of 128-row
+    tiles, first byte on a row-tile boundary of its storage: weights.MoeFp4Weights), False for raw [E, N, K/32]
+    (rows contiguous, any expert stride: tests and references)."""
     e, n, kh = w.shape
     ks = kh * 2 // 32
+    if s.dim() == 2:
+        tile = 128 * ((ks + 3) // 4 * 4)
+        assert (s.shape == (e, (n + 127) // 128 * tile) and s.stride(1) == 1 and s.stride(0) % tile == 0
+                and s.storage_offset() % tile == 0), (tuple(s.shape), s.stride(), s.storage_offset(), n, ks)
+        return True
     assert s.shape == (e, n, ks) and s.stride(2) == 1 and s.stride(1) == ks, (tuple(s.shape), s.stride())
+    return False
 
 
 def _wdesc(w: torch.Tensor, bn: int, bk: int):
@@ -710,7 +726,8 @@ def _wdesc(w: torch.Tensor, bn: int, bk: int):
 def mx_grouped_gemm(a, a_s, rows, tiles, n_tiles, w, s, v=None, t=None, bm=32, cfg=None, wsel=None,
                     limit=0.0, n_out=None, out_dtype=torch.bfloat16):
     """A: E4M3 codes [*, K] + UE8M0 bytes [*, K/32] (rows: gather index or None), W: uint8 [E, N, K/2] packed E2M1
-    + uint8 [E, N, K/32] UE8M0 (any expert stride, rows contiguous) -> [P, N] out_dtype (BF16; FP32 for the
+    (any expert stride, rows contiguous) + its UE8M0 scales, swizzled [E, B] or raw [E, N, K/32] (scales_swizzled;
+    bitwise the same output) -> [P, N] out_dtype (BF16; FP32 for the
     K-partials of sharded experts); with v/t and wsel: the w13 + swiglu + qdq epilogue -> (codes [P, N] E4M3,
     exponent bytes [P, N/32])."""
     e, n, kh = w.shape
@@ -720,10 +737,11 @@ def mx_grouped_gemm(a, a_s, rows, tiles, n_tiles, w, s, v=None, t=None, bm=32, c
     bn, bk = cfg["BN"], cfg["BK"]
     assert n % bn == 0 and k % bk == 0 and a.shape[1] == k and a.is_contiguous() and a_s.is_contiguous()
     assert not dual or wsel is not None
-    _check_scales(s, w)
+    swz = scales_swizzled(s, w)
     wes = _expert_rows(w)
     if dual:
         assert v.shape == w.shape and _expert_rows(v) == wes and t.shape == s.shape and t.stride() == s.stride()
+        assert scales_swizzled(t, v) == swz
     p = n_out if n_out is not None else (rows.shape[0] if rows is not None else a.shape[0])
     nb = n // bn
     sv = s.view(torch.uint8)
@@ -748,7 +766,7 @@ def mx_grouped_gemm(a, a_s, rows, tiles, n_tiles, w, s, v=None, t=None, bm=32, c
             a_arg, a_s, rows if rows is not None else tiles, tiles, wd, sv,
             _wdesc(v, bn, bk) if dual else wd, t.view(torch.uint8) if dual else sv,
             out, out_s, wsel if dual else out, float(limit), n, k, nb, wes, s.stride(0),
-            DUAL=dual, GATHER=rows is not None, CLAMP=limit > 0, BM=bm, BN=bn, BK=bk, A_TMA=a_tma,
+            DUAL=dual, GATHER=rows is not None, CLAMP=limit > 0, BM=bm, BN=bn, BK=bk, A_TMA=a_tma, SWZ=swz,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
         return (out, out_s) if dual else out
     wv = w.view(torch.uint8)
@@ -756,7 +774,7 @@ def mx_grouped_gemm(a, a_s, rows, tiles, n_tiles, w, s, v=None, t=None, bm=32, c
         a, a_s, rows if rows is not None else tiles, tiles, wv, sv,
         v.view(torch.uint8) if dual else wv, t.view(torch.uint8) if dual else sv,
         out, out_s, wsel if dual else out, float(limit), n, k, nb, w.stride(0), s.stride(0),
-        DUAL=dual, GATHER=rows is not None, CLAMP=limit > 0, BM=bm, BN=bn, BK=bk,
+        DUAL=dual, GATHER=rows is not None, CLAMP=limit > 0, BM=bm, BN=bn, BK=bk, SWZ=swz,
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     return (out, out_s) if dual else out
 
@@ -779,7 +797,7 @@ def mx_w2_chunked(hq, hs, t2, n_tiles, w2, s2, pos, ktop, y, bm, cfg, nc, n_rout
     dc = n // nc
     nbc = dc // bn
     assert cfg.get("TMA", False) and n % nc == 0 and dc % bn == 0 and k % bk == 0 and hq.shape[1] == k
-    _check_scales(s2, w2)
+    swz = scales_swizzled(s2, w2)
     cb = torch.empty(p, dc, dtype=torch.float32, device=hq.device)
     t = y.shape[0]
     bd = 1024 if dc % 1024 == 0 else (512 if dc % 512 == 0 else 256)
@@ -787,7 +805,7 @@ def mx_w2_chunked(hq, hs, t2, n_tiles, w2, s2, pos, ktop, y, bm, cfg, nc, n_rout
     rpe = p / n_routed
     nat = (((rpe >= W2_XLARGE_RPE and bn == XLARGE_W2["BN"] and "xlarge" in NATIVE2_BUCKETS)
             or (NATIVE13_MIN_RPE <= rpe < W2_XLARGE_RPE and "large" in NATIVE2_BUCKETS))
-           and _nat.w2_supported(hq, w2, bm, dc))
+           and _nat.w2_supported(hq, w2, s2, bm, dc))
     if not nat:
         sv = s2.view(torch.uint8)
         wd = _wdesc(w2, bn, bk)
@@ -807,7 +825,7 @@ def mx_w2_chunked(hq, hs, t2, n_tiles, w2, s2, pos, ktop, y, bm, cfg, nc, n_rout
             _mx_grouped_tma_kernel[(n_tiles * nbc,)](
                 a_arg, hs, t2, t2, wd, sv, wd, sv, cb, cb, cb, 0.0, n, k, nbc, wes, s2.stride(0),
                 DUAL=False, GATHER=False, CLAMP=False, BM=bm, BN=bn, BK=bk, A_TMA=a_tma,
-                NB0=ci * nbc, ON=dc, CHUNK=True, EVICT=W2_CHUNK_EVICT,
+                NB0=ci * nbc, ON=dc, CHUNK=True, EVICT=W2_CHUNK_EVICT, SWZ=swz,
                 num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
         if parts is not None:
             parts.append(cb.clone())
@@ -825,8 +843,10 @@ def moe_prefill_mx(x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor
     """czie ``_mx_device`` at main's settings: this rank's routed experts (global ids e0 .. e0 + E - 1) of x.
 
     x BF16 [T, D]; weights FP32 [T, top_k] (route weights, routed scaling included); indices int [T, top_k]
-    global ids; w1 / w3 uint8 [E, I, D/2] (gate / up), s1 / s3 uint8 [E, I, D/32]; w2 uint8 [E, D, I/2], s2 uint8
-    [E, D, I/32] (raw UE8M0; any expert stride, rows contiguous); limit: SwiGLU clamp (<= 0: none); n_routed:
+    global ids; w1 / w3 uint8 [E, I, D/2] (gate / up), w2 uint8 [E, D, I/2] (any expert stride, rows contiguous);
+    s1 / s3 / s2 their UE8M0 scales, all swizzled (weights.MoeFp4Weights: TensorRT-LLM's 128x4 blocks, read in place;
+    the native kernels need this) or all raw [E, N, K/32] (tests / references; Triton only, bitwise the same y);
+    limit: SwiGLU clamp (<= 0: none); n_routed:
     total routed experts of the model (bucket = T * top_k / n_routed); partial_fp32: the experts' inter dim is
     sharded (w2 rows are FP32 K-partials; always so in this target's TP2 x EP2 layout). -> y [T, D] y_dtype:
     the FP32 per-token sum of this rank's pairs, rounded once (BF16: czie moe_experts_fp4_mx(...).to(bf16)).
@@ -843,7 +863,7 @@ def moe_prefill_mx(x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor
     bm13, c13, bm2, c2 = mx_bucket(rpe)
     _, rows, wsel, pos, t13, mt13, t2, mt2, _ = route_device(indices, weights, e0, n_local, bm13, bm2)
     xq, xs = quant_act(x)
-    if native and rpe >= NATIVE13_MIN_RPE and _nat.w13_supported(xq, w1, bm13):
+    if native and rpe >= NATIVE13_MIN_RPE and _nat.w13_supported(xq, w1, s1, bm13):
         # 'large' w13 on the native E4M3 x E2M1 MMA, persistent warp-specialized, epilogue warps + reciprocal
         # quant (czie ideas 420 / 714 / 725: bitwise the Triton w13 below)
         hq, hs = _nat.w13_native_ws(xq, xs, rows, t13, mt13, w1, s1, w3, s3, wsel, limit)
