@@ -54,7 +54,7 @@ ${indentedContainers}
 
 def createScanPodConfig(scanParams = params)
 {
-    // Scan pod is released before Manual License Review; 4h covers Prepare (30m) + Scan (120m) + Processing (60m).
+    // Scan pod is released before Manual License Review; 4h covers Prepare setup (30m) + image lookup (30m) + Scan (120m).
     def scannerSleepSeconds = '14400'
     def enableSourceScan = (scanParams?.runSourceCodeScanning != null) ? scanParams.runSourceCodeScanning : true
     def enableContainerOss = (scanParams?.runContainerOssScanning != null) ? scanParams.runContainerOssScanning : true
@@ -940,15 +940,18 @@ pipeline {
             }
             stages {
                 stage("Prepare Environment") {
-                    options { timeout(time: 30, unit: 'MINUTES') }
                     steps {
                         script {
                             container("cpu") {
-                                llmRepoUrl = getLLMRepo()
-                                installTools()
-                                savePipelineScripts()
-                                checkoutSource()
-                                validateRef()
+                                // Bound setup separately so lookUpImageKeyToTag() hits its own 30m shell
+                                // timeout (letting non-container scans run) instead of a stage interrupt.
+                                timeout(time: 30, unit: 'MINUTES') {
+                                    llmRepoUrl = getLLMRepo()
+                                    installTools()
+                                    savePipelineScripts()
+                                    checkoutSource()
+                                    validateRef()
+                                }
                                 lookUpImageKeyToTag()
                             }
                         }
