@@ -590,15 +590,18 @@ def test_extract_translation_falls_back_to_normalize_when_no_marker():
     assert extract(inline, "German") == inline
 
 
-def test_extract_translation_stops_at_double_newline():
-    """Translation region ends at the next double-newline.
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r", "\u2028"])
+def test_extract_translation_stops_at_double_newline(line_break: str) -> None:
+    """Translation region ends at the next blank line.
 
     Trailing chain-of-thought after the translation must not be
     included in the BLEU input.
     """
     extract = CoVoST2._extract_translation
-    response = "Hola\n\nEnglish: Hello\n\nAdditional explanation goes here."
-    assert extract(response, "English") == "Hello"
+    response = line_break.join(
+        ["Hola", "English:", "Hello", "Goodbye", "", "Additional explanation goes here."]
+    )
+    assert extract(response, "English") == line_break.join(["Hello", "Goodbye"])
 
 
 def test_extract_translation_empty_input():
