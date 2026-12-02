@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -288,10 +288,14 @@ TEST_P(AgentCommTest, AgentConnectionManagerConnect)
 #ifdef TEST_NIXL_BACKEND
 TEST_P(AgentCommTest, RequestBoundCompletionDoesNotUseStandaloneNotify)
 {
-    setenv("TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL", "0", 1);
     if (backend != "nixl")
     {
         GTEST_SKIP() << "NIXL request-bound completion";
+    }
+    if (!tensorrt_llm::common::getEnvNixlEnableRequestBoundCompletion()
+        || tensorrt_llm::common::getEnvDisaggEnableInflightCancel())
+    {
+        GTEST_SKIP() << "Requires request-bound completion and disables in-flight cancellation";
     }
     std::vector<tensorrt_llm::batch_manager::BaseTransBufferManager*> bufferManagers{mTransBufferManager.get()};
     auto connectionManager0 = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
@@ -385,10 +389,12 @@ TEST_P(AgentCommTest, CompletionModePreservesInflightCancellation)
     std::vector<char> sendData(sendSize, 'a');
     TLLM_CUDA_CHECK(cudaMemcpy(sendBuffer->data(), sendData.data(), sendSize, cudaMemcpyHostToDevice));
 
-    bool const inflightCancel = tensorrt_llm::common::getEnvDisaggEnableInflightCancel();
+    bool const requestBoundCompletion = tensorrt_llm::common::getEnvNixlEnableRequestBoundCompletion()
+        && !tensorrt_llm::common::getEnvDisaggEnableInflightCancel();
     standaloneNotifySeen = false;
     requestSyncMessage.reset();
-    DataContext dataContext{static_cast<int>(requestId)};
+    std::atomic<bool> terminateTransfer{false};
+    DataContext dataContext{static_cast<int>(requestId), terminateTransfer};
     auto receive = std::async(std::launch::async,
         [&]()
         {
@@ -401,10 +407,26 @@ TEST_P(AgentCommTest, CompletionModePreservesInflightCancellation)
             TLLM_CUDA_CHECK(cudaSetDevice(0));
             connection1->send(dataContext, sendBuffer->data(), sendSize);
         });
-    send.get();
+    try
+    {
+        send.get();
+    }
+    catch (...)
+    {
+        terminateTransfer = true;
+        receive.wait();
+        throw;
+    }
+    auto const receiveStatus = receive.wait_for(std::chrono::seconds(10));
+    if (receiveStatus != std::future_status::ready)
+    {
+        terminateTransfer = true;
+        receive.wait();
+    }
+    ASSERT_EQ(receiveStatus, std::future_status::ready) << "completion was not delivered";
     receive.get();
-    EXPECT_EQ(requestSyncMessage.has_value(), !inflightCancel);
-    EXPECT_EQ(standaloneNotifySeen, inflightCancel);
+    EXPECT_EQ(requestSyncMessage.has_value(), requestBoundCompletion);
+    EXPECT_EQ(standaloneNotifySeen, !requestBoundCompletion);
 }
 #endif
 

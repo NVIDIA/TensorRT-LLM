@@ -149,8 +149,9 @@ void AgentConnection::send(DataContext const& ctx, void const* data, size_t size
     std::stringstream ss;
     NotificationInfo::serialize(notificationInfo, ss);
     bool const inflightCancelEnabled = common::getEnvDisaggEnableInflightCancel();
+    bool const requestBoundCompletion = common::getEnvNixlEnableRequestBoundCompletion() && !inflightCancelEnabled;
     TransferRequest request{TransferOp::kWRITE, srcDescs, dstDescs, mRemoteAgentName,
-        mBackendType == "nixl" && !inflightCancelEnabled ? std::make_optional(ss.str()) : std::nullopt};
+        mBackendType == "nixl" && requestBoundCompletion ? std::make_optional(ss.str()) : std::nullopt};
     auto status = mAgentConnectionManager->getAgent()->submitTransferRequests(request);
     TransferState transferState;
     if (!inflightCancelEnabled)
