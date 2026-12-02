@@ -380,7 +380,9 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
     def test_topology_is_forwarded_to_config(self, base_config, cpp_agent):
-        BindingsNixlTransferAgent("testAgent", rank=2, world_size=4)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
+            BindingsNixlTransferAgent("testAgent", rank=2, world_size=4)
 
         base_config.assert_called_once_with(
             "testAgent",
@@ -393,8 +395,60 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             world_size=4,
             agent_buffer_size_mb=0,
             bounce_params={},
+            progress_thread_delay_us=0,
+            num_workers=0,
+            enable_numa_affinity=True,
+            numa_node=None,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
+
+    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
+    @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
+    def test_nixl_tuning_and_worker_precedence_forwarded(self, base_config, cpp_agent):
+        # Explicit num_workers overrides TRTLLM_NIXL_NUM_WORKERS; progress delay & NUMA flow cleanly.
+        with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": "8"}, clear=False):
+            BindingsNixlTransferAgent(
+                "tunedAgent",
+                progress_thread_delay_us=2000,
+                num_workers=3,
+                enable_numa_affinity=False,
+                numa_node=1,
+            )
+
+        base_config.assert_called_once_with(
+            "tunedAgent",
+            True,
+            multi_thread=False,
+            use_listen_thread=False,
+            enable_telemetry=False,
+            backend_params={"num_threads": "1"},
+            rank=None,
+            world_size=None,
+            agent_buffer_size_mb=0,
+            bounce_params={},
+            progress_thread_delay_us=2000,
+            num_workers=3,
+            enable_numa_affinity=False,
+            numa_node=1,
+        )
+        cpp_agent.assert_called_once_with(base_config.return_value)
+
+        # Fallback to valid TRTLLM_NIXL_NUM_WORKERS when num_workers is omitted.
+        base_config.reset_mock()
+        with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": "4"}, clear=False):
+            BindingsNixlTransferAgent("envAgent")
+        self.assertEqual(base_config.call_args.kwargs["num_workers"], 4)
+
+        # Invalid env value is ignored (falls back to 0 -> C++ default 1).
+        base_config.reset_mock()
+        with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": "-1"}, clear=False):
+            BindingsNixlTransferAgent("badEnvAgent")
+        self.assertEqual(base_config.call_args.kwargs["num_workers"], 0)
+
+        with self.assertRaises(ValueError):
+            BindingsNixlTransferAgent("negDelay", progress_thread_delay_us=-1)
+        with self.assertRaises(ValueError):
+            BindingsNixlTransferAgent("zeroWorkers", num_workers=0)
 
 
 if __name__ == "__main__":

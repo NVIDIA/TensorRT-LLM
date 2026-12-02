@@ -7580,6 +7580,33 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "bounced writes; set kv_cache_bounce_size_mb=0 to turn the feature "
         "off.")
 
+    nixl_progress_thread_delay_us: NonNegativeInt = Field(
+        default=2000,
+        description=
+        "Event-wait timeout in microseconds for the NIXL progress thread "
+        "(nixlAgentConfig::pthrDelay) on disaggregated KV transceiver agents. "
+        "Default 2000 us lets the progress thread wait for worker events "
+        "instead of busy-spinning a CPU core when idle; set to 0 to revert to "
+        "standard NIXL zero-timeout polling. Isolated per agent so KVCM2 "
+        "remote-cache NIXL agents keep 0 us polling.")
+
+    nixl_num_workers: Optional[PositiveInt] = Field(
+        default=None,
+        description=
+        "Number of UCX workers for the C++ NIXL transfer agent. When None "
+        "(default), falls back to TRTLLM_NIXL_NUM_WORKERS if set, otherwise "
+        "the NIXL backend default (1). A positive integer overrides the "
+        "environment variable.")
+
+    enable_nixl_numa_affinity: bool = Field(
+        default=True,
+        description=
+        "Pin NIXL agent/backend initialization (including its spawned "
+        "progress, listener, and UCX worker threads) to the host NUMA node "
+        "closest to the active CUDA device, intersected with the process's "
+        "existing CPU affinity mask. Set to False to revert to standard NIXL "
+        "unpinned thread placement.")
+
     @field_validator('agent_bounce_params', mode='before')
     @classmethod
     def coerce_agent_bounce_params_to_str(cls, v):

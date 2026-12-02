@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ipaddress
+import os
 import socket
 import sys
 
@@ -315,6 +316,10 @@ def test_base_agent_config_default():
     assert config is not None
     assert config.rank is None
     assert config.world_size is None
+    assert config.progress_thread_delay_us == 0
+    assert config.num_workers == 0
+    assert config.enable_numa_affinity is True
+    assert config.numa_node is None
 
 
 @pytest.mark.cpu_only
@@ -328,6 +333,10 @@ def test_base_agent_config_custom():
     backend_params = {"key1": "value1", "key2": "value2"}
     rank = 2
     world_size = 4
+    progress_thread_delay_us = 2000
+    num_workers = 4
+    enable_numa_affinity = False
+    numa_node = 1
 
     config = tab.BaseAgentConfig(
         name=name,
@@ -338,6 +347,10 @@ def test_base_agent_config_custom():
         backend_params=backend_params,
         rank=rank,
         world_size=world_size,
+        progress_thread_delay_us=progress_thread_delay_us,
+        num_workers=num_workers,
+        enable_numa_affinity=enable_numa_affinity,
+        numa_node=numa_node,
     )
 
     assert config.name == name
@@ -348,6 +361,10 @@ def test_base_agent_config_custom():
     assert config.backend_params == backend_params
     assert config.rank == rank
     assert config.world_size == world_size
+    assert config.progress_thread_delay_us == progress_thread_delay_us
+    assert config.num_workers == num_workers
+    assert config.enable_numa_affinity == enable_numa_affinity
+    assert config.numa_node == numa_node
 
 
 @pytest.mark.cpu_only
@@ -378,6 +395,18 @@ def test_base_agent_config_readwrite():
 
     config.world_size = 2
     assert config.world_size == 2
+
+    config.progress_thread_delay_us = 1500
+    assert config.progress_thread_delay_us == 1500
+
+    config.num_workers = 3
+    assert config.num_workers == 3
+
+    config.enable_numa_affinity = False
+    assert config.enable_numa_affinity is False
+
+    config.numa_node = 0
+    assert config.numa_node == 0
 
 
 @pytest.mark.cpu_only
@@ -496,6 +525,102 @@ class TestNixlTransferAgent:
         host = connection_info.rsplit(":", 1)[0]
         assert not host.startswith("["), f"expected an IPv4 address, got IPv6 {connection_info!r}"
         ipaddress.IPv4Address(host)
+
+    def test_parse_cpu_list(self):
+        """Test Linux sysfs cpulist parser used for NUMA affinity."""
+        assert tab.NixlTransferAgent.parse_cpu_list("0-3,8,10-12\n") == [0, 1, 2, 3, 8, 10, 11, 12]
+        assert tab.NixlTransferAgent.parse_cpu_list(" 4 ") == [4]
+        assert tab.NixlTransferAgent.parse_cpu_list("2-4,3-5") == [2, 3, 4, 5]
+        for bad in ("", "   ", "5-2", "-1", "0,", ",0", "0-1-2", "abc", "0,abc"):
+            assert tab.NixlTransferAgent.parse_cpu_list(bad) == []
+
+    def test_role_isolated_delay_workers_and_numa_affinity(self):
+        """Agents in one process keep isolated progress delays, worker counts, and NUMA affinity."""
+        caller_affinity_before = (
+            os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+        )
+
+        disagg_cfg = tab.BaseAgentConfig(
+            name="agent_disagg_role",
+            use_prog_thread=True,
+            use_listen_thread=False,
+            progress_thread_delay_us=2000,
+            num_workers=2,
+            enable_numa_affinity=True,
+            numa_node=0,
+        )
+        remote_kv_cfg = tab.BaseAgentConfig(
+            name="agent_remote_kv_role",
+            use_prog_thread=True,
+            use_listen_thread=False,
+            progress_thread_delay_us=0,
+            backend_params={"num_workers": "invalid"},
+            enable_numa_affinity=False,
+        )
+
+        disagg_agent = tab.NixlTransferAgent(disagg_cfg)
+        remote_kv_agent = tab.NixlTransferAgent(remote_kv_cfg)
+        try:
+            assert disagg_agent.progress_thread_delay_us == 2000
+            assert disagg_agent.num_workers == 2
+            assert remote_kv_agent.progress_thread_delay_us == 0
+            assert remote_kv_agent.num_workers == 1
+            assert remote_kv_agent.numa_node is None
+            if caller_affinity_before is not None:
+                assert os.sched_getaffinity(0) == caller_affinity_before
+        finally:
+            disagg_agent.shutdown()
+            remote_kv_agent.shutdown()
+
+    def test_dram_coalesced_transfer(self):
+        """Contiguous multi-page DRAM transfers coalesce safely within registered regions."""
+        if not HAS_TORCH:
+            pytest.skip("PyTorch required for DRAM tensor allocation")
+
+        num_pages = 16
+        page_elems = 1024
+        src = torch.arange(num_pages * page_elems, dtype=torch.int32)
+        dst = torch.zeros_like(src)
+        page_bytes = page_elems * src.element_size()
+
+        cfg_a = tab.BaseAgentConfig(
+            name="dram_coal_a", use_prog_thread=True, progress_thread_delay_us=0, num_workers=1
+        )
+        cfg_b = tab.BaseAgentConfig(
+            name="dram_coal_b", use_prog_thread=True, progress_thread_delay_us=2000, num_workers=2
+        )
+        agent_a = tab.NixlTransferAgent(cfg_a)
+        agent_b = tab.NixlTransferAgent(cfg_b)
+        src_reg = tab.MemoryDescs(
+            tab.MemoryType.DRAM, [tab.MemoryDesc(src.data_ptr(), src.numel() * 4, 0)]
+        )
+        dst_reg = tab.MemoryDescs(
+            tab.MemoryType.DRAM, [tab.MemoryDesc(dst.data_ptr(), dst.numel() * 4, 0)]
+        )
+        try:
+            agent_a.register_memory(src_reg)
+            agent_b.register_memory(dst_reg)
+            agent_a.load_remote_agent("dram_coal_b", agent_b.get_local_agent_desc())
+
+            # Pass out-of-order contiguous page descriptors across a single registered region.
+            order = list(range(num_pages - 1, -1, -1))
+            src_descs = tab.MemoryDescs(
+                tab.MemoryType.DRAM,
+                [tab.MemoryDesc(src.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+            )
+            dst_descs = tab.MemoryDescs(
+                tab.MemoryType.DRAM,
+                [tab.MemoryDesc(dst.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+            )
+            req = tab.TransferRequest(tab.TransferOp.WRITE, src_descs, dst_descs, "dram_coal_b")
+            status = agent_a.submit_transfer_requests(req)
+            assert status.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert torch.equal(src, dst)
+        finally:
+            agent_a.deregister_memory(src_reg)
+            agent_b.deregister_memory(dst_reg)
+            agent_a.shutdown()
+            agent_b.shutdown()
 
 
 # =============================================================================

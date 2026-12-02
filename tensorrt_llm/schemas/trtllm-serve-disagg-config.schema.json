@@ -701,6 +701,12 @@
           "description": "The communication backend type to use for the cache transceiver.",
           "title": "Backend"
         },
+        "enable_nixl_numa_affinity": {
+          "default": true,
+          "description": "Pin NIXL agent/backend initialization (including its spawned progress, listener, and UCX worker threads) to the host NUMA node closest to the active CUDA device, intersected with the process's existing CPU affinity mask. Set to False to revert to standard NIXL unpinned thread placement.",
+          "title": "Enable Nixl Numa Affinity",
+          "type": "boolean"
+        },
         "enable_pipelined_transfer": {
           "default": false,
           "description": "Transfer each completed prefill chunk's KV cache while later chunks compute. Requires Python NIXL, generation-first scheduling, chunked prefill, pipeline_parallel_size=1, context_parallel_size=1 on both peers, beam_width=1, no Mamba/hybrid cache, and block reuse disabled or set to all_reusable. Invalid static settings fail at startup; per-request constraints reject the request.",
@@ -768,6 +774,27 @@
           "default": null,
           "description": "The max number of tokens the transfer buffer can fit.",
           "title": "Max Tokens In Buffer"
+        },
+        "nixl_num_workers": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of UCX workers for the C++ NIXL transfer agent. When None (default), falls back to TRTLLM_NIXL_NUM_WORKERS if set, otherwise the NIXL backend default (1). A positive integer overrides the environment variable.",
+          "title": "Nixl Num Workers"
+        },
+        "nixl_progress_thread_delay_us": {
+          "default": 2000,
+          "description": "Event-wait timeout in microseconds for the NIXL progress thread (nixlAgentConfig::pthrDelay) on disaggregated KV transceiver agents. Default 2000 us lets the progress thread wait for worker events instead of busy-spinning a CPU core when idle; set to 0 to revert to standard NIXL zero-timeout polling. Isolated per agent so KVCM2 remote-cache NIXL agents keep 0 us polling.",
+          "minimum": 0,
+          "title": "Nixl Progress Thread Delay Us",
+          "type": "integer"
         },
         "transceiver_runtime": {
           "anyOf": [

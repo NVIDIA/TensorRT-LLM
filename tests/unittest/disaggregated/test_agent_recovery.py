@@ -58,6 +58,9 @@ def worker(monkeypatch):
             device_id=0,
             agent_buffer_size_mb=17,
             agent_bounce_params=None,
+            agent_progress_thread_delay_us=2000,
+            agent_num_workers=2,
+            agent_enable_numa_affinity=True,
             kv_cache_manager=SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1)),
         ),
         _rank_info=SimpleNamespace(
@@ -115,7 +118,14 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
         assert sender._peer_disconnect_failures == {"other0": 2}
         replacement = transfer._create_nixl_agent.return_value
         transfer._create_nixl_agent.assert_called_once_with(
-            "ctx0", rank=0, world_size=1, agent_buffer_size_mb=17, agent_bounce_params=None
+            "ctx0",
+            rank=0,
+            world_size=1,
+            agent_buffer_size_mb=17,
+            agent_bounce_params=None,
+            progress_thread_delay_us=2000,
+            num_workers=2,
+            enable_numa_affinity=True,
         )
         assert replacement.register_memory.call_args_list == [
             call(desc) for desc in worker._registered_mem

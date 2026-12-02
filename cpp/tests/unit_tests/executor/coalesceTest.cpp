@@ -414,3 +414,36 @@ TEST(SplitAndCoalesceTest, SplitAndMergeScatteredBlocks)
     EXPECT_EQ(resDst.getDescs()[0].getAddr(), 0x900000);
     EXPECT_EQ(resDst.getDescs()[1].getAddr(), 0xA00000);
 }
+
+TEST(SplitAndCoalesceTest, DramCoalesceWithinRegisteredRegions)
+{
+    // Out-of-order contiguous kDRAM pages inside registered local/remote regions coalesce cleanly.
+    TransferDescs src{
+        MemoryType::kDRAM, {MemoryDesc{0x20000, 4096, 0}, MemoryDesc{0x22000, 4096, 0}, MemoryDesc{0x21000, 4096, 0}}};
+    TransferDescs dst{
+        MemoryType::kDRAM, {MemoryDesc{0x80000, 4096, 0}, MemoryDesc{0x82000, 4096, 0}, MemoryDesc{0x81000, 4096, 0}}};
+
+    auto [resSrc, resDst] = run(src, dst, flatRegion(0x20000, 0x10000), flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(resSrc.getDescs().size(), 1);
+    ASSERT_EQ(resDst.getDescs().size(), 1);
+    EXPECT_EQ(resSrc.getType(), MemoryType::kDRAM);
+    EXPECT_EQ(resSrc.getDescs()[0].getAddr(), 0x20000);
+    EXPECT_EQ(resSrc.getDescs()[0].getLen(), 12288);
+    EXPECT_EQ(resDst.getDescs()[0].getAddr(), 0x80000);
+    EXPECT_EQ(resDst.getDescs()[0].getLen(), 12288);
+}
+
+TEST(SplitAndCoalesceTest, DramNoMergeAcrossSeparateRegisteredRegions)
+{
+    // VA-adjacent but separately registered DRAM buffers must never coalesce across rkey boundaries.
+    VramRegionMap localMap;
+    localMap[0x20000] = {4096, 0};
+    localMap[0x21000] = {4096, 0};
+
+    TransferDescs src{MemoryType::kDRAM, {MemoryDesc{0x20000, 4096, 0}, MemoryDesc{0x21000, 4096, 0}}};
+    TransferDescs dst{MemoryType::kDRAM, {MemoryDesc{0x80000, 4096, 0}, MemoryDesc{0x81000, 4096, 0}}};
+
+    auto [resSrc, resDst] = run(src, dst, localMap, flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(resSrc.getDescs().size(), 2);
+    ASSERT_EQ(resDst.getDescs().size(), 2);
+}

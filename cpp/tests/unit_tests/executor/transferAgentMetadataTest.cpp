@@ -204,6 +204,44 @@ TEST(AgentDescTest, DeserializeTruncatedData)
     EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(truncated)), std::exception);
 }
 
+TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
+{
+    std::string const nixlBlob = "nixl_blob_dram";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{
+        {0x550000000000UL, 1073741824, 0},
+        {0x550040000000UL, 536870912, 0},
+    };
+    AgentDesc const original{nixlBlob, vramRegions, /*bounceHandshake=*/"", dramRegions};
+    auto const serialized = original.serialize();
+
+    auto const decoded = AgentDesc::deserialize(serialized);
+    EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+    ASSERT_EQ(decoded.getVramRegions().size(), 1);
+    ASSERT_EQ(decoded.getDramRegions().size(), 2);
+    EXPECT_EQ(decoded.getDramRegions()[0].baseAddr, 0x550000000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[0].totalLen, 1073741824U);
+    EXPECT_EQ(decoded.getDramRegions()[0].chunkSize, 0U);
+    EXPECT_EQ(decoded.getDramRegions()[1].baseAddr, 0x550040000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[1].totalLen, 536870912U);
+
+    // Empty DRAM regions must keep the legacy wire representation unchanged.
+    AgentDesc const noDram{nixlBlob, vramRegions};
+    EXPECT_LT(noDram.serialize().size(), serialized.size());
+    EXPECT_TRUE(AgentDesc::deserialize(noDram.serialize()).getDramRegions().empty());
+
+    // Malformed DRAM region counts and geometry must be rejected before allocation, matching VRAM bounds.
+    std::string hugeDram;
+    appendSize(hugeDram, 0); // empty backend blob
+    appendSize(hugeDram, 0); // no VRAM regions
+    appendSize(hugeDram, 0); // empty bounce handshake
+    appendSize(hugeDram, std::size_t{1} << 61);
+    EXPECT_THAT(deserializeError(hugeDram), HasSubstr("regions declared"));
+
+    AgentDesc const wrappingDram{"backend", {}, "", {{std::numeric_limits<uintptr_t>::max() - 16, 32, 0}}};
+    EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(wrappingDram.serialize())), TllmException);
+}
+
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──
 
 TEST(VmmDescSplitterTest, LookupChunkInfoHit)

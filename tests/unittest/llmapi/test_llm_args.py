@@ -5163,6 +5163,30 @@ class TestStrictBaseModelArbitraryArgs:
             backend="NIXL", kv_cache_bounce_size_mb=384)._to_pybind()
         assert not any("bounce" in attr for attr in dir(pybind_config))
 
+        # NIXL agent tuning fields default to enabled (2000 us progress delay, NUMA affinity on,
+        # default worker count) and allow reverting to standard NIXL (0 us delay, affinity off).
+        assert config.nixl_progress_thread_delay_us == 2000
+        assert config.nixl_num_workers is None
+        assert config.enable_nixl_numa_affinity is True
+
+        fallback = CacheTransceiverConfig(
+            nixl_progress_thread_delay_us=0,
+            nixl_num_workers=2,
+            enable_nixl_numa_affinity=False,
+        )
+        assert fallback.nixl_progress_thread_delay_us == 0
+        assert fallback.nixl_num_workers == 2
+        assert fallback.enable_nixl_numa_affinity is False
+
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_progress_thread_delay_us=-1)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=0)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=-2)
+
+        assert not any("nixl_" in attr for attr in dir(pybind_config))
+
         # Arbitrary arguments should be rejected
         with pytest.raises(ValidationError) as exc_info:
             CacheTransceiverConfig(backend="UCX", invalid_config="should_fail")

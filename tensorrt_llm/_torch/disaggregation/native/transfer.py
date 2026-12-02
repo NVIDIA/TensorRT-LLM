@@ -6392,6 +6392,9 @@ def _create_nixl_agent(
     world_size: int,
     agent_buffer_size_mb: int = 0,
     agent_bounce_params: Optional[Dict[str, str]] = None,
+    progress_thread_delay_us: int = 0,
+    num_workers: Optional[int] = None,
+    enable_numa_affinity: bool = True,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
     kwargs = {}
@@ -6405,6 +6408,9 @@ def _create_nixl_agent(
         world_size=world_size,
         agent_buffer_size_mb=agent_buffer_size_mb,
         agent_bounce_params=agent_bounce_params,
+        progress_thread_delay_us=progress_thread_delay_us,
+        num_workers=num_workers,
+        enable_numa_affinity=enable_numa_affinity,
         **kwargs,
     )
 
@@ -6445,6 +6451,12 @@ class TransferWorkerConfig:
     # trailing _BYTES, lowercased); dict > env > default. Ignored when
     # agent_buffer_size_mb == 0.
     agent_bounce_params: Optional[Dict[str, str]] = None
+    # NIXL progress thread event-wait delay in microseconds (0 = zero-timeout polling).
+    agent_progress_thread_delay_us: int = 0
+    # Number of UCX workers for the C++ NIXL agent (None = env / backend default).
+    agent_num_workers: Optional[int] = None
+    # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node.
+    agent_enable_numa_affinity: bool = True
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
 
@@ -6617,6 +6629,9 @@ class TransferWorker:
             world_size=mapping.world_size,
             agent_buffer_size_mb=self._config.agent_buffer_size_mb,
             agent_bounce_params=self._config.agent_bounce_params,
+            progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
+            num_workers=self._config.agent_num_workers,
+            enable_numa_affinity=self._config.agent_enable_numa_affinity,
         )
 
     def _setup_transfer_engine(self):
