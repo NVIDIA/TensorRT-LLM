@@ -14,7 +14,7 @@
 # limitations under the License.
 """GSM8K accuracy for Muse Spark Open (NVFP4, TP4/EP4) on its documented serving recipe.
 
-The recipe is the one in `examples/musespark_open/serve_config.yaml`, with a shorter
+The recipe is the one in `examples/configs/curated/musespark-open.yaml`, with a shorter
 `max_seq_len`, which GSM8K prompts do not need. Thresholds live in
 `references/gsm8k.yaml` under `MODEL_NAME`.
 """
