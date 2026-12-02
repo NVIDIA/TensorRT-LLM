@@ -355,7 +355,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         from tensorrt_llm._torch.moe.fused_moe import deep_ep_utils
 
         class _FakeBuffer:
-            def __init__(self, _group, nvl, rdma, comm=None):
+            def __init__(self, _group, nvl, rdma, **_kw):
                 self.num_nvl_bytes = nvl
                 self.num_rdma_bytes = rdma
 
@@ -372,6 +372,10 @@ def test_registrations_belong_to_their_executor(monkeypatch):
                     get_nvl_buffer_size_hint=lambda h, _w: h,
                     get_rdma_buffer_size_hint=lambda h, _w: h,
                 )
+
+            @staticmethod
+            def get_low_latency_rdma_size_hint(num_tokens, hidden_size, _ws, _experts):
+                return num_tokens * hidden_size
 
         with monkeypatch.context() as m:
             m.setattr(deep_ep_utils, "Buffer", _FakeBuffer, raising=False)
@@ -394,18 +398,85 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         # Provider holds only the size record, never the wrapper/Buffer itself.
         assert all(m is not deep_ep_wrapper for m in deep_ep.members())
 
-        # If a replacement Buffer allocation fails, the stale size record is cleared immediately.
+        # If a replacement Buffer allocation fails, the stale size record is cleared immediately
+        # (covered for both normal VariableLengthBuffer and VariableLengthLowLatencyBuffer).
+        class _FailingBuffer(_FakeBuffer):
+            def __init__(self, *_a, **_kw):
+                raise RuntimeError("alloc failed")
+
         with monkeypatch.context() as m:
-
-            class _FailingBuffer(_FakeBuffer):
-                def __init__(self, *_a, **_kw):
-                    raise RuntimeError("alloc failed")
-
             m.setattr(deep_ep_utils, "Buffer", _FailingBuffer, raising=False)
             with pytest.raises(RuntimeError, match="alloc failed"):
                 deep_ep_wrapper.reserve(hidden_size=4096, hidden_dtype=deep_ep_utils.torch.bfloat16)
         assert not deep_ep.available() and deep_ep.collect() == []
         del deep_ep_wrapper
+
+        ll_wrapper = object.__new__(deep_ep_utils.VariableLengthLowLatencyBuffer)
+        ll_wrapper.comm = types.SimpleNamespace(Get_size=lambda: 2, Free=lambda: None)
+        ll_wrapper.buffer = None
+        ll_wrapper.num_experts = None
+        with monkeypatch.context() as m:
+            m.setattr(deep_ep_utils, "Buffer", _FakeBuffer, raising=False)
+            m.setattr(deep_ep_utils.torch.cuda, "current_device", lambda: 0)
+            with reg.building_executor(first):
+                ll_wrapper.reserve(
+                    num_max_dispatch_tokens_per_rank=8, hidden_size=1024, num_experts=4
+                )
+        assert [e.size_bytes for e in deep_ep.collect()] == [8 * 1024]
+        with monkeypatch.context() as m:
+            m.setattr(deep_ep_utils, "Buffer", _FailingBuffer, raising=False)
+            with pytest.raises(RuntimeError, match="alloc failed"):
+                ll_wrapper.reserve(
+                    num_max_dispatch_tokens_per_rank=16, hidden_size=1024, num_experts=4
+                )
+        assert deep_ep.collect() == []
+        del ll_wrapper
+
+        # _DenseSetup._allocate resolves unindexed torch.device("cuda") via current_device()
+        # and preserves explicit ordinals like torch.device("cuda:0").
+        from tensorrt_llm._torch.modules.dwdp.dense import setup as dense_setup_mod
+
+        class _FakeDenseRuntime:
+            local_bytes_outside_torch = 16 * MB
+
+        dense_runtimes = []
+        for dev, expected_ordinal in (
+            (deep_ep_utils.torch.device("cuda"), 1),
+            (deep_ep_utils.torch.device("cuda:0"), 0),
+        ):
+            setup_obj = object.__new__(dense_setup_mod._DenseSetup)
+            setup_obj._layout = types.SimpleNamespace(layers=(), segment_kinds=(), slot_specs={})
+            setup_obj._store_factory = lambda *_a, **_kw: types.SimpleNamespace(
+                allocate=lambda: None,
+                write_local_rows=lambda: None,
+                export=lambda: None,
+            )
+            setup_obj._slots = {}
+            setup_obj._transfer = types.SimpleNamespace(copy_stream=None)
+            setup_obj._moe_layers = None
+            setup_obj._ops = types.SimpleNamespace(synchronize=lambda: None)
+            setup_obj._config = types.SimpleNamespace(strict=True)
+            setup_obj._device = dev
+            setup_obj._rank = 0
+            with monkeypatch.context() as m:
+                m.setattr(dense_setup_mod, "DenseDWDP", lambda *_a, **_kw: _FakeDenseRuntime())
+                m.setattr(dense_setup_mod.torch.cuda, "current_device", lambda: 1)
+                with reg.building_executor(first):
+                    report = setup_obj._allocate()
+            assert report.ok
+            dense_runtimes.append(setup_obj._runtime)
+            assert [
+                e.size_bytes
+                for e in reg.collect_all(
+                    [
+                        p
+                        for p in reg.default_providers()
+                        if isinstance(p, reg.DwdpDenseWeightsProvider)
+                    ],
+                    device_index=expected_ordinal,
+                )
+            ] == [16 * MB]
+        del dense_runtimes
 
         pools.mark_released(["kv_cache"])
         reg.end_executor(second)
