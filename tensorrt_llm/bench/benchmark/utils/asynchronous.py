@@ -525,6 +525,10 @@ async def async_benchmark(
 
             if duration is None:
                 assert finished_requests == len(requests), "Benchmark failed"
+            elif finished_requests == 0:
+                raise RuntimeError(
+                    "No requests completed before the benchmark deadline. "
+                    "Increase --duration to allow requests to finish.")
             elif finished_requests < len(requests):
                 logger.info(
                     f"Duration limit reached. Processed {finished_requests}/{len(requests)} requests."

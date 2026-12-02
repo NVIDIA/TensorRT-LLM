@@ -541,3 +541,54 @@ async def test_async_benchmark_duration():
     # and finish before the deadline, which is why the CLI rejects that
     # combination.
     assert 1 <= len(stats.requests) < 3
+
+
+@pytest.mark.asyncio
+async def test_async_benchmark_reports_no_completed_requests_at_deadline(monkeypatch):
+    from time import perf_counter_ns
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from tensorrt_llm.bench.benchmark.utils import asynchronous
+
+    now = 0.0
+
+    async def finish_first_turn():
+        nonlocal now
+        now = 1.0
+        return SimpleNamespace(
+            outputs=[SimpleNamespace(token_ids=[3])], finished=True, id=0, decoding_iter=0
+        )
+
+    llm = MagicMock(spec=LLM)
+    llm.args = MagicMock()
+    llm.generate_async.return_value = SimpleNamespace(
+        aresult=AsyncMock(side_effect=finish_first_turn)
+    )
+    tokenizer = MagicMock()
+    tokenizer.apply_chat_template.return_value = [1, 2]
+    tokenizer.decode.return_value = "answer"
+    request = InferenceRequest(task_id=0, input_ids=[1, 2], output_tokens=8, turns=["q1", "q2"])
+
+    monkeypatch.setattr(
+        asynchronous,
+        "time",
+        SimpleNamespace(perf_counter=lambda: now, perf_counter_ns=perf_counter_ns),
+    )
+    monkeypatch.setattr(asynchronous, "EnergyMonitor", MagicMock())
+
+    with pytest.raises(RuntimeError, match="No requests completed before the benchmark deadline"):
+        await asyncio.wait_for(
+            asynchronous.async_benchmark(
+                llm,
+                SamplingParams(),
+                PostprocParams(),
+                [request],
+                False,
+                concurrency=1,
+                tokenizer=tokenizer,
+                duration=1,
+            ),
+            timeout=5,
+        )
+    llm.generate_async.assert_called_once()
