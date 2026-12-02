@@ -549,9 +549,12 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
 
 
 def _create_scheduled_encoder_executor(
-        llm_args: TorchLlmArgs, checkpoint_dir: Optional[str],
-        checkpoint_loader: "BaseCheckpointLoader", startup_timer: _StartupTimer,
-        creation_metrics: dict[str, float]) -> ScheduledEncoderExecutor:
+        llm_args: TorchLlmArgs,
+        checkpoint_dir: Optional[str],
+        checkpoint_loader: "BaseCheckpointLoader",
+        startup_timer: _StartupTimer,
+        creation_metrics: dict[str, float],
+        start_worker: bool = True) -> ScheduledEncoderExecutor:
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
     _check_scheduled_encoder_support(llm_args, mapping)
     dist = Distributed.get(mapping)
@@ -568,10 +571,11 @@ def _create_scheduled_encoder_executor(
         )
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
-    with startup_timer.phase("executor_start_worker",
-                             metrics=creation_metrics,
-                             metric_name="worker_start_seconds"):
-        executor.start_worker()
+    if start_worker:
+        with startup_timer.phase("executor_start_worker",
+                                 metrics=creation_metrics,
+                                 metric_name="worker_start_seconds"):
+            executor.start_worker()
     return executor
 
 
@@ -839,10 +843,12 @@ def _create_py_executor(
             llm_args, checkpoint_dir)
 
     if not is_generation:
-        return _create_scheduled_encoder_executor(llm_args, checkpoint_dir,
+        return _create_scheduled_encoder_executor(llm_args,
+                                                  checkpoint_dir,
                                                   checkpoint_loader,
                                                   _startup_timer,
-                                                  creation_metrics)
+                                                  creation_metrics,
+                                                  start_worker=start_worker)
 
     garbage_collection_gen0_threshold = llm_args.garbage_collection_gen0_threshold
     lora_config = llm_args.lora_config

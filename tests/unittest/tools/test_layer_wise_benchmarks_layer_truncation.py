@@ -93,6 +93,17 @@ def test_filter_moves_onto_a_dropped_name_in_any_order():
     assert entries == {"model.layers.2.w": "mtp", "model.layers.0.w": 0}
 
 
+def test_filter_moves_onto_another_moved_name():
+    # Two next-n layers past 4 layers, cut to 3: layer 5 lands on 4, the name layer 4 leaves.
+    entries = {
+        "model.layers.5.w": "mtp1",
+        "model.layers.4.w": "mtp0",
+        "model.layers.3.w": "dropped",
+    }
+    assert lt.filter_layer_keys(entries, 3, 4) == (1, 2)
+    assert entries == {"model.layers.3.w": "mtp0", "model.layers.4.w": "mtp1"}
+
+
 def test_filter_no_op_when_not_smaller():
     entries = {"model.layers.5.w": 5}
     assert lt.filter_layer_keys(entries, 8, 6) == (0, 0)

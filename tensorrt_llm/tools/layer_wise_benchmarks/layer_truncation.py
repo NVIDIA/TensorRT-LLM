@@ -135,9 +135,11 @@ def filter_layer_keys(entries: Any, n: int, total: int) -> Tuple[int, int]:
             dropped += 1
         else:
             moves.append((key, f"{m.group(1)}{i - total + n}{m.group(3)}"))
-    # Moved after every drop: a new name is the name of a dropped key.
+    # Moved after every drop, all sources deleted before any write: a new name can be the name
+    # of a dropped key or of another moved key (several next-n layers, n + k > total).
     values = [entries[key] for key, _ in moves]
-    for (key, new_key), value in zip(moves, values):
+    for key, _ in moves:
         del entries[key]
+    for (_, new_key), value in zip(moves, values):
         entries[new_key] = value
     return dropped, len(moves)

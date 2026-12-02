@@ -27,6 +27,7 @@ from typing import Optional
 import nvtx
 import torch
 
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -42,21 +43,32 @@ from .runner import Runner
 def select_backend(backend: str, pretrained_model_name_or_path: str, llm_args: dict) -> str:
     """``layers`` or ``engine`` for ``backend``.
 
-    ``auto`` picks the engine for an architecture modeling_v2 routes: its targets have no
-    per-layer modules.
+    ``auto`` picks the engine where a modeling_v2 target, which has no per-layer modules, is
+    built: ``modeling_v2: require`` on a routed architecture, or an architecture with no
+    built-in model. Otherwise the layers path measures the built-in model, as before.
     """
     if backend in ("layers", "engine"):
         return backend
     if backend != "auto":
         raise ValueError(f"backend {backend!r}: one of auto, layers, engine")
-    from tensorrt_llm._torch.modeling_v2._router_index import ModelingV2Mode, registered_routes
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.modeling_v2._router_index import ModelingV2Mode
 
-    if str(llm_args.get("modeling_v2", ModelingV2Mode.AUTO.value)) == ModelingV2Mode.OFF.value:
+    mode = str(llm_args.get("modeling_v2", ModelingV2Mode.AUTO.value))
+    if mode == ModelingV2Mode.OFF.value:
         return "layers"
-    config_path = os.path.join(pretrained_model_name_or_path, "config.json")
+    if os.path.isdir(pretrained_model_name_or_path):
+        config_path = os.path.join(pretrained_model_name_or_path, "config.json")
+    else:
+        from huggingface_hub import hf_hub_download
+
+        config_path = hf_hub_download(pretrained_model_name_or_path, "config.json")
     with open(config_path) as f:
-        architectures = json.load(f).get("architectures") or [None]
-    return "engine" if architectures[0] in registered_routes() else "layers"
+        architecture = (json.load(f).get("architectures") or [None])[0]
+    if architecture not in _router_index.registered_routes():
+        return "layers"
+    v2_only = architecture in _router_index._V2_ONLY_ARCHITECTURES
+    return "engine" if v2_only or mode == ModelingV2Mode.REQUIRE.value else "layers"
 
 
 def merge_llm_args(base: dict, override: dict) -> dict:
@@ -127,11 +139,29 @@ class EngineRunner:
         self.layer_indices = list(layer_indices)
         n = prefix_num_layers(self.layer_indices)
         total = layer_truncation.checkpoint_num_layers(pretrained_model_name_or_path)
-        num_layers = n if total is not None and n < total else None
-        with Runner.truncate_layers_ctx(pretrained_model_name_or_path, num_layers):
-            self.executor = create_py_executor(
+        if total is None:
+            raise ValueError(
+                f"{pretrained_model_name_or_path}: the engine path reads the layer count from a "
+                "local checkpoint's config.json; pass the checkpoint directory"
+            )
+        if n > total:
+            raise ValueError(f"layer_indices 0..{n - 1}: the checkpoint has {total} layers")
+        num_layers = n if n < total else None
+        load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+        with Runner.truncate_layers_ctx(
+            pretrained_model_name_or_path,
+            num_layers,
+            reads_checkpoint=str(load_format).upper() != "DUMMY",
+        ):
+            executor = create_py_executor(
                 llm_args, checkpoint_dir=pretrained_model_name_or_path, start_worker=False
             )
+        if not isinstance(executor, PyExecutor):
+            raise TypeError(
+                f"{pretrained_model_name_or_path} builds a {type(executor).__name__}; the engine "
+                "path replays a generation model's steps"
+            )
+        self.executor = executor
         self.model_engine = self.executor.model_engine
         self.resource_manager = self.executor.resource_manager
         self.kv_cache_manager = self.resource_manager.get_resource_manager(
@@ -221,7 +251,8 @@ class EngineRunner:
         """One generation step of ``batch_size`` requests; the arguments mirror ``Runner``.
 
         Each request has ``seq_len_kv_cache`` cached tokens and ``seq_len_q`` tokens per step
-        (1 + the draft).
+        (1 + the draft). The seeded input ids reach the model through the CUDA graph's static
+        inputs; without CUDA graphs a step feeds the dummy requests' own tokens.
         """
         if run_type != "GEN":
             raise NotImplementedError("the engine path measures generation steps only")
@@ -231,30 +262,35 @@ class EngineRunner:
         # Every problem spec starts from the same cache contents; replays then update the
         # recurrent state in place, deterministically.
         fill_random_(self._cache_regions, self.seed)
-        vocab_size = self.model_config.pretrained_config.vocab_size
-        generator = torch.Generator(device="cuda").manual_seed(self.seed)
-        self._input_ids = torch.randint(
-            0,
-            vocab_size,
-            (batch_size * seq_len_q,),
-            dtype=torch.int32,
-            device="cuda",
-            generator=generator,
-        )
+        graph_runner = self.model_engine.cuda_graph_runner
+        expect_graph = graph_runner is not None and graph_runner.enabled
+        self._input_ids = None
+        if expect_graph:
+            vocab_size = self.model_config.pretrained_config.vocab_size
+            generator = torch.Generator(device="cuda").manual_seed(self.seed)
+            self._input_ids = torch.randint(
+                0,
+                vocab_size,
+                (batch_size * seq_len_q,),
+                dtype=torch.int32,
+                device="cuda",
+                generator=generator,
+            )
         enable_spec_decode = draft_len > 0 or (
             self.model_engine.spec_config is not None
             and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
         )
-        graph_runner = self.model_engine.cuda_graph_runner
-        expect_graph = graph_runner is not None and graph_runner.enabled
         checked = [False]
 
         def run_pack(*, check=False, events=None, nvtx_message=None):
             # events=(start, end) and the NVTX range open just before the graph replay, after
             # the engine's host-side input preparation, so both cover the step's GPU work only.
             self._replayed = None
-            self._start_event = events[0] if events is not None else None
+            # With a CUDA graph the pre-replay hook records the start event.
+            self._start_event = events[0] if events is not None and expect_graph else None
             self._nvtx_message = nvtx_message if expect_graph else None
+            if events is not None and not expect_graph:
+                events[0].record()
             with (
                 nvtx.annotate(nvtx_message)
                 if nvtx_message is not None and not expect_graph

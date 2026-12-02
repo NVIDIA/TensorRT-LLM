@@ -644,14 +644,17 @@ class Runner:
 
     @staticmethod
     @contextlib.contextmanager
-    def truncate_layers_ctx(checkpoint_dir: str, num_layers: Optional[int]):
+    def truncate_layers_ctx(
+        checkpoint_dir: str, num_layers: Optional[int], reads_checkpoint: bool = True
+    ):
         """Build the model at ``checkpoint_dir`` with only its first ``num_layers`` decoder layers.
 
         Inside the context its config, per-layer quantization config and checkpoint weights hide
         layers ``num_layers..`` (see ``layer_truncation``); other checkpoints (a drafter) are
         untouched. A modeling_v2 route that pins the checkpoint's shape and refuses the truncated
-        config routes again on the original one. Raises on exit if no checkpoint key was hidden,
-        so a renamed loader hook cannot silently build the full model.
+        config routes again on the original one. With ``reads_checkpoint`` (any load format but
+        DUMMY), raises on exit if no checkpoint key was hidden, so a renamed loader hook cannot
+        silently build the full model.
         """
         if num_layers is None:
             yield
@@ -742,7 +745,7 @@ class Runner:
             ModelConfig.from_pretrained = from_pretrained_orig
             model_loader_module._load_checkpoint_into_model = load_checkpoint_orig
             _router_index._ROUTES.update(routes_orig)
-        if not hidden[0]:
+        if reads_checkpoint and not hidden[0]:
             raise RuntimeError(
                 f"Layer-wise benchmarks: truncating to {num_layers} layers hid no checkpoint "
                 "tensor; the loader no longer copies weights through _copy_weights_into_model"
