@@ -45,7 +45,6 @@ from tensorrt_llm._torch.kernels.blackwell.moe_router_gemm import (
     _ld_shared_v4_b32,
     _tcgen05_after_sync,
 )
-from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 try:
@@ -1393,6 +1392,24 @@ _V4_COMPILED_CACHE: dict[tuple, object] = {}
 
 
 @functools.lru_cache(maxsize=None)
+def _device_sm_version(device_index: int) -> int:
+    prop = torch.cuda.get_device_properties(device_index)
+    return prop.major * 10 + prop.minor
+
+
+def _sm_version(device: Optional[torch.device] = None) -> int:
+    if not torch.cuda.is_available():
+        return -1
+    if device is None:
+        device_index = torch.cuda.current_device()
+    elif device.type != "cuda":
+        return -1
+    else:
+        device_index = device.index if device.index is not None else torch.cuda.current_device()
+    return _device_sm_version(device_index)
+
+
+@functools.lru_cache(maxsize=None)
 def _device_sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
@@ -1410,9 +1427,9 @@ def supports_fused_router_quant(
     min_rows: int = FUSED_ROUTER_MIN_ROWS,
 ) -> bool:
     """Return True if the SM103 2-CTA fused router+quant kernel supports ``(x, weight)``."""
-    if get_sm_version() != 103:
+    if not (x.is_cuda and weight.is_cuda and weight.device == x.device):
         return False
-    if not (x.is_cuda and weight.is_cuda):
+    if _sm_version(x.device) != 103:
         return False
     if x.ndim != 2 or weight.ndim != 2:
         return False
@@ -1550,9 +1567,10 @@ def prewarm(
     has_count_mask: bool = False,
     has_unrouted: bool = False,
     use_pdl: bool = True,
+    device: Optional[torch.device] = None,
 ) -> bool:
     """Compile the SM103 fused router+quant specialization ahead of CUDA graph capture."""
-    if get_sm_version() != 103 or torch.cuda.is_current_stream_capturing():
+    if _sm_version(device) != 103 or torch.cuda.is_current_stream_capturing():
         return False
     return (
         _get_v4_compiled(
@@ -1610,43 +1628,61 @@ def fused_router_gemm_quant_route(
     """
     if not supports_fused_router_quant(x, weight, min_rows=min_rows):
         return False
+    dev = x.device
     m, k = x.shape
     e = weight.shape[0]
     if (
         not 0 < top_k <= FUSED_ROUTER_MAX_TOP_K
+        or selection_bias.device != dev
         or selection_bias.shape != (e,)
         or selection_bias.dtype != torch.float32
         or not selection_bias.is_contiguous()
+        or global_scale.device != dev
         or global_scale.dtype != torch.float32
         or global_scale.numel() < 1
+        or not global_scale.is_contiguous()
+        or ids.device != dev
         or ids.shape != (m, top_k)
         or ids.dtype != torch.int32
         or not ids.is_contiguous()
+        or weights.device != dev
         or weights.dtype not in (torch.float32, torch.bfloat16)
         or weights.ndim != 2
         or weights.shape[1] != top_k
         or not weights.is_contiguous()
+        or x_fp4_u8.device != dev
+        or x_fp4_u8.element_size() != 1
         or x_fp4_u8.shape != (m, k // 2)
         or not x_fp4_u8.is_contiguous()
         or x_fp4_u8.data_ptr() % 8 != 0
+        or x_sf.device != dev
+        or x_sf.element_size() != 1
         or x_sf.shape != (m, k // 16)
         or not x_sf.is_contiguous()
         or x_sf.data_ptr() % 32 != 0
     ):
         return False
+    if (x_fp8_u8 is None) != (x_sf8 is None):
+        return False
     with_mxfp8 = x_fp8_u8 is not None and x_sf8 is not None
     with_sh_nv4 = (not with_mxfp8) and shared_nvfp4_sf is not None
     if with_mxfp8 and (
-        x_fp8_u8.shape != (m, k)
+        x_fp8_u8.device != dev
+        or x_fp8_u8.element_size() != 1
+        or x_fp8_u8.shape != (m, k)
         or not x_fp8_u8.is_contiguous()
         or x_fp8_u8.data_ptr() % 16 != 0
+        or x_sf8.device != dev
+        or x_sf8.element_size() != 1
         or not x_sf8.is_contiguous()
         or x_sf8.data_ptr() % 16 != 0
         or x_sf8.numel() < ((m + 127) // 128) * 128 * (k // 32)
     ):
         return False
     if with_sh_nv4 and (
-        not shared_nvfp4_sf.is_contiguous()
+        shared_nvfp4_sf.device != dev
+        or shared_nvfp4_sf.element_size() != 1
+        or not shared_nvfp4_sf.is_contiguous()
         or shared_nvfp4_sf.data_ptr() % 16 != 0
         or shared_nvfp4_sf.numel() < ((m + 127) // 128) * 128 * (k // 16)
     ):
@@ -1654,7 +1690,8 @@ def fused_router_gemm_quant_route(
     staged = staged_ids is not None
     if staged:
         if (
-            staged_ids.dtype not in (torch.int32, torch.int64)
+            staged_ids.device != dev
+            or staged_ids.dtype not in (torch.int32, torch.int64)
             or staged_ids.ndim != 2
             or staged_ids.shape[0] < m
             or staged_ids.shape[1] != top_k
@@ -1666,24 +1703,49 @@ def fused_router_gemm_quant_route(
         return False
     staged_i64 = staged and (staged_ids.dtype == torch.int64)
     remap = slot_of_expert is not None
-    if remap and (slot_of_expert.dtype != torch.int32 or not slot_of_expert.is_contiguous()):
-        return False
     if replicas and not remap:
+        return False
+    if remap and (
+        slot_of_expert.device != dev
+        or slot_of_expert.dtype != torch.int32
+        or not slot_of_expert.is_contiguous()
+        or (
+            slot_of_expert.ndim != 1 or slot_of_expert.numel() <= e
+            if replicas
+            else slot_of_expert.shape != (e,)
+        )
+    ):
         return False
     has_count = count_hist is not None
     if has_count and (
         count_flag is None
         or count_bound is None
+        or count_hist.device != dev
         or count_hist.shape != (e,)
         or count_hist.dtype != torch.int32
         or not count_hist.is_contiguous()
+        or count_flag.device != dev
+        or count_flag.dtype != torch.int32
+        or count_flag.numel() < 1
+        or not count_flag.is_contiguous()
+        or count_bound.device != dev
+        or count_bound.dtype != torch.int32
+        or count_bound.numel() < 1
+        or not count_bound.is_contiguous()
     ):
         return False
     has_count_mask = has_count and (count_rows is not None)
-    if has_count_mask and not count_rows.is_contiguous():
+    if has_count_mask and (
+        count_rows.device != dev or count_rows.dtype != torch.int8 or not count_rows.is_contiguous()
+    ):
         return False
     has_unrouted = unrouted_u8 is not None
-    if has_unrouted and (unrouted_u8.numel() < m or not unrouted_u8.is_contiguous()):
+    if has_unrouted and (
+        unrouted_u8.device != dev
+        or unrouted_u8.element_size() != 1
+        or unrouted_u8.numel() < m
+        or not unrouted_u8.is_contiguous()
+    ):
         return False
     weights_bf16 = weights.dtype == torch.bfloat16
     fn = _get_v4_compiled(

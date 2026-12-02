@@ -8,7 +8,12 @@ import torch
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import shared_activation_buffers
 from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
-from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
+    ROUTING_TABLE_TILES,
+    dsv4_route,
+    dsv4_route_nvfp4_quant,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -196,28 +201,142 @@ def test_fused_router_quant_parity_with_stock(
 
 
 @torch.inference_mode()
-def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock():
-    """Back-to-back CUDA Graph replay at >74 clusters with producer/consumer kernels under PDL.
+def test_fused_router_quant_shared_sf_replicas_and_unrouted():
+    """Verify shared_nvfp4_sf 128x4 swizzle (incl. partial final atom), replica hashing, and
+    unrouted-row masking in one direct V4 launch."""
+    num_tokens, bucket_rows = 8300, 8704  # 8300 % 128 = 108 live + 20 padded rows in last atom
+    x, weight, bias, global_scale = _make_inputs(num_tokens, seed=31)
+    # Give each of the four 32-row quarters distinct scale magnitudes to catch quarter swaps.
+    quarter = (torch.arange(num_tokens, device="cuda") // 32) % 4
+    x.mul_((0.5 + 1.5 * quarter).to(x.dtype).unsqueeze(1))
+    # Force expert 0 into top-1 on every routed row so replica hashing is deterministic.
+    bias = bias.clone()
+    bias[0] = 50.0
 
-    Guards against 2-CTA TMEM/PDL resource deadlocks and pre-wait stale reads when captured with
-    adjacent producer and consumer kernels on the same stream.
+    # Replica table: expert 0 has 3 copies -> slots [500, 501, 502]; others have 1 copy -> [e].
+    header = torch.empty(NUM_EXPERTS, dtype=torch.int32, device="cuda")
+    payload = torch.empty(NUM_EXPERTS + 2, dtype=torch.int32, device="cuda")
+    header[0] = (3 << 16) | 0
+    payload[0:3] = torch.tensor([500, 501, 502], dtype=torch.int32, device="cuda")
+    other = torch.arange(1, NUM_EXPERTS, dtype=torch.int32, device="cuda")
+    header[1:] = (1 << 16) | (other + 2)
+    payload[3:] = other
+    replica_table = torch.cat([header, payload]).contiguous()
+
+    unrouted_u8 = torch.zeros(num_tokens, dtype=torch.uint8, device="cuda")
+    unrouted_u8[0] = 1
+    unrouted_u8[128] = 1
+
+    ids = torch.empty((num_tokens, TOP_K), dtype=torch.int32, device="cuda")
+    weights = torch.full((bucket_rows, TOP_K), 7.0, dtype=torch.float32, device="cuda")
+    staged_ids = torch.full((bucket_rows, TOP_K), 99, dtype=torch.int64, device="cuda")
+    x_fp4 = torch.empty((num_tokens, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda")
+    x_sf = torch.empty((num_tokens, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda")
+    shared_sf = torch.full(
+        (((num_tokens + 127) // 128) * 128 * (HIDDEN_SIZE // 16),),
+        255,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    hist = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device="cuda")
+    flag = torch.ones(1, dtype=torch.int32, device="cuda")
+    bound = torch.tensor([-1], dtype=torch.int32, device="cuda")
+
+    ran = frq.fused_router_gemm_quant_route(
+        x,
+        weight,
+        bias,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        ids,
+        weights,
+        x_fp4,
+        x_sf,
+        staged_ids=staged_ids,
+        slot_of_expert=replica_table,
+        replicas=True,
+        count_hist=hist,
+        count_flag=flag,
+        count_bound=bound,
+        unrouted_u8=unrouted_u8,
+        use_pdl=True,
+        shared_nvfp4_sf=shared_sf,
+    )
+    assert ran is True
+
+    # 1. Shared NVFP4 SF 128x4 atom layout matches padded row-major x_sf byte-for-byte.
+    padded_sf = torch.nn.functional.pad(x_sf, (0, 0, 0, -num_tokens % 128))
+    ref_shared_sf = (
+        padded_sf.view((num_tokens + 127) // 128, 4, 32, HIDDEN_SIZE // 64, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(-1)
+        .contiguous()
+    )
+    torch.testing.assert_close(shared_sf, ref_shared_sf, atol=0, rtol=0)
+
+    # 2. Unrouted rows get -1 IDs and 0.0 weights; adjacent routed rows keep normal outputs.
+    for row in (0, 128):
+        assert (ids[row] == -1).all()
+        assert (staged_ids[row] == -1).all()
+        assert (weights[row] == 0.0).all()
+    for row in (1, 2, 3, 129):
+        assert int(ids[row, 0].item()) == 0
+        assert float(weights[row, 0].item()) > 0.0
+    assert (staged_ids[num_tokens:] == -1).all()
+    assert (weights[num_tokens:] == 0.0).all()
+
+    # 3. Replica hashing maps routed rows picking expert 0 to distinct copies [500, 501, 502].
+    routed_rows = ~unrouted_u8.bool()
+    assert (ids[routed_rows, 0] == 0).all()
+    row_idx = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+    expected_copies = ((row_idx * 0x9E3779B1) & 0xFFFFFFFF) >> 16
+    expected_slots = torch.tensor([500, 501, 502], dtype=torch.int64, device="cuda")[
+        expected_copies % 3
+    ]
+    # Rows 1, 2, 10 hash to copies 0, 2, 1 respectively (covering all 3 copies).
+    assert staged_ids[1, 0].item() == 500
+    assert staged_ids[2, 0].item() == 502
+    assert staged_ids[10, 0].item() == 501
+    torch.testing.assert_close(staged_ids[:num_tokens][routed_rows, 0], expected_slots[routed_rows])
+
+    # 4. Counter histogram excludes unrouted rows and matches routed picks exactly.
+    expected_hist = torch.bincount(ids[routed_rows].reshape(-1).long(), minlength=NUM_EXPERTS).to(
+        torch.int32
+    )
+    torch.testing.assert_close(hist, expected_hist, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(monkeypatch):
+    """Back-to-back CUDA Graph replay at >74 clusters with chained PDL-to-PDL launches.
+
+    Captures two consecutive PDL-enabled FusedRouterV4 launches (512-col 2-CTA TMEM each) followed
+    by a PDL-enabled ``dsv4_route`` consumer in one CUDA Graph, directly exercising the hardware
+    programmatic dependency handoff under back-to-back replays and mutated inputs.
     """
+    monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
     num_tokens = 20480  # 80 clusters > 74 SM103 single-wave cap (persistent loop).
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=42)
     x_next, _, bias_next, _ = _make_inputs(num_tokens, seed=99)
     x_src = x.clone()
     bias_src = bias.clone()
+    downstream_logits = torch.randn(32, NUM_EXPERTS, dtype=torch.float32, device="cuda")
 
-    staged = (
-        torch.full((num_tokens, TOP_K), -1, dtype=torch.int64, device="cuda"),
-        torch.zeros((num_tokens, TOP_K), dtype=torch.float32, device="cuda"),
-        torch.empty((num_tokens, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda"),
-        torch.empty((num_tokens, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda"),
-    )
+    def _alloc_staged():
+        return (
+            torch.full((num_tokens, TOP_K), -1, dtype=torch.int64, device="cuda"),
+            torch.zeros((num_tokens, TOP_K), dtype=torch.float32, device="cuda"),
+            torch.empty((num_tokens, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda"),
+            torch.empty((num_tokens, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda"),
+        )
+
+    staged_a = _alloc_staged()
+    staged_b = _alloc_staged()
     x_fp8, x_sf8 = shared_activation_buffers(num_tokens, HIDDEN_SIZE, x.device)
     deferred = frq.DeferredRouterGemm(x, weight)
 
-    # Warm-compile outside capture.
+    # Warm-compile both PDL-enabled kernels outside capture.
     dsv4_route_nvfp4_quant(
         deferred,
         bias,
@@ -226,17 +345,19 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock():
         TOP_K,
         ROUTED_SCALING_FACTOR,
         torch.float32,
-        staged=staged,
+        staged=staged_a,
         mxfp8=(x_fp8, x_sf8),
     )
+    dsv4_route(downstream_logits, bias, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE)
     torch.cuda.synchronize()
+    assert any(key[-1] is True for key in frq._V4_COMPILED_CACHE)
 
-    # Capture producer -> FusedRouterV4 -> dependent consumer in one CUDA Graph.
+    # Capture producer -> FusedRouterV4(PDL=1) -> FusedRouterV4(PDL=1) -> dsv4_route(PDL=1).
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         x.copy_(x_src)
         bias.copy_(bias_src)
-        g_ids, g_w, g_fp4, g_sf, _ = dsv4_route_nvfp4_quant(
+        g1_ids, g1_w, g1_fp4, g1_sf, _ = dsv4_route_nvfp4_quant(
             deferred,
             bias,
             x,
@@ -244,11 +365,23 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock():
             TOP_K,
             ROUTED_SCALING_FACTOR,
             torch.float32,
-            staged=staged,
+            staged=staged_a,
             mxfp8=(x_fp8, x_sf8),
         )
-        # Dependent consumer reads all outputs immediately after PDL launch_dependents.
-        checksum = g_w.sum() + g_ids.float().sum() + g_fp4.float().sum() + g_sf.float().sum()
+        g2_ids, g2_w, g2_fp4, g2_sf, _ = dsv4_route_nvfp4_quant(
+            deferred,
+            bias,
+            x,
+            global_scale,
+            TOP_K,
+            ROUTED_SCALING_FACTOR,
+            torch.float32,
+            staged=staged_b,
+            mxfp8=(x_fp8, x_sf8),
+        )
+        pdl_ids, pdl_w, _ = dsv4_route(
+            downstream_logits, bias, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
+        )
 
     # Back-to-back replays without host sync between iterations.
     for step in range(40):
@@ -268,16 +401,44 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock():
         ROUTED_SCALING_FACTOR,
         torch.float32,
     )
-    torch.testing.assert_close(g_fp4, ref_fp4, atol=0, rtol=0)
-    torch.testing.assert_close(g_sf, ref_sf, atol=0, rtol=0)
-    _assert_routing_close(g_ids, g_w, ref_ids, ref_w, torch.float32)
-    expected_checksum = g_w.sum() + g_ids.float().sum() + g_fp4.float().sum() + g_sf.float().sum()
-    torch.testing.assert_close(checksum, expected_checksum, atol=0, rtol=0)
+    for g_ids, g_w, g_fp4, g_sf in (
+        (g1_ids, g1_w, g1_fp4, g1_sf),
+        (g2_ids, g2_w, g2_fp4, g2_sf),
+    ):
+        torch.testing.assert_close(g_fp4, ref_fp4, atol=0, rtol=0)
+        torch.testing.assert_close(g_sf, ref_sf, atol=0, rtol=0)
+        _assert_routing_close(g_ids, g_w, ref_ids, ref_w, torch.float32)
+    ref_pdl_ids, ref_pdl_w, _ = dsv4_route(
+        downstream_logits, bias_next, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
+    )
+    torch.testing.assert_close(pdl_ids, ref_pdl_ids, atol=0, rtol=0)
+    torch.testing.assert_close(pdl_w, ref_pdl_w, atol=0, rtol=0)
+
+
+def _assert_same_routing_tables(
+    got: torch.Tensor, want: torch.Tensor, ids: torch.Tensor, top_k: int
+) -> None:
+    """Verify live routing-table entries match ``want`` up to row order inside each expert."""
+    flat = ids.flatten().long()
+    n = flat.numel()
+    assert got.shape == want.shape
+    for t, tile in enumerate(ROUTING_TABLE_TILES):
+        num_ctas = int(want[t, 4, 0].item())
+        assert got[t, 4, :2].tolist() == want[t, 4, :2].tolist()
+        for row in (2, 3):
+            assert torch.equal(got[t, row, :num_ctas], want[t, row, :num_ctas])
+        live = want[t, 0, :n] >= 0
+        assert torch.equal(got[t, 0, :n] >= 0, live)
+        tokens = torch.arange(n, device=ids.device)[live] // top_k
+        e2p = got[t, 0, :n][live].long()
+        assert e2p.unique().numel() == e2p.numel()
+        assert torch.equal(got[t, 2, e2p // tile].long(), flat[live])
+        assert torch.equal(got[t, 1, e2p].long(), tokens)
 
 
 @torch.inference_mode()
 def test_fused_router_quant_fail_closed_fallback(monkeypatch):
-    """Fail-closed fallback to dsv3_router_gemm_op + DSv4RouteNvfp4QuantKernel."""
+    """Fail-closed fallback to dsv3_router_gemm_op + DSv4RouteNvfp4QuantKernel and guard checks."""
     # 1. Small M (< FUSED_ROUTER_MIN_ROWS) falls back cleanly.
     x_sm, weight, bias, global_scale = _make_inputs(128, seed=7)
     got = dsv4_route_nvfp4_quant(
@@ -301,7 +462,7 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
     for g, w in zip(got[:4], want[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
 
-    # 2. Routing tables + one_cluster falls back without crashing on DeferredRouterGemm.
+    # 2. Routing tables + one_cluster falls back and produces valid live routing-table entries.
     x_tbl = x_sm[:8].contiguous()
     got_tbl = dsv4_route_nvfp4_quant(
         frq.DeferredRouterGemm(x_tbl, weight),
@@ -327,13 +488,120 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
     )
     for g, w in zip(got_tbl[:4], want_tbl[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
-    assert (
-        got_tbl[4] is not None and want_tbl[4] is not None and got_tbl[4].shape == want_tbl[4].shape
-    )
+    assert got_tbl[4] is not None and want_tbl[4] is not None
+    _assert_same_routing_tables(got_tbl[4], want_tbl[4], got_tbl[0], TOP_K)
 
-    # 3. Non-SM103 GPU falls back Fail-Closed even at M >= FUSED_ROUTER_MIN_ROWS.
+    # 3. Distinct same-shape router input vs quantization input routes on deferred.x, quantizes x.
     x_lg, weight_lg, bias_lg, gs_lg = _make_inputs(frq.FUSED_ROUTER_MIN_ROWS, seed=11)
-    monkeypatch.setattr(frq, "get_sm_version", lambda: 100)
+    x_quant_other = (-x_lg).contiguous()
+    got_dist = dsv4_route_nvfp4_quant(
+        frq.DeferredRouterGemm(x_lg, weight_lg),
+        bias_lg,
+        x_quant_other,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+    )
+    want_dist = dsv4_route_nvfp4_quant(
+        _stock_logits(x_lg, weight_lg),
+        bias_lg,
+        x_quant_other,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+    )
+    for g, w in zip(got_dist[:4], want_dist[:4]):
+        torch.testing.assert_close(g, w, atol=0, rtol=0)
+
+    # 4. Direct Fail-Closed guard rejections leave sentinel outputs unchanged.
+    m = x_lg.shape[0]
+    sentinel_ids = torch.full((m, TOP_K), -7, dtype=torch.int32, device="cuda")
+    sentinel_w = torch.full((m, TOP_K), -3.0, dtype=torch.float32, device="cuda")
+    sentinel_fp4 = torch.full((m, HIDDEN_SIZE // 2), 0xA5, dtype=torch.uint8, device="cuda")
+    sentinel_sf = torch.full((m, HIDDEN_SIZE // 16), 0x5A, dtype=torch.uint8, device="cuda")
+    sentinel_hist = torch.full((NUM_EXPERTS,), 13, dtype=torch.int32, device="cuda")
+
+    # CPU selection_bias rejected without touching outputs.
+    assert not frq.fused_router_gemm_quant_route(
+        x_lg,
+        weight_lg,
+        bias_lg.cpu(),
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        sentinel_ids,
+        sentinel_w,
+        sentinel_fp4,
+        sentinel_sf,
+    )
+    # Empty count_flag rejected without modifying histogram.
+    assert not frq.fused_router_gemm_quant_route(
+        x_lg,
+        weight_lg,
+        bias_lg,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        sentinel_ids,
+        sentinel_w,
+        sentinel_fp4,
+        sentinel_sf,
+        count_hist=sentinel_hist,
+        count_flag=torch.empty(0, dtype=torch.int32, device="cuda"),
+        count_bound=torch.tensor([-1], dtype=torch.int32, device="cuda"),
+    )
+    # Short and non-contiguous unrouted_u8 masks rejected.
+    assert not frq.fused_router_gemm_quant_route(
+        x_lg,
+        weight_lg,
+        bias_lg,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        sentinel_ids,
+        sentinel_w,
+        sentinel_fp4,
+        sentinel_sf,
+        unrouted_u8=torch.zeros(m - 1, dtype=torch.uint8, device="cuda"),
+    )
+    assert not frq.fused_router_gemm_quant_route(
+        x_lg,
+        weight_lg,
+        bias_lg,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        sentinel_ids,
+        sentinel_w,
+        sentinel_fp4,
+        sentinel_sf,
+        unrouted_u8=torch.zeros(m * 2, dtype=torch.uint8, device="cuda")[::2],
+    )
+    # Wrong-length remap table rejected.
+    assert not frq.fused_router_gemm_quant_route(
+        x_lg,
+        weight_lg,
+        bias_lg,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        sentinel_ids,
+        sentinel_w,
+        sentinel_fp4,
+        sentinel_sf,
+        staged_ids=torch.full((m, TOP_K), -1, dtype=torch.int64, device="cuda"),
+        slot_of_expert=torch.arange(NUM_EXPERTS - 1, dtype=torch.int32, device="cuda"),
+    )
+    assert (sentinel_ids == -7).all()
+    assert (sentinel_w == -3.0).all()
+    assert (sentinel_fp4 == 0xA5).all()
+    assert (sentinel_sf == 0x5A).all()
+    assert (sentinel_hist == 13).all()
+
+    # 5. Non-SM103 GPU falls back Fail-Closed even at M >= FUSED_ROUTER_MIN_ROWS.
+    monkeypatch.setattr(frq, "_sm_version", lambda _dev=None: 100)
     assert not frq.supports_fused_router_quant(x_lg, weight_lg)
     got_fb = dsv4_route_nvfp4_quant(
         frq.DeferredRouterGemm(x_lg, weight_lg),
@@ -356,7 +624,7 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
     for g, w in zip(got_fb[:4], want_fb[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
 
-    # 4. Uncompiled V4 specialization during CUDA Graph capture fails closed to fallback.
+    # 6. Uncompiled V4 specialization during CUDA Graph capture fails closed to fallback.
     monkeypatch.undo()
     monkeypatch.setattr(frq, "_V4_COMPILED_CACHE", {})
     # Pre-warm fallback kernel for this shape outside capture.

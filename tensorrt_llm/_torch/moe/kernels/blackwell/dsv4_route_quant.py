@@ -19,7 +19,6 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
 )
-from tensorrt_llm._utils import get_sm_version
 
 from . import dsv4_route_one as route_one
 
@@ -1294,6 +1293,17 @@ def _routing_tables(
     return torch.empty((len(tiles), 5, width), dtype=torch.int32, device=device)
 
 
+def _is_same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when ``a`` and ``b`` refer to the exact same logical tensor view."""
+    return (
+        a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.data_ptr() == b.data_ptr()
+    )
+
+
 def dsv4_route_nvfp4_quant(
     router_logits: Union[torch.Tensor, "RouterLogitPartials"],  # noqa: F821
     selection_bias: torch.Tensor,
@@ -1344,15 +1354,19 @@ def dsv4_route_nvfp4_quant(
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
-    from .dsv4_fused_router_quant import DeferredRouterGemm, fused_router_gemm_quant_route
+    from .dsv4_fused_router_quant import (
+        DeferredRouterGemm,
+        _sm_version,
+        fused_router_gemm_quant_route,
+    )
 
     deferred_router: Optional[DeferredRouterGemm] = None
     if isinstance(router_logits, DeferredRouterGemm):
         deferred_router = router_logits
-        if deferred_router.x.shape != x.shape:
+        if deferred_router.x.shape[0] != x.shape[0]:
             raise ValueError(
-                f"DeferredRouterGemm input shape {tuple(deferred_router.x.shape)} "
-                f"does not match x shape {tuple(x.shape)}"
+                f"DeferredRouterGemm row count {deferred_router.x.shape[0]} "
+                f"does not match x row count {x.shape[0]}"
             )
         num_tokens = deferred_router.x.shape[0]
         num_experts = deferred_router.weight.shape[0]
@@ -1423,6 +1437,7 @@ def dsv4_route_nvfp4_quant(
         if (
             num_tokens > 0
             and not with_routing_tables
+            and _is_same_tensor_view(deferred_router.x, x)
             and fused_router_gemm_quant_route(
                 x,
                 deferred_router.weight,
@@ -1451,17 +1466,18 @@ def dsv4_route_nvfp4_quant(
                 rows = slice(0, num_tokens)
                 return ids, weights[rows], x_fp4[rows].view(torch.uint8), x_sf[rows], None
             return ids, weights, x_fp4.view(torch.uint8), x_sf, None
+        router_x = deferred_router.x
         if num_tokens == 0:
-            logits = x.new_empty((0, num_experts), dtype=torch.float32)
-        elif x.dtype == torch.bfloat16 and deferred_router.weight.dtype == torch.bfloat16:
+            logits = router_x.new_empty((0, num_experts), dtype=torch.float32)
+        elif router_x.dtype == torch.bfloat16 and deferred_router.weight.dtype == torch.bfloat16:
             logits = torch.ops.trtllm.dsv3_router_gemm_op(
-                x.contiguous(),
+                router_x.contiguous(),
                 deferred_router.weight.contiguous().t(),
                 bias=None,
                 out_dtype=torch.float32,
             )
         else:
-            logits = torch.nn.functional.linear(x, deferred_router.weight).float()
+            logits = torch.nn.functional.linear(router_x, deferred_router.weight).float()
     if (
         one_cluster
         and tables is not None
@@ -1502,7 +1518,7 @@ def dsv4_route_nvfp4_quant(
             mxfp8 is not None,
             replicas,
             num_local=num_local,
-            pdl=bool(TRTLLM_ENABLE_PDL) and not with_routing_tables and get_sm_version() == 103,
+            pdl=bool(TRTLLM_ENABLE_PDL) and not with_routing_tables and _sm_version(device) == 103,
             cta_scoring=_cta_scoring(num_tokens, num_experts),
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
