@@ -5,6 +5,7 @@
 import hashlib
 import struct
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Protocol
 
@@ -344,8 +345,9 @@ def _assert_streamed_hash_matches_reference(
 ) -> None:
     reference = hash_lib()
     if uuid is not None:
-        reference.update(b"<uuid-v2>" + _reference_serialize(uuid))
-    reference.update(_reference_content(item))
+        reference.update(b"trtllm.mm.hash.uuid.v2" + _reference_serialize((modality, uuid)))
+    else:
+        reference.update(_reference_content(item))
 
     uuids = None if uuid is None else {modality: [uuid]}
     hashes, actual_uuids = MultimodalHasher.apply_mm_hashes(
@@ -482,31 +484,29 @@ def test_bfloat16_hash_above_numpy_rank_limit() -> None:
     ]
 
 
-@pytest.mark.parametrize("uuids", [None, {"image": ["client"]}])
-def test_encoded_media_identity_uses_file_contents(tmp_path, uuids) -> None:
-    path = tmp_path / "item"
-    path.write_bytes(b"first")
-    first = MultimodalHasher.apply_mm_hashes({"image": [path]}, uuids)
-    assert first == MultimodalHasher.apply_mm_hashes({"image": [b"first"]}, uuids)
-    path.write_bytes(b"second")
-    assert first != MultimodalHasher.apply_mm_hashes({"image": [path]}, uuids)
-    with pytest.raises(ValueError, match="file could not be read"):
-        MultimodalHasher.apply_mm_hashes({"image": [tmp_path / "missing"]}, uuids)
+def test_uuid_identity_does_not_read_a_path(tmp_path: Path) -> None:
+    uuids: dict[str, list[str | None]] = {"image": ["client"]}
+    assert MultimodalHasher.apply_mm_hashes(
+        {"image": [tmp_path / "missing"]}, uuids
+    ) == MultimodalHasher.apply_mm_hashes({"image": [b"content"]}, uuids)
 
 
-def test_public_hash_helper_treats_strings_as_text(tmp_path, monkeypatch):
-    def unexpected_read(*args):
+@pytest.mark.parametrize("hash_items", [apply_mm_hashes, MultimodalHasher.apply_mm_hashes])
+def test_hash_helper_treats_strings_as_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hash_items: Callable[..., md.MMHashResult]
+) -> None:
+    def unexpected_read(*args: object) -> None:
         pytest.fail("Content hashing tried to read a locator")
 
-    monkeypatch.setattr("tensorrt_llm.inputs.multimodal._encoded_media_bytes", unexpected_read)
+    monkeypatch.setattr("tensorrt_llm.inputs.media_io.read_media_bytes", unexpected_read)
     items = ["opaque-id", str(tmp_path / "image.png"), "https://example.org/image.png"]
-    hashes, uuids = apply_mm_hashes({"image": items}, hash_lib=hashlib.sha256)
+    hashes, uuids = hash_items({"image": items}, hash_lib=hashlib.sha256)
     assert hashes["image"] == [
         hashlib.sha256(_reference_content(item)).hexdigest() for item in items
     ]
     assert uuids is None
     with pytest.raises(ValueError, match="Unsupported object type"):
-        apply_mm_hashes({"image": tmp_path / "image.png"})
+        hash_items({"image": tmp_path / "image.png"})
 
 
 def test_image_identity_keeps_source_bytes_and_effective_format(tmp_path):
@@ -552,7 +552,7 @@ def test_scoped_media_digest_goldens():
 
 
 def test_attached_embedding_digest_goldens():
-    processor = SimpleNamespace(_processor_fingerprint=bytes(range(32)))
+    processor = SimpleNamespace(get_cache_fingerprint=lambda: bytes(range(32)))
     embedding = torch.arange(4, dtype=torch.float32).reshape(2, 2)
     metadata = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[2])
     for item, expected in (

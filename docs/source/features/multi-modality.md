@@ -60,9 +60,13 @@ key includes the chosen size.
 The Python API decodes image file paths, HTTP(S) URLs and base64 data URLs
 with the server image loader. For RGB output it preserves the stored
 orientation and composites transparency onto white. `load_image` and
-`load_video` return editable media. Submitting a decoded video
-reads its current frames on every submission, including when the object
-carries a digest of its original file.
+`load_video` return editable media. Submitting a decoded video without a UUID
+hashes its current frames, even if it carries a digest of its original file.
+
+A UUID names the media content. Supply a different UUID whenever the content
+differs. Within one `cache_salt`, items with the same UUID and processing
+settings can share cached encoder output and KV blocks. OpenEngine's
+`MediaItem.uuid` has the same meaning.
 
 See [multimodal KV cache identity](kvcache.md#multimodal-uuid-support-for-cache-identification)
 for the cache behavior when item hashes or token runs are unavailable.

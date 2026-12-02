@@ -293,7 +293,11 @@ def test_whisper_request_returns_encoder_features_without_decoder_identity(mocke
 
 
 @pytest.mark.parametrize("filename", ["oriented.jpg", "transparent.png"])
-def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename):
+def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename, mocker):
+    from blake3 import blake3
+
+    from tensorrt_llm.inputs import media_io
+
     path = tmp_path / filename
     if path.suffix == ".jpg":
         exif = Image.Exif()
@@ -301,7 +305,11 @@ def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename
         Image.new("RGB", (4, 2), (15, 50, 90)).save(path, exif=exif)
     else:
         Image.new("RGBA", (4, 2), (10, 30, 50, 0)).save(path)
+    source_digest = blake3(path.read_bytes()).digest()
+    fetch = mocker.spy(media_io, "_safe_read_local_file")
     server_image = _InputImageMediaIO().load_file(str(path))
+    assert fetch.call_count == 1
+    assert server_image.source_digest == source_digest
 
     class Processor(_ItemMetadataFakeProcessor):
         def __call__(self, inputs, sampling_params):
@@ -316,7 +324,12 @@ def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename
         _, extra = process({"prompt": "", "multi_modal_data": {"image": payload}}, None)
         return extra["multimodal_input"].multimodal_hashes
 
-    assert identity(path) == identity((path,)) == identity([server_image])
+    expected = identity([server_image])
+    assert fetch.call_count == 1
+    for payload in (path, (path,)):
+        fetch.reset_mock()
+        assert identity(payload) == expected
+        assert fetch.call_count == 1
 
 
 def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
@@ -928,7 +941,7 @@ def test_hashes_and_uuids_follow_common_item_refs(use_uuids: bool, frontend_orde
     )
 
 
-def test_processor_settings_scope_item_identity(monkeypatch):
+def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     from tensorrt_llm.inputs import media_io
 
     class Processor(_KwargsHashFakeProcessor):
@@ -968,6 +981,9 @@ def test_processor_settings_scope_item_identity(monkeypatch):
     processor.grid = (1, 64, 32)
     assert identity({}) != first
     processor.grid = (1, 32, 64)
+    with monkeypatch.context() as patch:
+        patch.setattr(processor, "get_cache_geometry_keys", lambda modality: ())
+        assert identity({}) != first
     request["multi_modal_data"]["image"][0] = request["multi_modal_data"]["image"][0].numpy()
     assert identity({}) != first
     image = torch.tensor([0.25])
@@ -985,12 +1001,21 @@ def test_processor_settings_scope_item_identity(monkeypatch):
     }
 
     def decode_video(source, *args, raw_bytes_hash, **kwargs):
-        # The wrapper hashes the encoded clip as part of the item digest.
+        # Input preparation records the source digest after model-specific decoding.
         assert raw_bytes_hash is None
         return clips[source]
 
     monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: 1)
     monkeypatch.setattr(media_io, "_load_video_by_cv2", decode_video)
+    path = tmp_path / "clip"
+    path.write_bytes(b"target")
+    request["multi_modal_data"] = {"video": [path]}
+    raw_key = identity({})
+    request["multi_modal_data"] = {"video": [media_io._InputVideoMediaIO().load_file(str(path))]}
+    assert identity({}) == raw_key
+    clips[b"target"].metadata["frames_indices"] = [0, 1]
+    request["multi_modal_data"] = {"video": [path]}
+    assert identity({}) != raw_key
     for target, *peers in (clips.values(), clips.keys()):
         request["multi_modal_data"] = {"video": [target]}
         solo = identity({})[0]
@@ -1000,11 +1025,16 @@ def test_processor_settings_scope_item_identity(monkeypatch):
             paired.append(identity({})[1])
         assert paired[0] == paired[1] != solo
 
+    request["multi_modal_data"] = {"video": [b"target"]}
+    request["multi_modal_uuids"] = {"video": ["clip"]}
+    first = identity({})
+    clips[b"target"].metadata["frames_indices"] = [2, 3]
+    assert identity({}) != first
 
-def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path):
-    def processor(path=tmp_path):
-        result = _KwargsHashFakeProcessor()
-        result._model_path = path
+
+def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path, monkeypatch):
+    def processor(path=tmp_path, **settings):
+        result = _KwargsHashFakeProcessor(_model_path=path, **settings)
         return create_input_processor_with_hash(result)
 
     def image_key(process):
@@ -1015,9 +1045,14 @@ def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path):
     config.write_text('{"do_normalize":true}')
     original = processor()
     first = image_key(original)
+    monkeypatch.setattr("transformers.__version__", "99.0.0")
+    monkeypatch.setattr("tensorrt_llm.version.__version__", "99.0.0")
     alias = tmp_path / "other-mount"
     alias.symlink_to(tmp_path, target_is_directory=True)
     assert image_key(processor(alias)) == first
+    assert image_key(processor(_use_fast=False)) != first
+    assert image_key(processor(_vision_gpu_normalize=True)) != first
+    assert image_key(processor(get_cache_fingerprint=lambda: b"custom settings")) != first
     config.write_text('{"do_normalize":false}')
     assert image_key(original) == first
     assert image_key(processor()) != first

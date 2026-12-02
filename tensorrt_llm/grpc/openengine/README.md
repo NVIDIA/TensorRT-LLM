@@ -178,14 +178,19 @@ Video, audio, and disaggregated image routing are not advertised.
 For image blocks, `BlockStored.trtllm_image_routing` contains
 `version` and `token_id_offset` (the vocabulary size). The existing
 `BlockStored.mm_keys` contains the keys, aligned with the stored blocks. Each key
-retains its native content `hash` and `start_offset` and gains an optional `uuid`.
+retains its native item `hash` and `start_offset` and gains an optional `uuid`.
 Keys are serialized only in `mm_keys`. The publisher emits this extension for
 all multimodal keys, including video/audio keys; the name identifies the current
 image-routing contract, not a modality filter. Only image routing has been
 validated and advertised by OpenEngine. Native image tokens start with a digest
 and continue with IDs above `token_id_offset`; a router can normalize those
-tokens using identities it sent in `MediaItem.uuid`. Native block hashes, parent chains, and removals retain
-their existing meaning. Cache hashing continues to include image content.
+tokens using identities it sent in `MediaItem.uuid`. Native block hashes,
+parent chains, and removals retain their existing meaning.
+
+`MediaItem.uuid` names the media content, just like `multi_modal_uuids` in
+Python. The caller must use a different UUID whenever the content differs.
+Within one `cache_salt`, items with the same UUID and processing settings can
+share cached encoder output and KV blocks.
 
 Native multimodal token contexts carry the optional UUID alongside the digest,
 including continuation blocks. The publisher reads this identity directly from

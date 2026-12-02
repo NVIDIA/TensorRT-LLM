@@ -337,13 +337,13 @@ This isolation is enforced entirely by the block-key hash: the salt is mixed int
 
 ### Multimodal UUID Support for Cache Identification
 
-The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded file, it hashes the bytes used by the decoder. Sending the same file by path or inline with the same decoder and processor settings produces the same identity. Re-encoding the file changes this identity even when the pixels or samples are identical.
+The KV cache and encoder cache use the same identity for each media item. By default, when the server loads an encoded file, it hashes the bytes used by the decoder. Sending the same file by path or inline with the same decoder and processor settings produces the same identity. Re-encoding the file changes this identity even when the pixels or samples are identical.
 
-For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. This includes mutable media returned by the Python prompt builders. Editing the pixels or frames before submitting the prompt changes the item digest.
+For decoded media supplied without a UUID, preprocessing hashes the image, audio samples or video frames at submission. This includes mutable media returned by the Python prompt builders. Editing the pixels or frames before submitting the prompt changes the item digest.
 
 KV block reuse requires a digest and exact prompt token runs for every media item. If either is unavailable, the submission gets a private cache salt even when the caller supplies `cache_salt`. It skips shared KV block reuse. Examples include mixed image-and-audio requests on Phi-4-MM and multi-image requests on VILA or Llama 4 whose processors cannot identify the individual items' token runs. With `kv_cache_config.enable_block_reuse` enabled or disabled, requests are rejected if handoff values conflict or if token runs are out of order, extend past the prompt, or disagree with the embedding mask.
 
-You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid.
+A UUID names the media content and replaces the content hash in the cache key. The caller must use a different UUID whenever the content differs. Within one `cache_salt`, items with the same UUID and processing settings can share cached encoder output and KV blocks. Supply the UUID through `multi_modal_uuids` in Python or `MediaItem.uuid` in OpenEngine.
 
 **Usage Example:**
 
@@ -360,8 +360,8 @@ prompt = TextPrompt(
 
 **Key Features:**
 
-- Changing the content or processing settings produces a different item digest even when the UUID stays the same.
-- **User Isolation**: Same content with different UUIDs produces different cache entries, enabling per-user or per-session cache isolation.
+- A change to processing settings changes the digest even when the UUID stays the same.
+- Use a separate `cache_salt` for each tenant to isolate KV block and multimodal encoder cache reuse.
 - **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash`. A worker that received the caller's UUID also includes it in `uuid`. A generation worker that received only the context worker's hashes and token layout omits that field.
 - Use `None` for an individual item or omit `multi_modal_uuids` altogether to key those items by content and processing settings alone.
 - **Cross-Modality Support**: Different modalities (images, videos) can each have their own UUIDs.

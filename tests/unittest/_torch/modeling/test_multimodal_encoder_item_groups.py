@@ -855,6 +855,7 @@ def test_request_cache_input_is_built_once_and_shared_with_forward_views():
     class Request:
         def __init__(self):
             self.py_multimodal_params = _make_request(["image", "image"])
+            self.cache_salt = "tenant"
             self.hash_reads = 0
             self.multimodal_positions = [1, 5]
             self.multimodal_lengths = [2, 3]

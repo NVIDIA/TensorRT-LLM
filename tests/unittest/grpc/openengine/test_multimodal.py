@@ -1341,12 +1341,18 @@ def test_media_io_rejects_representation_overrides(image_llm, monkeypatch, sourc
             request_mapping._media_io_for_model(llm, "image", media_io.ImageMediaIO)
 
 
+class _FakeMediaIo:
+    @property
+    def decoder(self) -> "_FakeMediaIo":
+        return self
+
+
 @pytest.mark.asyncio
 async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
     llm, _ = image_llm
     created_with = []
 
-    class _ImageIo:
+    class _ImageIo(_FakeMediaIo):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append((defaults, runtime))
@@ -1417,7 +1423,7 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
         async def async_load_bytes(self, data):
             return np.full((1, 1, 3), data[0], dtype=np.uint8)
 
-    class _VideoIo:
+    class _VideoIo(_FakeMediaIo):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("video", defaults, runtime))
@@ -1429,7 +1435,7 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
                 metadata={"source": source},
             )
 
-    class _AudioIo:
+    class _AudioIo(_FakeMediaIo):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("audio", defaults, runtime))

@@ -44,7 +44,7 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
-from .media_io import _INPUT_MEDIA_IO, VideoMediaIO
+from .media_io import _INPUT_MEDIA_IO, _VideoDecoder, read_media_bytes
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -52,8 +52,8 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          _compute_mm_masks, get_multimodal_item_metadata,
                          warn_unkeyed_multimodal_request)
 # yapf: enable
-from .multimodal_data import (MEDIA_MODALITIES, MultimodalHasher, _DecodedMedia,
-                              _mm_data_to_counts)
+from .multimodal_data import (MEDIA_MODALITIES, MultimodalHasher, VideoData,
+                              _DecodedMedia, _mm_data_to_counts)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
@@ -219,7 +219,7 @@ class BaseMultimodalInputProcessor(ABC):
     # never calls it.
     _prefix_token_cache: Optional[PrefixTokenCache] = None
     _prefix_token_cache_tokenizer: Optional[PreTrainedTokenizerBase] = None
-    _processor_fingerprint: bytes
+    _processor_fingerprint: bytes | None = None
 
     _decode_state_capture: ClassVar[ContextVar] = ContextVar(
         "multimodal_decode_state_capture", default=None)
@@ -251,6 +251,48 @@ class BaseMultimodalInputProcessor(ABC):
     def get_preferred_media_io_kwargs(self) -> dict[str, dict[str, Any]]:
         """Return sampling defaults, below server and per-request overrides."""
         return {}
+
+    def get_cache_fingerprint(self) -> bytes:
+        """Identify this processor's checkpoint and fixed preprocessing settings.
+
+        The default snapshots configuration files on first use so equivalent
+        checkpoints mounted at different paths share a fingerprint. Processors
+        with additional output-affecting settings can extend this digest.
+        """
+        if self._processor_fingerprint is not None:
+            return self._processor_fingerprint
+        config = getattr(self, "config", None)
+        model_path = getattr(self, "_model_path", None) or getattr(
+            config, "_name_or_path", None)
+        hf_processor = getattr(self, "processor", None)
+        settings = (
+            self.get_preferred_media_io_kwargs(),
+            getattr(config, "_commit_hash", None) or "",
+            type(self).__module__,
+            type(self).__qualname__,
+            type(hf_processor).__module__,
+            type(hf_processor).__qualname__,
+            bool(getattr(self, "_use_fast", True)),
+            bool(getattr(self, "_vision_gpu_normalize", False)),
+        )
+        digest = blake3(MultimodalHasher.serialize_item(settings))
+        if model_path:
+            directory = Path(model_path)
+            for name in ("config.json", "processor_config.json",
+                         "preprocessor_config.json",
+                         "video_preprocessor_config.json",
+                         "feature_extractor_config.json"):
+                config_file = directory / name
+                if config_file.is_file():
+                    digest.update(
+                        MultimodalHasher.serialize_item(
+                            (name, config_file.read_bytes())))
+        self._processor_fingerprint = digest.digest()
+        return self._processor_fingerprint
+
+    def get_cache_geometry_keys(self, modality: str) -> tuple[str, ...]:
+        """Name the processed geometry fields with one entry per media item."""
+        return ("image_sizes", f"{modality}_grid_thw", "video_size")
 
     def get_disagg_prefill_inputs(
         self,
@@ -571,7 +613,7 @@ class BaseMultimodalInputProcessor(ABC):
         before delegating to `_attach_multimodal_embeddings_impl`. Subclasses
         override `_attach_multimodal_embeddings_impl` (not this wrapper).
 
-        Each attached item's cache key covers its embedding tensor and metadata.
+        Each key covers the supplied UUID or embedding tensor, plus the item's metadata.
         """
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
@@ -748,11 +790,11 @@ class BaseMultimodalInputProcessor(ABC):
         videos = media.get("video")
         video_items = videos if isinstance(videos, list) else [videos]
         if any(isinstance(video, bytes) for video in video_items):
-            loader = VideoMediaIO(
+            loader = _VideoDecoder(
                 **(self.get_preferred_media_io_kwargs().get("video") or {}))
             decoded = [
-                loader.load_bytes(video, _hash_source=False) if isinstance(
-                    video, bytes) else video for video in video_items
+                loader.load_bytes(video) if isinstance(video, bytes) else video
+                for video in video_items
             ]
             media = {**media, "video": decoded}
             inputs = {**inputs, "multi_modal_data": media}
@@ -1638,8 +1680,6 @@ class _InputProcessorCallable(Protocol):
 
 
 def _validate_media_representations(modality: str, items: list | tuple) -> None:
-    from .multimodal_data import VideoData
-
     float_kind = None
     byte_kind = None
     for item in items:
@@ -1710,12 +1750,16 @@ def create_input_processor_with_hash(
             items = media.get(modality)
             if isinstance(items, (list, tuple)) and len(items) > 1:
                 _validate_media_representations(modality, items)
+        encoded_videos = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
             if not any(
                     isinstance(item, (bytes, str, Path, _DecodedMedia))
                     for item in items):
                 continue
+            item_uuids = (uuids or {}).get(modality)
+            if not isinstance(item_uuids, list):
+                item_uuids = [item_uuids] * len(items)
             loader = None
             if modality in ("image", "audio") and any(
                     isinstance(item, (bytes, str, Path)) for item in items):
@@ -1725,20 +1769,18 @@ def create_input_processor_with_hash(
                 loader = _INPUT_MEDIA_IO[modality].create(
                     preferences.get(modality), None)
             sources, values = [], []
-            for item in items:
+            for item, uuid in zip(items, item_uuids):
+                source = item
                 if isinstance(item, (bytes, str, Path)):
-                    source = multimodal._encoded_media_bytes(item, modality)
-                    if loader is not None:
-                        source = loader.load_bytes(source)
-                        value = source.value
-                    else:
-                        value = source
-                elif isinstance(item, _DecodedMedia):
-                    source, value = item, item.value
-                else:
-                    source = value = item
+                    source = read_media_bytes(item)
+                    if loader:
+                        decoder = loader if uuid is None else loader.decoder
+                        source = decoder.load_bytes(source)
+                    elif uuid is None:
+                        encoded_videos[len(values)] = source
                 sources.append(source)
-                values.append(value)
+                values.append(source.value if isinstance(source, _DecodedMedia
+                                                         ) else source)
             media[modality] = sources
             decoded[modality] = values if isinstance(payload,
                                                      list) else values[0]
@@ -1816,6 +1858,12 @@ def create_input_processor_with_hash(
             item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
                                                        processed, refs,
                                                        settings)
+            for index, source in encoded_videos.items():
+                videos = settings.media["video"]
+                video = videos[index] if isinstance(videos, list) else videos
+                if isinstance(video, VideoData):
+                    media["video"][index] = _DecodedMedia.from_bytes(
+                        video, source)
             hashes, uuids = MultimodalHasher.apply_mm_hashes(
                 media,
                 inputs.get("multi_modal_uuids"),
