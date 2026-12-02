@@ -486,7 +486,7 @@ sparse_attention_config:
   indexer_kv_dtype: fp8
   enable_kv_cache_offload: true
   kv_cache_offload_config:
-    gpu_cache_factor: 6.0
+    gpu_cache_factor: 2.0
 ```
 
 Enable offload only on the generation worker and use matching KV precision
