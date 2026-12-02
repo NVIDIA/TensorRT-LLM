@@ -1831,8 +1831,8 @@ def _cbtsParseSelectionResult(String text)
     ]
 }
 
-// Returns true when the PR touches any file that requires @NVIDIA/trt-llm-oss-compliance review
-// (mirrors the patterns in .github/CODEOWNERS under "OSS Compliance & Legal").
+// Returns true when the PR touches dependency manifests, third-party trees, or license files
+// relevant to the pre-merge PLC source-code scan.
 def getOssComplianceFileChanged(pipeline, globalVars)
 {
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -1852,17 +1852,14 @@ def getOssComplianceFileChanged(pipeline, globalVars)
         "requirements-grpc-smg.txt",
         "requirements-build-openengine.txt",
         "cpp/CMakeLists.txt",
-        ".github/CODEOWNERS",
-        "jenkins/license_cpp.json",
     ] as Set
 
-    // Prefix matches (directory trees and glob-style prefixes from CODEOWNERS)
+    // Prefix matches for third-party trees and attribution files
     def prefixes = [
         "ATTRIBUTIONS-",
         "cpp/cmake/",
         "3rdparty/",
         "triton_kernels/",
-        "docker/common/",
     ]
 
     def changedFileList = getMergeRequestChangedFileList(pipeline, globalVars)
@@ -1873,6 +1870,7 @@ def getOssComplianceFileChanged(pipeline, globalVars)
     def matched = changedFileList.find { file ->
         exactFiles.contains(file) ||
         file.endsWith("/requirements.txt") ||
+        file.endsWith("/pyproject.toml") ||
         prefixes.any { prefix -> file.startsWith(prefix) }
     }
     if (matched) {
