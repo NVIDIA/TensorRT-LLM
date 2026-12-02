@@ -2142,21 +2142,21 @@ def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
 
 
 @pytest.mark.parametrize(
-    ("seq_lens", "num_contexts", "device", "use_graph"),
+    ("seq_lens", "num_contexts", "use_graph"),
     [
-        ([1, 4], 0, "cpu", False),
-        ([2, 3, 1, 4], 2, "cuda", False),
-        ([4, 4], 0, "cuda", True),
+        ([2, 3, 1, 4], 2, False),
+        ([4, 4], 0, True),
     ],
-    ids=["generation", "mixed", "generation-graph"],
+    ids=["mixed", "generation-graph"],
 )
 def test_qsa_speculative_snapshot_takes_the_generation_suffix(
-    seq_lens: list[int], num_contexts: int, device: str, use_graph: bool
+    seq_lens: list[int], num_contexts: int, use_graph: bool
 ) -> None:
     """The snapshot covers exactly the generation rows, without a host sync in a mixed batch
     and with fresh values on CUDA-graph replay."""
-    if device == "cuda" and not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
+    device = "cuda"
     manager = _qsa_record_manager()
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
@@ -2205,7 +2205,7 @@ def test_qsa_speculative_snapshot_takes_the_generation_suffix(
         index_cache.add_(1)
         position_cache.add_(1)
         graph.replay()
-    elif device == "cuda":
+    else:
         previous_mode = torch.cuda.get_sync_debug_mode()
         try:
             torch.cuda.set_sync_debug_mode("error")

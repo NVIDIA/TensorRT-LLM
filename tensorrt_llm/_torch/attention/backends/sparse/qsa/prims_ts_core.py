@@ -22,7 +22,8 @@ _PREFILL_GROUP_SIZE = 4
 # composition of a chunk does not create a plan (the wrapper requires
 # routes <= rows, so chunks shorter than the bucket plan per row count).
 _PREFILL_ROUTE_BUCKET = 256
-# Retain recent host layouts across chunks and layers.
+# Cache padded host route offsets by row count and chunk-relative boundaries.
+# Evict the oldest insertion first. Cache hits do not refresh that order.
 _PREFILL_ROUTE_CACHE_SIZE = 256
 # The wrapper re-prepares its launch, with a host readback of the route
 # offsets, whenever the q/out shape changes. Full chunks share one shape;
@@ -357,7 +358,7 @@ class _PrimsTSSparseCore:
             # with unit scale: the normed Q of this model sits well inside the
             # E4M3 range, and a per-call scale would need a host readback that
             # CUDA-graph capture forbids. This differs numerically from the
-            # Triton path, which upcasts K/V.
+            # Triton sparse core, which upcasts K/V.
             from .kernels import triton_qsa_clamp_cast_fp8
 
             q = triton_qsa_clamp_cast_fp8(q)

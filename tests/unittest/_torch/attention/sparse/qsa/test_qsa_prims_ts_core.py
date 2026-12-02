@@ -10,8 +10,7 @@ from unittest import mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
-from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import triton_qsa_clamp_cast_fp8
+from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels, prims_ts_core
 from tensorrt_llm._torch.attention.backends.sparse.qsa.module import qsa_sparse_gqa_reference
 from tensorrt_llm._torch.attention.backends.sparse.qsa.params import QSASparseParams
 from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core import (
@@ -367,9 +366,14 @@ def test_qsa_clamp_cast_fp8_matches_torch_for_packed_queries(dtype: torch.dtype)
         dtype=dtype,
         device=q.device,
     )
-    for query in (q, q.transpose(1, 2)):
+    kernel = mock.MagicMock()
+    kernel.__getitem__.side_effect = kernels._qsa_clamp_cast_fp8_kernel.__getitem__
+    for query, launches in ((q, 1), (q.transpose(1, 2), 0)):
         expected = query.clamp(-448, 448).to(torch.float8_e4m3fn).contiguous()
-        actual = triton_qsa_clamp_cast_fp8(query)
+        kernel.reset_mock()
+        with mock.patch.object(kernels, "_qsa_clamp_cast_fp8_kernel", kernel):
+            actual = kernels.triton_qsa_clamp_cast_fp8(query)
+        assert kernel.__getitem__.call_count == launches
         assert actual.is_contiguous()
         torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8))
 
@@ -602,6 +606,47 @@ def test_decode_graph_capture_replay(kv_dtype) -> None:
     )
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    _requires_prims_ts()
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    case = _make_case([4] * 8, seed=5)
+    kwargs = dict(
+        page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=True
+    )
+    expected = _sparse_gqa(*case[:7], **kwargs)
+    workspace = core._workspace
+    prepared = next(iter(core._plans.values())).wrapper._prepared_plan
+    offsets = prepared._attention_plan._qo_indptr
+    assert workspace is not None and offsets is not None
+    workspace_ptr, offsets_ptr = workspace.data_ptr(), offsets.data_ptr()
+    workspace_size, device = workspace.numel(), workspace.device
+    del workspace, prepared, offsets
+
+    # Check allocator registration directly. Reuse of a particular freed block
+    # depends on allocator state and cannot serve as a reliable assertion.
+    recorded = {}
+    original_record_stream = torch.Tensor.record_stream
+
+    def record_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        recorded[tensor.data_ptr()] = stream
+        original_record_stream(tensor, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", record_stream)
+    consumer = torch.cuda.Stream()
+    consumer.wait_stream(torch.cuda.current_stream())
+    done = torch.cuda.Event()
+    with torch.cuda.stream(consumer):
+        actual = _sparse_gqa(*case[:7], **kwargs)
+        core._workspace_for(workspace_size + 1, device)
+        done.record()
+    done.synchronize()
+
+    assert recorded[workspace_ptr] == consumer
+    assert recorded[offsets_ptr] == consumer
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("managed", [True, False], ids=["runner", "raw-graph"])

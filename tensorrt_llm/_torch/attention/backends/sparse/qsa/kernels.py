@@ -56,7 +56,12 @@ def _qsa_clamp_cast_fp8_kernel(
 
 
 def triton_qsa_clamp_cast_fp8(q: torch.Tensor) -> torch.Tensor:
-    """Clamp `q[rows, heads, head_dim]` and return contiguous FP8 E4M3."""
+    """Clamp queries to [-448, 448], preserving NaNs, and return contiguous FP8 E4M3.
+
+    The Triton path takes a nonempty BF16 or FP16 CUDA tensor shaped
+    [rows, heads, head_dim] with each row's heads packed together. Other
+    inputs use PyTorch for the clamp and cast.
+    """
     if (
         q.ndim != 3
         or not q.is_cuda
@@ -2563,6 +2568,7 @@ def triton_qsa_mtp_reuse_topk(
 __all__ = [
     "can_fuse_qsa_splitk_output_gate",
     "qsa_supports_head_dims",
+    "triton_qsa_clamp_cast_fp8",
     "triton_qsa_decode_pre_indexer",
     "triton_qsa_mtp_reuse_topk",
     "triton_qsa_paged_index_scores",
