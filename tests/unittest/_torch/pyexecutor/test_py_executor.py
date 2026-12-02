@@ -904,6 +904,7 @@ def _make_admission_executor(model, requests):
 def _make_admission_request(request_id: int) -> types.SimpleNamespace:
     return make_llm_request_stub(
         request_id=request_id,
+        py_embedding_bias=None,
         py_disaggregated_params=None,
         sampling_config=None,
         raise_if_validation_failed=Mock(),
@@ -967,6 +968,25 @@ def test_sparse_offload_admission_fails_only_prefill_request(
     assert PyExecutor._fetch_and_activate_new_requests(executor) == [followup]
     assert executor.active_requests == [existing, *expected, followup]
     assert executor._handle_errors.call_count == int(offload)
+
+
+@pytest.mark.parametrize("bad_id", [-1, 10])
+def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
+    model = types.SimpleNamespace(embedding_bias_vocab_size=10)
+    requests = [_make_admission_request(i) for i in range(3)]
+    for request, token_id in zip(requests, (0, bad_id, 9)):
+        request.py_embedding_bias = ((token_id, 1.0),)
+    executor = _make_admission_executor(model, requests)
+    executor._num_embeddings = None
+    executor._validate_embedding_bias = types.MethodType(
+        PyExecutor._validate_embedding_bias, executor
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._handle_errors.assert_called_once_with(
+        "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
+    )
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
