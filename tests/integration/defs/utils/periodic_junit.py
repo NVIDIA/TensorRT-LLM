@@ -35,19 +35,18 @@ from datetime import datetime
 from typing import Optional, TextIO
 
 import pytest
+from pytest import Item
 from test_common.disagg_timeout import can_supervise, is_supervised
 
 try:
     from _pytest.config import Config
     from _pytest.junitxml import LogXML
-    from _pytest.nodes import Item
     from _pytest.reports import TestReport
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
     TestReport = None  # type: ignore
     LogXML = None  # type: ignore
-    Item = None  # type: ignore
 
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
 _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
@@ -181,10 +180,10 @@ def report_test_timeout(item: "Item", timeout: float) -> None:
     """
     manager = item.config.pluginmanager
     evidence = manager.getplugin(_TIMEOUT_EVIDENCE_PLUGIN_NAME)
-    if evidence is not None:
+    if isinstance(evidence, _PytestTimeoutEvidencePlugin):
         evidence.emit_timeout(item, timeout)
     reporter = manager.getplugin("periodic_junit")
-    if reporter is not None:
+    if isinstance(reporter, PeriodicJUnitXML):
         reporter.dump_hang(item.nodeid)
 
 
