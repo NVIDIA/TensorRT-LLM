@@ -728,6 +728,13 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor,
                 use_worker=False)
         else:
+            if orchestrator_is_rpc and platform.system() != 'Windows':
+                # The RPC proxy creates an MpiPoolSession when given none,
+                # and this build has no mpi4py to back it.
+                raise ValueError(
+                    "orchestrator_type='rpc' needs multi-device support "
+                    "(mpi4py) when no mpi_session is supplied; this build "
+                    "has ENABLE_MULTI_DEVICE off")
             ctx = multiprocessing.get_context("spawn")
             mpi_session = ProcessPoolExecutorSession(n_workers=1,
                                                      mp_context=ctx)
