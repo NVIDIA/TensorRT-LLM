@@ -256,6 +256,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 mock.patch.object(
                     remote_donor, "_resolve_donor_numa_node", return_value=resolved_node
                 ),
+                mock.patch.object(remote_donor, "_launcher_allows_auto_numa", return_value=True),
                 mock.patch.object(remote_donor, "bind_to_numa_node", side_effect=record_bind),
                 mock.patch.object(remote_donor, "_prefer_numa_node", side_effect=record_prefer),
                 mock.patch.object(remote_donor, "populate", side_effect=record_populate),
@@ -271,49 +272,101 @@ class TestAgentDonorPlacement(unittest.TestCase):
             self.assertEqual(calls, expected)
 
         self.assertFalse(remote_donor._prefer_numa_node(0, size, -1))
-        mbind_calls = []
-
-        def fake_mbind(addr, nbytes, mode, mask, maxnode, flags):
-            mbind_calls.append(
-                (addr.value, nbytes.value, mode.value, mask[0], maxnode.value, flags.value)
-            )
-            return 0
-
-        fake_libnuma = types.SimpleNamespace(numa_available=lambda: 0, mbind=fake_mbind)
-        with mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma):
-            self.assertTrue(remote_donor._prefer_numa_node(0x1000, size, 1))
         bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
-        mpol_preferred = 1  # Linux <linux/mempolicy.h> MPOL_PREFERRED
-        self.assertEqual(
-            mbind_calls,
-            [(0x1000, size, mpol_preferred, 1 << 1, bits_per_long + 1, 0)],
-        )
+        # Independent Linux <linux/mempolicy.h> UAPI constants.
+        mpol_default, mpol_preferred, mpol_bind, mpol_interleave = 0, 1, 2, 3
+        mpol_f_mems_allowed = 4
 
-        fallback_calls = []
-        logs = []
-        failing_libnuma = types.SimpleNamespace(numa_available=lambda: 0, mbind=lambda *_args: -1)
-        transport = remote_donor.AgentDonorTransport()
-        donor = remote_donor.RemoteMemDonor(directory, size, transport, chunk_bytes=size, device=2)
-        with (
-            mock.patch.dict(sys.modules, {binding.__name__: binding}),
-            mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
-            mock.patch.object(remote_donor, "_resolve_donor_numa_node", return_value=1),
-            mock.patch.object(remote_donor.ctypes, "CDLL", return_value=failing_libnuma),
-            mock.patch.object(
-                remote_donor,
-                "populate",
-                side_effect=lambda _r, addr, nbytes: fallback_calls.append((addr, nbytes)),
-            ),
-            mock.patch.object(remote_donor, "_log", side_effect=logs.append),
+        def make_fake_libnuma(
+            policy_mode: int,
+            policy_bits: int = 0,
+            allowed_bits: int = 0b11,
+            mbind_rc: int = 0,
+            mbind_log: list | None = None,
         ):
-            donor.start()
-            ready_exists = os.path.exists(donor._path("ready"))
-            mapped_address = transport._address
-            donor.close()
-        self.assertTrue(ready_exists)
-        self.assertEqual(fallback_calls, [(mapped_address, size)])
-        self.assertTrue(any("NUMA preference unavailable" in msg for msg in logs))
-        self.assertFalse(any("numa=" in msg for msg in logs))
+            def fake_get_mempolicy(mode_ptr, mask, _maxnode, _addr, flags):
+                if flags.value == mpol_f_mems_allowed:
+                    mask[0] = allowed_bits
+                else:
+                    mode_ptr[0] = policy_mode
+                    mask[0] = policy_bits
+                return 0
+
+            def fake_mbind(addr, nbytes, mode, mask, maxnode, flags):
+                if mbind_log is not None:
+                    mbind_log.append(
+                        (addr.value, nbytes.value, mode.value, mask[0], maxnode.value, flags.value)
+                    )
+                return mbind_rc
+
+            return types.SimpleNamespace(
+                numa_available=lambda: 0, get_mempolicy=fake_get_mempolicy, mbind=fake_mbind
+            )
+
+        # Launcher policy precedence with GPU local to node 1 on a 2-node host [0, 1]:
+        # - default policy -> prefers node 1 before populate
+        # - --membind=0 -> preserves launcher policy (stays on node 0, skips mbind)
+        # - --interleave=0,1 -> preserves launcher interleaving (skips mbind)
+        # - --membind=0,1 on [0, 1] -> prefers node 1 within full-host bind set
+        # - default policy with mbind=-1 -> falls back to first touch without reporting numa=
+        precedence_cases = (
+            (mpol_default, 0, 0, True, "numa=1"),
+            (mpol_bind, 1 << 0, 0, False, "preserving process NUMA policy"),
+            (mpol_interleave, 0b11, 0, False, "preserving process NUMA policy"),
+            (mpol_bind, 0b11, 0, True, "numa=1"),
+            (mpol_default, 0, -1, True, "NUMA preference unavailable"),
+        )
+        for policy_mode, policy_bits, mbind_rc, expect_mbind, expected_log in precedence_cases:
+            mbind_calls: list = []
+            pop_calls: list = []
+            logs: list[str] = []
+            fake_libnuma = make_fake_libnuma(
+                policy_mode, policy_bits, mbind_rc=mbind_rc, mbind_log=mbind_calls
+            )
+            transport = remote_donor.AgentDonorTransport()
+            donor = remote_donor.RemoteMemDonor(
+                directory, size, transport, chunk_bytes=size, device=2
+            )
+            with (
+                mock.patch.dict(sys.modules, {binding.__name__: binding}),
+                mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
+                mock.patch.object(remote_donor, "host_numa_nodes", return_value=[0, 1]),
+                mock.patch.object(remote_donor, "_resolve_donor_numa_node", return_value=1),
+                mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma),
+                mock.patch.object(
+                    remote_donor,
+                    "populate",
+                    side_effect=lambda _r, addr, nbytes: pop_calls.append((addr, nbytes)),
+                ),
+                mock.patch.object(remote_donor, "_log", side_effect=logs.append),
+            ):
+                donor.start()
+                ready_exists = os.path.exists(donor._path("ready"))
+                mapped_address = transport._address
+                donor.close()
+
+            self.assertTrue(ready_exists)
+            self.assertEqual(pop_calls, [(mapped_address, size)])
+            if expect_mbind:
+                self.assertEqual(
+                    mbind_calls,
+                    [(mapped_address, size, mpol_preferred, 1 << 1, bits_per_long + 1, 0)],
+                )
+            else:
+                self.assertEqual(mbind_calls, [])
+            self.assertTrue(any(expected_log in msg for msg in logs), logs)
+            if not expect_mbind or mbind_rc != 0:
+                self.assertFalse(any("numa=" in msg for msg in logs), logs)
+
+        # Partial --membind=0,1 on a 4-node host and explicit --preferred=0 must not be overridden.
+        for policy_mode, policy_bits, host_nodes in (
+            (mpol_bind, 0b11, [0, 1, 2, 3]),
+            (mpol_bind, 1 << 1, [0, 1]),
+            (mpol_preferred, 1 << 0, [0, 1]),
+        ):
+            fake_libnuma = make_fake_libnuma(policy_mode, policy_bits, allowed_bits=0b1111)
+            with mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma):
+                self.assertFalse(remote_donor._launcher_allows_auto_numa(1, host_nodes))
 
 
 if __name__ == "__main__":
