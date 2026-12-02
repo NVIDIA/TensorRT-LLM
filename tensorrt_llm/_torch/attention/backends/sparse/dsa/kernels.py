@@ -387,6 +387,9 @@ def _fused_dsa_decode_metadata_kernel(
     slot_scale_ptr,  # int64 [num_tokens] (out)
     gen_kv_indptr_ptr,  # int64 [num_seqs + 1] (out)
     gen_cached_indptr_ptr,  # int64 [num_seqs + 1] (out)
+    helix_local_slots_ptr,  # int32 [num_tokens] (HELIX_SLOTS)
+    helix_kv_bounds_ptr,  # int32 [num_tokens] (HELIX_ROW_LENS)
+    helix_row_lens_ptr,  # int32 [num_tokens] (out, HELIX_ROW_LENS)
     block_offsets_stride_0,
     block_offsets_stride_1: tl.constexpr,
     num_seqs,
@@ -399,6 +402,8 @@ def _fused_dsa_decode_metadata_kernel(
     scale_base_offset: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    HELIX_SLOTS: tl.constexpr,
+    HELIX_ROW_LENS: tl.constexpr,
 ):
     pid = tl.program_id(0)
 
@@ -441,6 +446,11 @@ def _fused_dsa_decode_metadata_kernel(
     tl.store(req_idx_per_token_ptr + g, tl.full((BLOCK_T,), r, tl.int32), mask=mask_j)
 
     gpos = start_pos + offs_j  # global KV position
+    if HELIX_SLOTS:
+        # A Helix verify group appends each token at its rank-local slot; -1: another CP rank owns the token.
+        local = tl.load(helix_local_slots_ptr + g, mask=mask_j, other=-1).to(tl.int64)
+        owned = local >= 0
+        gpos = tl.maximum(local, 0)
     blk = gpos // tokens_per_block
     pos = gpos % tokens_per_block
     # Match torch's floor-division / non-negative remainder for gpos < 0: Triton
@@ -461,8 +471,15 @@ def _fused_dsa_decode_metadata_kernel(
 
     fp8 = bid * block_stride + pos * data_bytes_per_token
     scale = bid * block_stride + scale_base_offset + pos * scale_size
+    if HELIX_SLOTS:
+        fp8 = tl.where(owned, fp8, -1)
+        scale = tl.where(owned, scale, -1)
     tl.store(slot_fp8_ptr + g, fp8, mask=mask_j)
     tl.store(slot_scale_ptr + g, scale, mask=mask_j)
+    if HELIX_ROW_LENS:
+        # The token's scoring row is its rank-local causal extent, at least one slot.
+        bound = tl.load(helix_kv_bounds_ptr + g, mask=mask_j, other=1)
+        tl.store(helix_row_lens_ptr + g, tl.maximum(bound, 1), mask=mask_j)
 
 
 def fused_dsa_decode_metadata(
@@ -480,9 +497,18 @@ def fused_dsa_decode_metadata(
     index_head_dim: int,
     quant_block_size: int,
     data_bytes_per_token: int | None = None,
+    helix_local_slots: torch.Tensor | None = None,  # int32 [>= num_tokens] (sliced view)
+    helix_kv_bounds: torch.Tensor | None = None,  # int32 [>= num_tokens] (sliced view)
+    helix_row_lens: torch.Tensor | None = None,  # int32 [>= num_tokens] (out, sliced view)
 ) -> None:
     """Fill the DSA decode metadata (req_idx + slot mappings + gen indptrs) in one
     Triton launch.  Bit-identical to the eager chain in on_update_kv_lens.
+
+    Options for a Helix verify group, in the same launch:
+      * ``helix_local_slots``: a Helix verify group's rank-local write slot per token. The slot mappings then
+        address that slot, and are -1 where it is negative (another CP rank owns the token), as
+        ``_apply_helix_gen_ownership`` writes them.
+      * ``helix_kv_bounds`` with ``helix_row_lens``: each token's scoring-row length, ``max(bound, 1)``.
 
     ``max_query_len`` is the per-request upper bound on query tokens at decode
     (== next_n == 1 + max_draft_tokens). It sizes the per-request lane count
@@ -514,6 +540,18 @@ def fused_dsa_decode_metadata(
     scale_base_offset = tokens_per_block * data_bytes_per_token
     max_blocks = block_offsets.shape[1]
 
+    if (helix_kv_bounds is None) != (helix_row_lens is None):
+        raise ValueError("helix_kv_bounds and helix_row_lens are given together")
+    for name, extra in (
+        ("helix_local_slots", helix_local_slots),
+        ("helix_kv_bounds", helix_kv_bounds),
+        ("helix_row_lens", helix_row_lens),
+    ):
+        if extra is not None and (extra.dtype != torch.int32 or extra.numel() < num_tokens):
+            raise ValueError(f"{name} must be int32 with at least num_tokens={num_tokens} entries")
+    # Stands in for the pointers this launch does not read.
+    unused = req_idx_per_token
+
     # Per-request lane count: bound by the per-request query length (next_n),
     # NOT num_tokens. Sizing by num_tokens would make each of the num_seqs
     # programs iterate ~num_tokens lanes (O(num_seqs^2) work) and blow up the
@@ -533,6 +571,9 @@ def fused_dsa_decode_metadata(
         slot_mapping_scale,
         gen_kv_indptr,
         gen_cached_token_indptr,
+        unused if helix_local_slots is None else helix_local_slots,
+        unused if helix_kv_bounds is None else helix_kv_bounds,
+        unused if helix_row_lens is None else helix_row_lens,
         block_offsets.stride(0),
         block_offsets.stride(1),
         num_seqs,
@@ -545,6 +586,8 @@ def fused_dsa_decode_metadata(
         scale_base_offset,
         BLOCK_S=block_s,
         BLOCK_T=block_t,
+        HELIX_SLOTS=helix_local_slots is not None,
+        HELIX_ROW_LENS=helix_row_lens is not None,
     )
 
 

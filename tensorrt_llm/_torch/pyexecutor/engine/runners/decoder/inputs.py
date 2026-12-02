@@ -2425,13 +2425,23 @@ class DecoderInputPreparer:
         attn_meta = inputs.get("attn_metadata")
         # The overlap-scheduler KV-length correction below calls on_update_kv_lens
         # again; with the DSpark glue fusion (dspark_glue_kernels) only that second call runs (it
-        # recomputes everything the first one would).
+        # recomputes everything the first one would), or the third one for a Helix verify group (below).
         refreshed_below = (
             enable_spec_decode
             and not self._config.disable_overlap_scheduler
             and attn_meta is not None
             and attn_meta.kv_cache_manager is not None
             and hasattr(attn_meta, "kv_lens_cuda")
+            and glue_fusion_enabled("pre_meta")
+        )
+        # Helix verify groups rederive the KV lengths from the corrected positions at the end of this
+        # method and refresh the metadata once more; with the glue fusion only that last call runs.
+        helix_refreshed_below = (
+            enable_spec_decode
+            and self.mapping.has_cp_helix()
+            and attn_meta is not None
+            and attn_meta.kv_cache_manager is not None
+            and getattr(attn_meta, "_helix_spec_tokens_valid", False)
             and glue_fusion_enabled("pre_meta")
         )
         # Invalidate per-forward-pass caches so they are recomputed (and captured) on every _forward_step.
@@ -2475,7 +2485,8 @@ class DecoderInputPreparer:
                         inputs["attn_metadata"].kv_lens_cuda[num_ctx_requests:num_seqs] += (
                             self._buffers.previous_kv_lens_offsets_cuda[:num_gen_requests]
                         )
-                    inputs["attn_metadata"].on_update_kv_lens()
+                    if not helix_refreshed_below:
+                        inputs["attn_metadata"].on_update_kv_lens()
                 # TRTLLM uses `kv_lens_cuda` above; FlashInfer exposes this backend-specific
                 # correction without coupling the engine to its metadata type.
                 elif hasattr(inputs["attn_metadata"], "apply_spec_decode_kv_lens_offsets"):
