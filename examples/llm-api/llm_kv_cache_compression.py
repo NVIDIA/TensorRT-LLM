@@ -112,11 +112,9 @@ def run_nvfp4_cold_page(model: str) -> None:
     )
 
 
-def run_turboquant_cold_page(model: str, bits: float | None, seed: int | None) -> None:
+def run_turboquant_cold_page(model: str, bits: float, seed: int | None) -> None:
     """Keep active KV unchanged and store Host/Disk Pages with TurboQuant."""
-    options = {} if bits is None else {"turboquant_bits": bits}
-    if seed is not None:
-        options["turboquant_seed"] = seed
+    seed_option = {} if seed is None else {"turboquant_seed": seed}
     _generate(
         model,
         KvCacheConfig(
@@ -126,7 +124,8 @@ def run_turboquant_cold_page(model: str, bits: float | None, seed: int | None) -
         ),
         ColdPageQuantizationCompressionConfig(
             quant="turboquant",
-            **options,
+            turboquant_bits=bits,
+            **seed_option,
         ),
     )
 
@@ -169,9 +168,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--turboquant-bits",
         type=float,
-        choices=(2.0, 2.5, 3.0, 3.5, 4.0),
-        default=None,
-        help="TurboQuant average bits per value (default: the configuration default).",
+        choices=(2.0, 3.0, 4.0),
+        default=4.0,
+        help="TurboQuant bits per value.",
     )
     parser.add_argument(
         "--turboquant-seed",
