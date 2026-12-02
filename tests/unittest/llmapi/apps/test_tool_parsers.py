@@ -5088,8 +5088,9 @@ class TestQwen35ToolParserFactory:
     """`--tool_parser auto` for the `qwen3_5` and `qwen3_5_moe` model types.
 
     The Qwen3.5, Qwen3.6 and Qwen3.8 chat templates (model types `qwen3_5`
-    and `qwen3_5_moe`) instruct the model to emit the Qwen3-Coder
-    `<function=...><parameter=...>` XML shape, and serialize earlier
+    and `qwen3_5_moe`, plus the `_text` variants that text-only checkpoints
+    such as Qwen3.8-2.4T-A95B-FP8 report) instruct the model to emit the
+    Qwen3-Coder `<function=...><parameter=...>` XML shape, and serialize earlier
     assistant tool calls the same way. The `qwen3` parser only reads the JSON
     shape, so auto-selecting it returned no tool calls with no error (#18084).
     """
@@ -5107,7 +5108,9 @@ class TestQwen35ToolParserFactory:
                           "</function>\n"
                           "</tool_call>")
 
-    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
     def test_auto_detect_qwen3_5(self, tmp_path, model_type):
         from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
             resolve_auto_tool_parser
@@ -5118,7 +5121,9 @@ class TestQwen35ToolParserFactory:
 
         assert resolve_auto_tool_parser(str(model_dir)) == "qwen3_coder"
 
-    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
     def test_auto_selected_parser_parses_template_tool_call(
             self, sample_tools, model_type):
         from tensorrt_llm.serve.tool_parser.tool_parser_factory import \

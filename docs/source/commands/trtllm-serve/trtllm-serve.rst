@@ -78,7 +78,8 @@ assistant tool calls:
 * `Nemotron 3.5 Super VL <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja>`__
 
 ``--tool_parser auto`` selects ``qwen3_coder`` for Qwen3.5, Qwen3.6 and Qwen3.8
-(``qwen3_5`` and ``qwen3_5_moe``). Among the Nemotron models, it selects it only
+(``qwen3_5``, ``qwen3_5_moe`` and their ``_text`` variants). Among the Nemotron
+models, it selects it only
 for Nemotron 3.5 Super VL (``nemotron_h_omni``). For Nemotron 3 Nano, Super, and
 Ultra (``nemotron_h``), specify ``--tool_parser qwen3_coder`` explicitly.
 

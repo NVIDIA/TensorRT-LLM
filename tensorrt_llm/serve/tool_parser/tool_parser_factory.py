@@ -31,7 +31,9 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     # emit the Qwen3-Coder <tool_call><function=...><parameter=...> XML shape,
     # not the JSON shape the "qwen3" parser reads.
     "qwen3_5": "qwen3_coder",
+    "qwen3_5_text": "qwen3_coder",
     "qwen3_5_moe": "qwen3_coder",
+    "qwen3_5_moe_text": "qwen3_coder",
     "qwen3_next": "qwen3",
     "deepseek_v3": "deepseek_v3",
     "deepseek_v32": "deepseek_v32",
