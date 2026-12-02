@@ -16,7 +16,9 @@
 # sm100_mqa_logits: balance FP32 ReLU head reduction across the FMA and ALU pipes.
 # The first 75% of heads (even-aligned: 24/32, 48/64, 12/16, 6/8) compute ReLU as (a + |a|) * (w / 2)
 # on the FMA pipe with weights pre-halved at load; the remaining heads compute fmaxf(a, 0) * w on the
-# ALU pipe. Finite normal logits are bitwise identical to both stock DeepGEMM and fmaxf ReLU.
+# ALU pipe. Finite accumulators below 2^127 and weights of at least 2^-125 in magnitude give logits
+# bitwise identical to both stock DeepGEMM and fmaxf ReLU. A NaN or -inf accumulator gives a NaN
+# logit on the FMA heads (as stock DeepGEMM) and contributes 0 on the ALU heads (as fmaxf ReLU).
 
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
 index fdef46d..c36121a 100644
