@@ -869,20 +869,23 @@ def test_copy_engine_probe_falls_back_on_gloo(monkeypatch):
     with _single_rank_gloo_group() as group:
         plan = TokenShardPlan.build(2, 8, 2, 0)
         ts = simulated_helper(plan, gather_mode="copy_engine")
-        ts.group, ts.group_name = group, group.group_name
-        ts.note_consumer(_fp8_block_linear())
-        ts.begin(2, 8)
-        assert ts.effective_gather_mode == "nccl"
-        reason = ts._ce_state.reason
-        assert reason and len(warnings) == 1 and reason in warnings[0]
-        assert "ProcessGroupNCCL" in warnings[0]  # The shared factory names the unsupported group.
-        ts.begin(2, 8)
         other = simulated_helper(plan, gather_mode="copy_engine")
+        ts.group, ts.group_name = group, group.group_name
         other.group, other.group_name = group, group.group_name
-        other.begin(2, 8)
-        assert other._ce_state is ts._ce_state and len(warnings) == 1
-        ts.close()
-        other.close()
+        try:
+            ts.note_consumer(_fp8_block_linear())
+            ts.begin(2, 8)
+            assert ts.effective_gather_mode == "nccl"
+            reason = ts._ce_state.reason
+            assert reason and len(warnings) == 1 and reason in warnings[0]
+            # The shared factory names the unsupported group.
+            assert "ProcessGroupNCCL" in warnings[0]
+            ts.begin(2, 8)
+            other.begin(2, 8)
+            assert other._ce_state is ts._ce_state and len(warnings) == 1
+        finally:
+            ts.close()
+            other.close()
         ceg = token_sharded_tp._ce_gather_module()
         assert token_sharded_tp._registered_ce_state(ceg, group.group_name) is None
 
@@ -1350,20 +1353,22 @@ def test_ce_reduce_scatter_probe_falls_back_on_gloo(monkeypatch):
     with _single_rank_gloo_group() as group:
         plan = TokenShardPlan.build(2, 8, 2, 0)
         ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")
-        ts.group, ts.group_name = group, group.group_name
-        ts.note_row_consumer(_fp8_row_linear())
-        ts.begin(2, 8)
-        assert ts.effective_reduce_scatter_mode == "nccl"
-        reason = ts._rs_state.reason
-        assert reason and len(warnings) == 1 and reason in warnings[0]
-        assert "ProcessGroupNCCL" in warnings[0]
-        ts.begin(2, 8)
         other = simulated_helper(plan, reduce_scatter_mode="copy_engine")
+        ts.group, ts.group_name = group, group.group_name
         other.group, other.group_name = group, group.group_name
-        other.begin(2, 8)
-        assert other._rs_state is ts._rs_state and len(warnings) == 1
-        ts.close()
-        other.close()
+        try:
+            ts.note_row_consumer(_fp8_row_linear())
+            ts.begin(2, 8)
+            assert ts.effective_reduce_scatter_mode == "nccl"
+            reason = ts._rs_state.reason
+            assert reason and len(warnings) == 1 and reason in warnings[0]
+            assert "ProcessGroupNCCL" in warnings[0]
+            ts.begin(2, 8)
+            other.begin(2, 8)
+            assert other._rs_state is ts._rs_state and len(warnings) == 1
+        finally:
+            ts.close()
+            other.close()
         mod = token_sharded_tp._ce_rs_module()
         assert token_sharded_tp._registered_rs_state(mod, group.group_name) is None
 
