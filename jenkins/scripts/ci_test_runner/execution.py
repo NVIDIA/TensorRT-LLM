@@ -16,17 +16,29 @@
 
 import collections
 import os
+import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import test_rerun
 
-from .commands import build_isolated_command, build_rerun_command
+from . import SetupError
+from .commands import append_target_files, build_isolated_command, build_rerun_command
 from .console import format_duration, print_banner, print_phase_summary
+from .render import COLLECT_TIMEOUT_SECONDS
 from .results import count_xml_results, print_xml_failure_summary
+
+# Matches pytest output lines that prove collection finished and the session
+# moved on to running tests (or reported an empty/errored collection summary).
+_COLLECTION_DONE_RE = re.compile(
+    r"^\s*collected \d+ item|::.*\b(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
+    r"|no tests ran in |ERRORS\s*=+"
+)
 
 # Isolation tests that finish in under this many seconds almost certainly
 # failed before the test body ran (server not ready, import error, etc.).
@@ -61,11 +73,57 @@ def _count_lines(path):
     return len([line for line in Path(path).read_text().splitlines() if line.strip()])
 
 
-def run_pytest(pytest_cmd, working_dir, tail_lines=0, log_path=None):
+def _kill_process_tree(proc):
+    """Request Python stacks via SIGUSR1, then SIGKILL the process group and descendants."""
+    children = []
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            children = psutil.Process(proc.pid).children(recursive=True)
+        except psutil.Error:
+            pass
+    try:
+        os.killpg(proc.pid, signal.SIGUSR1)
+        proc.wait(timeout=1)
+    except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+        pass
+    if psutil is not None:
+        for child in children:
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    if psutil is not None and children:
+        psutil.wait_procs(children, timeout=5)
+
+
+def run_pytest(
+    pytest_cmd,
+    working_dir,
+    tail_lines=0,
+    log_path=None,
+    collection_timeout=COLLECT_TIMEOUT_SECONDS,
+):
     """Execute a pytest command and return the exit code and duration.
 
     The output is streamed through to stdout, and its last ``_OUTPUT_TAIL_BYTES``
-    are kept in memory.
+    are kept in memory. If ``collection_timeout`` is set and expires before
+    pytest finishes collecting, the process group is terminated and
+    ``SetupError`` is raised so callers can treat it as a retryable setup/infra
+    failure.
 
     Args:
         pytest_cmd: The full pytest command string.
@@ -75,6 +133,8 @@ def run_pytest(pytest_cmd, working_dir, tail_lines=0, log_path=None):
             disappear between the session header and the summary line are
             captured and can be re-printed in the [FAST FAILURE] banner.
         log_path: When set and pytest fails, the kept output is written there.
+        collection_timeout: Max seconds allowed before pytest finishes collection.
+            Pass None to disable.
 
     Returns:
         Tuple of (exit_code, duration_seconds, captured_tail: list[str]).
@@ -100,22 +160,61 @@ def run_pytest(pytest_cmd, working_dir, tail_lines=0, log_path=None):
         errors="replace",
         bufsize=1,
         env=env,
+        start_new_session=True,
     )
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        buf.append(line)
-        buf_bytes += len(line)
-        while buf_bytes > _OUTPUT_TAIL_BYTES and len(buf) > 1:
-            buf_bytes -= len(buf.popleft())
-    proc.wait()
+    collection_lock = threading.Lock()
+    collection_timed_out = threading.Event()
+    collection_done = False
+
+    def _on_collection_timeout():
+        with collection_lock:
+            if collection_done:
+                return
+            collection_timed_out.set()
+        print(
+            f"\n[COLLECTION-TIMEOUT] pytest did not finish collection within "
+            f"{int(collection_timeout)}s; terminating process group {proc.pid}.",
+            flush=True,
+        )
+        _kill_process_tree(proc)
+
+    timer = None
+    if collection_timeout is not None and collection_timeout > 0:
+        timer = threading.Timer(collection_timeout, _on_collection_timeout)
+        timer.daemon = True
+        timer.start()
+
+    try:
+        for line in proc.stdout:
+            if not collection_done and _COLLECTION_DONE_RE.search(line):
+                with collection_lock:
+                    collection_done = True
+                if timer is not None:
+                    timer.cancel()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            buf.append(line)
+            buf_bytes += len(line)
+            while buf_bytes > _OUTPUT_TAIL_BYTES and len(buf) > 1:
+                buf_bytes -= len(buf.popleft())
+        proc.wait()
+    finally:
+        with collection_lock:
+            collection_done = True
+        if timer is not None:
+            timer.cancel()
+
     rc = proc.returncode
     elapsed = time.monotonic() - t0
     print(f"Pytest finished with exit code {rc} ({format_duration(elapsed)})")
 
-    if log_path and rc != 0:
+    if log_path and (rc != 0 or collection_timed_out.is_set()):
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         Path(log_path).write_text("".join(buf))
+    if collection_timed_out.is_set():
+        raise SetupError(
+            f"pytest collection timed out after {int(collection_timeout)}s before any test started"
+        )
     tail = [line.rstrip("\n") for line in list(buf)[-tail_lines:]] if tail_lines > 0 else []
     return rc, elapsed, tail
 
@@ -310,8 +409,10 @@ def run_isolated_tests(
         xml_path = os.path.join(output_dir, f"results_isolated_{i}.xml")
         csv_path = os.path.join(output_dir, f"report_isolated_{i}.csv")
 
-        isolated_cmd = build_isolated_command(
-            pytest_cmd, single_test_file, xml_path, csv_path, stage_name
+        isolated_cmd = append_target_files(
+            build_isolated_command(pytest_cmd, single_test_file, xml_path, csv_path, stage_name),
+            single_test_file,
+            working_dir,
         )
         first_run_log = os.path.join(output_dir, "rerun", f"isolated_{i}", "first_run_output.log")
         rc, elapsed, pytest_tail = run_pytest(
