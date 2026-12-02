@@ -215,7 +215,10 @@ class TestTunableFP8PerTokenQuant(unittest.TestCase):
 
 def test_default_quant_profiles_all_tactics_and_reuses_cache(monkeypatch):
     from tensorrt_llm._torch.autotuner import AutoTuner
-    from tensorrt_llm._torch.custom_ops.torch_custom_ops import Fp8PerTokenQuantTactic
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
+        Fp8PerTokenQuantRunner,
+        Fp8PerTokenQuantTactic,
+    )
 
     monkeypatch.delenv("TRTLLM_FP8_QUANT_TACTIC", raising=False)
     rows = torch.cuda.get_device_properties(0).multi_processor_count * 16 + 1
@@ -235,6 +238,14 @@ def test_default_quant_profiles_all_tactics_and_reuses_cache(monkeypatch):
         assert profile.call_count == 3
         profile.reset_mock()
         tuner.is_tuning_mode = False
+        # With tuning off, choose_one never profiles, so check the lookup itself: -1 is a miss.
+        _, cached_tactic = tuner.choose_one(
+            "trtllm::fp8_per_token_quant_tactic",
+            [Fp8PerTokenQuantRunner()],
+            Fp8PerTokenQuantRunner.tuning_config,
+            [x],
+        )
+        assert cached_tactic != -1
         q, scale = torch.ops.trtllm.tunable_fp8_per_token_quant(x)
         profile.assert_not_called()
         torch.testing.assert_close(q.float(), expected_q.float(), rtol=0, atol=0)
@@ -282,6 +293,11 @@ def _assert_quantized_parity(actual, expected):
     assert metrics["relative_l2"] <= 0.01 and metrics["cosine"] >= 0.9999, metrics
 
 
+def _assert_bitwise_equal(q, scale, reference_q, reference_scale):
+    assert torch.equal(q.view(torch.uint8), reference_q.view(torch.uint8))
+    assert torch.equal(scale.float().reshape(-1), reference_scale.float().reshape(-1))
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_warp_fp8_quant_reference(dtype, enable_pdl):
@@ -302,7 +318,8 @@ def test_warp_fp8_quant_reference(dtype, enable_pdl):
     # The global metrics below would hide errors in the zero and tiny rows.
     assert torch.equal(q[:2].view(torch.uint8), expected_q[:2].view(torch.uint8))
     _assert_quantized_parity(q.float() * scale, expected_q.float() * expected_scale)
-    _assert_quantized_parity(q.float() * scale, reference_q.float() * reference_scale)
+    # The tuner swaps the warp and vectorized tactics per token count, so they must match exactly.
+    _assert_bitwise_equal(q, scale, reference_q, reference_scale)
 
 
 @pytest.mark.parametrize("shape,offset", [((3, 3072), 0), ((8193, 513), 0), ((8193, 512), 1)])
@@ -315,7 +332,7 @@ def test_warp_fp8_quant_fallback(shape, offset):
     x = storage[offset:].view(shape)
     q, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x)
     reference_q, reference_scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
-    _assert_quantized_parity(q.float() * scale, reference_q.float() * reference_scale)
+    _assert_bitwise_equal(q, scale, reference_q, reference_scale)
 
 
 @pytest.mark.parametrize("compile_model", [False, True])
