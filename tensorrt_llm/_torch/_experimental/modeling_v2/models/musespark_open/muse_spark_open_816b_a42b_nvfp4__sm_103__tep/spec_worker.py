@@ -90,6 +90,7 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.logger import logger
 
 from .dispatch import LAUNCH_PDL
+from .ops.gemm import drafter_mxfp8
 from .ops.gemm.fixed_low_m_gemm import (
     fixed_low_m_gemm,
     refused_rows,
@@ -502,6 +503,9 @@ class FixedTacticProjection(nn.Linear):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if self.bias is None and input.dim() == 2:
+            mxfp8 = drafter_mxfp8.apply(self, input)
+            if mxfp8 is not None:
+                return mxfp8
             return _gemm(input, self.weight, self._fixed_gemm_pdl, self._fixed_gemm_tactics)
         return super().forward(input)
 
@@ -541,6 +545,9 @@ class FixedTacticLinearMethod(UnquantizedLinearMethod):
                 if tactic is not None:
                     out = fixed_low_m_gemm(x, module.weight, tactic, self.enable_pdl)
                     return out.view(*input.shape[:-1], module.weight.shape[0])
+            mxfp8 = drafter_mxfp8.apply(module, input, bias)
+            if mxfp8 is not None:
+                return mxfp8
         return super().apply(module, input, bias)
 
 
@@ -703,6 +710,25 @@ def install_fixed_tactic_gemms(
     return FixedTacticSites(installed, tuple(declined), changed)
 
 
+def install_drafter_mxfp8(draft_model: nn.Module) -> None:
+    """Give the drafter's chain GEMM modules their MXFP8 weight copies (``TRTLLM_DFLASH_DRAFTER_MXFP8``).
+
+    Only call sites ``install_fixed_tactic_gemms`` put on the fixed-tactic classes are candidates (the MXFP8
+    branch sits in ``FixedTacticLinearMethod.apply`` and ``FixedTacticProjection.forward``): the ten
+    convolution coefficient projections and the TP-sharded ``qkv_proj`` / ``o_proj`` / ``gate_up_proj`` /
+    ``down_proj`` of each layer. A module whose shape or dtype the GEMM does not take keeps its bf16 path.
+    Idempotent.
+    """
+    for kind in ("attention_convs", "mlp_convs"):
+        for conv in getattr(draft_model, kind, None) or ():
+            proj = getattr(conv, "kernel_projection", None)
+            if type(proj) is FixedTacticProjection:
+                drafter_mxfp8.convert(proj)
+    for module in draft_model.model.layers.modules():
+        if isinstance(module, Linear) and type(module.quant_method) is FixedTacticLinearMethod:
+            drafter_mxfp8.convert(module)
+
+
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
@@ -795,3 +821,5 @@ def install(
                 f"[musespark_open] drafter_fixed_gemms: {sites.installed} of {total} drafter GEMM call sites "
                 f"on fixed low-M tactics (the TP{tp_size} table)"
             )
+        if drafter_mxfp8.enabled():
+            install_drafter_mxfp8(draft_model)
