@@ -33,6 +33,7 @@ from torch.distributed.distributed_c10d import (_object_to_tensor,
 
 try:
     from mpi4py import MPI
+    from mpi4py.MPI import Request as MPIRequest
 except Exception:
     MPI = None  # deferred; functions will error if used when ENABLE_MULTI_DEVICE is True
 
@@ -51,7 +52,7 @@ from tensorrt_llm._utils import (local_mpi_size, mpi_allgather, mpi_barrier,
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.bindings.internal.process_group import init_pg
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import DeviceMeshTopology, Mapping, MpiTopology
 
 try:
     import ray
@@ -901,6 +902,8 @@ def safe_allgather(
 
 
 class MPIDist(Distributed):
+    # Mapping.__new__ selects one of these two implementations.
+    mapping: MpiTopology | DeviceMeshTopology
     tp_comm: MPI.Comm
 
     def __init__(self, mapping: Mapping):
@@ -948,6 +951,9 @@ class MPIDist(Distributed):
         cached = self._profile_groups.get(communicator)
         if cached is not None and cached[0] is comm and cached[1] is parent:
             return list(cached[2])
+        if MPI is None:
+            raise RuntimeError(
+                "mpi4py is required to translate MPI group ranks")
         group = comm.Get_group()
         try:
             parent_group = parent.Get_group()
@@ -1017,7 +1023,7 @@ class MPIDist(Distributed):
     def isend(self,
               buf: np.ndarray,
               dest: int,
-              tag: int = 0) -> MPI.Request | None:
+              tag: int = 0) -> "MPIRequest | None":
         # non-blocking send numpy buffer
         with self._record_mpi("isend",
                               direction="send",
@@ -1059,7 +1065,7 @@ class MPIDist(Distributed):
     def isend_object(self,
                      obj: object,
                      dest: int,
-                     tag: int = 0) -> MPI.Request | None:
+                     tag: int = 0) -> "MPIRequest | None":
         if (not custom_region_enabled("mpi")
                 or not torch.autograd._profiler_enabled()):
             return mpi_isend_object(obj, dest, tag)
