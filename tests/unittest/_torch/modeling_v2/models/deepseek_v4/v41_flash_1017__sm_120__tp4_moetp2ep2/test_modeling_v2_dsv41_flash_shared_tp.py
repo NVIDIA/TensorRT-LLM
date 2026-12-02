@@ -118,7 +118,8 @@ def test_shared_tp_partials_sum_to_reference(layout, block, m):
     for sw in ranks:
         w1, s1, w3, s3, w2, s2 = sw.slices()
         h = moe.shared_tp.swiglu_slice(x, w1, s1, w3, s3, sw.limit)
-        oracle += qdq_fp8(h).double() @ deq(w2.contiguous(), s2.contiguous(), 32).double().t()
+        s2_val = torch.exp2(s2.contiguous().float() - 127.0)  # the slices hold raw UE8M0 exponent bytes
+        oracle += qdq_fp8(h).double() @ deq(w2.contiguous(), s2_val, 32).double().t()
     assert rel_l2(total, oracle) <= 1e-6
     again = [moe.shared_tp.shared_tp_partial(x, sw) for sw in ranks]
     assert all(torch.equal(a, b) for a, b in zip(parts, again))
