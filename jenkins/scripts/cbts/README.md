@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **Import sanity** | `cbts/rules/import_sanity.py` | Import/definition edits retain PackageSanityCheck and its existing `l0_sanity_check` suite. Pure import edits are claimed; mixed files keep their runtime coverage policy. |
+| **Import sanity** | `cbts/rules/import_sanity.py` | Bounded import/definition edits retain AST/coverage selection; unresolved import effects use the existing `l0_sanity_check` suite. Mixed runtime edits retain coverage. |
 | **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
@@ -46,7 +46,7 @@ Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 
 | Rule | Scope | Files |
 |---|---|---|
-| `ImportSanityRule` | `importsanityonly` | Python import/definition edits; retains existing package sanity and leaves mixed-file runtime edits to coverage. |
+| `ImportSanityRule` | `importsanityonly` | Python import/definition edits; preserves reliable AST bounds and uses package sanity for unresolved effects. |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |

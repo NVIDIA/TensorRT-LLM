@@ -17,9 +17,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from cbts.coverage.selection.python_change_analysis import analyze_execution_phases
+from cbts.coverage.selection.python_change_analysis import (
+    analyze_execution_phases,
+    analyze_python_changes,
+)
 
-from ._helpers import reconstruct_diff_pre_image
+from ._helpers import (
+    iter_diff_deleted_post_lines,
+    iter_diff_post_line_numbers,
+    reconstruct_diff_pre_image,
+)
 from .base import PRInputs, Rule, RuleResult
 
 
@@ -33,6 +40,7 @@ class ImportSanityRule(Rule):
     def apply(self, pr: PRInputs) -> RuleResult | None:
         files: set[str] = set()
         handled: set[str] = set()
+        coverage: set[str] = set()
         for path in pr.changed_files:
             diff = (pr.raw_diffs or pr.diffs).get(path)
             if not path.endswith(".py") or not diff:
@@ -47,10 +55,20 @@ class ImportSanityRule(Rule):
                     set(), set(), None, f"import phase unknown: {path}: {phases.limitation}"
                 )
             if phases.import_qualnames:
-                files.add(path)
-                if not phases.runtime_qualnames:
-                    handled.add(path)
-        if not files:
+                selection_diff = pr.diffs.get(path, diff)
+                facts = analyze_python_changes(
+                    source,
+                    iter_diff_post_line_numbers(selection_diff),
+                    iter_diff_deleted_post_lines(selection_diff),
+                    pre_source=reconstruct_diff_pre_image(source, diff),
+                )
+                if facts.limitation:
+                    files.add(path)
+                    if not phases.runtime_qualnames:
+                        handled.add(path)
+                else:
+                    coverage.add(path)
+        if not files and not coverage:
             return None
 
         # PackageSanityCheck already runs l0_sanity_check.yml. Its existing
@@ -59,8 +77,9 @@ class ImportSanityRule(Rule):
             handled_files=handled,
             affected_stages=set(),
             scope="importsanityonly",
-            reason="import/definition edits use l0_sanity_check; runtime edits retain coverage policy",
+            reason="bounded imports retain AST/coverage selection; unresolved imports use l0_sanity_check",
             import_sanity_files=files,
-            sanity_relevant=True,
+            import_coverage_files=coverage,
+            sanity_relevant=bool(files),
             perfsanity_relevant=False,
         )

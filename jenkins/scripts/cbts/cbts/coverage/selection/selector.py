@@ -65,6 +65,8 @@ class CoverageResult:
     caller_bounded_funcs: list[str] = field(default_factory=list)
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
     no_diff_files: list[str] = field(default_factory=list)
+    import_sanity_files: set[str] = field(default_factory=set)
+    has_runtime_changes: bool = True
 
 
 # Fallback for a changed function with no DB rows: whole file / its importers / nothing.
@@ -91,6 +93,8 @@ class CoverageSelector:
         self.db = db
         self.repo_root = Path(repo_root)
         self._import_sanity_files = import_sanity_files
+        self._sanity_fallbacks: set[str] = set()
+        self._has_runtime_changes = False
         self._worker_sentinel = worker_sentinel
         self._launch_markers = launch_markers
         self._min_funcs = min_funcs
@@ -134,6 +138,46 @@ class CoverageSelector:
         diffs: dict[str, str],
         selection_diffs: dict[str, str] | None = None,
     ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
+        """Try the original bound first, then isolate unresolved import effects."""
+        impacted: set[str] = set()
+        no_data: set[str] = set()
+        callers: set[str] = set()
+        no_diff: list[str] = []
+        self._sanity_fallbacks.clear()
+        self._has_runtime_changes = False
+        for path in residual_files:
+            if path not in self._import_sanity_files:
+                self._has_runtime_changes = True
+            bounded = self._bounded_impacted_tests([path], diffs, selection_diffs)
+            if path in self._import_sanity_files and (
+                bounded[4] is not None or not self.db.file_has_touch_rows(canon(path))
+            ):
+                # Re-run the runtime part independently. Its missing-data and
+                # shared-state failures must still decline the entire decision.
+                runtime = self._bounded_impacted_tests(
+                    [path], diffs, selection_diffs, runtime_only=True
+                )
+                if runtime[4] is not None:
+                    return runtime
+                bounded = runtime
+                self._sanity_fallbacks.add(path)
+            tests, missing, caller_bounded, absent, decline = bounded
+            if decline is not None:
+                return bounded
+            impacted |= tests
+            no_data.update(missing)
+            callers.update(caller_bounded)
+            no_diff.extend(absent)
+        return impacted, sorted(no_data), sorted(callers), no_diff, None
+
+    def _bounded_impacted_tests(
+        self,
+        residual_files: list[str],
+        diffs: dict[str, str],
+        selection_diffs: dict[str, str] | None = None,
+        *,
+        runtime_only: bool = False,
+    ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
         """Return impacted tests, diagnostics, and an optional decline reason."""
         impacted: set[str] = set()
         no_data: set[str] = set()
@@ -166,7 +210,7 @@ class CoverageSelector:
                     no_diff,
                     f"unparsable source: {path}",
                 )
-            if not lines and path not in self._import_sanity_files:
+            if not lines and not runtime_only:
                 continue  # selection diff has no remaining executable edits
             import_executed = import_executed_qualnames(source)
             if path in self._import_sanity_files:
@@ -179,7 +223,19 @@ class CoverageSelector:
                         no_diff,
                         phases.limitation,
                     )
-                qualnames = phases.runtime_qualnames
+                self._has_runtime_changes |= bool(phases.runtime_qualnames)
+                qualnames = phases.runtime_qualnames | (
+                    set() if runtime_only else phases.import_qualnames
+                )
+                if runtime_only and qualnames and not self.db.file_has_touch_rows(cf):
+                    return (
+                        impacted,
+                        sorted(no_data),
+                        sorted(caller_bounded),
+                        no_diff,
+                        (f"zero-touch residual file (new/uninstrumented): {path}"),
+                    )
+            if runtime_only:
                 dependencies = PythonChangeFacts(set(), set(), {})
             else:
                 dependencies = analyze_python_changes(
@@ -575,7 +631,7 @@ class CoverageSelector:
             if not path.endswith(".py"):
                 return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
             cf = canon(path)
-            if not self.db.file_has_touch_rows(cf):
+            if not self.db.file_has_touch_rows(cf) and path not in self._import_sanity_files:
                 return CoverageResult(
                     ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
                 )
@@ -613,4 +669,6 @@ class CoverageSelector:
             n_untrusted=n_untrusted,
             no_data_funcs=no_data_funcs,
             caller_bounded_funcs=caller_bounded_funcs,
+            import_sanity_files=set(self._sanity_fallbacks),
+            has_runtime_changes=self._has_runtime_changes,
         )

@@ -83,28 +83,31 @@ changed-scope checks below.
 
 ## 4. Import and definition-time sanity policy
 
-`ImportSanityRule` classifies both source images with the AST scope map. Module statements,
-class-body edits, decorators, defaults, and signature edits retain PackageSanityCheck, which
-runs the existing `tests/integration/test_lists/test-db/l0_sanity_check.yml` suite. Classification includes removed code and
-one-line function signatures; it does not follow binding consumers, factories, or decorators.
-Comments and AST-identical edits add no import obligation.
+`ImportSanityRule` classifies both source images with the AST scope map, including removed
+code and one-line signatures. Import/definition classification does not itself discard the
+existing precise analysis. Supported literal bindings, static imports and safe declarations
+first use `analyze_python_changes`, target validation, repository reference checks, local
+consumer/caller bounds and the configured coverage no-data policy. Successful bounds retain
+their impacted tests without requesting package sanity solely for those imports.
 
-A pure import/definition edit is claimed by the rule and can select sanity without coverage rows.
-A mixed file remains in the Tier-2 residual: package sanity is retained and ordinary runtime
-qualnames are resolved with the existing coverage policy. Ordinary function bodies keep direct
-symbol lookup, the default whole-file fallback for absent function rows, and the existing
-shared-pytest-state checks. A runtime residual file without test-attributed coverage still
-forces fallback. Explicit Tier-1 contributions and PR-added/modified tests remain additive.
+Statically unsupported pure import edits use PackageSanityCheck without needing a touch DB.
+Supported edits remain residual until coverage validates their bound. If import impact cannot
+be bounded, the selector retries that file's runtime qualnames independently and requests
+package sanity for the import portion. Mixed runtime edits retain direct symbol coverage,
+whole-file no-data fallback, zero-touch-file decline and shared-pytest-state protections.
+All explicit rule contributions and added/modified tests remain additive. Without a usable
+coverage DB, supported residual edits retain the normal full-run fallback.
 
-The rule sets `sanity_required=True` without adding named stages or per-test filters.
-Groovy retains the baseline-eligible PackageSanityCheck stages through the existing gate;
-they consume the shared sanity suite in full. No separate import inventory or registration
-matching is maintained. Import sanity alone does not require performance sanity.
+Unresolved import obligations set `sanity_required=True`; Groovy retains baseline-eligible
+PackageSanityCheck stages and their complete existing `l0_sanity_check.yml`. Other rules and
+coverage cannot narrow this shared suite while an import fallback requires it. No separate
+inventory or registration matching is maintained. Pure import sanity needs no named stage
+and does not itself require performance sanity.
 
-This is a deliberate sanity policy, not a proof that import-time changes have no runtime effect.
-For example, a changed module constant can alter inference behavior while sanity tests pass.
-The shared suite checks basic functionality; it is not exhaustive functional coverage.
-Standalone coverage callers without the import-sanity rule retain conservative import bounds.
+Sanity fallback is a deliberate basic-functionality policy, not proof of complete functional
+coverage for unresolved import effects. A changed module constant can alter inference while
+sanity passes. Reliably bounded changes keep their known affected tests instead. Standalone
+coverage callers without the import-sanity rule retain the original conservative import gates.
 
 ## 5. Full impact resolution
 

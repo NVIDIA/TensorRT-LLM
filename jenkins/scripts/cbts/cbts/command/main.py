@@ -234,6 +234,7 @@ def _rule_reason(rule, r) -> dict:
         "blocks": len(r.block_filters),
         "stages": len(r.affected_stages),
         **({"files": sorted(r.import_sanity_files)} if r.import_sanity_files else {}),
+        **({"coverage_files": sorted(r.import_coverage_files)} if r.import_coverage_files else {}),
     }
 
 
@@ -587,6 +588,8 @@ def _run(args: _Args) -> int:
             note = f"coverage tier errored: {e}"
             tier = None
         if tier is not None:
+            if tier.sanity_required is not None:
+                result.sanity_required = tier.sanity_required
             result.scope = "coverage"
             result.scopes = sorted(
                 {r.scope for _, r in selector.pairs if r.scope and r.scope != "noop"} | {"coverage"}

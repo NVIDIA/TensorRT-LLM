@@ -200,7 +200,7 @@ def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path:
 
 def test_import_only_needs_no_named_stages(setup_case: Case, tmp_path: Path) -> None:
     path, source, _, _ = setup_case
-    source.write_text("VALUE = 2\n")
+    source.write_text("VALUE = external_factory()\n")
     pr = PRInputs([path], {path: _diff("VALUE = 1\n", source.read_text())})
     result = Selector({}).run(pr, [ImportSanityRule(tmp_path)])
     assert result.scope == "importsanityonly"
@@ -215,7 +215,7 @@ def test_repository_import_edit_uses_existing_package_sanity(
     root = Path(__file__).resolve().parents[4]
     path = "tensorrt_llm/__init__.py"
     source = (root / path).read_text()
-    before = source + "\nCBTS_REMOVED_IMPORT_SENTINEL = 1\n"
+    before = source + "\nCBTS_REMOVED_IMPORT_SENTINEL = opaque_registration()\n"
     result = ImportSanityRule(root).apply(PRInputs([path], {path: _diff(before, source)}))
     assert result is not None
     assert result.scope == "importsanityonly", result.reason
@@ -241,7 +241,7 @@ def test_import_and_sanity_list_edit_keep_full_shared_suite(
     setup_case: Case, tmp_path: Path
 ) -> None:
     path, source, index, stages = setup_case
-    source.write_text("VALUE = 2\n")
+    source.write_text("VALUE = external_factory()\n")
     list_path = "tests/integration/test_lists/test-db/l0_sanity_check.yml"
     suite = tmp_path / list_path
     suite.parent.mkdir(parents=True)
@@ -260,3 +260,142 @@ def test_import_and_sanity_list_edit_keep_full_shared_suite(
     assert result.scope == "testsonly"
     assert result.sanity_required
     assert not result.block_filters
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_bounded_import_keeps_consumers_and_runtime(
+    setup_case: Case, tmp_path: Path, mixed: bool
+) -> None:
+    """A literal edit must retain its consumer even if that body did not change."""
+    path, source, index, stages = setup_case
+    before = "VALUE = 1\ndef caller():\n    return VALUE\ndef other():\n    return 1\n"
+    after = before.replace("VALUE = 1", "VALUE = 2")
+    if mixed:
+        after = after.replace("return 1", "return 2")
+    source.write_text(after)
+
+    class ConsumerDB(_DB):
+        def tests_touching_func(self, _path: str, name: str) -> set[str]:
+            if name == "other":
+                return {"A10-PyTorch-1/test_x.py::test_unrelated"}
+            return super().tests_touching_func(_path, name)
+
+    pr = PRInputs([path], {path: _diff(before, after)})
+    selector = Selector(stages)
+    result = selector.run(pr, [ImportSanityRule(tmp_path)])
+    assert result.scope is None  # The rule cannot replace a reliable bound with sanity.
+    assert not selector.handled
+    rule = selector.pairs[0][1]
+    assert rule.import_coverage_files == {path}
+    assert not rule.import_sanity_files
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, ConsumerDB()
+    )
+    assert tier is not None, note
+    assert tier.sanity_required == mixed  # Runtime keeps its existing sanity gate.
+    assert tier.detail["import_sanity_files"] == []
+    removed = tier.removed.get(("l0_a10", 0), set())
+    assert "test_x.py::test_caller" not in removed
+    assert ("test_x.py::test_unrelated" not in removed) == mixed
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_supported_import_without_a_complete_bound_uses_sanity(
+    setup_case: Case, tmp_path: Path, external: bool
+) -> None:
+    """Coverage absence and unresolved production references are distinct failures."""
+    path, source, _, _ = setup_case
+    before = "VALUE = 1\ndef caller():\n    return VALUE\n"
+    after = before.replace("VALUE = 1", "VALUE = 2")
+    source.write_text(after)
+    result = CoverageSelector(
+        _DB(file_rows=external),
+        tmp_path,
+        import_sanity_files={path},
+        external_references=lambda _path, names: names & {"VALUE"} if external else set(),
+    ).decide([path], {path: _diff(before, after)})
+    assert result.ok, result.reason
+    assert result.import_sanity_files == {path}
+
+
+def test_bounded_and_unbounded_import_files_compose(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    before = "VALUE = 1\ndef caller():\n    return VALUE\n"
+    source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
+    opaque_path = "examples/registration.py"
+    (tmp_path / opaque_path).write_text("VALUE = opaque_registration()\n")
+    pr = PRInputs(
+        [path, opaque_path],
+        {
+            path: _diff(before, source.read_text()),
+            opaque_path: _diff("VALUE = 1\n", (tmp_path / opaque_path).read_text()),
+        },
+    )
+    selector = Selector(stages)
+    selector.run(pr, [ImportSanityRule(tmp_path)])
+    assert selector.handled == {opaque_path}
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
+    )
+    assert tier is not None, note
+    assert tier.sanity_required
+    assert tier.detail["import_sanity_files"] == [opaque_path]
+    assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
+
+
+def test_bounded_import_command_serializes_coverage_without_sanity(
+    setup_case: Case,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path, source, index, stages = setup_case
+    before = "VALUE = 1\ndef caller():\n    return VALUE\n"
+    source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
+    test_db = tmp_path / "tests/integration/test_lists/test-db"
+    test_db.mkdir(parents=True)
+    (tmp_path / "jenkins").mkdir()
+    (tmp_path / "jenkins/L0_Test.groovy").write_text("")
+    payload = tmp_path / "input.json"
+    payload.write_text(
+        json.dumps({"changed_files": [path], "diffs": {path: _diff(before, source.read_text())}})
+    )
+    from cbts.command import main as command
+
+    monkeypatch.setattr(command.YAMLIndex, "load", lambda _: index)
+    monkeypatch.setattr(command, "parse_stages_from_groovy", lambda *a, **k: stages)
+    monkeypatch.setattr(command, "build_rules", lambda *a: [ImportSanityRule(tmp_path)])
+    monkeypatch.setattr(command, "open_db", lambda _: _DB())
+    assert _run(_Args(str(payload), False, str(tmp_path), None, None, "fake.db", None, "file")) == 0
+    decision = json.loads(capfd.readouterr().out)
+    assert decision["scope"] == "coverage"
+    assert not decision["sanity_required"]
+    assert decision["test_db_dir_override"] == "cbts_test_db"
+
+
+def test_reference_fallback_keeps_full_sanity_despite_test_list_filter(
+    setup_case: Case, tmp_path: Path
+) -> None:
+    path, source, index, stages = setup_case
+    before = "VALUE = 1\ndef caller():\n    return VALUE\n"
+    source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
+    (tmp_path / "examples/consumer.py").write_text("from examples.helper import VALUE\n")
+    list_path = "tests/integration/test_lists/test-db/l0_sanity_check.yml"
+    suite = tmp_path / list_path
+    suite.parent.mkdir(parents=True)
+    old_list = "l0_sanity_check:\n- tests:\n  - unittest/others/test_import_gpu_free.py\n"
+    new_list = old_list + f"  - {index.blocks[0].tests[0]}\n"
+    suite.write_text(new_list)
+    pr = PRInputs(
+        [path, list_path],
+        {path: _diff(before, source.read_text()), list_path: _diff(old_list, new_list)},
+    )
+    selector = Selector(stages)
+    selector.run(pr, [ImportSanityRule(tmp_path), _TestListRule(index, stages, repo_root=tmp_path)])
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
+    )
+    assert tier is not None, note
+    assert tier.sanity_required
+    assert tier.detail["import_sanity_files"] == [path]
+    assert ("l0_sanity_check", 0) not in tier.removed

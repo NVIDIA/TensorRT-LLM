@@ -26,14 +26,22 @@ for the overall CBTS architecture.
 
 ## ImportSanityRule
 
-Uses old/new AST scopes to identify import/definition edits and set `sanity_required=True`.
-The existing PackageSanityCheck stages run the shared
-`tests/integration/test_lists/test-db/l0_sanity_check.yml` suite without per-test narrowing.
-Pure import files are claimed with `importsanityonly`; no named stage is needed because
-Groovy retains package sanity through its existing gate. Mixed files stay in the coverage
-residual. Other rules still contribute their tests. There is no independent import test list
-or selector-registration matching. This rule does not infer runtime readers of constants,
-imports, or decorators, and does not change runtime no-data or shared-state policy.
+Uses old/new AST scopes to identify import/definition edits. The original AST binding,
+consumer, local-caller and external-reference analysis takes precedence: supported edits
+remain in the coverage residual until their complete impact bound is validated. A successful
+bound retains the affected tests and does not request package sanity by itself.
+
+Unsupported pure import files are claimed with `importsanityonly`, without requiring a touch
+DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
+be bounded during reference/coverage resolution, only its import obligation falls back to
+sanity; runtime qualnames are independently checked, including old bodies of deleted functions.
+Runtime zero-touch files, shared pytest state and other existing runtime decline gates still
+force fallback. Standalone coverage callers that do not opt into import sanity stay conservative.
+
+Sanity fallback sets `sanity_required=True`. Existing PackageSanityCheck stages run the full
+`tests/integration/test_lists/test-db/l0_sanity_check.yml`, even when another rule edits that
+list. Other rules' tests remain additive. There is no independent import inventory. Sanity is
+basic functionality coverage, not a complete functional bound for unresolved import effects.
 
 ## PythonFormattingRule
 
