@@ -76,7 +76,7 @@ def _cute_dense_available() -> bool:
     """Whether `cute_dsl_fmha_fwd` can run on the current device.
 
     Checked once at construction. The dense CuTe DSL kernel supports
-    datacenter Blackwell only. On SM120, SOL uses its own sparse kernel and
+    sm_100a/sm_103a/sm_107a. On SM120, SOL uses its own sparse kernel and
     dense steps degrade to SDPA.
     """
     try:
@@ -168,8 +168,8 @@ class SOLCuTeDSLAttention(AttentionBackend):
         if not self._cute_dense_ok:
             logger.warning_once(
                 "[sol-attn] the CuTe DSL FMHA kernel cannot serve this device; dense "
-                "steps will use torch SDPA. Numerics will differ from a `backend: "
-                "CUTEDSL` dense baseline.",
+                "steps will use torch SDPA. Compare against a `backend: VANILLA` "
+                "dense baseline on this device.",
                 key="sol_attn_dense_backend_unavailable",
             )
 
