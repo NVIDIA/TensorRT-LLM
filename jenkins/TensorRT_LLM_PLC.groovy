@@ -17,6 +17,7 @@
 import groovy.json.JsonSlurper
 
 PLC_CPU_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
+PLC_PREAPPROVE_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/python:3.12-slim"
 PLC_JNLP_IMAGE = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
 
 def buildKubernetesPodConfig(List<String> containerYamls)
@@ -182,7 +183,7 @@ def createPreapprovePodConfig()
     def containerYamls = [
         """\
         - name: cpu
-          image: ${PLC_CPU_IMAGE}
+          image: ${PLC_PREAPPROVE_IMAGE}
           command: ['cat']
           tty: true
           resources:
@@ -1062,8 +1063,6 @@ pipeline {
                             "TRTLLM_ES_INDEX_BASE=${TRTLLM_ES_INDEX_BASE}",
                         ]) {
                             sh """
-                                apt-get update
-                                apt-get install -y --no-install-recommends python3 python3-venv ca-certificates
                                 python3 -m venv preapprove-venv
                                 preapprove-venv/bin/pip install 'requests>=2.32.4,<3' elasticsearch==7.13.4
                                 preapprove-venv/bin/python plc_preapprove_bundle/pulse_in_pipeline_scanning/submit_preapproved_candidates.py plc_preapprove_bundle/preapproved_candidates.json
