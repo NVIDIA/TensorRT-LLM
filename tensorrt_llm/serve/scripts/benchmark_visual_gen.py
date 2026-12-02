@@ -91,7 +91,7 @@ WIRE_MODEL = {
 }
 # Where the OpenAI-compatible wire spells a VisualGenParams field differently.
 # The document keeps the API's name; only the payload uses these.
-WIRE_ALIAS = {"num_images_per_prompt": "n", "image_reference": "image"}
+WIRE_ALIAS = {"num_images_per_prompt": "n"}
 
 # Reference slots the loader resolves itself, so a document can name a local file
 # relative to itself and an unreadable one fails before the run.
@@ -207,8 +207,8 @@ def _reference_fields(backend: str) -> dict[str, Any]:
     """The reference slots this route carries.
 
     One reference or a list of them, in the wire form ``MediaReferenceItem``
-    declares. ``/v1/images/edits`` has a required ``image``, so its slot is
-    required here rather than checked later.
+    declares. ``/v1/images/edits`` needs an input image, which this client sends
+    as ``image_reference``, so its slot is required here rather than checked later.
     """
     one_or_more = Union[MediaReferenceItem, list[MediaReferenceItem]]
     required = backend == "openai-image-edits"
@@ -704,25 +704,6 @@ def load_workload(args: argparse.Namespace) -> VisualGenBenchWorkload:
 # --------------------------------------------------------------------------- #
 
 
-def _validate_edit_reference(workload: VisualGenBenchWorkload) -> None:
-    """Reject an image_reference /v1/images/edits cannot take.
-
-    Its ``image`` follows OpenAI's schema: one string with nowhere to declare a
-    wire form, so the server reads it as base64 and refuses a path or a URL.
-    The video route's slot takes those, and a list of them.
-    """
-    if workload.backend != "openai-image-edits":
-        return
-    for index, request in enumerate(workload.requests):
-        reference = request.image_reference
-        if isinstance(reference, list) or reference.format != "base64":
-            raise ValueError(
-                f"requests[{index}]: 'openai-image-edits' takes a single base64 image, so "
-                "image_reference must be one {content, format: base64} object; "
-                "/v1/images/edits accepts neither a path nor the video backend's list form."
-            )
-
-
 def _validate_output_type(workload: VisualGenBenchWorkload) -> None:
     """Reject an ``extra_params.output_type`` that contradicts the backend.
 
@@ -741,7 +722,6 @@ def _validate_output_type(workload: VisualGenBenchWorkload) -> None:
 
 
 def _validate_workload(workload: VisualGenBenchWorkload) -> None:
-    _validate_edit_reference(workload)
     _validate_output_type(workload)
 
 
@@ -783,21 +763,21 @@ def build_payload(
     }
     params = _params_dump(request)
 
+    # Typed fields, so the modality is named rather than sniffed.
+    for slot in REFERENCE_KEYS:
+        reference = getattr(request, slot, None)
+        if reference is None:
+            continue
+        payload[slot] = (
+            [item.model_dump(exclude_none=True) for item in reference]
+            if isinstance(reference, list)
+            else reference.model_dump(exclude_none=True)
+        )
+
     if backend == VIDEO_BACKEND:
-        # Typed fields, so the modality is named rather than sniffed.
-        for slot in REFERENCE_KEYS:
-            reference = getattr(request, slot)
-            if reference is None:
-                continue
-            payload[slot] = (
-                [item.model_dump(exclude_none=True) for item in reference]
-                if isinstance(reference, list)
-                else reference.model_dump(exclude_none=True)
-            )
         if output_format is not None:
             payload["format"] = output_format
     elif backend == "openai-image-edits":
-        payload["image"] = request.image_reference.content
         if output_format is not None:
             # ImageEditRequest's canonical name; ``format`` is only an alias.
             payload["output_format"] = output_format
@@ -1078,7 +1058,7 @@ async def dispatch_request(
 
 # Carried in the payload but not generation parameters; references are recorded
 # separately, by locator rather than by their base64 payload.
-_NON_PARAM_PAYLOAD_KEYS = frozenset({"prompt", "model", "image", *REFERENCE_KEYS})
+_NON_PARAM_PAYLOAD_KEYS = frozenset({"prompt", "model", *REFERENCE_KEYS})
 
 
 def _make_record(

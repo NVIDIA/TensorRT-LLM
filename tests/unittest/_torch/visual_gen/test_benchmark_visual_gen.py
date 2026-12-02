@@ -42,6 +42,8 @@ from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_timing_headers,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z4h8AAAAASUVORK5CYII="
 )
@@ -272,10 +274,16 @@ def test_a_list_of_references_stays_a_list(reference_file):
     )
 
 
-@pytest.mark.parametrize("slot", REFERENCE_KEYS)
-def test_record_holds_the_locator_not_the_bytes(slot, reference_file):
+@pytest.mark.parametrize(
+    "backend, slot",
+    [("openai-videos", slot) for slot in REFERENCE_KEYS]
+    + [("openai-image-edits", "image_reference")],
+)
+def test_record_holds_the_locator_not_the_bytes(backend, slot, reference_file):
     """A reference video is tens of MB; copying it per record dwarfs the result."""
-    workload = _workload(**{slot: {"content": str(reference_file), "format": "path"}})
+    workload = _workload(
+        backend=backend, **{slot: {"content": str(reference_file), "format": "path"}}
+    )
     request = workload.requests[0]
     payload = build_payload(request, workload.backend, "m", "path", None)
     record = _make_record(0, request, payload)
@@ -317,7 +325,7 @@ def test_images_per_second_counts_the_batch():
 
 
 def test_image_edits_requires_its_reference():
-    """/v1/images/edits has a required 'image'; without one the run 422s."""
+    """/v1/images/edits needs an input image; without one the run 422s."""
     with pytest.raises(ValueError, match="image_reference\n  Field required"):
         _workload(backend="openai-image-edits")
 
