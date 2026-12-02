@@ -59,7 +59,6 @@ from tensorrt_llm.logger import logger
 
 from .host_memory import (
     MADV_HUGEPAGE,
-    bind_to_numa_node,
     host_numa_node_of,
     host_numa_nodes,
     node_compaction_lock,
@@ -119,12 +118,13 @@ def _physical_gpu_index(device: Optional[int]) -> int:
 
 def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) -> Optional[str]:
     """Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
-    and its same-socket sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for
-    CUDA device `device` (default: the current one).
+    and its paired sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for CUDA
+    device `device` (default: the current one).
 
     For example, ``"rdma_vf_rail{GPU}:1"`` picks the rail next to the rank's GPU, whereas
-    ``"rdma_vf_rail{SIBLING_GPU}:1"`` picks the sibling rail on the same host NUMA socket so
-    remote KV RDMA traffic does not contend with the GPU's primary GPUDirect rail.
+    ``"rdma_vf_rail{SIBLING_GPU}:1"`` picks the sibling rail (assuming paired GPUs per socket with
+    matching sibling RDMA devices visible to the rank) to steer remote KV RDMA traffic off the
+    GPU's primary GPUDirect rail.
     """
     if not devices or ("{" not in devices and "}" not in devices):
         return devices
@@ -658,6 +658,7 @@ _MPOL_BIND = 2
 _MPOL_LOCAL = 4
 _MPOL_PREFERRED_MANY = 5
 _MPOL_MODE_FLAGS_MASK = 0x1FFF  # mode flags start at bit 13 (MPOL_F_NUMA_BALANCING)
+_MPOL_F_RELATIVE_NODES = 1 << 14
 _MPOL_F_MEMS_ALLOWED = 1 << 2
 
 
@@ -679,11 +680,12 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
     placement on `node`.
 
     Returns ``True`` when the launcher left the default/local policy (and `node` is permitted by
-    cpuset) or bound/preferred memory across all host memory nodes including `node` (e.g.,
-    ``numactl -m 0,1`` on a two-socket host). Returns ``False`` when the launcher set an explicit
-    policy that must be preserved (e.g., ``--interleave``, ``--preferred``, ``--membind`` excluding
-    `node` or restricting to a subset of host nodes, or a single-node ``--membind``). Returns
-    ``None`` when libnuma or ``get_mempolicy`` is unavailable.
+    cpuset) or bound/preferred memory across all cpuset-allowed host memory nodes including `node`
+    (e.g., ``numactl -m 0,1`` on a two-socket host or a two-node cgroup). Returns ``False`` when
+    the launcher set an explicit policy that must be preserved (e.g., ``--interleave``,
+    ``--preferred``, relative node masks, ``--membind`` excluding `node` or restricting to a
+    strict subset of allowed host nodes, or a single-node ``--membind``). Returns ``None`` when
+    libnuma or ``get_mempolicy`` is unavailable.
     """
     if node < 0:
         return False
@@ -694,8 +696,9 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
     if libnuma.numa_available() < 0:
         return None
     bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
-    max_node_id = max([node, *host_nodes], default=node)
-    # 16 words cover up to 1024 NUMA nodes on 64-bit Linux, avoiding EINVAL from undersized masks.
+    max_possible_fn = getattr(libnuma, "numa_max_possible_node", None)
+    max_possible = int(max_possible_fn()) if callable(max_possible_fn) else 1023
+    max_node_id = max([node, max_possible, *host_nodes], default=node)
     n_words = max(16, max_node_id // bits_per_long + 1)
     maxnode = ctypes.c_ulong(n_words * bits_per_long + 1)
     libnuma.get_mempolicy.argtypes = [
@@ -714,11 +717,19 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
         != 0
     ):
         return None
-    allowed_mask = (ctypes.c_ulong * n_words)()
-    if libnuma.get_mempolicy(
-        None, allowed_mask, maxnode, None, ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED)
-    ) == 0 and node not in _mask_node_set(allowed_mask, n_words, bits_per_long):
+    if mode.value & _MPOL_F_RELATIVE_NODES:
         return False
+    allowed_mask = (ctypes.c_ulong * n_words)()
+    allowed_nodes: Optional[set[int]] = None
+    if (
+        libnuma.get_mempolicy(
+            None, allowed_mask, maxnode, None, ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED)
+        )
+        == 0
+    ):
+        allowed_nodes = _mask_node_set(allowed_mask, n_words, bits_per_long)
+        if node not in allowed_nodes:
+            return False
 
     policy_mode = mode.value & _MPOL_MODE_FLAGS_MASK
     if policy_mode in (_MPOL_DEFAULT, _MPOL_LOCAL):
@@ -727,14 +738,16 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
         policy_nodes = _mask_node_set(policy_mask, n_words, bits_per_long)
         if node not in policy_nodes or len(policy_nodes) <= 1:
             return False
-        return bool(host_nodes) and set(host_nodes).issubset(policy_nodes)
+        effective_host_nodes = (
+            set(host_nodes) & allowed_nodes if allowed_nodes is not None else set(host_nodes)
+        )
+        return len(effective_host_nodes) > 1 and effective_host_nodes.issubset(policy_nodes)
     return False
 
 
-def _prefer_numa_node(address: int, nbytes: int, node: int) -> bool:
-    """Prefer NUMA node `node` for [address, address + nbytes) with ``MPOL_PREFERRED`` so pages
-    land on the GPU's local node when it has room and spill to other nodes instead of failing on
-    OOM."""
+def _mbind_numa_node(address: int, nbytes: int, node: int, mode: int) -> bool:
+    """Apply Linux ``mbind`` policy `mode` (``_MPOL_BIND`` or ``_MPOL_PREFERRED``) for NUMA node
+    `node` to [address, address + nbytes), returning ``True`` only when ``mbind`` returns 0."""
     if node < 0:
         return False
     try:
@@ -760,7 +773,7 @@ def _prefer_numa_node(address: int, nbytes: int, node: int) -> bool:
         libnuma.mbind(
             ctypes.c_void_p(address),
             ctypes.c_ulong(nbytes),
-            ctypes.c_int(_MPOL_PREFERRED),
+            ctypes.c_int(mode),
             mask,
             ctypes.c_ulong(n_words * bits_per_long + 1),
             ctypes.c_uint(0),
@@ -787,7 +800,7 @@ def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
             err, target_numa = drv.cuDeviceGetAttribute(
                 drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cu_dev
             )
-    except (ImportError, OSError, RuntimeError) as error:
+    except (ImportError, OSError, RuntimeError, AttributeError) as error:
         _log(f"{donor.name}: auto NUMA lookup failed ({error!r}); falling back to first touch")
         return None
     if err != drv.CUresult.CUDA_SUCCESS or target_numa < 0:
@@ -867,10 +880,13 @@ class AgentDonorTransport(DonorTransport):
             pass
         bound_numa: Optional[int] = None
         if donor.numa_node is not None:
-            if bind_to_numa_node(self._address, donor.nbytes, donor.numa_node):
+            if _mbind_numa_node(self._address, donor.nbytes, donor.numa_node, _MPOL_BIND):
                 bound_numa = donor.numa_node
             else:
-                _log(f"libnuma unavailable; {donor.name} relies on first touch for NUMA placement")
+                _log(
+                    f"NUMA binding unavailable for node {donor.numa_node}; "
+                    f"{donor.name} relies on first touch for NUMA placement"
+                )
         else:
             target_numa = _resolve_donor_numa_node(donor)
             if target_numa is not None:
@@ -880,7 +896,9 @@ class AgentDonorTransport(DonorTransport):
                         f"{donor.name}: preserving process NUMA policy instead of "
                         f"preferring GPU-local node {target_numa}"
                     )
-                elif allowed and _prefer_numa_node(self._address, donor.nbytes, target_numa):
+                elif allowed and _mbind_numa_node(
+                    self._address, donor.nbytes, target_numa, _MPOL_PREFERRED
+                ):
                     bound_numa = target_numa
                 else:
                     _log(

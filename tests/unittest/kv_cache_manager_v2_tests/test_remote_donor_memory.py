@@ -173,7 +173,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
 
         fake_drv = types.SimpleNamespace(
             CUresult=types.SimpleNamespace(CUDA_SUCCESS=0),
-            CUdevice_attribute=types.SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=135),
+            CUdevice_attribute=types.SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=134),
             cuDeviceGet=lambda ordinal: (0, ordinal),
             cuDeviceGetAttribute=lambda _attr, dev: (0, dev // 2),
         )
@@ -197,7 +197,10 @@ class TestAgentDonorPlacement(unittest.TestCase):
                     self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
             with mock.patch.object(fake_drv, "cuDeviceGet", side_effect=RuntimeError("no cuda")):
                 self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
+            with mock.patch.object(fake_drv, "CUdevice_attribute", types.SimpleNamespace()):
+                self.assertIsNone(remote_donor._resolve_donor_numa_node(auto))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses Linux mmap flags")
     def test_agent_transport_binds_resolved_numa_before_populate(self):
         directory = tempfile.mkdtemp(prefix="kvcm2_agent_numa_")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
@@ -226,21 +229,22 @@ class TestAgentDonorPlacement(unittest.TestCase):
         setattr(binding, "MemoryDescs", lambda *args: args)
         setattr(binding, "MemoryType", types.SimpleNamespace(DRAM="DRAM"))
 
+        # Independent Linux <linux/mempolicy.h> UAPI constants.
+        mpol_default, mpol_preferred, mpol_bind, mpol_interleave = 0, 1, 2, 3
+        mpol_f_relative_nodes = 1 << 14
+        mpol_f_mems_allowed = 4
+
         size = 2 << 20
         cases = (
-            (1, None, ("bind", 1)),
-            (None, 1, ("prefer", 1)),
+            (1, None, (1, mpol_bind)),
+            (None, 1, (1, mpol_preferred)),
             (None, None, None),
         )
-        for explicit_numa, resolved_node, expected_policy in cases:
+        for explicit_numa, resolved_node, expected_mbind in cases:
             calls = []
 
-            def record_bind(address, nbytes, node):
-                calls.append(("bind", address, nbytes, node))
-                return True
-
-            def record_prefer(address, nbytes, node):
-                calls.append(("prefer", address, nbytes, node))
+            def record_mbind(address, nbytes, node, mode):
+                calls.append(("mbind", address, nbytes, node, mode))
                 return True
 
             def record_populate(_region, address, nbytes):
@@ -257,8 +261,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
                     remote_donor, "_resolve_donor_numa_node", return_value=resolved_node
                 ),
                 mock.patch.object(remote_donor, "_launcher_allows_auto_numa", return_value=True),
-                mock.patch.object(remote_donor, "bind_to_numa_node", side_effect=record_bind),
-                mock.patch.object(remote_donor, "_prefer_numa_node", side_effect=record_prefer),
+                mock.patch.object(remote_donor, "_mbind_numa_node", side_effect=record_mbind),
                 mock.patch.object(remote_donor, "populate", side_effect=record_populate),
             ):
                 donor.start()
@@ -266,16 +269,13 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 donor.close()
 
             expected = [("populate", mapped_address, size)]
-            if expected_policy is not None:
-                op, node = expected_policy
-                expected.insert(0, (op, mapped_address, size, node))
+            if expected_mbind is not None:
+                node, mode = expected_mbind
+                expected.insert(0, ("mbind", mapped_address, size, node, mode))
             self.assertEqual(calls, expected)
 
-        self.assertFalse(remote_donor._prefer_numa_node(0, size, -1))
+        self.assertFalse(remote_donor._mbind_numa_node(0, size, -1, mpol_preferred))
         bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
-        # Independent Linux <linux/mempolicy.h> UAPI constants.
-        mpol_default, mpol_preferred, mpol_bind, mpol_interleave = 0, 1, 2, 3
-        mpol_f_mems_allowed = 4
 
         def make_fake_libnuma(
             policy_mode: int,
@@ -300,7 +300,10 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 return mbind_rc
 
             return types.SimpleNamespace(
-                numa_available=lambda: 0, get_mempolicy=fake_get_mempolicy, mbind=fake_mbind
+                numa_available=lambda: 0,
+                numa_max_possible_node=lambda: 1023,
+                get_mempolicy=fake_get_mempolicy,
+                mbind=fake_mbind,
             )
 
         # Launcher policy precedence with GPU local to node 1 on a 2-node host [0, 1]:
@@ -309,14 +312,23 @@ class TestAgentDonorPlacement(unittest.TestCase):
         # - --interleave=0,1 -> preserves launcher interleaving (skips mbind)
         # - --membind=0,1 on [0, 1] -> prefers node 1 within full-host bind set
         # - default policy with mbind=-1 -> falls back to first touch without reporting numa=
+        # - explicit numa_node=1 with mbind=-1 -> falls back to first touch without reporting numa=
         precedence_cases = (
-            (mpol_default, 0, 0, True, "numa=1"),
-            (mpol_bind, 1 << 0, 0, False, "preserving process NUMA policy"),
-            (mpol_interleave, 0b11, 0, False, "preserving process NUMA policy"),
-            (mpol_bind, 0b11, 0, True, "numa=1"),
-            (mpol_default, 0, -1, True, "NUMA preference unavailable"),
+            (None, mpol_default, 0, 0, mpol_preferred, "numa=1"),
+            (None, mpol_bind, 1 << 0, 0, None, "preserving process NUMA policy"),
+            (None, mpol_interleave, 0b11, 0, None, "preserving process NUMA policy"),
+            (None, mpol_bind, 0b11, 0, mpol_preferred, "numa=1"),
+            (None, mpol_default, 0, -1, mpol_preferred, "NUMA preference unavailable"),
+            (1, mpol_default, 0, -1, mpol_bind, "NUMA binding unavailable"),
         )
-        for policy_mode, policy_bits, mbind_rc, expect_mbind, expected_log in precedence_cases:
+        for (
+            explicit_numa,
+            policy_mode,
+            policy_bits,
+            mbind_rc,
+            expected_mode,
+            expected_log,
+        ) in precedence_cases:
             mbind_calls: list = []
             pop_calls: list = []
             logs: list[str] = []
@@ -325,7 +337,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
             )
             transport = remote_donor.AgentDonorTransport()
             donor = remote_donor.RemoteMemDonor(
-                directory, size, transport, chunk_bytes=size, device=2
+                directory, size, transport, chunk_bytes=size, numa_node=explicit_numa, device=2
             )
             with (
                 mock.patch.dict(sys.modules, {binding.__name__: binding}),
@@ -347,26 +359,31 @@ class TestAgentDonorPlacement(unittest.TestCase):
 
             self.assertTrue(ready_exists)
             self.assertEqual(pop_calls, [(mapped_address, size)])
-            if expect_mbind:
+            if expected_mode is not None:
                 self.assertEqual(
                     mbind_calls,
-                    [(mapped_address, size, mpol_preferred, 1 << 1, bits_per_long + 1, 0)],
+                    [(mapped_address, size, expected_mode, 1 << 1, bits_per_long + 1, 0)],
                 )
             else:
                 self.assertEqual(mbind_calls, [])
             self.assertTrue(any(expected_log in msg for msg in logs), logs)
-            if not expect_mbind or mbind_rc != 0:
+            if expected_mode is None or mbind_rc != 0:
                 self.assertFalse(any("numa=" in msg for msg in logs), logs)
 
-        # Partial --membind=0,1 on a 4-node host and explicit --preferred=0 must not be overridden.
-        for policy_mode, policy_bits, host_nodes in (
-            (mpol_bind, 0b11, [0, 1, 2, 3]),
-            (mpol_bind, 1 << 1, [0, 1]),
-            (mpol_preferred, 1 << 0, [0, 1]),
+        # Partial --membind, single-node --membind, --preferred, and relative masks are preserved;
+        # --membind=0,1 matching a multi-tenant cpuset.mems=0,1 on a 4-node host allows auto-NUMA.
+        for policy_mode, policy_bits, allowed_bits, host_nodes, expected_allow in (
+            (mpol_bind, 0b11, 0b1111, [0, 1, 2, 3], False),
+            (mpol_bind, 0b11, 0b11, [0, 1, 2, 3], True),
+            (mpol_bind | mpol_f_relative_nodes, 0b11, 0b11, [0, 1], False),
+            (mpol_bind, 1 << 1, 0b11, [0, 1], False),
+            (mpol_preferred, 1 << 0, 0b11, [0, 1], False),
         ):
-            fake_libnuma = make_fake_libnuma(policy_mode, policy_bits, allowed_bits=0b1111)
+            fake_libnuma = make_fake_libnuma(policy_mode, policy_bits, allowed_bits=allowed_bits)
             with mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma):
-                self.assertFalse(remote_donor._launcher_allows_auto_numa(1, host_nodes))
+                self.assertIs(
+                    remote_donor._launcher_allows_auto_numa(1, host_nodes), expected_allow
+                )
 
 
 if __name__ == "__main__":
