@@ -189,14 +189,15 @@ def test_veto_wins_over_early_skip():
     assert not _drain(s) and s._disagg_rebalance_disabled
 
 
-def test_backoff_doubles_and_resets():
+def test_backoff_doubles_and_resets(monkeypatch):
+    now = 1000.0  # a fixed clock: the back-off is exact, whatever the test thread's pauses
+    monkeypatch.setattr(pe.time, "monotonic", lambda: now)
     s = _executor(_Xcvr(sessions=1, peer_wait=1.0))
     expected = [1, 2, 4, 8, 16, 32, 60, 60]
     for want in expected:
         s.kv_cache_transceiver.sessions = 1
-        t = time.monotonic()
         assert not _drain(s)
-        assert abs((s._disagg_rebalance_retry_at - t) - want) < 0.05
+        assert s._disagg_rebalance_retry_at == now + want
     assert s._disagg_rebalance_skips == len(expected) and s._in_disagg_rebalance_backoff()
     s.kv_cache_transceiver.sessions, s.kv_cache_transceiver.peer_wait = 0, 0.0
     assert _drain(s) and s._disagg_rebalance_skips == 0 and not s._in_disagg_rebalance_backoff()
