@@ -377,8 +377,9 @@ def unittest_cpu_only(repo_root: Path, test_id: str) -> Optional[bool]:
     `pytestmark` of the classes and function the id names, decide.
 
     Returns:
-        True or False when the file shows it; None when it cannot tell: not a unit-test file
-        id, an unreadable file, a whole file or class whose tests differ, a name not defined
+        True or False when the file shows it (a file or class that never mentions `cpu_only`
+        holds no CPU test); None when it cannot tell: not a unit-test file id, an unreadable
+        file, a whole file or class whose tests differ, a name not defined
         in the file, or a parametrization whose `cpu_only` mark cannot be read from the source.
     """
     if not test_id.startswith("unittest/"):
@@ -428,6 +429,8 @@ def unittest_cpu_only(repo_root: Path, test_id: str) -> Optional[bool]:
         class_mark = _pytestmark_value(node.body)
         if class_mark is not None and _mentions(class_mark, "cpu_only"):
             return True
+        if not _mentions(node, "cpu_only"):
+            return False
         scope = node.body
     return None
 

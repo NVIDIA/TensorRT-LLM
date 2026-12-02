@@ -197,6 +197,10 @@ def test_unittest_cpu_only(tmp_path: Path):
             def test_m(self):
                 pass
 
+        class TestGpu:
+            def test_m(self):
+                pass
+
         @pytest.mark.parametrize("d", [pytest.param("cpu", marks=pytest.mark.cpu_only), "cuda"])
         def test_param(d):
             pass
@@ -216,6 +220,8 @@ def test_unittest_cpu_only(tmp_path: Path):
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_cpu") is True
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_gpu") is False
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::TestC::test_m") is True
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::TestGpu") is False
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::TestGpu::test_m") is False
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param[cpu]") is True
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param[cuda]") is False
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param") is None
