@@ -48,7 +48,7 @@ By NVIDIA TensorRT-LLM team
 
 <p align="center"><sub><em>Figure 1. Mean relative L2 error over all layers of Wan2.2 against the attention time of one call on GB300, with one point per kernel and the key results of DeCo-Attention on Wan2.2 beside the plot. Kernels toward the lower left are both faster and more accurate.</em></sub></p>
 
-Figure 2 shows what the error means for the generated videos. Each clip shows one prompt and seed under three attention kernels. On GB300, DeCo-Attention runs NVFP4 QK with FP8 PV. The middle clip, the uncompensated NVFP4 QK of TensorRT-LLM, drifts from the BF16 video, while DeCo-Attention follows the BF16 reference and preserves its output fidelity.
+Figure 2 shows what the error means for the generated videos. Each clip shows one prompt and seed under three attention kernels. MiniMax-H3 runs with the 8-step LoRA of MiniMax-H3-Acc-LoRAs throughout this blog. On GB300, DeCo-Attention runs NVFP4 QK with FP8 PV. The middle clip, the uncompensated NVFP4 QK of TensorRT-LLM, drifts from the BF16 video, while DeCo-Attention follows the BF16 reference and preserves its output fidelity.
 
 <p align="center">
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog37_demo_wan22_fp8pv.gif" alt="Wan2.2: BF16 attention, the NVFP4 QK and FP8 PV attention of TensorRT-LLM, DeCo-Attention" width="860">
@@ -76,7 +76,7 @@ On RTX PRO 6000, DeCo-Attention runs both products in NVFP4. The middle clip, th
 
 <p align="center"><sub><em>LongCat-Video</em></sub></p>
 
-<p align="center"><sub><em>Figure 2. Demo clips as reduced GIF previews of the generated videos, with BF16 attention on the left, the baseline in the middle, and DeCo-Attention on the right.</em></sub></p>
+<p align="center"><sub><em>Figure 2. Demo clips as reduced GIF previews of the videos generated in the original model pipelines, with BF16 attention on the left, the baseline in the middle, and DeCo-Attention on the right.</em></sub></p>
 
 This blog explains how DeCo-Attention works and why. The sections below cover where the error of a 4-bit attention comes from, how the compensation removes most of that error, and how the kernels turn the FP4 tensor-core rate into kernel speedup. The derivations and the full experiments are in the paper.
 
@@ -383,7 +383,7 @@ args = VisualGenArgs(
 )
 ```
 
-NVFP4 QK with FP8 PV runs on SM100, SM103, SM107, and SM120, which covers B200, GB300, VR200, and RTX PRO 6000, while NVFP4 PV runs on SM120 only. The kernels run self-attention with a head dimension of 128 and at least 8,192 tokens, and other calls fall back to unquantized attention. All options of the quantized attention are described in the [VisualGen quantized attention guide](../../features/visualgen-quantized-attention.md).
+NVFP4 QK with FP8 PV runs on SM100, SM103, SM107, and SM120, which covers B200, GB300, VR200, and RTX PRO 6000, while NVFP4 PV runs on SM120 only and is not yet enabled on GB300. The kernels run self-attention with a head dimension of 128 and at least 8,192 tokens, and other calls fall back to unquantized attention. All options of the quantized attention are described in the [VisualGen quantized attention guide](../../features/visualgen-quantized-attention.md).
 
 ## Conclusion and Future Work
 
