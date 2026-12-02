@@ -5143,11 +5143,28 @@ class TestQwen35ToolParserFactory:
 
     @pytest.mark.parametrize("model_type",
                              ["qwen2", "qwen3", "qwen3_moe", "qwen3_next"])
-    def test_json_format_qwen_model_types_keep_qwen3(self, model_type):
+    def test_json_format_model_types_parse_template_tool_call(
+            self, sample_tools, model_type):
         """Qwen2.5, Qwen3 and Qwen3-Next templates still use the JSON shape."""
         from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
-        assert MODEL_TYPE_TO_TOOL_PARSER[model_type] == "qwen3"
+        parser = ToolParserFactory.create_tool_parser(
+            MODEL_TYPE_TO_TOOL_PARSER[model_type])
+        text = ("Let me check the weather.\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", '
+                '"arguments": {"location": "Paris", "unit": "celsius"}}\n'
+                "</tool_call>")
+
+        result = parser.detect_and_parse(text, sample_tools)
+
+        assert result.normal_text.strip() == "Let me check the weather."
+        assert len(result.calls) == 1
+        assert result.calls[0].name == "get_weather"
+        assert json.loads(result.calls[0].parameters) == {
+            "location": "Paris",
+            "unit": "celsius",
+        }
 
 
 # ============================================================================
