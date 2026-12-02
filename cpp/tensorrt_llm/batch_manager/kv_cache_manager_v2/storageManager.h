@@ -297,7 +297,8 @@ public:
     //! Current window of each pool group at `level` (arena-relative in an arena, [0, numSlots) otherwise).
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotWindow> levelWindows(CacheLevel level) const;
 
-    //! Current hot-level window of every pool, in its own ids (bound pools have their own).
+    //! Current hot-level window of every pool, in its own ids (bound pools have their own); outside an
+    //! arena, [0, slotIndexUpperBound) in the group's global ids.
     [[nodiscard]] TypedVec<PoolGroupIndex, TypedVec<PoolIndex, SlotWindow>> hotPoolWindows() const;
 
     //! For a bound pool of the GPU arena: its id for each of the group's slot ids (-1 where unbound).
