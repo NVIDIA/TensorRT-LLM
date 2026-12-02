@@ -9390,8 +9390,13 @@ class PyExecutor:
         embedding_bias = getattr(request, "py_embedding_bias", None)
         if embedding_bias is None:
             return
+        vocab_size = self._num_embeddings
+        if vocab_size is None:
+            # Targets without lm_head can expose their unpadded output vocabulary.
+            model = getattr(getattr(self, "model_engine", None), "model", None)
+            vocab_size = getattr(model, "embedding_bias_vocab_size", None)
         norm_bias, _, _, max_idx, max_abs_val = validate_embedding_bias(
-            embedding_bias, vocab_size=self._num_embeddings)
+            embedding_bias, vocab_size=vocab_size)
         request.py_embedding_bias = norm_bias
         request._validated_embedding_bias_meta = (norm_bias, max_idx,
                                                   max_abs_val)

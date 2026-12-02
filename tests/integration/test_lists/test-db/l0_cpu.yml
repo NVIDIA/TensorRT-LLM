@@ -153,18 +153,23 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k31
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
+  - unittest/_torch/executor/test_profile_window_filenames.py
   - unittest/test_profiler.py
   - unittest/_torch/disaggregation
   - unittest/_torch/peft
   - unittest/_torch/memory
   - unittest/_torch/modeling
-  # ModelingV2 routing, sharding and Beam component, diagnostic and checkpoint-layout
-  # checks run on CPU. Mixed CPU/GPU modules select only cpu_only-marked cases here.
+  # ModelingV2 and Beam CPU checks cover routing, components, checkpoints and serving.
+  # Mixed CPU/GPU modules select only cpu_only-marked cases here.
   - unittest/_torch/modeling_v2/models/beam/test_component_contracts.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout_nvfp4.py
+  - unittest/_torch/modeling_v2/models/beam/test_engine_contracts.py
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_target_contracts.py
   - unittest/_torch/modeling_v2/models/beam/test_diagnostic_mode.py
   - unittest/_torch/modeling_v2/models/beam/test_component_support.py
+  - unittest/_torch/modeling_v2/models/beam/test_loading_contracts.py
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving.py
   - unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py
   - unittest/_torch/modeling_v2/test_modeling_v2_contracts.py
   - unittest/_torch/modeling_v2/test_modeling_v2_native_loader.py
@@ -393,6 +398,7 @@ l0_cpu:
   - unittest/executor/test_stop_word_side_output_trim.py
   - unittest/executor/test_stop_word_streaming_text.py
   - unittest/executor/test_ray_stub.py
+  - unittest/executor/test_layering.py
   - unittest/executor/test_generation_request_array_prompt.py
   - unittest/executor/test_postproc_worker_request_end.py
   - unittest/executor/test_llm_result_unpickle.py
@@ -506,6 +512,7 @@ l0_cpu:
   - unittest/llmapi/test_mpi_stop.py
   - unittest/llmapi/test_mpi_stop_launcher.py
   - unittest/llmapi/test_reasoning_parser.py
+  - unittest/llmapi/test_beam_reasoning_parser.py
   - unittest/llmapi/test_request_priority.py
   - unittest/llmapi/test_rl_control_auth.py
   - unittest/llmapi/test_rlhf_utils.py
