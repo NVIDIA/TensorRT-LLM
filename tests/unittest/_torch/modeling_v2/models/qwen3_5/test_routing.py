@@ -13,6 +13,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
+    ColdPageQuantizationCompressionConfig,
     KvCacheConfig,
     LoraConfig,
     MTPDecodingConfig,
@@ -266,6 +267,15 @@ def test_on_sm103_does_not_match(monkeypatch):
             "disaggregated serving",
         ),
         (
+            dict(_SERVED_KV, use_kv_cache_manager_v2=True),  # the window requires manager V2
+            dict(
+                kv_cache_compression_config=ColdPageQuantizationCompressionConfig(
+                    quant="turboquant", mixed_precision_first_n=256, mixed_precision_last_n=256
+                )
+            ),
+            "mixed_precision_first_n/last_n",
+        ),
+        (
             dict(_SERVED_KV, max_attention_window=[4096]),
             dict(max_seq_len=8192),
             "max_attention_window",
@@ -284,6 +294,7 @@ def test_on_sm103_does_not_match(monkeypatch):
         "lora",
         "skip-softmax",
         "disaggregated",
+        "cold-page-window",
         "sliding-window",
         "kv-manager-v1",
     ],

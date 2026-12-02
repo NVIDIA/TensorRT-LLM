@@ -71,6 +71,13 @@ def _check_runtime(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
             f"sparse_attention_config (algorithm {getattr(sparse, 'algorithm', None)!r}); the "
             "target's attention kernels run dense attention only"
         )
+    window = getattr(llm_args.kv_cache_compression_config, "mixed_precision_high_window", None)
+    if window is not None:
+        raise NoTarget(
+            f"kv_cache_compression_config.mixed_precision_first_n/last_n={window} (the cold-page "
+            "first/last-N window); the target's attention does not copy each step's K/V into the "
+            "history pages (mixed_precision_kv_staging)"
+        )
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget(
             f"attn_backend={llm_args.attn_backend!r}; the target's attention reads "

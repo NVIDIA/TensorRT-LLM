@@ -101,11 +101,9 @@ def _build(spec, seed):
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
-    certifying(op)
-    args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
-    pool, out = args[5], args[9]
     seqlens = cell.spec["seqlens"]
-    # The route this GPU takes for the cell, planned from its own properties as the op does.
+    # The route this GPU takes for the cell, planned from its own properties as the op does
+    # (before arming: an armed cell must run the op).
     device = torch.device(DEV)
     sms = get_device_sm_count(device)
     route = plan(
@@ -124,6 +122,9 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
             f"the cell certifies the {cell.spec['route']!r} route, which plan() does not pick "
             f"at {sms} SMs ({route!r}); the routes are written for the 188-SM RTX PRO 6000"
         )
+    certifying(op)
+    args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
+    pool, out = args[5], args[9]
     pool_before = pool.clone()
     tail_before = extras["step_out"][:, sum(seqlens) :].clone()
     ref_o, ref_pool = op.reference(*args)

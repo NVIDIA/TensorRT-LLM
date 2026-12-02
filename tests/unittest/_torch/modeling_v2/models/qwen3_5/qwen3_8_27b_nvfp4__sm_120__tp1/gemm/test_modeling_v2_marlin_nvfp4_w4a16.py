@@ -107,10 +107,10 @@ def _args(c: recipes.MarlinNvfp4Weight, x: torch.Tensor, mode: int, hint: int):
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
-    certifying(op)
     s = cell.spec
     if s["launch_hint"] == 1 and 9 <= s["m"] <= 32:  # the rows 9-16 / 17-32 tables
-        _skip_without_decode_tables()
+        _skip_without_decode_tables()  # before arming: an armed cell must run the op
+    certifying(op)
     c = _copy(s["n"], s["k"])
     x = _x(s["m"], s["k"], seed_of(cell.why))
     args = _args(c, x, s["workspace_mode"], s["launch_hint"])
