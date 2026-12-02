@@ -2806,8 +2806,9 @@ class KvCacheCreator:
                     "share one KV cache manager "
                     f"({len(unified_layer_specs)} layers, disagg={self._is_disagg})."
                 )
-            elif (self._is_disagg and not is_dflash and
-                  os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") in ("1", "auto")):
+            elif (self._is_disagg and not is_dflash
+                  and os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV")
+                  in ("1", "auto")):
                 # The request check above only rejects the variable set to 1 with a
                 # drafter that can share; everything else resolves quietly.
                 logger.info(
