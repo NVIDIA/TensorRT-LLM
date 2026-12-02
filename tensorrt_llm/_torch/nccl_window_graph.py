@@ -30,7 +30,7 @@ _capture_gc_was_enabled = False
 
 
 @contextlib.contextmanager
-def _defer_capture_gc() -> Iterator[None]:
+def defer_capture_gc() -> Iterator[None]:
     """Defer automatic cyclic GC until all overlapping graph captures finish."""
     global _capture_gc_depth, _capture_gc_was_enabled
 
@@ -105,7 +105,7 @@ def nccl_window_graph_capture(
         release_epoch = torch.ops.trtllm.get_nccl_window_buffer_release_epoch()
         # CUDA tensor finalizers can invalidate capture. Restore automatic GC only
         # after torch.cuda.graph has completed its exit or exception cleanup.
-        with _defer_capture_gc(), torch.cuda.graph(graph, pool=pool, **capture_kwargs):
+        with defer_capture_gc(), torch.cuda.graph(graph, pool=pool, **capture_kwargs):
             # capture_begin has synchronized PyTorch warmup work. Promote explicitly
             # released windows before the captured body can request them.
             torch.ops.trtllm.promote_nccl_window_buffer_releases(device, release_epoch)
