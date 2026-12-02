@@ -13,7 +13,7 @@ import socket
 import tempfile
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -22,7 +22,9 @@ from pathlib import Path
 from stat import S_ISREG
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Any,
+    BinaryIO,
     ClassVar,
     Dict,
     Generic,
@@ -53,6 +55,9 @@ from tensorrt_llm.metrics.perf_utils import (
     _start_input_processing,
     _time_input_processing,
 )
+
+if TYPE_CHECKING:
+    import cv2
 
 
 class MediaFetchError(RuntimeError):
@@ -675,6 +680,31 @@ _ISOBMFF_AUDIO_BRANDS = frozenset(
 _MAX_FTYP_BOX_BYTES = 4096
 
 
+def _read_isobmff_box(reader: BinaryIO, end: int) -> tuple[bytes, int, int] | None:
+    """Read a box header at the current offset within its parent extent."""
+    start = reader.tell()
+    if end - start < 8:
+        return None
+    header = reader.read(8)
+    if len(header) != 8:
+        return None
+    size = int.from_bytes(header[:4], "big")
+    if size == 1:
+        if end - start < 16:
+            return None
+        extended_size = reader.read(8)
+        if len(extended_size) != 8:
+            return None
+        size = int.from_bytes(extended_size, "big")
+    elif size == 0:
+        size = end - start
+    payload_start = reader.tell()
+    box_end = start + size
+    if not payload_start <= box_end <= end:
+        return None
+    return header[4:], payload_start, box_end
+
+
 def _isobmff_brands(data) -> Optional[frozenset]:
     """Brands declared by a leading ``ftyp`` box, or ``None`` if undeterminable.
 
@@ -689,22 +719,10 @@ def _isobmff_brands(data) -> Optional[frozenset]:
     miss an image brand late in the compatible-brand list.
     """
     buf = bytes(data[:_MAX_FTYP_BOX_BYTES])
-    if len(buf) < 16:
+    box = _read_isobmff_box(BytesIO(buf), len(data))
+    if box is None or box[2] > _MAX_FTYP_BOX_BYTES:
         return None
-
-    size = int.from_bytes(buf[0:4], "big")
-    if size == 1:
-        # Extended size: the 64-bit largesize occupies 8:16, shifting the
-        # brands. Reading 8:12 as the major brand here is what makes naive
-        # parsers misclassify.
-        box_end, brands_at = int.from_bytes(buf[8:16], "big"), 16
-    elif size == 0:
-        box_end, brands_at = len(data), 8  # box runs to EOF
-    else:
-        box_end, brands_at = size, 8
-
-    if box_end > len(data) or box_end > _MAX_FTYP_BOX_BYTES:
-        return None  # truncated, or past the work bound — refuse to guess
+    _, brands_at, box_end = box
     # `FileTypeBox` is a major brand plus a mandatory `minor_version`,
     # followed by whole compatible brands. A short or misaligned box is
     # malformed; reject it rather than rounding down to what parses.
@@ -835,6 +853,207 @@ _VIDEO_TEMPFILE_DIR: Optional[str] = (  # nosec B108
 )
 
 
+# A keyframe seek pays off only when it skips a long run of decodes. Shorter
+# gaps are cheaper to decode through than to restart from a keyframe.
+_VIDEO_SEEK_MIN_SKIP_FRAMES = 64
+# Require the estimated decode work to fit within this fraction of a sequential scan.
+_VIDEO_SEEK_MAX_DECODE_RATIO = 0.5
+# Only box headers and bounded index tables are read. An 8 MiB `ctts` table
+# with one entry per frame can describe over 9 hours at 30 fps.
+_ISO_MAX_BOXES = 4096
+_ISO_MAX_TABLE_BYTES = 8 * 1024 * 1024
+
+
+def _iso_video_seek_anchors(
+    reader: BinaryIO, frame_count: int, targets: Sequence[int]
+) -> list[int] | None:
+    """Estimate seek anchors from the sync samples of a flat, constant-rate video.
+
+    Map decode ordinals onto a contiguous presentation grid, then find the
+    last sync frame at or before each target's initial seek estimate. Return
+    None if the index cannot describe that grid. The reader has its own cursor.
+    """
+    try:
+        reader.seek(0, os.SEEK_END)
+        source_end = reader.tell()
+        headers = 0
+
+        def read_at(start: int, size: int, end: int) -> bytes:
+            if start + size > end:
+                raise ValueError("short MP4 metadata")
+            reader.seek(start)
+            data = reader.read(size)
+            if len(data) != size:
+                raise ValueError("short MP4 metadata")
+            return data
+
+        def read_table(extent: Tuple[int, int]) -> bytes:
+            start, end = extent
+            if end - start > _ISO_MAX_TABLE_BYTES:
+                raise ValueError("MP4 table too large")
+            return read_at(start, end - start, end)
+
+        def boxes(start: int, end: int) -> list[tuple[bytes, int, int]]:
+            nonlocal headers
+            result = []
+            while start < end:
+                headers += 1
+                if headers > _ISO_MAX_BOXES:
+                    raise ValueError("too many MP4 boxes")
+                reader.seek(start)
+                box = _read_isobmff_box(reader, end)
+                if box is None:
+                    raise ValueError("invalid MP4 box")
+                result.append(box)
+                start = box[2]
+            return result
+
+        def one(children: list[tuple[bytes, int, int]], kind: bytes) -> tuple[int, int]:
+            matches = [(start, end) for tag, start, end in children if tag == kind]
+            if len(matches) != 1:
+                raise ValueError("missing or ambiguous MP4 box")
+            return matches[0]
+
+        top = boxes(0, source_end)
+        ftyp = one(top, b"ftyp")
+        if ftyp[1] - ftyp[0] < 8 or (ftyp[1] - ftyp[0]) % 4:
+            return None
+        movie = boxes(*one(top, b"moov"))
+        if any(tag == b"moof" for tag, _, _ in top) or any(tag == b"mvex" for tag, _, _ in movie):
+            return None
+        video_tables = []
+        for tag, start, end in movie:
+            if tag != b"trak":
+                continue
+            track = boxes(start, end)
+            media = boxes(*one(track, b"mdia"))
+            hdlr_start, hdlr_end = one(media, b"hdlr")
+            handler = read_at(hdlr_start, 12, hdlr_end)
+            if handler[:4] != b"\0\0\0\0":
+                return None
+            if handler[8:12] != b"vide":
+                continue
+            video_tables.append(boxes(*one(boxes(*one(media, b"minf")), b"stbl")))
+        if len(video_tables) != 1:
+            return None
+        table = video_tables[0]
+        sync = one(table, b"stss")
+
+        timing = read_table(one(table, b"stts"))
+        if len(timing) != 16 or timing[:8] != b"\0\0\0\0\0\0\0\1":
+            return None
+        count = int.from_bytes(timing[8:12], "big")
+        delta = int.from_bytes(timing[12:16], "big")
+        if count != frame_count or delta <= 0:
+            return None
+
+        # A frame's presentation ordinal is its decode ordinal plus its
+        # composition offset in frames (constant within a `ctts` run), counted
+        # from the earliest presentation slot.
+        run_ends = np.array([count], dtype=np.int64)
+        run_shifts = np.zeros(1, dtype=np.int64)
+        composition = [(start, end) for tag, start, end in table if tag == b"ctts"]
+        if composition:
+            if len(composition) != 1:
+                return None
+            payload = read_table(composition[0])
+            if len(payload) < 8 or payload[0] > 1 or payload[1:4] != b"\0\0\0":
+                return None
+            entries = int.from_bytes(payload[4:8], "big")
+            if not 0 < entries <= count or len(payload) != 8 + 8 * entries:
+                return None
+            values = np.frombuffer(payload, dtype=">u4", offset=8).reshape(-1, 2)
+            runs = values[:, 0].astype(np.int64)
+            offsets = values[:, 1]
+            if payload[0] == 1:
+                offsets = offsets.view(">i4")
+            offsets = offsets.astype(np.int64)
+            if np.any(runs == 0) or runs.sum() != count or np.any(offsets % delta):
+                return None
+            run_shifts = offsets // delta
+            run_ends = np.cumsum(runs)
+            starts = run_ends - runs + run_shifts
+            order = np.argsort(starts)
+            if np.any(starts[order][1:] != (starts + runs)[order][:-1]):
+                return None
+            run_shifts -= starts.min()
+
+        # OpenCV's FFmpeg backend first tries a seek 16 frames before the
+        # target. It can back off further, so the plan estimates decode work.
+        latest = np.asarray(targets, dtype=np.int64) - 16
+        payload = read_table(sync)
+        if len(payload) < 8 or payload[:4] != b"\0\0\0\0":
+            return None
+        entries = int.from_bytes(payload[4:8], "big")
+        if not 0 < entries <= count or len(payload) != 8 + 4 * entries:
+            return None
+        samples = np.frombuffer(payload, dtype=">u4", offset=8).astype(np.int64) - 1
+        if samples[0] < 0 or samples[-1] >= count or np.any(np.diff(samples) <= 0):
+            return None
+        sync_frames = np.sort(
+            samples + run_shifts[np.searchsorted(run_ends, samples, side="right")]
+        )
+        position = np.searchsorted(sync_frames, latest, side="right") - 1
+        return np.where(position >= 0, sync_frames[np.maximum(position, 0)], -1).tolist()
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _has_video_seek_gap(indices: Sequence[int]) -> bool:
+    return any(b - a >= _VIDEO_SEEK_MIN_SKIP_FRAMES for a, b in zip(indices, indices[1:]))
+
+
+def _plan_video_seeks(
+    indices: Sequence[int], anchors: Sequence[int], first_frame: int
+) -> dict[int, int] | None:
+    """Map current positions to targets when the estimated decode is cheap."""
+    seeks: dict[int, int] = {}
+    sequential_frames = indices[-1] + 1
+    frame_idx = min(first_frame, sequential_frames)
+    decoded = frame_idx
+    for target, anchor in zip(indices, anchors):
+        if target < frame_idx:
+            continue
+        if anchor - frame_idx >= _VIDEO_SEEK_MIN_SKIP_FRAMES:
+            seeks[frame_idx] = target
+            decoded += target - anchor + 1
+        else:
+            decoded += target - frame_idx + 1
+        frame_idx = target + 1
+    if decoded > _VIDEO_SEEK_MAX_DECODE_RATIO * sequential_frames:
+        return None
+    return seeks or None
+
+
+def _cv2_seek_and_grab(
+    capture: "cv2.VideoCapture", target: int, first_pts: float, first_msec: float, fps: float
+) -> bool:
+    """Seek `capture` to frame `target`, grab it and verify the decoder landed there.
+
+    The position must read `target` before and `target + 1` after the grab, and
+    the frame's PTS and time must continue the first frame's on a constant-rate
+    grid. Returns False on any mismatch, non-finite value or OpenCV error; the
+    capture position is then unknown.
+    """
+    cv2 = _get_cv2()
+    try:
+        if not (
+            capture.set(cv2.CAP_PROP_POS_FRAMES, target)
+            and capture.get(cv2.CAP_PROP_POS_FRAMES) == target
+            and capture.grab()
+        ):
+            return False
+        msec = capture.get(cv2.CAP_PROP_POS_MSEC)
+        return (
+            capture.get(cv2.CAP_PROP_POS_FRAMES) == target + 1
+            and capture.get(cv2.CAP_PROP_PTS) == first_pts + target
+            and math.isfinite(msec)
+            and abs(msec - first_msec - target * 1000 / fps) <= 1
+        )
+    except cv2.error:
+        return False
+
+
 def _load_video_by_cv2(
     video: Union[str, bytes],
     num_frames: int = 10,
@@ -855,6 +1074,9 @@ def _load_video_by_cv2(
     cv2.VideoCapture is then opened over a `BytesIO` via that backend, no
     tempfile required. Callers that have no stream-buffered backend
     available should spill to a tempfile themselves and pass a path.
+
+    Sparse, indexed MP4s can seek with FFmpeg. A failed position check
+    restarts decoding sequentially.
 
     `format` controls the return type:
       `"pt"`  - list[torch.Tensor], dtype=float32, shape=(C, H, W), range
@@ -881,30 +1103,31 @@ def _load_video_by_cv2(
     #       the caller-supplied stream-buffered backend. The buffer is held
     #       alive in `video_buf` because cv2 keeps a non-owning view into it.
     video_buf: Optional[BytesIO] = None
-    if isinstance(video, (bytes, bytearray, memoryview)):
-        if cv2_backend is None:
-            raise ValueError(
-                "cv2_backend must be provided when `video` is bytes; "
-                "callers without a stream-buffered backend should spill "
-                "the bytes to a tempfile and pass the path instead."
-            )
-        video_buf = BytesIO(bytes(video))
-        vidcap = cv2.VideoCapture(video_buf, cv2_backend, [])
-    else:
-        vidcap = cv2.VideoCapture(video)
 
-    decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
-    try:
-        if not vidcap.isOpened():
-            src_repr = (
-                f"<{len(video)} bytes>"
-                if isinstance(video, (bytes, bytearray, memoryview))
-                else f"'{video}'"
-            )
+    def open_capture() -> "cv2.VideoCapture":
+        nonlocal video_buf
+        if isinstance(video, (bytes, bytearray, memoryview)):
+            if cv2_backend is None:
+                raise ValueError(
+                    "cv2_backend must be provided when `video` is bytes; "
+                    "callers without a stream-buffered backend should spill "
+                    "the bytes to a tempfile and pass the path instead."
+                )
+            video_buf = BytesIO(bytes(video))
+            capture = cv2.VideoCapture(video_buf, cv2_backend, [])
+        else:
+            capture = cv2.VideoCapture(video)
+        if not capture.isOpened():
+            capture.release()
+            src_repr = f"<{len(video)} bytes>" if video_buf is not None else f"'{video}'"
             raise ValueError(
                 f"Video {src_repr} could not be opened. Make sure opencv is installed with video support."
             )
+        return capture
 
+    vidcap = open_capture()
+    decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
+    try:
         frame_count = int(vidcap.get(cv2.CAP_PROP_FRAME_COUNT))
         original_fps = vidcap.get(cv2.CAP_PROP_FPS)
 
@@ -934,14 +1157,66 @@ def _load_video_by_cv2(
         # Log at most once per decode to avoid spamming when a whole stream is
         # affected (e.g. every frame retrieves with a drifted shape).
         skip_warned = False
+        seek_plan = None
+        if hasattr(cv2, "CAP_PROP_PTS") and _has_video_seek_gap(indices):
+            try:
+                if vidcap.get(cv2.CAP_PROP_BACKEND) == cv2.CAP_FFMPEG:
+                    # Read the index through a cursor the decoder does not use.
+                    with (
+                        BytesIO(video_buf.getvalue())
+                        if video_buf is not None
+                        else open(video, "rb")
+                    ) as reader:
+                        anchors = _iso_video_seek_anchors(reader, frame_count, indices)
+                    if anchors is not None:
+                        seek_plan = _plan_video_seeks(indices, anchors, first_frame=2)
+            except (OSError, cv2.error):
+                seek_plan = None
+
+        first_msec = first_pts = 0.0
         frame_idx = 0
         while frame_idx <= max_idx:
             if decoded_memory_reservation is not None:
                 decoded_memory_reservation.check_cancelled()
-            if not vidcap.grab():
+            target = seek_plan.get(frame_idx) if seek_plan is not None else None
+            if target is not None:
+                if not _cv2_seek_and_grab(vidcap, target, first_pts, first_msec, original_fps):
+                    logger.warning_once(
+                        f"Video seek to frame {target} failed its position check. "
+                        "Decoding the video sequentially.",
+                        key="video_seek_position_check",
+                    )
+                    vidcap.release()
+                    stacked_rgb = bgr_scratch = None
+                    valid_indices.clear()
+                    skip_warned = False
+                    if decoded_memory_reservation is not None:
+                        decoded_memory_reservation.release()
+                        decoded_memory_reservation = None
+                    vidcap = open_capture()
+                    seek_plan = None
+                    frame_idx = 0
+                    continue
+                frame_idx = target
+            elif not vidcap.grab():
                 break
             if decoded_memory_reservation is not None:
                 decoded_memory_reservation.check_cancelled()
+            if seek_plan is not None and frame_idx < 2:
+                # Require the first two frames to establish a constant-rate grid.
+                try:
+                    msec = vidcap.get(cv2.CAP_PROP_POS_MSEC)
+                    pts = vidcap.get(cv2.CAP_PROP_PTS)
+                    if not (math.isfinite(msec) and math.isfinite(pts)):
+                        seek_plan = None
+                    elif frame_idx == 0:
+                        first_msec, first_pts = msec, pts
+                    elif not (
+                        pts == first_pts + 1 and abs(msec - first_msec - 1000 / original_fps) <= 1
+                    ):
+                        seek_plan = None
+                except cv2.error:
+                    seek_plan = None
             if frame_idx in target_set:
                 # Reuse a single BGR buffer across retrieves; cv2 replaces its
                 # contents in place when the argument is shape-compatible.

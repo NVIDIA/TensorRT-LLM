@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Contract tests for `_load_video_by_cv2` return shapes and the HF passthrough."""
+"""Contract tests for OpenCV video sampling and decoded outputs."""
 
 from __future__ import annotations
 
@@ -45,6 +45,120 @@ def sample_video_path(tmp_path_factory: pytest.TempPathFactory) -> str:
         writer.write(np.full((height, width, 3), (i * 10) % 256, dtype=np.uint8))
     writer.release()
     return str(path)
+
+
+class _SparseVideoCapture:
+    """A constant-rate capture with deterministic frames and seek positions."""
+
+    def __init__(self, frame_count: int, bad_position: bool) -> None:
+        self.frame_count = frame_count
+        self.bad_position = bad_position
+        self.next_frame = 0
+        self.grabbed: list[int] = []
+        self.seeks: list[int] = []
+
+    def isOpened(self) -> bool:
+        return True
+
+    def get(self, prop: int) -> float:
+        last_frame = self.next_frame - 1
+        position = self.next_frame
+        if self.bad_position and len(self.seeks) == 2 and self.seeks[-1] == last_frame:
+            position -= 1
+        return {
+            cv2.CAP_PROP_FRAME_COUNT: self.frame_count,
+            cv2.CAP_PROP_FPS: 30.0,
+            cv2.CAP_PROP_BACKEND: cv2.CAP_FFMPEG,
+            cv2.CAP_PROP_POS_FRAMES: position,
+            cv2.CAP_PROP_POS_MSEC: last_frame * 1000 / 30.0,
+            cv2.CAP_PROP_PTS: last_frame,
+        }[prop]
+
+    def grab(self) -> bool:
+        if self.next_frame >= self.frame_count:
+            return False
+        self.grabbed.append(self.next_frame)
+        self.next_frame += 1
+        return True
+
+    def set(self, prop: int, target: int) -> bool:
+        assert prop == cv2.CAP_PROP_POS_FRAMES
+        self.seeks.append(target)
+        self.next_frame = target
+        return True
+
+    def retrieve(self, _scratch: np.ndarray | None) -> tuple[bool, np.ndarray]:
+        high, low = divmod(self.next_frame - 1, 256)
+        bgr = np.array([17, high, low], dtype=np.uint8)
+        return True, np.broadcast_to(bgr, (2, 2, 3)).copy()
+
+    def release(self) -> None:
+        pass
+
+
+def _sample_sparse_video(
+    monkeypatch: pytest.MonkeyPatch, *, with_sync_table: bool = True, bad_position: bool = False
+) -> tuple[VideoData, list[_SparseVideoCapture]]:
+    def box(tag: bytes, payload: bytes) -> bytes:
+        return (len(payload) + 8).to_bytes(4, "big") + tag + payload
+
+    frame_count = 1024
+    table = box(b"stts", np.array([0, 1, frame_count, 512], dtype=">u4").tobytes())
+    if with_sync_table:
+        sync_samples = list(range(1, frame_count + 1, 8))
+        table += box(
+            b"stss", np.array([0, len(sync_samples), *sync_samples], dtype=">u4").tobytes()
+        )
+    handler = box(b"hdlr", bytes(8) + b"vide")
+    media = box(b"mdia", handler + box(b"minf", box(b"stbl", table)))
+    metadata = box(b"ftyp", b"isom" + bytes(4)) + box(b"moov", box(b"trak", media))
+    captures: list[_SparseVideoCapture] = []
+
+    def open_capture(*_args: Any) -> _SparseVideoCapture:
+        capture = _SparseVideoCapture(frame_count, bad_position and not captures)
+        captures.append(capture)
+        return capture
+
+    # The fake capture supplies PTS independently of the installed OpenCV build.
+    monkeypatch.setattr(cv2, "CAP_PROP_PTS", getattr(cv2, "CAP_PROP_PTS", -1), raising=False)
+    monkeypatch.setattr(cv2, "VideoCapture", open_capture)
+    video = _load_video_by_cv2(metadata, num_frames=3, fps=-1, cv2_backend=cv2.CAP_FFMPEG)
+    return video, captures
+
+
+def test_sparse_seek_matches_sequential_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected, _ = _sample_sparse_video(monkeypatch, with_sync_table=False)
+    actual, [capture] = _sample_sparse_video(monkeypatch)
+
+    assert capture.seeks == [511, 1023]
+    assert (
+        actual.metadata["frames_indices"] == expected.metadata["frames_indices"] == [0, 511, 1023]
+    )
+    np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+def test_sparse_video_without_sync_table_stays_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, [capture] = _sample_sparse_video(monkeypatch)
+    assert capture.seeks
+
+    actual, [capture] = _sample_sparse_video(monkeypatch, with_sync_table=False)
+    assert capture.seeks == []
+    assert capture.grabbed == list(range(capture.frame_count))
+    assert actual.metadata["frames_indices"] == [0, 511, 1023]
+
+
+def test_sparse_seek_position_mismatch_restarts_sequentially(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected, _ = _sample_sparse_video(monkeypatch, with_sync_table=False)
+    actual, [initial, replay] = _sample_sparse_video(monkeypatch, bad_position=True)
+
+    assert initial.seeks == [511, 1023]
+    assert initial.grabbed[-1] == 1023
+    assert replay.seeks == []
+    assert replay.grabbed == list(range(replay.frame_count))
+    assert actual.metadata["frames_indices"] == expected.metadata["frames_indices"]
+    np.testing.assert_array_equal(actual.frames, expected.frames)
 
 
 def test_np_format_returns_stacked_uint8_ndarray(sample_video_path: str) -> None:
