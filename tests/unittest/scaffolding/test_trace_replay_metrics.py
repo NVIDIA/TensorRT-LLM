@@ -1,21 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib.util
-import sys
-import types
 from pathlib import Path
 
-try:
-    import tensorrt_llm.scaffolding.trace_replay.execution_trace  # noqa: F401
-except Exception:
-    if "tensorrt_llm" not in sys.modules:
-        sys.modules["tensorrt_llm"] = types.ModuleType("tensorrt_llm")
-        sys.modules["tensorrt_llm.scaffolding"] = types.ModuleType("tensorrt_llm.scaffolding")
-        sys.modules["tensorrt_llm.scaffolding.trace_replay"] = types.ModuleType(
-            "tensorrt_llm.scaffolding.trace_replay"
-        )
-    et_mod = types.ModuleType("tensorrt_llm.scaffolding.trace_replay.execution_trace")
-    et_mod.ExecutionTrace = object
-    et_mod.TraceEvent = object
-    sys.modules["tensorrt_llm.scaffolding.trace_replay.execution_trace"] = et_mod
+import pytest
+
+pytest.importorskip("tensorrt_llm.scaffolding.trace_replay.execution_trace")
 
 _METRICS_PATH = (
     Path(__file__).resolve().parents[3]

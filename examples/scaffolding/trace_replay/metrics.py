@@ -180,7 +180,7 @@ def compute_replay_run_metrics(
 #
 # A replayed agent session lasts minutes, so a concurrent run has a fill-up
 # ramp, a saturated middle, and a drain. Both job- and token-level metrics are
-# measured only over the saturated window, defined in admission order as::
+# measured only over the saturated window (start in admission order, end in completion order) as::
 #
 #     window start = start time of the ``excl``-th admitted session
 #                    (the admission that fills the last slot)
