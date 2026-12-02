@@ -16,6 +16,7 @@ to CUDA.
 
 from collections import UserDict
 from collections.abc import Mapping
+from inspect import unwrap
 from typing import Iterable
 
 import pytest
@@ -251,6 +252,8 @@ class _Layer:
 
 
 class _Holder:
+    model: "_Holder"
+
     def __init__(self, **attrs) -> None:
         self.__dict__.update(attrs)
 
@@ -353,7 +356,9 @@ def test_decoder_layers_skips_a_mapping_named_h() -> None:
 
 
 @pytest.mark.parametrize("mapping_type", [dict, UserDict])
-def test_decoder_layers_skips_an_integer_keyed_mapping(mapping_type: type[Mapping]) -> None:
+def test_decoder_layers_skips_an_integer_keyed_mapping(
+    mapping_type: type[dict] | type[UserDict],
+) -> None:
     """An integer-keyed mapping must not hide a later layer-list candidate."""
     layers = [_Layer()]
     model = _Holder(layers=mapping_type({0: _Layer()}), blocks=layers)
@@ -422,7 +427,7 @@ def test_maybe_wrap_model_wraps_layers_behind_a_nested_wrapper() -> None:
         # `==`, not `is`: attribute access builds a fresh bound method each time,
         # so the object captured before wrapping is never identical to the one
         # functools.wraps recorded, however correct the wrapping is.
-        assert layer.forward.__wrapped__ == original
+        assert unwrap(layer.forward) == original
         # The wrapper has to delegate, not replace.
         assert layer.forward() is None
         assert layer.calls == 1
