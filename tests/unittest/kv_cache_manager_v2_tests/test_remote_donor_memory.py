@@ -281,11 +281,14 @@ class TestAgentDonorPlacement(unittest.TestCase):
             policy_mode: int,
             policy_bits: int = 0,
             allowed_bits: int = 0b11,
+            allowed_rc: int = 0,
             mbind_rc: int = 0,
             mbind_log: list | None = None,
         ):
             def fake_get_mempolicy(mode_ptr, mask, _maxnode, _addr, flags):
                 if flags.value == mpol_f_mems_allowed:
+                    if allowed_rc != 0:
+                        return allowed_rc
                     mask[0] = allowed_bits
                 else:
                     mode_ptr[0] = policy_mode
@@ -308,23 +311,29 @@ class TestAgentDonorPlacement(unittest.TestCase):
 
         # Launcher policy precedence with GPU local to node 1 on a 2-node host [0, 1]:
         # - default policy -> prefers node 1 before populate
+        # - default policy with cpuset excluding node 1 -> preserves launcher policy (skips mbind)
+        # - default policy with failed allowed-node query -> skips mbind, falls back to first touch
         # - --membind=0 -> preserves launcher policy (stays on node 0, skips mbind)
         # - --interleave=0,1 -> preserves launcher interleaving (skips mbind)
         # - --membind=0,1 on [0, 1] -> prefers node 1 within full-host bind set
         # - default policy with mbind=-1 -> falls back to first touch without reporting numa=
         # - explicit numa_node=1 with mbind=-1 -> falls back to first touch without reporting numa=
         precedence_cases = (
-            (None, mpol_default, 0, 0, mpol_preferred, "numa=1"),
-            (None, mpol_bind, 1 << 0, 0, None, "preserving process NUMA policy"),
-            (None, mpol_interleave, 0b11, 0, None, "preserving process NUMA policy"),
-            (None, mpol_bind, 0b11, 0, mpol_preferred, "numa=1"),
-            (None, mpol_default, 0, -1, mpol_preferred, "NUMA preference unavailable"),
-            (1, mpol_default, 0, -1, mpol_bind, "NUMA binding unavailable"),
+            (None, mpol_default, 0, 0b11, 0, 0, mpol_preferred, "numa=1"),
+            (None, mpol_default, 0, 0b01, 0, 0, None, "preserving process NUMA policy"),
+            (None, mpol_default, 0, 0b11, -1, 0, None, "NUMA preference unavailable"),
+            (None, mpol_bind, 1 << 0, 0b11, 0, 0, None, "preserving process NUMA policy"),
+            (None, mpol_interleave, 0b11, 0b11, 0, 0, None, "preserving process NUMA policy"),
+            (None, mpol_bind, 0b11, 0b11, 0, 0, mpol_preferred, "numa=1"),
+            (None, mpol_default, 0, 0b11, 0, -1, mpol_preferred, "NUMA preference unavailable"),
+            (1, mpol_default, 0, 0b11, 0, -1, mpol_bind, "NUMA binding unavailable"),
         )
         for (
             explicit_numa,
             policy_mode,
             policy_bits,
+            allowed_bits,
+            allowed_rc,
             mbind_rc,
             expected_mode,
             expected_log,
@@ -333,7 +342,12 @@ class TestAgentDonorPlacement(unittest.TestCase):
             pop_calls: list = []
             logs: list[str] = []
             fake_libnuma = make_fake_libnuma(
-                policy_mode, policy_bits, mbind_rc=mbind_rc, mbind_log=mbind_calls
+                policy_mode,
+                policy_bits,
+                allowed_bits=allowed_bits,
+                allowed_rc=allowed_rc,
+                mbind_rc=mbind_rc,
+                mbind_log=mbind_calls,
             )
             transport = remote_donor.AgentDonorTransport()
             donor = remote_donor.RemoteMemDonor(

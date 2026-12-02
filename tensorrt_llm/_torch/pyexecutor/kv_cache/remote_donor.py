@@ -720,16 +720,16 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
     if mode.value & _MPOL_F_RELATIVE_NODES:
         return False
     allowed_mask = (ctypes.c_ulong * n_words)()
-    allowed_nodes: Optional[set[int]] = None
     if (
         libnuma.get_mempolicy(
             None, allowed_mask, maxnode, None, ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED)
         )
-        == 0
+        != 0
     ):
-        allowed_nodes = _mask_node_set(allowed_mask, n_words, bits_per_long)
-        if node not in allowed_nodes:
-            return False
+        return None
+    allowed_nodes = _mask_node_set(allowed_mask, n_words, bits_per_long)
+    if node not in allowed_nodes:
+        return False
 
     policy_mode = mode.value & _MPOL_MODE_FLAGS_MASK
     if policy_mode in (_MPOL_DEFAULT, _MPOL_LOCAL):
@@ -738,9 +738,7 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
         policy_nodes = _mask_node_set(policy_mask, n_words, bits_per_long)
         if node not in policy_nodes or len(policy_nodes) <= 1:
             return False
-        effective_host_nodes = (
-            set(host_nodes) & allowed_nodes if allowed_nodes is not None else set(host_nodes)
-        )
+        effective_host_nodes = set(host_nodes) & allowed_nodes
         return len(effective_host_nodes) > 1 and effective_host_nodes.issubset(policy_nodes)
     return False
 
