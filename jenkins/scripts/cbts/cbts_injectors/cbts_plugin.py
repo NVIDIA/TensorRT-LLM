@@ -55,7 +55,11 @@ def pytest_configure(config: pytest.Config) -> None:  # noqa: D401 - pytest hook
     global _server
     install_pool_env_patch()
     try:
-        _server = ContextServer.start()
+        _server = (
+            ContextServer.start(strict_stop=True)
+            if os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1"
+            else ContextServer.start()
+        )
     except Exception as exc:
         # Report only: CBTS setup failure doesn't block test run. Nothing wraps this
         # hook, so the report itself must not be able to raise either -- that would

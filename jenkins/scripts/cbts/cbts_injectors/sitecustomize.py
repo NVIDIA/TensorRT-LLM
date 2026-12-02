@@ -97,6 +97,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     # Named by whoever renders the rcfile (make_coveragerc.sh writes it into data_file too, but
     # that copy is a filename, not an interface).
     _stage = os.environ.get("CBTS_STAGE", "").strip() or "stage"
+    _efa_functional = os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1"
 
     try:
         _PERIODIC_SAVE_SECONDS = max(0.1, float(os.environ.get("CBTS_PERIODIC_SAVE_SECONDS", "5")))
@@ -223,15 +224,42 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         if _stop_event.is_set():
             return
         _stop_event.set()
+        saved = False
         try:
-            _tracker.save()
+            saved = _tracker.save() is not None
             _tracker.stop()
         except Exception as e:
             safe_print(f"[cbts] final save failed in pid {os.getpid()}: {e!r}")
         if _subscriber is not None:
-            _subscriber.close()
+            if saved or not _efa_functional:
+                _subscriber.close()
+            else:
+                _subscriber.close(acknowledge=False)
 
     atexit.register(_final_save)
+
+    if _efa_functional and any(
+        os.path.basename(argument) == "trtllm-serve"
+        for argument in getattr(sys, "orig_argv", sys.argv)
+    ):
+        import signal
+
+        def _save_before_sigterm(signum: int, frame: object) -> None:
+            """Persist before default termination, retaining the original signal exit status.
+
+            Uvicorn restores its inherited handler and replays SIGTERM after
+            graceful shutdown. That replay bypasses atexit, so leave the context
+            channel only after the final snapshot has actually been published.
+            """
+            del frame
+            try:
+                _final_save()
+            finally:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, _save_before_sigterm)
 
     # Subprocesses inherit the current nodeid via CBTS_TEST_ID; the outer pytest re-switches per test via the plugin.
     _initial_nodeid = os.environ.get("CBTS_TEST_ID", "").strip()

@@ -297,6 +297,110 @@ class MultiNodeCoverageTest(unittest.TestCase):
                 self.assertFalse(audit[0]["complete"])
                 self.assertEqual(audit[0]["missing_ranks"], [7])
 
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(sys, "monitoring"), "requires POSIX and Python 3.12+"
+    )
+    def test_efa_sigterm_replay_saves_graceful_cleanup_and_leaves_channel(self) -> None:
+        self._check_efa_sigterm(save_failure=False)
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(sys, "monitoring"), "requires POSIX and Python 3.12+"
+    )
+    def test_efa_sigterm_save_failure_still_marks_collection_incomplete(self) -> None:
+        self._check_efa_sigterm(save_failure=True)
+
+    def _check_efa_sigterm(self, *, save_failure: bool) -> None:
+        from cbts.coverage.collection.channel import ContextServer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            package = root / "tensorrt_llm"
+            package.mkdir()
+            (package / "__init__.py").write_text(
+                "def work():\n    return 1\ndef cleanup():\n    return 2\n"
+            )
+            script = root / "trtllm-serve"
+            script.write_text("""import signal, time, os
+from pathlib import Path
+from tensorrt_llm import work, cleanup
+original = signal.getsignal(signal.SIGTERM)
+received = False
+def graceful_shutdown(signum, frame):
+    global received
+    received = True
+signal.signal(signal.SIGTERM, graceful_shutdown)
+work()
+Path(os.environ["READY_FILE"]).touch()
+while not received:
+    time.sleep(0.01)
+cleanup()
+if os.environ["FAIL_SAVE"] == "1":
+    import sitecustomize
+    def fail_save():
+        raise OSError("injected final snapshot failure")
+    sitecustomize._tracker.save = fail_save
+signal.signal(signal.SIGTERM, original)
+signal.raise_signal(signal.SIGTERM)
+""")
+            config = root / "coverage.ini"
+            config.write_text(f"[run]\nsource = {package}\ndata_file = {root}/.coverage.{_STAGE}\n")
+            server = ContextServer.start(strict_stop=True)
+            self.assertTrue(server.announce(_TEST))
+            environment = dict(
+                os.environ,
+                PYTHONPATH=os.pathsep.join((str(_INJECTORS), str(_OUTER), str(root))),
+                CBTS_COVERAGE_CONFIG=str(config),
+                CBTS_STAGE=_STAGE,
+                CBTS_CONTEXT_SOCKET=server.address,
+                CBTS_DISAGG_FUNCTIONAL="1",
+                CBTS_PERIODIC_SAVE_SECONDS="3600",
+                READY_FILE=str(root / "ready"),
+                FAIL_SAVE="1" if save_failure else "0",
+            )
+            environment.pop("CBTS_PROCESS_ROLE", None)
+            process = subprocess.Popen(
+                [sys.executable, str(script)],
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                import time
+
+                deadline = time.monotonic() + 10
+                while not (root / "ready").exists() and process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        self.fail("instrumented service did not become ready")
+                    time.sleep(0.01)
+                process.terminate()
+                _stdout, stderr = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, -15, stderr)
+                self.assertTrue(server.close())
+                leaves = list(root.glob(".cbtscov.*.sqlite"))
+                if save_failure:
+                    self.assertEqual(leaves, [], stderr)
+                    self.assertTrue(
+                        any(row[2] == "incomplete" for row in server.taints),
+                        server.taints,
+                    )
+                    return
+                self.assertEqual(server.taints, [], stderr)
+                self.assertEqual(len(leaves), 1, stderr)
+                with sqlite3.connect(leaves[0]) as connection:
+                    functions = {
+                        r[0]
+                        for r in connection.execute(
+                            "SELECT qualname FROM touch_rows WHERE test != ''"
+                        )
+                    }
+                    self.assertTrue({"work", "cleanup"}.issubset(functions), functions)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=5)
+                server.close()
+
     def test_four_node_topology_and_completely_missing_stage_are_incomplete(self) -> None:
         stage = "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-3"
         self.assertEqual(functional_topology(stage), (16, 4))
