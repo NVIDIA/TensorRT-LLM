@@ -28,7 +28,18 @@ import copy
 import re
 from bisect import bisect_left
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 import numpy as np
 import torch
@@ -97,6 +108,8 @@ from .multimodal_encoder_graph import (
 )
 
 if TYPE_CHECKING:
+    from transformers.video_processing_utils import BaseVideoProcessor
+
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
     from ..recurrent_state_spec import RecurrentStateSpec
 
@@ -757,6 +770,11 @@ def _glm5_next_build_batched_input(multimodal_params: List[MultimodalParams]) ->
     }
 
 
+class _Glm5NextProcessorWithVideo(Protocol):
+    # Transformers attaches the video processor dynamically in ProcessorMixin.
+    video_processor: "BaseVideoProcessor"
+
+
 class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Adapt HF image/video preprocessing and placeholder expansion to engine inputs.
 
@@ -1022,10 +1040,12 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             # milliseconds on long prompts.
             return self._tokenizer(text_prompt).input_ids, None
 
-        # Caller-supplied float tensors are already scaled to [0, 1].
+        if mm_processor_kwargs.get("videos_kwargs") is None:
+            mm_processor_kwargs["videos_kwargs"] = {}
         video_options = video_sampling_options(mm_processor_kwargs) if video_datas else {}
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
+        # Caller-supplied float tensors are already scaled to [0, 1].
         if images and "do_rescale" not in mm_processor_kwargs:
             images_kwargs.setdefault("do_rescale", not isinstance(images[0], torch.Tensor))
         videos = None
@@ -1041,7 +1061,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             videos, mm_processor_kwargs = prepare_video_inputs(
                 video_datas,
                 mm_processor_kwargs,
-                self.processor.video_processor,
+                cast(_Glm5NextProcessorWithVideo, self.processor).video_processor,
                 self.select_video_frames,
             )
             if "do_rescale" not in mm_processor_kwargs:

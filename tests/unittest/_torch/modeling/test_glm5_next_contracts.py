@@ -324,6 +324,7 @@ def test_text_processing_prefix_token_cache():
     "overrides,image_rescale,video_rescale",
     [
         ({}, True, False),
+        ({"videos_kwargs": None}, True, False),
         ({"do_rescale": True, "do_sample_frames": True}, True, True),
         (
             {
@@ -334,7 +335,7 @@ def test_text_processing_prefix_token_cache():
             True,
         ),
     ],
-    ids=["defaults", "flat-overrides", "modality-overrides"],
+    ids=["defaults", "null-video-options", "flat-overrides", "modality-overrides"],
 )
 def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_rescale: bool) -> None:
     from PIL import Image
