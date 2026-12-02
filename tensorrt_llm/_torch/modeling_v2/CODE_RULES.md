@@ -23,8 +23,11 @@ kernel) and two kinds of tests (unit tests and accuracy tests). The README's
   how to clean it up and which tests to run afterwards are decided by the author
   of the pull request and the model owner.
 - The rules apply to newly merged code. Code that was on `main` before these
-  rules existed may not follow them and carries no exception comments. When that
-  code is brought in line is outside this document.
+  rules existed may not follow them and carries no exception comments.
+- A pull request can also clean up code that predates the rules. Its description
+  says which parts it brings in line, for example the Targets of one ModelCore or
+  the op tests of one family. Those parts satisfy the rules when it merges. The
+  rest of the existing code stays outside the rules.
 
 ## Terms
 
@@ -38,7 +41,7 @@ kernel) and two kinds of tests (unit tests and accuracy tests). The README's
 | Step | One call of the model's forward by the engine. A step that processes the prompt is prefill. A step that generates tokens is decode. |
 | Row | One token computed in a step. Prompt tokens are context rows. Generated tokens are generation rows. Tokens that speculative decoding predicted and has not verified yet are draft rows. |
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
-| Module | In this document, a method of a Target or a function of a ModelCore that groups the op calls of one block of the model, such as attention or MoE. It is not an `nn.Module` and not an op. |
+| Module | In this document, code that groups the op calls of one block of the model, such as attention or MoE: for example a method of a Target or a function of a ModelCore. A module is not an op. |
 | Op | A class that wraps one kernel call: a subclass of `OpWrapper`. The README calls it an operation. |
 | Kernel | GPU code written for the purpose: CuTe DSL or Triton code in `kernels/`, C++/CUDA code in `csrc/`, and the shared TensorRT-LLM kernels reached through `torch.ops.trtllm.*`. |
 | `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
@@ -263,7 +266,7 @@ this layer.
   arguments.
 - Every op has three things: `reference`, a reference implementation in plain
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
-  with the reason it is there; and a test that runs every entry of `CELLS` and
+  with the reason it is there; and a test that runs the op on its `CELLS` and
   compares the result with `reference`.
 - An op wraps one kernel call. A fused kernel, which computes in one launch what
   several kernels would, is still one kernel, so it is one op. Code that calls
@@ -390,8 +393,8 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
   a `test-db` list. `test_unit_test_directories_mirror_source` and
   `test_every_test_is_in_a_test_list` check both.
 - Every op has one reference test, which compares the op's result with
-  `reference` over all of the op's `CELLS`. Do not write one test function per
-  dtype or per shape.
+  `reference` on the op's `CELLS`. Do not write one test function per dtype or
+  per shape.
 - Do not test implementation details that do not change the result, such as the
   number of kernel launches, whether an internal cache was hit, or which tiling
   was used.

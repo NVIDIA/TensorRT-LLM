@@ -29,7 +29,9 @@ and ModelCores are organized differently, and the rules leave that open.
 At merge, every rule in `CODE_RULES.md` holds for the code the pull request
 adds or changes, or the place that breaks a rule carries an `MV2-EXCEPTION`
 comment that says which purpose it serves and why the rule does not fit there.
-The clean-up changes neither what the model computes nor how fast it runs.
+The clean-up changes neither what the model computes, nor how fast it runs, nor
+which deployments run on Modeling V2. Declining at routing a deployment that
+used to fail later, at load or in its first step, is intended.
 
 ## What has to be true at the end
 
@@ -48,7 +50,9 @@ The clean-up changes neither what the model computes nor how fast it runs.
 ## Bounds
 
 - Stay inside the pull request. Code that was on `main` before the rules existed
-  is not covered by them. Do not rewrite it in passing.
+  is not covered by them. Do not rewrite it in passing. When the pull request
+  sets out to clean up such code, the parts its description names are in scope,
+  and only those.
 - A clean-up that changes what a step runs, such as which kernel is picked, a
   Target's `forward` or how weights are packed, has to be validated again in the
   way the model owner decides. Say so before making such a change.
@@ -87,6 +91,8 @@ The description of a Modeling V2 pull request says:
   that ModelCore.
 - Which kernels or ops were copied, from where, and why each copy is separate.
 - Every `MV2-EXCEPTION` in the pull request.
+- For a pull request that cleans up code that predates the rules: which parts
+  it brings in line, and which it leaves as they are.
 - Which accuracy case covers each feature, and which features are left
   uncovered on purpose, with the reason.
 - How many test functions were added, how many GPU-minutes each CI stage gains
