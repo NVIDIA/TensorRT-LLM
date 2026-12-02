@@ -11,8 +11,9 @@ family or a ModelCore. This file only says what merged code has to satisfy.
 Modeling V2 holds model implementations written for specific deployments. Its
 goals are performance, flexibility and isolation between models. The rules follow
 the layers of the code: five code layers (routing, ModelCore, Target, op and
-kernel) and two kinds of tests (unit tests and accuracy tests). The README's
-[Code layout](README.md#code-layout) shows where each layer lives.
+kernel) and two kinds of tests (unit tests and accuracy tests). Each layer
+below names where its code is, and the README's
+[Code layout](README.md#code-layout) shows the directories.
 
 ## When the rules apply
 
@@ -69,7 +70,8 @@ when both of these hold, and it needs no approval:
 2. An explicit comment at that place says that this is an exception, which
    purpose it serves and why the rule does not fit there.
 
-The comment starts with a fixed prefix, so that one search finds every exception:
+The comment starts with a fixed prefix, so that one search finds every exception
+in the code:
 
 ```python
 # MV2-EXCEPTION(<layer>): <which purpose it serves; why the rule does not fit here>
@@ -85,7 +87,7 @@ Exceptions are recorded in one of two places:
 | Where the exception is | How it is recorded |
 |---|---|
 | In model code | An `MV2-EXCEPTION` comment next to the code. |
-| Where an automated check would fail | An entry with its reason in a table in the test file that makes the check. The test fails when an entry is no longer needed. Two such tables exist, both in `tests/unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py`: `_WAIVED_ACCURACY_TARGETS` for ModelCores without accuracy tests, and `_NO_CI_STAGE` for unit tests that no CI stage can run. |
+| Where an automated check would fail | An entry with its reason in a table in the test file that makes the check. The test fails when an entry is no longer needed. Three such tables exist, all in `tests/unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py`: `_WAIVED_ACCURACY_TARGETS` for ModelCores without accuracy tests, `_NO_CI_STAGE` for unit tests that no CI stage can run, and `_CONFINED_DYNAMIC_IMPORTS` for dynamic imports that CI test selection cannot read but that stay inside one ModelCore. These entries carry no `MV2-EXCEPTION` comment. |
 
 Some things are never allowed, with or without a comment:
 
@@ -172,7 +174,8 @@ known in advance, and a performance test takes the same path as serving.
 - A ModelCore does not import code from a sibling ModelCore or from another
   family. Code that several ModelCores need lives in the family directory.
   `test_only_routing_reaches_into_targets` and
-  `test_families_do_not_reach_each_other` check this.
+  `test_families_do_not_reach_each_other` check Python imports and `#include`
+  lines.
 - A ModelCore computes the model with ops and kernels, not with the model
   classes and layers of Modeling V1: it does not import, subclass or call them.
   Other TensorRT-LLM code, such as runtime interfaces, types, sampling and
@@ -375,7 +378,7 @@ and needs no `MV2-EXCEPTION` comment. The cases seen so far:
 
   ```python
   # MV2-EXCEPTION(kernel): same code as <path of the other copy>; not moved to the family
-  # because it imports .report, which differs between the ModelCores
+  # because it imports .m3_report, which differs between the ModelCores
   ```
 
 - Two copies that are identical now and will be tuned separately for different
@@ -403,8 +406,10 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
 **Rules**
 
 - A test file lives in the directory that mirrors its code, and it is listed in
-  a `test-db` list. `test_unit_test_directories_mirror_source` and
-  `test_every_test_is_in_a_test_list` check both.
+  a `test-db` list. Inside the test directory of a ModelCore, the tests can be
+  organized freely. `test_unit_test_directories_mirror_source` checks the
+  directories of family code, and `test_every_test_is_in_a_test_list` checks
+  the lists.
 - Every op has one reference test, which compares the op's result with
   `reference` on the op's `CELLS`. Do not write one test function per dtype or
   per shape.
@@ -461,7 +466,8 @@ in the stage that fits its cost and its value.
   load. Two sets of options fixed at load are two deployments. Speculative
   decoding on and off, for example, are two deployments.
 - Every ModelCore has at least one accuracy case.
-  `test_every_routed_target_has_accuracy_tests` checks this.
+  `test_every_routed_target_has_accuracy_tests` checks that every ModelCore that
+  routing can return has an accuracy test directory.
 - An accuracy test loads the model with `modeling_v2="require"`, so that it
   cannot test Modeling V1 without an error. The README asks for the same.
 - A test loads the model once per deployment and verifies as many features as
@@ -492,7 +498,7 @@ in the stage that fits its cost and its value.
   # MV2-EXCEPTION(accuracy-test): post-merge already runs this case; this QA entry runs it on sm_107
   ```
 
-- A deployment that no CI stage can start is registered in
+- A ModelCore whose deployments no CI stage can start is registered in
   `_WAIVED_ACCURACY_TARGETS` with the reason.
 
 **Not an exception**

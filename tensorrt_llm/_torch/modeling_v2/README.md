@@ -159,8 +159,9 @@ Put code at the narrowest scope that uses it:
 | Catalog | Operations used by more than one family | `catalog/<category>/` |
 
 If two ModelCores need the same code, move it to the family instead of importing
-it from a sibling ModelCore. Duplicating code between ModelCores is fine. Whether to
-merge it is the family owners' decision.
+it from a sibling ModelCore. Duplicating code between ModelCores is fine. At merge,
+identical kernel and op files follow the [code rules](CODE_RULES.md#kernel); whether
+to merge other code is the family owners' decision.
 
 ## Modeling V1 code
 
