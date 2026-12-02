@@ -1348,6 +1348,19 @@ class CompactTPArgmax:
         # SM103: (key of the head weight it was made from, E4M3 values, UE8M0 scales in the swizzled
         # layout of the tensor-core GEMM).
         self._head_fp8: tuple | None = None
+        # Instance-owned key workspace for fused K=1 add-base argmax (isolated from other streams).
+        self._argmax_keys: torch.Tensor | None = None
+        self._retired_argmax_keys: list[torch.Tensor] = []
+
+    def _ensure_argmax_keys(self, rows: int, device: torch.device) -> torch.Tensor:
+        keys = self._argmax_keys
+        if keys is None or keys.device != device or keys.numel() < rows:
+            prev = keys.numel() if (keys is not None and keys.device == device) else 0
+            if keys is not None:
+                self._retired_argmax_keys.append(keys)
+            cap = max(rows, prev * 2, 1024)
+            keys = self._argmax_keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+        return keys
 
     @staticmethod
     def supports_head(head: LMHead) -> bool:
@@ -1483,20 +1496,31 @@ class CompactTPArgmax:
                     )
 
                     x2d = normalized.reshape(batch, normalized.shape[-1])
+                    keys_ready = (
+                        self._argmax_keys is not None
+                        and self._argmax_keys.device == x2d.device
+                        and self._argmax_keys.numel() >= batch
+                    )
                     if self._head_fp8 is not None:
                         _, values, swizzled = self._head_fp8
                         act, act_scale = torch.ops.trtllm.mxfp8_quantize(x2d, True)
                         if supports_mxfp8_argmax_head(batch, vocab, act.shape[1], act, values) and (
                             not capturing
-                            or is_mxfp8_argmax_ready(batch, vocab, act.device, add_base=True)
+                            or (
+                                keys_ready
+                                and is_mxfp8_argmax_ready(
+                                    batch, vocab, act.device, add_base=True, external_keys=True
+                                )
+                            )
                         ):
+                            key_buf = self._ensure_argmax_keys(batch, act.device)
                             latent = torch.empty(
                                 (batch, markov.markov_rank), device=act.device, dtype=torch.bfloat16
                             )
                             tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
                             bias = F.linear(latent, self._w2)
                             tokens = mxfp8_head_argmax_add_base(
-                                act, act_scale, values, swizzled, bias, valid_n=vocab
+                                act, act_scale, values, swizzled, bias, valid_n=vocab, keys=key_buf
                             )
                             if not capturing:
                                 self._warmed_shapes.add(warmup_key)
@@ -1505,14 +1529,22 @@ class CompactTPArgmax:
                         batch, vocab, x2d.shape[1], x2d, head.weight
                     ) and (
                         not capturing
-                        or is_bf16_argmax_ready(batch, vocab, x2d.device, add_base=True)
+                        or (
+                            keys_ready
+                            and is_bf16_argmax_ready(
+                                batch, vocab, x2d.device, add_base=True, external_keys=True
+                            )
+                        )
                     ):
+                        key_buf = self._ensure_argmax_keys(batch, x2d.device)
                         latent = torch.empty(
                             (batch, markov.markov_rank), device=x2d.device, dtype=torch.bfloat16
                         )
                         tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
                         bias = F.linear(latent, self._w2)
-                        tokens = bf16_head_argmax_add_base(x2d, head.weight, bias, valid_n=vocab)
+                        tokens = bf16_head_argmax_add_base(
+                            x2d, head.weight, bias, valid_n=vocab, keys=key_buf
+                        )
                         if not capturing:
                             self._warmed_shapes.add(warmup_key)
                         return tokens.unsqueeze(1)

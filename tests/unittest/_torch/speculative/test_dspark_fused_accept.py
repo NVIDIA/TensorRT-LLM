@@ -226,18 +226,28 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
             assert logits.shape == (rows, 0)
             return worker._fused_accept(logits, attn, spec, vocab_sharded=False)
 
+        def ref_accept(h_in):
+            if not temperature_only:
+                return worker._fused_accept(lm_head(h_in), attn, spec)
+            from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+                dspark_strict_accept,
+            )
+            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import bf16_head_gumbel
+
+            ref_tokens = bf16_head_gumbel(
+                h_in, lm_head.weight, spec.temperatures, spec.seeds, spec.offsets, valid_n=vocab
+            )
+            return dspark_strict_accept(ref_tokens, draft)
+
+        orig_hidden = hidden_states.clone()
+        orig_offsets = spec.offsets.clone()
         accepted, num_accepted = step()
         assert worker._fused_target_tokens is None
-        if not temperature_only:
-            want_accepted, want_num = worker._fused_accept(ref_logits, attn, spec)
-            assert torch.equal(accepted, want_accepted)
-            assert torch.equal(num_accepted, want_num)
-        else:
-            assert accepted.shape == (num_gens, K + 1)
-            assert torch.all((accepted >= 0) & (accepted < vocab))
-            assert torch.all((num_accepted >= 1) & (num_accepted <= K + 1))
+        want_accepted, want_num = ref_accept(hidden_states)
+        assert torch.equal(accepted, want_accepted)
+        assert torch.equal(num_accepted, want_num)
 
-        # Capture and replay in a CUDA graph with updated inputs.
+        # Capture and replay in a CUDA graph with updated inputs and RNG offsets.
         stream = torch.cuda.Stream()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(stream):
@@ -249,10 +259,14 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
             spec.offsets.add_(1024)
         graph.replay()
         torch.cuda.synchronize()
-        if not temperature_only:
-            want_accepted, want_num = worker._fused_accept(lm_head(new_hidden), attn, spec)
-            assert torch.equal(g_accepted, want_accepted)
-            assert torch.equal(g_num, want_num)
-        else:
-            assert torch.all((g_accepted >= 0) & (g_accepted < vocab))
-            assert torch.all((g_num >= 1) & (g_num <= K + 1))
+        want_accepted, want_num = ref_accept(new_hidden)
+        assert torch.equal(g_accepted, want_accepted)
+        assert torch.equal(g_num, want_num)
+
+        # Restoring original inputs and RNG state reproduces the exact same sequence.
+        hidden_states.copy_(orig_hidden)
+        spec.offsets.copy_(orig_offsets)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(g_accepted, accepted)
+        assert torch.equal(g_num, num_accepted)

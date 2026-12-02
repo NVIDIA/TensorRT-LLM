@@ -239,6 +239,18 @@ def test_single_step_fused_add_base_argmax_and_graph(monkeypatch, use_fp8):
             state._head_fp8 = None
             monkeypatch.setattr(CompactTPArgmax, "_prepare_weights", lambda *args: None)
 
+        from tensorrt_llm._torch.kernels.blackwell import argmax_epilogue
+
+        launcher_name = "mxfp8_head_argmax_add_base" if use_fp8 else "bf16_head_argmax_add_base"
+        real_launcher = getattr(argmax_epilogue, launcher_name)
+        fused_calls = []
+
+        def tracked_launcher(*args, **kwargs):
+            fused_calls.append(torch.cuda.is_current_stream_capturing())
+            return real_launcher(*args, **kwargs)
+
+        monkeypatch.setattr(argmax_epilogue, launcher_name, tracked_launcher)
+
         def run():
             out = state.try_propose(
                 head,
@@ -263,7 +275,9 @@ def test_single_step_fused_add_base_argmax_and_graph(monkeypatch, use_fp8):
             return (base.float() + bias.float())[:, :vocab].argmax(dim=-1).unsqueeze(1)
 
         assert torch.equal(run(), ref())
+        assert False in fused_calls
         graph, graph_out = _capture(run)
+        assert True in fused_calls
         normalized.copy_(
             torch.randn(normalized.shape, device=device, dtype=torch.bfloat16, generator=gen)
         )

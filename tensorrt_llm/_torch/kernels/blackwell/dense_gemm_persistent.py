@@ -70,7 +70,6 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from .argmax_epilogue import (
     GREEDY_TEMPERATURE_THRESHOLD,
     LOG2_E,
-    MIN_INV_TEMP_LOG2,
     argmax_add_base_fold_fast_row,
     argmax_fold_bf16x2_row,
     argmax_fold_gumbel_row,
@@ -1075,11 +1074,10 @@ class PersistentDenseGemmKernel:
                                         am_best,
                                         32,
                                     )
-                            if cutlass.const_expr(am_n_chunks > 1):
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=epilog_threads,
-                                )
+                            cute.arch.barrier(
+                                barrier_id=self.epilog_sync_bar_id,
+                                number_of_threads=epilog_threads,
+                            )
                     else:
                         acc_pipeline.consumer_wait(acc_consumer_state)
                         if cutlass.const_expr(self.argmax_gumbel):
@@ -1093,10 +1091,7 @@ class PersistentDenseGemmKernel:
                             g_sampled = g_temp > cutlass.Float32(GREEDY_TEMPERATURE_THRESHOLD)
                             g_inv_temp = cutlass.Float32(0.0)
                             if g_sampled:
-                                g_inv_temp = cute.arch.fmax(
-                                    cutlass.Float32(LOG2_E) / g_temp,
-                                    cutlass.Float32(MIN_INV_TEMP_LOG2),
-                                )
+                                g_inv_temp = cutlass.Float32(LOG2_E) / g_temp
                             g_seed_lo = i64_lo_u32(g_seed)
                             g_seed_hi = i64_hi_u32(g_seed)
                             g_off_lo = i64_lo_u32(g_offset)

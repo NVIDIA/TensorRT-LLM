@@ -598,7 +598,6 @@ class GroupShardedVerify:
                 total,
                 NRANKS=g,
                 BLOCK=128,
-                num_warps=4,
             )
         else:
             self._fused_argmax_active = False

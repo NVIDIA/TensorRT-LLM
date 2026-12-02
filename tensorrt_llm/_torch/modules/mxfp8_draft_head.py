@@ -366,9 +366,11 @@ class MXFP8DraftHead:
         if self._gemm_u64_keys is None or self._gemm_u64_keys.numel() < m:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up MXFP8DraftHead before CUDA graph capture")
+            prev = 0
             if self._gemm_u64_keys is not None:
+                prev = self._gemm_u64_keys.numel()
                 self._retired_gemm_keys.extend((self._gemm_u64_keys, self._gemm_signed_keys))
-            cap = max(m, 512)
+            cap = max(m, prev * 2, 512)
             self._gemm_u64_keys = torch.zeros((cap,), dtype=torch.int64, device=x.device)
             self._gemm_signed_keys = torch.full(
                 (cap,), INT64_MIN, dtype=torch.int64, device=x.device
@@ -389,7 +391,7 @@ class MXFP8DraftHead:
         if _TRITON_OK:
             block = 256
             _u64_keys_to_signed_kernel[(triton.cdiv(m, block),)](
-                self._gemm_u64_keys, signed, m, BLOCK=block, num_warps=4
+                self._gemm_u64_keys, signed, m, BLOCK=block
             )
         else:
             signed.copy_(torch.bitwise_xor(self._gemm_u64_keys[:m], INT64_MIN))
