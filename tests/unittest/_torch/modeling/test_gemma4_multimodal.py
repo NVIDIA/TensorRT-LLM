@@ -2525,8 +2525,8 @@ class TestGemma4InputProcessor(unittest.TestCase):
             proc(inputs, sp)
 
     def test_video_processing_returns_pixel_values(self):
-        """Video input bypasses HF Gemma4Processor and yields per-frame
-        pixel_values + expanded video soft tokens in input_ids.
+        """With sampling disabled, all delivered frames produce pixel values
+        and expanded video soft tokens in input_ids.
         """
         from tensorrt_llm.sampling_params import SamplingParams
 
@@ -2554,6 +2554,7 @@ class TestGemma4InputProcessor(unittest.TestCase):
         inputs = {
             "prompt": prompt,
             "multi_modal_data": {"video": [vd]},
+            "mm_processor_kwargs": {"do_sample_frames": False},
         }
         sp = SamplingParams(max_tokens=10)
         predicted_video_tokens = proc.get_num_tokens_per_video(video=frames)
