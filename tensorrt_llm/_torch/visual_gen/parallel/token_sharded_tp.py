@@ -27,9 +27,9 @@ Numerics: the NCCL reduce-scatter may sum the K-partials in another order and wi
 algorithm than the all-reduce. On NVSwitch systems NCCL's default runs the all-reduce as NVLS
 (fp32 accumulation, one rounding) but the reduce-scatter as a ring whose hops are bf16 adds
 (one rounding per hop), which is measurably less precise; ``NCCL_ALGO="ReduceScatter:NVLS"``
-restores bitwise parity at a latency cost. The copy-engine reduce-scatter mode below sums the
-same bf16 partials in fp32 in fixed source-rank order and rounds once (the NVLS class): bitwise
-with NCCL at ``tp = 2`` (one add), strictly tighter than the ring at ``tp >= 3``.
+restores bitwise parity at a latency cost. Assuming identical bf16 partials, the copy-engine
+reduce-scatter mode below sums them in fp32 in fixed source-rank order and rounds once (the
+NVLS class): bitwise with NCCL at ``tp = 2`` (one add), strictly tighter than the ring at ``tp >= 3``.
 
 A model opts in with ``_supports_token_sharded_tp = True`` and ``self._apply_tp_layout()`` at
 the end of ``__init__``, which replaces its ``self.sharder`` with a
@@ -58,11 +58,13 @@ destination reduces the ``tp`` landed partials in fp32 in source-rank order
 ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter``). It is probed once, rank-agreed, at the
 first :meth:`TokenShardedTP.begin` (its state owns a pool separate from the gather's) and falls
 back to NCCL with one warning where unavailable; the bias stays rank 0's, added to source 0's
-partial in bf16 before the fp32 chain, so the bytes NCCL would sum are the bytes it sums. The
-fused path is taken only where the row Linear's own GEMM is DeepGEMM: the low-M shapes main
-routes to its FP8 block-scale low-M GEMM (``1 <= M <= fp8_low_m_gemm.max_m`` bf16 rows,
-decode-sized) stay on the module's GEMM and the NCCL reduce-scatter
-(:meth:`TokenShardedTP.uses_ce_reduce_scatter`).
+partial in bf16 before the fp32 chain. This accumulation comparison assumes identical bf16
+partials and does not guarantee bitwise parity for the full projection: the CE row path pins
+:func:`quantize_fp8_block`, while stock DeepGEMM may use a different quantizer that produces
+different bytes. The fused path is taken only where the row Linear's own GEMM is DeepGEMM: the
+low-M shapes main routes to its FP8 block-scale low-M GEMM
+(``1 <= M <= fp8_low_m_gemm.max_m`` bf16 rows, decode-sized) stay on the module's GEMM and the
+NCCL reduce-scatter (:meth:`TokenShardedTP.uses_ce_reduce_scatter`).
 """
 
 import math
