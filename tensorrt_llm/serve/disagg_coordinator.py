@@ -37,6 +37,7 @@ Two implementations for the coordinator/worker deployment:
 
 import asyncio
 import heapq
+import math
 import os
 import time
 from abc import ABC, abstractmethod
@@ -105,12 +106,15 @@ COORDINATOR_READINESS_TIMEOUT_S = 5.0
 
 
 def coordinator_reservation_timeout() -> float:
-    return float(
+    timeout = float(
         os.environ.get(
             COORDINATOR_RESERVATION_TIMEOUT_ENV,
             COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S,
         )
     )
+    if math.isnan(timeout):
+        raise ValueError(f"{COORDINATOR_RESERVATION_TIMEOUT_ENV} must not be NaN")
+    return timeout
 
 
 def reservation_timeout(
@@ -118,6 +122,8 @@ def reservation_timeout(
 ) -> float:
     """A reservation's expiry: ``configured_s`` (else the env timeout), at least the request timeout."""
     configured = coordinator_reservation_timeout() if configured_s is None else configured_s
+    if math.isnan(configured) or (request_timeout_s is not None and math.isnan(request_timeout_s)):
+        raise ValueError("Coordinator reservation timeout must not be NaN")
     return max(configured, request_timeout_s or 0)
 
 
@@ -475,7 +481,10 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     def _arm_reservation(self, key: tuple[str, int], router: Router) -> None:
         """Record or refresh a reservation's deadline on the shared single reaper."""
-        deadline = time.monotonic() + self._reservation_timeout_for(router)
+        timeout_s = self._reservation_timeout_for(router)
+        if math.isnan(timeout_s):
+            raise ValueError("Coordinator reservation timeout must not be NaN")
+        deadline = time.monotonic() + timeout_s
         self._reservation_seq += 1
         seq = self._reservation_seq
         self._reservation_deadlines[key] = (deadline, seq, router)

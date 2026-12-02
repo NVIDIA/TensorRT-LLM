@@ -5674,7 +5674,6 @@ class TestPendingTransferResponseFlush:
         executor._finalize_adp_dummy_allocation = Mock()
         executor._maybe_prefetch_next_iter_mm_encoders = Mock()
         executor._send_kv_async = Mock()
-        executor._sample_async = Mock(return_value=types.SimpleNamespace(device=None))
         executor._handle_guided_decoder_errors = Mock()
         executor._update_request_states = Mock()
         executor._commit_kv_cache_stats = Mock()
@@ -5718,6 +5717,13 @@ class TestPendingTransferResponseFlush:
         executor._forward_step = Mock(
             side_effect=lambda *_a, **_kw: (events.append("forward"), {"logits": None})[1]
         )
+
+        def _rec_sample(*_a, **_kw):
+            assert not gate.is_open
+            events.append("sample")
+            return types.SimpleNamespace(device=None)
+
+        executor._sample_async = Mock(side_effect=_rec_sample)
         executor._update_requests = Mock(
             side_effect=lambda *_a, **_kw: events.append("update_requests")
         )
@@ -5734,6 +5740,7 @@ class TestPendingTransferResponseFlush:
             "open",
             "update_requests",
             "close",
+            "sample",
             "process_prev",
             "open",
         ]

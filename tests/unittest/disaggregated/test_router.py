@@ -3721,12 +3721,24 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
     assert coord.finish.await_count == COORDINATOR_FINISH_BATCH_MAX
 
     coord.finish.reset_mock()
+    coord.finish_batch = mock.AsyncMock()
+    assert (await server.finish(
+        _raw({
+            "role": "generation",
+            "items": [[10, True], [11, False]],
+        }))).status_code == 200
+    coord.finish_batch.assert_awaited_once_with("generation", [(10, True),
+                                                               (11, False)])
+    coord.finish.assert_not_awaited()
+
+    coord.finish_batch.reset_mock()
     coord.gen_router.pooled = True
     assert (await
             server.finish(_raw({
                 "role": "generation",
                 "items": [[10, True]],
             }))).status_code == 400
+    coord.finish_batch.assert_not_awaited()
     coord.finish.assert_not_awaited()
 
 
@@ -3833,12 +3845,23 @@ async def test_conversation_router_balances_pinned_sessions_across_servers(
 
 
 @pytest.mark.asyncio
-async def test_coordinator_single_reaper_and_finish_batch():
+async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
     """Single reaper expires stale reservations deterministically and supports finish_batch."""
     from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
                                                   DisaggServerConfig,
                                                   ServerRole)
-    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+    from tensorrt_llm.serve.disagg_coordinator import (
+        COORDINATOR_RESERVATION_TIMEOUT_ENV, DisaggCoordinatorService,
+        reservation_timeout)
+
+    monkeypatch.setenv(COORDINATOR_RESERVATION_TIMEOUT_ENV, "nan")
+    with pytest.raises(ValueError, match="NaN"):
+        reservation_timeout()
+    monkeypatch.delenv(COORDINATOR_RESERVATION_TIMEOUT_ENV, raising=False)
+    with pytest.raises(ValueError, match="NaN"):
+        reservation_timeout(float("nan"))
+    with pytest.raises(ValueError, match="NaN"):
+        reservation_timeout(1.0, float("nan"))
 
     config = DisaggServerConfig(
         ctx_router_config=RouterConfig(type="round_robin",
