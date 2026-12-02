@@ -709,18 +709,27 @@ int computeHelixMaxChannelCount(int cpSize, int smCount)
     return std::max(preferredChannel, 1); // at least one channel
 }
 
+namespace
+{
+
+struct HelixWorkspaceLayout
+{
+    size_t fifoBytes; // cpSize * maxChannelCount FIFOs
+    size_t infoBytes; // one HelixFifoInfo array (sender or receiver side)
+};
+
+HelixWorkspaceLayout computeHelixWorkspaceLayout(int cpSize)
+{
+    size_t const pairs = static_cast<size_t>(cpSize) * computeHelixMaxChannelCount(cpSize);
+    return {static_cast<size_t>(HELIX_FIFO_TOTAL_BYTES) * pairs, sizeof(HelixFifoInfo) * pairs};
+}
+
+} // namespace
+
 size_t computeHelixWorkspaceSizePerRank(int cpSize)
 {
-    int const maxChannelCount = computeHelixMaxChannelCount(cpSize);
-
-    // FIFO buffers: cpSize * channelCount pairs
-    size_t const fifoSize = static_cast<size_t>(HELIX_FIFO_TOTAL_BYTES) * cpSize * maxChannelCount;
-
-    // Sender and receiver FIFO info structures
-    size_t const senderInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
-    size_t const receiverInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
-
-    return fifoSize + senderInfoSize + receiverInfoSize;
+    auto const layout = computeHelixWorkspaceLayout(cpSize);
+    return layout.fifoBytes + 2 * layout.infoBytes;
 }
 
 void launchHelixAllToAll(HelixAllToAllParams const& params, bool allowVariableField1, cudaStream_t stream)
@@ -771,18 +780,14 @@ void launchHelixAllToAll(HelixAllToAllParams const& params, bool allowVariableFi
 
 void initializeHelixWorkspace(uint64_t* local_workspace_ptr, int cpSize, cudaStream_t stream)
 {
-    int maxChannelCount = computeHelixMaxChannelCount(cpSize);
-    // Calculate sizes with channel dimension
-    size_t fifoSize = static_cast<size_t>(HELIX_FIFO_TOTAL_BYTES) * cpSize * maxChannelCount;
-    size_t senderInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
-    size_t receiverInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
+    auto const layout = computeHelixWorkspaceLayout(cpSize);
 
     // Initialize FIFO buffers to 0xFFFFFFFF (-1 for signed integer types)
-    TLLM_CUDA_CHECK(cudaMemsetAsync(local_workspace_ptr, 0xFF, fifoSize, stream));
+    TLLM_CUDA_CHECK(cudaMemsetAsync(local_workspace_ptr, 0xFF, layout.fifoBytes, stream));
 
     // Initialize sender and receiver info to zero (single call for both)
-    uint8_t* infoPtr = reinterpret_cast<uint8_t*>(local_workspace_ptr) + fifoSize;
-    TLLM_CUDA_CHECK(cudaMemsetAsync(infoPtr, 0, senderInfoSize + receiverInfoSize, stream));
+    uint8_t* infoPtr = reinterpret_cast<uint8_t*>(local_workspace_ptr) + layout.fifoBytes;
+    TLLM_CUDA_CHECK(cudaMemsetAsync(infoPtr, 0, 2 * layout.infoBytes, stream));
 }
 
 } // namespace kernels
