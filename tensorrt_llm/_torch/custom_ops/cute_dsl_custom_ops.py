@@ -5397,12 +5397,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # Profile with a cold L2 like the other CuTe DSL GEMMs: a decode-sized
         # weight fits in L2 and would otherwise rank tactics by L2 bandwidth.
+        # A tactic compiles one kernel for every shape (``kernel_cache`` keys
+        # on the tactic alone, ``build_key``): a PARALLEL plan times every
+        # shape of a tactic on one rank, which compiles it once, and the ranks
+        # that share JIT builds load the kernels the others compiled.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 0, get_last_power_of_2_num_tokens_buckets,
                 last_positive_power_of_2), ),
             constraint_specs=(ConstraintSpec(2, 1, fp8_scale_infer_shape), ),
             use_cold_l2_cache=True,
+            distributed_tuning_strategy=DistributedTuningStrategy.
+            PARALLEL_SHARED,
         )
 
         def __init__(self,
@@ -5418,6 +5424,19 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         def tactic_space_key(self):
             return _nvmmh_tactic_space_key()
+
+        def _kernel_cache_key(self, tactic) -> Tuple:
+            """The ``kernel_cache`` key of the kernel ``tactic`` compiles, the same for every
+            shape."""
+            (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along,
+             swizzle_size) = _parse_sm100_tactic(tactic)
+            return (use_2cta_instrs, mma_tiler_mn,
+                    cluster_shape_mn, raster_along, swizzle_size,
+                    _sm100_tactic_split_k(tactic), self.use_tvm_ffi)
+
+        def build_key(self, inputs: List[torch.Tensor],
+                      profile: OptimizationProfile, tactic, **kwargs):
+            return self.cached_kernel_build_key(self._kernel_cache_key(tactic))
 
         def get_valid_tactics(
             self,
@@ -5569,15 +5588,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # get stream
                 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-            cache_key = (
-                use_2cta_instrs,
-                mma_tiler_mn,
-                cluster_shape_mn,
-                raster_along,
-                swizzle_size,
-                split_k,
-                self.use_tvm_ffi,
-            )
+            cache_key = self._kernel_cache_key(tactic)
             if cache_key not in self.__class__.kernel_cache:
                 if self.use_tvm_ffi:
                     a_ptr = make_ptr(
@@ -10559,7 +10570,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # The output's M (inputs[2] dim 1) tracks input0's bucketed M, so the
         # profiling-cache key does not embed the raw tuning-time M (which every
-        # other runtime M would miss).
+        # other runtime M would miss). A tactic compiles one kernel for every
+        # shape (``kernel_cache`` keys on the tactic alone, ``build_key``): a
+        # PARALLEL plan times every shape of a tactic on one rank, which
+        # compiles it once, and the ranks that share JIT builds load the
+        # kernels the others compiled.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 1, get_last_power_of_2_num_tokens_buckets,
@@ -10567,6 +10582,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             constraint_specs=(ConstraintSpec(
                 2, 1, lambda input_shapes: input_shapes[0][1]), ),
             use_cold_l2_cache=True,
+            distributed_tuning_strategy=DistributedTuningStrategy.
+            PARALLEL_SHARED,
         )
 
         def __init__(self, use_tvm_ffi: bool = True):
@@ -10575,6 +10592,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         def tactic_space_key(self):
             return _nvmmh_tactic_space_key()
+
+        def _kernel_cache_key(self, tactic) -> Tuple:
+            """The ``kernel_cache`` key of the kernel ``tactic`` compiles, the same for every
+            shape."""
+            return (*_parse_sm100_tactic(tactic), self.use_tvm_ffi)
+
+        def build_key(self, inputs: List[torch.Tensor],
+                      profile: OptimizationProfile, tactic, **kwargs):
+            return self.cached_kernel_build_key(self._kernel_cache_key(tactic))
 
         def get_valid_tactics(
             self,
@@ -10708,14 +10734,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-            cache_key = (
-                use_2cta_instrs,
-                mma_tiler_mn,
-                cluster_shape_mn,
-                raster_along,
-                swizzle_size,
-                self.use_tvm_ffi,
-            )
+            cache_key = self._kernel_cache_key(tactic)
             if cache_key not in self.__class__.kernel_cache:
                 if self.use_tvm_ffi:
                     a_ptr = make_ptr(
@@ -10894,8 +10913,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              assumed_align=16)
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-            cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
-                         raster_along, swizzle_size)
+            cache_key = self._kernel_cache_key(tactic)
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
                     cutlass.Float32,  # acc_dtype
