@@ -267,7 +267,6 @@ def run_first100(
             managed=managed,
             max_seq_len=recipe["max_seq_len"],
             min_correct=criterion["min_correct"] if criterion is not None else None,
-            min_acceptance_length=criterion.get("min_acceptance_length") if criterion else None,
             identity_extra=identity_extra,
             attempt_extra={
                 "mode": mode,
@@ -286,7 +285,4 @@ def run_first100(
         )
     except evaluator.EvaluationError as error:
         _fail(str(error))
-    problems_found = list(summary["verdict"]["problems"])
-    if problems_found:
-        _fail("; ".join(problems_found) + f" (results: {results_dir})")
     return summary

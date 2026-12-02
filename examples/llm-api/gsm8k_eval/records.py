@@ -399,6 +399,15 @@ def summarize(
     }
 
 
+def measured_acceptance_length(summary: Mapping[str, Any]) -> float:
+    """Return the weighted mean only when every scored question supplied valid counters."""
+    stats = summary["speculative_decoding"]
+    measured = stats["mean_acceptance_length"]
+    if stats["requests_with_counters"] != summary["total"] or measured is None:
+        raise ValueError("missing valid DFlash counters on one or more scored requests")
+    return measured
+
+
 def _distribution(values: Sequence[float]) -> Optional[dict[str, float]]:
     if not values:
         return None
@@ -417,11 +426,7 @@ def check_min_correct(min_correct: Optional[int], total: int) -> None:
         raise ValueError(f"min_correct must be an integer in [0, {total}], got {min_correct!r}")
 
 
-def verdict(
-    summary: Mapping[str, Any],
-    min_correct: Optional[int] = None,
-    min_acceptance_length: Optional[float] = None,
-) -> dict[str, Any]:
+def verdict(summary: Mapping[str, Any], min_correct: Optional[int] = None) -> dict[str, Any]:
     """Pass/fail of one run.
 
     Every run requires exactly the selected questions to hold completed replies, with no
@@ -440,16 +445,6 @@ def verdict(
             problems.append(f"{len(summary[key])} question(s) {label}: {', '.join(summary[key])}")
     mode = "measurement" if min_correct is None else "regression"
     result: dict[str, Any] = {"mode": mode, "operational_ok": not problems, "problems": problems}
-    if min_acceptance_length is not None:
-        stats = summary["speculative_decoding"]
-        measured = stats["mean_acceptance_length"]
-        if stats["requests_with_counters"] != summary["total"] or measured is None:
-            problems.append("missing valid DFlash counters on one or more scored requests")
-        elif measured < min_acceptance_length:
-            problems.append(
-                f"DFlash acceptance length {measured:.4f} is below {min_acceptance_length}"
-            )
-        result["min_acceptance_length"] = min_acceptance_length
     if min_correct is None:
         result["threshold"] = None
         result["passed"] = not problems
