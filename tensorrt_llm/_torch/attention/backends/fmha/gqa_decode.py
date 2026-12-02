@@ -65,6 +65,7 @@ from .interface import FmhaPhase
 from .phased import FmhaParams
 from .trtllm_gen import TrtllmGenFmha
 from .utils import (
+    get_attention_chunk_size,
     get_bmm1_scale,
     get_multi_processor_count_for_device,
     get_trtllm_gen_generation_workspace_layout,
@@ -224,6 +225,9 @@ class GqaDecodeFmha(TrtllmGenFmha):
             attn.gqa_decode is not None
             and not attn.is_mla_enable
             and attn.sparse_params is None
+            # The dedicated kernels attend the whole KV prefix; a chunked-attention layer keeps the native
+            # generation, which applies the chunk.
+            and not (cls.HAS_DEDICATED_KERNEL and get_attention_chunk_size(attn) > 0)
             and super()._is_available(attn)
         )
 
@@ -1273,6 +1277,8 @@ class GqaSegmentedFmha(GqaDecodeFmha):
             return False
         batch, q_len = cell
         attn = self.attn
+        if not self._counter_fits(batch, q_len, attn.num_heads, metadata):
+            return False
         return segmented_decode_supported(
             attn.num_heads,
             attn.num_kv_heads,
@@ -1286,6 +1292,15 @@ class GqaSegmentedFmha(GqaDecodeFmha):
             torch.float8_e4m3fn,
             forward_args.output.dtype,
         ) and super()._is_supported(q, k, v, metadata, forward_args, phase=phase)
+
+    @classmethod
+    def _counter_fits(
+        cls, batch: int, q_len: int, num_heads: int, metadata: "TrtllmAttentionMetadata"
+    ) -> bool:
+        """Whether the counter buffer holds the segment attention's counters: one per (segment request, folded
+        head), b * segments x q_len x heads, at the largest batch of a call in this cell."""
+        requests = min(batch, _SEGMENTED_MAX_BATCH, metadata.max_num_requests)
+        return requests * _SEGMENTS * q_len * num_heads <= cls._counter_slots(metadata)
 
     def prepare_workspace(
         self,

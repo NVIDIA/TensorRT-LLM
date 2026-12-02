@@ -26,6 +26,7 @@ standing up a model.
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import Iterator, List
 
 import pytest
@@ -397,6 +398,65 @@ def test_cuda_graph_replay_tracks_inputs():
         run()
         torch.cuda.synchronize()
     torch.testing.assert_close(replayed.float(), out.float(), rtol=2e-2, atol=2e-2)
+
+
+def test_standalone_graph_workspace_never_moves(monkeypatch):
+    """The modeling_v2 dense decode hands graphs their own workspace: an eager call that grows the eager workspace
+    leaves the one a graph captured in place, and a capture after that growth takes a new, larger one."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.attention import (
+        m3_trtllm_gen_dense_decode as standalone,
+    )
+
+    monkeypatch.setattr(standalone, "_EAGER_WORKSPACES", {})
+    monkeypatch.setattr(standalone, "_GRAPH_WORKSPACES", {})
+    monkeypatch.setattr(standalone, "_RETIRED_GRAPH_WORKSPACES", [])
+    device_index = torch.cuda.current_device()
+
+    def workspace(capturing: bool) -> torch.Tensor:
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+        return standalone._standalone_workspace(device_index)
+
+    eager = workspace(False)
+    eager.resize_(1024)  # what the native op does on an eager call that needs more
+    graph = workspace(True)
+    assert graph is not eager and graph.numel() == 1024
+    assert workspace(True) is graph
+    graph_ptr = graph.data_ptr()
+
+    assert workspace(False) is eager
+    eager.resize_(4096)
+    larger = workspace(True)
+    assert larger is not graph and larger.numel() == 4096
+    assert graph.data_ptr() == graph_ptr
+    retired = standalone._RETIRED_GRAPH_WORKSPACES
+    assert len(retired) == 1 and retired[0] is graph
+
+
+def test_fp8_scales_are_created_only_eagerly(monkeypatch):
+    """The FP8 scale tensors are shared by every later call and graph of their key, so a key first seen under CUDA
+    graph capture is refused (the fill would run only on that graph's replay), and a key created eagerly is reused
+    under capture."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels import (
+        trtllm_gen_dense_decode as dense,
+    )
+
+    device_index = torch.cuda.current_device()
+    sm_scale = 0.0625
+    dense._FP8_SCALES.pop((sm_scale, device_index), None)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="before CUDA graph capture"):
+        dense._fp8_scales(sm_scale, device_index)
+    monkeypatch.undo()
+
+    bmm1, bmm2 = dense._fp8_scales(sm_scale, device_index)
+    torch.testing.assert_close(
+        bmm1.cpu(), torch.tensor([sm_scale, sm_scale * math.log2(math.e)], dtype=torch.float32)
+    )
+    torch.testing.assert_close(bmm2.cpu(), torch.ones(1, dtype=torch.float32))
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert dense._fp8_scales(sm_scale, device_index)[0] is bmm1
 
 
 # --------------------------------------------------------------------------

@@ -280,15 +280,19 @@ def _native_context_forward(q_lens, last_rows_only, head_dim_per_stage_kv):
         )
         metadata.prepare()
         assert metadata.use_paged_context_fmha
+        buffers = manager.get_buffers(0, kv_layout="HND")
+        assert buffers is not None
+        # The forward writes only the requests' tokens; zero the rest of the pool so the caches compare by them.
+        buffers.zero_()
         g = torch.Generator(device="cuda").manual_seed(5)
         qkv = torch.randn(sum(q_lens), (num_heads + 2) * _HEAD_DIM, generator=g, device="cuda").to(
             torch.bfloat16
         )
         with torch.no_grad():
-            out, _ = attn.forward(qkv, None, None, metadata)
+            out = attn.forward(qkv, None, None, metadata)
+        # Without an output scaling factor the backend returns the output alone.
+        assert isinstance(out, torch.Tensor)
         torch.cuda.synchronize()
-        buffers = manager.get_buffers(0, kv_layout="HND")
-        assert buffers is not None
         cache = buffers.clone()
     finally:
         manager.shutdown()

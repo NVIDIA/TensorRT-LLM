@@ -25,7 +25,7 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
@@ -140,24 +140,67 @@ def _dense_attention(
     return attn, TrtllmGenFmha(attn)
 
 
-@functools.lru_cache(maxsize=None)
+_FP8_SCALES: Dict[Tuple[float, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def _fp8_scales(sm_scale: float, device_index: int) -> Tuple[torch.Tensor, torch.Tensor]:
     """Device BMM1 [softmax scale, softmax scale * log2(e)] and BMM2 [1] scales of an FP8 call.
 
-    M3 stores unscaled E4M3, so only the softmax scale is folded in. Filled on
-    the device rather than copied from the host so that a first call under CUDA
-    graph capture records the fill.
+    M3 stores unscaled E4M3, so only the softmax scale is folded in. The
+    tensors are shared by every later call and graph with this key, so they are
+    created and filled only on an eager call: made under CUDA graph capture,
+    they would sit in that graph's pool and hold their values only once it
+    replays.
     """
-    device = torch.device("cuda", device_index)
-    bmm1 = torch.full((2,), sm_scale, dtype=torch.float32, device=device)
-    bmm1[1:].mul_(math.log2(math.e))
-    return bmm1, torch.ones(1, dtype=torch.float32, device=device)
+    key = (sm_scale, device_index)
+    scales = _FP8_SCALES.get(key)
+    if scales is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "The MiniMax-M3 dense decode FP8 scales must be created before CUDA graph "
+                "capture: run the call eagerly first."
+            )
+        device = torch.device("cuda", device_index)
+        bmm1 = torch.full((2,), sm_scale, dtype=torch.float32, device=device)
+        bmm1[1:].mul_(math.log2(math.e))
+        scales = (bmm1, torch.ones(1, dtype=torch.float32, device=device))
+        _FP8_SCALES[key] = scales
+    return scales
 
 
-@functools.lru_cache(maxsize=None)
+# Per device: the workspace of eager calls, which the native op grows as calls need more.
+_EAGER_WORKSPACES: Dict[int, torch.Tensor] = {}
+# Per device: the workspace of calls under CUDA graph capture, never grown once a graph has captured it.
+_GRAPH_WORKSPACES: Dict[int, torch.Tensor] = {}
+# Graph workspaces a larger one replaced; the graphs captured on them still read them.
+_RETIRED_GRAPH_WORKSPACES: List[torch.Tensor] = []
+
+
 def _standalone_workspace(device_index: int) -> torch.Tensor:
-    """The per-device workspace of these calls; the native op grows it on first use."""
-    return torch.empty((0,), dtype=torch.uint8, device=torch.device("cuda", device_index))
+    """The workspace of a call on device_index.
+
+    The native op grows its workspace outside capture with ``resize_``, which
+    moves the storage. A captured graph keeps the addresses it recorded, so
+    graphs never share the eager workspace: under capture a call takes a graph
+    workspace at least as large as the eager one, which the eager call of the
+    same shape (the warmup before capture) has grown to what the call needs.
+    A graph workspace is never passed outside capture, so it never moves; when
+    the eager workspace outgrows it, a new one replaces it and the old one is
+    kept for the graphs that captured it.
+    """
+    eager = _EAGER_WORKSPACES.get(device_index)
+    if eager is None:
+        eager = torch.empty((0,), dtype=torch.uint8, device=torch.device("cuda", device_index))
+        _EAGER_WORKSPACES[device_index] = eager
+    if not torch.cuda.is_current_stream_capturing():
+        return eager
+    graph = _GRAPH_WORKSPACES.get(device_index)
+    if graph is None or graph.numel() < eager.numel():
+        if graph is not None:
+            _RETIRED_GRAPH_WORKSPACES.append(graph)
+        graph = torch.empty_like(eager)
+        _GRAPH_WORKSPACES[device_index] = graph
+    return graph
 
 
 def minimax_m3_trtllm_gen_dense_decode(
@@ -175,8 +218,8 @@ def minimax_m3_trtllm_gen_dense_decode(
 ) -> None:
     """Full-context decode attention through the native trtllm-gen library, in place into output.
 
-    The native op works in a per-device workspace it grows outside CUDA graph
-    capture, and owns its multi-CTA KV counters, sized for max_num_requests.
+    The native op works in a per-device workspace (see _standalone_workspace),
+    and owns its multi-CTA KV counters, sized for max_num_requests.
     """
     # The multi-CTA KV counters are sized against max_num_requests, so a batch
     # read out of a longer q would undersize them.

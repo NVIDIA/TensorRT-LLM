@@ -251,10 +251,14 @@ def check_causal_blocks(attn, cache, prompt_k, prompt_v, hk, hv, num_causal_bloc
         run(attn, cache, q, k, v, causal_block_size=7)
 
 
-def expected_fmha_library(dtype, num_causal_blocks):
-    """The FMHA library the TRTLLM backend should pick for a cached forward: the native
-    libraries, whatever the dtype or the number of causal blocks."""
-    return "native"
+def check_served_fmha_libraries(served):
+    """The TRTLLM backend serves a cached forward on the native libraries, whatever the dtype or
+    the number of causal blocks: on SM100/SM103 on trtllm-gen."""
+    if get_sm_version() in (100, 103):
+        assert served == {"TrtllmGenFmha"}, served
+    else:
+        native = {lib.__name__ for lib in NATIVE_FMHA_LIBS}
+        assert served and served <= native, served
 
 
 def record_fmha_libraries(attn, served):
@@ -264,7 +268,7 @@ def record_fmha_libraries(attn, served):
 
     def recording_select(*args, **kwargs):
         fmha = select(*args, **kwargs)
-        served.add("native" if isinstance(fmha, NATIVE_FMHA_LIBS) else type(fmha).__name__)
+        served.add(type(fmha).__name__)
         return fmha
 
     manager.select = recording_select
@@ -348,7 +352,7 @@ def test_every_layer_and_library_over_a_multi_layer_cache(
             cache.commit(CHUNK)
         assert saw_stale, "test geometry should hold stale tokens at some step"
         if backend == "trtllm":
-            assert served == {expected_fmha_library(dtype, num_causal_blocks)}
+            check_served_fmha_libraries(served)
         else:
             assert len(CuDNNAttention._graph_cache) == 1, "every layer should share one graph"
     finally:

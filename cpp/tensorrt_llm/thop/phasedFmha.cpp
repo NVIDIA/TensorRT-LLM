@@ -1233,9 +1233,15 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
         auto const& query = p.prepared_query.value();
         TLLM_CHECK_WITH_INFO(query.is_contiguous() && query.numel() == p.num_tokens * kernel_num_q_heads * head_size,
             "The prepared query must be a contiguous [num_tokens, num_heads_q, head_size] tensor.");
-        bool const queryIsFp8 = query.scalar_type() == torch::kFloat8_e4m3fn;
-        TLLM_CHECK_WITH_INFO(queryIsFp8 == (mGenerationQDataType == DATA_TYPE_E4M3),
+        auto const queryScalarType = query.scalar_type();
+        // FP32 stands for any dtype no generation kernel takes as its query.
+        Data_type const queryDataType = queryScalarType == torch::kFloat8_e4m3fn ? DATA_TYPE_E4M3
+            : queryScalarType == torch::kBFloat16                                ? DATA_TYPE_BF16
+            : queryScalarType == torch::kHalf                                    ? DATA_TYPE_FP16
+                                                                                 : DATA_TYPE_FP32;
+        TLLM_CHECK_WITH_INFO(queryDataType == mGenerationQDataType,
             "The prepared query must have the dtype of the generation kernels' query.");
+        bool const queryIsFp8 = queryDataType == DATA_TYPE_E4M3;
         TLLM_CHECK_WITH_INFO(
             !queryIsFp8 || (p.getPreparedBmm1Scale() != nullptr && p.getPreparedBmm2Scale() != nullptr),
             "An FP8 prepared query requires prepared_bmm1_scale and prepared_bmm2_scale.");

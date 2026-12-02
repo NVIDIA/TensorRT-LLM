@@ -536,9 +536,22 @@ def test_min_kv_split_decode_matches_unforced(monkeypatch: pytest.MonkeyPatch) -
         planned.append(_ATTENTION_DP_MIN_KV_SPLITS * self.attn.num_kv_heads * batch + sms)
         return planned[-1]
 
+    from tensorrt_llm._torch.attention.backends.fmha import gqa_decode
+
+    run_generation = gqa_decode.thop.trtllm_gen_run_generation
+    dispatched = []
+
+    def recording_run_generation(params) -> None:
+        if params.prepared_query is not None:
+            dispatched.append(params.multi_processor_count)
+        run_generation(params)
+
     monkeypatch.setattr(GqaDecodeFmha, "_min_kv_split_sm_count", forced)
+    monkeypatch.setattr(gqa_decode.thop, "trtllm_gen_run_generation", recording_run_generation)
     output, cache = _generation_step(True, cached, q_len)
     assert planned and all(n > sms for n in planned)
+    # The prepared-query dispatch carries the forced SM count, not the device's.
+    assert dispatched == planned
     assert torch.equal(cache.view(torch.uint8), reference_cache.view(torch.uint8))
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
 
@@ -558,6 +571,16 @@ def test_min_kv_split_stops_above_the_largest_graph_batch() -> None:
     assert GqaDecodeFmha._min_kv_split_sm_count(fmha, batch + 1) == 0
     assert 8 * kv_heads * 8 <= sms
     assert GqaDecodeFmha._min_kv_split_sm_count(fmha, 8) == 0
+
+
+def test_segmented_declines_calls_its_counters_cannot_hold() -> None:
+    """The segment attention takes one multi-CTA counter per (segment request, folded head). At 64 query heads and
+    8 query rows, two requests need 2 x 16 segments x 8 x 64 = 16384 counters, above the 64 x 128 the buffer holds
+    for up to 64 requests, so the library declines the cell rather than overrun the buffer."""
+    metadata = SimpleNamespace(max_num_requests=64)
+    assert not GqaSegmentedFmha._counter_fits(2, 8, 64, metadata)
+    assert GqaSegmentedFmha._counter_fits(1, 8, 64, metadata)
+    assert GqaSegmentedFmha._counter_fits(2, 1, 64, metadata)
 
 
 def test_min_kv_split_batch_is_the_largest_captured_graph_batch() -> None:

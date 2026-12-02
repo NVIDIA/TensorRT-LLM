@@ -324,9 +324,10 @@ def test_e2e_text_kv_shared_trtllm_dummy(variant):
             kv_cache_config=_KV_CACHE_CONFIG,
         )
         with llm:
-            output = llm.generate(["Hello"], SamplingParams(max_tokens=4))
+            # ignore_eos keeps three generation steps, which run the Q-only decode over cached K/V.
+            output = llm.generate(["Hello"], SamplingParams(max_tokens=4, ignore_eos=True))
             assert len(output) == 1
-            assert len(output[0].outputs[0].token_ids) > 0
+            assert len(output[0].outputs[0].token_ids) == 4
     finally:
         shutil.rmtree(dummy_dir, ignore_errors=True)
 

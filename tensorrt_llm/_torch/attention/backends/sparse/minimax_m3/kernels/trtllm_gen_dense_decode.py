@@ -24,7 +24,7 @@ from __future__ import annotations
 import copy
 import functools
 import math
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import torch
 
@@ -136,18 +136,32 @@ def _dense_attention(
     return attn, TrtllmGenFmha(attn)
 
 
-@functools.lru_cache(maxsize=None)
+_FP8_SCALES: Dict[Tuple[float, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def _fp8_scales(sm_scale: float, device_index: int) -> Tuple[torch.Tensor, torch.Tensor]:
     """Device BMM1 [softmax scale, softmax scale * log2(e)] and BMM2 [1] scales of an FP8 call.
 
-    M3 stores unscaled E4M3, so only the softmax scale is folded in. Filled on
-    the device rather than copied from the host so that a first call under CUDA
-    graph capture records the fill.
+    M3 stores unscaled E4M3, so only the softmax scale is folded in. The
+    tensors are shared by every later call and graph with this key, so they are
+    created and filled only on an eager call: made under CUDA graph capture,
+    they would sit in that graph's pool and hold their values only once it
+    replays.
     """
-    device = torch.device("cuda", device_index)
-    bmm1 = torch.full((2,), sm_scale, dtype=torch.float32, device=device)
-    bmm1[1:].mul_(math.log2(math.e))
-    return bmm1, torch.ones(1, dtype=torch.float32, device=device)
+    key = (sm_scale, device_index)
+    scales = _FP8_SCALES.get(key)
+    if scales is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "The MiniMax-M3 dense decode FP8 scales must be created before CUDA graph "
+                "capture: run the call eagerly first."
+            )
+        device = torch.device("cuda", device_index)
+        bmm1 = torch.full((2,), sm_scale, dtype=torch.float32, device=device)
+        bmm1[1:].mul_(math.log2(math.e))
+        scales = (bmm1, torch.ones(1, dtype=torch.float32, device=device))
+        _FP8_SCALES[key] = scales
+    return scales
 
 
 def subpage_block_table(

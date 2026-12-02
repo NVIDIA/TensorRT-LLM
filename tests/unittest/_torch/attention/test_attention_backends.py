@@ -551,7 +551,8 @@ def test_trtllm_native_page_sizes_outside_cubin_table(
 ) -> None:
     monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
-    run_case(NVRTC_PAGE_CASES[name])
+    results = run_case(NVRTC_PAGE_CASES[name])
+    assert "TRTLLM" in results, "TRTLLM was skipped by unsupported_reason"
 
 
 def _mla_context_v_stride_case() -> BackendCase:
