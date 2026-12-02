@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """V4.1 retained draft pages and bounded context seed lifecycle."""
 
-from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,6 +12,7 @@ import torch
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.speculative.dspark_v41 import DSparkCopySite, DSv41DSparkWorker
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, ReusePolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -141,65 +141,47 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     }
     tables = {id(caches[42]): (0, (7, 8)), id(caches[43]): (1, (9, 10))}
     storage = torch.full((6, 8), BAD_PAGE_INDEX, dtype=torch.int32)
-    worker = SimpleNamespace(
-        _draft_kv_manager=SimpleNamespace(
-            kv_cache_map=caches,
-            tokens_per_block=128,
-            enable_block_reuse=True,
-            draft_page_table_prepared=lambda _: False,
-            overwrite_draft_page_table=Mock(side_effect=lambda _: nullcontext()),
-        ),
-        _draft_reuse_policy=ReusePolicy.PRIVATE,
-        _graph_dummy_id_floor=1 << 60,
-        _req_to_slot={42: 0, 43: 1},
-        _managed_residency=dict(caches),
-        _chunking_ids=set(),
-        _private_context_history={},
-        _free_slots=deque(),
-        _scratch_slot=2,
-        _win=128,
-        _position_cap=None,
-        max_draft_len=5,
-        _ctx_len=torch.tensor([140, 268, 0]),
-        _valid_len=torch.tensor([128, 128, 0]),
-        _position_initialized=torch.ones(3, dtype=torch.bool),
-        _kv_windows=None,
-        _confidence_logits=None,
-        _draft_capacities=torch.zeros(3, dtype=torch.long),
-        _draft_kv_buffers=(),
-        _batch_to_slot=torch.full((3,), 2, dtype=torch.long),
-        _draft_table_storage=storage,
-        _draft_slot_block_tables=storage[:3],
-        _draft_block_tables=storage[3:],
-        _draft_managed_block_tables=torch.full((3, 8), BAD_PAGE_INDEX, dtype=torch.int32),
-        _draft_fallback_block_tables=storage[3:],
-        _draft_page_versions={},
-        _draft_prepared_batch=None,
-        _draft_page_indices={},
-        _draft_metadata_host_buffers=[],
-        _draft_updates_device=None,
-        _draft_indices_device=None,
-        _host_slots=torch.empty(3, dtype=torch.long),
-        _host_capacities=torch.empty(3, dtype=torch.long),
-        _table_slots=None,
-        _page_indices=lambda cache, _: tables[id(cache)],
+    worker = DSv41DSparkWorker(SimpleNamespace(max_draft_len=5), Mapping())
+    worker._draft_kv_manager = SimpleNamespace(
+        kv_cache_map=caches,
+        tokens_per_block=128,
+        enable_block_reuse=True,
+        draft_page_table_prepared=lambda _: False,
+        overwrite_draft_page_table=Mock(side_effect=lambda _: nullcontext()),
     )
+    worker._draft_reuse_policy = ReusePolicy.PRIVATE
+    worker._graph_dummy_id_floor = 1 << 60
+    worker._req_to_slot = {42: 0, 43: 1}
+    worker._managed_residency = dict(caches)
+    worker._scratch_slot = 2
+    worker._win = 128
+    worker._ctx_len = torch.tensor([140, 268, 0])
+    worker._valid_len = torch.tensor([128, 128, 0])
+    worker._position_initialized = torch.ones(3, dtype=torch.bool)
+    worker._draft_capacities = torch.zeros(3, dtype=torch.long)
+    worker._batch_to_slot = torch.full((3,), 2, dtype=torch.long)
+    worker._draft_table_storage = storage
+    worker._draft_slot_block_tables = storage[:3]
+    worker._draft_fallback_block_tables = storage[3:]
+    worker._draft_block_tables = worker._draft_fallback_block_tables
+    worker._draft_managed_block_tables = torch.full((3, 8), BAD_PAGE_INDEX, dtype=torch.int32)
+    worker._host_slots = torch.empty(3, dtype=torch.long)
+    worker._host_capacities = torch.empty(3, dtype=torch.long)
+    worker._page_indices = lambda cache, _: tables[id(cache)]
     worker._slot_upload = device_copy.DeviceCopyBuffer(
         worker._batch_to_slot, site=DSparkCopySite.REQUEST_SLOTS
     )
     worker._capacity_upload = device_copy.DeviceCopyBuffer(
         worker._draft_capacities, site=DSparkCopySite.ROW_TOKEN_CAPACITIES
     )
-    worker._assign_slot = DSv41DSparkWorker._assign_slot.__get__(worker)
     monkeypatch.setattr(
         torch.cuda, "Event", lambda: SimpleNamespace(query=lambda: True, record=lambda: None)
     )
     monkeypatch.setattr("tensorrt_llm._torch.speculative.dspark_v41.prefer_pinned", lambda: False)
-    worker._clear_slot = DSv41DSparkWorker._clear_slot.__get__(worker)
-    DSv41DSparkWorker._prepare_page_tables(worker, [42, 43], 0)
+    worker._prepare_page_tables([42, 43], 0)
     assert worker._draft_block_tables[0, :2].tolist() == [7, 8]
     assert worker._draft_block_tables[1, 1:3].tolist() == [9, 10]
-    DSv41DSparkWorker._prepare_page_tables(worker, [43, 42], 0)
+    worker._prepare_page_tables([43, 42], 0)
     assert worker._draft_block_tables[0, 1:3].tolist() == [9, 10]
     assert worker._draft_block_tables[1, :2].tolist() == [7, 8]
     assert worker._batch_to_slot.tolist() == [1, 0, 2]
@@ -207,7 +189,7 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     worker._draft_kv_manager.overwrite_draft_page_table.assert_called_with(3)
 
     with pytest.raises(ValueError, match="exceeds the allocated page-table rows"):
-        DSv41DSparkWorker._prepare_page_tables(worker, [42, 0, 0, 0], 0)
+        worker._prepare_page_tables([42, 0, 0, 0], 0)
     assert worker._batch_to_slot.tolist() == [1, 0, 2]
     assert worker._req_to_slot == {42: 0, 43: 1}
 
@@ -228,17 +210,17 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         pytest.raises(torch.OutOfMemoryError, match="draft page upload"),
     ):
         patch.setattr(device_copy, "copy", fail_page_upload)
-        DSv41DSparkWorker._prepare_page_tables(worker, [43, 42], 0)
+        worker._prepare_page_tables([43, 42], 0)
     assert worker._draft_block_tables[1, :2].tolist() == [7, 8]
     assert worker._managed_residency[42] is previous_cache
 
     caches[42].history_length = 144
-    DSv41DSparkWorker._prepare_page_tables(worker, [43, 42], 0)
+    worker._prepare_page_tables([43, 42], 0)
     assert worker._draft_block_tables[1, :2].tolist() == [7, 11]
     assert worker._managed_residency[42] is caches[42]
     assert worker._ctx_len[worker._req_to_slot[42]] == 144
 
-    DSv41DSparkWorker._prepare_page_tables(worker, [43], 0, paused_in_place_ids=frozenset({42}))
+    worker._prepare_page_tables([43], 0, paused_in_place_ids=frozenset({42}))
     assert worker._req_to_slot[42] == 0
     assert worker._batch_to_slot.tolist() == [1, 2, 2]
     assert worker._draft_capacities.tolist() == [384, 0, 0]
@@ -248,10 +230,10 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     caches[43].history_length = 383
     caches[43].num_blocks = 2
     tables[id(caches[43])] = (0, (9, 10))
-    DSv41DSparkWorker._prepare_page_tables(worker, [43], 0)
+    worker._prepare_page_tables([43], 0)
     caches[43].history_length = 384
     tables[id(caches[43])] = (1, (10,))
-    DSv41DSparkWorker._prepare_page_tables(worker, [43], 0)
+    worker._prepare_page_tables([43], 0)
     assert worker._draft_block_tables[0, :3].tolist() == [BAD_PAGE_INDEX, 10, BAD_PAGE_INDEX]
 
     # Once the target publishes a native table, generation reads its addressable extent.
@@ -260,7 +242,7 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     native[0, 1:3] = torch.tensor([21, 22])
     worker._draft_managed_block_tables.copy_(native)
     worker._draft_kv_manager.page_table_conversion_state = lambda: native
-    DSv41DSparkWorker._prepare_page_tables(worker, [43], 0)
+    worker._prepare_page_tables([43], 0)
     torch.testing.assert_close(worker._draft_block_tables, native)
     assert worker._draft_capacities.tolist() == [8 * 256, 0, 0]
     # A discarded metadata copy must be retried even if the target's batch is unchanged.
@@ -268,21 +250,20 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         patch.setattr(device_copy, "CHECK_MODE", False)
         worker._slot_upload.invalidate()
         worker._batch_to_slot.fill_(2)
-        DSv41DSparkWorker._prepare_page_tables(worker, [43], 0)
+        worker._prepare_page_tables([43], 0)
         assert worker._batch_to_slot.tolist() == [1, 2, 2]
     # A different request still needs its own slot even if it aliases the
     # same cache and the target's physical page conversion can be reused.
     caches[44] = caches[43]
-    DSv41DSparkWorker._prepare_page_tables(worker, [44], 0)
+    worker._prepare_page_tables([44], 0)
     assert 43 not in worker._req_to_slot
     assert 44 in worker._req_to_slot
 
     # A suspended request can resume with host history behind accepted tokens.
-    DSv41DSparkWorker._prepare_page_tables(worker, [43, 44], 0)
+    worker._prepare_page_tables([43, 44], 0)
     accepted = torch.tensor([[11, 12, 13]], dtype=torch.int32)
     position = caches[43].history_length + 3
-    _, _, start, _, _, frames, valid = DSv41DSparkWorker._advance_ragged_generation_state(
-        worker,
+    _, _, start, _, _, frames, valid = worker._advance_ragged_generation_state(
         worker._batch_to_slot[:1],
         accepted,
         torch.tensor([3]),
@@ -293,14 +274,14 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     assert start.tolist() == [position + 3]
     assert frames[valid].tolist() == [position + 1, position + 2]
 
-    DSv41DSparkWorker._prepare_page_tables(worker, [42], 1, context_chunking_ids=frozenset({42}))
+    worker._prepare_page_tables([42], 1, context_chunking_ids=frozenset({42}))
     slot = worker._req_to_slot[42]
     worker._valid_len[slot].fill_(48)
-    DSv41DSparkWorker._prepare_page_tables(worker, [44], 1)
-    DSv41DSparkWorker._prepare_page_tables(worker, [42], 1)
+    worker._prepare_page_tables([44], 1)
+    worker._prepare_page_tables([42], 1)
     assert worker._req_to_slot[42] == slot
     assert worker._valid_len[slot] == 48
-    DSv41DSparkWorker._prepare_page_tables(worker, [44], 1)
+    worker._prepare_page_tables([44], 1)
     assert 42 not in worker._req_to_slot
 
     draft = SimpleNamespace(write_context_pages=Mock())
@@ -321,14 +302,14 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         )
 
     caches[42].history_length = 0
-    DSv41DSparkWorker._prepare_page_tables(worker, [42], 1, context_chunking_ids=frozenset({42}))
+    worker._prepare_page_tables([42], 1, context_chunking_ids=frozenset({42}))
     seed_chunk(0, 160, 100)
     caches[42].history_length = 160
     caches[42].is_active = False
-    DSv41DSparkWorker._prepare_page_tables(worker, [44], 1)
+    worker._prepare_page_tables([44], 1)
     assert 42 not in worker._req_to_slot
     caches[42].is_active = True
-    DSv41DSparkWorker._prepare_page_tables(worker, [42], 1)
+    worker._prepare_page_tables([42], 1)
     seed_chunk(160, 200, 40)
     slot = worker._req_to_slot[42]
     assert worker._ctx_len[slot] == 200
