@@ -42,11 +42,16 @@ from cbts.coverage.selection.native_boxes import (
     TemplateSite,
     ToolFile,
 )
+from cbts.coverage.selection.native_bridge import PythonBridge, _hole_matches
 from cbts.coverage.selection.native_build import BuildRecords, record_name
 from cbts.coverage.selection.native_change_analysis import (
+    NANOBIND,
     NANOBIND_SUBMODULE_DIRS,
     SEED_MACRO,
     SEED_MEMBER,
+    TORCH_CLASS,
+    TORCH_OP,
+    BindingEntry,
     NativeChangeFacts,
     Seed,
     check_nanobind_submodules,
@@ -74,7 +79,7 @@ from cbts.coverage.selection.python_change_analysis import (
     local_call_graph,
     qualname_source,
 )
-from cbts.coverage.selection.python_receivers import Module
+from cbts.coverage.selection.python_receivers import HOLE, Module, ReceiverIndex
 
 pytestmark = pytest.mark.cpu_only
 
@@ -465,3 +470,73 @@ def test_step3_private_translation_unit_unknown_macro_boxes_instead_of_declining
 def test_step3_linker_script_exported_patterns() -> None:
     script = "{ global:trtllm_*; local:*; };"
     assert exported_patterns(script) == ["trtllm_*"]
+
+
+def test_step4_hole_pattern_matching_and_python_bridge(tmp_path: Path) -> None:
+    assert _hole_matches(f"moe_{HOLE}_op", "moe_custom_op")
+    assert not _hole_matches(f"moe_{HOLE}_op", "kda_decode")
+
+    py_files = {
+        "tensorrt_llm/_torch/modules/kda.py": (
+            "import torch\ndef run_kda(x):\n    return torch.ops.trtllm.kda_decode(x)\n"
+        ),
+        "tensorrt_llm/_torch/compilation/utils.py": (
+            "import torch\n"
+            "def get_opt(name):\n"
+            "    return getattr(torch.ops.trtllm, name)\n"
+            "def build_table():\n"
+            "    opts = {'other_op': 1}\n"
+            "    for k, v in opts.items():\n"
+            "        get_opt(k)\n"
+            "    return {torch.ops.trtllm.kda_decode.default: 'meta'}\n"
+        ),
+        "tensorrt_llm/_torch/modules/runner.py": (
+            "import torch\n"
+            "class Other:\n"
+            "    def run_moe(self):\n"
+            "        return 0\n"
+            "def call_other():\n"
+            "    o = Other()\n"
+            "    return o.run_moe()\n"
+            "def call_target():\n"
+            "    r = torch.classes.trtllm.MoERunner()\n"
+            "    return r.run_moe()\n"
+        ),
+        "tests/unittest/_torch/test_kda.py": (
+            "import torch\ndef test_kda():\n    torch.ops.trtllm.kda_decode(1)\n"
+        ),
+    }
+    for rel, content in py_files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    r_idx = ReceiverIndex(py_files.get)
+    mod = r_idx.module("tensorrt_llm/_torch/modules/runner.py")
+    assert mod is not None
+
+    bridge = PythonBridge(tmp_path, read_source=py_files.get)
+    entry = BindingEntry(TORCH_OP, "trtllm", "", "kda_decode")
+    res = bridge.resolve({entry})
+    assert not res.limitation
+    assert [(r.path, r.kind) for r in res.consumers] == [
+        ("tensorrt_llm/_torch/compilation/utils.py", "registration"),
+        ("tensorrt_llm/_torch/modules/kda.py", "call"),
+    ]
+    assert res.test_paths == {"tests/unittest/_torch/test_kda.py"}
+
+    cls_entry = BindingEntry(TORCH_CLASS, "trtllm", "MoERunner", "run_moe")
+    res_cls = bridge.resolve({cls_entry})
+    assert not res_cls.limitation
+    assert [(r.path, r.line) for r in res_cls.consumers] == [
+        ("tensorrt_llm/_torch/modules/runner.py", 10)
+    ]
+    assert len(res_cls.excluded) == 1
+
+    nb_cls = BindingEntry(NANOBIND, "bindings", "BasePeftCacheManager", "")
+    nb_en = BindingEntry(NANOBIND, "bindings", "BasePeftCacheManager", "enabled")
+    res_nb = bridge.resolve({nb_cls, nb_en})
+    assert not res_nb.limitation
+    assert [b.key() for b in res_nb.fallbacks.ordered()] == [
+        "bound_class:bindings.BasePeftCacheManager"
+    ]
