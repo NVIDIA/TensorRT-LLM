@@ -537,6 +537,33 @@ aggregate it explicitly. Used/free block counts can be summed across ranks;
 the maximum utilization identifies the fullest rank. Do not sum utilization or
 cache-hit ratios, or multiply rank-0-owned metrics by the number of ranks.
 
+Speculative decoding counters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``trtllm_spec_decode_num_drafts_total`` counts request verification rounds that
+contain draft tokens. Together with ``trtllm_spec_decode_num_accepted_tokens_total``,
+it gives a round-weighted acceptance length, including the final target-model
+token. Use identical selectors for both counters and evaluate the ratio only
+when the verification-round rate is positive:
+
+.. code-block:: text
+
+   (
+     1 + sum(rate(trtllm_spec_decode_num_accepted_tokens_total[5m]))
+       / sum(rate(trtllm_spec_decode_num_drafts_total[5m]))
+   )
+   and (sum(rate(trtllm_spec_decode_num_drafts_total[5m])) > 0)
+
+The draft-token, accepted-token, and verification-round counter series appear
+on the first non-null rank-0 ``specDecodingStats`` report. An empty or zero-count
+report initializes all three at zero, so an interval containing only rejected
+drafts has a zero accepted-token numerator and acceptance length 1. Deployments
+that never report speculative statistics do not expose these counter series.
+
+With attention DP, the Prometheus collector updates these three counters from
+rank 0's speculative statistics. The totals and the acceptance-length ratio
+therefore describe rank 0's requests.
+
 .. _runtime-profiling-endpoints:
 
 Runtime Profiling Endpoints

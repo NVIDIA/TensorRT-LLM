@@ -2423,9 +2423,9 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
         status="prototype")
     helper_slot_mode: Literal["per_layer_resident", "shared_banks"] = Field(
-        default="per_layer_resident",
+        default="shared_banks",
         description=
-        "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank.",
         status="prototype")
     planner: Literal["halo_q", "halo_r"] = Field(
         default="halo_q",
@@ -5345,7 +5345,7 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees and records nothing else; 'full' also "
+        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
         "records startup, reports when it completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
@@ -8635,6 +8635,7 @@ class PrefillCudaGraphBackend(StrEnum):
 
 _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
                                        ] + [i for i in range(256, 3073, 256)]
+_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
 class TorchCompileConfig(StrictBaseModel):
@@ -9663,8 +9664,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 f"{feature} is not supported together with a KV connector.")
         if self.sleep_config is not None:
             raise ValueError(
-                f"{feature} requires KVCacheManagerV2, which does not support "
-                "sleep_config.")
+                f"{feature} with sleep_config is not supported; "
+                "pool restoration for this configuration has not been qualified."
+            )
         sparse = self.sparse_attention_config
         if sparse is not None and sparse.algorithm not in ("dsa",
                                                            "deepseek_v4"):
@@ -10605,34 +10607,43 @@ class TorchLlmArgs(BaseLlmArgs):
     def validate_per_layer_dynamic_eplb_cuda_graph(self) -> 'TorchLlmArgs':
         """Restrict CUDA graphs with per-layer dynamic EPLB.
 
-        Only a planner whose layer calls hand the device a constant READY
-        value and route target (HALO-R) can be captured, and only in breakable
-        prefill graphs, whose eager breaks leave the MoE layers in captured
-        segments.
+        Decode CUDA graphs are off. Prefill graphs must be breakable, whose
+        eager breaks leave the MoE layers in captured segments. A planner whose
+        layers join them through the parent MoE graph (HALO-Q) needs its fixed
+        capture bucket under attention DP. HALO-R's layer calls hand the device
+        a constant READY value and route target, so it needs neither.
         """
         load_balancer = self.moe_config.load_balancer
-        if getattr(load_balancer, "mode", None) != "per_layer_dynamic":
+        if not isinstance(load_balancer, MoePerLayerDynamicLoadBalancerConfig):
             return self
-        if self.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED:
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.PIECEWISE:
+            raise ValueError(
+                "per-layer dynamic EPLB does not support piecewise prefill CUDA graphs"
+            )
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
             from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
                 PER_LAYER_DYNAMIC_PLANNERS
-            planner = PER_LAYER_DYNAMIC_PLANNERS[getattr(
-                load_balancer, "planner", "halo_q")]
-            capturable = (planner.supports_breakable_prefill_cuda_graphs
-                          and self.prefill_cuda_graph_backend
-                          == PrefillCudaGraphBackend.BREAKABLE)
-            if not capturable:
+            planner = PER_LAYER_DYNAMIC_PLANNERS[load_balancer.planner]
+            if not planner.supports_breakable_prefill_cuda_graphs:
                 capturable_planners = " or ".join(
                     f"planner='{name}'"
                     for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
                     if spec.supports_breakable_prefill_cuda_graphs)
                 raise ValueError(
-                    "per-layer dynamic EPLB does not support prefill CUDA "
-                    f"graphs except with {capturable_planners} and "
-                    "prefill_cuda_graph_backend='breakable'")
+                    "per-layer dynamic EPLB does not support breakable prefill "
+                    f"CUDA graphs except with {capturable_planners}")
+            bucket = _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+            if planner.uses_parent_moe_graph and (
+                    self.prefill_capture_num_tokens != [bucket]
+                    or not self.enable_attention_dp):
+                raise ValueError(
+                    "per-layer dynamic EPLB with breakable prefill requires "
+                    f"prefill_capture_num_tokens=[{bucket}] and enable_attention_dp=True"
+                )
         if self.cuda_graph_config is not None:
-            logger.warning("per-layer dynamic EPLB does not support decode "
-                           "CUDA graphs; setting cuda_graph_config to None.")
+            logger.warning(
+                "per-layer dynamic EPLB does not support decode CUDA "
+                "graphs; setting cuda_graph_config to None.")
             self.cuda_graph_config = None
         return self
 

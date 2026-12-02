@@ -37,19 +37,26 @@ class PerLayerDynamicPlanner:
             that the planner cannot plan, or ``None`` when every geometry the
             shared checks accept is supported. Called with keywords
             ``num_slots``, ``num_experts`` and ``ep_size``.
+        uses_parent_moe_graph: Whether its layers join a breakable prefill graph
+            through the parent MoE graph, which captures each layer's whole MoE
+            call at the fixed capture bucket under attention DP. A planner
+            without it hands the device a constant READY value and route target,
+            and the runner captures its layer calls in its own segments.
     """
 
     build_group: Callable[..., RebalanceSlotSchedulerGroup]
     needs_helper_multicast: bool
     supports_breakable_prefill_cuda_graphs: bool
     validate_config: Optional[Callable[..., None]] = None
+    uses_parent_moe_graph: bool = False
 
 
 PER_LAYER_DYNAMIC_PLANNERS: dict[str, PerLayerDynamicPlanner] = {
     "halo_q": PerLayerDynamicPlanner(
         build_group=build_rebalance_slot_scheduler_group,
         needs_helper_multicast=True,
-        supports_breakable_prefill_cuda_graphs=False,
+        supports_breakable_prefill_cuda_graphs=True,
+        uses_parent_moe_graph=True,
     ),
     "halo_r": PerLayerDynamicPlanner(
         build_group=build_halo_r_slot_scheduler_group,

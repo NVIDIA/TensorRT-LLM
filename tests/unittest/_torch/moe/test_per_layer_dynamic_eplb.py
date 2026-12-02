@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -23,6 +24,7 @@ from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
     PER_LAYER_DYNAMIC_PLANNERS,
 )
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 
 pytestmark = pytest.mark.cpu_only
 
@@ -251,6 +253,41 @@ def test_load_balancer_overlap_is_consumed_once_and_always_cleared():
     assert MoE._load_balancer_uses_replica_plan(moe)
 
 
+def test_load_balancer_overlap_opens_the_parent_moe_graph():
+    events = []
+
+    class _Layer:
+        produces_replica_plan = True
+
+        @contextmanager
+        def use_parent_moe_graph(self):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+    moe = SimpleNamespace(layer_load_balancer=_Layer(), _load_balancer_overlap_fn=None)
+
+    with MoE.load_balancer_overlap(moe, lambda: None):
+        events.append("eager")
+    with enable_parent_moe_graph(), MoE.load_balancer_overlap(moe, lambda: None):
+        events.append("graph")
+    assert events == ["eager", "enter", "graph", "exit"]
+
+
+def test_route_rejects_a_parent_graph_forward_outside_the_overlap_scope():
+    manager = _manager()
+    layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
+    group = _Group()
+    layer.bind_runtime(arena=_Arena(), scheduler_group=group)
+
+    with enable_parent_moe_graph(), pytest.raises(ValueError, match="load_balancer_overlap"):
+        layer.route(torch.tensor([[0, 1]], dtype=torch.int32), True)
+    assert group.events == []
+    assert layer.replica_plan is None
+
+
 def test_layer_disables_standard_host_migration_and_checks_geometry():
     manager = _manager()
     layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
@@ -463,7 +500,7 @@ def test_layer_allocates_arena_from_model_owned_resources(monkeypatch):
 
 @pytest.mark.parametrize(
     ("helper_slot_mode", "per_layer_sets"),
-    [(None, True), ("per_layer_resident", True), ("shared_banks", False)],
+    [(None, False), ("per_layer_resident", True), ("shared_banks", False)],
 )
 def test_helper_slot_mode_selects_helper_residency(helper_slot_mode, per_layer_sets):
     config = _Config()

@@ -390,7 +390,7 @@ changes:
 | Communication strategies | `test_moe_comm.py` |
 | Routing | `test_moe_routing.py` |
 | Load balancer | `test_moe_load_balancer.py` |
-| CuteDSL MoE ops, including the MXFP8 fused FC12 op (Rubin, and the Blackwell port) against an fp32 reference | `kernels/parallel/test_cute_dsl_moe.py` |
+| CuteDSL MoE ops, including the MXFP8 fused FC12 op (Rubin full-GPU and locality-domain, and the Blackwell port) against an fp32 reference | `kernels/parallel/test_cute_dsl_moe.py` |
 | The MXFP8 fused FC12 workspace reset: in-launch input quantization against `mxfp8_quantize`, output zeroing, CUDA-graph replay ordering | `kernels/parallel/test_mxfp8_input_quant.py` |
 | Multi-GPU EP and all-to-all | `multi_gpu/` |
 
@@ -678,7 +678,9 @@ finalize (scatter-add) into one persistent kernel, driven through
   fused input-quantization scratch are allocated per call (uninitialized; the
   same launch clears the counters): the caching allocator is stream-ordered,
   so calls in flight on different streams, such as overlapped chunks, never
-  share them.
+  share them. The two locality-domain shards of one call each get their own
+  counters, but both read the one input-quantization scratch the parent reset
+  writes before the fork.
 - Tactic = `(mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
   stream_weights)` with
   `mma_tiler_m == routing tile_size in {128, 256}`, `mma_n in {128, 256}`,
@@ -694,6 +696,37 @@ finalize (scatter-add) into one persistent kernel, driven through
   power-of-two buckets anchored to `moe_tune_max_num_tokens` (so a small
   warmup still profiles the larger buckets, up to that cap), and the comb
   checker pins the inner `mma_tiler_m` to it.
+- **Locality domains** (`enable_locality_domains`, `plan_moe` op
+  `mxfp8_moe`, opt-in with `TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE=1`):
+  `trtllm::cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin`
+  runs the fused kernel on two compute partitions, each holding half of every
+  expert's inner channels (FC1 weights/scales sliced along N as whole gate/up
+  pairs and 128-row scale atoms, FC2 weights/scales along K; together one copy
+  of the weights). One parent reset launch on the caller's stream clears both
+  partitions' synchronization workspaces, the shared output (`zero_output`,
+  dense case) and quantizes raw BF16/FP16 input once before the fork, so the
+  split pays the same single reset as the full-GPU op and the shards launch
+  GEMM-only. Both shards scatter-add into the shared output, so the split is
+  not bitwise equal to the full-GPU kernel. Unlike the NVFP4 and BF16 paths,
+  `mxfp8_moe` is not in the default `allowed_ops`: with the opt-in set the
+  split is a static planner decision and every shape of the layer runs it.
+  The planner declines it under the balanced split
+  (`TLLM_LOCALITY_DOMAIN_STREAM_CREATE_METHOD=balanced`), and the leaf vetoes
+  it when a partition cannot hold whole 2-CTA clusters, because the fused
+  kernel needs its whole persistent grid resident. `transform_weights`
+  shards the weights and releases the full parameters and block scales
+  (`_locality_domain_full_scale_params`), so the shards are the only copy. A
+  refit (RLHF) re-creates the full parameters from the shards in
+  `pre_reload_weights`, so a partial refit keeps the untouched experts and
+  projections, and the next `transform_weights` refreshes the shard tensors
+  in place, so captured CUDA graphs stay valid. Between `begin_weight_update`
+  and the finalize, the layer therefore holds the re-created full weights next
+  to the shards, about one extra copy of its expert weights; that copy is what
+  lets a partial refit keep the untouched experts. The split helps decode and
+  hurts prefill: TEP8 gains from 16-32 tokens and DEP from 2-4 tokens/rank,
+  it is 7-15% slower at TEP8 4-8 tokens and 10% slower at DEP4 1 token/rank,
+  and about 20% slower at prefill-sized rows (16K rows/rank). Enable it on
+  decode (generation) engines.
 - **DSL build requirement.** The kernel needs a newer CuTe DSL build (the
   `nvidia-cutlass-dsl` version pinned in `requirements.txt`, 4.8.0) than the
   bare `rubin_helpers` probe guarantees. `cute_dsl_utils.py` exposes
@@ -1442,10 +1475,18 @@ set wrong has a test that catches it:
   `SchedulerSpinBound` takes from the MoE communication timeout guard: the
   warmup timeout during warmup and AutoTuner profiling, the native bound
   otherwise.
-- `helper_slot_mode=per_layer_resident` gives each layer its own helper-slot
-  set, and the copy keeps a per-layer table of the expert each helper slot
-  holds so that it skips experts a whole team already holds. Any other writer
-  of those helper rows would invalidate the table.
+- `helper_slot_mode=shared_banks`, the default, has all layers alternate
+  between two shared helper banks and copies every helper expert in every
+  forward pass. `helper_slot_mode=per_layer_resident` gives each layer its own
+  helper-slot set, and the copy keeps a per-layer table of the expert each
+  helper slot holds so that it skips experts a whole team already holds. Any
+  other writer of those helper rows would invalidate the table. Beyond EP8,
+  HALO-Q's `per_layer_resident` needs a rank hierarchy that ends in rank pairs
+  (EP16); other sizes are rejected when the slot pool is built, because their
+  pair and team multicast objects exceed the binding budget
+  (`geometry.per_layer_helper_sets_supported`). So does a model with more MoE
+  layers than `geometry.per_layer_helper_set_limit` (63 at EP8, 119 at EP16).
+  HALO-R's helper sets bind no multicast object, so neither limit applies to it.
 - `planner: halo_r` swaps HALO-Q and the TMA copy for HALO-R
   (`per_layer_dynamic_eplb/halo_r_planner.py`). Its scheduler and unicast
   relay copy run as one kernel on the `auxiliary_sms` CTAs
@@ -1464,18 +1505,22 @@ set wrong has a test that catches it:
   `SharedSlotArenaProvider`): the relay writes peers' helper rows through
   `peer_helper_bases`, and the provider returns the layer's base
   `LiveWeightArena`, whose helper planes have `mc_view=None` and no HALO
-  levels. Only the record pages keep their multicast objects: they hold the
-  READY cells and the small fp32 scale planes, whose views keep their
-  `mc_view`. Contract tests in
+  levels; the pool creates no pair or team objects for it and maps no peer's
+  helper chunk into the layer views. Only the record pages keep their
+  multicast objects: they hold the READY cells and the small fp32 scale
+  planes, whose views keep their `mc_view`. Contract tests in
   `test_halo_r_contracts.py` pin the attributes HALO-R sets for HALO-Q's
   methods and the methods it overrides. Each CTA checks every status word and
   then raises the route counter; a failure traps before that, so MegaMoE never
   reads routes of a failed launch. With `per_layer_resident`, a per-layer
   residency table (updated by the last CTA before READY, reset on a weight
   rebind) lets the relay skip receivers that hold their expert and keeps a
-  resident expert in its slot. For breakable prefill graphs, which
-  `validate_per_layer_dynamic_eplb_cuda_graph` admits only for HALO-R, the
-  READY value and the route target a layer call hands the device are constant
+  resident expert in its slot. Breakable prefill graphs capture HALO-R's layer
+  calls in the runner's own segments, not in HALO-Q's parent MoE graph: its
+  registry entry clears `uses_parent_moe_graph`, so its manager offers no
+  `validate_breakable_prefill_graph` and the runner keeps its own capture
+  stream. There the READY value and the route target a layer call hands the
+  device are constant
   (its spin bound is too, except for the first-launch bound described under
   [Communication timeouts](#communication-timeouts)): READY is 1, drained and
   reset by the next launch before its count exchange; the route wait waits for
@@ -1506,9 +1551,13 @@ set wrong has a test that catches it:
   `add_layer` returns a `PerLayerDynamicMoeLayerLoadBalancer` with
   `produces_replica_plan = True`. In every chunk `_load_balancer_route` plans,
   the backend reads `MoERunContext.replica_plan`, and the post-`run_moe` hook
-  releases the plan. Such a layer routes separately: `FusedCommMoEScheduler`
-  skips the backend's fused route + quantize launch, whose routes the plan has
-  not remapped. The planner consumes logical routes, so the expert
+  releases the plan. `FusedCommMoEScheduler` gives such a layer the backend's
+  fused route + quantize launch only when the backend declares
+  `replica_plan_fuses_route_quant`, as MegaMoE CuteDSL does: the launch returns
+  the expert IDs for the planner, and `run_moe` stages the planner's slots over
+  the IDs the launch wrote and keeps its weights, activation and scales. Any
+  other backend routes and quantizes such a layer separately, leaving the
+  plan's SMs to the copy kernel. The planner consumes logical routes, so the expert
   statistics and the layer-wise calibrator record (or replay) them before the
   route; standard EPLB records the slots after it. When the forward raises,
   `MoeLoadBalancerIterContext` calls `abort_iter`, which releases the pending
@@ -1516,7 +1565,12 @@ set wrong has a test that catches it:
   HALO-Q spin bound changes, as described above. Model code passes independent
   main-stream work such as shared experts through
   `MoE.load_balancer_overlap(fn)`; the route runs it once, after submitting the
-  copy stream.
+  copy stream. Kimi K3 routes from the block input, so its overlap also runs
+  latent_down, into the routed input it preallocated: a layer that routes in a
+  launch of its own reads that input only after the route.
+- HALO-Q plans a layer of up to 1024 experts
+  (`MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS`) and replicates at most 384 of them per
+  plan (`MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS`, at least `min(EP * S, experts)`).
 - The quant method owns the seven live kernel planes. Its `create_weights`
   allocates them from its plane spec through the layer handle's
   `allocate_arena` and binds them; its `cache_derived_state` checks them and
@@ -1529,14 +1583,19 @@ set wrong has a test that catches it:
   `ep_process_group` and `max_tokens_per_rank_capacity`.
 - DeepSeek-V4 selects the fused shared FC12 kernel when the routed backend
   declares per-layer dynamic support, the final projection quantization and
-  hardware (SM100 family) support that kernel, and the model runs without decode
-  CUDA graphs (`cuda_graph_config: null`). Per-layer dynamic EPLB is not a
-  condition, but it requires `cuda_graph_config: null`, so an EPLB-off baseline
-  runs the same shared kernel only with it. With `planner: halo_r` and
-  `prefill_cuda_graph_backend: breakable`, breakable prefill graphs capture the
-  kernel with the rest of the MoE layer. Other runs keep the model's existing shared-MLP
-  backend. With per-layer dynamic EPLB, the active configuration supplies the
-  fused kernel an SM budget that leaves the copy kernel its auxiliary SMs.
+  hardware (SM100 family) support that kernel, and `cuda_graph_config` is
+  `null`. With per-layer dynamic EPLB, FC12 leaves the copy kernel its auxiliary
+  SMs. With `planner: halo_r` and `prefill_cuda_graph_backend: breakable`,
+  breakable prefill graphs capture the kernel with the rest of the MoE layer.
+- With HALO-Q, DeepSeek-V4 NVFP4 on SM100/103 supports breakable prefill with an 8192-token
+  bucket and attention DP, in either helper slot mode. The parent segment
+  captures the COPY producer, the route wait, and the MAIN consumers. Replay
+  writes the current READY generation on MAIN, and the lease is released
+  after submission. `PerLayerDynamicMoeLoadBalancer.validate_breakable_prefill_graph`
+  rejects a deployment whose engine drops or clamps that bucket, whose MoE
+  chunking splits it, or whose shared expert is fused into the MoE kernel
+  (`moe_config.megamoe_fuse_shared_expert`), since the fused path routes
+  outside the layer's `load_balancer_overlap` scope.
 
 ## Canonical Examples
 

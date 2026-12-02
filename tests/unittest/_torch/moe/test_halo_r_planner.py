@@ -333,8 +333,10 @@ def test_one_capability_map_covers_every_planner() -> None:
         "halo_q": planner.build_rebalance_slot_scheduler_group,
         "halo_r": halo_r_planner.build_halo_r_slot_scheduler_group,
     }
-    # HALO-Q's copy stores through multicast; only HALO-R can be captured, and
-    # only HALO-R restricts the config's geometry beyond the shared checks.
+    # HALO-Q's copy stores through multicast; both planners can be captured,
+    # HALO-Q's layers through the parent MoE graph and HALO-R's layer calls in
+    # the runner's own segments; only HALO-R restricts the config's geometry
+    # beyond the shared checks.
     multicast = {
         name: spec.needs_helper_multicast for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
     }
@@ -344,7 +346,11 @@ def test_one_capability_map_covers_every_planner() -> None:
         for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
         if spec.supports_breakable_prefill_cuda_graphs
     ]
-    assert capturable == ["halo_r"]
+    assert capturable == ["halo_q", "halo_r"]
+    parent_graph = {
+        name: spec.uses_parent_moe_graph for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+    }
+    assert parent_graph == {"halo_q": True, "halo_r": False}
     config_checks = {
         name: spec.validate_config for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
     }
@@ -376,6 +382,8 @@ def test_real_halo_r_config_builds_the_halo_r_group_through_the_factory(
         # The unset auxiliary_sms resolves to HALO-R's default; its helper sets get no multicast.
         assert (manager.planner, manager.auxiliary_sms) == ("halo_r", 16)
         assert not manager.planner_spec.needs_helper_multicast
+        # No parent-graph check, so the decoder runner keeps HALO-R out of the parent MoE graph.
+        assert getattr(manager, "validate_breakable_prefill_graph", None) is None
         layer = manager.add_layer(expert_count=16, top_k=2, slot_count_per_rank=6)
         _allocate_arena(layer, monkeypatch, _Arena())
         layer.bind_backend(_Backend())

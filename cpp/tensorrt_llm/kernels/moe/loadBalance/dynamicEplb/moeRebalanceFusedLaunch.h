@@ -69,9 +69,11 @@ inline cudaError_t sizeMoeRebalanceFusedKernel(void const* kernel, int threads, 
 
 //! Fills the launch attributes that run a fused kernel in the remote memory-sync domain, so that fences and completions
 //! of kernels in the default domain do not wait for its NVLink traffic. Returns the attribute count: 2, or 0 when the
-//! device has a single domain.
-inline unsigned setMoeRebalanceRemoteSyncDomain(int device, cudaLaunchAttribute (&attributes)[2])
+//! device has a single domain. The caller may append further attributes after the returned count.
+template <std::size_t N>
+inline unsigned setMoeRebalanceRemoteSyncDomain(int device, cudaLaunchAttribute (&attributes)[N])
 {
+    static_assert(N >= 2, "the remote memory-sync domain takes two launch attributes");
     int domains = 0;
     if (cudaDeviceGetAttribute(&domains, cudaDevAttrMemSyncDomainCount, device) != cudaSuccess || domains < 2)
     {

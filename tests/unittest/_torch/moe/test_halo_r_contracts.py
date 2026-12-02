@@ -1222,10 +1222,14 @@ def _set_pool(trace: _Trace, *, helper_multicast: bool) -> _SharedSlotPool:
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.arena import _SharedSlotPool
 
     pool = _SharedSlotPool.__new__(_SharedSlotPool)
+    pool.world = 8
     pool.rank = 5
     pool.home_count = 4
-    # EP 8: the HALO levels are the whole world and this rank's aligned half.
+    # EP 8: the HALO levels are the whole world and this rank's aligned half,
+    # with no pair level, so no pair objects either.
     pool.groups = (tuple(range(8)), (4, 5, 6, 7))
+    pool.pair_ladder = False
+    pool.pair_objects = None
     pool.large = (SimpleNamespace(name="w13", nbytes=1024), SimpleNamespace(name="w2", nbytes=512))
     pool.home_bytes = {"w13": 8192, "w2": 4096}
     pool.helper_bytes = {"w13": 4096, "w2": 2048}
@@ -1249,7 +1253,9 @@ def test_halo_q_helper_sets_keep_a_multicast_object_per_level(
         lambda vmm, comm, rank, specs: calls.append((rank, specs)),
     )
     pool = _set_pool([], helper_multicast=True)
-    sets = pool._create_sets(count, comm="comm")
+    # Every rank publishes its chunks' fabric handles; this rank imports its peers'.
+    comm = SimpleNamespace(allgather=lambda value: [value] * pool.world)
+    sets = pool._create_sets(count, comm=comm, first_index=0)
     # One collective creation per call: every set at every level, set-major.
     assert len(calls) == 1 and calls[0][0] == 5
     specs = calls[0][1]
@@ -1267,6 +1273,9 @@ def test_halo_q_helper_sets_keep_a_multicast_object_per_level(
                 "w13": spec.mappings[0] - 4 * 1024,
                 "w2": spec.mappings[1] + 4096 - 4 * 512,
             }
+        # Each layer view maps every peer's helper chunk of the set behind its home rows.
+        for chunks in helper_set.peer_chunks.values():
+            assert [chunk is None for chunk in chunks] == [peer == 5 for peer in range(8)]
 
 
 @pytest.mark.parametrize("count", [1, 2], ids=["per-layer", "shared-banks"])
@@ -1281,12 +1290,14 @@ def test_halo_r_helper_sets_get_no_multicast_object(
     monkeypatch.setattr(arena_module, "_create_multicast", create_multicast)
     trace: _Trace = []
     pool = _set_pool(trace, helper_multicast=False)
-    sets = pool._create_sets(count, comm="comm")
-    # Only the chunks: no multicast object and no view reservation for one.
+    sets = pool._create_sets(count, comm="comm", first_index=0)
+    # Only the chunks: no multicast object, no view reservation for one, and no
+    # import of the peers' chunks, which peer_helper_bases maps on demand.
     assert trace == [("create", 4096), ("create", 2048)] * count
     for helper_set in sets:
         assert helper_set.level_bases == () and helper_set.level_specs == ()
         assert set(helper_set.chunks) == set(helper_set.shareables) == {"w13", "w2"}
+        assert helper_set.peer_chunks == {}
 
 
 def _cuda_view(
