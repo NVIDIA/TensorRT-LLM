@@ -66,9 +66,6 @@ class TestModelingV2Hy4FlashFp8Sm103Default(LlmapiAccuracyTestHarness):
     MODEL_NAME = "tencent/Hy4-flash-FP8"
     MODEL_PATH = f"{llm_models_root()}/Hy4-flash-FP8"
 
-    def _llm(self, scope, **options) -> LLM:
-        return LLM(self.MODEL_PATH, **options, modeling_v2="require", env_overrides=scope)
-
     def _evaluate(self, llm) -> float:
         return GSM8K(self.MODEL_NAME).evaluate(
             llm, extra_evaluator_kwargs=GSM8K_EVALUATOR_KWARGS, sampling_params=sampling()
@@ -82,7 +79,13 @@ class TestModelingV2Hy4FlashFp8Sm103Default(LlmapiAccuracyTestHarness):
     def test_gsm8k(self, parallel):
         with (
             scoped_env_overrides(VALIDATE) as rank_env,
-            self._llm(rank_env, **engine(), **parallel) as llm,
+            LLM(
+                self.MODEL_PATH,
+                modeling_v2="require",
+                env_overrides=rank_env,
+                **engine(),
+                **parallel,
+            ) as llm,
         ):
             assert_target_engine(llm)
             self._evaluate(llm)
@@ -95,7 +98,14 @@ class TestModelingV2Hy4FlashFp8Sm103Default(LlmapiAccuracyTestHarness):
     def test_dflash_gsm8k(self):
         with (
             scoped_env_overrides(VALIDATE) as rank_env,
-            self._llm(rank_env, speculative_config=dfly2(), **engine(), **TEP4) as llm,
+            LLM(
+                self.MODEL_PATH,
+                modeling_v2="require",
+                env_overrides=rank_env,
+                speculative_config=dfly2(),
+                **engine(),
+                **TEP4,
+            ) as llm,
         ):
             assert_target_engine(llm)
             self._evaluate(llm)
@@ -104,14 +114,22 @@ class TestModelingV2Hy4FlashFp8Sm103Default(LlmapiAccuracyTestHarness):
         """Core (asserted against its row) and ``variant`` at tep4, within ``relative_band``."""
         with (
             scoped_env_overrides(VALIDATE) as rank_env,
-            self._llm(rank_env, **engine(), **TEP4) as llm,
+            LLM(
+                self.MODEL_PATH, modeling_v2="require", env_overrides=rank_env, **engine(), **TEP4
+            ) as llm,
         ):
             assert_target_engine(llm)
             core = self._evaluate(llm)
         samples = gsm8k_samples()
         with (
             scoped_env_overrides(VALIDATE) as rank_env,
-            self._llm(rank_env, **engine(**variant), **TEP4) as llm,
+            LLM(
+                self.MODEL_PATH,
+                modeling_v2="require",
+                env_overrides=rank_env,
+                **engine(**variant),
+                **TEP4,
+            ) as llm,
         ):
             assert_target_engine(llm)
             if expect is not None:
