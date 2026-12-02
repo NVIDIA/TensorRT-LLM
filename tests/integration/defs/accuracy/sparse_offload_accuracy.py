@@ -149,19 +149,24 @@ def expected_gated_schedule(output_lengths: list[int]) -> list[int]:
 
 
 def wait_for_generation_stats(
-    read_stats: Callable[[float], list[dict]], *, expected_requests: int
+    read_stats: Callable[[], list[dict]], *, expected_requests: int
 ) -> list[dict]:
-    """Collect a whole wave's stats by passing a monotonic deadline to each read."""
+    """Collect a whole wave's stats, polling until every request is counted.
+
+    Final responses can arrive before their iteration stats. Each read keeps its own
+    timeout, since a read drains the worker's buffer; the 10 s budget only bounds how
+    long to keep polling for a late record.
+    """
     deadline = time.monotonic() + 10
     stats = []
     completed = 0
-    while completed < expected_requests and time.monotonic() < deadline:
-        batch = read_stats(deadline)
+    while True:
+        batch = read_stats()
         stats.extend(batch)
         completed += sum(stat.get("numCompletedRequests", 0) for stat in batch)
-        remaining = deadline - time.monotonic()
-        if completed < expected_requests and remaining > 0:
-            time.sleep(min(0.1, remaining))
+        if completed >= expected_requests or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
     assert completed == expected_requests, (
         f"Generation stats cover {completed}/{expected_requests} requests"
     )

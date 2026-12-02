@@ -112,10 +112,7 @@ def pick_distinct_free_ports(count: int) -> List[int]:
             sock.close()
 
 
-def _get_disagg_generation_stats(
-        serve_url: str,
-        *,
-        deadline: float | None = None) -> list[dict[str, Any]]:
+def _get_disagg_generation_stats(serve_url: str) -> list[dict[str, Any]]:
     """Read the generation workers' iteration stats.
 
     The disaggregated server does not proxy ``/metrics``, so the workers are
@@ -128,20 +125,9 @@ def _get_disagg_generation_stats(
     generation workers so the engine's stats buffer does not silently drop the
     earlier part of a long run. When the server metrics collector is enabled,
     ``iter_stats_max_iterations: -1`` must also be set for its snapshot buffer.
-    A monotonic ``deadline`` caps the timeout of each HTTP read.
     """
-
-    def get(url: str, timeout: float) -> requests.Response:
-        if deadline is not None:
-            timeout = min(timeout, deadline - time.monotonic())
-            if timeout <= 0:
-                raise TimeoutError(
-                    "Deadline expired while reading generation stats")
-        response = requests.get(url, timeout=timeout)
-        response.raise_for_status()
-        return response
-
-    info = get(f"{serve_url}/cluster_info", timeout=10)
+    info = requests.get(f"{serve_url}/cluster_info", timeout=10)
+    info.raise_for_status()
     workers = info.json().get("current_workers", {})
     gen_workers = workers.get("generation_servers", [])
     assert gen_workers, f"No generation workers registered: {workers}"
@@ -150,8 +136,9 @@ def _get_disagg_generation_stats(
     for worker in gen_workers:
         # /metrics drains the buffer. Read it before a workload to discard
         # startup statistics, then after the workload to collect its iterations.
-        response = get(f"http://{worker['host']}:{worker['port']}/metrics",
-                       timeout=60)
+        response = requests.get(
+            f"http://{worker['host']}:{worker['port']}/metrics", timeout=60)
+        response.raise_for_status()
         stats.extend(response.json())
     return stats
 
@@ -771,8 +758,9 @@ def _test_sparse_offload_long_context(
     The same prefill worker serves both generation configurations.
     Gated concurrent waves wait for all KV transfers and decode in a fixed
     request order. Paired runs must match their batch schedules and output tokens.
-    With ``require_full_decode_batch``, each wave must match the exact decode
-    schedule implied by its forced output lengths.
+    Gated profiles read each wave's iteration stats until every request is
+    counted. With ``require_full_decode_batch``, each wave must match the exact
+    decode schedule implied by its forced output lengths.
 
     Exact comparisons use eager, deterministic TP attention. CUDA graph replay
     and request remapping remain covered by the native offload component tests.
@@ -1094,11 +1082,15 @@ def _test_sparse_offload_long_context(
                             f"Native offload evidence: {len(group)} requests, {world_size} ranks, "
                             f"minimum batch-counter miss delta={min(e['misses'] for e in current)}"
                         )
-                # Final responses can arrive before their iteration stats.
-                stats = wait_for_generation_stats(
-                    lambda deadline: _get_disagg_generation_stats(
-                        llm.serve_url, deadline=deadline),
-                    expected_requests=len(indices))
+                if use_decode_batch_gate:
+                    # Final responses can arrive before their iteration stats.
+                    # Gated schedules are compared exactly, and a record left
+                    # behind could land in the next wave's trace.
+                    stats = wait_for_generation_stats(
+                        lambda: _get_disagg_generation_stats(llm.serve_url),
+                        expected_requests=len(indices))
+                else:
+                    stats = _get_disagg_generation_stats(llm.serve_url)
                 if concurrent:
                     trace = assert_concurrent_decode(
                         stats,

@@ -151,7 +151,7 @@ def test_generation_stats_include_late_final_decode_step(
     batches = iter([steps[:-1], [], steps[-1:]])
     monkeypatch.setattr(_HELPERS["time"], "sleep", lambda _: None)
 
-    stats = wait_for_generation_stats(lambda deadline: next(batches), expected_requests=2)
+    stats = wait_for_generation_stats(lambda: next(batches), expected_requests=2)
 
     assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
 
@@ -159,9 +159,9 @@ def test_generation_stats_include_late_final_decode_step(
 def test_generation_stats_reject_incomplete_wave(monkeypatch: pytest.MonkeyPatch) -> None:
     now = 0.0
 
-    def read_stats(deadline: float) -> list[dict]:
+    def read_stats() -> list[dict]:
         nonlocal now
-        now = deadline
+        now += 11
         return [{"numCompletedRequests": 1}]
 
     monkeypatch.setattr(_HELPERS["time"], "monotonic", lambda: now)
