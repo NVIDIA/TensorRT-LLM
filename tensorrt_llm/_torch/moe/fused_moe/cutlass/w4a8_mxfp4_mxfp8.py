@@ -143,8 +143,8 @@ class TrtllmCutlassW4a8Mxfp4Mxfp8Impl(CutlassFusedMoEBase):
         self._fi_decode = state
         logger.info_once(
             "W4A8 MXFP4xMXFP8 SM12x FlashInfer decode chain on: decode calls of at most "
-            f"{self._fi_max_tokens()} tokens bypass CUTLASS; extra scale-factor copy "
-            f"{state.extra_bytes / 2**20:.1f} MiB per layer",
+            f"{self._fi_max_tokens()} tokens bypass CUTLASS; it reads the layer's swizzled weight "
+            f"scales in place (extra weight memory {state.extra_bytes / 2**20:.1f} MiB per layer)",
             key="w4a8_mxfp4_mxfp8_sm12x_fi_decode_on",
         )
 

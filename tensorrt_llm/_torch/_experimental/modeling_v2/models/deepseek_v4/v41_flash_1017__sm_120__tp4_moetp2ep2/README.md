@@ -62,7 +62,7 @@ FlashInfer's Apache-2.0 notice and an "Adapted from FlashInfer <path> at d84335d
 
 | In-tree | Adapted from (FlashInfer) | Change |
 |---|---|---|
-| `_torch/moe/fused_moe/cutlass/sm12x_mxfp8_mxfp4/` | `fused_moe/cute_dsl/blackwell_sm12x/` route, fc1_act_q1 | fused fc1+fc2 decode kernel, device-side split-K fc1, route that remaps global expert ids and zero-fills the outputs |
+| `_torch/moe/fused_moe/cutlass/sm12x_mxfp8_mxfp4/` | `fused_moe/cute_dsl/blackwell_sm12x/` route, fc1_act_q1, fc2_finalize (op entry), `_moe_utils/sm12x_blockscaled_layout.py` (SF config) | fused fc1+fc2 decode kernel, device-side split-K fc1, route that remaps global expert ids and zero-fills the outputs; every GEMM reads TensorRT-LLM's 128x4-swizzled expert scales in place (`sf128x4*`, no re-laid copy) |
 | `csrc/cake_sparse_mla_dsv41_mixed_*`, `csrc/cakeSparseMlaDsv41Mixed*`, `attention/cake_decode_plan.py` | `csrc/cake_dsv4/sm_120a/cake_sparse_mla_dsv41_mixed_*`, `mla/_sparse_mla_sm120/cake_dsv41_mixed.py` | the 16-head bodies the target runs, fp32 split partials + fp32 merge, PDL entry triggers, as a torch op |
 
 The same changes are proposed upstream (github.com/nvchenghaoz/flashinfer, branches

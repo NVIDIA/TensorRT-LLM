@@ -4,7 +4,8 @@
 # New kernel written during this target's optimization run, built from FlashInfer's SM12x MXFP8 x MXFP4
 # MoE kernels (FlashInfer v0.7.2, d84335d8, https://github.com/flashinfer-ai/flashinfer, Apache-2.0):
 # its fc1 phase is fc1_act_q1.py's split-K swap-AB code, its fc2 phase FlashInfer's fc2_finalize code
-# (load_a_sfa_kacq is FlashInfer's fc2 load_a_sfa with a per-SF-cycle acquire). Proposed upstream:
+# (load_a_sfa_kacq is FlashInfer's fc2 load_a_sfa with a per-SF-cycle acquire); both phases read the weight
+# scales from TensorRT-LLM's 128x4-swizzled tensors (sf128x4_config.py). Proposed upstream:
 # https://github.com/nvchenghaoz/flashinfer, branch chenghao/sm12x-moe-fc12-fused
 # (there: flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc12_fused.py).
 """SM12x decode MoE: fc1_act_q1 (swap-AB (8,128) tile, device split-K) and fc2_finalize
@@ -63,7 +64,8 @@ from flashinfer.tllm_enums import ActivationType
 from flashinfer.utils import ceil_div
 
 from . import fc1_act_q1 as fc1k
-from . import split_k
+from . import sf128x4, split_k
+from .sf128x4_config import weight_sf_cfg
 
 PHASE2_BIT = 24
 PREFETCH_BIT = 25
@@ -1324,18 +1326,23 @@ def cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4(
     out: torch.Tensor,
     swiglu_limit=None,
     enable_pdl: bool = False,
+    fi_weight_sf: bool = False,
 ):
     """fc1_act_q1 + fc2_finalize in one launch (decode shapes: <= 32 rows per expert).
 
-    Same contract as calling cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4(a_q, a_scale, w1, w1_scale,
-    m_indptr, out_q=out_q, out_sf=out_sf, activation=Swiglu, swiglu_limit=...) and then
-    cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4(out_q, out_sf, w2, w2_scale, m_indptr, src_token,
-    pair_scales, num_tokens, out=out): out_q/out_sf/out must start zeroed as there."""
+    Same contract as calling fc1_act_q1.fc1_act_q1(a_q, a_scale, w1, w1_scale, m_indptr,
+    out_q=out_q, out_sf=out_sf, swiglu_limit=...) and then fc2_finalize.fc2_finalize(out_q, out_sf,
+    w2, w2_scale, m_indptr, src_token, pair_scales, num_tokens, out=out): out_q/out_sf/out must start
+    zeroed as there. w1_scale / w2_scale: TensorRT-LLM's stored 128x4-swizzled UE8M0 weight scales,
+    read in place; with fi_weight_sf (tests only) FlashInfer's (E, K/128, 4 * rows) packs."""
     swiglu_limit = fc1h._normalize_swiglu_limit(ActivationType.Swiglu, swiglu_limit)
     m, n1, k1 = int(a_q.shape[0]), int(w1.shape[1]) // 2, int(w1.shape[2]) * 2
     n2, k2 = int(w2.shape[1]), int(w2.shape[2]) * 2
     num_experts = int(w1.shape[0])
     assert num_experts <= MAX_GROUPS
+    if not fi_weight_sf:
+        w1_scale = sf128x4.weight_sf_operand(w1_scale, num_experts, 2 * n1, k1)
+        w2_scale = sf128x4.weight_sf_operand(w2_scale, num_experts, n2, k2)
     props = torch.cuda.get_device_properties(a_q.device)
     grid_x, sm_version = props.multi_processor_count, f"sm_{props.major}{props.minor}"
     tile1 = fc1h.select_tile(total_rows=m, n=n1, k=k1, num_experts=num_experts, num_sms=grid_x)
@@ -1381,10 +1388,13 @@ def cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4(
     sync = from_dlpack(sync_workspace(a_q.device), assumed_align=16).mark_layout_dynamic()
     args = (*args1[:9], *args2[:7], sync, args1[9])
     assert ceil_div(n1, 128) <= KCOLS_MAX, "KACQ: more fc1 column tiles than KCOLS_MAX"
-    key = (op1.tactic, op2.tactic, enable_pdl, swiglu_limit, grid_x, sm_version)
+    key = (op1.tactic, op2.tactic, enable_pdl, swiglu_limit, grid_x, sm_version, fi_weight_sf)
     hit = _COMPILED.get(key)
     if hit is None:
-        hit = cute.compile(CuteDslSm120MoeMxfp8Mxfp4Fc12Fused(op1.cfg, op2.cfg, grid_x), *args)
+        cfg1, cfg2 = (
+            (op1.cfg, op2.cfg) if fi_weight_sf else (weight_sf_cfg(op1.cfg), weight_sf_cfg(op2.cfg))
+        )
+        hit = cute.compile(CuteDslSm120MoeMxfp8Mxfp4Fc12Fused(cfg1, cfg2, grid_x), *args)
         _COMPILED[key] = hit
     hit(*args)
     return out

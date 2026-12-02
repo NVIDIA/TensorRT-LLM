@@ -18,14 +18,17 @@
 # Adapted from FlashInfer flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc1_act_q1.py
 # and moe_mxfp8_mxfp4_fc1_act_q1.py at d84335d8 (https://github.com/flashinfer-ai/flashinfer, Apache-2.0):
 # adds device-side dynamic split-K (split_k.py) to the swap-AB (8, 128) decode tile; trimmed to that tile,
-# SwiGLU, an FP8 q1 and caller-owned outputs. The other tiles run FlashInfer's own kernel, unmodified.
+# SwiGLU, an FP8 q1 and caller-owned outputs; weight scales read from TensorRT-LLM's 128x4-swizzled tensor
+# (sf128x4_config.py). The other tiles run FlashInfer's own kernel class with that SF config.
 """fc1 gate/up GEMM + SwiGLU + MXFP8 q1 quantization in one kernel (SM12x MXFP8 x MXFP4 MoE).
 
-``fc1_act_q1`` is FlashInfer's ``cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4`` (no autotuning): the swap-AB
+``fc1_act_q1`` is FlashInfer's ``cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4`` (no autotuning) on TensorRT-LLM's
+stored ``w3_w1_weight_scale`` (128x4-swizzled, read in place; ``sf128x4_config.weight_sf_cfg``): the swap-AB
 (8, 128) tile runs this file's kernel, FlashInfer's kernel with device-side dynamic split-K (see
-split_k.py; at S == 1 it is FlashInfer's schedule, bitwise); the (32, 128) and (64, 128) tiles go to
-FlashInfer's op unchanged. ``load_a_sfa_swap``, ``load_b_sfb_swap`` and ``mma_swap`` are also the fc1
-phase of fc12_fused.py.
+split_k.py; at S == 1 it is FlashInfer's schedule, bitwise); the (32, 128) and (64, 128) tiles run
+FlashInfer's kernel class unchanged. ``fi_weight_sf=True`` (tests only) takes FlashInfer's own
+(E, K/128, 4 * rows) scale layout instead, i.e. the stock kernels. ``load_a_sfa_swap``, ``load_b_sfb_swap``
+and ``mma_swap`` are also the fc1 phase of fc12_fused.py.
 """
 
 import cuda.bindings.driver as cuda
@@ -45,7 +48,8 @@ from flashinfer.fused_moe.cute_dsl.blackwell_sm12x._moe_utils.sm12x_blockscaled_
 from flashinfer.tllm_enums import ActivationType
 from flashinfer.utils import ceil_div
 
-from . import split_k
+from . import sf128x4, split_k
+from .sf128x4_config import weight_sf_cfg
 
 GRANK_A, GRANK_B = _fi_k.GRANK_A, _fi_k.GRANK_B
 ATOM_MNK = _fi_k.ATOM_MNK
@@ -877,10 +881,14 @@ def fc1_act_q1(
     enable_pdl: bool = False,
     tile=None,
     epi=DEFAULT_EPI,
+    fi_weight_sf: bool = False,
 ):
     """FlashInfer's ``cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4(..., tune=False, activation=Swiglu,
     out_dtype=float8_e4m3fn)`` into caller-owned, zeroed ``out_q``/``out_sf``; the swap-AB (8, 128)
-    tile (FlashInfer's choice at <= 32 rows per expert, or ``tile``) runs the split-K kernel."""
+    tile (FlashInfer's choice at <= 32 rows per expert, or ``tile``) runs the split-K kernel.
+
+    ``b_scale``: TensorRT-LLM's stored ``w3_w1_weight_scale`` (128x4-swizzled UE8M0, any dtype, read in
+    place); with ``fi_weight_sf`` (tests only) FlashInfer's (E, K/128, 4 * 2n) uint8 packs instead."""
     m, n, k = int(a_q.shape[0]), int(b_q.shape[1]) // 2, int(b_q.shape[2]) * 2
     num_experts = int(b_q.shape[0])
     props = torch.cuda.get_device_properties(a_q.device)
@@ -889,7 +897,8 @@ def fc1_act_q1(
         tile = select_tile(total_rows=m, n=n, k=k, num_experts=num_experts, num_sms=grid_x)
         if epi not in epi_tactics(tile):
             epi = epi_tactics(tile)[0]
-    if not is_swapab(tile):
+    swap = is_swapab(tile)
+    if fi_weight_sf and not swap:
         return _fi_op.cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4(
             a_q,
             a_scale,
@@ -907,7 +916,10 @@ def fc1_act_q1(
         )
     swiglu_limit = _fi_op._normalize_swiglu_limit(ActivationType.Swiglu, swiglu_limit)
     _fi_op._check_a_scale_granularity(a_scale, k)
-    _fi_op._check_b_scale_granularity(b_scale, k)
+    if fi_weight_sf:
+        _fi_op._check_b_scale_granularity(b_scale, k)
+    else:
+        b_scale = sf128x4.weight_sf_operand(b_scale, num_experts, 2 * n, k)
     out_dtype = torch.float8_e4m3fn
     op = _fi_op._op(
         n, k, tuple(tile), out_dtype, ActivationType.Swiglu, epi, enable_pdl, swiglu_limit
@@ -926,7 +938,7 @@ def fc1_act_q1(
         or not out_sf.is_contiguous()
     ):
         raise ValueError("out_sf does not match the Q1 scale output contract")
-    args = make_args(
+    args = (make_args if swap else _fi_k.make_args)(
         a_q,
         a_scale,
         b_q,
@@ -937,10 +949,15 @@ def fc1_act_q1(
         op.cfg.epi,
         op.cfg.TILE,
     )
-    key = (op.tactic, op.enable_pdl, op.swiglu_limit, grid_x, sm_version)
+    key = (op.tactic, op.enable_pdl, op.swiglu_limit, grid_x, sm_version, fi_weight_sf)
     hit = _COMPILED.get(key)
     if hit is None:
-        hit = cute.compile(CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1SplitK(op.cfg, grid_x), *args)
+        cfg = op.cfg if fi_weight_sf else weight_sf_cfg(op.cfg)
+        if swap:
+            kernel = CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1SplitK(cfg, grid_x)
+        else:  # FlashInfer's (32, 128) / (64, 128) kernel, unmodified, on the 128x4 weight SF config
+            kernel = _fi_k.CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1(cfg, grid_x)
+        hit = cute.compile(kernel, *args)
         _COMPILED[key] = hit
     hit(*args)
     return out_q, out_sf

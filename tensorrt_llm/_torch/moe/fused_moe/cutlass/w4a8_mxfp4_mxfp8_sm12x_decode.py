@@ -24,13 +24,14 @@ allocates per call, so this module calls the ops directly, the way
 ``SM12xMxfp8Mxfp4Runner.forward`` does, with rank-local expert ids (``-1`` for experts on
 another rank: the route kernels give such a pair no row).
 
-The FP4 weight bytes are shared with the CUTLASS layout; only the ue8m0 scale factors are
-re-laid out (TRT-LLM 128x4 swizzle -> FlashInfer MN-major int32 packs), once at load.
+The FP4 weight bytes and the ue8m0 scale factors are both the CUTLASS layer's own tensors: every
+GEMM of the chain reads TensorRT-LLM's 128x4-swizzled scales in place (``sm12x_mxfp8_mxfp4/sf128x4*``),
+so the chain adds no weight memory.
 
-The route, fc1_act_q1 and fused fc1+fc2 ops are the DeepSeek-V4.1-Flash SM120 modeling_v2 target's
-adapted copies of FlashInfer v0.7.2's (``sm12x_mxfp8_mxfp4/``: global
-expert ids with an in-kernel zero-fill, device-side split-K, the persistent decode kernel), imported on
-first use; fc2_finalize is stock FlashInfer.
+The route, fc1_act_q1, fc2_finalize and fused fc1+fc2 ops are the DeepSeek-V4.1-Flash SM120 modeling_v2
+target's adapted copies of FlashInfer v0.7.2's (``sm12x_mxfp8_mxfp4/``: global expert ids with an
+in-kernel zero-fill, device-side split-K, the persistent decode kernel, the swizzled weight scales),
+imported on first use.
 """
 
 from __future__ import annotations
@@ -40,6 +41,8 @@ import threading
 import torch
 
 from tensorrt_llm.logger import logger
+
+from .sm12x_mxfp8_mxfp4 import sf128x4
 
 #: Calls with at most this many tokens take the FlashInfer chain; larger ones (prefill)
 #: stay on CUTLASS. 32 tokens x top-6 = 192 pairs keeps the route on its decode kernel
@@ -98,7 +101,7 @@ def prefill_warm_tokens() -> list:
 #: the two-kernel chain only where that kernel fails to build.
 
 _LOCK = threading.Lock()
-_OPS = None  # (route, make_ws, fc1 module, fc2, fused fc1+fc2) once imported
+_OPS = None  # (route, make_ws, fc1 module, fc2 module, fused fc1+fc2) once imported
 #: Layer shapes (hidden, inter, E, pdl, limit) whose fused fc1+fc2 build failed at warmup:
 #: those layers keep the two-kernel chain. The fused kernel takes every size from the
 #: tensors (EP4 96 x 2304 and EP2xTP2 192 x 1152 both build), so this gate is never
@@ -111,12 +114,9 @@ _WORKSPACES: dict = {}
 def _load_ops():
     global _OPS
     if _OPS is None:
-        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_mxfp4_fc2_finalize import (
-            cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
-        )
-
         from tensorrt_llm._torch.moe.fused_moe.cutlass.sm12x_mxfp8_mxfp4 import (  # noqa: E501
             fc1_act_q1,
+            fc2_finalize,
             fc12_fused,
             mxfp8_q0_route,
         )
@@ -125,7 +125,7 @@ def _load_ops():
             mxfp8_q0_route.mxfp8_q0_route_triton,
             mxfp8_q0_route.make_mxfp8_q0_route_workspace,
             fc1_act_q1,
-            cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
+            fc2_finalize,
             fc12_fused.cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4,
         )
     return _OPS
@@ -150,16 +150,6 @@ def fi_decode_available(device: torch.device | None = None) -> tuple[bool, str]:
     except Exception as e:  # noqa: BLE001 - any import problem means "not available"
         return False, f"FlashInfer SM12x ops unavailable: {e!r}"
     return True, ""
-
-
-def swizzled_sf_to_fi(sf_swizzled: torch.Tensor, num_experts: int, rows: int, k: int) -> torch.Tensor:
-    """TRT-LLM swizzled ue8m0 SF of a (rows, k) MXFP4 weight -> FlashInfer (E, k/128, 4*rows) uint8."""
-    raw = torch.ops.trtllm.block_scale_interleave_reverse(
-        sf_swizzled.view(torch.uint8).reshape(num_experts, rows, k // 32)
-    )
-    out = raw.view(torch.int32).transpose(1, 2).contiguous().view(torch.uint8)
-    del raw
-    return out
 
 
 def _align(n: int, a: int) -> int:
@@ -200,11 +190,11 @@ class Sm12xW4a8DecodeState:
         self.slot_start = slot_start
         self.swiglu_limit = swiglu_limit
         self.enable_pdl = enable_pdl
-        # FP4 data: same storage as the CUTLASS weights.
+        # FP4 data and the 128x4-swizzled ue8m0 scales: views of the CUTLASS weights, read in place.
         self.w1 = w3_w1_weight.view(torch.uint8).reshape(e, n1, k1 // 2)
         self.w2 = w2_weight.view(torch.uint8).reshape(e, n2, k2 // 2)
-        self.w1_sf = swizzled_sf_to_fi(w3_w1_weight_scale, e, n1, k1)
-        self.w2_sf = swizzled_sf_to_fi(w2_weight_scale, e, n2, k2)
+        self.w1_sf = sf128x4.weight_sf_operand(w3_w1_weight_scale, e, n1, k1)
+        self.w2_sf = sf128x4.weight_sf_operand(w2_weight_scale, e, n2, k2)
         # (x, ids, weights, route workspace, q1/sf1/out buffer) of a route the router kernel already wrote
         # (DeepseekV4Gate.fused_forward -> torch.ops.trtllm.dsv4_fused_router_route); consumed by the next run().
         self._prerouted = None
@@ -259,7 +249,8 @@ class Sm12xW4a8DecodeState:
 
     @property
     def extra_bytes(self) -> int:
-        return self.w1_sf.numel() + self.w2_sf.numel()
+        """Device memory the chain holds beyond the CUTLASS layer's weights: none (w1_sf / w2_sf are views)."""
+        return 0
 
     def run(self, x: torch.Tensor, token_selected_experts: torch.Tensor,
             token_final_scales: torch.Tensor) -> torch.Tensor:
@@ -310,8 +301,8 @@ class Sm12xW4a8DecodeState:
             return out
         fc1.fc1_act_q1(a_q, a_sf, self.w1, self.w1_sf, offsets, enable_pdl=self.enable_pdl,
                        out_q=q1, out_sf=sf1, swiglu_limit=self.swiglu_limit)
-        fc2(q1, sf1, self.w2, self.w2_sf, offsets, token_map, route_weights, m, tune=False,
-            enable_pdl=self.enable_pdl, out=out)
+        fc2.fc2_finalize(q1, sf1, self.w2, self.w2_sf, offsets, token_map, route_weights, m,
+                         enable_pdl=self.enable_pdl, out=out)
         return out
 
     def _run_prefill(self, x: torch.Tensor, token_selected_experts: torch.Tensor,
@@ -343,15 +334,11 @@ class Sm12xW4a8DecodeState:
             kw1 = {"tile": tile,
                    "epi": fc1.DEFAULT_EPI if fc1.DEFAULT_EPI in tactics else tactics[0]}
         if bm2 is not None:
-            from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
-                moe_mxfp8_mxfp4_fc2_finalize as _fc2m,
-            )
-
-            kw2 = {"tile": (bm2, 128, _fc2m.BK)}
+            kw2 = {"tile": (bm2, 128, fc2.BK)}
         fc1.fc1_act_q1(a_q, a_sf, self.w1, self.w1_sf, offsets, enable_pdl=self.enable_pdl,
                        out_q=q1, out_sf=sf1, swiglu_limit=self.swiglu_limit, **kw1)
-        fc2(q1, sf1, self.w2, self.w2_sf, offsets, token_map, route_weights, m, tune=False,
-            enable_pdl=self.enable_pdl, out=out, **kw2)
+        fc2.fc2_finalize(q1, sf1, self.w2, self.w2_sf, offsets, token_map, route_weights, m,
+                         enable_pdl=self.enable_pdl, out=out, **kw2)
         return out
 
     def warmup_prefill(self, top_k: int) -> None:

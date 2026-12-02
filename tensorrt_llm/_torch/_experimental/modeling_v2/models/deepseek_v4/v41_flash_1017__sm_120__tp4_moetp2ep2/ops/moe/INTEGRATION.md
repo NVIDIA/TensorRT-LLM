@@ -141,9 +141,8 @@ czie's raw `[E, rows, K/32]` copy, which is gone (it cost 101.25 MiB per layer a
 layout stays accepted (`RoutedExpertWeights.from_raw(swizzle=False)`) for the tests' bitwise raw == swizzled check.
 The swizzled access pattern (a tile's rows 16 B apart within each 32-row group, the next 4 K/32 columns 512 B on)
 was not measured in czie; compare the decode MoE time in the first GPU sweep. The SM12x FlashInfer decode chain
-keeps its own re-laid scale copy of the same size (`Sm12xW4a8DecodeState.extra_bytes`); if this port replaces that
-chain for every decode size it serves and the chain's captured-prefill use (`fi_prefill_takes`) is also retired,
-that copy can be dropped.
+reads the same swizzled tensors in place too (`sm12x_mxfp8_mxfp4/sf128x4*`; its former re-laid copy is gone,
+`Sm12xW4a8DecodeState.extra_bytes` = 0), so no routed-expert path holds a second copy of the scales.
 
 Add to `DeepseekV4MoE` (`_v4.py`, next to `_setup_shared_decode_split`, ~line 2120):
 

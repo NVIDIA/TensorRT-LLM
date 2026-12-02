@@ -110,9 +110,17 @@ each batch size makes that call before capturing.
   the pre-port ~77 GiB; the operands are views (`RoutedExpertWeights.from_module`, `MoeFp4Weights`). The access
   pattern differs from what czie measured (scale words 16 B apart within a 32-row group instead of K/32 B apart:
   fewer sectors per warp, but unmeasured): check decode / prefill MoE times in the first GPU sweep.
-- **FlashInfer decode chain's scale copy.** The SM12x FlashInfer chain keeps its own re-laid copy of the same size
-  for its M <= 32 paths (`Sm12xW4a8DecodeState.extra_bytes`). With M 9..32 now on czie only the M <= 8 graphs (and
-  its captured-prefill use) need it; once those move too, that copy can go.
+- **FlashInfer decode chain: scales read in place, no copy.** The SM12x FlashInfer chain (the M <= 8 decode graphs
+  and its captured-prefill use) kept its own re-laid scale copy of the same size (FlashInfer's (E, K/128, rows)
+  int32 packs, 101.25 MiB per MoE layer and rank, ~4.3 GiB per rank, which kept the c128 KV cache from fitting).
+  Its kernels (in-tree fc1 split-K and fused fc1+fc2, FlashInfer's fc1 32/64-row tiles and fc2_finalize) now take
+  TensorRT-LLM's swizzled tensors:
+  `_torch/moe/fused_moe/cutlass/sm12x_mxfp8_mxfp4/sf128x4*` give the kernels' SF config the swizzle as the gmem
+  layout (((32, 4), rows / 128), K / 128, E) : (((4, 1), K), 128, rows * K / 128) in int32 words and a smem ring
+  in the same 128-word order, so each 128-row TMA box is one contiguous 512-byte copy and every MMA reads the same
+  4-byte scale word as from the copy (tests: bitwise == the FlashInfer-layout path for fc1 / fc2 / fused at
+  M 1, 2, 4, 8 and two prefill tile pairs; CPU: the layout equals get_sf_out_offset_128x4).
+  `Sm12xW4a8DecodeState.extra_bytes` is 0; weights per rank drop by those ~4.3 GiB (77.3 -> ~73 GiB, unmeasured).
 - mHC coefficient weight split: `[3, 20480, 32]` BF16 per weight, about 0.31 GB per rank for 40 layers.
 - IPC slabs: two of about 8-10 MiB per rank. Counter pool: one 2 MiB pool per device (`ops/common/counters.py`,
   also used by `ops/linear`).
