@@ -575,6 +575,12 @@ def test_extract_translation_recognizes_header_after_ignorable_prefix(prefix):
     assert extract("Draft.\n\t" + prefix + "German: Fertig.", "German") == "Fertig."
 
 
+@pytest.mark.parametrize("line_break", ["\r", "\u2028"])
+def test_extract_translation_recognizes_header_after_non_lf_line_break(line_break: str) -> None:
+    extract = CoVoST2._extract_translation
+    assert extract(f"İstanbul.{line_break}\u3000GeRmAn: Fertig.", "German") == "Fertig."
+
+
 def test_extract_translation_falls_back_to_normalize_when_no_marker():
     """If the model ignored the format, fall back to generic normalization."""
     extract = CoVoST2._extract_translation

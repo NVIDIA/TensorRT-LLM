@@ -256,16 +256,13 @@ class CoVoST2(Evaluator):
         """
         # Unicode space separators, tabs, and ignorable invisible prefixes.
         indentation = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\u200b\ufeff]*"
-        headers = list(
-            re.finditer(
-                rf"^{indentation}{re.escape(target_lang_name)}:",
-                text,
-                re.IGNORECASE | re.MULTILINE,
-            )
-        )
-        if headers:
-            translation = text[headers[-1].end() :].split("\n\n", 1)[0]
-            return cls._normalize_prediction(translation)
+        header = re.compile(rf"{indentation}{re.escape(target_lang_name)}:", re.IGNORECASE)
+        offset = len(text)
+        for line in reversed(text.splitlines(keepends=True)):
+            offset -= len(line)
+            if match := header.match(line):
+                translation = text[offset + match.end() :].split("\n\n", 1)[0]
+                return cls._normalize_prediction(translation)
         return cls._normalize_prediction(text)
 
     def _dump_samples(self, predictions: List[str], references: List[str]) -> None:
