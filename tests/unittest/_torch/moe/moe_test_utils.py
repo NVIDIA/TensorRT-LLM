@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import product
 from types import SimpleNamespace
-from typing import Callable, Optional, cast
+from typing import Callable, NamedTuple, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -68,7 +68,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     identity_quant_of,
     normalize_quant,
 )
-from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
+from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEDep, collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.interface import MoE
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl, MegaMoEDeepGemm
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
@@ -1305,6 +1305,36 @@ def get_quick_skip_reason(
         trtllm_logger.setLevel(original_level)
 
 
+class ExpectedMxfp8FusedFc12Sm(NamedTuple):
+    """What the MXFP8 fused FC12 leaf must declare for one SM."""
+
+    # The full-GPU ``torch.ops.trtllm`` op.
+    op_name: str
+    # Exactly the CuTe DSL dependencies ``can_implement`` requires.
+    deps: frozenset[MoEDep]
+    # Whether ``quantize_input`` leaves raw input for the op's reset to quantize.
+    defers_input_quant: bool
+
+
+# The MXFP8 fused FC12 leaf's per-SM declarations, written out by hand rather
+# than read from ``TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs``, so a wrong table
+# row fails the tests that parametrize from this one.
+_MXFP8_FUSED_FC12_BLACKWELL_EXPECTED = ExpectedMxfp8FusedFc12Sm(
+    op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
+    deps=frozenset({MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL}),
+    defers_input_quant=False,
+)
+MXFP8_FUSED_FC12_EXPECTED_SMS = {
+    100: _MXFP8_FUSED_FC12_BLACKWELL_EXPECTED,
+    103: _MXFP8_FUSED_FC12_BLACKWELL_EXPECTED,
+    107: ExpectedMxfp8FusedFc12Sm(
+        op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+        deps=frozenset({MoEDep.CUTEDSL_RUBIN, MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN}),
+        defers_input_quant=True,
+    ),
+}
+
+
 # The smallest MXFP8 layer the fused FC12 leaf accepts on every SM it supports:
 # hidden a multiple of the 512-element FC1 scale gather, intermediate a multiple
 # of the 128-row MMA tile.
@@ -1321,7 +1351,17 @@ def mxfp8_fused_fc12_skip_reason(op_name: Optional[str] = None) -> Optional[str]
     (``TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs``) rather than a copy. With
     ``op_name`` (a ``torch.ops.trtllm`` op name), the table must also launch
     that op on this SM: an op test of the Rubin kernel skips on Blackwell.
+
+    Raises:
+        ValueError: ``op_name`` is not the full-GPU op of any SM in the table,
+            so a typo or a renamed op fails at collection instead of skipping.
     """
+    sm_specs = TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs
+    if op_name is not None and op_name not in {spec.op_name for spec in sm_specs.values()}:
+        raise ValueError(
+            f"{op_name!r} is not an MXFP8 fused FC12 op the leaf launches: "
+            f"{sorted({spec.op_name for spec in sm_specs.values()})}"
+        )
     reason = get_quick_skip_reason(
         MoeBackendType.CUTEDSL, QuantAlgo.MXFP8, torch.bfloat16, _MXFP8_FUSED_FC12_GATE_CONFIG
     )
@@ -1329,7 +1369,7 @@ def mxfp8_fused_fc12_skip_reason(op_name: Optional[str] = None) -> Optional[str]
         return f"MXFP8 fused FC12 MoE unavailable: {reason}"
     if op_name is not None:
         sm = collect_moe_environment().sm
-        spec = TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs[sm]
+        spec = sm_specs[sm]
         if spec.op_name != op_name:
             return f"SM{sm} runs {spec.op_name}, not {op_name}"
     return None

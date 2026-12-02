@@ -96,8 +96,7 @@ class Mxfp8FusedFc12SmSpec(NamedTuple):
     fuses_input_quant: bool
 
 
-# Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path; the SM100
-# port needs the same submodules plus the Blackwell helpers.
+# Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path.
 _RUBIN_SPEC = Mxfp8FusedFc12SmSpec(
     op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
     deps=(
@@ -109,7 +108,8 @@ _RUBIN_SPEC = Mxfp8FusedFc12SmSpec(
     ),
     fuses_input_quant=True,
 )
-# The Blackwell op quantizes raw input in a separate launch.
+# The SM100 port needs the same submodules plus the Blackwell helpers, and its
+# op quantizes raw input in a separate launch.
 _BLACKWELL_SPEC = Mxfp8FusedFc12SmSpec(
     op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
     deps=(
@@ -120,7 +120,9 @@ _BLACKWELL_SPEC = Mxfp8FusedFc12SmSpec(
     ),
     fuses_input_quant=False,
 )
-# SM version -> how the leaf runs there; the only list of the SMs it supports.
+# SM version -> how the leaf runs there, built from the per-op SM tuples in
+# cute_dsl_utils.py that the runners check. To add an SM, add it there and to
+# ``descriptor.doc`` below.
 _SM_SPECS: dict[int, Mxfp8FusedFc12SmSpec] = {
     **{sm: _RUBIN_SPEC for sm in MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS},
     **{sm: _BLACKWELL_SPEC for sm in MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS},
@@ -166,9 +168,11 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
     )
 
     # SM version -> op, dependencies and input-quantization fusion. Eligibility,
-    # dispatch and the tests' gates all read this table.
+    # the full-GPU dispatch and the tests' gates read this table; the
+    # locality-domain split op is Rubin-only and needs no row (its plan is
+    # never enabled off SM107).
     sm_specs: ClassVar[dict[int, Mxfp8FusedFc12SmSpec]] = _SM_SPECS
-    sm_support = SmSupport(allowed=frozenset(_SM_SPECS))
+    sm_support = SmSupport(allowed=frozenset(sm_specs))
     # The kernel writes a bfloat16 output.
     supported_dtypes = BF16_ONLY
 
@@ -272,7 +276,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             )
 
         # check_sm admitted the SM, so the table has it.
-        for dep, needs in _SM_SPECS[d.env.sm].deps:
+        for dep, needs in cls.sm_specs[d.env.sm].deps:
             if not d.env.has_dep(dep):
                 return _reject(
                     MoERejectReason.DEP_MISSING,
@@ -332,13 +336,25 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         self.tune_max_num_tokens = moe_tune_max_num_tokens(
             model_config, self.num_slots, routing_method.get_experts_per_token()
         )
-        # Selects the row of ``sm_specs``: SM107 runs the Rubin kernel,
-        # SM100/SM103 its Blackwell port; both ops share the input contract.
+        # Selects the row of ``sm_specs`` (``_sm_spec``): SM107 runs the Rubin
+        # kernel, SM100/SM103 its Blackwell port; both ops share the input
+        # contract.
         self._sm_version = get_sm_version()
         self._init_output_memset_and_locality_domain(model_config)
         self._weights_created = False
         if not model_config.skip_create_weights_in_init:
             self.create_weights()
+
+    @property
+    def _sm_spec(self) -> Mxfp8FusedFc12SmSpec:
+        """This GPU's row of ``sm_specs``."""
+        spec = type(self).sm_specs.get(self._sm_version)
+        if spec is None:
+            raise ValueError(
+                f"{type(self).__name__} supports SM {sorted(type(self).sm_specs)}, "
+                f"got SM {self._sm_version}"
+            )
+        return spec
 
     def create_weights(self) -> None:
         if self._weights_created:
@@ -421,7 +437,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         (``Mxfp8FusedFc12SmSpec.fuses_input_quant``).
         """
         return (
-            _SM_SPECS[self._sm_version].fuses_input_quant
+            self._sm_spec.fuses_input_quant
             and x.dtype in (torch.bfloat16, torch.float16)
             and x.dim() == 2
             and x.is_contiguous()
@@ -747,7 +763,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             )
 
         fc_alpha, fc1_norm_const = self._fused_fc12_constants(x.device)
-        fused_fc12_op = getattr(torch.ops.trtllm, _SM_SPECS[self._sm_version].op_name)
+        fused_fc12_op = getattr(torch.ops.trtllm, self._sm_spec.op_name)
         # The block scales are stored int32-packed (4 UE8M0 per int32 along
         # K); the kernel reads them as a [E, N, K/32] byte matrix.
         fused_fc12_op(

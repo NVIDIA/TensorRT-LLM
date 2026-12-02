@@ -7,8 +7,7 @@ import itertools
 import math
 import os
 from dataclasses import replace
-from typing import (Callable, ClassVar, Dict, List, Optional, Sequence, Tuple,
-                    Type)
+from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
 import torch
 
@@ -99,6 +98,25 @@ def _canonicalize_situ_beta(situ_beta: float) -> Optional[float]:
 
 
 _KIMI_K3_MXFP8_TUNING_BUCKETS = (1, 2, 4, 8, *range(16, 193, 16))
+
+
+def _new_mxfp8_fused_fc12_fc1_scratch(
+        m: int, interm_size: int, sf_vec: int, fc1_a: torch.Tensor,
+        fc1_sfa: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """One call's FC1 intermediate (the FC2 A operand) and its swizzled block
+    scales for the MXFP8 fused FC12 runners: the kernel writes them in FC1 and
+    reads them back in FC2, so they are plain uninitialized scratch.
+
+    Both runners allocate it through their ``new_fc1_scratch`` attribute, so a
+    test can wrap the allocation (e.g. to poison it).
+    """
+    return (
+        torch.empty(m, interm_size, dtype=fc1_a.dtype, device=fc1_a.device),
+        torch.empty(m * interm_size // sf_vec,
+                    dtype=fc1_sfa.dtype,
+                    device=fc1_sfa.device),
+    )
+
 
 # Both dense MXFP8 wrappers pass a scalar one to the CuTe kernel. Keep one
 # read-only tensor per CUDA device so steady-state calls, including CUDA graph
@@ -11380,11 +11398,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             supported_sm_versions = MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS
             # The FC1 SFA gather fetches 16-byte chunks of scales per row.
             fc1_k_alignment = 16 * MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
-            # Test hook, None in production: called with (fc1_c, fc1_sfc)
-            # right after forward allocates them, so a test can poison the
-            # FC1 scratch the kernel must write before FC2 reads it.
-            fc1_scratch_hook: Optional[Callable[[torch.Tensor, torch.Tensor],
-                                                None]] = None
+            # FC1 intermediate and its scales, allocated per call.
+            new_fc1_scratch = staticmethod(_new_mxfp8_fused_fc12_fc1_scratch)
 
             def __init__(
                 self,
@@ -11639,17 +11654,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 # FC1 intermediate (FC2 A operand) and its swizzled block
                 # scales: written and re-read by the kernel, so plain scratch.
-                fc1_c = torch.empty(m,
-                                    interm_size,
-                                    dtype=fc1_a.dtype,
-                                    device=fc1_a.device)
-                fc1_sfc = torch.empty(m * interm_size // sf_vec,
-                                      dtype=fc1_sfa.dtype,
-                                      device=fc1_sfa.device)
-                # Read off the class, so the hook is not bound as a method.
-                fc1_scratch_hook = type(self).fc1_scratch_hook
-                if fc1_scratch_hook is not None:
-                    fc1_scratch_hook(fc1_c, fc1_sfc)
+                fc1_c, fc1_sfc = type(self).new_fc1_scratch(
+                    m, interm_size, sf_vec, fc1_a, fc1_sfa)
                 # Per-launch zeroed workspace: FC1->FC2 readiness counters (one
                 # per 128-row M tile) and the two L2-atomic work-ID counters on
                 # their own 128 B lines.
@@ -20742,6 +20748,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         self.skip_reset,
                     )
 
+                # FC1 intermediate and its scales, allocated per call like the
+                # workspace below.
+                new_fc1_scratch = staticmethod(
+                    _new_mxfp8_fused_fc12_fc1_scratch)
+
                 @classmethod
                 def new_sync_workspace(
                         cls, device: torch.device,
@@ -21200,13 +21211,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                     # FC1 intermediate (FC2 A operand) and its swizzled block
                     # scales: written and re-read by the kernel, so plain scratch.
-                    fc1_c = torch.empty(m,
-                                        interm_size,
-                                        dtype=fc1_a.dtype,
-                                        device=fc1_a.device)
-                    fc1_sfc = torch.empty(m * interm_size // sf_vec,
-                                          dtype=fc1_sfa.dtype,
-                                          device=fc1_sfa.device)
+                    fc1_c, fc1_sfc = self.__class__.new_fc1_scratch(
+                        m, interm_size, sf_vec, fc1_a, fc1_sfa)
                     # Per-launch zeroed workspace, cleared by one reset launch
                     # below (no fill kernels). Allocated per call, see
                     # new_sync_workspace. Locality-domain shards skip their own
