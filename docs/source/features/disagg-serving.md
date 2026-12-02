@@ -165,6 +165,26 @@ cache_transceiver_config:
 
 `kv_transfer_timeout_ms` bounds the KV transfer wait. The default is `60000`. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.
 
+Native multimodal encoder outputs can be published and consumed independently of
+serving protocols. The current path is validated for single-rank Qwen3-VL
+image encoding. `tensorrt_llm._torch.disaggregation.encoder_output` defines the
+input context, encoded-media reference, and local output ownership helpers.
+`NixlEncoderCache` in `encoder_nixl` transfers outputs across hosts using NIXL;
+the caller supplies the peer-transfer callback. Consumers validate the original
+input and model identity before preparing native `MultimodalParams`.
+A claimed output is single-use. Unclaimed outputs can be released idempotently;
+uncertain transfers quarantine their buffers until process exit; normal close
+does not reclaim them.
+Receive quotas bound in-flight and quarantined transfers, not tensors retained
+by successfully admitted generation requests.
+
+Single-rank context workers keep polling pending native sends during shutdown.
+Ordinary idle workers retain their configured polling interval.
+With the C++ transceiver, setting `kv_transfer_timeout_ms: null` removes the
+transfer deadline; an orphaned send can then keep shutdown waiting indefinitely.
+The sender-future polling interval does not impose an overall deadline. Use a
+finite transfer timeout when a bounded transfer wait is required.
+
 ```{warning}
 The C++ cache transceiver (`transceiver_runtime: CPP`, or `null`) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use the Python transceiver, the default, with `backend: NIXL` and KV cache manager V2 on both the context and the generation worker.
 
@@ -277,9 +297,10 @@ The disaggregated server also serves `/v1/responses`, with both `context_first` 
 - A request with `previous_response_id` is rejected with a 400, because a stored response lives in one worker's memory and a later request may reach another worker. Send the earlier turns in `input` instead.
 - `store` is ignored: nothing is persisted, and the server logs a warning once when a client asks for it.
 
-One limitation applies to `/v1/responses` on every server, disaggregated or not:
+Two limitations apply to `/v1/responses` on every server, disaggregated or not:
 
-- `parallel_tool_calls: false`, and a `tool_choice` other than `auto` or `none` on non-Harmony models, are accepted but not enforced. The server logs a warning once.
+- A `tool_choice` other than `auto` or `none` on non-Harmony models is accepted but not enforced. The server logs a warning once.
+- `parallel_tool_calls: false` ends generation after the first tool call only when the tool parser declares the text that ends one call, as the DeepSeek DSML parsers (`deepseek_v32`, `deepseek_v4`, `deepseek_v41`) do. With other tool parsers, and on Harmony models, it is accepted but not enforced, and the server logs a warning once.
 
 #### Launching disaggregated servers on SLURM clusters
 

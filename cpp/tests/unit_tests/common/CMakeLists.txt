@@ -159,6 +159,24 @@ add_tllm_gtest(
   LABELS
   "unit;common;nccl;host")
 
+if(BUILD_PYT)
+  add_tllm_gtest(
+    profilerTest
+    OWNER
+    common
+    SOURCES
+    profilerTest.cpp
+    LINK_LIBRARIES
+    tllm::common_profiler_metadata
+    LABELS
+    "unit;common;host")
+  target_compile_definitions(
+    profilerTest
+    PRIVATE
+      TRTLLM_PROFILER_SELECTOR_CASES="${TOP_LEVEL_DIR}/tests/unittest/profiler_selector_cases.json"
+  )
+endif()
+
 if(ENABLE_MULTI_DEVICE AND BUILD_PYT)
   add_tllm_gtest(
     getCommLegacyConfigTest
