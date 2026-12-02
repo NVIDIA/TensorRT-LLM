@@ -36,8 +36,9 @@ class LayerNorm(OpWrapper):
     )
 
     note = """
-    No `is_valid`: a weight/bias of the wrong length fails the callable's own assert. Row offsets are i32
-    products, so `x` past ~1.86M rows at width 1152 would wrap; the tower calls at most 16384 rows.
+    A weight/bias of the wrong length fails the callable's own assert. Row offsets are i32
+    products, so `x` past ~1.86M rows at width 1152 would wrap (`is_valid`); the tower calls at
+    most 16384 rows.
     """
 
     def __call__(
@@ -48,6 +49,17 @@ class LayerNorm(OpWrapper):
         eps: float,
     ) -> torch.Tensor:
         return _layernorm_fn(x, weight, bias, z=None, eps=eps)
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        eps: float,
+    ) -> None:
+        # The kernel's row offsets are int32: a larger `x` wraps and returns plausible rows.
+        if x.numel() >= 2**31:
+            raise AssertionError(f"x has {x.numel()} elements; the kernel's int32 offsets wrap")
 
     def reference(
         self,

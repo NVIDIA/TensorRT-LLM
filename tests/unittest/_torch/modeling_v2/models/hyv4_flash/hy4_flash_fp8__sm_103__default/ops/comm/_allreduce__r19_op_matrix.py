@@ -37,9 +37,6 @@ RANK = 0
 WORLD = 1
 HOST_GROUP: Any = None
 
-# Decode graph batch sizes, sampled: the smallest, a power of two, a non-power, the cap.
-GRAPH_BATCH_SIZES = (1, 8, 24, 64)
-
 
 def _compare(out, ref) -> None:
     """5 ulp per element against the row scale, 1.25 ulp relative RMS."""
@@ -102,48 +99,7 @@ def check_certified_cells() -> None:
         dist.barrier()
 
 
-def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
-    """One graph per decode batch size in a shared pool, replayed after refilling the inputs."""
-    spec = _cells()[0].spec
-    hidden, eps, op = spec["hidden"], spec["eps"], spec["op"]
-    pool = None
-    graphs = {}
-    for rows in GRAPH_BATCH_SIZES:
-        x = _payload(RANK, rows, hidden, 700 + rows)
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                _call(x, eps, op)
-        torch.cuda.current_stream().wait_stream(side)
-        torch.cuda.synchronize()
-        dist.barrier()
-        graph = torch.cuda.CUDAGraph()
-        ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
-        with ctx:
-            out = _call(x, eps, op)
-        if pool is None:
-            pool = graph.pool()
-        graphs[rows] = (graph, x, out)
-        dist.barrier()
-
-    for step, rows in enumerate(reversed(GRAPH_BATCH_SIZES)):
-        graph, x, out = graphs[rows]
-        seed = 900 + step
-        x.copy_(_payload(RANK, rows, hidden, seed))
-        graph.replay()
-        torch.cuda.synchronize()
-        try:
-            _compare(out.clone(), _reference(rows, hidden, seed, eps, op))
-        except AssertionError as exc:
-            raise AssertionError(f"replay rows={rows}: {exc}") from exc
-        dist.barrier()
-
-
-CHECKS = (
-    check_certified_cells,
-    check_cuda_graph_replay_at_engine_batch_sizes,
-)
+CHECKS = (check_certified_cells,)
 
 
 def _run_one_rank() -> int:

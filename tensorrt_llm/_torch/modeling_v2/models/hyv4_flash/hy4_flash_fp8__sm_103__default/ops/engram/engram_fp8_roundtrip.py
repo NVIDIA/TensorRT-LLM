@@ -35,6 +35,9 @@ class EngramFp8Roundtrip(OpWrapper):
     computes a different function on dim rows (amax below 2e-3).
     """
 
+    # MV2-EXCEPTION(op): the round trip is plain PyTorch, about 9 ATen launches.
+    # `quantize_e4m3_activation` floors the scale at 1 / (448 * 512) and so computes a different
+    # function, so this stays one op until a kernel with HF's 1e-12 floor exists.
     def __call__(self, rows: torch.Tensor) -> torch.Tensor:
         scale = rows.abs().amax(dim=-1, keepdim=True).clamp_min(_SCALE_MIN) / _E4M3_MAX
         quantized = (rows / scale).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)

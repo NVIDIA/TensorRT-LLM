@@ -52,6 +52,11 @@ class Gelu(OpWrapper):
             why="merger envelope: 4096 merged blocks from 16384 patches x 4608 bf16",
             spec=dict(shape=(4096, MERGER_WIDTH), dtype=torch.bfloat16, lo=-16.0, hi=16.0),
         ),
+        Cell(
+            why="fp32 over [-4, 4]: the tanh GELU is within about one bf16 ulp of the erf form, so "
+            "only fp32 tells the two apart",
+            spec=dict(shape=(512, MLP_WIDTH), dtype=torch.float32, lo=-4.0, hi=4.0),
+        ),
     )
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:

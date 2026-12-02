@@ -138,23 +138,6 @@ def test_block_prepare_certified_cells(cell, certifying) -> None:  # noqa: F811 
         assert torch.equal(a, b), f"{name} differs in {int((a != b).sum())} of {a.numel()} elements"
 
 
-def test_block_activity_follows_ownership_not_acceptance() -> None:
-    """A request that accepted nothing still drafts; one whose block leaves its pages does not."""
-    zero = _prepare_args(dict(gens=3, accepted="zero", pages=8), seed=0)
-    out = prepare(**zero)
-    assert out.active.tolist() == [True, True, True]
-    width = BLOCK_WIDTH
-    anchors = zero["target_positions"][zero["query_start_loc"][:3]] + 1
-    assert torch.equal(out.anchors, anchors)
-    assert torch.equal(out.positions.view(3, width)[:, 0], anchors)
-    assert torch.equal(out.block_ids.view(3, width)[:, 0], zero["bonus"])
-    assert int(out.slots.min()) >= 0
-    hole = _prepare_args(dict(gens=2, pos_offset=24, accepted="all", pages=8, unowned=True), 0)
-    out = prepare(**hole)
-    assert out.active.tolist() == [False, True]
-    assert bool((out.slots.view(2, width)[0] == PAD_SLOT_ID).all())
-
-
 @pytest.mark.parametrize("cell", INDICES_CELLS, ids=[c.why[:44] for c in INDICES_CELLS])
 def test_block_indices_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture
     certifying(indices)

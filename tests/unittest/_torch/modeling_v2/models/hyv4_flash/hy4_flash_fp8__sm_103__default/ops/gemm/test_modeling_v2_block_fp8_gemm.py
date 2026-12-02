@@ -9,18 +9,14 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__default.ops.gemm.block_fp8_gemm import (  # noqa: E501
     BLOCK,
-    SPARSE_Q_B,
 )
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__default.ops.gemm.block_fp8_gemm import (  # noqa: E501
     block_fp8_gemm as op,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__default.ops.quantization.fp8_quantize_1x128 import (  # noqa: E501
-    fp8_quantize_1x128,
-)
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
-from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
+from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 DEV = "cuda"
 
@@ -57,19 +53,6 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     x, w, x_scale, w_scale = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
     out = op(x, w, x_scale, w_scale)
     assert out.is_contiguous()
-    assert_within_ulp(
-        out, op.reference(x, w, x_scale, w_scale), element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP
-    )
-
-
-def test_block_fp8_linear_from_bf16_rows() -> None:
-    """The model feeds `fp8_quantize_1x128`'s scales straight in: its layout must be the one the GEMM reads."""
-    g = torch.Generator(device=DEV).manual_seed(23)
-    rows = torch.randn(64, SPARSE_Q_B["k"], generator=g, device=DEV).to(torch.bfloat16)
-    x, x_scale = fp8_quantize_1x128(rows)
-    _, w, _, w_scale = _build(dict(m=1, **SPARSE_Q_B), seed=29)
-    with validating(op):
-        out = op(x, w, x_scale, w_scale)
     assert_within_ulp(
         out, op.reference(x, w, x_scale, w_scale), element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP
     )

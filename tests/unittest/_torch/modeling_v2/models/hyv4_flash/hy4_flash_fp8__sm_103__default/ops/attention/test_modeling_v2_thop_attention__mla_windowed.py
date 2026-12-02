@@ -41,7 +41,6 @@ from _validating import assert_within_ulp, certifying, validating  # noqa: E402,
 
 assert torch.cuda.is_available(), "the mla_windowed entry requires a CUDA device"
 
-NUM_HEADS_SWA = 64
 KV_LORA_RANK = 512
 QK_NOPE_HEAD_DIM = 192
 QK_ROPE_HEAD_DIM = 64
@@ -1013,6 +1012,9 @@ def _run_cell(cell) -> None:
     assert quant_mode in (0, QUANT_MODE_FP8_KV_CACHE), quant_mode
     fp8 = quant_mode == QUANT_MODE_FP8_KV_CACHE
     chunked = spec["use_paged_context_fmha"]
+    # The model's own context call passes K/V explicitly with `latent_cache=None`, as the
+    # paged-context path does, but without paged-context FMHA.
+    explicit = chunked or spec.get("explicit_kv", False)
     max_batch = spec["max_num_requests"]
     decode = spec["decode"]
     # Context is `prefill` (fresh) or `cached` + `new` (a chunk over a prefix).
@@ -1020,7 +1022,7 @@ def _run_cell(cell) -> None:
     new = spec.get("new", spec.get("prefill", 0) - cached)
     prefill = cached + new
     assert prefill == spec.get("prefill", prefill), (cached, new, spec.get("prefill"))
-    assert (cached == 0) or chunked, "a cached prefix needs the paged-context path"
+    assert (cached == 0) or explicit, "a cached prefix needs explicit K/V"
     history = prefill + decode
 
     env = _Hy4MlaEnv(
@@ -1040,7 +1042,7 @@ def _run_cell(cell) -> None:
         env.add_request(rid)
 
     # Context phase.
-    if chunked:
+    if explicit:
         rows = torch.randn(max_batch, prefill, LATENT_DIM, dtype=torch.bfloat16, device="cuda")
         for rid in request_ids:
             env.write_latent_rows(rid, env.rope_latent_rows(rows[rid], 0))
@@ -1222,20 +1224,3 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     _arch_of_this_device()
     certifying(op)
     _run_cell(cell)
-
-
-def test_context_accepts_the_qk_width(certifying) -> None:  # noqa: F811
-    """The model's own context call passes `head_size` = qk width 256, not the cells' 576."""
-    _arch_of_this_device()
-    torch.manual_seed(5)
-    heads = NUM_HEADS_SWA
-    env = _Hy4MlaEnv(heads, max_batch=1, max_history=64, head_size=QK_HEAD_DIM)
-    certifying(op)
-    env.sinks = _sinks(heads, 5)
-    env.add_request(0)
-    q, k, v, latent = _random_context_inputs(64, heads)
-    q_pre, k_pre, latent_pre = q.clone(), k.clone(), latent.clone()
-    out = env.call_context([0], [64], q, k, v, latent)
-    q_ref, k_ref = _append_operands(env, q_pre, k_pre, latent_pre, [64])
-    ref = _context_reference(env, q_ref, k_ref, v, [64], [64])
-    _compare(out, ref, fp8=False)

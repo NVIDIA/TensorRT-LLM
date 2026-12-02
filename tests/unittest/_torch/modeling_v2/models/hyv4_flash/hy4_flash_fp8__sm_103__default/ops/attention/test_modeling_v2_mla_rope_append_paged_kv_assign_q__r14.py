@@ -30,7 +30,6 @@ from _validating import certifying  # noqa: E402,F401 — path above; fixture by
 
 assert torch.cuda.is_available(), "mla_rope_append_paged_kv_assign_q requires a CUDA device"
 
-NUM_HEADS_SWA = 64
 KV_LORA_RANK = 512
 QK_ROPE_HEAD_DIM = 64
 QK_NOPE_HEAD_DIM = 192
@@ -150,20 +149,6 @@ class _MlaCtxEnv:
         metadata.prepare()
         return metadata
 
-    def rope_ref(self, x: torch.Tensor, positions: List[int]) -> torch.Tensor:
-        """GPT-J interleaved rotation of the last dim in fp32, rounded once to x's dtype."""
-        half = self.rope_size // 2
-        table = self.rotary_cos_sin.view(-1, self.rope_size, 2)
-        pos = torch.tensor(positions, dtype=torch.long, device="cuda")
-        shape = [len(positions)] + [1] * (x.dim() - 2) + [half]
-        cos = table[pos, :half, 0].view(shape)
-        sin = table[pos, :half, 1].view(shape)
-        pairs = x.float().reshape(*x.shape[:-1], half, 2)
-        out = torch.empty_like(pairs)
-        out[..., 0] = pairs[..., 0] * cos - pairs[..., 1] * sin
-        out[..., 1] = pairs[..., 0] * sin + pairs[..., 1] * cos
-        return out.reshape(x.shape).to(x.dtype)
-
     def pool_tensor(self) -> torch.Tensor:
         return self.kv_cache_manager.get_buffers(0)
 
@@ -254,16 +239,24 @@ def _drive(
     )
     torch.cuda.synchronize()
 
-    # q and latent_cache: rope tails rotated in place, the rest bitwise untouched.
+    table = env.rotary_cos_sin.view(-1, env.rope_size, 2)
+    pos = torch.tensor(positions, dtype=torch.long, device="cuda")
+    cos_rows = table[pos, : env.rope_size // 2, 0]
+    sin_rows = table[pos, : env.rope_size // 2, 1]
+
+    # q and latent_cache: rope tails rotated in place as the entry's reference rotates them, the
+    # rest bitwise untouched.
     q_heads = q.view(num_tokens, num_heads, env.q_head_size)
     q_orig_heads = q_orig.view(num_tokens, num_heads, env.q_head_size)
-    torch.testing.assert_close(
-        q_heads[..., nope:], env.rope_ref(q_orig_heads[..., nope:], positions)
+    want_q = op.reference(
+        q_orig_heads, cos_rows[:, None], sin_rows[:, None], env.rope_size, None, env.torch_dtype
     )
+    torch.testing.assert_close(q_heads[..., nope:], want_q[..., nope:])
     _assert_bytes_equal(q_heads[..., :nope], q_orig_heads[..., :nope], "q nope")
-    torch.testing.assert_close(
-        latent_cache[:, lora:], env.rope_ref(latent_orig[:, lora:], positions)
+    want_latent = op.reference(
+        latent_orig, cos_rows, sin_rows, env.rope_size, None, env.torch_dtype
     )
+    torch.testing.assert_close(latent_cache[:, lora:], want_latent[:, lora:])
     _assert_bytes_equal(latent_cache[:, :lora], latent_orig[:, :lora], "compressed_kv")
     if env.fp8_pool:
         # The in-place rotations stay unquantized; the context FMHA quantizes q itself.
@@ -271,10 +264,6 @@ def _drive(
             assert _e4m3_roundtrip_fraction(values) < MAX_E4M3_ROUNDTRIP_FRACTION
 
     # Appended rows match the entry's reference; cached prefixes are bitwise kept.
-    table = env.rotary_cos_sin.view(-1, env.rope_size, 2)
-    pos = torch.tensor(positions, dtype=torch.long, device="cuda")
-    cos_rows = table[pos, : env.rope_size // 2, 0]
-    sin_rows = table[pos, : env.rope_size // 2, 1]
     row_start = 0
     for s in range(num_contexts):
         rid = request_ids[s]
@@ -324,7 +313,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     env = _MlaCtxEnv(
         spec["head_num"],
         fp8_pool=fp8_pool,
-        orig_quant=1.0 if fp8_pool else None,
+        orig_quant=spec.get("orig_quant", 1.0) if fp8_pool else None,
         tokens_per_block=spec["tokens_per_block"],
         nope_size=spec["nope_size"],
         rope_size=spec["rope_size"],
@@ -332,17 +321,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     )
     certifying(op)
     try:
-        _drive(env, spec["cached"], spec["new"])
-    finally:
-        env.shutdown()
-
-
-def test_fp8_kv_trailing_generation_seqs_ignored() -> None:
-    """Two context sequences (one filling a page exactly, one starting on a page's last slot) followed by
-    two generation sequences: only the context rows may be written."""
-    torch.manual_seed(23)
-    env = _MlaCtxEnv(NUM_HEADS_SWA, fp8_pool=True, orig_quant=1.0 / 1.5)
-    try:
-        _drive(env, cached=[96, 31, 200, 77], new=[32, 33, 1, 1], num_contexts=2)
+        _drive(env, spec["cached"], spec["new"], spec.get("num_contexts"))
     finally:
         env.shutdown()

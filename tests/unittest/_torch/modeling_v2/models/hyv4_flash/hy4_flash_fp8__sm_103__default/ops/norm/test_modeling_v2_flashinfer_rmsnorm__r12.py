@@ -24,7 +24,9 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     spec = cell.spec
     g = torch.Generator(device="cuda").manual_seed(zlib.crc32(cell.why.encode()) % 2**31)
-    x = torch.randn(spec["shape"], generator=g, device="cuda").to(spec["dtype"])
+    rows, width = spec["shape"]
+    stride = spec.get("row_stride", width)
+    x = torch.randn(rows, stride, generator=g, device="cuda").to(spec["dtype"])[:, :width]
     weight = torch.randn(spec["shape"][-1], generator=g, device="cuda").to(spec["dtype"])
     out = op(x, weight, spec["eps"])
     assert out.data_ptr() != x.data_ptr(), "the op must return a new tensor"

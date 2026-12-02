@@ -52,11 +52,33 @@ class Reducescatter(OpWrapper):
             why="prefill chunk: 5120 rows per rank, hidden 3072",
             spec=dict(rows_per_rank=5120, trailing=(3072,), dtype=torch.bfloat16, sizes=None),
         ),
+        Cell(
+            why="eager attention-DP step, uneven slices per rank: [1, 5, 9, 13]",
+            spec=dict(
+                rows_per_rank=None, trailing=(3072,), dtype=torch.bfloat16, sizes=(1, 5, 9, 13)
+            ),
+        ),
+        Cell(
+            why="eager attention-DP step with a rank whose slice is empty: [0, 3, 5, 7]",
+            spec=dict(
+                rows_per_rank=None, trailing=(3072,), dtype=torch.bfloat16, sizes=(0, 3, 5, 7)
+            ),
+        ),
+        Cell(
+            why="one rank's 2048-row prefill slice beside decode slices: [2048, 1, 389, 777]",
+            spec=dict(
+                rows_per_rank=None,
+                trailing=(3072,),
+                dtype=torch.bfloat16,
+                sizes=(2048, 1, 389, 777),
+            ),
+        ),
     )
 
     note = """
-    The cells hold the even split (`sizes=None`, an equalized decode step); the ragged
-    split an eager attention-DP step passes is covered by the op matrix, not a cell.
+    `sizes=None` is the even split of an equalized decode step; `rows_per_rank` is then every
+    slice's height. A ragged cell names each of four ranks' slices in `sizes`, as an eager
+    attention-DP step passes them.
     """
 
     def __call__(

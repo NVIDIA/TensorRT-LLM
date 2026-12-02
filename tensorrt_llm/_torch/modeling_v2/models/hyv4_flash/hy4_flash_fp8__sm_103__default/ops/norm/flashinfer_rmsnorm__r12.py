@@ -29,12 +29,12 @@ class FlashinferRmsnorm(OpWrapper):
             spec=dict(shape=(5120, 1024), dtype=torch.bfloat16, eps=1e-6),
         ),
         Cell(
-            why="decode: kv_a_layernorm over the kv_lora rank",
-            spec=dict(shape=(1, 512), dtype=torch.bfloat16, eps=1e-6),
+            why="decode: kv_a_layernorm over the first 512 of kv_a's 576 columns",
+            spec=dict(shape=(1, 512), dtype=torch.bfloat16, eps=1e-6, row_stride=576),
         ),
         Cell(
-            why="prefill chunk: kv_a_layernorm over 5120 rows",
-            spec=dict(shape=(5120, 512), dtype=torch.bfloat16, eps=1e-6),
+            why="prefill chunk: kv_a_layernorm, 5120 rows of 512 at row stride 576",
+            spec=dict(shape=(5120, 512), dtype=torch.bfloat16, eps=1e-6, row_stride=576),
         ),
         Cell(
             why="decode: post_proj_norm over 32 sparse heads x v_head 256",
@@ -61,8 +61,24 @@ class FlashinferRmsnorm(OpWrapper):
             spec=dict(shape=(5120, 3072), dtype=torch.bfloat16, eps=1e-6),
         ),
         Cell(
-            why="engram: 16 per-head norms over 96 at a 5120-token chunk, the most rows",
-            spec=dict(shape=(81920, 96), dtype=torch.bfloat16, eps=1e-6),
+            why="engram: one per-head norm, 5120 rows of 96 at the gathered row stride 1536",
+            spec=dict(shape=(5120, 96), dtype=torch.bfloat16, eps=1e-6, row_stride=1536),
+        ),
+        Cell(
+            why="vision merger norm over one 2048-pixel frame: 16384 patches x 1152",
+            spec=dict(shape=(16384, 1152), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="DFly2 fusion enorm on the block's column 0: 64 rows at row stride 6 x 3072",
+            spec=dict(shape=(64, 3072), dtype=torch.bfloat16, eps=1e-5, row_stride=18432),
+        ),
+        Cell(
+            why="DFly2 correction hidden_norm on one draft column: 64 rows at stride 5 x 3072",
+            spec=dict(shape=(64, 3072), dtype=torch.bfloat16, eps=1e-5, row_stride=15360),
+        ),
+        Cell(
+            why="DFly2 fusion hnorm / correction embed_norm: 64 contiguous rows of 3072",
+            spec=dict(shape=(64, 3072), dtype=torch.bfloat16, eps=1e-5),
         ),
         Cell(
             why="indexer: token_key_norm/key_norm over 5120 context rows",
@@ -76,7 +92,8 @@ class FlashinferRmsnorm(OpWrapper):
 
     note = """
     Registered only when flashinfer is importable (`IS_FLASHINFER_AVAILABLE`). The CUDA-JIT path
-    (`FLASHINFER_USE_CUDA_NORM=1`) is not certified.
+    (`FLASHINFER_USE_CUDA_NORM=1`) is not certified. A cell's `row_stride` is the row stride of a
+    view into a wider buffer (the kernel reads `stride(0)`); without it the rows are contiguous.
     """
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:

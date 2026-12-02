@@ -125,6 +125,55 @@ class ThopAttention(OpWrapper):
             ),
         ),
         Cell(
+            why="the model's context call: explicit K/V, latent_cache None, head_size 256, "
+            "one request's fresh 600-token prefill whose late rows see only the 512-token "
+            "window, then one decode",
+            spec=dict(
+                _HY4_SWA, head_size=256, explicit_kv=True, max_num_requests=1, prefill=600, decode=1
+            ),
+        ),
+        Cell(
+            why="the model's context call over a cached prefix (chunked prefill or block reuse): "
+            "explicit K/V over 512 cached and 32 new rows, head_size 256, then one decode",
+            spec=dict(
+                _HY4_SWA,
+                head_size=256,
+                explicit_kv=True,
+                max_num_requests=1,
+                cached=512,
+                new=32,
+                decode=1,
+            ),
+        ),
+        Cell(
+            why="the model's context call at the tp4 shard: 16 q heads, 64 requests with a "
+            "64-token prefill each, explicit K/V, head_size 256, then one decode each",
+            spec=dict(
+                _HY4_SWA,
+                num_heads=16,
+                num_kv_heads=16,
+                head_size=256,
+                explicit_kv=True,
+                prefill=64,
+                decode=1,
+            ),
+        ),
+        Cell(
+            why="the sparse layers' plain decode at the tp4 shard: 8 q / 1 kv head, one row "
+            "each over the top-k index selection passed as sparse_attn_indices",
+            spec=dict(_HY4_DFLY_BLOCK, predicted_tokens_per_seq=1, max_num_requests=64),
+        ),
+        Cell(
+            why="the sparse layers' DFly2 verify under attention DP (dep4): 32 q heads, 64 "
+            "requests x 6 rows, each row reading its own selection",
+            spec=dict(_HY4_DFLY_BLOCK, num_heads=32, max_num_requests=64),
+        ),
+        Cell(
+            why="the sparse layers' DFly2 verify at the tep8 shard: 4 q heads, 64 requests x 6 "
+            "rows, each row reading its own selection",
+            spec=dict(_HY4_DFLY_BLOCK, num_heads=4, max_num_requests=64),
+        ),
+        Cell(
             why="the ctx engine's sparse layers at attn_tp 2: 16 q / 1 kv "
             "head, one decode each over the top-k index selection passed as "
             "sparse_attn_indices",
@@ -183,9 +232,11 @@ class ThopAttention(OpWrapper):
     )
 
     note = """
-    The MLA generation path does not apply the window (`MLA::enqueueGeneration` hard-codes it to -1), so a
-    decode over a history longer than the window also reads aged-out ring slots. The drafter's block call
-    must pass the writer's count through the block's last row as `sequence_length`, not the device KV length.
+    A dense MLA decode over a history longer than `attention_window_size` reaches back `window - 1` keys
+    before the current one (`MLA::enqueueGeneration`); a token-sparse call ignores the window and reads its
+    selection. The drafter's block call must pass the writer's count through the block's last row as
+    `sequence_length`, not the device KV length. `explicit_kv` cells are the model's own context call:
+    `latent_cache=None`, K/V passed explicitly over prefix and new rows, `head_size` the qk width 256.
     """
 
     def __call__(

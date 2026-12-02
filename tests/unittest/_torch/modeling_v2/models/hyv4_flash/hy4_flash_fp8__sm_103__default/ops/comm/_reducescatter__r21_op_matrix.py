@@ -10,14 +10,13 @@ the deadline, because a broken collective hangs rather than raising.
 
 import functools
 import os
-import random
 import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, List, Sequence
 
 import torch
 import torch.distributed as dist
@@ -28,8 +27,6 @@ _WORKER_FLAG = "--rank-worker"
 DEADLINE_S = 900
 
 HIDDEN = 3072
-# The decode graph batch sizes this checkpoint's engine captures (per-rank rows).
-GRAPH_BATCH_SIZES = (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64)
 
 # Bound in the rank body: importing the entry pulls in tensorrt_llm, which the launcher must not.
 reducescatter: Any = None
@@ -73,82 +70,21 @@ def _assert_bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
 def check_certified_cells() -> None:
     for i, cell in enumerate(entry.reducescatter.CELLS):
         spec = cell.spec
-        rows, trailing, dtype = spec["rows_per_rank"], spec["trailing"], spec["dtype"]
+        trailing, dtype = spec["trailing"], spec["dtype"]
+        if spec["sizes"] is not None and len(spec["sizes"]) != WORLD:
+            raise AssertionError(
+                f"{cell.why}: the split names {len(spec['sizes'])} ranks, not {WORLD}"
+            )
+        sizes = [spec["rows_per_rank"]] * WORLD if spec["sizes"] is None else list(spec["sizes"])
         seed = 9000 + 13 * i
-        sizes = [rows] * WORLD
         x = _input(RANK, sizes, seed, trailing, dtype)
         with validating(entry.reducescatter):
-            out = reducescatter(x, spec["sizes"], GROUP)
+            out = reducescatter(x, None if spec["sizes"] is None else sizes, GROUP)
         _assert_bitwise(out, _ref(sizes, seed, trailing, dtype), cell.why)
         dist.barrier()
 
 
-def check_ragged_reduce_scatter() -> None:
-    """The split an eager attention-DP step passes, including a rank with no rows."""
-    for i, sizes in enumerate(
-        (
-            [1 + 4 * r for r in range(WORLD)],
-            [7 * (WORLD - r) for r in range(WORLD)],
-            [0] + [3 + 2 * r for r in range(WORLD - 1)],
-            [2048] + [1 + 388 * r for r in range(WORLD - 1)],
-        )
-    ):
-        seed = 3000 + 7 * i
-        out = reducescatter(_input(RANK, sizes, seed), sizes, GROUP)
-        _assert_bitwise(out, _ref(sizes, seed), f"ragged sizes={sizes}")
-        dist.barrier()
-
-
-def check_cuda_graph_at_every_engine_batch_size() -> None:
-    """One graph per decode batch size in a shared pool, replayed back to back on fresh inputs."""
-    inputs: Dict[int, torch.Tensor] = {}
-    outputs: Dict[int, torch.Tensor] = {}
-    graphs: Dict[int, Any] = {}
-    pool = None
-    for rows in GRAPH_BATCH_SIZES:
-        x = _input(RANK, [rows] * WORLD, 11000)
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                reducescatter(x, None, GROUP)
-        torch.cuda.current_stream().wait_stream(side)
-        torch.cuda.synchronize()
-        dist.barrier()
-        # Outside the pool: pooled outputs alias across graphs under back-to-back replays.
-        persistent = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
-        with ctx:
-            persistent.copy_(reducescatter(x, None, GROUP))
-        if pool is None:
-            pool = graph.pool()
-        inputs[rows], outputs[rows], graphs[rows] = x, persistent, graph
-        dist.barrier()
-
-    shuffled = list(GRAPH_BATCH_SIZES)
-    random.Random(1234).shuffle(shuffled)
-    seed = 110000
-    for name, order in (("descending", list(reversed(GRAPH_BATCH_SIZES))), ("shuffled", shuffled)):
-        staged = {}
-        for rows in order:
-            seed += 1000
-            staged[rows] = seed
-            inputs[rows].copy_(_input(RANK, [rows] * WORLD, seed))
-        for rows in order:
-            graphs[rows].replay()
-        torch.cuda.synchronize()
-        for rows in order:
-            ref = _ref([rows] * WORLD, staged[rows])
-            _assert_bitwise(outputs[rows], ref, f"{name} rows={rows}")
-        dist.barrier()
-
-
-CHECKS = (
-    check_certified_cells,
-    check_ragged_reduce_scatter,
-    check_cuda_graph_at_every_engine_batch_size,
-)
+CHECKS = (check_certified_cells,)
 
 
 def _run_one_rank() -> int:

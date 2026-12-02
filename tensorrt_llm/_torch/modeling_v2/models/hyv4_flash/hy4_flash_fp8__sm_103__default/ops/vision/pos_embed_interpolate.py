@@ -178,6 +178,11 @@ class PosEmbedInterpolate(OpWrapper):
             )
         if min(t, h, w) <= 0:
             raise AssertionError(f"t, h, w must be positive, got t={t} h={h} w={w}")
+        if t * h * w * embed_weight.shape[1] >= 2**31:
+            raise AssertionError(
+                f"t*h*w*hidden = {t * h * w * embed_weight.shape[1]} overflows the kernel's int32 "
+                "output offset"
+            )
 
     def reference(
         self,

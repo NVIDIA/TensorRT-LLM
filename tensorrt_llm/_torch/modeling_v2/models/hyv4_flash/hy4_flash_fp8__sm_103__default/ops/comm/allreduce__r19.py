@@ -95,19 +95,12 @@ class Allreduce(OpWrapper):
             why="a 5120-token prefill chunk, world 4",
             spec=dict(world=4, rows=5120, **_HYV4),
         ),
-        Cell(
-            why="decode, one token, world 8 over two trays",
-            spec=dict(world=8, rows=1, **_HYV4),
-        ),
-        Cell(
-            why="a decode batch, world 8 over two trays",
-            spec=dict(world=8, rows=64, **_HYV4),
-        ),
-        Cell(
-            why="a 5120-token prefill chunk, world 8 over two trays",
-            spec=dict(world=8, rows=5120, **_HYV4),
-        ),
     )
+
+    note = """
+    World 8 (tep8, two trays) has no cell: no CI stage runs eight ranks of the op matrix, so the
+    tep8 accuracy case is its only check.
+    """
 
     def __call__(
         self,

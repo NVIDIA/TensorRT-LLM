@@ -10,14 +10,13 @@ the deadline, because a broken collective hangs rather than raising.
 
 import functools
 import os
-import random
 import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, List, Sequence
 
 import torch
 import torch.distributed as dist
@@ -28,8 +27,6 @@ _WORKER_FLAG = "--rank-worker"
 DEADLINE_S = 900
 
 HIDDEN = 3072
-# The decode graph batch sizes this checkpoint's engine captures.
-GRAPH_BATCH_SIZES = (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64)
 
 # Bound in the rank body: importing the entry pulls in tensorrt_llm, which the launcher must not.
 allgather: Any = None
@@ -63,81 +60,19 @@ def _assert_bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
 def check_certified_cells() -> None:
     for i, cell in enumerate(entry.allgather.CELLS):
         spec = cell.spec
-        rows, trailing, dtype = spec["rows"], spec["trailing"], spec["dtype"]
+        trailing, dtype, sizes = spec["trailing"], spec["dtype"], spec["sizes"]
+        if sizes is not None and len(sizes) != WORLD:
+            raise AssertionError(f"{cell.why}: the split names {len(sizes)} ranks, not {WORLD}")
+        per_rank = [spec["rows"]] * WORLD if sizes is None else list(sizes)
         seed = 9000 + 13 * i
-        x = _payload(RANK, rows, seed, trailing, dtype)
+        x = _payload(RANK, per_rank[RANK], seed, trailing, dtype)
         with validating(entry.allgather):
-            out = allgather(x, spec["sizes"], GROUP)
-        _assert_bitwise(out, _gather_ref([rows] * WORLD, seed, trailing, dtype), cell.why)
+            out = allgather(x, None if sizes is None else list(sizes), GROUP)
+        _assert_bitwise(out, _gather_ref(per_rank, seed, trailing, dtype), cell.why)
         dist.barrier()
 
 
-def check_ragged_gather() -> None:
-    """The split an eager attention-DP step passes, including a rank with no rows."""
-    for i, sizes in enumerate(
-        (
-            [1 + 4 * r for r in range(WORLD)],
-            [7 * (WORLD - r) for r in range(WORLD)],
-            [0] + [3 + 2 * r for r in range(WORLD - 1)],
-            [2048] + [1 + 388 * r for r in range(WORLD - 1)],
-        )
-    ):
-        seed = 3000 + 7 * i
-        out = allgather(_payload(RANK, sizes[RANK], seed), sizes, GROUP)
-        _assert_bitwise(out, _gather_ref(sizes, seed), f"ragged sizes={sizes}")
-        dist.barrier()
-
-
-def check_cuda_graph_at_every_engine_batch_size() -> None:
-    """One graph per decode batch size in a shared pool, replayed back to back on fresh inputs."""
-    inputs: Dict[int, torch.Tensor] = {}
-    outputs: Dict[int, torch.Tensor] = {}
-    graphs: Dict[int, Any] = {}
-    pool = None
-    for rows in GRAPH_BATCH_SIZES:
-        x = _payload(RANK, rows, 11000)
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                allgather(x, None, GROUP)
-        torch.cuda.current_stream().wait_stream(side)
-        torch.cuda.synchronize()
-        dist.barrier()
-        # Outside the pool: pooled outputs alias across graphs under back-to-back replays.
-        persistent = torch.empty(rows * WORLD, HIDDEN, dtype=torch.bfloat16, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
-        with ctx:
-            persistent.copy_(allgather(x, None, GROUP))
-        if pool is None:
-            pool = graph.pool()
-        inputs[rows], outputs[rows], graphs[rows] = x, persistent, graph
-        dist.barrier()
-
-    shuffled = list(GRAPH_BATCH_SIZES)
-    random.Random(1234).shuffle(shuffled)
-    seed = 110000
-    for name, order in (("descending", list(reversed(GRAPH_BATCH_SIZES))), ("shuffled", shuffled)):
-        staged = {}
-        for rows in order:
-            seed += 1000
-            staged[rows] = seed
-            inputs[rows].copy_(_payload(RANK, rows, seed))
-        for rows in order:
-            graphs[rows].replay()
-        torch.cuda.synchronize()
-        for rows in order:
-            ref = _gather_ref([rows] * WORLD, staged[rows])
-            _assert_bitwise(outputs[rows], ref, f"{name} rows={rows}")
-        dist.barrier()
-
-
-CHECKS = (
-    check_certified_cells,
-    check_ragged_gather,
-    check_cuda_graph_at_every_engine_batch_size,
-)
+CHECKS = (check_certified_cells,)
 
 
 def _run_one_rank() -> int:

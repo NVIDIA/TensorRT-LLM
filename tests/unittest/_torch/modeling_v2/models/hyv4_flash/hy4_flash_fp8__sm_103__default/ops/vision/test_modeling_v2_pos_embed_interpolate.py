@@ -51,13 +51,7 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     result = op(table, s["t"], s["h"], s["w"], s["position_edge"], s["dtype"])
     ref = op.reference(table, s["t"], s["h"], s["w"], s["position_edge"], s["dtype"])
     assert_within_ulp(result, ref, _ELEMENT_ULP, _RMS_ULP)
-
-
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_matches_the_hf_reference(cell) -> None:
-    """The HF path through `F.interpolate`, whose identity at the table's own size the reference mirrors by hand."""
-    s = cell.spec
-    table = _table(s, seed=_seed(cell.why) + 1)
-    result = op(table, s["t"], s["h"], s["w"], s["position_edge"], s["dtype"])
+    # The HF path through `F.interpolate`, whose identity at the table's own size the reference
+    # mirrors by hand.
     hf = _hf_path(table, s["t"], s["h"], s["w"], s["position_edge"], s["dtype"])
     assert_within_ulp(result, hf, _ELEMENT_ULP, _RMS_ULP)

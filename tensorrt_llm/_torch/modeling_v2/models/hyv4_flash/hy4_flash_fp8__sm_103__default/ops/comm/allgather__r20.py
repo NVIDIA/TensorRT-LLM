@@ -37,11 +37,24 @@ class Allgather(OpWrapper):
             why="prefill chunk: 5120 rows, trailing 3072",
             spec=dict(rows=5120, trailing=(3072,), dtype=torch.bfloat16, sizes=None),
         ),
+        Cell(
+            why="eager attention-DP step, uneven rows per rank: [1, 5, 9, 13]",
+            spec=dict(rows=None, trailing=(3072,), dtype=torch.bfloat16, sizes=(1, 5, 9, 13)),
+        ),
+        Cell(
+            why="eager attention-DP step with a rank that holds no rows: [0, 3, 5, 7]",
+            spec=dict(rows=None, trailing=(3072,), dtype=torch.bfloat16, sizes=(0, 3, 5, 7)),
+        ),
+        Cell(
+            why="one rank's 2048-row prefill chunk beside decode rows: [2048, 1, 389, 777]",
+            spec=dict(rows=None, trailing=(3072,), dtype=torch.bfloat16, sizes=(2048, 1, 389, 777)),
+        ),
     )
 
     note = """
-    The cells hold the even split (`sizes=None`, an equalized decode step); the ragged
-    split an eager attention-DP step passes is covered by the op matrix, not a cell.
+    `sizes=None` is the even split of an equalized decode step; `rows` is then every rank's row
+    count. A ragged cell names each of four ranks' rows in `sizes`, as an eager attention-DP step
+    passes them.
     """
 
     def __call__(

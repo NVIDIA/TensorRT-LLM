@@ -56,6 +56,10 @@ class EngramBranch(OpWrapper):
     function. An fp32 `pre_gamma`/`hc_scales` would silently promote the branch to fp32.
     """
 
+    # MV2-EXCEPTION(op): the Engram branch is HF's formula in plain PyTorch, about 55 ATen
+    # launches including five GEMMs, written to be bit-identical to HF's module because no fused
+    # kernel computes it yet. It stays one op so a fused kernel can later replace it against this
+    # reference and these CELLS.
     def __call__(
         self,
         hidden_states: torch.Tensor,

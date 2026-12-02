@@ -140,15 +140,6 @@ def _build(spec, seed):
     )
 
 
-@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
-    certifying(op)
-    args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
-    out = op(*args)
-    assert out.shape == args[0].shape and out.dtype == args[0].dtype
-    assert_within_ulp(out, op.reference(*args), element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
-
-
 def _hf_forward(args):
     """``HYV4FlashEngramLayer.forward`` transcribed with the ``nn.Linear``/``nn.RMSNorm`` modules HF builds."""
     (
@@ -202,14 +193,17 @@ def _hf_forward(args):
     return engram_output.masked_fill(~engram_mask[..., None, None], 0.0)
 
 
-def test_the_entry_is_the_hf_module() -> None:
-    """Bit for bit against HF's modules: pins the rounding points and the norm eps, which the
-    reference shares with the entry and so cannot check."""
-    for layer, rows in ((31, 1), (31, 512), (1, 64)):
-        args = _build(dict(rows=rows, layer=layer), seed=layer * 1000 + rows)
-        got = op(*args)
-        want = _hf_forward(args)
-        assert torch.equal(got, want), (
-            f"layer {layer}, {rows} rows: the entry is not HF's module bit for bit "
-            f"(maxdiff {(got.float() - want.float()).abs().max().item():.4e})"
-        )
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
+def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
+    certifying(op)
+    args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
+    out = op(*args)
+    assert out.shape == args[0].shape and out.dtype == args[0].dtype
+    assert_within_ulp(out, op.reference(*args), element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
+    # Bit for bit against HF's modules: pins the rounding points and the norm eps, which the
+    # reference shares with the entry and so cannot check.
+    want = _hf_forward(args)
+    assert torch.equal(out, want), (
+        f"{cell.why}: the entry is not HF's module bit for bit "
+        f"(maxdiff {(out.float() - want.float()).abs().max().item():.4e})"
+    )

@@ -90,22 +90,106 @@ class CublasMm(OpWrapper):
             spec=dict(m=5120, k=1536, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
         Cell(
-            why="hy4 lm_head at tp4: hidden 3072 -> 30208 vocab columns",
-            spec=dict(m=1, k=3072, n=30208, dtype=torch.bfloat16, bias=False, out_dtype=None),
+            why="hy4 decode latent pre-expert: hidden 3072 -> latent 1536",
+            spec=dict(m=1, k=3072, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
         Cell(
-            why="hy4 lm_head, a 64-row block: 3072 -> 30208",
-            spec=dict(m=64, k=3072, n=30208, dtype=torch.bfloat16, bias=False, out_dtype=None),
+            why="hy4 latent pre-expert over a 5120-token chunk",
+            spec=dict(m=5120, k=3072, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
         Cell(
-            why="hy4 lm_head over a 5120-token chunk: 3072 -> 30208",
-            spec=dict(m=5120, k=3072, n=30208, dtype=torch.bfloat16, bias=False, out_dtype=None),
+            why="hy4 decode shared gate_up at attention TP 4: 3072 -> 2 x 384",
+            spec=dict(m=1, k=3072, n=768, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 shared gate_up at attention TP 4 over a 5120-token chunk",
+            spec=dict(m=5120, k=3072, n=768, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 shared gate_up at attention TP 8 (tep8): 3072 -> 2 x 192",
+            spec=dict(m=1, k=3072, n=384, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 shared gate_up under attention DP, 64 rows: 3072 -> 2 x 1536",
+            spec=dict(m=64, k=3072, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 decode shared down at attention TP 4: 384 -> hidden 3072",
+            spec=dict(m=1, k=384, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 shared down at attention TP 4 over a 5120-token chunk",
+            spec=dict(m=5120, k=384, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 decode indexer token key: hidden 3072 -> 128",
+            spec=dict(m=1, k=3072, n=128, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 indexer token key over a 5120-token chunk",
+            spec=dict(m=5120, k=3072, n=128, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 decode indexer query: q_lora 1024 -> 16 heads x 128",
+            spec=dict(m=1, k=1024, n=2048, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 indexer query over a 5120-token chunk",
+            spec=dict(m=5120, k=1024, n=2048, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 decode indexer head weights: hidden 3072 -> 16 heads",
+            spec=dict(m=1, k=3072, n=16, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="hy4 indexer head weights over a 5120-token chunk",
+            spec=dict(m=5120, k=3072, n=16, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="DFly2 decode fusion/correction gate, up: 2 x 3072 -> 3072",
+            spec=dict(m=1, k=6144, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="DFly2 fusion/correction gate, up over 64 draft requests",
+            spec=dict(m=64, k=6144, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="DFly2 decode correction down: 3072 -> 3072",
+            spec=dict(m=1, k=3072, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="DFly2 correction down over 64 draft requests",
+            spec=dict(m=64, k=3072, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="vision qkv with bias, a 512-pixel frame: 1024 patches, 1152 -> 3456",
+            spec=dict(m=1024, k=1152, n=3456, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="vision qkv with bias at the tower ceiling: 16384 patches",
+            spec=dict(m=16384, k=1152, n=3456, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="vision attention proj with bias at the tower ceiling: 1152 -> 1152",
+            spec=dict(m=16384, k=1152, n=1152, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="vision fc1 with bias at the tower ceiling: 1152 -> 4304",
+            spec=dict(m=16384, k=1152, n=4304, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="vision fc2 with bias at the tower ceiling: 4304 -> 1152",
+            spec=dict(m=16384, k=4304, n=1152, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="vision merger out with bias, 4096 merged rows: 4608 -> 3072",
+            spec=dict(m=4096, k=4608, n=3072, dtype=torch.bfloat16, bias=True, out_dtype=None),
         ),
     )
 
     note = """
-    `output_buffer_kind` and `group` are uncertified (callers leave the defaults). The lm_head cells certify the
-    width only: this target's float32 `LMHead` goes through `torch.mm`, not this op.
+    `output_buffer_kind` and `group` are uncertified (callers leave the defaults). This target's
+    float32 `LMHead` goes through `torch.mm`, not this op.
     """
 
     def __call__(

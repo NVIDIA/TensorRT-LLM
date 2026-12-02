@@ -39,7 +39,7 @@ class MlaRopeAppendPagedKvAssignQ(OpWrapper):
             spec=dict(head_num=64, cached=[0], new=[5120], quant_mode=0, **_HY4),
         ),
         Cell(
-            why="sparse context call: 32 heads, a 512-token prefill chunk over a bf16 pool",
+            why="sparse context call, or swa at the ctx engine's tp2: 32 heads, a 512-token chunk",
             spec=dict(head_num=32, cached=[0], new=[512], quant_mode=0, **_HY4),
         ),
         Cell(
@@ -53,20 +53,12 @@ class MlaRopeAppendPagedKvAssignQ(OpWrapper):
             ),
         ),
         Cell(
-            why="swa at tp4: 16 heads per rank, a 512-token prefill chunk over a bf16 pool",
+            why="swa at tp4, or sparse at the ctx engine's tp2: 16 heads, a 512-token chunk",
             spec=dict(head_num=16, cached=[0], new=[512], quant_mode=0, **_HY4),
         ),
         Cell(
             why="sparse at tp4: 8 heads per rank, a 512-token prefill chunk over a bf16 pool",
             spec=dict(head_num=8, cached=[0], new=[512], quant_mode=0, **_HY4),
-        ),
-        Cell(
-            why="swa at the ctx engine's tp2: 32 heads, a 512-token prefill chunk over a bf16 pool",
-            spec=dict(head_num=32, cached=[0], new=[512], quant_mode=0, **_HY4),
-        ),
-        Cell(
-            why="sparse at the ctx engine's tp2: 16 heads, a 512-token prefill chunk over a bf16 pool",
-            spec=dict(head_num=16, cached=[0], new=[512], quant_mode=0, **_HY4),
         ),
         Cell(
             why="the ctx engine's prefill chunk bound at tp2: 32 heads, 5120 new tokens, bf16 pool",
@@ -79,6 +71,19 @@ class MlaRopeAppendPagedKvAssignQ(OpWrapper):
         Cell(
             why="envelope's largest row at the ctx engine's tp2: 32 heads, 8192 new tokens, bf16",
             spec=dict(head_num=32, cached=[0], new=[8192], quant_mode=0, **_HY4),
+        ),
+        Cell(
+            why="fp8 pool, a mixed step: two context sequences (one filling a page, one starting "
+            "on a page's last slot) then two generation sequences whose rows are not written",
+            spec=dict(
+                head_num=64,
+                cached=[96, 31, 200, 77],
+                new=[32, 33, 1, 1],
+                num_contexts=2,
+                quant_mode=QM_FP8_KV_CACHE,
+                orig_quant=1.0 / 1.5,
+                **_HY4,
+            ),
         ),
     )
 
