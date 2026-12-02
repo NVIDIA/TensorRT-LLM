@@ -113,6 +113,19 @@ def _has_uniform_generation_query_lengths(
     return bool((query_lens == num_gen_tokens // num_generations).all())
 
 
+def _mla_context_has_q_offset(meta: "TrtllmAttentionMetadata", batch_size: int) -> bool:
+    """Return whether a request of an MLA context call has Sq != Sk.
+
+    Reads the host copies of the lengths the call passes to the kernel: the Q
+    lengths behind ``mla_prepare_ctx_cu_seqlens`` and the KV lengths behind
+    ``kv_lens_cuda_runtime``. Without host lengths, assume an offset.
+    """
+    q_lens, kv_lens = meta.seq_lens, meta.kv_lens_runtime
+    if q_lens is None or kv_lens is None or q_lens.is_cuda or kv_lens.is_cuda:
+        return True
+    return bool((q_lens[:batch_size] != kv_lens[:batch_size]).any())
+
+
 def _mla_context_capacities(
     query_length: int,
     kv_length: int,
@@ -283,7 +296,7 @@ class PrimsTSFmha(PhasedFmha):
         self._mla_decode_wrappers: dict[tuple[int, int], "BatchMLADecodePagedTSWrapper"] = {}
         self._mla_decode_plan_capacity: int | None = None
         self._mla_context_wrappers: dict[
-            tuple[int, int, int, str, bool], "BatchPrefillTSWrapper"
+            tuple[int, int, int, str, bool, bool], "BatchPrefillTSWrapper"
         ] = {}
         self._mla_context_plan_profiles: set[_MlaContextPlan] = set()
         # Leading zero of a single-request MLA context KV indptr, per device.
@@ -1565,7 +1578,10 @@ class PrimsTSFmha(PhasedFmha):
             mask_type=mask,
             window_left=-1,
         )
-        key = (params.batch_size, q_capacity, kv_capacity, mask, stats is not None)
+        # Fresh and current-chunk causal calls have Sq == Sk for every request,
+        # which admits the zero-offset causal schedule.
+        has_q_offset = mask == "causal" and _mla_context_has_q_offset(meta, params.batch_size)
+        key = (params.batch_size, q_capacity, kv_capacity, mask, stats is not None, has_q_offset)
         wrapper = self._mla_context_wrappers.get(key)
         if wrapper is None:
             if torch.cuda.is_current_stream_capturing():
@@ -1591,6 +1607,7 @@ class PrimsTSFmha(PhasedFmha):
                 packed_query=True,
                 mask_type=mask,
                 lse_mode="base2" if stats is not None else "none",
+                has_q_offset=has_q_offset,
             )
             # Planning needs only the scale operand kinds. Do not retain views
             # of the profiling workspace; every run supplies its current scales.
