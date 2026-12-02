@@ -164,8 +164,9 @@ known in advance, and a performance test takes the same path as serving.
   every step, which is the per-step functions of the ModelCore, the Targets and
   the modules, does not read environment variables, does not test whether a
   kernel exists, and has no mode flag that is rewritten on every step. A choice
-  that the engine's warmup makes, such as an autotuned tactic, counts as made at
-  load.
+  made during the engine's warmup, by the engine or by the ModelCore, such as an
+  autotuned tactic or a buffer sized at the warmup's first step, counts as made
+  at load.
 - Picking a Target by the row count of the step, or picking a kernel inside an
   op by the input shape, uses a boundary fixed at load, such as the row count up
   to which a kernel is used. The boundary is a constant, or the ModelCore fixes
@@ -207,9 +208,9 @@ known in advance, and a performance test takes the same path as serving.
 
 **Allowed exceptions**
 
-- A value that is known only at first use, such as a buffer sized by the first
-  row count seen, can be fixed and stored at first use and stay unchanged after
-  that.
+- A value that is known only at a first use that can come after the warmup,
+  such as a buffer sized by the first row count seen, can be fixed and stored at
+  first use and stay unchanged after that.
 
   ```python
   # MV2-EXCEPTION(modelcore): the row count is known only at the first step; it is decided
