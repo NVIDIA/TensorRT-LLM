@@ -169,11 +169,13 @@ class EngineRunner:
                 executor.shutdown()
             raise
         self.executor = executor
-        self.model_engine = self.executor.model_engine
-        self.resource_manager = self.executor.resource_manager
+        assert executor.model_engine is not None and executor.resource_manager is not None
+        self.model_engine = executor.model_engine
+        self.resource_manager = executor.resource_manager
         self.kv_cache_manager = self.resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
+        assert self.model_engine.model is not None
         self.model = self.model_engine.model
         self.model_config = self.model.model_config
         self._cache_regions = cache_regions(self.kv_cache_manager)
@@ -203,6 +205,7 @@ class EngineRunner:
     def _build_batch(
         self, batch_size: int, request_id_begin: int, draft_len: int, seq_len_kv_cache: int
     ) -> ScheduledRequests:
+        assert self.model_engine._runner is not None
         factory = self.model_engine._runner._dummy_requests
         config = factory._config
         width = factory.get_runtime_tokens_per_gen_step(draft_len) - 1

@@ -426,7 +426,7 @@ def test_gpt_oss_gen_engine(llm_root, world_size, tmp_path):
             }
         )
     )
-    check_call(
+    result = subprocess.run(
         [
             "./mpi_launch.sh",
             "./run.sh",
@@ -436,7 +436,16 @@ def test_gpt_oss_gen_engine(llm_root, world_size, tmp_path):
         ],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
         env={**os.environ, "NP": f"{world_size:d}", "PROFILE": "0"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
+    print(result.stdout)
+    assert result.returncode == 0
+    # A model built whole would also run: check that 4 of the 36 layers were built.
+    assert "Layer-wise benchmarks: cut to 4 layers: num_hidden_layers" in result.stdout
+    assert re.search(r"hid [1-9]\d* checkpoint tensors of layers 4\.\.35", result.stdout)
+    assert "the route refused the 4-layer config" in result.stdout
 
 
 # The pinned DeepSeek-V3-Lite NVFP4 checkpoint requires SM100+; on older
