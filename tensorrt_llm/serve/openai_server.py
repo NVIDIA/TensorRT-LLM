@@ -2463,8 +2463,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits,
                 reasoning_parser=self.generator.args.reasoning_parser,
                 backend=self.generator.args.backend)
-            response_format_guided = (request.response_format is not None and
-                                      sampling_params.guided_decoding
+            response_format_guided = (request.response_format is not None
+                                      and sampling_params.guided_decoding
                                       is not None)
             if required_tool_grammar:
                 try:

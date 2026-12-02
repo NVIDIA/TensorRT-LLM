@@ -130,8 +130,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 )
     lb = model_config.moe_load_balancer
     if lb is not None and (
-        moe_eplb_mode(model_config) == "online"
-        or getattr(lb, "layer_updates_per_iter", 0) > 0
+        moe_eplb_mode(model_config) == "online" or getattr(lb, "layer_updates_per_iter", 0) > 0
     ):
         raise NoTarget(
             "Online expert placement is not supported for Nemotron Shortcut yet; use static "
@@ -162,7 +161,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The checkpoint dimensions do not divide across the selected parallel groups."
         )
-    if not cfg.residual_in_fp32 or cfg.moe_router_bias_space != "logit" or cfg.gdp_g_clamp_value is None:
+    if (
+        not cfg.residual_in_fp32
+        or cfg.moe_router_bias_space != "logit"
+        or cfg.gdp_g_clamp_value is None
+    ):
         raise NoTarget("The decoder requires FP32 streams, logit-space routing and clamped GDP.")
     if "full_attention" in cfg.block_types or "shortcut_moe_attn" not in cfg.block_types:
         raise NoTarget(

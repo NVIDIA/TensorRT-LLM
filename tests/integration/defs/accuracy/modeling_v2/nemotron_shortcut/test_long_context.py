@@ -10,7 +10,9 @@ from tensorrt_llm.llmapi import KvCacheConfig
 from ._engine import shortcut_text_engine
 
 _PASSKEY = "74926"
-_FILLER = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.\n"
+_FILLER = (
+    "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.\n"
+)
 
 
 def _passkey_prompt(tokenizer, min_tokens: int = 4096) -> str:

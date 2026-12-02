@@ -34,9 +34,7 @@ def col_window(start: int, width: int) -> tuple[slice, slice]:
     return (slice(None), slice(start, start + width))
 
 
-def block_columns(
-    window: tuple[Any, ...], elements_per_block: int
-) -> tuple[Any, ...]:
+def block_columns(window: tuple[Any, ...], elements_per_block: int) -> tuple[Any, ...]:
     """Map a row or column shard to the equivalent window in a packed matrix."""
     if not window or len(window) == 1:
         return window
@@ -125,7 +123,7 @@ def build_manifest(core: Any) -> dict[str, list[tuple[Any, ...]]]:
     moe_tp_rank = core.slices["moe_tp_rank"]
     tp = core.tp_size
     nh = core.gdp_heads
-    hv_l, gk_l = core.gdp_v, core.gdp_k
+    hv_l = core.gdp_v
     hd, di = core.head_dim, core.index_dim
 
     # Each rank takes the same head window from every Householder slot.

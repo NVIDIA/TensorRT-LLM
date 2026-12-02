@@ -748,9 +748,7 @@ class TestOpenAIChatIntegration:
         ].postproc_args.tool_parser_grammar_constrained
 
     @pytest.mark.parametrize("required_chat_client", ["nemotron_h"], indirect=True)
-    def test_nemotron_structured_output_rebuilds_from_resolved_thinking(
-        self, required_chat_client
-    ):
+    def test_nemotron_structured_output_rebuilds_from_resolved_thinking(self, required_chat_client):
         client, server, rendered = required_chat_client
         base = {
             "model": "test-model",
@@ -771,9 +769,9 @@ class TestOpenAIChatIntegration:
             json={**base, "disaggregated_params": {"request_type": "context_only"}},
         )
         assert response.status_code == 200, response.text
-        resolved = server._create_chat_response.call_args.args[1].postproc_args.chat_template_kwargs[
-            "thinking"
-        ]
+        resolved = server._create_chat_response.call_args.args[
+            1
+        ].postproc_args.chat_template_kwargs["thinking"]
         assert resolved is False
         response = client.post(
             "/v1/chat/completions",

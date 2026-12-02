@@ -123,15 +123,23 @@ def test_image_grid_and_rgb_compositing(processor: ShortcutInputProcessor) -> No
         SamplingParams(),
     )
     _, img_a = process(
-        {"prompt": "<nemo:img>", "multi_modal_data": {"image": Image.new("RGB", (4, 4), (0, 0, 0))}},
+        {
+            "prompt": "<nemo:img>",
+            "multi_modal_data": {"image": Image.new("RGB", (4, 4), (0, 0, 0))},
+        },
         SamplingParams(),
     )
     _, img_b = process(
-        {"prompt": "<nemo:img>", "multi_modal_data": {"image": Image.new("RGB", (4, 4), (9, 9, 9))}},
+        {
+            "prompt": "<nemo:img>",
+            "multi_modal_data": {"image": Image.new("RGB", (4, 4), (9, 9, 9))},
+        },
         SamplingParams(),
     )
     assert bare["multimodal_input"].multimodal_hashes
-    assert img_a["multimodal_input"].multimodal_hashes != img_b["multimodal_input"].multimodal_hashes
+    assert (
+        img_a["multimodal_input"].multimodal_hashes != img_b["multimodal_input"].multimodal_hashes
+    )
 
     # Truncation runs on a private tokenizer copy without mutating the shared backend.
     truncated, _ = processor(
