@@ -16,6 +16,7 @@ from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     KvCacheConfig,
     KvPoolRebalanceConfig,
+    SleepConfig,
     SparseKvCacheOffloadConfig,
     TorchLlmArgs,
 )
@@ -54,6 +55,24 @@ def test_copy_based_rebalancing_rejected_with_disaggregated_serving(tmp_path, di
     if disagg:
         kwargs["cache_transceiver_config"] = CacheTransceiverConfig(backend="NIXL")
         with pytest.raises(ValueError, match="not supported with disaggregated serving"):
+            TorchLlmArgs(**kwargs)
+    else:
+        TorchLlmArgs(**kwargs)
+
+
+@pytest.mark.parametrize("copy_based", [False, True])
+def test_copy_based_rebalancing_rejected_with_sleep(tmp_path, copy_based):
+    """Sleep releases and restores pool groups one by one; the arena's release is unqualified."""
+    kwargs = dict(
+        model=str(tmp_path),
+        kv_cache_config=KvCacheConfig(
+            enable_kv_pool_rebalance=True,
+            kv_pool_rebalance_config=KvPoolRebalanceConfig(copy_based_rebalancing=copy_based),
+        ),
+        sleep_config=SleepConfig(),
+    )
+    if copy_based:
+        with pytest.raises(ValueError, match="not supported with sleep_config"):
             TorchLlmArgs(**kwargs)
     else:
         TorchLlmArgs(**kwargs)

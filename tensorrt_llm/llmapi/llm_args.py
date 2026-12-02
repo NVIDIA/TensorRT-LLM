@@ -10512,6 +10512,24 @@ class TorchLlmArgs(BaseLlmArgs):
                 "(cache_transceiver_config) yet.")
         return self
 
+    @model_validator(mode="after")
+    def validate_copy_based_rebalancing_sleep(self) -> 'TorchLlmArgs':
+        """Copy-based rebalancing is not supported with sleep_config yet.
+
+        Sleep releases each KV pool group's backing and restores it group by
+        group. Copy-based rebalancing keeps every GPU pool in one fixed arena,
+        placed by offsets, whose release and restoration have not been
+        qualified.
+        """
+        if (self.sleep_config is not None
+                and self.kv_cache_config.enable_kv_pool_rebalance
+                and self.kv_cache_config.kv_pool_rebalance_config.
+                copy_based_rebalancing):
+            raise ValueError(
+                "kv_cache_config.kv_pool_rebalance_config.copy_based_rebalancing "
+                "is not supported with sleep_config yet.")
+        return self
+
     @field_validator("checkpoint_format", mode="before")
     @classmethod
     def convert_checkpoint_format(

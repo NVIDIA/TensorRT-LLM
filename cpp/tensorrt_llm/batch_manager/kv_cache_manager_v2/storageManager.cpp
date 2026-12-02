@@ -3566,6 +3566,13 @@ void StorageManager::_offloadForSleep()
 void StorageManager::releaseMemory(bool discard)
 {
     TLLM_CHECK_WITH_INFO(!mSleepingPoolSlots.has_value(), "Cache memory is already released");
+    // An arena (copy-based rebalancing) holds its pools in one fixed range placed by offsets; releasing
+    // and restoring it group by group has not been qualified. TorchLlmArgs rejects sleep_config with it.
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        TLLM_CHECK_WITH_INFO(
+            !isArenaLevel(level), "Releasing cache memory is not supported with copy-based KV pool rebalancing");
+    }
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> slotCounts(numCacheLevels());
     if (!discard)
     {
