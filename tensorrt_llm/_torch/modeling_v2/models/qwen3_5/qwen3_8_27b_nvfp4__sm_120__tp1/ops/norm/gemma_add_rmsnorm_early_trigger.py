@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ._gemma_add_rmsnorm_early_trigger import gemma_fused_add_rmsnorm_early_trigger
 from .flashinfer_gemma_fused_add_rmsnorm import flashinfer_gemma_fused_add_rmsnorm

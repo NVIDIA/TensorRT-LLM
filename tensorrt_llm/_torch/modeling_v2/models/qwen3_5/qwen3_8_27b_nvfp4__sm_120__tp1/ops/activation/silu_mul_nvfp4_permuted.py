@@ -18,9 +18,7 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
-    fp4_quantize,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
 from ..quantization._nvfp4_recipes import gate_up_swiglu_row_permutation
 from ._silu_mul_nvfp4 import silu_mul_nvfp4_permuted as _launch

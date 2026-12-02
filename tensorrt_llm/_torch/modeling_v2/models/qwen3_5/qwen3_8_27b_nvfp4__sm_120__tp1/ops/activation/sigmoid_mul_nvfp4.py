@@ -16,9 +16,7 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
-    fp4_quantize,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
 from ._sigmoid_mul_nvfp4 import sigmoid_mul_nvfp4 as _launch
 

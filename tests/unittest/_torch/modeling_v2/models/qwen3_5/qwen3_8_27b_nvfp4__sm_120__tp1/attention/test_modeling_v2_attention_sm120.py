@@ -43,7 +43,6 @@ from _torch.modeling_v2.attention.test_modeling_v2_thop_attention import (  # no
     _PagedAttnEnv,
     assert_within_ulp,
 )
-
 from _torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.attention.test_modeling_v2_context_fmha_sm120 import (  # noqa: E402,E501
     _choose_num_pieces,
     _split_q_len_or_skip,
@@ -430,9 +429,9 @@ def _decode_first_row(cached) -> torch.Tensor:
 def test_force_deterministic_turns_off_batch_sized_splits(monkeypatch) -> None:
     """FORCE_DETERMINISTIC (read once per process, so checked in a child process): a
     sequence's decode row is bitwise the same alone and in a batch of 8 (single-block
-    XQA: without the flag it takes 11 blocks alone and 5 in the batch on 188 SMs), and a context this GPU would split writes
-    every row although the caller allows skipping the leading q-tiles (no last q-tile
-    split)."""
+    XQA: without the flag it takes 11 blocks alone and 5 in the batch on 188 SMs), and
+    a context this GPU would split writes every row although the caller allows skipping
+    the leading q-tiles (no last q-tile split)."""
     if os.environ.get("FORCE_DETERMINISTIC") != "1":
         test = f"{__file__}::test_force_deterministic_turns_off_batch_sized_splits"
         result = subprocess.run(
