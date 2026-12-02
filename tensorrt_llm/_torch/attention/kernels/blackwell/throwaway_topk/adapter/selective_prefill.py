@@ -596,7 +596,7 @@ class _CapacitySelectiveTopKPlan:
                 cr=self._capacity.compression_ratio,
                 top_k=self._top_k,
             )
-            if kb_meta is not None:
+            if k_src is not None:
                 pack_k_and_validate(
                     k_src,
                     ksf_src,
@@ -606,8 +606,8 @@ class _CapacitySelectiveTopKPlan:
                     self._batch_bad_flag,
                     num_kblocks,
                 )
-            else:
-                validate_k_only(k_scale_stage, self._batch_bad_flag, n_pad)
+            elif kb_meta is not None and num_kblocks > 0:
+                validate_k_only(k_scale_stage, kb_meta, self._batch_bad_flag, num_kblocks)
             fail_closed_clamp(
                 self._starts,
                 self._ends,

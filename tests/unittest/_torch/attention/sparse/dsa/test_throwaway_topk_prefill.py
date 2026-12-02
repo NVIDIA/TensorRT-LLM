@@ -587,6 +587,18 @@ def test_key_storage_is_padded_to_whole_tiles(qkv, num_keys):
     assert runner.num_keys == num_keys
     assert runner.can_run(10000) and not runner.can_run(num_keys + 1)
     _check("ds_v32", 256, 8700, qkv=qkv, seed=11, runner=runner)
+    if qkv == "mxfp4":
+        hint_runner = ThrowawayPrefillTopK(
+            n_heads=64,
+            index_topk=512,
+            compress_ratio=1,
+            max_context_length=1024,
+            device=torch.device("cuda"),
+            qkv_dtype="mxfp4",
+            num_keys=1025,
+        )
+        assert hint_runner.num_keys == 1280
+        assert hint_runner.can_run(1025) and not hint_runner.can_run(1281)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -803,6 +815,7 @@ def test_run_dynamic_boundary_shapes():
 
     starts.fill_(0)
     ends.fill_(0)
+    op.output.fill_(-2)
     out_zero_n = op.run_dynamic(3, 0)[:3].clone()
     torch.cuda.synchronize()
     _assert_valid_topk(
@@ -844,7 +857,7 @@ def test_run_dynamic_boundary_shapes():
 
 
 @skip_not_sm100
-def test_run_batch_mxfp4_and_alias_guard():
+def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
     """Batched MXFP4 H32 (cr=2) handles mixed short/long unaligned requests in both packed
     and pre-aligned K modes, and run_chunk guards overlapping non-zero-offset K slices."""
     heads, top_k, cr = 32, 512, 2
@@ -1031,6 +1044,89 @@ def test_run_batch_mxfp4_and_alias_guard():
             pieces_with_koff=[(8192, 16, 4200, 100)],
             q_scale=qs_dir,
         )
+
+    # Fresh runner: first-use prealigned run_batch preserves staged keys, ignores stale
+    # invalid scales in gaps, rejects live invalid scales, and normalizes non-contiguous weights.
+    monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK_MAX_CHUNK", "8")
+    fresh = ThrowawayPrefillTopK(
+        n_heads=heads,
+        index_topk=top_k,
+        compress_ratio=cr,
+        max_context_length=16384,
+        device=torch.device("cuda"),
+        qkv_dtype="mxfp4",
+    )
+    assert fresh.max_chunk_size == 8
+    fresh._k_stage.zero_()
+    fresh._k_scale_stage.zero_()
+    # Plant a stale invalid UE8M0 byte in the gap before k_off=512.
+    fresh._k_scale_stage[300, 0] = 200
+    k_live = k_parts[1]
+    ks_live = ks_parts[1]
+    fresh._k_stage[512 : 512 + 1200].copy_(k_live)
+    fresh._k_scale_stage[512 : 512 + 1200].copy_(ks_live)
+    # 9-row piece on max_chunk_size=8 crosses the subplan boundary (8 + 1) with sliced FP32 weights.
+    w_wide = torch.rand((9, heads * 2), dtype=torch.float32, device="cuda", generator=gen)
+    w_strided = w_wide[:, :heads]
+    assert not w_strided.is_contiguous()
+    q_split = q[:9]
+    qs_split = q_scale[:9]
+    out_split = torch.full((9, top_k), -2, dtype=torch.int32, device="cuda")
+    assert fresh.run_batch(
+        q_split,
+        w_strided,
+        fresh._k_stage,
+        fresh._k_scale_stage,
+        out_split,
+        pieces_with_koff=[(2048, 9, 1200, 512)],
+        q_scale=qs_split,
+    )
+    torch.cuda.synchronize()
+    ends_split = ((2048 + torch.arange(1, 10, device="cuda")) // cr).clamp(max=1200)
+    _assert_valid_topk(
+        out_split,
+        Inputs(q_split, k_live, ks_live, w_strided.contiguous(), qs_split, "mxfp4"),
+        ends_split,
+        top_k,
+        "fresh prealigned + gap stale scale + subplan split + strided weights",
+    )
+
+    # An invalid scale inside the live prealigned range still triggers fail-closed clamp.
+    fresh._k_scale_stage[512 + 5, 0] = 200
+    out_split_bad = torch.full((9, top_k), -2, dtype=torch.int32, device="cuda")
+    assert fresh.run_batch(
+        q_split,
+        w_strided,
+        fresh._k_stage,
+        fresh._k_scale_stage,
+        out_split_bad,
+        pieces_with_koff=[(2048, 9, 1200, 512)],
+        q_scale=qs_split,
+    )
+    torch.cuda.synchronize()
+    assert bool((out_split_bad == -1).all())
+    assert int(fresh._wrapper.repair_error.item()) & 16 != 0
+
+    # Runner with max_chunk_size < 8 cleanly declines run_batch before warmup.
+    monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK_MAX_CHUNK", "4")
+    tiny = ThrowawayPrefillTopK(
+        n_heads=64,
+        index_topk=top_k,
+        compress_ratio=1,
+        max_context_length=4096,
+        device=torch.device("cuda"),
+        qkv_dtype="mxfp4",
+    )
+    assert tiny.max_chunk_size == 4
+    assert not tiny.run_batch(
+        q[:1].repeat(1, 2, 1),
+        weights[:1].repeat(1, 2),
+        k_live,
+        ks_live,
+        torch.empty((1, top_k), dtype=torch.int32, device="cuda"),
+        pieces_with_koff=[(2048, 1, 1200, 0)],
+        q_scale=q_scale[:1].repeat(1, 2),
+    )
 
 
 @skip_not_sm100

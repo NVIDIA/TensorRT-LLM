@@ -90,6 +90,7 @@ class ThrowawayTopK:
         backend=PrefillTopK(q,k,weights,starts,ends,k_scale=k_scale,q_scale=q_scale,
             top_k=top_k,logits_dtype=logits_dtype,phase=phase,capacity=capacity,_filter_config=_filter_config, pdl=self.pdl, math_mode=math_mode, out=out,_score_ends=_score_ends,_validate_numerics=_validate_numerics,compression_ratio=compression_ratio)
         self.__dict__.update(backend.__dict__)
+        self.output: torch.Tensor = backend.output
         self._backend=backend
 
     def run(self):

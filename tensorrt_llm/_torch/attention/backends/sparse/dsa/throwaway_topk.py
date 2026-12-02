@@ -423,10 +423,10 @@ class ThrowawayPrefillTopK:
         cpu_buf = ring_cpu[slot][:num_rows]
         cpu_buf.copy_(arr)
         gpu_buf = torch.empty((num_rows, cols), dtype=torch.int32, device=self._device)
-        gpu_buf.copy_(cpu_buf, non_blocking=True)
         if ev is None:
             ev = torch.cuda.Event()
             ring_ev[slot] = ev
+        gpu_buf.copy_(cpu_buf, non_blocking=True)
         ev.record(torch.cuda.current_stream(self._device))
         return gpu_buf
 
@@ -508,18 +508,34 @@ class ThrowawayPrefillTopK:
             kb_rows: list[Tuple[int, ...]] = []
             if k_prealigned:
                 max_k_end = 0
+                tile_vk: Dict[int, int] = {}
                 for q_s, qs, pr, pw, k_off in batch:
                     pad_pw = max(256, ((pw + 255) // 256) * 256)
                     if k_off + pad_pw > max_k_end:
                         max_k_end = k_off + pad_pw
+                    base_tile = k_off // 256
+                    n_kb = (pw + 255) // 256
+                    for kb in range(n_kb):
+                        vk = min(256, pw - kb * 256)
+                        tile = base_tile + kb
+                        if vk > tile_vk.get(tile, 0):
+                            tile_vk[tile] = vk
                     n_qb = (pr + 7) // 8
                     for b in range(n_qb):
                         vr = min(8, pr - b * 8)
                         vis_last = min(pw, (qs + b * 8 + vr) // cr)
                         qb_rows.append((q_s + b * 8, vr, qs + b * 8, pw, k_off, vis_last))
+                kb_rows = [(tile * 256, vk) for tile, vk in sorted(tile_vk.items())]
                 n_pad = min(max_k, max_k_end)
-                kb_meta = None
-                num_kblocks = 0
+                num_kblocks = len(kb_rows)
+                if num_kblocks > 0:
+                    kslot = self._kb_ring_idx % self._kb_ring_slots
+                    self._kb_ring_idx += 1
+                    kb_meta = self._stage_meta_to_device(
+                        kb_rows, self._kb_ring_cpu, self._kb_ring_ev, kslot, 2
+                    )
+                else:
+                    kb_meta = None
             else:
                 k_map: Dict[Tuple[int, int], int] = {}
                 k_dst_cur = 0
@@ -582,7 +598,12 @@ class ThrowawayPrefillTopK:
         lpt_sort: bool = True,
     ) -> bool:
         """Select Top-K indices for a packed batch of requests in a single dynamic launch."""
-        if self._failed or not self._mxfp4 or self._n_heads not in (32, 64):
+        if (
+            self._failed
+            or not self._mxfp4
+            or self._n_heads not in (32, 64)
+            or self.max_chunk_size < 8
+        ):
             return False
         if not pieces_with_koff:
             return True
@@ -604,6 +625,8 @@ class ThrowawayPrefillTopK:
             raise ValueError("q shape does not match MXFP4 runner geometry")
         if weights.ndim != 2 or weights.shape[1] != self._n_heads:
             raise ValueError("weights shape does not match runner geometry")
+        if k.ndim != 2 or k.shape[1] != _HEAD_DIM // 2:
+            raise ValueError("k shape does not match MXFP4 runner geometry")
         q_scale_bytes = q_scale.numel() * q_scale.element_size()
         if q_scale_bytes != num_q * self._n_heads * 4:
             raise ValueError("q_scale size does not match q rows and heads")
@@ -621,15 +644,27 @@ class ThrowawayPrefillTopK:
         ):
             return False
         if not self._pool_prepared:
-            if not self.warmup():
+            # Prepare pool directly without overwriting caller-staged K/k_scale buffers.
+            qo_indptr = torch.tensor([0, 1], dtype=torch.int32, device=self._device)
+            kv_indptr = torch.tensor(
+                [0, self._compress_ratio], dtype=torch.int32, device=self._device
+            )
+            self._wrapper.plan(qo_indptr, kv_indptr, num_query_rows=1)
+            try:
+                self._wrapper.prepare_pool(self._k_stage, k_scale=self._k_scale_stage)
+            except torch.OutOfMemoryError as error:
+                self._disable(error)
                 return False
-        if weights.dtype != torch.float32:
-            weights = weights.float()
-        q_u8 = q.view(torch.uint8)
+            self._pool_prepared = True
+            self._planned_key = None
+        weights = weights.float().contiguous()
+        q_u8 = q.contiguous().view(torch.uint8)
         q_sf = q_scale.contiguous().view(torch.int32).reshape(num_q, q.shape[1])
 
         k_in_stage = (
-            k.data_ptr() == self._k_stage.data_ptr()
+            k.is_contiguous()
+            and k_scale.is_contiguous()
+            and k.data_ptr() == self._k_stage.data_ptr()
             and k_scale.data_ptr() == self._k_scale_stage.data_ptr()
         )
         k_prealigned = k_in_stage and all(
@@ -637,7 +672,7 @@ class ThrowawayPrefillTopK:
             for _, _, pw, k_off in pieces_with_koff
         )
         if not k_prealigned:
-            k_u8 = k.view(torch.uint8)
+            k_u8 = k.contiguous().view(torch.uint8)
             if _tensors_overlap(k_u8, self._k_stage):
                 k_u8 = k_u8.clone()
             ksf_i32 = k_scale.contiguous().view(torch.int32).reshape(-1)
@@ -647,7 +682,16 @@ class ThrowawayPrefillTopK:
             k_u8 = None
             ksf_i32 = None
 
-        ckey = ("batched", tuple(pieces_with_koff), k_prealigned, lpt_sort)
+        ckey = (
+            "batched",
+            self._device,
+            self.max_chunk_size,
+            self.num_keys,
+            self._compress_ratio,
+            tuple(pieces_with_koff),
+            k_prealigned,
+            lpt_sort,
+        )
         plans = plan_cache.get(ckey) if plan_cache is not None else None
         if plans is None:
             plans = self._build_batch_subplans(
@@ -656,6 +700,8 @@ class ThrowawayPrefillTopK:
             if plan_cache is not None:
                 plan_cache[ckey] = plans
 
+        # Invalidate single-request planned key before dispatch so partial failures still replan.
+        self._planned_key = None
         for qb_meta, num_qblocks, m_pad, n_pad, kb_meta, num_kblocks, direct_out in plans:
             self._wrapper.run_batch_fast(
                 q_u8,
@@ -674,8 +720,6 @@ class ThrowawayPrefillTopK:
                 ksf_src=ksf_i32,
                 direct_out=direct_out,
             )
-        # Invalidate single-request planned key so a subsequent run_chunk refreshes its plan.
-        self._planned_key = None
         return True
 
     def warmup(self) -> bool:

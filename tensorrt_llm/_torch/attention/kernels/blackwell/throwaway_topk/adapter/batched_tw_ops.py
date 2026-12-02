@@ -171,21 +171,26 @@ def _pack_k_validate_kernel(
         tl.store(k_dst_ptr + dst_idx, k_val)
 
 
-@triton.jit(do_not_specialize=["n_pad"])
+@triton.jit(do_not_specialize=["num_kblocks"])
 def _validate_k_only_kernel(
-    ksf_ptr,  # [n_pad] int32
+    ksf_ptr,  # [num_keys] int32
+    kb_meta_ptr,  # [num_kblocks, 2] int32: (k_src_base, valid_keys)
     bad_flag_ptr,  # [1] int32
-    n_pad,
-    BLOCK: tl.constexpr,
+    num_kblocks,
 ):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_pad
-    ksf_val = tl.load(ksf_ptr + offs, mask=mask, other=0)
+    kb = tl.program_id(0)
+    if kb >= num_kblocks:
+        return
+    k_base = tl.load(kb_meta_ptr + kb * 2 + 0)
+    valid_keys = tl.load(kb_meta_ptr + kb * 2 + 1)
+    k_offs = tl.arange(0, 256)
+    in_k = k_offs < valid_keys
+    ksf_val = tl.load(ksf_ptr + (k_base + k_offs).to(tl.int64), mask=in_k, other=0)
     b0 = (ksf_val & 0xFF) > 159
     b1 = ((ksf_val >> 8) & 0xFF) > 159
     b2 = ((ksf_val >> 16) & 0xFF) > 159
     b3 = ((ksf_val >> 24) & 0xFF) > 159
-    any_bad = tl.sum(((b0 | b1 | b2 | b3) & mask).to(tl.int32))
+    any_bad = tl.sum(((b0 | b1 | b2 | b3) & in_k).to(tl.int32))
     if any_bad != 0:
         tl.atomic_or(bad_flag_ptr, 1)
 
@@ -257,6 +262,8 @@ def pack_q_meta_and_validate(
     num_heads = int(q_src.shape[1])
     if num_heads not in (32, 64) or q_src.shape[2] != 64:
         raise ValueError(f"batched_tw_ops requires MXFP4 H32/H64 D128, got {tuple(q_src.shape)}")
+    if not (q_src.is_contiguous() and qsf_src.is_contiguous() and w_src.is_contiguous()):
+        raise ValueError("pack_q_meta_and_validate requires contiguous q, q_scale, and weights")
     _pack_q_meta_validate_kernel[(num_qblocks,)](
         q_src.view(torch.int32),
         qsf_src,
@@ -287,6 +294,8 @@ def pack_k_and_validate(
     num_kblocks: int,
 ) -> None:
     """Pack keys and UE8M0 scales into 256-key aligned staging tiles and validate scales."""
+    if not (k_src.is_contiguous() and ksf_src.is_contiguous()):
+        raise ValueError("pack_k_and_validate requires contiguous k and k_scale")
     _pack_k_validate_kernel[(num_kblocks,)](
         k_src.view(torch.int32),
         ksf_src.view(torch.int32),
@@ -301,17 +310,18 @@ def pack_k_and_validate(
 
 def validate_k_only(
     ksf_stage: torch.Tensor,
+    kb_meta: torch.Tensor,
     bad_flag: torch.Tensor,
-    n_pad: int,
+    num_kblocks: int,
 ) -> None:
-    """Validate pre-aligned key scales already resident in staging storage."""
-    block = 1024
-    grid = (triton.cdiv(n_pad, block),)
-    _validate_k_only_kernel[grid](
+    """Validate live pre-aligned key-scale ranges already resident in staging storage."""
+    if num_kblocks <= 0:
+        return
+    _validate_k_only_kernel[(num_kblocks,)](
         ksf_stage.view(torch.int32),
+        kb_meta,
         bad_flag,
-        n_pad,
-        BLOCK=block,
+        num_kblocks,
         num_warps=4,
     )
 
