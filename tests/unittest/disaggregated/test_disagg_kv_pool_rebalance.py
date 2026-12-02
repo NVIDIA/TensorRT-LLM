@@ -303,14 +303,15 @@ def test_veto_wins_over_early_skip():
     assert not _drain(s) and s._disagg_rebalance_disabled
 
 
-def test_backoff_doubles_and_resets():
+def test_backoff_doubles_and_resets(monkeypatch):
+    now = 1000.0  # a fixed clock: the back-off is exact, whatever the test thread's pauses
+    monkeypatch.setattr(pe.time, "monotonic", lambda: now)
     s = _executor(_Xcvr(sessions=1, peer_wait=1.0))
     expected = [1, 2, 4, 8, 16, 32, 60, 60]
     for want in expected:
         s.kv_cache_transceiver.sessions = 1
-        t = time.monotonic()
         assert not _drain(s)
-        assert abs((s._disagg_rebalance_retry_at - t) - want) < 0.05
+        assert s._disagg_rebalance_retry_at == now + want
     assert s._disagg_rebalance_skips == len(expected) and s._in_disagg_rebalance_backoff()
     s.kv_cache_transceiver.sessions, s.kv_cache_transceiver.peer_wait = 0, 0.0
     assert _drain(s) and s._disagg_rebalance_skips == 0 and not s._in_disagg_rebalance_backoff()
@@ -515,10 +516,11 @@ class _ResizeXcvr:
         self.calls.append("end")
 
 
-def _resize_executor(adjust, peers_failed=()):
+def _resize_executor(adjust):
     """A PyExecutor stand-in for _rebalance_kv_pools_now.
 
-    ``peers_failed`` are other ranks' adjust() failures, as the allgather returns them.
+    It has no ``dist``: the suspending path must enter no collective a rank that
+    rebalances in place would not enter too.
     """
     req = types.SimpleNamespace(py_request_id=7)
     mgr = types.SimpleNamespace(
@@ -545,11 +547,7 @@ def _resize_executor(adjust, peers_failed=()):
         _read_kv_cache_capacity=lambda: 0,
         _defer_generation_only_release=False,
         _disagg_pp_termination_handler=None,
-        _disagg_rebalance_skips=0,
-        _disagg_rebalance_retry_at=0.0,
-        dist=types.SimpleNamespace(allgather=lambda failed: [failed, *peers_failed]),
     )
-    s._note_disagg_drain_outcome = lambda skipped: PE._note_disagg_drain_outcome(s, skipped)
     return s, req
 
 
@@ -566,25 +564,6 @@ def test_resize_ends_after_out_of_pages():
     PE._rebalance_kv_pools_now(s)
     assert s.kv_cache_transceiver.calls == ["begin", "end"]
     assert s.kv_cache_manager.resumed == [req]
-
-
-@pytest.mark.parametrize("where", ["here", "peer", "nowhere"])
-def test_failed_adjust_backs_off_on_every_rank(where):
-    """An adjust() that fails on any rank backs off on every rank.
-
-    The drain resets the back-off and the native cooldown starts only after an
-    adjust() that completes, so without it each later check repeats the drain and
-    the resize.
-    """
-    adjust = _raise(OutOfPagesError("no pages")) if where == "here" else (lambda: None)
-    s, _ = _resize_executor(adjust, peers_failed=(where == "peer",))
-    before = pe.time.monotonic()
-    PE._rebalance_kv_pools_now(s)
-    if where == "nowhere":
-        assert s._disagg_rebalance_skips == 0 and s._disagg_rebalance_retry_at == 0.0
-    else:
-        assert s._disagg_rebalance_skips == 1
-        assert s._disagg_rebalance_retry_at >= before + pe.KV_POOL_REBALANCE_DISAGG_BACKOFF_S
 
 
 def test_resize_ends_before_other_errors_propagate():

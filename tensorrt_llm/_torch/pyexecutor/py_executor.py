@@ -8753,23 +8753,16 @@ class PyExecutor:
         transceiver = self.kv_cache_transceiver
         if transceiver is not None:
             transceiver.begin_kv_pool_resize()
-        adjust_failed = False
         try:
             mgr.impl.adjust()
         except OutOfPagesError as e:
-            adjust_failed = True
+            # adjust() stamps the attempt on every exit, a throw included, so a
+            # failed one waits out the cooldown like a completed one. No vote:
+            # a rank that needs no suspension returns above and would not enter it.
             logger.warning(f"KV pool adjust() failed: {e!r}")
         finally:
             if transceiver is not None:
                 transceiver.end_kv_pool_resize()
-        if transceiver is not None and any(self.dist.allgather(adjust_failed)):
-            # The drain has just reset the back-off, and the native cooldown is
-            # stamped only by an adjust() that completes, so without this a target
-            # the pools cannot reach would repeat the drain, the suspend/resume and
-            # the re-registration on every check. Gathered so that every rank
-            # counts the skip (see _note_disagg_drain_outcome).
-            backoff = self._note_disagg_drain_outcome(skipped=True)
-            logger.warning(f"KV pool rebalance retried in {backoff:g}s.")
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:
