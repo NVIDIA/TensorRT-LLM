@@ -20,7 +20,7 @@ from ...m31_switches import m31_disabled
 MIN_ROWS = 129
 MAX_ROWS = 448
 VOCAB = 200064
-ENABLED = not any(m31_disabled(item) for item in ("SOFTMAX_MC", "SOFTMAX_MC_WIDE", "SOFTMAX_PATHB"))
+ENABLED = not m31_disabled("SOFTMAX_MC_WIDE")
 _STATE: dict = {}
 
 

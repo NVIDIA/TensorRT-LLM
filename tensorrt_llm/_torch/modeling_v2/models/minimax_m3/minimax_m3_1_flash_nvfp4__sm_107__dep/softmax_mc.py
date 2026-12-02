@@ -16,9 +16,7 @@ With 7 draft tokens the draft's 19..48 rows take the MC kernel and the verify's 
 FlashInfer's softmax.
 
 ``softmax_mc`` returns None, and the sampler keeps the stock FlashInfer call, for any other shape, an input outside
-the kernels' contract, a build without the operation, or a first MC call inside a graph capture. Kill switches:
-``TRTLLM_M31_DISABLE_SOFTMAX_MC=1`` installs no override (stock FlashInfer softmax);
-``TRTLLM_M31_DISABLE_SOFTMAX_PATHB=1`` keeps the 129..448-row calls on FlashInfer. Read at import.
+the kernels' contract, a build without the operation, or a first MC call inside a graph capture.
 
 Workspace (MC only): one partials buffer per device (128 rows x ceil(2^20 / 8192) float2, 128 KiB), kept for the life
 of the process (captured graphs keep its address). Every launch overwrites what it reads. ``prebuild`` allocates it
@@ -34,11 +32,6 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
-
-from .m31_switches import m31_disabled
-
-SOFTMAX_MC = not m31_disabled("SOFTMAX_MC")
-PATHB = SOFTMAX_MC and not m31_disabled("SOFTMAX_PATHB")
 
 # FlashInfer's Path A bounds (OnlineSoftmax: batch <= 128 and d >= 24576), its slice, and the widest vocab the MC
 # workspace holds.
@@ -92,8 +85,7 @@ def partials_numel(rows: int, d: int) -> int:
 def prebuild(device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
     """Resolve both operations and allocate (once) the device's MC workspace; must run outside a graph capture.
     Returns the workspace, or None when the MC operation is not built or the stream is capturing."""
-    if PATHB:
-        pathb_op()
+    pathb_op()
     if mc_op() is None:
         return None
     dev = (
@@ -134,7 +126,7 @@ def _temperature_args(temperature, logits: torch.Tensor):
 
 def route(rows: int, vocab: int) -> Optional[str]:
     """The operation a call of rows x vocab goes to ("pathb" / "mc"), or None for the stock call."""
-    if PATHB and PATHB_MIN_ROWS <= rows <= PATHB_MAX_ROWS and vocab == PATHB_VOCAB:
+    if PATHB_MIN_ROWS <= rows <= PATHB_MAX_ROWS and vocab == PATHB_VOCAB:
         return "pathb"
     if 1 <= rows <= MC_MAX_ROWS and PATH_A_MIN_VOCAB <= vocab <= MAX_VOCAB:
         return "mc"
@@ -180,16 +172,12 @@ def softmax_mc(
 
 def engagement() -> str:
     """The log line's state: what the override takes in this process."""
-    if not SOFTMAX_MC:
-        return "off (TRTLLM_M31_DISABLE_SOFTMAX_MC=1); stock FlashInfer softmax"
     if mc_op() is None:
         return "not taken: the op is not built; stock FlashInfer softmax"
-    pathb = (
-        f"Path B at {PATHB_MIN_ROWS}..{PATHB_MAX_ROWS} rows"
-        if PATHB
-        else "Path B off (TRTLLM_M31_DISABLE_SOFTMAX_PATHB=1)"
+    return (
+        f"engaged (MC at 1..{MC_MAX_ROWS} rows, write CTAs 16 / 8 / 4; "
+        f"Path B at {PATHB_MIN_ROWS}..{PATHB_MAX_ROWS} rows)"
     )
-    return f"engaged (MC at 1..{MC_MAX_ROWS} rows, write CTAs 16 / 8 / 4; {pathb})"
 
 
 def log_engagement() -> None:

@@ -159,10 +159,6 @@ def _base(rows, strided, gen):
     return full[..., :VOCAB] if strided else full
 
 
-@pytest.mark.skipif(
-    not markov_glue.NATIVE_WIDEN_ADD,
-    reason="TRTLLM_M31_DISABLE_NATIVE_WIDEN_ADD=1 keeps the stock add",
-)
 @pytest.mark.parametrize("rows", [1, 128])
 @pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])

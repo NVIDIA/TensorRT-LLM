@@ -36,19 +36,6 @@ def src_hash() -> str:
     return h.hexdigest()[:12]
 
 
-# DEV (opt-in): M3LL_DEV_OPROJ_PTRIG=1 moves the lr4 o_proj's dependent launch from after its push to after its wait
-# (GEMV warp 1 and the router CTAs, ptrig 1) and makes this post wait at the end of every CTA (PW 1), so the post is a
-# waiting, polling consumer (rule 6 after_wait, assumption A6). Both halves or neither: one flag.
-PTRIG_ENV = "M3LL_DEV_OPROJ_PTRIG"
-
-
-def ptrig_on() -> bool:
-    v = os.environ.get(PTRIG_ENV, "")
-    if v not in ("", "0", "1"):
-        raise ValueError(f"{PTRIG_ENV}={v!r}: expected 0 or 1")
-    return v == "1"
-
-
 def install():
     """Build this copy once (rank 0 first), make it lbh's ext, and route prr=1 into the launches of tagged blks."""
     from . import router_exchange as lbh
@@ -93,15 +80,12 @@ def install():
     else:
         e = _load()
     rx2 = int(_K.get("PRR_RX2", "1"))
-    pw = ptrig_on()
     kw0 = lbh._kw
 
     def _kw(blk):
         kw = kw0(blk)
         if getattr(blk, "h9_prr", False):
             kw.update(prr=1, rx2=rx2)
-            if pw:
-                kw.update(pwait=1)
         return kw
 
     lbh._kw = _kw
@@ -109,11 +93,6 @@ def install():
     lbh._st["ext"] = e
     if not dist.is_initialized() or dist.get_rank() == 0:
         _log.info("route_warp_tp4: router_exchange ext = h9_prr4_%s rx2=%d", hh, rx2)
-        if pw:
-            print(
-                f"M3LL_DEV_OPROJ_PTRIG=1: lr4 post lbv3rp PW=1 (griddepcontrol.wait at CTA end; ext h9_prr4_{hh})",
-                flush=True,
-            )
 
 
 def make_oproj_ra4_p(blk):

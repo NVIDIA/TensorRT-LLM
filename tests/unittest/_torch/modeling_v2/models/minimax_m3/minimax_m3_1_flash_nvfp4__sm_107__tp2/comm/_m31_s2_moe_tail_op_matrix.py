@@ -98,11 +98,11 @@ def _single_node_cluster_info() -> None:
 def _run_matrix() -> None:
     import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers trtllm::mxfp8_quantize
     from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.moe.m3_moe_finalize import (
+        m3_moe_finalize,
+    )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (  # noqa: E501
         native_ops,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels.m3_moe_finalize import (  # noqa: E501
-        m3_moe_finalize,
     )
     from tensorrt_llm.functional import AllReduceStrategy
     from tensorrt_llm.mapping import Mapping

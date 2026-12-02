@@ -18,9 +18,7 @@ if not torch.cuda.is_available():
 
 
 def _locality():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_locality import (  # noqa: E501
-        LocalityMap,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_locality import LocalityMap
 
     try:
         return LocalityMap.get(torch.cuda.current_device())

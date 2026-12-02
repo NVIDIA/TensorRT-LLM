@@ -18,9 +18,6 @@ publishes nothing; a gate call whose input is not the published output, or that 
 per step width, whether a gate took the operand or missed a published one. Where ``shared_mxfp8`` gave the norm its
 shared expert's gate_up_proj hand-off, the same launch (``add_rmsnorm_replicated_mxfp8``) also writes the normalized
 rows' MXFP8 form and publishes it there.
-
-``TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1`` wraps no norm and no gate, so nothing is reserved or published. Read at
-import.
 """
 
 from __future__ import annotations
@@ -37,11 +34,8 @@ from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
 from . import shared_mxfp8 as _shared
-from .m31_switches import m31_disabled
 from .merge_mxfp8 import MAX_ROWS
 from .tail import flashinfer_norm_decline_reason
-
-DEP_ROUTER_OPERAND = not m31_disabled("DEP_ROUTER_OPERAND")
 
 #: Copies of the normalized rows in the gate's operand.
 TERMS = ROUTER_BF16_SPLIT_TERMS
@@ -96,9 +90,7 @@ def kernel():
 
 def reserve(device: torch.device, hidden_size: int) -> int:
     """Allocate the operand buffer of ``hidden_size``-wide rows on ``device`` once, outside any graph capture; returns
-    its bytes (0 with TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1)."""
-    if not DEP_ROUTER_OPERAND:
-        return 0
+    its bytes."""
     key = (device, hidden_size)
     if key not in _BUFFERS:
         _BUFFERS[key] = torch.empty(
@@ -235,10 +227,7 @@ def site_decline_reason(layer: torch.nn.Module) -> Optional[str]:
 
 def install(layers: Iterable[torch.nn.Module]) -> int:
     """Wrap the post-attention norm and the gate of each MoE layer ``site_decline_reason`` admits; returns how many
-    layers carry the operand, including any an earlier call installed (0 with TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1).
-    Logs each distinct decline once."""
-    if not DEP_ROUTER_OPERAND:
-        return 0
+    layers carry the operand, including any an earlier call installed. Logs each distinct decline once."""
     count = 0
     for layer in layers:
         reason = site_decline_reason(layer)

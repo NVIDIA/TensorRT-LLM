@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Drafter MXFP8 projections (DRAFTER_MXFP8): the DSpark drafter's decode projections on this target's MXFP8 GEMV.
+"""Drafter MXFP8 projections (HISLAYOUT): the DSpark drafter's decode projections on this target's MXFP8 GEMV.
 
 The drafter checkpoint ships its linears as MXFP8 (E4M3 codes, one UE8M0 scale per 32 columns) and the stock drafter
 dequantizes them to BF16 at load, so every decode pass streams twice the bytes it needs. This module recovers the MXFP8
 form of each BF16 weight (exactly: the recovery is checked to dequantize back to the same BF16 bits, else the
-projection is left alone) and routes the projection's GEMM to ``m3_mx_gemv_bf16`` for decode inputs it serves; any
+projection is left alone) and routes the projection's GEMM to the MXFP8 GEMV for decode inputs it serves; any
 other call runs the Linear unchanged. The activation is quantized to MXFP8 inside the GEMV, so the output is not the
 stock BF16 GEMM's: drafter-only precision (it changes draft tokens, not the target's distribution). Row-parallel
 projections keep their all-reduce (only the Linear's GEMM is replaced).
@@ -42,76 +42,6 @@ def mxfp8_from_bf16(weight: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.
     if not torch.equal(back, weight):
         return None
     return codes.view(n, k).contiguous(), (exp + 127).to(torch.uint8).contiguous()
-
-
-def _projections(draft_model) -> Iterable[torch.nn.Module]:
-    for layer in getattr(getattr(draft_model, "model", None), "layers", []) or []:
-        attn, mlp = getattr(layer, "self_attn", None), getattr(layer, "mlp", None)
-        for lin in (
-            getattr(attn, "qkv_proj", None),
-            getattr(attn, "o_proj", None),
-            getattr(mlp, "gate_up_proj", None),
-            getattr(mlp, "down_proj", None),
-        ):
-            if lin is not None:
-                yield lin
-
-
-def route_mx_linears(draft_model, rows: Iterable[int]) -> int:
-    """Route each drafter projection whose BF16 weight is an exact MXFP8 dequantization to the MXFP8 GEMV for 2-D
-    contiguous bf16 inputs of the given row counts (the decode passes'); compiles those kernels now (outside capture).
-    Returns how many projections were routed."""
-    rows = sorted({int(m) for m in rows if 0 < int(m) <= _gemv.MAX_TOKENS})
-    n_routed = 0
-    for lin in _projections(draft_model):
-        weight = getattr(lin, "weight", None)
-        if (
-            weight is None
-            or getattr(lin, "bias", None) is not None
-            or getattr(lin, "_m31_mxdraft", None) is not None
-        ):
-            continue
-        rec = mxfp8_from_bf16(weight.data)
-        if rec is None:
-            continue
-        n, k = weight.shape
-        served = tuple(m for m in rows if _gemv.serves(n, k, m, True))
-        if not served:
-            continue
-        w8, sf = rec[0], swizzle_sf(rec[1])
-        for m in served:
-            _gemv.precompile(w8, sf, m, True)
-        original = lin.apply_linear
-
-        def apply_linear(
-            input,
-            bias,
-            lora_params=None,
-            layer_idx=None,
-            *,
-            _o=original,
-            _w8=w8,
-            _sf=sf,
-            _served=served,
-        ):
-            if (
-                bias is None
-                and not lora_params
-                and isinstance(input, torch.Tensor)
-                and input.dtype == torch.bfloat16
-                and input.dim() == 2
-                and input.shape[0] in _served
-                and input.is_contiguous()
-            ):
-                out = _gemv.m3_mx_gemv_bf16(input, _w8, _sf)
-                if out is not None:
-                    return out
-            return _o(input, bias, lora_params, layer_idx)
-
-        lin._m31_mxdraft = (w8, sf, served)
-        lin.apply_linear = apply_linear
-        n_routed += 1
-    return n_routed
 
 
 # ----------------------------------------------------------------------------------------------------------------------

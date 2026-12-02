@@ -8,16 +8,15 @@ cache view) replaces the in-tree Triton producer + merge (``minimax_m3_sparse_at
 ``MsaDecodeFmha.sparse_decode_hook``: the split grid at 33..448 rows and the 16-CTA cluster below that, the log-domain
 recurrence, the MXFP8 o_proj hand-off when ``merge_mxfp8`` reserved its buffers (DEP_MERGE_MXFP8), no pre-wait staging
 and no N1 prefetch.
-The split grid (33+ rows) launches with PDL; the cluster grid launches plainly. ``TRTLLM_M31_DISABLE_DEP_LC2_PDL=1``
-launches the split plainly too; neither launch changes a value. Not bitwise the Triton route: both stay within the
+The split grid (33+ rows) launches with PDL; the cluster grid launches plainly; neither launch changes a value.
+Not bitwise the Triton route: both stay within the
 float64-reference band at 8..448 rows of 8-row verify steps over 32k..220k-token and mixed contexts, and the split is
 bitwise the cluster.
 
 ``dep_lc2_decode`` takes a call with E4M3 q, the packed-NVFP4 cache at 4 KV heads, BF16 output, decode_query_len 8
 and at most 448 rows (``decline_reason``); any other call raises with the reason, as there is no Triton fallback. The
 generation steps are always taken: max_num_tokens 384 caps a step at 384 rows (48 requests), and the DSpark verify with
-7 draft tokens reads 8 rows per request. ``TRTLLM_M31_DISABLE_DEP_LC2=1`` installs no hook (the stock decode on every
-call, the reference arm). With the switch on, a build without the op fails at ``install``. Read at import.
+7 draft tokens reads 8 rows per request. A build without the op fails at ``install``.
 
 A taken call reads its KV lengths through the model's pad-row source when one is set (``set_pad_rows``, from
 ``pad_mask.arm_lc2``): CUDA-graph padding requests then get length 0, so the kernel selects no block for their rows and
@@ -31,13 +30,13 @@ DEP_OWNT: a call LC2 takes runs OWN-T, the block-owner decode, instead
 (``native_ops.minimax_m3_sm107_sparse_decode_own_t``,
 cpp/tensorrt_llm/thop/minimaxM3/minimaxM3Sm107SparseDecodeOwnTOp.cpp): each block a request's rows selected is
 dequantized once for all of them, and the step's blocks are split into equal weighted shares over one CTA per SM, in
-three launches (union, main, merge) that take PDL as the split does (``TRTLLM_M31_DISABLE_DEP_LC2_PDL=1`` launches them
-plainly). Not bitwise LC2: both stay within the float64-reference band at 8-row verify steps, and OWN-T is deterministic
-for a given step but not batch-invariant (a request's rows may be split differently in another batch). Given the
-hand-off buffers it writes the output's MXFP8 form as LC2's merge does (bitwise ``trtllm::mxfp8_quantize`` of its BF16
-rows), and the call publishes it in ``merge_mxfp8.SLOT`` the same way. A call it declines (``own_t_decline_reason``)
-runs LC2; ``TRTLLM_M31_DISABLE_DEP_OWNT=1`` runs LC2 on every call LC2 takes. Its workspace (256 items at the device's
-SM count, ~30 MB) is reserved by ``reserve_own_t_workspace`` beside LC2's."""
+three launches (union, main, merge) that take PDL as the split does. Not bitwise LC2: both stay within the
+float64-reference band at 8-row verify steps, and OWN-T is deterministic for a given step but not batch-invariant (a
+request's rows may be split differently in another batch). Given the hand-off buffers it writes the output's MXFP8 form
+as LC2's merge does (bitwise ``trtllm::mxfp8_quantize`` of its BF16 rows), and the call publishes it in
+``merge_mxfp8.SLOT`` the same way. A call it declines (``own_t_decline_reason``) runs LC2;
+``TRTLLM_M31_DISABLE_DEP_OWNT=1`` runs LC2 on every call LC2 takes. Its workspace (256 items at the device's SM count,
+~30 MB) is reserved by ``reserve_own_t_workspace`` beside LC2's."""
 
 from __future__ import annotations
 
@@ -55,20 +54,16 @@ from tensorrt_llm.logger import logger
 from . import merge_mxfp8 as _mx
 from .m31_switches import m31_disabled
 
-DEP_LC2 = not m31_disabled("DEP_LC2")
-#: PDL on the split grid's attention and merge launches. The split reads seq_lens and q before its griddepcontrol.wait
-#: (sparseDecodeLc2Split.cu:197-223); that holds while every kernel between the producer and LC2 (index score, select)
-#: releases its dependents only at exit, as both do. Pre-wait staging stays off (its larger shared-memory footprint
-#: costs the split more than it hides), and the 8-row cluster launches without PDL.
-DEP_LC2_PDL = not m31_disabled("DEP_LC2_PDL")
+# PDL on the split grid's attention and merge launches (and OWN-T's three), always on. The split reads seq_lens and q
+# before its griddepcontrol.wait (sparseDecodeLc2Split.cu:197-223); that holds while every kernel between the producer
+# and LC2 (index score, select) releases its dependents only at exit, as both do. Pre-wait staging stays off (its larger
+# shared-memory footprint costs the split more than it hides), and the 8-row cluster launches without PDL.
+
 DEP_OWNT = not m31_disabled("DEP_OWNT")
-# DEP_OWNT_FASTPLAN: OWN-T's main kernel derives the union's fixed block weights in its plan instead of loading them
-# (the same split, bitwise). Kill switch TRTLLM_M31_DISABLE_DEP_OWNT_FASTPLAN=1, passed as the op's fast_plan argument.
-OWNT_FASTPLAN = not m31_disabled("DEP_OWNT_FASTPLAN")
-# TP2WIDE_LC2_SPLIT: steps of 33..448 query rows run LC2 without its thread-block cluster (the per-(row, block) work
-# split over CTAs, then merged), bit for bit the cluster kernel. Kill switch TRTLLM_M31_DISABLE_TP2WIDE_LC2_SPLIT=1
-# runs the cluster kernel at every row count and reserves no split workspace.
-LC2_SPLIT = not m31_disabled("TP2WIDE_LC2_SPLIT")
+# OWN-T's main kernel derives the union's fixed block weights in its plan instead of loading them (the same split,
+# bitwise): the op's fast_plan argument is always set.
+# Steps of 33..448 query rows run LC2 without its thread-block cluster (the per-(row, block) work split over CTAs,
+# then merged), bit for bit the cluster kernel.
 #: The first step the split grid takes; narrower steps run the cluster grid.
 SPLIT_MIN_ROWS = 33
 
@@ -272,7 +267,7 @@ def dep_lc2_decode(
     if reason is not None:
         raise RuntimeError(
             f"[M3.1 DEP] DEP_LC2 cannot take this sparse decode call: {reason}. The DEP target has no Triton "
-            "fallback; TRTLLM_M31_DISABLE_DEP_LC2=1 runs the stock decode on every call"
+            "fallback"
         )
     total_q = q.shape[0]
     width = KV_HEADS * HEADS_PER_KV * HEAD_DIM
@@ -310,8 +305,8 @@ def dep_lc2_decode(
                 width // 128,
                 decode_query_len,
                 sm_scale,
-                DEP_LC2_PDL,
-                OWNT_FASTPLAN,
+                True,
+                True,
             )
             if handoff is not None:
                 _mx.SLOT.publish(out_2d, *handoff)
@@ -344,10 +339,10 @@ def dep_lc2_decode(
         decode_query_len,
         sm_scale,
         False,
-        DEP_LC2_PDL and split,
+        split,
         False,
         None,
-        LC2_SPLIT,
+        True,
     )
     if handoff is not None:
         _mx.SLOT.publish(out_2d, *handoff)
@@ -364,14 +359,12 @@ def serves(attn: torch.nn.Module) -> bool:
 
 def install(layers: Iterable[torch.nn.Module]) -> int:
     """Set ``dep_lc2_decode`` as the ``sparse_decode_hook`` of each layer's MSA decode library that has none and runs
-    4 KV heads; returns how many carry it, including any an earlier call set (0 with TRTLLM_M31_DISABLE_DEP_LC2=1).
+    4 KV heads; returns how many carry it, including any an earlier call set.
     Raises on a build without the op, as the DEP target has no Triton fallback."""
-    if not DEP_LC2:
-        return 0
     if lc2_op() is None:
         raise RuntimeError(
             f"the MiniMax-M3.1 DEP target's sparse decode needs torch.ops.trtllm.{_OP_NAME}, which this build lacks "
-            "(no Triton fallback); TRTLLM_M31_DISABLE_DEP_LC2=1 runs the stock decode"
+            "(no Triton fallback)"
         )
     count = 0
     for layer in layers:
@@ -389,9 +382,9 @@ def install(layers: Iterable[torch.nn.Module]) -> int:
 
 def reserve_workspace(device: torch.device) -> int:
     """Reserve the split's workspace for MAX_ROWS rows at KV_HEADS on ``device``, outside any graph capture; returns
-    its bytes (0 when the build has no reserve or the split is disabled)."""
+    its bytes (0 when the build has no reserve)."""
     prepare = getattr(family_ops(), _PREPARE_NAME, None)
-    if prepare is None or not LC2_SPLIT:
+    if prepare is None:
         return 0
     anchor = torch.empty(0, dtype=torch.uint8, device=device)
     try:
@@ -399,7 +392,7 @@ def reserve_workspace(device: torch.device) -> int:
     except RuntimeError as err:
         raise RuntimeError(
             f"the MiniMax-M3.1 DEP target's LC2 decode needs a build whose {_PREPARE_NAME} reserves {KV_HEADS} KV "
-            f"heads ({err}); TRTLLM_M31_DISABLE_DEP_LC2=1 keeps the stock decode"
+            f"heads ({err})"
         ) from err
 
 

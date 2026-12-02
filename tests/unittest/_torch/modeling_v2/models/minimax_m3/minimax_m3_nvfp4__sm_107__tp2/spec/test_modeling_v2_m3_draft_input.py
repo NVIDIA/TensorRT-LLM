@@ -6,8 +6,8 @@ against the in-tree drafter's modules."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
-    m3_spec_tail,
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.spec import (
+    m3_spec_tail_sm107 as m3_spec_tail,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_draft_input import (  # noqa: E501
     m3_draft_input as op,

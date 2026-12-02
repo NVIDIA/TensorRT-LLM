@@ -82,17 +82,12 @@ def install():
     else:
         e = _load()
     rx2 = int(_K.get("PRR_RX2", "1"))
-    pw = (
-        prr4.ptrig_on()
-    )  # DEV M3LL_DEV_OPROJ_PTRIG: the post waits at its end (PW 1) while the o_proj runs ptrig 1
     kw0 = lbh._kw
 
     def _kw(blk):
         kw = kw0(blk)
         if getattr(blk, "h9_prr", False):
             kw.update(prr=1, rx2=rx2)
-            if pw:
-                kw.update(pwait=1)
         if getattr(blk, "h9_pt", False):
             b = blk.h9_x4
             assert kw.get("x4_q") is not None and kw.get("prr") == 1, (
@@ -109,11 +104,6 @@ def install():
         _log.info(
             "route_warp_tp4_fc1_per_token: router_exchange ext = pt4_post_%s (%s)", hh, POST_DIR
         )
-        if pw:
-            print(
-                f"M3LL_DEV_OPROJ_PTRIG=1: lr4 pt4 post lbv3rp PW=1 (griddepcontrol.wait at CTA end; ext pt4_post_{hh})",
-                flush=True,
-            )
 
 
 def _pt_bufs(blk):

@@ -20,11 +20,10 @@ the target's.
 
 The deployment is the one the targets route (``models/minimax_m3/routing.py``): the NVFP4 checkpoint on sm_103
 (GB300, 4 or 8 ranks) or sm_107 (Rubin, 2, 4 or 8 ranks), tensor-parallel attention and experts, the MiniMax-M3 MSA
-sparse attention with the fused five-way QKV/index projection, an FP8 indexer and an NVFP4 KV cache.
-``_MiniMaxM3Target`` runs GSM8K without speculation and with one-model Eagle3, where a chat-GSM8K acceptance probe
-also guards the drafter (accuracy alone does not notice a corrupted draft KV). On the sm_107 targets the run without
-speculation uses fullgraph piecewise prefill CUDA graphs, the context-server compile setup of the VR200 serving
-configs. Each target subclass sets only its TP size.
+sparse attention with the fused five-way QKV/index projection, an FP8 indexer and an NVFP4 KV cache, with one-model
+Eagle3. Each target loads the model once and runs every check in that load: GSM8K (prefill plus Eagle3 verify), then a
+chat-GSM8K acceptance probe that guards the drafter (accuracy alone does not notice a corrupted draft KV). The results
+are collected and asserted together at the end. Each target subclass sets only its TP size.
 """
 
 import json
@@ -88,11 +87,13 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
     TP = 4
 
     @contextmanager
-    def _llm(self, eagle3: bool, piecewise: bool = False) -> Iterator[LLM]:
+    def _llm(self, piecewise: bool = False) -> Iterator[LLM]:
+        # Piecewise: no speculation, fullgraph piecewise prefill CUDA graphs (the VR200 context-server compile setup).
+        # MV2-EXCEPTION(accuracy-test): the prefill graph path loads a different engine config than the Eagle3 case.
         spec = (
-            Eagle3DecodingConfig(max_draft_len=3, speculative_model=self.EAGLE_PATH)
-            if eagle3
-            else None
+            None
+            if piecewise
+            else Eagle3DecodingConfig(max_draft_len=3, speculative_model=self.EAGLE_PATH)
         )
         compile_args = (
             dict(
@@ -123,7 +124,7 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
                 cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=64),
                 speculative_config=spec,
                 **compile_args,
-                enable_iter_perf_stats=eagle3,
+                enable_iter_perf_stats=not piecewise,
                 max_stats_len=5000,
                 trust_remote_code=True,
                 modeling_v2="require",
@@ -132,14 +133,23 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
         ):
             yield llm
 
-    def _gsm8k(self, eagle3: bool, piecewise: bool = False) -> None:
-        with self._llm(eagle3, piecewise) as llm:
+    def _gsm8k_piecewise(self) -> None:
+        """GSM8K with fullgraph piecewise prefill CUDA graphs and no speculation (sm_107 only)."""
+        with self._llm(piecewise=True) as llm:
+            assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
+            GSM8K(self.MODEL_NAME).evaluate(llm)
+
+    def _eagle3_gsm8k_and_acceptance(self) -> None:
+        """GSM8K and the chat-GSM8K acceptance probe in one load; every failure is reported at the end."""
+        failures = []
+        with self._llm() as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
-            if not eagle3:
-                return
+            try:
+                GSM8K(self.MODEL_NAME).evaluate(llm)
+            except AssertionError as e:
+                failures.append(f"GSM8K: {e}")
+
             from datasets import load_dataset
 
             questions = [
@@ -154,14 +164,15 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
             _drain_spec_stats(llm)
             llm.generate(prompts, SamplingParams(max_tokens=512, temperature=0))
             drafted, accepted, steps = _drain_spec_stats(llm)
-            assert steps > 0, "no speculative iterations recorded"
+        if steps == 0:
+            failures.append("acceptance: no speculative iterations recorded")
+        else:
             rate, length = accepted / drafted, 1 + accepted / steps
             print(
                 f"MiniMax-M3 tp{self.TP} Eagle3 chat-GSM8K acceptance: rate={rate:.3f}, length={length:.3f}"
             )
-            assert rate > MIN_ACCEPTANCE_RATE, (
-                f"acceptance rate {rate:.3f} <= {MIN_ACCEPTANCE_RATE}"
-            )
-            assert length > MIN_ACCEPTANCE_LENGTH, (
-                f"acceptance length {length:.3f} <= {MIN_ACCEPTANCE_LENGTH}"
-            )
+            if not rate > MIN_ACCEPTANCE_RATE:
+                failures.append(f"acceptance rate {rate:.3f} <= {MIN_ACCEPTANCE_RATE}")
+            if not length > MIN_ACCEPTANCE_LENGTH:
+                failures.append(f"acceptance length {length:.3f} <= {MIN_ACCEPTANCE_LENGTH}")
+        assert not failures, "\n".join(failures)

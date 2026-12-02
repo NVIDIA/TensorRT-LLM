@@ -165,6 +165,10 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/comm
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_mtp3_gsm8k[tep4_fp8_kv_breakable] TIMEOUT (60)
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_mtp3_long_context TIMEOUT (60)
+  # The MiniMax-M3 family's one pre-merge case: the sm_103 tp4 target, one load running GSM8K with Eagle3 and its
+  # chat-GSM8K acceptance gate (about 16 min on 4 GB300). The other MiniMax-M3 / M3.1 targets run post-merge
+  # (l0_gb300_multi_nodes_node2_gpu8) or in QA (llm_function_core, llm_function_multinode).
+  - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance TIMEOUT (40)
   # Kimi K3 truncated-model (first 4 layers: KDA + first MLA + MoE + SA spec-dec) e2e logits
   # parity on 4xGB300; fails if <LLM_MODELS_ROOT>/Kimi-K3 is not staged.
   - test_kimi_k3_specdec.py::test_kimi_k3_sa_specdec_logits_parity TIMEOUT (40)

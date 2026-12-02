@@ -306,7 +306,6 @@ def test_the_hook_hands_o_proj_the_mxfp8_quantize_of_own_ts_rows(monkeypatch):
     """From the widest step down: the rows are bitwise OWN-T's without the hand-off, and the hand-off it publishes is
     bitwise trtllm::mxfp8_quantize of them (the E4M3 rows and the step's own scale bytes)."""
     monkeypatch.setattr(lc2_decode, "DEP_OWNT", True)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
     monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
     merge_mxfp8.reserve(torch.device("cuda", torch.cuda.current_device()))
     for reqs in (56, 33, 16, 11, 4, 1):

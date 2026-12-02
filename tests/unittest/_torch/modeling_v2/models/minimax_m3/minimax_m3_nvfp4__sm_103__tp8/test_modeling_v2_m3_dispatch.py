@@ -972,34 +972,6 @@ def test_a_covered_producer_layer_missing_a_precondition_raises_under_require() 
         _produce(_producer_core())
 
 
-def _runtime(fused: bool, indexer: str = "fp8", kv: str = "fp8"):
-    """A model config with the runtime fields ``_validate_runtime`` reads."""
-    sparse = SimpleNamespace(
-        algorithm="minimax_m3",
-        implementation="msa",
-        fuse_qkv_index_projection=fused,
-        indexer_kv_dtype=indexer,
-    )
-    mode = SimpleNamespace(
-        has_fp8_kv_cache=lambda: kv == "fp8", has_fp4_kv_cache=lambda: kv == "nvfp4"
-    )
-    return SimpleNamespace(
-        sparse_attention_config=sparse, quant_config=SimpleNamespace(quant_mode=mode)
-    )
-
-
-@pytest.mark.parametrize("fused", [True, False], ids=["five_way", "unfused"])
-def test_the_target_takes_both_projection_layouts(fused) -> None:
-    """The packed five-way projection and the separate QKV + BF16 index projections
-    (fuse_qkv_index_projection=False) are both this target's; a BF16 indexer or a BF16 KV cache is not."""
-    dispatch._validate_runtime(_runtime(fused))
-    dispatch._validate_runtime(_runtime(fused, kv="nvfp4"))
-    with pytest.raises(ValueError, match="indexer_kv_dtype='fp8'"):
-        dispatch._validate_runtime(_runtime(fused, indexer="bf16"))
-    with pytest.raises(ValueError, match="FP8 or NVFP4 KV cache"):
-        dispatch._validate_runtime(_runtime(fused, kv="bf16"))
-
-
 @pytest.mark.parametrize("target", ["PrefillTarget", "DecodeTarget"])
 def test_an_unfused_layer_the_producer_covers_is_a_miss(target) -> None:
     """As the built-in target: a layer the NVFP4 producer covers needs the five-way projection, so the unfused path is

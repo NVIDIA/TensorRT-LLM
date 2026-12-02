@@ -12,6 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# MV2-EXCEPTION(kernel): same code in minimax_m3_nvfp4__sm_103__tp4/ops/m3_moe/m3_moe16_kernel.py,
+# minimax_m3_nvfp4__sm_107__tp4/ops/m3_moe/m3_moe16_kernel.py; not moved to the family because the sibling op16.py
+# loads it by file path, and the family kernels/m3_moe/ already holds a different M3.1 variant of the same name.
 """MiniMax-M3 routed + shared experts for 9..16 decode tokens on one TP rank: ``m3_moe16`` (v2).
 
 Same math as the 1..8-token engine (m3_moe_kernel.py), operation for operation for the routed part (bitwise equal to

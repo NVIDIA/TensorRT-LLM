@@ -18,7 +18,7 @@ in the checkpoint and stay so. Rows: MIN_ROWS..MAX_ROWS (the draft block rows of
 row counts, LoRA, bias, under torch.compile, or a GEMM cuBLASLt declines run the stock BF16 path.
 
 The output is not the BF16 GEMM's (the MXFP8 activation: rel-L2 about 2.7e-2 against it): drafter-only precision,
-gated on the natural acceptance length. ``TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1`` installs nothing (read at import).
+gated on the natural acceptance length.
 Engagement: the install line and one "[M3.1 DEP] MXDRAFT_DEP taken" line per projection kind and row count, from the
 code doing the work."""
 
@@ -36,10 +36,7 @@ from tensorrt_llm.logger import logger
 from .. import m31_mxfp8_cublaslt as _cublaslt
 from ..ops.mxfp8_recover import mxfp8_from_bf16, swizzle_sf
 from .gemm_provider import CUBLASLT_ALGO66
-from .m31_switches import m31_disabled
 from .merge_mxfp8 import scale_bytes
-
-DEP_MXDRAFT = not m31_disabled("DEP_DRAFTER_MXFP8")
 
 TAG = "[M3.1 DEP] MXDRAFT_DEP"
 #: The drafter block rows taken (7 rows a request), inclusive.
@@ -228,8 +225,8 @@ def _unroute(linear) -> None:
 def install(draft_model) -> Tuple[int, int]:
     """Route each drafter layer's qkv_proj / o_proj / gate_up_proj / down_proj (and the MLP's down chain) whose weight
     is an exact MXFP8 dequantization; compiles the SwiGLU kernel and probes each GEMM now (outside capture). Returns
-    (projections routed, MLP down chains routed); (0, 0) with TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1 or no drafter."""
-    if not DEP_MXDRAFT or draft_model is None:
+    (projections routed, MLP down chains routed); (0, 0) with no drafter."""
+    if draft_model is None:
         return 0, 0
     projections = mlps = 0
     for layer in getattr(getattr(draft_model, "model", None), "layers", []) or []:
@@ -271,8 +268,6 @@ def install(draft_model) -> Tuple[int, int]:
 
 def engagement(counts: Tuple[int, int]) -> str:
     """The install line's state."""
-    if not DEP_MXDRAFT:
-        return "off (TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1); drafter projections BF16"
     projections, mlps = counts
     if not projections:
         return "not installed (no drafter, or no projection is an exact MXFP8 dequantization)"

@@ -32,8 +32,7 @@ argmax) runs instead, with the same tokens.
 Setup (``prebuild_s4``, from the worker's ``prebuild``, outside capture, on every rank): the padded ``markov_w2``
 shard, one padded logits buffer per (batch, block), the exchange workspace (collective) and the compiles.
 
-Every routing decision is Python, so it is fixed into each decode graph when the graph is captured:
-``TRTLLM_M31_DISABLE_DRAFT_S4`` is read once, at import, not a switch that can be toggled at run time. The set-up
+Every routing decision is Python, so it is fixed into each decode graph when the graph is captured. The set-up
 decision must be the same on every rank (the workspace is collective); it follows from the config and the
 environment, and ``prebuild_s4`` checks that the ranks agree before the collective.
 """
@@ -64,7 +63,6 @@ from .ops.sampling import m31_topp_det as _topp_det
 
 MARKOV_RANK = 256
 MAX_FAST_BATCH = 8  # capacity: fixed: the chain's batch bound
-DISABLE_ENV = "TRTLLM_M31_DISABLE_DRAFT_S4"
 S4_COUNT_LOG_EVERY = 1000  # generation steps between the per-rank "served x/y" engagement lines
 
 # TAILBK_SPEC (DSpark-worker sites): bookkeeping launches
@@ -75,54 +73,34 @@ S4_COUNT_LOG_EVERY = 1000  # generation steps between the per-rank "served x/y" 
 # Site S4L (the Markov chain's logits path under advanced draft sampling): the biased block logits' glue around the bias
 # GEMM -- the prevs cat / casts, get_masked_input_and_mask, F.embedding, masked_fill, the two widening copies and the
 # add (14 launches per step) -- in two launches (catalog dspark_markov_bias; the GEMM unchanged).
-# Bitwise the same tokens, kv_lens and biased logits. Default ON; kill switch TRTLLM_M31_DISABLE_TAIL_BOOKKEEP_SPEC=1,
-# read at import.
-TAILBK_SPEC = not m31_disabled("TAIL_BOOKKEEP_SPEC")
+# Bitwise the same tokens, kv_lens and biased logits.
 # MARKOV_LL: the batch-1 kernel's per-position exchange as one 16-byte {value, tag, index,
 # tag} multicast store per CTA (no fence, no flag word), polled and reduced by warp 0 alone (no CTA barrier after the
-# poll). Bitwise the batch-1 kernel's (MARKOV_CHAIN_BATCH1_KERNEL) tokens (same entries, same total argmax order).
-# Default ON; kill switch TRTLLM_M31_DISABLE_MARKOV_LL=1, read at import.
-MARKOV_LL = not m31_disabled("MARKOV_LL")
+# poll). Bitwise the batch-1 kernel's tokens (same entries, same total argmax order).
 # TAIL16_G3: the block draft probabilities stored into their request slots as one vectorized row copy
-# (mv2_minimax_m3::minimax_m31_scatter_rows) instead of the stock index_put. Bitwise the stock store. Default ON; kill
-# switch
-# TRTLLM_M31_DISABLE_TAIL_DRAFT_PROBS_SLOT_COPY=1, read at import.
-TAIL16_G3 = not m31_disabled("TAIL_DRAFT_PROBS_SLOT_COPY")
+# (mv2_minimax_m3::minimax_m31_scatter_rows) instead of the stock index_put. Bitwise the stock store.
 TAIL16_G3_MAX_REQUESTS = 8  # capacity: fixed: the requests the row copy serves
 _TAIL16_G3_LOGGED: set = set()
 # FOLD_F5B: the draft head GEMM writes this rank's vocab shard straight into the chain's padded logits buffer (the
 # buffer's row stride as the GEMM's output leading dimension) instead of a contiguous output and a strided copy; taken
-# only where lm_head would run the default F.linear GEMM. Bitwise the copied logits. Default ON; kill switch
-# TRTLLM_M31_DISABLE_FOLD_DRAFT_HEAD_STRIDED_OUT=1, read at import.
-FOLD_F5B = not m31_disabled("FOLD_DRAFT_HEAD_STRIDED_OUT")
+# only where lm_head would run the default F.linear GEMM. Bitwise the copied logits.
 _FOLD_F5B_LOGGED: set = set()
 # The catalog's strided-logits arm (dspark_markov_bias ``strided_by``): F5B's logits are a view of the padded buffer.
-_F5B_ARM = "minimax_m3_1_flash_nvfp4__sm_107__tp8 FOLD_F5B" if FOLD_F5B else None
+_F5B_ARM = "minimax_m3_1_flash_nvfp4__sm_107__tp8 FOLD_F5B"
 # TP8_DRAFT_HEAD_MXFP8: the drafter head's Markov-chain shard GEMM on an MXFP8 copy of the head (the DHEAD_MX4 module,
 # dspark_draft_head.DraftHeadMx4, on this target's shard), written into the padded buffer through FOLD_F5B's strided
 # arm; set up at the end of prebuild_s4 on every rank or none. Drafter-only precision (the verify head stays BF16):
 # changes draft tokens, not the target's distribution. Default off, so the drafter head stays in the checkpoint's
-# BF16; TRTLLM_M31_ENABLE_TP8_DRAFT_HEAD_MXFP8=1 opts in (needs FOLD_F5B) and TRTLLM_M31_DISABLE_TP8_DRAFT_HEAD_MXFP8=1
-# still wins. Read at import.
-DHEAD8 = (
-    FOLD_F5B and m31_enabled("TP8_DRAFT_HEAD_MXFP8") and not m31_disabled("TP8_DRAFT_HEAD_MXFP8")
-)
+# BF16; TRTLLM_M31_ENABLE_TP8_DRAFT_HEAD_MXFP8=1 opts in and TRTLLM_M31_DISABLE_TP8_DRAFT_HEAD_MXFP8=1 still wins.
+# Read at import.
+DHEAD8 = m31_enabled("TP8_DRAFT_HEAD_MXFP8") and not m31_disabled("TP8_DRAFT_HEAD_MXFP8")
 #: Decode batches whose B x K block rows the MXFP8 copy serves (the TP8 decode worker runs batch 1).
 DHEAD8_BATCHES = (1,)
 # FOLD_F1: the draft block's top-p renorm (TOPP_DET) also writes its output rows into their request slots
 # (mv2_minimax_m3::minimax_m31_topp_renorm_det_v3_rows), so the store after the sampler is skipped for exactly those
 # rows. Armed only while CUDA-graph padding rows keep the renorm's output (interface._CHEAP_PADDING_ROWS off, as the
-# sm_107 targets arm it). Bitwise the stored rows. Default ON; kill switch TRTLLM_M31_DISABLE_FOLD_TOPP_SLOT_WRITE=1,
-# read at import.
-FOLD_F1 = not m31_disabled("FOLD_TOPP_SLOT_WRITE")
+# sm_107 targets arm it). Bitwise the stored rows.
 _FOLD_F1_LOGGED: set = set()
-
-# Read once, at import (the target's switch registry): every rank and every step of a process sees the same setting.
-_DISABLED = m31_disabled("DRAFT_S4")
-
-
-def disabled() -> bool:
-    return _DISABLED
 
 
 class _S4State:
@@ -165,7 +143,6 @@ def _biased_shard_logits(
     if (
         fp32
         and S4_LOGITS_BATCHED
-        and TAILBK_SPEC
         and markov_bias.supports(shard_logits, first_prev, tokens, w1, strided_by=_F5B_ARM)
     ):
         # TAILBK_SPEC S4L: the same prevs, embedding rows, GEMM and fp32 sum, in two launches around the GEMM.
@@ -236,13 +213,12 @@ class _ShardedDraftLogits(nn.Module):
             logits = state.head4(hidden_states, lm_head, buf, fallback="FOLD_F5B / BF16 draft head")
             if logits is not None:
                 return logits
-        if FOLD_F5B:
-            logits = _head_into(buf, lm_head, hidden_states, state.shard)
-            if logits is not None:
-                if self.batch not in _FOLD_F5B_LOGGED:
-                    _FOLD_F5B_LOGGED.add(self.batch)
-                    logger.info(f"[M3.1 sm_107 tp8] FOLD_F5B taken at {self.batch} requests")
-                return logits
+        logits = _head_into(buf, lm_head, hidden_states, state.shard)
+        if logits is not None:
+            if self.batch not in _FOLD_F5B_LOGGED:
+                _FOLD_F5B_LOGGED.add(self.batch)
+                logger.info(f"[M3.1 sm_107 tp8] FOLD_F5B taken at {self.batch} requests")
+            return logits
         logits = lm_head.apply_linear(hidden_states, None)
         buf[:, :, : state.shard].copy_(logits.view(self.batch, state.block, state.shard))
         return logits
@@ -290,12 +266,7 @@ class S4WorkerMixin:
         self._s4 = None
         if not getattr(draft_model, "has_markov_head", False):
             return False
-        # The kill switch and the config both decide through the agreement: a rank leaving before it alone would hang
-        # the ranks waiting in it.
-        if disabled():
-            logger.info(f"M3.1 DSpark S4: off ({DISABLE_ENV} set); the in-tree Markov chain runs")
-            self._s4_ranks_agree(False)
-            return False
+        # The config decides through the agreement: a rank leaving before it alone would hang the ranks waiting in it.
         w1 = draft_model.markov_w1
         w2 = draft_model.markov_w2
         mapping = self.mapping
@@ -322,19 +293,18 @@ class S4WorkerMixin:
         for batch in range(1, MAX_FAST_BATCH + 1):
             state.bufs[(batch, block)] = chain.pad_logits_buffer(batch, block, rows, w1.device)
         # S4 fp32 sum: the chain compares base + bias as the in-tree chain does, the unrounded fp32 sum (its logits are
-        # fp32 from LogitsProcessor's .float()). Kill switch TRTLLM_M31_DISABLE_S4_FP32SUM (bf16-rounded sums).
-        self._s4_fp32 = chain.enable_fp32_sum(not m31_disabled("S4_FP32SUM"))
-        # MARKOV_CHAIN_BATCH1_KERNEL: batch-1 calls take the chain's batch-1 kernel (bitwise the same tokens).
-        # Kill switch TRTLLM_M31_DISABLE_MARKOV_CHAIN_BATCH1_KERNEL, read at import.
-        s4b8 = chain.enable_batch1_variant(not m31_disabled("MARKOV_CHAIN_BATCH1_KERNEL"))
+        # fp32 from LogitsProcessor's .float()).
+        self._s4_fp32 = chain.enable_fp32_sum(True)
+        # Batch-1 calls take the chain's batch-1 kernel (bitwise the same tokens).
+        s4b8 = chain.enable_batch1_variant(True)
         # TAILBK_SPEC site C: the chain's read-only accepted inputs from a per-shape cache (bitwise; see TAILBK_SPEC).
-        tailbk_c = chain.enable_cached_inputs(TAILBK_SPEC)
+        tailbk_c = chain.enable_cached_inputs(True)
         # MARKOV_LL: those batch-1 calls exchange through the LL flag-in-payload kernel (bitwise; see MARKOV_LL).
-        markov_ll = chain.enable_ll_exchange(MARKOV_LL)
+        markov_ll = chain.enable_ll_exchange(True)
         # S4-logits: under advanced (rejection) draft sampling the chain still computes the greedy chain's tokens; the
         # biased block logits are rebuilt from them (_biased_shard_logits) and the stock sampler gathers and samples
-        # them as it would the in-tree chain's. Kill switch TRTLLM_M31_DISABLE_S4_LOGITS, read at import.
-        self._s4_logits_on = not m31_disabled("S4_LOGITS")
+        # them as it would the in-tree chain's.
+        self._s4_logits_on = True
         chain.precompile(mapping, rows, w1, w2s, offset, blocks=(block,), max_batch=MAX_FAST_BATCH)
         self._prebuild_prob1(mapping, w1, w2s[:shard], offset, vocab, block)
         self._prebuild_dhead8(lm_head, state, block)
@@ -363,9 +333,7 @@ class S4WorkerMixin:
         from tensorrt_llm._torch.distributed.ops import _get_mnnvl_workspace_comm
 
         self._p1 = None
-        why = None if self._s4_logits_on else "S4-logits off"
-        if why is None:
-            why = prob1.supported(mapping.tp_size, block, vocab, w1, w2_shard)
+        why = prob1.supported(mapping.tp_size, block, vocab, w1, w2_shard)
         if not self._s4_ranks_agree(why is None):
             logger.info(
                 f"{prob1.TAG} not engaged on rank {mapping.tp_rank}: {why or 'another rank declined'}"
@@ -432,9 +400,7 @@ class S4WorkerMixin:
         tactic, source = _dhead4.pinned_tactic() if DHEAD8 else (None, "default")
         # Off by switch still goes through the agreements below (a rank leaving here alone would hang the others).
         if not DHEAD8:
-            if not FOLD_F5B:
-                why = "FOLD_F5B off"
-            elif m31_disabled("TP8_DRAFT_HEAD_MXFP8"):
+            if m31_disabled("TP8_DRAFT_HEAD_MXFP8"):
                 why = "TRTLLM_M31_DISABLE_TP8_DRAFT_HEAD_MXFP8 set"
             else:
                 why = "default off: opt in with TRTLLM_M31_ENABLE_TP8_DRAFT_HEAD_MXFP8=1"
@@ -649,7 +615,7 @@ class S4WorkerMixin:
 
     def _tailbk_rewind_args(self, batch: int, spec_metadata):
         """(kv_lens, rewind amounts, first row) for the chain to apply, or None (the stock rewind runs)."""
-        if not TAILBK_SPEC or not getattr(self, "_kv_rewind_pending", False):
+        if not getattr(self, "_kv_rewind_pending", False):
             return None
         amount = getattr(self, "_kv_rewind_amount", None)
         attn = self._s4_step_attn
@@ -676,9 +642,7 @@ class S4WorkerMixin:
     def _s4l_log(self, shard_logits, first_prev, tokens, w1) -> None:
         """The TAILBK_SPEC S4L engagement line: once per rank, on the first step whose biased logits took the
         two-launch glue (host only; a captured step logs it while it is captured)."""
-        if self._tailbk_s4l_logged or not (
-            getattr(self, "_s4_fp32", True) and S4_LOGITS_BATCHED and TAILBK_SPEC
-        ):
+        if self._tailbk_s4l_logged or not (getattr(self, "_s4_fp32", True) and S4_LOGITS_BATCHED):
             return
         if markov_bias.supports(shard_logits, first_prev, tokens, w1, strided_by=_F5B_ARM):
             self._tailbk_s4l_logged = True
@@ -703,8 +667,7 @@ class S4WorkerMixin:
         from tensorrt_llm._torch.speculative import interface
 
         armed = (
-            FOLD_F1
-            and not getattr(interface, "_CHEAP_PADDING_ROWS", False)
+            not getattr(interface, "_CHEAP_PADDING_ROWS", False)
             and getattr(spec_metadata, "use_rejection_sampling", False)
             and getattr(spec_metadata, "draft_probs", None) is not None
             and getattr(spec_metadata, "batch_slot_ids", None) is not None
@@ -729,11 +692,7 @@ class S4WorkerMixin:
         """FOLD_F1: nothing to store when the renorm already wrote these rows into their slots. TAIL16_G3: the stock
         store as one vectorized row copy for up to TAIL16_G3_MAX_REQUESTS requests; any other layout or size keeps the
         stock index_put."""
-        if (
-            FOLD_F1
-            and isinstance(probs, torch.Tensor)
-            and _topp_det.rows_stored(draft_probs, slot_ids, probs)
-        ):
+        if isinstance(probs, torch.Tensor) and _topp_det.rows_stored(draft_probs, slot_ids, probs):
             if probs.shape[0] not in _FOLD_F1_LOGGED:
                 _FOLD_F1_LOGGED.add(probs.shape[0])
                 logger.info(
@@ -741,7 +700,7 @@ class S4WorkerMixin:
                     f"{probs.shape[0]} requests"
                 )
             return
-        op = getattr(family_ops(), "minimax_m31_scatter_rows", None) if TAIL16_G3 else None
+        op = getattr(family_ops(), "minimax_m31_scatter_rows", None)
         if (
             op is not None
             and isinstance(draft_probs, torch.Tensor)

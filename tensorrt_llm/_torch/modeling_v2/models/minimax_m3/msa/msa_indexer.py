@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import os
 from types import ModuleType
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
@@ -25,6 +24,7 @@ from tensorrt_llm._torch.attention.backends.fmha.utils import get_multi_processo
 from tensorrt_llm._utils import async_tensor_h2d
 from tensorrt_llm.logger import logger
 
+from ..m31_switches import m31_disabled
 from .kernels.msa_utils import (
     MSA_REQUIRED_HEAD_DIM,
     MSA_REQUIRED_TOPK,
@@ -541,8 +541,13 @@ def _prefill_tile_select(
 # kernels/minimaxM31/vllmTopk) on the NVFP4 index-K reader's native scores: the select vLLM serves after the same
 # reader. Not exact: it ranks on a 16-bit key quantized over each row's [min, max] (ties to the lower block), so blocks
 # within one key step of the 16th can be picked differently. The select is measured faster per layer on SM107.
-# Default ON; TRTLLM_M31_DISABLE_DEP_VLLM_TOPK=1 restores minimax_m3_select_blocks.
-DEP_VLLM_TOPK = os.environ.get("TRTLLM_M31_DISABLE_DEP_VLLM_TOPK", "0") != "1"
+# TRTLLM_M31_DISABLE_DEP_VLLM_TOPK
+# Why: the vLLM ranker is the faster decode top-16 select on SM107 and matches what vLLM serves; it is not exact
+# (16-bit quantized keys).
+# Default: on.
+# Turn off when: an exact top-16 select (minimax_m3_select_blocks) is needed, e.g. while triaging an accuracy or
+# acceptance-length difference.
+DEP_VLLM_TOPK = not m31_disabled("DEP_VLLM_TOPK")
 # The op's bounds (kDepVllmTopkMaxColumns = the vendored select's m3_max_n() in the DEP build, kDepVllmTopkMaxRows).
 DEP_VLLM_TOPK_MAX_BLOCKS = 9217
 DEP_VLLM_TOPK_MAX_ROWS = 2047
@@ -709,7 +714,7 @@ _PROXY_MS_REUSE = False
 def arm_proxy_ms_reuse() -> None:
     """Reuse the step's proxy max-score buffer in this process (RuntimeHooks.proxy_ms_reuse), unless killed."""
     global _PROXY_MS_REUSE
-    _PROXY_MS_REUSE = os.environ.get("TRTLLM_M31_DISABLE_PROXY_MS_REUSE", "0") != "1"
+    _PROXY_MS_REUSE = not m31_disabled("PROXY_MS_REUSE")
 
 
 def arm_sm107_msa_paths() -> None:

@@ -14,7 +14,8 @@
 # limitations under the License.
 """Whole-model gate for the MiniMax-M3.1-Flash modeling_v2 target minimax_m3_1_flash_nvfp4__sm_107__tp8.
 
-GSM8K without speculation and with the standalone DSpark drafter; the harness is in ``../_m3_1_common.py``.
+One load runs GSM8K with the standalone DSpark drafter and gates its acceptance length; the harness is
+in ``../_m3_1_common.py``.
 """
 
 import pytest
@@ -28,11 +29,6 @@ class TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(_MiniMaxM31Target):
     DEPLOYMENT = dict(tensor_parallel_size=8, moe_expert_parallel_size=1)
 
     @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
-    def test_gsm8k(self):
-        self._gsm8k(dspark=False)
-
-    @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
-    def test_dspark_gsm8k(self):
-        self._gsm8k(dspark=True)
+    @pytest.mark.skip_less_mpi_world_size(8)
+    def test_dspark_gsm8k_and_acceptance(self):
+        self._dspark_gsm8k_and_acceptance()

@@ -27,22 +27,15 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
 
-from ...m31_switches import m31_disabled
-
 # The write pass's CTAs per row (bitwise FlashInfer's softmax at 4 / 8 / 16). The grid (rows x WRITE_CTAS) needs no
 # co-residency, so the SM count does not bound it.
 WRITE_CTAS = 16
 
-# The rows the override takes: one request at draft length 7 (the draft's 7 rows and the verify's 8). Larger calls keep
-# the stock kernel.
+# The rows the override takes: one request at draft length 7 (the draft's 7 rows and the verify's 8) and the
+# 2..4-request calls of 9..32 rows at draft length 7 (FlashInfer's Path A shapes, where the kernel is FlashInfer's
+# softmax bit for bit at every write-CTA count), with fewer write CTAs per row once rows x 16 outgrows the SMs: 16 up
+# to 12 rows (every one-request call keeps 16), 8 up to 24, 4 up to 32. Larger calls keep the stock kernel.
 MAX_ROWS = 8
-NARROW_MAX_ROWS = MAX_ROWS  # capacity: fixed: the c1 cap (TP8WIDE_SOFTMAX off)
-# TP8WIDE_SOFTMAX: the override also takes the 2..4-request calls of 9..32 rows at draft length 7 (FlashInfer's Path A
-# shapes, where the kernel is FlashInfer's softmax bit for bit at every write-CTA count), with fewer write CTAs per row
-# once rows x 16 outgrows the SMs: 16 up to 12 rows (every one-request call keeps 16), 8 up to 24, 4 up to 32. Scoped
-# to the TP8 decode batch <= 4. Kill switch
-# TRTLLM_M31_DISABLE_TP8WIDE_SOFTMAX=1 (or the group TRTLLM_M31_DISABLE_TP8WIDE=1): the 8-row cap at 16 write CTAs.
-TP8WIDE_SOFTMAX = not (m31_disabled("TP8WIDE") or m31_disabled("TP8WIDE_SOFTMAX"))
 WIDE_MAX_ROWS = 32  # capacity: fixed: the K7 4-request verify (4 x 8 rows)
 # (largest row count, write CTAs per row).
 WRITE_CTAS_BY_ROWS = ((12, WRITE_CTAS), (24, 8), (WIDE_MAX_ROWS, 4))
@@ -50,16 +43,15 @@ _WIDE_LOGGED: set = set()
 
 
 def max_rows() -> int:
-    """The rows the override takes: WIDE_MAX_ROWS with TP8WIDE_SOFTMAX, NARROW_MAX_ROWS otherwise."""
-    return WIDE_MAX_ROWS if TP8WIDE_SOFTMAX else NARROW_MAX_ROWS
+    """The rows the override takes."""
+    return WIDE_MAX_ROWS
 
 
 def write_ctas(rows: int) -> int:
-    """The write CTAs per row for a call of ``rows`` rows (WRITE_CTAS with TP8WIDE_SOFTMAX off)."""
-    if TP8WIDE_SOFTMAX:
-        for top, ctas in WRITE_CTAS_BY_ROWS:
-            if rows <= top:
-                return ctas
+    """The write CTAs per row for a call of ``rows`` rows."""
+    for top, ctas in WRITE_CTAS_BY_ROWS:
+        if rows <= top:
+            return ctas
     return WRITE_CTAS
 
 
@@ -128,7 +120,7 @@ class M31SoftmaxMc(OpWrapper):
         Cell(why="the K7 draft's 7 rows at c1 (vocab 200064)", spec=dict(rows=7, d=200064)),
         Cell(why="the K7 verify's 8 rows at c1 (vocab 200064)", spec=dict(rows=8, d=200064)),
         Cell(why="one row (the smallest grid)", spec=dict(rows=1, d=200064)),
-        # TP8WIDE_SOFTMAX: the K7 2..4-request calls at the write-CTA counts of WRITE_CTAS_BY_ROWS.
+        # The K7 2..4-request calls at the write-CTA counts of WRITE_CTAS_BY_ROWS.
         Cell(
             why="two requests' draft rows (14) at draft length 7, 8 write CTAs",
             spec=dict(rows=14, d=200064),
@@ -231,10 +223,7 @@ def softmax_mc(
         return None
     ctas = write_ctas(rows)
     out = m31_softmax_mc(logits, temperature, partials, ctas)
-    if out is not None and rows > NARROW_MAX_ROWS and rows not in _WIDE_LOGGED:
+    if out is not None and rows > MAX_ROWS and rows not in _WIDE_LOGGED:
         _WIDE_LOGGED.add(rows)
-        logger.info(
-            f"[TP8WIDE] SOFTMAX taken at {rows} rows ({ctas} write CTAs per row; "
-            "kill TRTLLM_M31_DISABLE_TP8WIDE_SOFTMAX=1)"
-        )
+        logger.info(f"[TP8WIDE] SOFTMAX taken at {rows} rows ({ctas} write CTAs per row)")
     return out

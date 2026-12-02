@@ -55,7 +55,7 @@ steps; a CUDA-graph capture only reads it, so a capture that finds it missing is
 
 **What this target asserts rather than adapts**: SM 10.7, the topology and checkpoint (``routing.py``); the
 MiniMax-M3 MSA sparse attention runtime with the fused five-way QKV/index projection, an FP8 indexer and an FP8 or
-NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``_validate_runtime``); text-only input (the vision
+NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``check_deployment``); text-only input (the vision
 tower is not built and a step carrying image input raises).
 """
 
@@ -109,7 +109,6 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
-    NoTarget,
     resolved_mode,
     step_contract_enabled,
 )
@@ -120,6 +119,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
 from tensorrt_llm._torch.models.modeling_speculative import (
@@ -161,6 +161,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import cute_aot, m31_capture_fork, runtime_hooks_compat
 from ..kernels import m3_spec_tail
+from ..kernels.gemm import m3_prequant
+from ..kernels.spec import m3_fc_wait
 from ..msa import engine as _msa_engine
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import m3_fsel_topk as _fsel
@@ -186,14 +188,7 @@ from ..ops.spec.m31_chunk_norm import m3_chunk_norm
 from . import dspark as _dspark
 from . import weights as _weights
 from .kernels import m3_draft_step as m3_draft_step_kernel
-from .kernels import (
-    m3_drafter_attn,
-    m3_fc_wait,
-    m3_fold_tail,
-    m3_mc_allreduce,
-    m3_prequant,
-    m3_report,
-)
+from .kernels import m3_drafter_attn, m3_fold_tail, m3_mc_allreduce, m3_report
 from .kernels import m3_fullctx_decode as m3_fullctx_decode_kernel
 from .kernels import m3_index_score as _index_score_kernel
 from .kernels import m3_sampled_accept as m3_sampled_accept_kernel
@@ -290,16 +285,11 @@ _SM = (10, 7)
 # load only, no numerics change. TRTLLM_M31_DISABLE_MSA_PROXY_PREBUILD=1: each variant compiles on its first call
 # instead (which can be after the server is ready).
 MSA_PROXY_PREBUILD = not m31_disabled("MSA_PROXY_PREBUILD")
-# R6_DENSE_PREQUANT (opt-in, TRTLLM_M31_ENABLE_R6_DENSE_PREQUANT=1): the dense-MLP layer boundary also publishes the
-# next layer's MXFP8 QKV activation (as the MoE boundary does): M3.1's layers 1-3 follow a dense MLP but have the sparse
-# five-way QKV. Off by default: on sm_107 the hand-off's QKV output is not bitwise against the BF16 hand-off (where the
-# next QKV quantizes its own input). Read at import.
-R6_DENSE_PREQUANT = m31_enabled("R6_DENSE_PREQUANT")
 # CTXNORMQ: a prefill layer boundary of at least ``CTXNORMQ_MIN_ROWS`` rows runs the plain all-reduce, then
 # one kernel for the residual add + RMSNorm that also writes the next MXFP8 projection's activation (and, at a MoE
 # boundary, the routed experts' NVFP4 input), instead of the fused all-reduce + norm followed by the consumers' own
 # quantize passes. The quantized outputs equal mxfp8_quantize / fp4_quantize of the norm bit for bit; the norm itself
-# is not bitwise against the fused all-reduce's (reduction order). Kill switch: TRTLLM_M31_DISABLE_CTXNORMQ=1.
+# is not bitwise against the fused all-reduce's (reduction order).
 
 # PrimTS (the full-context decode) and FA4 trace in one process: scope task scheduling's WorkTileInfo rebind to the
 # PrimTS traces where the engine has that scope (attention/backends/prims_ts/_worktile_scope.py; its kill switch is
@@ -313,7 +303,6 @@ except ImportError:  # an engine without the scope: nothing changes
 if _prims_ts_worktile_scope is not None:
     _prims_ts_worktile_scope.arm()
 
-CTXNORMQ = not m31_disabled("CTXNORMQ")
 # GQAMIX: a mixed ctx+gen step's sparse generation rows (MsaDecodeFmha) run the Triton block-sparse decode
 # through ops/gqamix_sparse_decode, a verbatim copy of the in-tree kernel module whose two decode kernels do not
 # specialize on the step's row count or on the [num_ctx:] slices' alignment, registered on MsaDecodeFmha's
@@ -323,8 +312,7 @@ GQAMIX = not m31_disabled("GQAMIX")
 # DSFOLD: under the standalone DSpark worker, the engine's previous-batch input gathers (input ids, draft tokens,
 # position / KV-length offsets) run as one m3_spec_tail.step_gather launch instead of ~a dozen eager index and copy
 # launches at the step boundary. Integer copies of the same values into the same buffers; the sampler keeps its
-# in-tree slot stores. Kill switch: TRTLLM_M31_DISABLE_STEP_GATHER_FUSED=1.
-DSFOLD = not m31_disabled("STEP_GATHER_FUSED")
+# in-tree slot stores.
 CTXNORMQ_MIN_ROWS = 1024  # capacity: fixed: smaller boundaries keep the fused all-reduce + norm
 # --------------------------------------------------------------------------------------------------------------------
 # Row ranges
@@ -341,54 +329,43 @@ TP2_ROWS = 8  # capacity: fixed: the TP2-lineage paths' certified rows
 # boundary pushes above 8 rows: the plain multicast all-reduce). The multicast all-reduce + norm takes the 16- and
 # 48-token buckets (bitwise against the 8-row path at 1..32 rows, 8 ranks on 2 trays) and publishes the
 # next MXFP8 projection's activation. Steps of up to 8 rows are unchanged.
-# TRTLLM_M31_DISABLE_DECODE_LAYER_WIDE_ROWS=1 restores the 8-row bound (every wider step runs the generic layers).
-R1VR8 = not m31_disabled("DECODE_LAYER_WIDE_ROWS")
-DECODE_MAX_TOKENS = 32 if R1VR8 else TP2_ROWS  # capacity: fixed: the decode kernels' step bound
+DECODE_MAX_TOKENS = 32  # capacity: fixed: the decode kernels' step bound
 # VR_BANDS (SM107 row bands): the decode step bound is 64 rows (8 requests verifying 1 + 7 drafts) while every
 # op keeps its own certified row range above (DECODE_MAX_TOKENS and the per-op tables): an op past its range runs its
 # generic form and the rest of the step stays on the decode layer, instead of the whole step running every layer's
 # generic form past 32 rows. Steps of 33..64 rows take the "wide" plan (the built-in all-reduce at both boundaries; the
-# multicast kernel's buckets stop at 48 and its certified rows at 32). TRTLLM_M31_DISABLE_VR_BANDS=1 restores the
-# 32-row step bound. Read once, at import.
-VR_BANDS = R1VR8 and not m31_disabled("VR_BANDS")
-DECODE_STEP_MAX = (
-    64 if VR_BANDS else DECODE_MAX_TOKENS
-)  # capacity: fixed: the step bound; ops keep their own rows
+# multicast kernel's buckets stop at 48 and its certified rows at 32).
+DECODE_STEP_MAX = 64  # capacity: fixed: the step bound; ops keep their own rows
 # Shared-expert MXFP8 SwiGLU (SWQ): past 8 rows the shared expert runs unfused (the 1..8-token MoE engine folds it in
 # below) and its down projection (6144, 384) has no GEMV row table, so it would take silu_and_mul + mxfp8_quantize + the
 # MXFP8 GEMM. The SwiGLU instead writes the down projection's MXFP8 activation directly
 # (ops/activation/m3_shared_swiglu_mxfp8.py: bitwise to silu_and_mul + mxfp8_quantize on every block that quantize emits
 # finite; a scale-code-0 block, which it emits as inf / NaN, is kept finite), taken by ``_linear``'s prequant branch.
-# Rows 9..32: the wide decode step bound. TRTLLM_M31_DISABLE_SHARED_SWIGLU_MXFP8=1 restores the bf16 SwiGLU + quantize.
+# Rows 9..32: the wide decode step bound.
 SWQ_SHARED_DOWN = (6144, 384)  # the shared expert's down projection at the TP8 width 384
-SWQ_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = (
-    {}
-    if m31_disabled("SHARED_SWIGLU_MXFP8")
-    else {SWQ_SHARED_DOWN: frozenset(range(TP2_ROWS + 1, DECODE_MAX_TOKENS + 1))}
-)  # capacity: fixed: rows past the engine's fold up to the step bound
+SWQ_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = {
+    SWQ_SHARED_DOWN: frozenset(range(TP2_ROWS + 1, DECODE_MAX_TOKENS + 1))
+}  # capacity: fixed: rows past the engine's fold up to the step bound
 _SWQ_LOGGED: set = set()
 # SWQ_CPP: SWQ's producer is the native mv2_minimax_m3::minimax_m31_swiglu_oai_mxfp8_decode (one launch, the
 # family SWIGLU_MXFP8 decode kernel extended to a half width that is a multiple of 32, so 384 here; finite_code0=True:
 # every q and scale byte is the Triton m3_shared_swiglu_mxfp8's, padding and scale-code-0 blocks included), so the
 # decode graph never captures the Triton _swq_kernel and the prebuild compiles no Triton. Taken on SWQ_CPP_ROWS (every
 # SWQ row, 9..32) for the model's SwiGLU-OAI constants when the build carries the op; otherwise the Triton swq (a
-# missing op is logged once). TRTLLM_M31_DISABLE_SHARED_SWIGLU_MXFP8_NATIVE=1 keeps the Triton swq. Read at import.
+# missing op is logged once).
 # The native producer takes rows up to SWQ_CPP_MAX_ROWS (two requests at draft length 7), Triton keeps 17..32.
-SWQ_CPP = bool(SWQ_ROWS) and not m31_disabled("SHARED_SWIGLU_MXFP8_NATIVE")
 SWQ_CPP_MAX_ROWS = 16  # capacity: fixed: the native producer's rows
-SWQ_CPP_ROWS: FrozenSet[int] = (
-    frozenset(r for r in SWQ_ROWS.get(SWQ_SHARED_DOWN, frozenset()) if r <= SWQ_CPP_MAX_ROWS)
-    if SWQ_CPP
-    else frozenset()
+SWQ_CPP_ROWS: FrozenSet[int] = frozenset(
+    r for r in SWQ_ROWS.get(SWQ_SHARED_DOWN, frozenset()) if r <= SWQ_CPP_MAX_ROWS
 )  # capacity: fixed: SWQ's rows up to the crossover (the decode kernel takes any row count)
 SWQ_CPP_OP = "minimax_m31_swiglu_oai_mxfp8_decode"
 _SWQ_CPP_MISSING_LOGGED: list = []
 
 
 def _swq_cpp_takes(inter: int, limit, alpha, beta) -> bool:
-    """Whether SWQ_CPP serves a down projection of intermediate ``inter`` at these SwiGLU constants (the decode
-    kernel's swigluOaiBf16x2 is the limit 7 / alpha 1.702 / beta 1 sequence)."""
-    if not SWQ_CPP or (limit, alpha, beta) != (7.0, 1.702, 1.0) or inter % 32 != 0 or inter > 8192:
+    """Whether the native producer serves a down projection of intermediate ``inter`` at these SwiGLU constants (the
+    decode kernel's swigluOaiBf16x2 is the limit 7 / alpha 1.702 / beta 1 sequence)."""
+    if (limit, alpha, beta) != (7.0, 1.702, 1.0) or inter % 32 != 0 or inter > 8192:
         return False
     if not hasattr(family_ops(), SWQ_CPP_OP):
         if not _SWQ_CPP_MISSING_LOGGED:
@@ -456,8 +433,6 @@ DECODE_PLANS = (
             qkv_prequant=MC_AR_TP2,
         ),
     )
-    if R1VR8
-    else ()
 )
 if DECODE_STEP_MAX > DECODE_MAX_TOKENS:
     # VR_BANDS: 33..64-row steps (5..8 requests at draft length 7) with the built-in all-reduce at both boundaries.
@@ -530,8 +505,6 @@ DRAFTER_FULLCTX_ENABLED = True
 # The standalone DSpark drafter's attention on FlashInfer's trtllm-gen library (kernels/m3_drafter_attn
 # M3DrafterSlidingFiFmha): its SM100f Q8 SwapsAb decode kernel instead of thop.attention's in-tree SM107a Q64 KeepsAb
 # one. A different kernel, so not bitwise the in-tree output.
-# Kill switch: TRTLLM_M31_DISABLE_SM107_DRAFT_FMHA_SM100F=1 (the in-tree runner), read at import.
-VR_DRAFT_FMHA_SM100F = not m31_disabled("SM107_DRAFT_FMHA_SM100F")
 # On those passes the drafter's RoPE, FP8 query and FP8 K/V append run as one launch (the op
 # minimax_m3_sm107tp8_drafter_rope_fp8_kv: the in-tree preprocess's GPT-NeoX rotation and unit-scale E4M3 store, and
 # the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast. Kill constant.
@@ -607,11 +580,6 @@ MOE_ENGINE_MAX_TOKENS = 0 if KILL_MOE_ENGINE else 8
 # engine serves, with the multicast boundary (DECODE_PLANS' moe_mc_ar): the boundary reads the pushed words instead
 # of loading and pushing the rows itself. The forward arms the push only on rows MOE_PUSH covers.
 MOE_PUSH_MAX_TOKENS = MOE_ENGINE_MAX_TOKENS if MC_AR_TP2 else 0
-# When the engine pushes its sum into the boundary all-reduce, every CTA releases the PDL dependents right after its
-# grid dependency wait instead of after the push, so the all-reduce (which polls the pushed tagged words, not the grid)
-# becomes resident on the SMs the engine frees. Scheduling only: the same bits (world-8 push matrix). Off at TP8; True
-# turns it on.
-MOE_EARLY_AR_RELEASE = False
 # A greedy Eagle3 verify step of up to this many requests verifies with the fused shard argmax + acceptance kernel
 # over the target lm_head's BF16 shard logits (kernels/m3_shard_accept), at the configured draft length.
 SHARD_ACCEPT_DRAFT_LEN = 3  # capacity: fixed: the built Eagle3 draft length
@@ -658,9 +626,7 @@ FC_EARLY_MAX_ROWS = 0  # capacity: fixed: off at TP8
 # (inplace_slice_copy = a cudaMemcpy2DAsync memcpy node) runs on a capture stream forked after the boundary
 # all-reduce instead of between the boundary and the next QKV GEMV, so the GEMV keeps its PDL edge; the target's
 # forward joins it before the final-hidden capture / head / drafter (m31_capture_fork). Bit for bit the in-line
-# copy. TP8 runs the capture-layer copy in this decode loop's capture(spec_metadata, i, residual, None). Kill switch
-# TRTLLM_M31_DISABLE_FRONT_CAPFORK=1 (the in-line copy), read at import.
-FRONT_CAPFORK = not m31_disabled("FRONT_CAPFORK")
+# copy. TP8 runs the capture-layer copy in this decode loop's capture(spec_metadata, i, residual, None).
 # A sampled fused verify of up to this many verify rows on the in-tree head GEMM forks the drafter's first fc after the
 # head instead of beside it (spec_worker): the fc's split-K grid otherwise holds the SMs first and the head GEMM starts
 # late. Kill: 0.
@@ -718,13 +684,9 @@ LONG_SELECT_MAX_BLOCKS = 9216  # capacity: fixed: the select kernels' built bloc
 LONG_SELECT_KEY_WIDTHS = (2, 4, 9)
 # The long-row select releases the sparse decode after it right after its own grid wait (the decode stages q and the
 # request length before its wait) up to this many query rows; past it the trigger stays at the select's exit, so the
-# early-launched long-context sparse decode does not crowd the select's CTAs off the SMs. Kill switch
-# TRTLLM_M31_DISABLE_SELECT_EARLY=1 (the trigger at the select's exit).
-SELECT_EARLY_MAX_ROWS = (
-    0 if m31_disabled("SELECT_EARLY") else 8
-)  # capacity: fixed: the 8-row decode step
-# The fused top-k select (exact select table and trigger placement). Kill switch TRTLLM_M31_DISABLE_TP8_FSEL=1.
-FSEL_TOPK = not m31_disabled("TP8_FSEL")
+# early-launched long-context sparse decode does not crowd the select's CTAs off the SMs.
+SELECT_EARLY_MAX_ROWS = 8  # capacity: fixed: the 8-row decode step
+# The fused top-k select (exact select table and trigger placement).
 FSEL_MAX_ROWS = 8  # capacity: fixed: the 8-row decode step
 FSEL_TRIGGER_PHASE = 0 if SELECT_EARLY_MAX_ROWS >= FSEL_MAX_ROWS else 1
 FSEL_VARIANT = 6
@@ -799,7 +761,7 @@ MX_GEMV_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = (
 # DECODE_LAYER_WIDE_ROWS: on an MXFP8 activation the GEMV serves the QKV and both gate_up projections up to the step
 # bound (32 rows) and the o_proj up to 16 rows; at 17..32 rows the o_proj takes the CuTe DSL GEMM on the merge's MXFP8
 # and the down projections, whose input is bf16, the pinned quantize + CuTe DSL GEMM.
-if MX_GEMV_TP2 and R1VR8:
+if MX_GEMV_TP2:
     for _nk in (QKV_SPARSE, QKV, SHARED_GATE_UP, DENSE_GATE_UP):
         MX_GEMV_ROWS[_nk] = frozenset(range(1, DECODE_MAX_TOKENS + 1))
     MX_GEMV_ROWS[O_PROJ] = frozenset(range(1, min(16, DECODE_MAX_TOKENS) + 1))
@@ -809,35 +771,27 @@ MX_GEMV_BF16_MAX_TOKENS: Dict[Tuple[int, int], int] = (
 # Generation steps of 33..64 rows (5..8 requests at draft length 7) run past the decode bound, so their MXFP8
 # projections would take the quantize + FlashInfer CuTe DSL GEMM. Two existing kernels take those rows instead, on the
 # same quantized activation (not bitwise against the FlashInfer GEMM):
-# * VR_GEMV48 (switch TRTLLM_M31_DISABLE_VR_GEMV48): the GEMV (it serves up to 48 rows) on GEMV48_SHAPES at 33..48;
-# * LINEAR_CUBLASLT (switch TRTLLM_M31_DISABLE_LINEAR_CUBLASLT): cuBLASLt's MXFP8 GEMM
-#   (ops/gemm/m3_mxfp8_cublaslt) on its SHAPES at every other row up to 64.
-# A bf16 activation is quantized first by the CuTe DSL quantize (the bytes of mxfp8_quantize). Off: back to
-# FlashInfer's GEMM.
-VR_GEMV48 = not m31_disabled("VR_GEMV48")
-LINEAR_CUBLASLT = not m31_disabled("LINEAR_CUBLASLT")
+# * VR_GEMV48: the GEMV (it serves up to 48 rows) on GEMV48_SHAPES at 33..48;
+# * LINEAR_CUBLASLT: cuBLASLt's MXFP8 GEMM (ops/gemm/m3_mxfp8_cublaslt) on its SHAPES at every other row up to 64.
+# A bf16 activation is quantized first by the CuTe DSL quantize (the bytes of mxfp8_quantize).
 GEMV48_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = (
     {
         nk: frozenset(range(max(GEMV48_MIN_TOKENS, DECODE_MAX_TOKENS + 1), mx_gemv.MAX_TOKENS + 1))
         for nk in GEMV48_SHAPES
     }
-    if MX_GEMV_TP2 and VR_GEMV48
+    if MX_GEMV_TP2
     else {}
 )
-LINEAR_CUBLASLT_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = (
-    {
-        nk: frozenset(
-            m
-            for m in range(
-                max(mxfp8_cublaslt.MIN_TOKENS, DECODE_MAX_TOKENS + 1), mxfp8_cublaslt.MAX_TOKENS + 1
-            )
-            if m not in GEMV48_ROWS.get(nk, ())
+LINEAR_CUBLASLT_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = {
+    nk: frozenset(
+        m
+        for m in range(
+            max(mxfp8_cublaslt.MIN_TOKENS, DECODE_MAX_TOKENS + 1), mxfp8_cublaslt.MAX_TOKENS + 1
         )
-        for nk in mxfp8_cublaslt.SHAPES
-    }
-    if LINEAR_CUBLASLT
-    else {}
-)
+        if m not in GEMV48_ROWS.get(nk, ())
+    )
+    for nk in mxfp8_cublaslt.SHAPES
+}
 
 Key = Hashable
 
@@ -975,7 +929,7 @@ LONG_SELECT_DSL = RowRange(
 # The FSEL select: one key, the kernel at this target's forcing; the row bound is FSEL_MAX_ROWS.
 FSEL_SELECT = RowRange(
     "tp8_fsel",
-    frozenset({"fsel"}) if FSEL_TOPK else frozenset(),
+    frozenset({"fsel"}),
     _fsel.m3_fsel_topk,
     lambda spec: ("fsel",)
     if (spec["init_blocks"], spec["local_blocks"], spec["num_kv_heads"]) == (0, 1, 1)
@@ -1007,6 +961,12 @@ DENSE_PUSH = RowRange(
 # ROUTER_TF32_48_ROWS (switch TRTLLM_M31_DISABLE_ROUTER_TF32_48_ROWS): up to the op's certified 48 rows (3 or 4
 # requests at draft length 7: 24 / 32 rows, and 33..48 rows where a step runs at them), instead of the TF32 split-K
 # cuBLAS router the fp32 path runs under TORCH_ALLOW_TF32_CUBLAS_OVERRIDE.
+# TRTLLM_M31_DISABLE_ROUTER_TF32_48_ROWS
+# Why: the target router of 17..48-row steps runs on TF32 tensor cores instead of fp32 (not bitwise), saving
+# about 0.1 ms per step at 24 / 32 rows.
+# Default: on.
+# Turn off when: you need the fp32 router bit for bit at 17..48 rows, e.g. to triage an accuracy or
+# acceptance-length difference at those rows.
 ROUTER48 = not m31_disabled("ROUTER_TF32_48_ROWS")
 ROUTER_TC_GEN_MIN_ROWS = 9  # capacity: fixed: past the MoE engine's 8 rows
 ROUTER_TC_GEN_MAX_ROWS = 48 if ROUTER48 else 16  # capacity: fixed: the op's certified rows
@@ -1329,10 +1289,7 @@ def long_select_dsl_keys() -> Tuple[Tuple[bool, bool, int], ...]:
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     pdl = get_env_enable_pdl()
-    keys = [(pdl, False, SELECT_LONG_TRIGGER_PHASE)]
-    if SELECT_EARLY_MAX_ROWS:
-        keys.append((pdl, True, 0))
-    return tuple(keys)
+    return ((pdl, False, SELECT_LONG_TRIGGER_PHASE), (pdl, True, 0))
 
 
 def long_select_fallback(num_blocks: int, rows: int) -> None:
@@ -1436,31 +1393,6 @@ def _text_model_config(model_config: ModelConfig) -> ModelConfig:
     ):
         text.tie_word_embeddings = cfg.pretrained_config.tie_word_embeddings
     return dataclasses.replace(cfg, pretrained_config=text)
-
-
-def _validate_runtime(model_config: ModelConfig) -> None:
-    """The runtime this target is written for (it is not in the checkpoint): routing declines every other one
-    (``routing._runtime_mismatch``), so this is the backstop for a construction that did not go through routing.
-
-    The MiniMax-M3 MSA backend (it owns the step metadata and the index-K cache), the fused five-way QKV/index
-    projection or the separate QKV and index projections, an FP8 indexer and an FP8 or NVFP4 main KV cache.
-    """
-    sparse = model_config.sparse_attention_config
-    if (
-        sparse is None
-        or getattr(sparse, "algorithm", None) != "minimax_m3"
-        or sparse.implementation != "msa"
-    ):
-        raise NoTarget(
-            "this MiniMax-M3 target requires sparse_attention_config.algorithm='minimax_m3' with implementation='msa'"
-        )
-    if getattr(sparse, "indexer_kv_dtype", None) != "fp8":
-        raise NoTarget(
-            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='fp8'"
-        )
-    mode = model_config.quant_config.quant_mode
-    if mode is None or not (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()):
-        raise NoTarget("this MiniMax-M3 target requires an FP8 or NVFP4 KV cache")
 
 
 def _sparse_layer_ids(cfg: PretrainedConfig) -> List[int]:
@@ -1685,7 +1617,7 @@ def _linear(
     x = x.contiguous()
     mode = _mx_mode(core.mxfp8)
     if not mode.decode_graph:
-        prequant = _CTXNORMQ_MX.take(x) if CTXNORMQ and not mode.tuned_quantize_gemm else None
+        prequant = _CTXNORMQ_MX.take(x) if not mode.tuned_quantize_gemm else None
         if prequant is not None:
             return _ctxnormq_mxfp8_gemm(core, prequant, w, s, mode), False
         return _mxfp8_linear(core, x, w, s, mode), False
@@ -1812,9 +1744,7 @@ _CTXNORMQ_STATE = {}
 
 
 # CTXNORM_LB2: the CTX residual add + RMSNorm + MXFP8 kernel launches at two CTAs per SM (a two-CTA launch bound) where
-# hidden / 8 <= 768, the same outputs bit for bit. Default ON; kill switch TRTLLM_M31_DISABLE_CTXNORM_LB2=1 (one CTA per
-# SM), passed to the op as its lb2 argument.
-_CTXNORM_LB2 = not m31_disabled("CTXNORM_LB2")
+# hidden / 8 <= 768, the same outputs bit for bit: the op's lb2 argument is always True.
 
 
 def _ctxnormq_op():
@@ -1831,10 +1761,10 @@ def _ctxnormq_op():
 
 
 def _ctxnormq_allreduce_norm(core, x, residual, norm_w, fp4_scale):
-    """A prefill boundary as the plain all-reduce + the fused residual add, RMSNorm and quantize, or None (switched
-    off, fewer than ``CTXNORMQ_MIN_ROWS`` rows, op not built). Returns (normed, updated) like the fused all-reduce;
+    """A prefill boundary as the plain all-reduce + the fused residual add, RMSNorm and quantize, or None (fewer
+    than ``CTXNORMQ_MIN_ROWS`` rows, op not built). Returns (normed, updated) like the fused all-reduce;
     the MXFP8 activation (and with ``fp4_scale`` the NVFP4 one) wait in the CTXNORMQ slots for their consumers."""
-    if not CTXNORMQ or x.dim() != 2 or x.shape[0] < CTXNORMQ_MIN_ROWS:
+    if x.dim() != 2 or x.shape[0] < CTXNORMQ_MIN_ROWS:
         return None
     op = _ctxnormq_op()
     if op is None:
@@ -1848,7 +1778,7 @@ def _ctxnormq_allreduce_norm(core, x, residual, norm_w, fp4_scale):
         True,
         fp4_scale,
         get_env_enable_pdl(),
-        lb2=_CTXNORM_LB2,
+        lb2=True,
     )
     _CTXNORMQ_MX.publish(normed, xq, xsf)
     if fp4_scale is not None:
@@ -2572,15 +2502,12 @@ _ENGINE_STATES: Dict[tuple, object] = {}
 # AR-DET: AllReduce AUTO's per-process timing autotuner made SM107 runs differ across server starts
 # (0 / 888 same-node and 0 / 296 across node pairs with it off, bitwise to the
 # modal autotuned output). The target turns it off for the whole process at init (AUTO then takes the C++ size / world
-# heuristic, a pure function of the shape), unless TRTLLM_M31_ENABLE_AR_AUTOTUNE=1 (opt-in: keep the autotuner). An
-# explicit TLLM_DISABLE_ALLREDUCE_AUTOTUNE is left as given. Read once, at import.
-AR_AUTOTUNE_ENABLED = m31_enabled("AR_AUTOTUNE")
+# heuristic, a pure function of the shape). An explicit TLLM_DISABLE_ALLREDUCE_AUTOTUNE is left as given.
 
 
 def _pin_allreduce_heuristic(rank: int) -> bool:
     """Default the AllReduce autotune off for this process (see AR-DET); returns whether it is off. Logs one line."""
-    if not AR_AUTOTUNE_ENABLED:
-        os.environ.setdefault("TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "1")
+    os.environ.setdefault("TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "1")
     off = os.environ.get("TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "0") == "1"
     if off:
         logger.info(f"[M3.1] rank {rank}: AR_DET engaged (AllReduce autotune off for this process)")
@@ -2594,7 +2521,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
     """The MiniMax-M3 text model of this target: its weights, its runtime resources, and the per-step dispatch."""
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        _validate_runtime(model_config)
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -2798,6 +2724,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         w = self.w
         isc1, isc3, isc2 = w[f"l{i}_e_isc1"].data, w[f"l{i}_e_isc3"].data, w[f"l{i}_e_isc2"].data
         if not torch.allclose(isc1, isc3):
+            # MV2-EXCEPTION(routing): the input scales are checkpoint tensors, read only once the weights load.
             raise ValueError(f"layer {i}: the routed experts' w1 and w3 input scales differ")
         fc31_input_scale = isc1.max().reciprocal()
         fc2_input_scale = isc2.max().reciprocal()
@@ -3114,9 +3041,8 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
     def _build_engine(self, i: int, num_tokens: int, shared: bool) -> object:
         """The 1..8-token engine (router, routed experts and the shared expert in one launch, at the TP8 width 384),
         bit for bit the built-in block's shared.add_(routed). When the engine pushes its sum into the boundary
-        all-reduce, every CTA releases the PDL dependents right after its grid dependency wait instead of after the push
-        (``MOE_EARLY_AR_RELEASE``), so the all-reduce (which polls the pushed tagged words, not the grid) becomes
-        resident on the SMs the engine frees: scheduling only, the same bits."""
+        all-reduce, every routed CTA releases the PDL dependents when its weights producer is done (the tail trigger):
+        scheduling only, the same bits."""
         tensors, scale = self._expert_operands(i)
         device = tensors[0].device
         sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -3131,7 +3057,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                 num_ctas=sms
                 - (shared_ctas_for(num_tokens, shared) if shared else MOE_ENGINE_RESERVED_SMS),
                 shared=shared,
-                early_release=MOE_EARLY_AR_RELEASE,
             )
         engine = state.layer(
             *tensors,
@@ -3397,7 +3322,7 @@ class PrefillTarget:
         rows = x.shape[0]
         num_chunks = (rows + core.moe_max_num_tokens - 1) // core.moe_max_num_tokens
         # CTXNORMQ: the boundary already wrote this activation's NVFP4 form.
-        fp4 = _CTXNORMQ_FP4.take(x) if CTXNORMQ else None
+        fp4 = _CTXNORMQ_FP4.take(x)
         if num_chunks <= 1:
             if fp4 is not None:
                 return _routed_experts(core, i, fp4[0], fp4[1], router_logits, True)
@@ -3932,23 +3857,7 @@ class DecodeTarget:
         if i not in core.moe_layers:
             # A dense layer: its MLP's down projection pushes into the post-MLP boundary's all-reduce, as the o_proj
             # does into the attention one (the same exchange; the gate_up projection never pushes); bitwise equal to
-            # the unpushed boundary (the same bf16 words).
-            # R6_DENSE_PREQUANT: the next layer's QKV takes its MXFP8 activation from this boundary, as after a MoE
-            # layer.
-            quant = R6_DENSE_PREQUANT and plan.qkv_prequant and i + 1 < core.num_layers
-            if plan.qkv_prequant and i + 1 < core.num_layers:
-                _log_once(
-                    logger.info,
-                    "r6_dense_prequant",
-                    "on" if quant else "off",
-                    "[M3 dispatch] r6_dense_prequant "
-                    + (
-                        "taken: the dense-MLP boundary hands the next QKV its MXFP8 activation"
-                        if quant
-                        else "off (default; TRTLLM_M31_ENABLE_R6_DENSE_PREQUANT=1 turns it on), BF16 hand-off"
-                    )
-                    + " (logged once)",
-                )
+            # the unpushed boundary (the same bf16 words). The next layer's QKV quantizes its own BF16 input.
             dense_push = plan.attn_mc_ar and decode_graph and DENSE_PUSH.covers(num_tokens)
             armed = self._attn_push_target(num_tokens) if dense_push else None
             out, pushed = self._swiglu_mlp(hidden, f"l{i}_mlp", True, armed, dense=True)
@@ -3958,7 +3867,7 @@ class DecodeTarget:
                     out,
                     residual,
                     norm_w,
-                    quant,
+                    False,
                     AR_PUSH_MODE,
                     "dense down push",
                     capture=capture,
@@ -3970,7 +3879,7 @@ class DecodeTarget:
                     "the dense MLP's down projection did not push its rows into the armed boundary all-reduce",
                 )
             return self._boundary(
-                plan.attn_mc_ar, out, residual, norm_w, quant=quant, capture=capture
+                plan.attn_mc_ar, out, residual, norm_w, quant=False, capture=capture
             )
 
         quant = plan.qkv_prequant and i + 1 < core.num_layers
@@ -5262,12 +5171,7 @@ def _eagle3_capture(spec_metadata, layer_id: int, hidden_states, residual, captu
     otherwise it is the in-tree capture.
     """
     if capture_norm is None:
-        if (
-            FRONT_CAPFORK
-            and residual is None
-            and layer_id != FINAL_HIDDEN_LAYER_ID
-            and hidden_states.is_cuda
-        ):
+        if residual is None and layer_id != FINAL_HIDDEN_LAYER_ID and hidden_states.is_cuda:
             # FRONT_CAPFORK: the same copy on the capture stream, joined after the decoder stack.
             m31_capture_fork.fork_capture(spec_metadata, layer_id, hidden_states, "sm107_tp8")
             return
@@ -6488,96 +6392,61 @@ def _build_speculation(shell, model_config: ModelConfig):
 # --------------------------------------------------------------------------------------------------------------------
 
 
-# TRTLLM_M31_DISABLE_HOSTTAIL=1 turns off six host-side items together (HOST_D2H_SIDE, SMALL_H2D, BATCH_CHANGED_ONLY,
-# SKIP_ACCEPTED_UPLOAD, PHILOX_PACK, KV_LENS_ONCE below).
-_HOSTTAIL_OFF = m31_disabled("HOSTTAIL")
-# SKIP_ACCEPTED_UPLOAD (RuntimeHooks.skip_accepted_draft_upload): the step's per-request accepted-draft
-# counts are no longer uploaded and spec_metadata.num_accepted_draft_tokens is None. Nothing on this target reads that
-# tensor (modeling.py, dspark.py, dspark_markov_worker.py, drafter_mxfp8.py, kernels/, ops/; the in-tree DFlash / DSpark
-# workers and the Eagle3 path: tests/unittest/_torch/executor/test_skip_accepted_draft_upload.py scans for readers).
-# Kill switch: TRTLLM_M31_DISABLE_SKIP_ACCEPTED_UPLOAD=1 (the stock per-step upload, packed under spec_small_h2d).
-STEP_SKIP_ACCEPTED_UPLOAD = not (_HOSTTAIL_OFF or m31_disabled("SKIP_ACCEPTED_UPLOAD"))
-# BATCH_CHANGED_ONLY (RuntimeHooks.spec_batch_map_changed_only): the standalone DSpark (DFlash)
-# drafter's batch_indices and batch-to-slot map are uploaded only when they change (both constant in steady decode);
-# the buffers hold the same values as with the stock every-step copies. Kill switch:
-# TRTLLM_M31_DISABLE_BATCH_CHANGED_ONLY=1 (both copied every step).
-STEP_BATCH_CHANGED_ONLY = not (_HOSTTAIL_OFF or m31_disabled("BATCH_CHANGED_ONLY"))
-# The rest of the step loop's host-side items, each default on with its own kill switch; every one is exact (the same
-# values reach the device, only the copies' stream, size, grouping or timing change):
-# * HOST_D2H_SIDE (RuntimeHooks.sampler_d2h_side_stream): the spec sampler's store copies to the host on a side
-#   stream. TRTLLM_M31_DISABLE_HOST_D2H_SIDE=1: the stock copies on the main stream (the spec fold's store_copies_done
-#   event is then never re-recorded, so its tail wait is satisfied, and stream order keeps the copies ahead of it).
-# * SMALL_H2D (spec_small_h2d): the sampler's slot ids stay in a device buffer re-uploaded only on change and the
-#   accepted counts ride in the step-input pack. TRTLLM_M31_DISABLE_SMALL_H2D=1: the stock per-step uploads.
-# * PHILOX_PACK (pack_spec_rng_uploads): sampled batches stage their Philox seed/offset uploads into the step-input
-#   pack. TRTLLM_M31_DISABLE_PHILOX_PACK=1: the stock separate uploads.
-# * KV_LENS_ONCE (kv_lens_update_once): a speculative overlap step re-derives the MSA KV-length metadata once, after the
-#   KV-length correction. TRTLLM_M31_DISABLE_KV_LENS_ONCE=1: both passes.
-# * PACK_PSCATTER (pack_parallel_scatter): the pack's non-overlapping copies scatter with a program per copy.
-#   TRTLLM_M31_DISABLE_PACK_PSCATTER=1: the serial one-CTA scatter (and, as below, no in-graph pack).
-# * PACK_IN_GRAPH (pack_in_graph; needs PACK_PSCATTER): the decode graph's prologue issues the pack (and, with it, the
-#   step epoch). TRTLLM_M31_DISABLE_PACK_IN_GRAPH=1: the eager upload and scatter between the graphs.
-# * PACK_EARLY_COPY (pack_early_copy; needs PACK_IN_GRAPH): the prologue's window is uploaded on a side copy stream
-#   while the previous graph runs, and the prologue is this target's one launch (m3_step_prologue).
-#   TRTLLM_M31_DISABLE_PACK_EARLY_COPY=1: the prologue copies the pinned window itself (scatter launches + fill).
-# * H2D_CHANGED_SPAN (h2d_changed_span): a changed packed 2-D upload stages only each row's changed column span.
-#   TRTLLM_M31_DISABLE_H2D_CHANGED_SPAN=1: the whole view.
-STEP_HOST_D2H_SIDE = not (_HOSTTAIL_OFF or m31_disabled("HOST_D2H_SIDE"))
-STEP_SMALL_H2D = not (_HOSTTAIL_OFF or m31_disabled("SMALL_H2D"))
-STEP_PHILOX_PACK = not (_HOSTTAIL_OFF or m31_disabled("PHILOX_PACK"))
-STEP_KV_LENS_ONCE = not (_HOSTTAIL_OFF or m31_disabled("KV_LENS_ONCE"))
-STEP_PACK_PSCATTER = not m31_disabled("PACK_PSCATTER")
-STEP_PACK_IN_GRAPH = STEP_PACK_PSCATTER and not m31_disabled("PACK_IN_GRAPH")
-STEP_PACK_EARLY_COPY = STEP_PACK_IN_GRAPH and not m31_disabled("PACK_EARLY_COPY")
-STEP_H2D_CHANGED_SPAN = not m31_disabled("H2D_CHANGED_SPAN")
-# PACK_CPP_SCATTER (pack_cpp_scatter): the step-input pack never launches a Triton kernel. An eager flush (a pack that
-# does not fit the graph window or is not order-free) takes the native one-launch scatter (trtllm::step_inputs_scatter,
-# the same bytes) instead of the Triton parallel scatter; the in-graph prologue stays this target's C++ op
-# (m3_step_prologue). TRTLLM_M31_DISABLE_PACK_CPP_SCATTER=1: the Triton parallel scatter on eager flushes.
-STEP_PACK_CPP_SCATTER = not m31_disabled("PACK_CPP_SCATTER")
-# BLOCKOFF_GUARD (RuntimeHooks.skip_unchanged_draft_block_offsets): the standalone DSpark drafter's separate KV cache
-# manager skips its per-step block-table copy (one launch between the step graphs, full max_seq_len width) when the
-# copied rows' page indices are unchanged since its last copy into the same buffer; a skipped step leaves the bytes
-# the copy would write. TRTLLM_M31_DISABLE_BLOCKOFF_GUARD=1 copies every step.
-STEP_BLOCKOFF_GUARD = not m31_disabled("BLOCKOFF_GUARD")
-# BLOCKOFF_PATCH (RuntimeHooks.patch_unchanged_draft_block_offsets; needs BLOCKOFF_GUARD): the drafter's sliding window
-# changes one page index per row on about a third of the decode steps (a tail page allocated or re-allocated, a front
-# page released); such a step rewrites the copied rows with the copy kernel's int32 transform done on the host and one
-# host-to-device copy, instead of the full-width copy kernel. TRTLLM_M31_DISABLE_BLOCKOFF_PATCH=1 copies those steps.
-STEP_BLOCKOFF_PATCH = STEP_BLOCKOFF_GUARD and not m31_disabled("BLOCKOFF_PATCH")
-# TAILBK (the generic sites; RuntimeHooks.spec_tail_bookkeep -> spec_metadata.tail_bookkeep):
-# the one-model sampler tail's bookkeeping launches removed, bitwise the same tokens, probs and counts. Five items, all
-# on this switch:
-# * ``R1`` (dspark.M3DSparkWorker): at one decode request the accept and draft-block Philox rows come from the
+# The step loop's host-side items (RuntimeHooks below); every one is exact (the same values reach the device, only the
+# copies' stream, size, grouping or timing change):
+# * skip_accepted_draft_upload: the step's per-request accepted-draft counts are not uploaded and
+#   spec_metadata.num_accepted_draft_tokens is None. Nothing on this target reads that tensor (modeling.py, dspark.py,
+#   dspark_markov_worker.py, drafter_mxfp8.py, kernels/, ops/; the in-tree DFlash / DSpark workers and the Eagle3 path:
+#   tests/unittest/_torch/executor/test_skip_accepted_draft_upload.py scans for readers).
+# * spec_batch_map_changed_only: the standalone DSpark (DFlash) drafter's batch_indices and batch-to-slot map are
+#   uploaded only when they change (both constant in steady decode).
+# * sampler_d2h_side_stream: the spec sampler's store copies to the host on a side stream.
+# * spec_small_h2d: the sampler's slot ids stay in a device buffer re-uploaded only on change and the accepted counts
+#   ride in the step-input pack.
+# * pack_spec_rng_uploads: sampled batches stage their Philox seed/offset uploads into the step-input pack.
+# * kv_lens_update_once: a speculative overlap step re-derives the MSA KV-length metadata once, after the KV-length
+#   correction.
+# * pack_parallel_scatter: the pack's non-overlapping copies scatter with a program per copy.
+# * pack_in_graph: the decode graph's prologue issues the pack (and, with it, the step epoch).
+# * pack_early_copy: the prologue's window is uploaded on a side copy stream while the previous graph runs, and the
+#   prologue is this target's one launch (m3_step_prologue).
+# * h2d_changed_span: a changed packed 2-D upload stages only each row's changed column span.
+# * pack_cpp_scatter: the step-input pack never launches a Triton kernel. An eager flush (a pack that does not fit the
+#   graph window or is not order-free) takes the native one-launch scatter (trtllm::step_inputs_scatter, the same
+#   bytes); the in-graph prologue stays this target's C++ op (m3_step_prologue).
+# * skip_unchanged_draft_block_offsets: the standalone DSpark drafter's separate KV cache manager skips its per-step
+#   block-table copy (one launch between the step graphs, full max_seq_len width) when the copied rows' page indices
+#   are unchanged since its last copy into the same buffer; a skipped step leaves the bytes the copy would write.
+# * patch_unchanged_draft_block_offsets: the drafter's sliding window changes one page index per row on about a third of
+#   the decode steps (a tail page allocated or re-allocated, a front page released); such a step rewrites the copied
+#   rows with the copy kernel's int32 transform done on the host and one host-to-device copy, instead of the
+#   full-width copy kernel.
+# * spec_tail_bookkeep (TAILBK; spec_metadata.tail_bookkeep): the one-model sampler tail's bookkeeping launches removed,
+#   bitwise the same tokens, probs and counts. Five items:
+#   ``R1`` (dspark.M3DSparkWorker): at one decode request the accept and draft-block Philox rows come from the
 #   per-token seed / offset window with one int64 add, instead of the per-request expansion (8 launches).
-# * ``B1`` (interface.advanced_sample_draft_block): at one decode request the draft block's temperature / top-k / top-p
-#   / min-p are views of the per-token buffers instead of four repeat copies.
-# * ``Z1`` (dspark.M3DSparkWorker): no padding-row zeroing while a batch-1 decode graph is captured (it replays one real
-#   request, never a dummy, so the zeroing is a copy).
-# * ``S1`` (interface.sample_draft_tokens): a draft block with no d2t map skips the int32 -> int64 -> int32 round trip.
-# * ``A1`` (interface rejection accept): a decode-only accept returns the acceptance kernel's outputs instead of a ones
+#   ``B1`` (interface.advanced_sample_draft_block): at one decode request the draft block's temperature / top-k /
+#   top-p / min-p are views of the per-token buffers instead of four repeat copies.
+#   ``Z1`` (dspark.M3DSparkWorker): no padding-row zeroing while a batch-1 decode graph is captured (it replays one
+#   real request, never a dummy, so the zeroing is a copy).
+#   ``S1`` (interface.sample_draft_tokens): a draft block with no d2t map skips the int32 -> int64 -> int32 round trip.
+#   ``A1`` (interface rejection accept): a decode-only accept returns the acceptance kernel's outputs instead of a ones
 #   fill and two copies into fresh buffers.
-# Default ON; TRTLLM_M31_DISABLE_TAIL_BOOKKEEP=1 restores every in-tree line. Read once, at import.
-TAILBK = not m31_disabled("TAIL_BOOKKEEP")
+# The spec metadata's per-request slot-id table (spec_slot_ids_changed_only) is copied every step: on this target's
+# step loop the changed-only skip can miss a slot-id change.
 _TAILBK_LOGGED: list = []
 
 
 def _log_tailbk(worker) -> None:
     """The TAILBK engagement line, once per process when the model arms it: the items its worker can take (the DSpark
-    worker all five; another worker's accept only A1). Nothing when TAILBK is off or without speculation."""
-    if not TAILBK or worker is None or _TAILBK_LOGGED:
+    worker all five; another worker's accept only A1). Nothing without speculation."""
+    if worker is None or _TAILBK_LOGGED:
         return
     _TAILBK_LOGGED.append(True)
     items = "R1 B1 Z1 S1 A1" if isinstance(worker, _dspark.M3DSparkWorker) else "A1"
     logger.info(f"[M3 host] tail bookkeeping: {items}")
 
 
-# SLOT_IDS_CHANGED (opt-in, TRTLLM_M31_ENABLE_SLOT_IDS_CHANGED=1; RuntimeHooks spec_slot_ids_changed_only): the spec
-# metadata's per-request slot-id table (batch_slot_ids; rejection sampling) is re-uploaded only when the slot ids
-# change, not copied every step. With BLOCKOFF_GUARD it empties the eager step-boundary stream the next decode graph
-# waits on. Off by default: on this target's step loop the skip can miss a slot-id change (outputs were not token
-# identical to the every-step copy on some requests). Read at import.
-SLOT_IDS_CHANGED = m31_enabled("SLOT_IDS_CHANGED")
 # TP8_SHORT_FAMILY (opt-in, TRTLLM_M31_ENABLE_TP8_SHORT_FAMILY=1; not bitwise): decode steps whose requests' attended
 # lengths sum below TP8_LONG_FAMILY_MIN_TOKENS replay a CUDA graph family of their own
 # (MsaRuntimePolicy.long_family_min_total_tokens), captured at a warmup of half that length instead of the longest
@@ -6626,21 +6495,12 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.
     * ``iteration_timing_one_event``: the iteration log times the device step with one event per boundary on a side
       stream (the reported step times are the same).
     * ``spec_tail_bookkeep`` (``TAILBK``): the sampler tail's no-op bookkeeping launches dropped, bitwise.
-    * Kill switches (the ``STEP_*`` constants above; ``HOSTTAIL`` turns off the first six together):
-      ``sampler_d2h_side_stream`` HOST_D2H_SIDE, ``spec_small_h2d`` SMALL_H2D, ``pack_spec_rng_uploads`` PHILOX_PACK,
-      ``kv_lens_update_once`` KV_LENS_ONCE, ``skip_accepted_draft_upload`` SKIP_ACCEPTED_UPLOAD,
-      ``spec_batch_map_changed_only`` BATCH_CHANGED_ONLY, ``pack_parallel_scatter`` PACK_PSCATTER, ``pack_in_graph``
-      PACK_IN_GRAPH (with ``pack_step_epoch``), ``pack_early_copy`` PACK_EARLY_COPY (with ``pack_prologue_op``),
-      ``pack_cpp_scatter`` PACK_CPP_SCATTER, ``h2d_changed_span`` H2D_CHANGED_SPAN.
-    * ``skip_accepted_draft_upload`` / ``spec_batch_map_changed_only`` (kill switches ``SKIP_ACCEPTED_UPLOAD`` /
-      ``BATCH_CHANGED_ONLY``, ``STEP_SKIP_ACCEPTED_UPLOAD`` / ``STEP_BATCH_CHANGED_ONLY``): no per-step upload of the
-      accepted-draft counts (no reader here), and the drafter's batch_indices / batch-to-slot map uploaded only on
-      change.
+    * ``skip_accepted_draft_upload`` / ``spec_batch_map_changed_only``: no per-step upload of the accepted-draft counts
+      (no reader here), and the drafter's batch_indices / batch-to-slot map uploaded only on change.
     * MSA: identity selections for short sequences (and short/long graph families), the one-launch KV-length update,
       unchanged block-table copies skipped, pool views built once, block-id tables copied from the page-index views
       (the stock builder makes a Python list of the whole padded row).
     """
-    logger.info(f"[M3.1] SLOT_IDS_CHANGED {'on' if SLOT_IDS_CHANGED else 'off'}")
     if not _SHORT_FAMILY_LOGGED:
         _SHORT_FAMILY_LOGGED.append(True)
         logger.info(
@@ -6665,31 +6525,31 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.
             mxfp8_pinned_tactics=True,
             late_compile_detect=True,
             pack_step_inputs=True,
-            pack_parallel_scatter=STEP_PACK_PSCATTER,
-            pack_in_graph=STEP_PACK_IN_GRAPH,
-            pack_early_copy=STEP_PACK_EARLY_COPY,
+            pack_parallel_scatter=True,
+            pack_in_graph=True,
+            pack_early_copy=True,
             pack_step_epoch=True,
             pack_prologue_op=m3_step_prologue,
-            pack_cpp_scatter=STEP_PACK_CPP_SCATTER,
+            pack_cpp_scatter=True,
             skip_unchanged_h2d=True,
-            kv_lens_update_once=STEP_KV_LENS_ONCE,
+            kv_lens_update_once=True,
             spec_offsets_op=m3_spec_offsets,
-            h2d_changed_span=STEP_H2D_CHANGED_SPAN,
+            h2d_changed_span=True,
             loop_on_execution_stream=True,
             merge_tuned_tactics_across_ranks=True,
             persist_flashinfer_mxfp8_tactics=True,
             disagg_draft_kv=True,
             skip_greedy_rng_upload=True,
-            pack_spec_rng_uploads=STEP_PHILOX_PACK,
-            spec_small_h2d=STEP_SMALL_H2D,
-            skip_accepted_draft_upload=STEP_SKIP_ACCEPTED_UPLOAD,
-            spec_batch_map_changed_only=STEP_BATCH_CHANGED_ONLY,
-            spec_slot_ids_changed_only=SLOT_IDS_CHANGED,
+            pack_spec_rng_uploads=True,
+            spec_small_h2d=True,
+            skip_accepted_draft_upload=True,
+            spec_batch_map_changed_only=True,
+            spec_slot_ids_changed_only=False,
             spec_step_fold=spec_fold,
-            sampler_d2h_side_stream=STEP_HOST_D2H_SIDE,
-            skip_unchanged_draft_block_offsets=STEP_BLOCKOFF_GUARD,
-            patch_unchanged_draft_block_offsets=STEP_BLOCKOFF_PATCH,
-            spec_tail_bookkeep=TAILBK,
+            sampler_d2h_side_stream=True,
+            skip_unchanged_draft_block_offsets=True,
+            patch_unchanged_draft_block_offsets=True,
+            spec_tail_bookkeep=True,
             iteration_timing_one_event=True,
         ),
         msa=dict(
@@ -6715,20 +6575,16 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.
 # FlashInfer's five launches with a one-CTA-per-row apply (AirTopPRenormApply).
 # Bitwise FlashInfer's deterministic renorm on rows with top_p < 1; rows with top_p >= 1 keep every token
 # (an approved exception: FlashInfer drops tail buckets there in ~43% of rows). Taken up to ``_topp_det.MAX_ROWS``
-# rows; larger calls, inputs outside the contract and builds without the op keep the stock call. Kill switch:
-# TRTLLM_M31_DISABLE_TOPP_DET=1 (stock FlashInfer top_p_renorm_probs).
-TOPP_DET = not m31_disabled("TOPP_DET")
+# rows; larger calls, inputs outside the contract and builds without the op keep the stock call.
 _TOPP_DET_STATE: dict = {}
 
 
 def _install_topp_det() -> None:
-    """Once per process: install ``_topp_det.top_p_renorm_det`` as the sampler's top-p renorm override when TOPP_DET
-    is on and the op is built, and log the engagement (or why it is not taken) once per rank."""
+    """Once per process: install ``_topp_det.top_p_renorm_det`` as the sampler's top-p renorm override when the op
+    is built, and log the engagement (or why it is not taken) once per rank."""
     if _TOPP_DET_STATE:
         return
-    if not TOPP_DET:
-        state = "off (TRTLLM_M31_DISABLE_TOPP_DET=1); stock FlashInfer top_p_renorm_probs"
-    elif _topp_det.topp_det_op() is None:
+    if _topp_det.topp_det_op() is None:
         state = "not taken: the op is not built; stock FlashInfer top_p_renorm_probs"
     elif _SET_TOP_P_RENORM_OVERRIDE is None:
         state = (
@@ -6756,20 +6612,16 @@ def _prebuild_topp_det() -> None:
 # tensorrt_llm/libs/libm31_softmax_mc.so) through the sampler's softmax override, instead of one 1024-thread CTA per
 # row. Bitwise FlashInfer's softmax on its Path A shapes (rows <= 128, vocab >= 24576; at write CTAs 4 / 8 / 16).
 # Taken up to ``_softmax_mc.MAX_ROWS`` rows; larger
-# calls, inputs outside the contract and builds without the op keep the stock call. Kill switch:
-# TRTLLM_M31_DISABLE_SOFTMAX_MC=1 (stock FlashInfer softmax).
-SOFTMAX_MC = not m31_disabled("SOFTMAX_MC")
+# calls, inputs outside the contract and builds without the op keep the stock call.
 _SOFTMAX_MC_STATE: dict = {}
 
 
 def _install_softmax_mc() -> None:
-    """Once per process: install ``_softmax_mc.softmax_mc`` as the sampler's softmax override when SOFTMAX_MC is on
-    and the op is built, and log the engagement (or why it is not taken) once per rank."""
+    """Once per process: install ``_softmax_mc.softmax_mc`` as the sampler's softmax override when the op is built,
+    and log the engagement (or why it is not taken) once per rank."""
     if _SOFTMAX_MC_STATE:
         return
-    if not SOFTMAX_MC:
-        state = "off (TRTLLM_M31_DISABLE_SOFTMAX_MC=1); stock FlashInfer softmax"
-    elif _softmax_mc.softmax_mc_op() is None:
+    if _softmax_mc.softmax_mc_op() is None:
         state = "not taken: the op is not built; stock FlashInfer softmax"
     elif _SET_SOFTMAX_OVERRIDE is None:
         state = (
@@ -6798,24 +6650,20 @@ def _prebuild_softmax_mc() -> None:
 # of a request meet at global-memory barriers, so batch x ctas_per_row stays co-resident). Bitwise the stock op's
 # tokens and counts (draft length 7, batch 1 / 2 / 4 / 8 at ctas_per_row 4 / 8 / 16, eager and graph). Taken up to
 # ``_chain_spec_mc.MAX_BATCH`` requests; larger calls, inputs outside the contract and builds without the op keep the
-# stock op. Kill switch: TRTLLM_M31_DISABLE_REJ_MC=1 (stock trtllm::chain_speculative_sampling).
-REJ_MC = not m31_disabled("REJ_MC")
+# stock op.
 # REJ_SLOTS: on top of REJ_MC, the rejection step reads each request's draft
 # distributions in place from the spec metadata's slot-indexed buffer (draft_probs[slot, k, :]) instead of the
 # sampler first gathering them into a contiguous copy (one index_elementwise per step). The same floats, so bitwise the
-# gathered call. Default ON; kill switch TRTLLM_M31_DISABLE_REJ_SLOTS=1 (the gather + REJ_MC), read at import.
-REJ_SLOTS = not m31_disabled("REJ_SLOTS")
+# gathered call.
 _REJ_MC_STATE: dict = {}
 
 
 def _install_rej_mc() -> None:
-    """Once per process: install ``_chain_spec_mc.chain_spec_mc`` as the rejection sampler's override when REJ_MC is
-    on and the op is built, and log the engagement (or why it is not taken) once per rank."""
+    """Once per process: install ``_chain_spec_mc.chain_spec_mc`` as the rejection sampler's override when the op is
+    built, and log the engagement (or why it is not taken) once per rank."""
     if _REJ_MC_STATE:
         return
-    if not REJ_MC:
-        state = "off (TRTLLM_M31_DISABLE_REJ_MC=1); stock trtllm::chain_speculative_sampling"
-    elif _chain_spec_mc.chain_spec_mc_op() is None:
+    if _chain_spec_mc.chain_spec_mc_op() is None:
         state = "not taken: the op is not built; stock trtllm::chain_speculative_sampling"
     elif _SET_CHAIN_SPEC_OVERRIDE is None:
         state = (
@@ -6829,8 +6677,7 @@ def _install_rej_mc() -> None:
         )
         state = f"engaged (ctas_per_row={ctas}, batch <= {_chain_spec_mc.MAX_BATCH})"
         slots = (
-            REJ_SLOTS
-            and _SET_CHAIN_SPEC_SLOT_OVERRIDE is not None
+            _SET_CHAIN_SPEC_SLOT_OVERRIDE is not None
             and _chain_spec_mc.chain_spec_mc_slots_op() is not None
         )
         if slots:
@@ -6861,11 +6708,17 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
-    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_1_flash_nvfp4__sm_107__tp8", model_config, llm_args, compute_capability
         )
+
+    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
@@ -6906,19 +6759,18 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             # The DSpark worker keeps the in-tree sampler slot stores; only the engine's input gathers fold (DSFOLD).
             if not _dspark.is_standalone_dspark(spec_config):
                 self._spec_fold = M3SpecStepFold()
-            elif DSFOLD:
+            else:
                 self._spec_fold = M3DSparkStepFold()
         self.runtime_hooks = _runtime_hooks(self._spec_fold)
         _log_tailbk(self.spec_worker)
         _install_topp_det()
         _install_softmax_mc()
         _install_rej_mc()
-        if not m31_disabled("LOCAL_MOE"):
-            # LOCAL_MOE: the 8-row decode call with the shared expert builds the die-local engine state; every other
-            # call keeps the stock M3MoeState. Idempotent; it replaces only this module's M3MoeState factory.
-            from .local_moe.bootstrap import install_tp8
+        # LOCAL_MOE: the 8-row decode call with the shared expert builds the die-local engine state; every other call
+        # keeps the stock M3MoeState. Idempotent; it replaces only this module's M3MoeState factory.
+        from .local_moe.bootstrap import install_tp8
 
-            install_tp8(sys.modules[__name__], model_config.mapping)
+        install_tp8(sys.modules[__name__], model_config.mapping)
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
@@ -6967,7 +6819,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
                 on_missed=lambda rows, reason: missed(path, rows, reason),
             )
             logger.info(f"[M3 prebuild] {path} installed on {installed} drafter attention layer(s)")
-        if self.draft_model is not None and self._standalone_dspark and VR_DRAFT_FMHA_SM100F:
+        if self.draft_model is not None and self._standalone_dspark:
             installed = m3_drafter_attn.install_sliding_fi(self.draft_model)
             logger.info(
                 f"[M3 prebuild] VR_DRAFT_FMHA_SM100F: FlashInfer trtllm-gen FMHA installed on {installed} drafter "

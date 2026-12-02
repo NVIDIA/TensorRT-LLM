@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/m3_report.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/m3_report.py, minimax_m3_nvfp4__sm_107__tp2/ops/m3_report.py,
+# minimax_m3_nvfp4__sm_107__tp4/ops/m3_report.py, minimax_m3_nvfp4__sm_107__tp8/ops/m3_report.py; not moved to the
+# family because it holds this ModelCore's route counters at module level (taken, missed, uncovered, capture_missed).
 """The fast-path reports a kernel module makes from inside a call: ``taken`` (an engagement line), ``missed`` (a covered
 shape that cannot run: raises under ``modeling_v2='require'``), ``uncovered`` and ``capture_missed``.
 

@@ -21,12 +21,6 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-from ...m31_switches import m31_disabled
-
-#: TP2WIDE_LC2_SPLIT: steps of 33..448 query rows run LC2 without its thread-block cluster (the per-(row, block) work
-#: split over CTAs, then merged), bit for bit the cluster kernel. Kill switch TRTLLM_M31_DISABLE_TP2WIDE_LC2_SPLIT=1
-#: runs the cluster kernel at every row count.
-LC2_SPLIT = not m31_disabled("TP2WIDE_LC2_SPLIT")
 #: The TP2 geometry the kernel is compiled for: 16 query heads on each of 2 KV heads per rank.
 HEADS_PER_KV = 16
 KV_HEADS = 2
@@ -46,7 +40,7 @@ _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -
 def prepare_lc2_split_workspace(kv_heads: int) -> int:
     """Reserve LC2-split's persistent scratch before executor KV capacity profiling (0 bytes with the split off)."""
     prepare = getattr(family_ops(), "minimax_m3_sm107_tp2_sparse_decode_lc_prepare", None)
-    if prepare is None or not LC2_SPLIT:
+    if prepare is None:
         return 0
     anchor = torch.empty(0, dtype=torch.uint8, device="cuda")
     return prepare(anchor, kv_heads)
@@ -468,7 +462,7 @@ class M3SparseDecodeLc(OpWrapper):
             use_pdl,
             prewait,
             n1_ids,
-            LC2_SPLIT,
+            True,
         )
         return out
 

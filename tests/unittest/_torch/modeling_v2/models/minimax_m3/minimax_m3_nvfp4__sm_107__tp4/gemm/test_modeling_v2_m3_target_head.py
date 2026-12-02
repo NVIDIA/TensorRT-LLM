@@ -15,8 +15,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
-    m3_target_head as target_head_kernels,
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import (
+    m3_target_head_sm107 as target_head_kernels,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import (  # noqa: E501
     CTA_WARPS,

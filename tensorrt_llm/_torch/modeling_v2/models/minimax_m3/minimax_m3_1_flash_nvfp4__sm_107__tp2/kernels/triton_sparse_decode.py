@@ -3,7 +3,7 @@
 """The MiniMax-M3.1 NVFP4 / sm_107 / tp2 target's block-sparse GQA decode: the family Triton sparse decode
 (``kernels/triton_sparse_decode`` of the family package) with this target's settings (``TARGET``).
 
-Long-context TP2 steps of ``lc_min_rows(decode_query_len)``..``LC_MAX_ROWS`` query rows go to the one-launch
+Long-context TP2 steps (from ``lc_min_rows(decode_query_len)`` query rows) go to the one-launch
 ``m3_attn_lc`` kernel (LC2, TP2WIDE_LC2); every other step takes the Triton producer + merge, whose merge emits the
 MXFP8 o_proj hand-off (``m3_prequant.SLOT``) up to ``MergeMxfp8.TRITON_MAX_ROWS`` rows.
 """
@@ -18,6 +18,7 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm.logger import logger
 
 from ...kernels import triton_sparse_decode as _family
+from ...kernels.gemm import m3_prequant
 from ...kernels.triton_sparse_decode import (
     DEVICE_IDENTITY_PATH,
     MERGE_MXFP8_MIN_TOKENS,
@@ -31,8 +32,8 @@ from ...kernels.triton_sparse_decode import (
     _sm100f_nvfp4_use_linear_softmax,
     resolve_num_topk_chunks,
 )
-from ..m31_switches import m31_disabled, m31_enabled
-from . import m3_attn_lc, m3_prequant, m3_report
+from ..m31_switches import m31_enabled
+from . import m3_attn_lc, m3_report
 
 
 class MergeMxfp8:
@@ -95,56 +96,21 @@ LC_TP2 = m31_enabled("LC_TP2")
 # The engagement path of the LC_TP2-off route: an LC-shaped step (packed NVFP4 pages, FP8 q, one top-k chunk) that runs
 # the Triton decode (``m3_report.taken``, one line per rank and row count).
 LC_TRITON_PATH = "m3_sparse_decode_lc_tp2_triton"
-# TP2WIDE_LC2 (TP2 WIDE rule, ported from the M3 sm_107 TP2 target): pure generation steps with a selected top-16 table
-# (not the identity selection) at LC_MIN_ROWS..LC_MAX_ROWS query rows run LC2
-# (``family_ops().minimax_m3_sm107_tp2_sparse_decode_lc`` through ``m3_attn_lc``): attention, split-K merge and
-# the MXFP8 o_proj hand-off in one launch, with the layer's N1 self-KV prefetch (modeling's
-# SPARSE_DECODE_LC_PREFETCH_SELF_KV). Steps of at most 32 rows keep this target's Triton producer + merge exactly as
-# before (same code path, bit for bit). The M3 target's LC2 settings: log-domain recurrence (``linear_softmax=False``),
-# no pre-wait block-table staging (``LC_PREWAIT``), PDL from the environment, MXFP8 hand-off on.
-# TRTLLM_M31_DISABLE_TP2WIDE_LC2=1 restores the Triton route at every width (LC_KEYS = frozenset()). Read at import.
-TP2WIDE_LC2 = not m31_disabled("TP2WIDE_LC2")
 # The fewest query rows LC2 takes: past the 32-row band, where the Triton route stays.
 LC_MIN_ROWS = 33  # capacity: fixed: TP2 WIDE rule floor (rows <= 32 keep the Triton route)
-# The long-context decode's shapes (modeling's SPARSE_DECODE_LC keys: "mxfp8" = a step of LC_MIN_ROWS..
-# LC_MAX_ROWS rows, the hand-off written and published to m3_prequant.SLOT; "plain", a wider step, is not covered).
-# frozenset() routes every step back to the Triton producer + merge.
-LC_KEYS = frozenset({"mxfp8"}) if TP2WIDE_LC2 else frozenset()
-# LC2_ALLROWS (not bitwise): LC2 also takes the steps outside the LC band, from one row
-# (1.03x the Triton route at 8 rows) and past LC_MAX_ROWS (1.31x at 512 rows), in the same error band vs float64.
-# Steps past LC_MAX_ROWS are the "plain" key: no MXFP8 hand-off (the o_proj quantizes its input as usual).
-# TRTLLM_M31_DISABLE_LC2_ALLROWS=1 restores the lc_min_rows..LC_MAX_ROWS band. Read at import.
-LC2_ALLROWS = TP2WIDE_LC2 and not m31_disabled("LC2_ALLROWS")
-if LC2_ALLROWS:
-    LC_KEYS = LC_KEYS | {"plain"}
-# LC2_IDENTITY (not bitwise): an identity-selection step (every request within 16 blocks) also runs LC2,
-# on the step's explicit identity table (2.0-2.4x the Triton route, the same band). TRTLLM_M31_DISABLE_LC2_IDENTITY=1
-# keeps those steps on the Triton route. Read at import.
-LC2_IDENTITY = TP2WIDE_LC2 and not m31_disabled("LC2_IDENTITY")
+# The long-context decode's shapes (modeling's SPARSE_DECODE_LC keys: "mxfp8" = a step of up to LC_MAX_ROWS rows, the
+# hand-off written and published to m3_prequant.SLOT; "plain", a wider step, without the hand-off). frozenset() routes
+# every step back to the Triton producer + merge.
+LC_KEYS = frozenset({"mxfp8", "plain"})
 # TP2WIDE_LC2_448 (exact-class as the 33..128 band): LC2 takes up to 448 query rows (agg TP2 c46 / c56 /
 # c64 at K3 = 184 / 224 / 256 rows; K7 c46 / c56 = 368 / 448) in one launch with the MXFP8 hand-off, instead of the
-# Triton producer + merge (no hand-off past 128 rows) there. TRTLLM_M31_DISABLE_TP2WIDE_LC2_448=1 restores the 128-row
-# bound (wider steps back on the Triton route). Read at import.
-LC_MAX_ROWS = (  # capacity: fixed: LC2's widest step
-    MergeMxfp8.TRITON_MAX_ROWS if m31_disabled("TP2WIDE_LC2_448") else MergeMxfp8.MAX_ROWS
-)
-
-# A step of 8 query rows per request (draft length 7) uses LC2 from 9 rows (not bitwise). Draft length 3 (4 query rows
-# per request) does too with the opt-in TRTLLM_M31_ENABLE_TP2_LC2_SMALL_DRAFT_LEN_3=1.
-# TRTLLM_M31_DISABLE_TP2_LC2_SMALL=1 restores the 33-row lower bound for both. Other query lengths keep the 33-row lower
-# bound. Read once at import.
-TP2_LC2_SMALL = not m31_disabled("TP2_LC2_SMALL")
-LC2_SMALL_QLENS = frozenset({4, 8} if m31_enabled("TP2_LC2_SMALL_DRAFT_LEN_3") else {8})
-LC2_SMALL_MIN_ROWS = 9  # capacity: fixed: measured crossover (12 rows, the first K3 step past 8)
+# Triton producer + merge (no hand-off past 128 rows) there.
+LC_MAX_ROWS = MergeMxfp8.MAX_ROWS  # capacity: fixed: LC2's widest step
 
 
 def lc_min_rows(decode_query_len: int) -> int:
     """The fewest query rows LC2 takes for a step of ``decode_query_len`` query rows per request."""
-    if LC2_ALLROWS:
-        return 1
-    if TP2_LC2_SMALL and int(decode_query_len) in LC2_SMALL_QLENS:
-        return LC2_SMALL_MIN_ROWS
-    return LC_MIN_ROWS
+    return 1
 
 
 # LC2 stages the request's block-table row before its PDL grid wait: off on the M3 target (measured +1.6..+1.8 us at 32
@@ -251,7 +217,6 @@ def _long_context(
     lc_key = "mxfp8" if MERGE_MXFP8_MIN_TOKENS <= total_q <= LC_MAX_ROWS else "plain"
     lc_covered = (
         lc_shaped
-        and (not identity_blocks or LC2_IDENTITY)
         and total_q >= lc_min_rows(decode_query_len)
         and num_heads == 32
         and num_kv_heads == 2

@@ -192,9 +192,7 @@ def test_lc_fails_closed_on_ids_past_the_row(requests) -> None:
     """A selected id past the token's row (a stale table, e.g. a padded row keeping a 500K request's n_valid) is
     skipped, as the Triton producer skips it: the rows equal those with that slot at -1, bit for bit, and stay finite
     even though the block-table tail it would reach points at a page whose block scales are NaN (0xFF)."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_prequant,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import m3_prequant
 
     lens = (165521, 700, 3000)[:requests]
     case = _build_step(lens, 4, identity=False, seed=1300 + requests)

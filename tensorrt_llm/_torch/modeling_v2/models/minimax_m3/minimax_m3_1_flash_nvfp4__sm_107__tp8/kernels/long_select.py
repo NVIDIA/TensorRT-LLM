@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/long_select.py,
+# minimax_m3_nvfp4__sm_107__tp2/ops/long_select.py, minimax_m3_nvfp4__sm_107__tp8/ops/long_select.py; not moved to the
+# family because it imports this ModelCore's ops/attention/m3_select_long and m3_select_long_dsl, which differ between
+# these ModelCores.
 """Top-16 block select for MiniMax-M3 decode rows of 129 to 9216 blocks.
 
 Same contract and bit-identical output as ``torch.ops.trtllm.minimax_m3_select_blocks`` on per-KV-head scores

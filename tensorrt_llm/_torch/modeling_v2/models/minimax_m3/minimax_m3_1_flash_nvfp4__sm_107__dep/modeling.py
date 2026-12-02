@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dflash_merge as _dflash_merge,
 )
@@ -56,14 +57,8 @@ from . import shared_mxfp8 as _sm
 from . import softmax_mc as _softmax
 from . import tail as _tail
 from . import topp_det as _topp
-from .engagement import (
-    ARM_IDENTITIES,
-    arm_identity,
-    deployment_mismatch,
-    identity_lines,
-    moe_engagement,
-)
-from .m31_switches import m31_disabled, m31_enabled
+from .engagement import ARM_IDENTITIES, arm_identity, identity_lines, moe_engagement
+from .m31_switches import m31_disabled
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -82,12 +77,12 @@ _KERNEL = (
 
 
 def dep_runtime_hooks() -> Optional[RuntimeHooks]:
-    """The target's step-loop hooks: the sm_107 TP targets' hooks wherever this target's path takes them, each under
-    the TP targets' kill switch, in four groups, plus the late-compile detector (it only logs), the cross-rank
+    """The target's step-loop hooks: the sm_107 TP targets' hooks wherever this target's path takes them, in four
+    groups, plus the late-compile detector (it only logs), the cross-rank
     tactic merge, the tactic persistence, the int32 prompt tokens and the disaggregated draft window. They are built
     for this engine (``runtime_hooks_compat``): a requested hook the engine does not have is dropped and logged.
 
-    * Tactic merge (``TRTLLM_M31_DISABLE_DEP_TACTIC_PIN=1`` keeps the per-rank choice): every attention-DP rank tunes
+    * Tactic merge: every attention-DP rank tunes
       its GEMMs on its own, and rank-local profiling noise otherwise leaves the ranks serving different tactics for
       one shape (CUTLASS on some ranks, FlashInfer on others); the slowest rank then sets every MoE collective. The
       merge keeps the fastest tuned tactic per shape on every rank. The sm_107 MXFP8 GEMM backends write the same
@@ -102,7 +97,7 @@ def dep_runtime_hooks() -> Optional[RuntimeHooks]:
         its prompt blocks for reuse after the step's forward is launched instead of before it (DEP_DEFER_REUSE_COMMIT;
         the request itself never reads the reuse tree). Only the streams, the timing events and when the commit's host
         work runs change.
-      - Input path (``DEP_STEP_INPUTS``): a decode step's small input copies go out as one pack, scattered in parallel
+      - Input path: a decode step's small input copies go out as one pack, scattered in parallel
         by the decode graph's prologue from a window uploaded on a side stream; uploads whose values the device already
         holds are skipped and a changed packed table stages only its changed span; the MSA KV lengths are derived once
         per speculative step; the spec sampler's Philox seeds / offsets and slot ids ride the pack, and the
@@ -110,25 +105,20 @@ def dep_runtime_hooks() -> Optional[RuntimeHooks]:
         ``spec_metadata.num_accepted_draft_tokens``); the drafter's batch map and block table are copied only on change
         (a few changed page indices patched from the host). The same values are meant to reach the device, but these
         items change which copies carry them.
-
-      Item switches as on the TP targets: HOSTTAIL (its six items), SKIP_ACCEPTED_UPLOAD, BATCH_CHANGED_ONLY,
-      HOST_D2H_SIDE, SMALL_H2D, PHILOX_PACK, KV_LENS_ONCE, PACK_PSCATTER, PACK_IN_GRAPH, PACK_EARLY_COPY,
-      H2D_CHANGED_SPAN, BLOCKOFF_GUARD, BLOCKOFF_PATCH. SLOT_IDS_CHANGED (the spec sampler's slot ids re-uploaded only
-      on change) stays opt-in (``TRTLLM_M31_ENABLE_SLOT_IDS_CHANGED=1``, with the input path), as on the TP8 target.
     * Native step launches (``DEP_STEP_NATIVE``, inside the step loop; ``TRTLLM_M31_DISABLE_DEP_STEP_NATIVE=1`` restores
       the engine's own lines, as the group switch does): the sm_107 TP targets' four step-glue launches, from the
       family module ``ops.step_hooks`` (CUDA C++ ops, no Triton), each writing what the line it replaces writes:
-      the decode graph's step-input prologue in one launch (``DEP_STEP_PROLOGUE``; with PACK_EARLY_COPY, and the step
-      epoch), the speculative step correction in one launch (``DEP_SPEC_OFFSETS``), the MSA KV-length correction in one
-      launch instead of ~23 (``DEP_MSA_KV_UPDATE``) and the engine's previous-batch input gathers in one launch
-      (``STEP_GATHER_FUSED``). With the input path the step-input pack never launches a Triton kernel
+      the decode graph's step-input prologue in one launch (``DEP_STEP_PROLOGUE``; with the step epoch), the
+      speculative step correction in one launch (``DEP_SPEC_OFFSETS``), the MSA KV-length correction in one
+      launch instead of ~23 (``DEP_MSA_KV_UPDATE``) and the engine's previous-batch input gathers in one launch.
+      With the input path the step-input pack never launches a Triton kernel
       (``pack_cpp_scatter``, no switch): without the one-launch prologue the pack is issued before the replay by the
       native serial scatter.
-    * MSA metadata (``DEP_MSA_POLICY``, inside the step loop's input path): block-table copies with unchanged inputs
+    * MSA metadata (inside the step loop's input path): block-table copies with unchanged inputs
       skipped, pool views built once, block-id tables copied from the page-index views, and the sub-page expansion
       done inside the forward. The tables a forward reads are the same.
-    * Kernels (``DEP_KERNEL_HOOKS``): FlashInfer's CuTe DSL MXFP8 GEMM above 32 rows at its pinned tactics (bitwise
-      the default tactic's output) and the sampler tail without its no-op bookkeeping launches (TAIL_BOOKKEEP, bitwise).
+    * Kernels: FlashInfer's CuTe DSL MXFP8 GEMM above 32 rows at its pinned tactics (bitwise the default tactic's
+      output) and the sampler tail without its no-op bookkeeping launches (bitwise).
     * Fixes (``DEP_FIX_HOOKS``): the MSA cache's E4M3 writes saturate as the CUDA FP8 writers do (bitwise for every
       finite in-range value), the MSA KV pools are zeroed at allocation and priced at their real footprint, and the
       standalone drafter's pool takes its sizing / resize fixes and its per-step reserve with a guard page.
@@ -140,62 +130,52 @@ def dep_runtime_hooks() -> Optional[RuntimeHooks]:
       acceptance length, not the target's distribution. A request whose context worker ships no window starts from an
       empty one.
 
-    Opt-in: SLOT_IDS_CHANGED. Never armed: the short-sequence identity selection and the greedy-only Philox skip.
+    Never armed: the spec sampler's slot ids re-uploaded only on change, the short-sequence identity selection and
+    the greedy-only Philox skip.
     ``TRTLLM_M31_DISABLE_<GROUP>=1`` turns a group off; ``TRTLLM_M31_DISABLE_DEP_HOOKS=1`` keeps the built-in model's
     hooks (None)."""
     if m31_disabled("DEP_HOOKS"):
         return None
     step = not m31_disabled("DEP_STEP_HOOKS")
-    inputs = step and not m31_disabled("DEP_STEP_INPUTS")
-    host_tail = step and not m31_disabled("HOSTTAIL")
-    spec_inputs = inputs and host_tail
-    parallel_scatter = inputs and not m31_disabled("PACK_PSCATTER")
-    in_graph = parallel_scatter and not m31_disabled("PACK_IN_GRAPH")
-    draft_offsets = inputs and not m31_disabled("BLOCKOFF_GUARD")
-    msa = inputs and not m31_disabled("DEP_MSA_POLICY")
     native = step and not m31_disabled("DEP_STEP_NATIVE") and _step_hooks.ops_available()
-    early_copy = in_graph and not m31_disabled("PACK_EARLY_COPY")
-    prologue = native and early_copy and not m31_disabled("DEP_STEP_PROLOGUE")
+    prologue = native and not m31_disabled("DEP_STEP_PROLOGUE")
     offsets = native and not m31_disabled("DEP_SPEC_OFFSETS")
     kv_update = native and not m31_disabled("DEP_MSA_KV_UPDATE")
-    fold = native and not m31_disabled("STEP_GATHER_FUSED")
     state = {True: "on", False: "off"}
     logger.info(
         f"[M3.1 DEP] native step launches: prologue {state[prologue]}, spec offsets {state[offsets]}, "
-        f"MSA kv update {state[kv_update]}, STEP_GATHER_FUSED {state[fold]}; step-input pack without Triton "
-        f"{state[inputs] if inputs else 'off (no pack)'}"
+        f"MSA kv update {state[kv_update]}, STEP_GATHER_FUSED {state[native]}; step-input pack without Triton "
+        f"{state[step] if step else 'off (no pack)'}"
     )
-    kernels = not m31_disabled("DEP_KERNEL_HOOKS")
     fixes = not m31_disabled("DEP_FIX_HOOKS")
     persist_tactics = not m31_disabled("DEP_TACTIC_BUNDLE")
     hooks = dict(
         sparse_attention=_msa_engine.sparse_attention_classes(),
         late_compile_detect=True,
-        merge_tuned_tactics_across_ranks=not m31_disabled("DEP_TACTIC_PIN"),
-        pack_step_inputs=inputs,
-        pack_parallel_scatter=parallel_scatter,
-        pack_in_graph=in_graph,
-        pack_early_copy=early_copy,
+        merge_tuned_tactics_across_ranks=True,
+        pack_step_inputs=step,
+        pack_parallel_scatter=step,
+        pack_in_graph=step,
+        pack_early_copy=step,
         pack_step_epoch=prologue,
         pack_prologue_op=_step_hooks.step_prologue if prologue else None,
-        pack_cpp_scatter=inputs,
-        skip_unchanged_h2d=inputs,
-        h2d_changed_span=inputs and not m31_disabled("H2D_CHANGED_SPAN"),
-        kv_lens_update_once=spec_inputs and not m31_disabled("KV_LENS_ONCE"),
+        pack_cpp_scatter=step,
+        skip_unchanged_h2d=step,
+        h2d_changed_span=step,
+        kv_lens_update_once=step,
         spec_offsets_op=_step_hooks.spec_offsets if offsets else None,
-        spec_step_fold=_step_hooks.M3DSparkStepFold() if fold else None,
+        spec_step_fold=_step_hooks.M3DSparkStepFold() if native else None,
         loop_on_execution_stream=step,
-        pack_spec_rng_uploads=spec_inputs and not m31_disabled("PHILOX_PACK"),
-        spec_small_h2d=spec_inputs and not m31_disabled("SMALL_H2D"),
-        skip_accepted_draft_upload=spec_inputs and not m31_disabled("SKIP_ACCEPTED_UPLOAD"),
-        spec_batch_map_changed_only=spec_inputs and not m31_disabled("BATCH_CHANGED_ONLY"),
-        spec_slot_ids_changed_only=inputs and m31_enabled("SLOT_IDS_CHANGED"),
-        sampler_d2h_side_stream=host_tail and not m31_disabled("HOST_D2H_SIDE"),
-        skip_unchanged_draft_block_offsets=draft_offsets,
-        patch_unchanged_draft_block_offsets=draft_offsets and not m31_disabled("BLOCKOFF_PATCH"),
+        pack_spec_rng_uploads=step,
+        spec_small_h2d=step,
+        skip_accepted_draft_upload=step,
+        spec_batch_map_changed_only=step,
+        sampler_d2h_side_stream=step,
+        skip_unchanged_draft_block_offsets=step,
+        patch_unchanged_draft_block_offsets=step,
         iteration_timing_one_event=step,
-        mxfp8_pinned_tactics=kernels,
-        spec_tail_bookkeep=kernels and not m31_disabled("TAIL_BOOKKEEP"),
+        mxfp8_pinned_tactics=True,
+        spec_tail_bookkeep=True,
         fp8_saturating_casts=fixes,
         msa_kv_cache_fixes=fixes,
         draft_pool_fixes=fixes,
@@ -209,10 +189,10 @@ def dep_runtime_hooks() -> Optional[RuntimeHooks]:
         persist_flashinfer_mxfp8_tactics=persist_tactics,
     )
     msa_policy = dict(
-        skip_unchanged_block_offsets=msa,
-        reuse_pool_views=msa,
-        block_ids_from_views=msa,
-        forward_staging=msa,
+        skip_unchanged_block_offsets=step,
+        reuse_pool_views=step,
+        block_ids_from_views=step,
+        forward_staging=step,
         kv_update=_step_hooks.msa_kv_update if kv_update else None,
     )
     return runtime_hooks_compat.build(hooks, msa=msa_policy, target=__name__)
@@ -259,41 +239,34 @@ def _setters(item: str):
 
 def _install_sampler_overrides() -> None:
     """Install ``softmax_mc.softmax_mc`` and ``topp_det.top_p_renorm_det`` as the sampler's softmax and top-p renorm
-    overrides, each when its switch is on and its op is built, ``pad_fill.pad_rows_fill`` as its padding-row fill when
-    DEP_PAD_FILL is on, ``rej_mc_fi``'s two forms as the rejection sampler's chain overrides when DEP_REJ_MC_FI is
-    on and its ops are built, ``sfp_mc_fi.sampling_from_probs_mc_fi`` as the sampler's sampling-from-probs
-    override when DEP_SFP_MC_FI is on and its op is built, ``markov_glue.MarkovGlue`` as the DSpark ancestral
-    loop's glue when DEP_MARKOV_GLUE is on, ``gumbel_draft.draw_block`` as the DSpark ancestral block's sampler when
-    DEP_GUMBEL_DRAFT is on and its Triton module imports (the loop, with the overrides above, is then its fallback), and
-    ``logits_widen.widen`` as the logits processor's widening when DEP_LOGITS_WIDEN is on, and log the eight
-    engagements once per rank. An item whose override registry this runtime does not have installs nothing and logs
-    that instead."""
+    overrides, each when its op is built, ``pad_fill.pad_rows_fill`` as its padding-row fill, ``rej_mc_fi``'s two forms
+    as the rejection sampler's chain overrides when its ops are built, ``sfp_mc_fi.sampling_from_probs_mc_fi`` as the
+    sampler's sampling-from-probs override when its op is built, ``markov_glue.MarkovGlue`` as the DSpark ancestral
+    loop's glue, ``gumbel_draft.draw_block`` as the DSpark ancestral block's sampler when its Triton module imports (the
+    loop, with the overrides above, is then its fallback), and ``logits_widen.widen`` as the logits processor's
+    widening, and log the eight engagements once per rank. An item whose override registry this runtime does not
+    have installs nothing and logs that instead."""
     setters = {item: _setters(item) for item in _OVERRIDE_SETTERS}
-    if setters["SOFTMAX_MC"] and _softmax.SOFTMAX_MC and _softmax.mc_op() is not None:
+    if setters["SOFTMAX_MC"] and _softmax.mc_op() is not None:
         setters["SOFTMAX_MC"][0](_softmax.softmax_mc)
-    if setters["TOPP_DET"] and _topp.TOPP_DET and _topp.topp_det_op() is not None:
+    if setters["TOPP_DET"] and _topp.topp_det_op() is not None:
         setters["TOPP_DET"][0](_topp.top_p_renorm_det)
-    if setters["DEP_PAD_FILL"] and _pad_fill.DEP_PAD_FILL:
+    if setters["DEP_PAD_FILL"]:
         setters["DEP_PAD_FILL"][0](_pad_fill.pad_rows_fill)
     if (
         setters["DEP_REJ_MC_FI"]
-        and _rej.DEP_REJ_MC_FI
         and _rej.mc_fi_op() is not None
         and _rej.mc_fi_slots_op() is not None
     ):
         setters["DEP_REJ_MC_FI"][0](_rej.chain_spec_mc_fi)
         setters["DEP_REJ_MC_FI"][1](_rej.chain_spec_mc_fi_slots)
-    if setters["DEP_SFP_MC_FI"] and _sfp.DEP_SFP_MC_FI and _sfp.sfp_mc_fi_op() is not None:
+    if setters["DEP_SFP_MC_FI"] and _sfp.sfp_mc_fi_op() is not None:
         setters["DEP_SFP_MC_FI"][0](_sfp.sampling_from_probs_mc_fi)
-    if setters["DEP_MARKOV_GLUE"] and _glue.DEP_MARKOV_GLUE:
+    if setters["DEP_MARKOV_GLUE"]:
         setters["DEP_MARKOV_GLUE"][0](_glue.MarkovGlue())
-    if (
-        setters["DEP_GUMBEL_DRAFT"]
-        and _gumbel.DEP_GUMBEL_DRAFT
-        and _gumbel.block_sampler() is not None
-    ):
+    if setters["DEP_GUMBEL_DRAFT"] and _gumbel.block_sampler() is not None:
         setters["DEP_GUMBEL_DRAFT"][0](_gumbel.draw_block)
-    if setters["DEP_LOGITS_WIDEN"] and _widen.DEP_LOGITS_WIDEN:
+    if setters["DEP_LOGITS_WIDEN"]:
         setters["DEP_LOGITS_WIDEN"][0](_widen.widen)
     for item, module in (
         ("SOFTMAX_MC", _softmax),
@@ -342,10 +315,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
     on a 28-SM green-context side stream beside the 184-CTA routed launch where every rank can split its device
     (DEP_SE_SIDE, ``se_side``, the same outputs), and
     qkv_proj / o_proj run the CuTe DSL MXFP8 GEMM at its pinned tuned tactic (DEP_PROJ_PIN,
-    ``proj_pin``, bitwise the default tactic). With TRTLLM_M31_DISABLE_DEP_LC2=1 the outputs are bitwise the stock DEP
-    deployment's when both run the same autotuner tactics. Construction refuses a deployment other than DEP on
-    MEGAMOE_CUTEDSL, and any of
-    the config's MoE layers (``get_moe_layer_ids``) whose implementation identity is not the arm's exact one
+    ``proj_pin``, bitwise the default tactic). ``check_deployment`` declines a deployment other than DEP
+    on MEGAMOE_CUTEDSL before the weights load; construction refuses any of the config's MoE layers
+    (``get_moe_layer_ids``) whose implementation identity is not the arm's exact one
     (``engagement.ARM_IDENTITIES``; the resolver's fallback is CutlassFusedMoE), then logs each rank's MoE identity.
 
     Built only for a deployment that sets ``modeling_v2`` itself (``@disable_v2_by_default``).
@@ -353,25 +325,22 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
 
     runtime_hooks = dep_runtime_hooks()
 
-    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_1_flash_nvfp4__sm_107__dep", model_config, llm_args, compute_capability
         )
+
+    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         mapping = model_config.mapping
-        mismatch = deployment_mismatch(mapping, model_config.moe_backend)
-        if mismatch is not None:
-            raise NoTarget(
-                f"the MiniMax-M3.1 DEP target does not serve this deployment: {mismatch}"
-            )
         super().__init__(model_config)
         # The family's MSA backend in place of main's when the engine builds its step metadata (msa.engine).
         for layer in self.model.layers:
             _msa_engine.use_family_backend(layer.self_attn)
-        if getattr(self.model, "disagg_remote_tail_replay", False):
-            raise NoTarget(
-                "the MiniMax-M3.1 DEP target does not serve the attention-DP remote tail replay"
-            )
         _, moe_layer_ids = get_moe_layer_ids(get_text_config(model_config.pretrained_config))
         identities = moe_engagement(
             self.model.layers,
@@ -443,8 +412,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         )
         # DEP_DRAFTER_MXFP8: the drafter's qkv / o / gate_up / down projections as MXFP8 GEMMs on the checkpoint's own
         # MXFP8 weights (vLLM's DEP drafter layout; not bitwise the BF16 GEMMs, gated on natural AL). After
-        # NATIVE_SWIGLU, so the rows it does not take keep that activation. TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1 keeps
-        # them BF16.
+        # NATIVE_SWIGLU, so the rows it does not take keep that activation.
         self._mxdraft = _mxd.install(draft)
         # NATIVE_ADD_RMSNORM: the target model's remaining FlashInfer fused add + RMSNorm calls (the norms no
         # hand-off install took; tail.py's own check, so DEP_TAIL's form (b) still finds FlashInfer's kernel form).
@@ -456,75 +424,44 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         # take). The lean drafter glue is on at every draft length here: DEP has no drafter all-reduce (what keeps the
         # TP targets' lean glue to short drafts), and in bound mode with shift_label and block_size == K its sites are
         # bitwise (dflash.py keeps the stock lines for any other layout).
-        # TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE=1 turns the lean glue off; TRTLLM_M31_DISABLE_DEP_DSPARK_GLUE=1 installs
-        # nothing.
+        # TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE=1 turns the lean glue off.
         worker = getattr(self, "spec_worker", None)
-        self._dspark_glue = (
-            {}
-            if m31_disabled("DEP_DSPARK_GLUE")
-            else _dsg.install_dspark_glue(
-                worker,
-                draft,
-                draft_len=int(
-                    getattr(getattr(worker, "spec_config", None), "max_draft_len", 0) or 0
-                ),
-                device=torch.device("cuda", torch.cuda.current_device())
-                if torch.cuda.is_available()
-                else None,
-                s10_any_draft_len=True,
-                disabled=m31_disabled,
-            )
+        self._dspark_glue = _dsg.install_dspark_glue(
+            worker,
+            draft,
+            draft_len=int(getattr(getattr(worker, "spec_config", None), "max_draft_len", 0) or 0),
+            device=torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else None,
+            s10_any_draft_len=True,
+            disabled=m31_disabled,
         )
         armed = armed_hooks(self.runtime_hooks)
         hooks = f"{len(armed)} armed" if self.runtime_hooks is not None else "built-in"
-        handoff = (
-            f"on {self._merge_layers} layers"
-            if self._merge_layers
-            else (
-                "off (TRTLLM_M31_DISABLE_DEP_MERGE_MXFP8=1)"
-                if not _mx.DEP_MERGE_MXFP8
-                else "not taken"
-            )
-        )
+        handoff = f"on {self._merge_layers} layers" if self._merge_layers else "not taken"
         lc2 = (
             f"on {self._lc2_layers} layers (OWN-T {_lc2.own_t_status()}; "
-            f"split PDL {'on' if _lc2.DEP_LC2_PDL else 'off'}; "
+            "split PDL on; "
             f"MXFP8 o_proj hand-off {handoff})"
             if self._lc2_layers
-            else ("off (TRTLLM_M31_DISABLE_DEP_LC2=1)" if not _lc2.DEP_LC2 else "not taken")
+            else "not taken"
         )
         tail = (
             f"form (b) reduce + shared add + add-RMSNorm on {tail_b} layers, "
             f"form (a) reduce + shared add on {tail_a} layers"
             if tail_a or tail_b
-            else ("off (TRTLLM_M31_DISABLE_DEP_TAIL=1)" if not _tail.DEP_TAIL else "not installed")
+            else "not installed"
         ) + f"; shared-expert placement by the MegaMoE backend on {self._shared_plan_layers} layers"
         norm_handoff = (
-            f"on {self._norm_sites} layer boundaries"
-            if self._norm_sites
-            else (
-                "off (TRTLLM_M31_DISABLE_DEP_NORM_MXFP8=1)"
-                if not _nm.DEP_NORM_MXFP8
-                else "not installed"
-            )
+            f"on {self._norm_sites} layer boundaries" if self._norm_sites else "not installed"
         )
         router_operand = (
-            f"on {self._router_sites} MoE layers"
-            if self._router_sites
-            else (
-                "off (TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1)"
-                if not _ro.DEP_ROUTER_OPERAND
-                else "not installed"
-            )
+            f"on {self._router_sites} MoE layers" if self._router_sites else "not installed"
         )
         shared = (
             f"gate_up_proj on {self._shared_gate_up} MoE layers, down_proj on {self._shared_down} MoE layers"
             if self._shared_gate_up or self._shared_down
-            else (
-                "off (TRTLLM_M31_DISABLE_DEP_SHARED_MXFP8=1)"
-                if not _sm.DEP_SHARED_MXFP8
-                else "not installed"
-            )
+            else "not installed"
         )
         band = _ss.CORUN_BAND if self._se_side[0] else _cb.DEFAULT_BAND
         corun_band = (
@@ -532,15 +469,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             if self._corun_band_layers
             else f"not installed (EP {_cb.EP_SIZE} only; an explicit or disabled band stays as set)"
         )
-        proj_pin = (
-            f"on {self._proj_pins} projections"
-            if self._proj_pins
-            else (
-                "off (TRTLLM_M31_DISABLE_DEP_PROJ_PIN=1)"
-                if not _pp.DEP_PROJ_PIN
-                else "not installed"
-            )
-        )
+        proj_pin = f"on {self._proj_pins} projections" if self._proj_pins else "not installed"
         logger.info(
             f"[M3.1 DEP] rank {self._rank}: hooks {hooks}; DEP_LC2 decode {lc2}; DEP_TAIL {tail}; "
             f"DEP_NORM_MXFP8 qkv_proj hand-off {norm_handoff}; "
@@ -562,11 +491,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             f"[M3.1 DEP] rank {self._rank}: NATIVE_SWIGLU dense + drafter MLPs "
             f"{_swiglu.engagement(self._native_swiglu)}"
         )
-        glue = (
-            "off (TRTLLM_M31_DISABLE_DEP_DSPARK_GLUE=1)"
-            if m31_disabled("DEP_DSPARK_GLUE")
-            else _dsg.engagement(self._dspark_glue)
-        )
+        glue = _dsg.engagement(self._dspark_glue)
         logger.info(f"[M3.1 DEP] rank {self._rank}: DEP_DSPARK_GLUE drafter glue {glue}")
         logger.info(
             f"[M3.1 DEP] rank {self._rank}: NATIVE_DFLASH_MERGE drafter non-causal block merge "
@@ -579,7 +504,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             f"CUDA plain add + RMSNorm on {self._plain_norms} norms"
             if self._plain_norms
             else (
-                "off (TRTLLM_M31_DISABLE_NATIVE_ADD_RMSNORM=1) or the op is not built"
+                "the op is not built"
                 if _native_norm.add_rmsnorm_op() is None
                 else "no FlashInfer norm left"
             )
@@ -620,14 +545,10 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
                 _ro.reserve(device, self._hidden_size)
             if self._shared_gate_up or self._shared_down:
                 _sm.reserve(device)
-            if _softmax.SOFTMAX_MC:
-                _softmax.prebuild(device)
-            if _topp.TOPP_DET:
-                _topp.prebuild(device)
-            if _rej.DEP_REJ_MC_FI:
-                _rej.prebuild(device)
-            if _sfp.DEP_SFP_MC_FI:
-                _sfp.prebuild(device)
+            _softmax.prebuild(device)
+            _topp.prebuild(device)
+            _rej.prebuild(device)
+            _sfp.prebuild(device)
 
     def forward(
         self,

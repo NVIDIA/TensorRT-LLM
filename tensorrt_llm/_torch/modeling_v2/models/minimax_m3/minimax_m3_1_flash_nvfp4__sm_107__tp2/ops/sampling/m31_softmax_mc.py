@@ -4,15 +4,14 @@
 ``flashinfer.sampling.softmax(logits, temperature)`` (``mv2_minimax_m3::minimax_m31_softmax_mc``,
 kernels/minimaxM31/softmaxMcSm103.cu).
 
-Rows 129..448 at vocab 200064 use the separate ``m31_softmax_pathb`` operation when enabled.
-Its child kill is ``TRTLLM_M31_DISABLE_SOFTMAX_PATHB``; SOFTMAX_MC_WIDE also suppresses it.
+Rows 129..448 at vocab 200064 use the separate ``m31_softmax_pathb`` operation when enabled
+(``TRTLLM_M31_DISABLE_SOFTMAX_MC_WIDE`` suppresses it).
 
 The target installs ``softmax_mc`` as the sampler's softmax override (``sampler/ops/flashinfer.set_softmax_override``);
 it returns None, and the sampler keeps the stock FlashInfer call, whenever the op is not built or the input is outside
 the kernel's contract (FlashInfer's Path A shapes: rows <= 128 and vocab >= 24576; here also rows <= ``max_rows()``).
 The write CTAs per row follow the row count (``write_ctas``): 16 up to 12 rows (every c1 call), 8 up to 24, 4 up to
-128. ``TRTLLM_M31_DISABLE_SOFTMAX_MC_128`` restores the 112-row cap;
-``TRTLLM_M31_DISABLE_SOFTMAX_MC_WIDE`` keeps 16 CTAs and the 8-row cap.
+128. ``TRTLLM_M31_DISABLE_SOFTMAX_MC_WIDE`` keeps 16 CTAs and the 8-row cap.
 
 Workspace: one partials buffer per device (``MAX_ROWS`` x ceil(``MAX_VOCAB`` / 8192) float2, 128 KiB), kept for the life
 of the process (CUDA graphs captured with it keep its address). Every launch overwrites what it reads, so it needs no
@@ -42,8 +41,8 @@ from . import m31_softmax_pathb as _pathb
 WRITE_CTAS = 16
 
 # Cover FlashInfer's complete Path-A row range, including the K = 7 verify calls at 16 requests. The same four-CTA write
-# path serves every row above 24; the item kill restores the 112-row workspace and dispatch cap.
-MAX_ROWS = 112 if m31_disabled("SOFTMAX_MC_128") else 128
+# path serves every row above 24.
+MAX_ROWS = 128
 # The cap with SOFTMAX_MC_WIDE disabled: the TP8 / TP4 K = 7 one-request calls (the draft's 7 rows and the verify's 8).
 NARROW_MAX_ROWS = 8
 # (largest row count, write CTAs per row): fewer, longer write CTAs once rows x WRITE_CTAS outgrows the SMs.

@@ -23,17 +23,15 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 #: The family's items: id -> what ``TRTLLM_M31_DISABLE_<id>=1`` restores.
 SWITCHES: Dict[str, str] = {
     "DEP_IDXK_NATIVE_LAYOUT": "msa/kernels/nvfp4_index_k: the reader's row-contiguous index-K page layout",
+    "DEP_VLLM_TOPK": "msa/msa_indexer: the exact minimax_m3_select_blocks decode top-16 select",
     "DRAFT_PROB1": "kernels/m3ll/prob1/draft_prob1: the in-tree DSpark draft (no fused probabilistic draft op)",
-    "DSPARK_CTX_STORE_CPP": "ops/dspark/dspark_ctx_store: the stock drafter context store",
-    "DSPARK_GLUE_CPP": "ops/dspark/dspark_ctx_advance and dspark_forward_indices: the stock drafter glue lines",
-    "DSPARK_MARKOV_CPP": "ops/dspark/dspark_markov_bias: the in-tree Markov bias lines",
     "MXFP8_CUTE_PIN": "ops/gemm/mxfp8_cute_pinned_tactics: FlashInfer's default MXFP8 CuTe DSL GEMM tactic",
-    "NATIVE_ADD_RMSNORM": "ops/add_rmsnorm: the CuTe DSL add + RMSNorm kernels (FlashInfer for the plain form)",
-    "NATIVE_MARKOV_SAMPLING": "ops/markov_sampling: the torch Markov sampling lines",
     "NATIVE_SWIGLU": "ops/native_swiglu: the stock SwiGLU",
     "NVFP4_COMPACT_NOSYNC": "msa/kernels/nvfp4_index_k: the pageable offset copy of the compaction",
-    "ROUTER_HALF_PIN": "ops/gemm/router_half_pin: the full-row router GEMM",
-    "TP2CTX_ROUTER_ZC": "ops/comm/tp2ctx_ipc: the per-call zero fill + copy of the router's full-step input",
+    "NVFP4_STEP_CACHE": "msa/msa_backend: the NVFP4 compact page tables built per layer, not once per step",
+    "PREFILL_SPLIT_WORKSPACE": "msa/msa_prefill: a fresh split-prefill partials buffer per call",
+    "PROXY_MS_REUSE": "msa/msa_indexer: a fresh proxy max-score buffer per sparse layer",
+    "TP2CTX_BF16X": "msa/msa_prefill: the TP2CTX prefill without the BF16X fork",
     "TP2CTX_SP": "ops/comm/tp2ctx_ipc: the all-reduce prefill boundary",
 }
 

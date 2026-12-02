@@ -4,14 +4,12 @@
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 # Only the full-step row counts qualified bitwise against the full-row cuBLAS reference.
 QUALIFIED_ROWS = frozenset(
     (8000, 16000, 16384, 16317, 16314, 16313, 16341, 16308, 16334, 16296, 16259)
 )
-_DISABLED = m31_disabled("ROUTER_HALF_PIN")
 _PREPARED = {}
 _LOGGED = set()
 
@@ -24,8 +22,7 @@ def _load():
 def try_router_half_pin(x, weight, total_rows):
     """Return None for an unqualified layout/tactic, retaining the stock full-row path."""
     if (
-        _DISABLED
-        or total_rows not in QUALIFIED_ROWS
+        total_rows not in QUALIFIED_ROWS
         or not x.is_cuda
         or x.dtype != torch.float32
         or weight.dtype != torch.float32
@@ -67,7 +64,7 @@ _ARMED = False
 def arm_router_half_pin() -> None:
     """Install from the TP2 target's constructor (the qualified TP2 model only); the comm source stays intact."""
     global _ARMED
-    if _ARMED or _DISABLED:
+    if _ARMED:
         return
     from ..comm.tp2ctx_ipc import Tp2ctxIpcWorkspace
 

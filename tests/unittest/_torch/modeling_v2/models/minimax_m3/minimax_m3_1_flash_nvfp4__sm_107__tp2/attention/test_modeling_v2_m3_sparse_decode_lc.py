@@ -12,7 +12,7 @@ Contracts:
   prequantized activation, so this test is the interface contract;
 - the target dispatch takes LC2 for selected tables at lc_min_rows(qlen)..LC_MAX_ROWS rows (9 for K7, 33 otherwise).
   Every narrower step (and every
-  step under TRTLLM_M31_DISABLE_TP2WIDE_LC2=1, emulated by LC_KEYS = frozenset()) is bitwise the Triton producer +
+  step with LC_KEYS = frozenset(), the Triton route) is bitwise the Triton producer +
   merge, and the qlen-8 (K7) wide steps and the K3 steps from 12 rows sit in the band.
 """
 
@@ -368,7 +368,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
         assert torch.equal(sf[: stock_sf.numel()], stock_sf.view(torch.uint8).reshape(-1))
 
 
-# LC on vs the killed range (SPARSE_DECODE_LC = frozenset(), TRTLLM_M31_DISABLE_TP2WIDE_LC2=1: this target's Triton
+# LC on vs the Triton route (SPARSE_DECODE_LC = frozenset(): this target's Triton
 # producer + merge) through the target's
 # minimax_m3_sparse_attn_decode on the same inputs. Not bitwise: the split-K merge sums the 16 partials in Triton's
 # reduction order there and in chunk order here (the per-block math is the same), so the rows differ by summation
@@ -504,9 +504,9 @@ def test_n1_pdl_stress_and_graph_replay() -> None:
 
 
 def _kernels():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import m3_prequant
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501
         m3_attn_lc,
-        m3_prequant,
         m3_report,
         triton_sparse_decode,
     )

@@ -9,8 +9,8 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ....ops.attention.m3_select_long_sm103 import m3_select_long
 from .m3_index_score import m3_index_score
-from .m3_select_long import m3_select_long
 
 #: Requests per launch the kernel takes.
 MAX_REQUESTS = 2

@@ -30,8 +30,6 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
-from ...m31_switches import m31_disabled
-
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
 MMA_WIDTHS = (
     8,
@@ -83,12 +81,11 @@ _CONFIGS: Dict[Tuple[int, int], tuple] = {
 _CONFIGS_BY_M: Dict[Tuple[int, int, int], tuple] = {}
 # Above 8 tokens (wider than the TP2 decode step); none at TP2.
 _CONFIGS_WIDE: Dict[Tuple[int, int], tuple] = {}
-# MXGEMV_SM107_CFG: the swiglu-prologue calls (bf16 gate | up in) at up to SWIGLU_CFG_MAX_ROWS rows take their own
-# ring: the prologue's per-k-tile quantize shifts the best ring depth. Same split and k-tile order as the table, so bit
-# for bit its output. Kill switch TRTLLM_M31_DISABLE_MXGEMV_SM107_CFG, read at import.
-MXGEMV_VRCFG = not m31_disabled("MXGEMV_SM107_CFG")
+# The swiglu-prologue calls (bf16 gate | up in) at up to SWIGLU_CFG_MAX_ROWS rows take their own ring: the
+# prologue's per-k-tile quantize shifts the best ring depth. Same split and k-tile order as the table, so bit for bit
+# its output.
 SWIGLU_CFG_MAX_ROWS = 8  # capacity: fixed: the swept rows
-_CONFIGS_SWIGLU: Dict[Tuple[int, int], tuple] = {(6144, 1536): (2, 3, 0)} if MXGEMV_VRCFG else {}
+_CONFIGS_SWIGLU: Dict[Tuple[int, int], tuple] = {(6144, 1536): (2, 3, 0)}
 
 # Defaults of the optional config fields: contiguous k-tile ranges per split rank, one TMEM accumulator, the A
 # operand staged in TMEM (when its columns fit), st.async split-K partial exchange.

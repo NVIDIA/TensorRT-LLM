@@ -118,7 +118,6 @@ def test_merge_mxfp8_hand_off_is_the_o_proj_quantize_and_gemm(monkeypatch):
         "the family library lacks minimax_m3_sm107_tp2_sparse_decode_lc"
     )
     monkeypatch.setattr(lc2_decode, "DEP_OWNT", False)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
     monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
     device = torch.device("cuda", torch.cuda.current_device())
     lc2_decode.reserve_workspace(device)
@@ -156,7 +155,6 @@ def test_merge_mxfp8_hand_off_quantizes_a_byte_0_block_like_mxfp8_quantize(monke
         "the family library lacks minimax_m3_sm107_tp2_sparse_decode_lc"
     )
     monkeypatch.setattr(lc2_decode, "DEP_OWNT", False)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
     monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
     device = torch.device("cuda", torch.cuda.current_device())
     lc2_decode.reserve_workspace(device)
@@ -198,7 +196,6 @@ def test_norm_mxfp8_hand_off_is_the_qkv_proj_norm_quantize_and_gemm(monkeypatch)
     device = torch.device("cuda", torch.cuda.current_device())
     if not megamoe_topk_reduce_add_rmsnorm_matches_flashinfer(device, 6144):
         pytest.skip("FlashInfer does not run FusedAddRMSNormKernel with one CTA per row here")
-    monkeypatch.setattr(norm_mxfp8, "DEP_NORM_MXFP8", True)
     monkeypatch.setattr(norm_mxfp8, "_BUFFERS", {})
     # DEP_GEMM_PROVIDER would run the qkv_proj GEMM on cuBLASLt for 65..128 rows (not bitwise; its own test covers it).
     monkeypatch.setattr(merge_mxfp8._provider, "DEP_GEMM_PROVIDER", False)
@@ -246,7 +243,6 @@ def _router_site(monkeypatch, device):
 
     if not megamoe_topk_reduce_add_rmsnorm_matches_flashinfer(device, 6144):
         pytest.skip("FlashInfer does not run FusedAddRMSNormKernel with one CTA per row here")
-    monkeypatch.setattr(router_operand, "DEP_ROUTER_OPERAND", True)
     monkeypatch.setattr(router_operand, "_BUFFERS", {})
     router_operand.SLOT.clear()
     router_operand.reserve(device, 6144)

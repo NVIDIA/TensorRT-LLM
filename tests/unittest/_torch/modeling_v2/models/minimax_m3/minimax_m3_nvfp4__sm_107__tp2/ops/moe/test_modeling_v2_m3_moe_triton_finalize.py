@@ -9,7 +9,7 @@ SM107, maximum difference 0.)"""
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_moe_finalize import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.moe.m3_moe_finalize import (
     m3_moe_finalize,
 )
 

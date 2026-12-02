@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned cuBLASLt for agg prefill GEMMs of at least 8192 rows (not bitwise, pending agg quality gates.); on by default.
-TRTLLM_M31_DISABLE_AGG_PREFILL_CUBLASLT=1 keeps the original WIDE dispatch.
+"""Pinned cuBLASLt for agg prefill GEMMs of at least 8192 rows (not bitwise).
 
 Pins and first-use checks reuse the sm_107 tp2ctx implementation.
 The scaled_mm reference certifies cuBLASLt's own numerics, not FlashInfer parity.
@@ -14,9 +13,6 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
 
-from ...m31_switches import m31_disabled
-
-ENABLED = not m31_disabled("AGG_PREFILL_CUBLASLT")
 PINS = {
     (6144, 4096): (
         (8192, 12287, (66, 513, 36, 1, 0, 0, 1, 0, 6)),
@@ -86,7 +82,7 @@ def try_gemm(
     prequant: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> torch.Tensor | None:
     """Run an eligible eager band, or leave the original WIDE path unchanged."""
-    if not ENABLED or x.dim() != 2 or x.dtype != torch.bfloat16:
+    if x.dim() != 2 or x.dtype != torch.bfloat16:
         return None
     if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
         return None

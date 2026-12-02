@@ -20,8 +20,10 @@ the DEP target, which the default mode leaves to the built-in model.
 
 The deployment is the one ``models/minimax_m3/routing.py`` routes to the M3.1 targets: the MiniMax-M3.1-Flash
 checkpoint (MXFP8 dense projections, packed NVFP4 routed experts) on sm_107 (Rubin), the MSA sparse attention with the
-fused QKV/index projection and an FP8 indexer, an NVFP4 KV cache, and either no speculation or the checkpoint's
-standalone DSpark drafter. Each target subclass sets its parallel layout.
+fused QKV/index projection and an FP8 indexer, an NVFP4 KV cache, and the checkpoint's standalone DSpark drafter. Each
+target loads the model once and runs every check in that load: GSM8K (prefill plus DSpark verify) and the mean
+acceptance length over the same GSM8K requests. The results are collected and asserted together at the end. Each target
+subclass sets its parallel layout.
 
 GSM8K runs under the InferenceX protocol (``GSM8KInferenceX``: the chat template with the five exemplars in one user
 turn, thinking as the checkpoint's template decides, the 12288-token generation budget and strict "#### N" extraction),
@@ -49,7 +51,11 @@ from tensorrt_llm.llmapi import (
 from tensorrt_llm.quantization import QuantAlgo
 
 from ....conftest import llm_models_root
-from ...accuracy_core import GSM8KInferenceX, LlmapiAccuracyTestHarness
+from ...accuracy_core import (
+    GSM8KInferenceX,
+    LlmapiAccuracyTestHarness,
+    acceptance_length_from_iteration_stats,
+)
 from .._env import scoped_env_overrides
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
@@ -62,6 +68,11 @@ skip_not_sm103 = pytest.mark.skipif(
     reason="the MiniMax-M3.1-Flash GB300 modeling_v2 targets are certified on sm_103 only",
 )
 
+# The DSpark acceptance-length floor, from one GSM8K run per ModelCore on Rubin (sm_107): measured 4.47 (TP4) to
+# 4.61 (TP2); TP8, DEP and DEP2CTX 4.52 to 4.53. The floor is about 95 % of the lowest, so a real drafter or
+# verify regression fails while run-to-run noise does not. The measured value is logged.
+MIN_ACCEPTANCE_LENGTH = 4.2
+
 
 class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
     MODEL_NAME = "MiniMaxAI/MiniMax-M3.1-Flash"
@@ -72,12 +83,7 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
     DEPLOYMENT: Dict[str, Any] = dict(tensor_parallel_size=2, moe_expert_parallel_size=1)
 
     @contextmanager
-    def _llm(self, dspark: bool) -> Iterator[LLM]:
-        spec = (
-            DSparkDecodingConfig(max_draft_len=7, speculative_model=self.DSPARK_PATH)
-            if dspark
-            else None
-        )
+    def _llm(self) -> Iterator[LLM]:
         with (
             scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
             LLM(
@@ -96,7 +102,12 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
                 max_seq_len=16384,
                 max_batch_size=64,
                 cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=64),
-                speculative_config=spec,
+                speculative_config=DSparkDecodingConfig(
+                    max_draft_len=7, speculative_model=self.DSPARK_PATH
+                ),
+                # Keep every iteration's stats: the acceptance length covers the whole GSM8K run.
+                enable_iter_perf_stats=True,
+                max_stats_len=-1,
                 trust_remote_code=True,
                 modeling_v2="require",
                 env_overrides=rank_env,
@@ -104,9 +115,24 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
         ):
             yield llm
 
-    def _gsm8k(self, dspark: bool) -> None:
-        with self._llm(dspark) as llm:
+    def _dspark_gsm8k_and_acceptance(self) -> None:
+        """GSM8K and its DSpark acceptance length in one load; every failure is reported at the end."""
+        failures = []
+        with self._llm() as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.MXFP8
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
-            task = GSM8KInferenceX(self.MODEL_NAME)
-            task.evaluate(llm)
+            try:
+                GSM8KInferenceX(self.MODEL_NAME).evaluate(llm)
+            except AssertionError as e:
+                failures.append(f"GSM8K: {e}")
+            try:
+                length = acceptance_length_from_iteration_stats(llm.get_stats(timeout=2))
+            except AssertionError as e:
+                failures.append(f"acceptance: {e}")
+            else:
+                print(
+                    f"MiniMax-M3.1-Flash {type(self).__name__} DSpark GSM8K acceptance length={length:.3f}"
+                )
+                if not length > MIN_ACCEPTANCE_LENGTH:
+                    failures.append(f"acceptance length {length:.3f} <= {MIN_ACCEPTANCE_LENGTH}")
+        assert not failures, "\n".join(failures)

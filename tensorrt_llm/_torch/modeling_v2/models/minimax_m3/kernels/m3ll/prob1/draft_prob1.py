@@ -252,7 +252,7 @@ class DraftProb1:
         if not _mnnvl_workspace_all_succeeded(comm, True):
             raise RuntimeError("m31 draft prob1: peer workspace initialization did not complete")
         # TP8_PROBLL: the one-request draft-probability path, set up here on every rank of the TP group in the same
-        # order (collective); None unless TP world 8, not killed, and every rank built it and passed its set-up checks.
+        # order (collective); None unless TP world 8 and every rank built it and passed its set-up checks.
         # TP2 / TP4 (world != 8) return None at once, no collective.
         from ....ops import draft_probs_one_request as _draft_probll
 

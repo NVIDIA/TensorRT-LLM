@@ -35,11 +35,11 @@ needs_gpu = pytest.mark.skipif(
 
 def _served():
     import tensorrt_llm._torch.custom_ops  # noqa: F401
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_mc_allreduce as mca,
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import (
+        m3_prequant as prequant,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_prequant as prequant,
+        m3_mc_allreduce as mca,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.ops.attention.m3_producer import (  # noqa: E501
         m3_producer as prod,

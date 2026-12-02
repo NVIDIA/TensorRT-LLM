@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Construction checks of the MiniMax-M3.1 DEP target: the deployment it serves and the MoE every layer runs.
+"""Construction checks of the MiniMax-M3.1 DEP target: the MoE every layer runs.
 
 Kept free of modeling imports so the checks run on CPU against stub layers.
 """
@@ -21,21 +21,6 @@ ARM_IDENTITIES = {
     False: "trtllm.cutedsl.mega_moe.nvfp4",
     True: "trtllm.cutedsl.mega_moe_local.nvfp4",
 }
-DEP_SIZES = (4, 8, 16)
-
-
-def is_dep(m: Any) -> bool:
-    """The MiniMax-M3.1 DEP generation topology: one attention-DP group over every rank, with the routed experts
-    split over all of them by expert parallelism (DEP4 / DEP8 / DEP16)."""
-    return bool(
-        m.enable_attention_dp
-        and m.world_size in DEP_SIZES
-        and m.tp_size == m.world_size
-        and m.moe_ep_size == m.world_size
-        and m.moe_tp_size == 1
-        and m.pp_size == 1
-        and m.cp_size == 1
-    )
 
 
 @dataclass(frozen=True)
@@ -47,23 +32,6 @@ class MoeLayerIdentity:
     bias: Any
     activation: str
     combine_format: Any
-
-
-def deployment_mismatch(mapping: Any, moe_backend: str) -> Optional[str]:
-    """Why this deployment is not one the DEP target serves, or None. The topology test is the one the route takes."""
-    reasons = []
-    if not is_dep(mapping):
-        reasons.append(
-            f"topology world {mapping.world_size} tp {mapping.tp_size} moe_ep {mapping.moe_ep_size} "
-            f"moe_tp {mapping.moe_tp_size} attention_dp {mapping.enable_attention_dp} is not DEP"
-        )
-    if str(moe_backend).upper() != MOE_BACKEND:
-        reasons.append(f"moe_backend {moe_backend}, not {MOE_BACKEND}")
-    if getattr(mapping, "enable_lm_head_tp_in_adp", False):
-        reasons.append(
-            "enable_lm_head_tp_in_adp is set (the DSpark drafter refuses a vocab-sharded head under ADP)"
-        )
-    return "; ".join(reasons) or None
 
 
 def _activation(backend: Any) -> str:

@@ -111,7 +111,7 @@ def test_padfold_bytes_equal_flinear_and_copy(batch, block, negative):
     want, want_logits = _stock(hidden, weight, batch, block=block)
     st = _state([batch], block=block)
     buf = st.buffer(batch)
-    proc = s4._ShardedDraftLogits(lambda *a: None, st, batch, fold=True)
+    proc = s4._ShardedDraftLogits(lambda *a: None, st, batch)
     head = _head(weight)
     got = proc(hidden, head, None, True)
     torch.cuda.synchronize()
@@ -137,7 +137,7 @@ def test_padfold_captures_in_a_cuda_graph():
     hidden, weight = _operands(batch, False, seed=5)
     st = _state([batch])
     buf = st.buffer(batch)
-    proc = s4._ShardedDraftLogits(lambda *a: None, st, batch, fold=True)
+    proc = s4._ShardedDraftLogits(lambda *a: None, st, batch)
     head = _head(weight)
     static_h = hidden.clone()
     proc(static_h, head, None, True)  # warm cuBLAS outside capture
@@ -176,7 +176,7 @@ def test_refine_accepts_the_folded_view(monkeypatch):
     batch = 2
     hidden, weight = _operands(batch, True, seed=3)
     st = _state([batch])
-    proc = s4._ShardedDraftLogits(lambda *a: None, st, batch, fold=True)
+    proc = s4._ShardedDraftLogits(lambda *a: None, st, batch)
     gen = proc(hidden, _head(weight), None, True).reshape(batch, BLOCK, SHARD)
     seen = {}
 

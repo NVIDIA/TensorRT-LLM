@@ -17,6 +17,7 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 from ...kernels import triton_sparse_decode as _family
+from ...kernels.gemm import m3_prequant
 from ...kernels.triton_sparse_decode import (
     DEVICE_IDENTITY_PATH,
     MERGE_MXFP8_MIN_TOKENS,
@@ -30,7 +31,7 @@ from ...kernels.triton_sparse_decode import (
     _sm100f_nvfp4_use_linear_softmax,
     resolve_num_topk_chunks,
 )
-from . import m3_attn_lc8, m3_prequant, m3_report
+from . import m3_attn_lc8, m3_report
 
 # The sparse decode (LC8, the Triton merge) also writes the MXFP8 o_proj hand-off (bit for bit
 # torch.ops.trtllm.mxfp8_quantize of its BF16 rows) and publishes it to m3_prequant.SLOT.
@@ -130,16 +131,10 @@ def _longattn_lc_decode(
         prefetch=m3_attn_lc8.PREFETCH.take(),
         next_kv=m3_attn_lc8.NEXT_KV.take(),
     )
-    if m3_attn_lc8.one_div_applies(total_q):
-        m3_report.taken(ONE_DIV_MERGE_PATH, total_q)
     if mxfp8 is not None:
         m3_prequant.SLOT.publish(
             output.view(total_q, num_heads * head_dim), mxfp8[0][:total_q], mxfp8[1]
         )
-
-
-# Engagement path of the LC's one-division split-K merge (LC8_ONEDIV).
-ONE_DIV_MERGE_PATH = "sparse_decode_lc_one_div_merge"
 
 
 def _long_context(

@@ -14,8 +14,9 @@
 # limitations under the License.
 """Whole-model gate for the MiniMax-M3 modeling_v2 target minimax_m3_nvfp4__sm_107__tp4.
 
-GSM8K with fullgraph piecewise prefill CUDA graphs, and with eager prefill plus one-model Eagle3 and its acceptance
-probe; the harness is in ``../_common.py``.
+One load runs GSM8K with one-model Eagle3 and its chat-GSM8K acceptance probe; a second runs GSM8K with fullgraph
+piecewise prefill CUDA graphs; the harness is in
+``../_common.py``.
 """
 
 import pytest
@@ -31,9 +32,9 @@ class TestModelingV2MiniMaxM3Nvfp4Sm107Tp4(_MiniMaxM3Target):
     @skip_not_sm107
     @pytest.mark.skip_less_device(4)
     def test_eagle3_gsm8k_and_acceptance(self):
-        self._gsm8k(eagle3=True)
+        self._eagle3_gsm8k_and_acceptance()
 
     @skip_not_sm107
     @pytest.mark.skip_less_device(4)
     def test_gsm8k_piecewise_cuda_graph(self):
-        self._gsm8k(eagle3=False, piecewise=True)
+        self._gsm8k_piecewise()

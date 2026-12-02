@@ -32,10 +32,6 @@ PROJECTIONS = {
     "dense gate_up": DENSE_GATE_UP,
     "dense down": DENSE_DOWN,
 }
-# SM107_GEMV_48_ROWS: the projections the GEMV also serves on 33..48-row generation steps instead of cuBLASLt's
-# MXFP8 GEMM (the dense-attention QKV is the sparse one's shape class).
-GEMV48_SHAPES = (QKV_SPARSE, QKV, SHARED_GATE_UP)
-GEMV48_MIN_TOKENS = 33  # capacity: fixed: past the TP8 decode-layer bound (32 rows)
 
 
 def served_cells(named: tuple[Cell, ...], x_bf16: bool, max_m: int) -> tuple[Cell, ...]:

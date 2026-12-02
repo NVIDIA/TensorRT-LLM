@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in kernels/triton_sparse_decode_mq.py,
+# minimax_m3_nvfp4__sm_103__tp4/ops/triton_sparse_decode_mq.py,
+# minimax_m3_nvfp4__sm_103__tp8/ops/triton_sparse_decode_mq.py; not moved to the family because it imports the sibling
+# triton_sparse_decode, which differs between the family and these ModelCores.
 """Multi-query block-sparse decode producer for MiniMax-M3 short-sequence verify steps.
 
 In short-sequence mode every request attends at most ``topk`` KV blocks and block selection is the identity, so

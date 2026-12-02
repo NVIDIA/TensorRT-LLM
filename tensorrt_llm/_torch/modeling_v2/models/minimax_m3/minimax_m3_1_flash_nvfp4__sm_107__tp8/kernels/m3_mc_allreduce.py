@@ -245,7 +245,7 @@ def m3_mc_allreduce_norm(
         own_op=own_op(),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...kernels.gemm.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]
@@ -313,7 +313,7 @@ def m3_mc_finalize_allreduce_norm(
         own_op=own_op(),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...kernels.gemm.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]

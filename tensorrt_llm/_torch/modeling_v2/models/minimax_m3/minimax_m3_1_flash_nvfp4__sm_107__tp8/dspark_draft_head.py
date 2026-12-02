@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp4/dspark_draft_head.py,
+# minimax_m3_1_flash_nvfp4__sm_107__tp8/dspark_draft_head.py; not moved to the family because it imports the sibling
+# kernels/m3_report, which holds per-ModelCore route counters.
 """MXFP8 draft head (DHEAD_MX4): the DSpark drafter's Markov-chain head GEMM on an MXFP8 copy of this rank's vocab
 shard, written straight into the chain's padded logits buffer. Default off on this target (the drafter head stays in
 the checkpoint's BF16); opt in with TRTLLM_M31_ENABLE_TP8_DRAFT_HEAD_MXFP8=1.
@@ -231,7 +234,7 @@ def _cute_dsl_quantizer() -> Callable[[torch.Tensor], Tuple[torch.Tensor, torch.
     128x4-swizzled scales equal ``torch.ops.trtllm.mxfp8_quantize(x, True)``'s)."""
     from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8QuantizeRunner
 
-    from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
+    from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 
     tactic = MXFP8QuantizeRunner.CUTE_DSL
     return lambda x: m3_mxfp8_pinned_quantize(x, tactic)

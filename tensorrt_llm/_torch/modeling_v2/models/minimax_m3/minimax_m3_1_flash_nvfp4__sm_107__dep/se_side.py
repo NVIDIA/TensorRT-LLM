@@ -22,8 +22,7 @@ the default tactic bit for bit, so the outputs are the serial path's.
 
 The install is all or nothing across ranks: every rank must split its device (184 / 28, disjoint) and serve every MoE
 layer through the tail's MoE forward, else no rank engages (the co-run band changes a cross-rank kernel protocol).
-Built in ``cache_derived_state``, before any capture. ``TRTLLM_M31_DISABLE_DEP_SE_SIDE=1`` installs nothing: the band
-stays DEP_CORUN_BAND's and those buckets stay serial. Read at import.
+Built in ``cache_derived_state``, before any capture.
 """
 
 from __future__ import annotations
@@ -36,9 +35,6 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled
-
-DEP_SE_SIDE = not m31_disabled("DEP_SE_SIDE")
 #: The SMs the routed generation-phase kernel's grid needs (184 CTAs, one per SM) and the device's SM count.
 MAIN_SMS = 184
 NUM_SMS = 212
@@ -118,8 +114,6 @@ def local_decline_reason(
     layers: Iterable[torch.nn.Module], serves: Callable[[torch.nn.Module], bool], device: int
 ) -> Tuple[Optional[str], Optional[object]]:
     """This rank's reason not to engage (or None) and, where it can, its device's partition."""
-    if not DEP_SE_SIDE:
-        return "off (TRTLLM_M31_DISABLE_DEP_SE_SIDE=1)", None
     moes = 0
     for layer in layers:
         reason = layer_decline_reason(layer, serves)

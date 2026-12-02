@@ -83,7 +83,7 @@ from ..ops.gemm.m31_fc_shard import FcShard
 from . import dspark_ctxlen
 from .drafter_down_splitk import route_down_splitk, route_oproj_splitk
 from .drafter_mxfp8 import route_gu_swiglu, route_his_layout, route_mx_linears
-from .dspark_markov_worker import MAX_FAST_BATCH, TAILBK_SPEC, S4WorkerMixin
+from .dspark_markov_worker import MAX_FAST_BATCH, S4WorkerMixin
 from .kernels import m3_mc_allreduce
 from .m31_switches import m31_disabled, m31_enabled
 from .ops.sampling import m31_chain_spec_mc as _chain_spec_mc
@@ -99,21 +99,15 @@ S9B_MC_MAX_ROWS = 8  # capacity: fixed: the drafter-norm form exists for the 8-t
 
 # DRAFT_APPEND_FUSE: the drafter's per-layer flashinfer
 # append_paged_kv_cache folded into the fused q / k norm + RoPE launch (EX11) (the same K bits, V copied; same pages /
-# slots). Exact. Default ON; kill switch TRTLLM_M31_DISABLE_DRAFT_APPEND_FUSE=1, read at import. Taken only where the
-# drafter appends through flashinfer's paged HND cache (append_supported); otherwise the per-layer append runs as
-# before.
-DRAFT_APPEND_FUSE = not m31_disabled("DRAFT_APPEND_FUSE")
+# slots). Exact. Taken only where the drafter appends through flashinfer's paged HND cache (append_supported);
+# otherwise the per-layer append runs as before.
 # FC_SHARD: the drafter's fc (replicated on every rank) as this rank's output-column shard + an all-gather in
-# project_target_hidden, bit for bit the full fc (the K + 1 verify rows at batch 1). Kill switch
-# TRTLLM_M31_DISABLE_FC_SHARD, read at import.
-FC_SHARD = not m31_disabled("FC_SHARD")
+# project_target_hidden, bit for bit the full fc (the K + 1 verify rows at batch 1).
 # FRONT_CAPFORK on this worker's capture: the DSpark target runs M3DSparkWorker, whose
 # capture_hidden_states issues the in-tree DFlash capture copy (inplace_slice_copy, a memcpy node in the decode graph)
 # between a capture layer's boundary all-reduce and the next QKV GEMV. That copy runs on the capture stream instead
 # (m31_capture_fork.fork_capture), which the target forward joins right after its decoder stack, before the
-# final-hidden capture, the head and this worker read the capture buffer. Bit for bit the in-line copy. Same switch as
-# modeling.py's FRONT_CAPFORK: TRTLLM_M31_DISABLE_FRONT_CAPFORK=1 (the in-line copy), read at import.
-FRONT_CAPFORK = not m31_disabled("FRONT_CAPFORK")
+# final-hidden capture, the head and this worker read the capture buffer. Bit for bit the in-line copy.
 # modeling.FINAL_HIDDEN_LAYER_ID (the Eagle3 id of the final hidden state; modeling imports this module, so the value
 # is restated here and the capfork UT asserts the two agree). That capture runs after the join and stays in line.
 _FINAL_HIDDEN_LAYER_ID = -1  # capacity: fixed: an Eagle3 layer id, not a size
@@ -193,8 +187,7 @@ def _s9b_mc_op(mapping):
 S5_MAX_BATCH_BY_K = {3: 0, 7: 2}
 
 # Lean drafter glue (DRAFTER_LEAN_GLUE) applies at every draft length: token-identical to the eager glue at draft
-# lengths 3 and 7 with the AllReduce autotune off (as the target sets it). TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE=1 turns
-# it off.
+# lengths 3 and 7 with the AllReduce autotune off (as the target sets it).
 S10_MAX_DRAFT_LEN = 63
 
 
@@ -345,35 +338,17 @@ def s10c_c_drafter_inputs_and_refresh(
     )
 
 
-# Fused strict accept (N3 A2, switch TRTLLM_M31_DISABLE_STRICT_ACCEPT_FUSED): the target's strict acceptance and
-# next-step input tokens in one launch each (ops/dspark/strict_accept), bitwise to the in-tree torch path. Read once, at
-# import.
-N3A_DISABLED = m31_disabled("STRICT_ACCEPT_FUSED")
-# Fused draft KV rewind (N3A-KV, switch TRTLLM_M31_DISABLE_DRAFT_KV_REWIND_FUSED, and off with the fused strict accept):
-# DFlash's draft-forward KV bookkeeping (the
-# rewind amount 1 - num_accepted and kv_lens += 1) in one launch where the in-tree lines run, after the
-# forced-acceptance override, bitwise (integer arithmetic). Read once, at import.
-N3A_KV_DISABLED = N3A_DISABLED or m31_disabled("DRAFT_KV_REWIND_FUSED")
-# Fused verify-logits copy (N3 P, switch TRTLLM_M31_DISABLE_VERIFY_LOGITS_COPY_FUSED): the verify-row target logits
-# without the identity gather_ids copy and with the vocab concat and the fp32 cast in one strided copy, bitwise to the
-# logits processor. Read at import.
-N3P_DISABLED = m31_disabled("VERIFY_LOGITS_COPY_FUSED")
-# Multicast verify-logits all-gather (N3 A1, switch TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC): the verify logits'
-# vocab all-gather, concat and fp32 cast in one launch over a multicast NVLink workspace (ops/comm/allgather_cast),
-# bitwise to the NCCL all-gather + strided copy below. The verify rows (B x (K + 1), up to 64 rows: draft length 3 at
-# batches 1..16, draft length 7 at batches 1..8). Read once, at import. Default on; the switch turns it off.
-A1_DISABLED = m31_disabled("VERIFY_LOGITS_ALLGATHER_MC")
+# Fused strict accept (N3 A2): the target's strict acceptance and next-step input tokens in one launch each
+# (ops/dspark/strict_accept), bitwise to the in-tree torch path.
+# Fused draft KV rewind (N3A-KV): DFlash's draft-forward KV bookkeeping (the rewind amount 1 - num_accepted and
+# kv_lens += 1) in one launch where the in-tree lines run, after the forced-acceptance override, bitwise (integer
+# arithmetic).
+# Fused verify-logits copy (N3 P): the verify-row target logits without the identity gather_ids copy and with the vocab
+# concat and the fp32 cast in one strided copy, bitwise to the logits processor.
+# Multicast verify-logits all-gather (N3 A1): the verify logits' vocab all-gather, concat and fp32 cast in one launch
+# over a multicast NVLink workspace (ops/comm/allgather_cast), bitwise to the NCCL all-gather + strided copy below. The
+# verify rows (B x (K + 1), up to 64 rows: draft length 3 at batches 1..16, draft length 7 at batches 1..8).
 A1_MAX_ROWS = 64  # capacity: fixed: allgather_cast.MAX_ROWS (K3 at batch 16, K7 at batch 8)
-# A1 at draft lengths other than 3 (switch TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC_ANY_DRAFT_LEN; draft length 3
-# keeps A1).
-A1_K7_DISABLED = m31_disabled("VERIFY_LOGITS_ALLGATHER_MC_ANY_DRAFT_LEN")
-# DRAFT_LOGITS_ALLGATHER_MC (opt-in, TRTLLM_M31_ENABLE_DRAFT_LOGITS_ALLGATHER_MC=1): the rejection sampler's gather of
-# the vocab-sharded fp32 draft logits (stock: the NCCL all-gather + a concat copy) as one launch on the
-# VERIFY_LOGITS_ALLGATHER_MC multicast workspace (allgather_cast.allgather_f32: copied as is, bit for bit). Taken for
-# the B * K draft rows up to the fp32 capacity while that workspace is set up; other shapes keep the stock
-# all-gather. Off by default: with it on, two runs of the same requests sampled different tokens on a few long
-# requests, which the stock all-gather does not. Read at import.
-MCAG = m31_enabled("DRAFT_LOGITS_ALLGATHER_MC")
 _n3a_logged = False
 
 
@@ -452,23 +427,14 @@ _WORKER_HOOKS = (
     "enable_draft_logits_gather_op",
     "enable_fused_kv_rewind",
 )
-# TP8_ANCESTRAL_DRAFT (opt-in, TRTLLM_M31_ENABLE_TP8_ANCESTRAL_DRAFT=1): the in-tree DSpark ancestral draft
-# (DSparkWorker._samples_block_ancestrally: a Markov-head drafter under advanced draft sampling) returns the head's
-# logits from _try_fused_draft_head_and_refine, so _refine_block_logits -- where this target's Markov chain and
-# DRAFT_PROB1 run -- is never called, and the block is drawn by the per-position loop (or an installed ancestral block
-# override). Off by default: the target drafts through the Markov chain / DRAFT_PROB1 route. Read at import.
-TP8_ANCESTRAL = m31_enabled("TP8_ANCESTRAL_DRAFT")
-_TP8_ANCESTRAL_LOGGED: list = []
 
 
 class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     """The in-tree ``DSparkWorker`` with the calls this target's shell makes on its worker. W1: the one-launch Markov
-    chain (``S4WorkerMixin``, switch ``TRTLLM_M31_DISABLE_DRAFT_S4``). N3 A2: the strict acceptance and the next-step
-    input tokens in one launch each (switch ``TRTLLM_M31_DISABLE_STRICT_ACCEPT_FUSED``). N3 P / A1: the verify logits
-    (switches ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_COPY_FUSED`` / ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC``).
-    TAILBK R1 / Z1: the one-request Philox rows from the per-token window and no padding-row zeroing in captured batch-1
-    graphs, bitwise (spec_metadata's tail_bookkeep; switch ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the
-    in-tree path."""
+    chain (``S4WorkerMixin``). N3 A2: the strict acceptance and the next-step input tokens in one launch each. N3 P /
+    A1: the verify logits. TAILBK R1 / Z1: the one-request Philox rows from the per-token window and no padding-row
+    zeroing in captured batch-1 graphs, bitwise (spec_metadata's tail_bookkeep). Everything else is the in-tree
+    path."""
 
     _ctxlen_on = (
         False  # TP8 CTXLEN_FUSE: the resume update in one launch (prebuild compiled its kernels)
@@ -480,17 +446,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     _f2_tail = None  # FOLD_F2: the M3SpecStepFold whose tail writes this forward's next_new_tokens, or None
 
     def _samples_block_ancestrally(self, draft_model, spec_metadata) -> bool:
-        """TP8_ANCESTRAL_DRAFT (off by default): the in-tree ancestral draft only when opted in; otherwise the Markov
-        chain / DRAFT_PROB1 route through _refine_block_logits."""
-        if not _TP8_ANCESTRAL_LOGGED:
-            _TP8_ANCESTRAL_LOGGED.append(True)
-            route = (
-                "on (the in-tree ancestral draft)"
-                if TP8_ANCESTRAL
-                else "off (the Markov chain / DRAFT_PROB1 route)"
-            )
-            logger.info(f"M3.1 DSpark TP8_ANCESTRAL_DRAFT: {route}")
-        return TP8_ANCESTRAL and super()._samples_block_ancestrally(draft_model, spec_metadata)
+        """Never the in-tree ancestral draft: the target drafts through the Markov chain / DRAFT_PROB1 route
+        (_refine_block_logits)."""
+        return False
 
     def prepare_1st_drafter_inputs(self, *args, **kwargs):
         """TP8 CTXLEN_FUSE: the in-tree first drafter inputs with the stored-context resume update in one launch
@@ -554,12 +512,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         """The in-tree DFlash capture: layer output (hidden + residual) into the static capture buffer. A decode
         capture layer's plain copy (no residual addend, not the final hidden state) runs on the capture stream
         (FRONT_CAPFORK, joined by the target forward after its decoder stack)."""
-        if (
-            FRONT_CAPFORK
-            and residual is None
-            and layer_id != _FINAL_HIDDEN_LAYER_ID
-            and hidden_states.is_cuda
-        ):
+        if residual is None and layer_id != _FINAL_HIDDEN_LAYER_ID and hidden_states.is_cuda:
             m31_capture_fork.fork_capture(spec_metadata, layer_id, hidden_states, "sm107_tp8")
             return
         spec_metadata.maybe_capture_hidden_states(layer_id, hidden_states, residual)
@@ -585,10 +538,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
                 f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the in-tree DSpark worker paths run"
             )
             return None
-        # Lean drafter glue: the drafter's strided-view glue (bitwise; kill switch TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE,
-        # read at import).
+        # Lean drafter glue: the drafter's strided-view glue (bitwise).
         k = getattr(getattr(self, "spec_config", None), "max_draft_len", 0) or 0
-        lean = not m31_disabled("DRAFTER_LEAN_GLUE") and s10_applies(k)
+        lean = s10_applies(k)
         self.enable_lean_glue(draft_model, lean)
         # DRAFT_WINDOW_CAPPED_DECODE (opt-in): window-capped max_seq_len for the drafter's sliding-window decode (not
         # bitwise: the TRTLLM-Gen tile / KV split changes, not the keys read).
@@ -610,7 +562,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         if hasattr(draft_model, "_dflash_fc_shard"):
             draft_model._dflash_fc_shard = (
                 FcShard.build(draft_model.fc, self.mapping)
-                if FC_SHARD and not s2 and getattr(draft_model, "fc", None) is not None
+                if not s2 and getattr(draft_model, "fc", None) is not None
                 else None
             )
         logger.info(f"M3.1 DSpark DRAFT_FC_TP_SPLIT: fc TP split {'on' if s2 else 'off'} on rank {rank} (all-reduce "
@@ -619,8 +571,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
                     f"{s5_max_batch} on rank {rank}")  # fmt: skip
         logger.info(f"M3.1 DSpark S10: lean drafter glue {'on' if lean else 'off'} on rank {rank}")
         # DRAFT_AR_NORM_FUSED: each drafter layer's all-reduce fused with the add + RMSNorm after it (not bitwise: the
-        # sum is not rounded before the add). Kill switch TRTLLM_M31_DISABLE_DRAFT_AR_NORM_FUSED, read at import.
-        s9b = self.enable_fused_ar_norm(draft_model, not m31_disabled("DRAFT_AR_NORM_FUSED"))
+        # sum is not rounded before the add).
+        s9b = self.enable_fused_ar_norm(draft_model, True)
         logger.info(
             f"M3.1 DSpark S9b: fused drafter all-reduce + norm {'on' if s9b else 'off'} on rank {rank}"
         )
@@ -634,58 +586,39 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             f"(<= {S9B_MC_MAX_ROWS} rows) {'on' if s9b_mc else 'off'} on rank {rank}"
         )
         # Fused context store: the drafter's context K / V epilogue + accept mask + paged store in one launch after the
-        # K / V GEMM (bitwise). Kill switches TRTLLM_M31_DISABLE_DRAFTER_FUSED_GLUE (all fused drafter glue) /
-        # TRTLLM_M31_DISABLE_DRAFTER_CTX_KV_STORE_FUSED, read at import.
+        # K / V GEMM (bitwise). Kill switch TRTLLM_M31_DISABLE_DRAFTER_CTX_KV_STORE_FUSED, read at import.
         s10c_a = self.enable_fused_ctx_store(
-            None
-            if m31_disabled("DRAFTER_FUSED_GLUE") or m31_disabled("DRAFTER_CTX_KV_STORE_FUSED")
-            else fused_ctx_store
+            None if m31_disabled("DRAFTER_CTX_KV_STORE_FUSED") else fused_ctx_store
         )
         # TAILBK_SPEC F: the store kernel also runs the k_norm weight multiply (bitwise torch's bf16 multiply; one
-        # launch fewer per step). Kill switch TRTLLM_M31_DISABLE_TAIL_BOOKKEEP_SPEC, read at import.
-        tailbk_f = fold_k_norm_weight(bool(s10c_a) and TAILBK_SPEC)
+        # launch fewer per step).
+        tailbk_f = fold_k_norm_weight(bool(s10c_a))
         logger.info(
             f"M3.1 DSpark DRAFTER_CTX_KV_STORE_FUSED: {'on' if s10c_a else 'off'}; TAILBK_SPEC F k_norm weight "
             f"in the store kernel {'on' if tailbk_f else 'off'} on rank {rank}"
         )
         # Fused drafter inputs: the drafter's step inputs (bonus, positions, noise block) in one launch (bitwise:
-        # integers and row copies). Kill switches TRTLLM_M31_DISABLE_DRAFTER_FUSED_GLUE (all fused drafter glue) /
-        # TRTLLM_M31_DISABLE_DRAFTER_INPUTS_FUSED, read at import.
-        s10c_c = self.enable_fused_drafter_inputs(
-            None
-            if m31_disabled("DRAFTER_FUSED_GLUE") or m31_disabled("DRAFTER_INPUTS_FUSED")
-            else s10c_c_drafter_inputs
-        )
+        # integers and row copies).
+        s10c_c = self.enable_fused_drafter_inputs(s10c_c_drafter_inputs)
         logger.info(
             f"M3.1 DSpark DRAFTER_INPUTS_FUSED: fused drafter step inputs {'on' if s10c_c else 'off'} on rank {rank}"
         )
         # Fused context advance: the drafter's context advance + read view in one launch (bitwise, integer), with
-        # ADV_PAR's parallel read-view copy. Kill switches TRTLLM_M31_DISABLE_DRAFTER_FUSED_GLUE (all fused drafter
-        # glue) / TRTLLM_M31_DISABLE_DRAFTER_CTX_ADVANCE_FUSED / TRTLLM_M31_DISABLE_ADV_PAR (the one-launch copy), read
-        # at import.
+        # ADV_PAR's parallel read-view copy. Kill switch TRTLLM_M31_DISABLE_DRAFTER_CTX_ADVANCE_FUSED, read at import.
         s10c_d = self.enable_fused_ctx_advance(
             None
-            if m31_disabled("DRAFTER_FUSED_GLUE") or m31_disabled("DRAFTER_CTX_ADVANCE_FUSED")
-            else functools.partial(advance_ctx_and_read_view, parallel=not m31_disabled("ADV_PAR"))
+            if m31_disabled("DRAFTER_CTX_ADVANCE_FUSED")
+            else functools.partial(advance_ctx_and_read_view, parallel=True)
         )
         logger.info(
             f"M3.1 DSpark DRAFTER_CTX_ADVANCE_FUSED: {'on' if s10c_d else 'off'} on rank {rank}"
         )
         # Fused block-table refresh: the drafter's block-table refresh (decode + placeholder count) in one launch
-        # (bitwise, integer). Kill switches TRTLLM_M31_DISABLE_DRAFTER_FUSED_GLUE (all fused drafter glue) /
-        # TRTLLM_M31_DISABLE_DRAFTER_BLOCK_TABLE_REFRESH_FUSED, read at import.
-        s10c_b = self.enable_fused_block_refresh(
-            None
-            if m31_disabled("DRAFTER_FUSED_GLUE")
-            or m31_disabled("DRAFTER_BLOCK_TABLE_REFRESH_FUSED")
-            else refresh_block_tables
-        )
+        # (bitwise, integer).
+        s10c_b = self.enable_fused_block_refresh(refresh_block_tables)
         # Grid refresh: that refresh on a (row, column-chunk) grid (bitwise; the serial kernel's time grows with the
-        # blocks per sequence, the grid's does not). Kill switch
-        # TRTLLM_M31_DISABLE_DRAFTER_BLOCK_TABLE_REFRESH_GRID, read at import.
-        s10c_b2 = enable_parallel_refresh(
-            s10c_b and not m31_disabled("DRAFTER_BLOCK_TABLE_REFRESH_GRID")
-        )
+        # blocks per sequence, the grid's does not).
+        s10c_b2 = enable_parallel_refresh(s10c_b)
         logger.info(
             f"M3.1 DSpark DRAFTER_BLOCK_TABLE_REFRESH_FUSED: {'on' if s10c_b else 'off'} on rank {rank}"
             f" (2-D grid {'on' if s10c_b2 else 'off'})"
@@ -706,70 +639,55 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             f"{'on' if self._f8_on else 'off'} on rank {rank}"
         )
         # Fused forward indices: the draft model's paged block-decode index prelude in one launch (bitwise, integer).
-        # Kill switches TRTLLM_M31_DISABLE_DRAFTER_FUSED_GLUE (all fused drafter glue) /
-        # TRTLLM_M31_DISABLE_DRAFTER_FORWARD_INDICES_FUSED, read at import.
-        s10c_e = self.enable_fused_forward_indices(
-            draft_model,
-            None
-            if m31_disabled("DRAFTER_FUSED_GLUE") or m31_disabled("DRAFTER_FORWARD_INDICES_FUSED")
-            else forward_indices,
-        )
+        s10c_e = self.enable_fused_forward_indices(draft_model, forward_indices)
         logger.info(
             f"M3.1 DSpark DRAFTER_FORWARD_INDICES_FUSED: {'on' if s10c_e else 'off'} on rank {rank}"
         )
-        # EX11: the drafter block's q / k RMSNorm + partial RoPE in one launch (bitwise to flashinfer's three). Kill
-        # switch TRTLLM_M31_DISABLE_EX11, read at import.
-        ex11 = self.enable_fused_qk_norm_rope(
-            draft_model, None if m31_disabled("EX11") else qk_norm_rope
-        )
+        # EX11: the drafter block's q / k RMSNorm + partial RoPE in one launch (bitwise to flashinfer's three).
+        ex11 = self.enable_fused_qk_norm_rope(draft_model, qk_norm_rope)
         logger.info(
             f"M3.1 DSpark EX11: fused drafter q/k norm + RoPE {'on' if ex11 else 'off'} on rank {rank}"
         )
         # DRAFT_APPEND_FUSE: on top of EX11, the same launch also writes the block's K / V into the layer's paged
-        # cache (bitwise flashinfer's append), and the per-layer append launch is skipped. Kill switch
-        # TRTLLM_M31_DISABLE_DRAFT_APPEND_FUSE, read at import.
+        # cache (bitwise flashinfer's append), and the per-layer append launch is skipped.
         append_fuse = self.enable_fused_qk_norm_rope_append(
-            draft_model, _qk_norm_rope_append_logged if ex11 and DRAFT_APPEND_FUSE else None
+            draft_model, _qk_norm_rope_append_logged if ex11 else None
         )
         logger.info(
             f"M3.1 DSpark DRAFT_APPEND_FUSE: drafter K / V append in the EX11 launch {'on' if append_fuse else 'off'} "
             f"on rank {rank}"
         )
-        attn_pdl = self.enable_attention_pdl(draft_model, not m31_disabled("DRAFT_ATTN_PDL"))
+        attn_pdl = self.enable_attention_pdl(draft_model, True)
         logger.info(
             f"M3.1 DSpark DRAFT_ATTN_PDL: drafter attention PDL {'on' if attn_pdl else 'off'} on rank {rank}"
         )
         # DRAFT_SWIGLU (exact): the drafter MLPs' SwiGLU on the family C++ op, not the Triton silu_and_mul.
         # Before DRAFT_GU_SWIGLU_EPI, whose wrapper then passes its epilogue rows through and hands every other row
-        # (rows it does not serve, DRAFTER_MXFP8 / the epilogue switched off) to this op.
+        # (rows it does not serve) to this op.
         swiglu = install_draft_swiglu(draft_model)
         logger.info(f"M3.1 DSpark DRAFT_SWIGLU: {native_swiglu.engagement(swiglu)} on rank {rank}")
         his = (0, 0)
-        if not m31_disabled("DRAFTER_HISLAYOUT") and k > 0 and draft_model is not None:
+        if k > 0 and draft_model is not None:
             his = route_his_layout(draft_model, [b * k for b in range(1, MAX_FAST_BATCH + 1)])
         logger.info(
             f"[M31_DRAFTER_HISLAYOUT] TP8 registered {his[0]} projections + {his[1]} fused MLPs on rank {rank}"
         )
         # Drafter MXFP8 projections: the drafter's qkv / o / gate_up / down GEMMs on this target's MXFP8 GEMV for the
         # decode passes' rows (B x K, B <= MAX_FAST_BATCH, up to the GEMV's own row bound), from the exact MXFP8 form of
-        # the shipped weights (drafter-only precision: draft tokens change, the target's distribution does not). Kill
-        # switch TRTLLM_M31_DISABLE_DRAFTER_MXFP8, read at import.
+        # the shipped weights (drafter-only precision: draft tokens change, the target's distribution does not).
         mx = (
             0
-            if m31_disabled("DRAFTER_MXFP8") or k <= 0
+            if k <= 0
             else route_mx_linears(draft_model, [b * k for b in range(1, MAX_FAST_BATCH + 1)])
         )
         logger.info(
             f"M3.1 DSpark DRAFTER_MXFP8: MXFP8 drafter GEMV on {mx} projections on rank {rank}"
         )
         # DRAFT_GU_SWIGLU_EPI (exact): the drafter MLP's SwiGLU in its gate_up GEMV's epilogue (one launch fewer per
-        # drafter MLP), on DRAFTER_MXFP8's rows. Kill switch TRTLLM_M31_DISABLE_DRAFT_GU_SWIGLU_EPI.
+        # drafter MLP), on DRAFTER_MXFP8's rows.
         gus = (
             0
-            if his[1]
-            or m31_disabled("DRAFTER_MXFP8")
-            or m31_disabled("DRAFT_GU_SWIGLU_EPI")
-            or k <= 0
+            if his[1] or k <= 0
             else route_gu_swiglu(draft_model, [b * k for b in range(1, MAX_FAST_BATCH + 1)])
         )
         logger.info(
@@ -781,29 +699,20 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         # Not with DRAFT_AR_NORM_CLUSTER: its multicast all-reduce + norm takes the stock projection output.
         down = route_down_splitk(
             draft_model,
-            enabled=not his[1]
-            and k == 7
-            and s9b
-            and not S9B_MC
-            and not m31_disabled("DRAFTER_DOWN_SPLITK"),
+            enabled=not his[1] and k == 7 and s9b and not S9B_MC,
         )
         logger.info(f"M3.1 DRAFTER_DOWN_SPLITK: armed {down}/5 projections on rank {rank}")
         oproj = route_oproj_splitk(
             draft_model,
-            enabled=not his[0]
-            and k == 7
-            and s9b
-            and not S9B_MC
-            and not m31_disabled("DRAFTER_OPROJ_SPLITK"),
+            enabled=not his[0] and k == 7 and s9b and not S9B_MC,
         )
         logger.info(f"M3.1 DRAFTER_OPROJ_SPLITK: armed {oproj}/5 projections on rank {rank}")
         self.prebuild_s4(lm_head, draft_model)
         # N3 A2 compiles (rank-local), then the N3 A1 workspace and compiles (collective), outside capture.
-        if not N3A_DISABLED and lm_head is not None:
+        if lm_head is not None:
             _strict_accept.precompile((self.max_draft_len,), lm_head.weight.device)
         self._a1 = self._prebuild_a1(lm_head) if lm_head is not None else None
-        self._mcag_cols = self._prebuild_mcag(lm_head) if self._a1 is not None and MCAG else 0
-        mcag = self.enable_draft_logits_gather_op(self._mcag_gather if self._mcag_cols else None)
+        mcag = self.enable_draft_logits_gather_op(None)
         logger.info(
             f"M3.1 DRAFT_LOGITS_ALLGATHER_MC: draft-logits all-gather on the multicast kernel "
             f"{'on' if mcag else 'off'} on rank {rank}"
@@ -824,7 +733,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         # right after both stock gathers are set up; None = off, the stock gathers serve every step).
         self._ffg = _ffg.attach(self, lm_head) if lm_head is not None else None
         n3a_kv = False
-        if not N3A_KV_DISABLED and lm_head is not None:
+        if lm_head is not None:
             _strict_accept.precompile_kv_rewind(lm_head.weight.device)
             self._n3a_kv_buf = torch.empty(
                 _strict_accept.max_requests(), dtype=torch.int32, device=lm_head.weight.device
@@ -835,7 +744,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             f"{getattr(getattr(self, 'mapping', None), 'tp_rank', None)}"
         )
         # TP8 CTXLEN_FUSE (bitwise, integer): the drafter's stored-context resume update in one CUDA C++ launch, its
-        # NVRTC compile here (rank-local, outside capture). Kill switch TRTLLM_M31_DISABLE_TP8_CTXLEN_FUSE.
+        # NVRTC compile here (rank-local, outside capture).
         self._ctxlen_on = dspark_ctxlen.prepare(torch.cuda.current_device(), self)
         logger.info(
             f"M3.1 DSpark TP8 CTXLEN_FUSE: one-launch drafter ctx_len resume {'on' if self._ctxlen_on else 'off'} "
@@ -892,15 +801,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             why
             for why, bad in (
                 (
-                    "TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC set",
-                    A1_DISABLED,
-                ),
-                (
-                    f"draft length {int(self.max_draft_len)} with "
-                    "TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC_ANY_DRAFT_LEN set",
-                    int(self.max_draft_len) != 3 and A1_K7_DISABLED,
-                ),
-                (
                     f"draft length {int(self.max_draft_len)}: more than {A1_MAX_ROWS} verify rows at batch 1",
                     int(self.max_draft_len) + 1 > A1_MAX_ROWS,
                 ),
@@ -947,23 +847,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             f"set-up {time.perf_counter() - start:.2f} s)"
         )
         return ws
-
-    def _prebuild_mcag(self, lm_head: nn.Module) -> int:
-        """Compile the fp32 draft-logits gather for B * K rows up to its capacity, on every rank (A1's workspace and
-        agreement); its shard columns, or 0 (every rank alike) when a compile fails anywhere."""
-        cols = int(getattr(lm_head, "out_features", 0))
-        k = int(self.max_draft_len)
-        if k <= 0 or cols % 4 != 0:
-            return 0
-        rows = tuple(b * k for b in range(1, _allgather_cast.MAX_ROWS_FP32 // k + 1))
-        if not _allgather_cast.precompile_f32(
-            lm_head.mapping, cols, rows, lm_head.weight.device, agree=self._a1_all_ok
-        ):
-            logger.warning(
-                "M3.1 DRAFT_LOGITS_ALLGATHER_MC: a compile failed on some rank; every rank keeps the NCCL all-gather"
-            )
-            return 0
-        return cols
 
     _f7_ws = None  # FOLD_F7: (fp32 columns per rank, the gather's workspace arguments) once set up
 
@@ -1016,28 +899,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         )
         return out.view(torch.bfloat16)
 
-    def _mcag_gather(self, logits: torch.Tensor):
-        """The draft logits gathered in one launch on the multicast workspace, or None (the stock all-gather) for a
-        shape that is not compiled; the decision depends on the shape only, the same on every rank."""
-        rows = logits.numel() // max(int(logits.shape[-1]), 1)
-        if (
-            logits.dtype != torch.float32
-            or int(logits.shape[-1]) != self._mcag_cols
-            or not _allgather_cast.is_compiled(
-                rows, self._mcag_cols, self._a1["world"], device=logits.device, fp32=True
-            )
-        ):
-            _a1_log_once(
-                ("mcag", rows, logits.dtype),
-                f"[M3 dispatch] DRAFT_LOGITS_ALLGATHER_MC not taken: {rows} rows {logits.dtype}; NCCL all-gather",
-            )
-            return None
-        _a1_log_once(
-            "mcag",
-            "[M3 dispatch] DRAFT_LOGITS_ALLGATHER_MC taken: one launch on the multicast workspace",
-        )
-        return _allgather_cast.gather_last_dim_f32(logits.contiguous(), **self._a1)
-
     def _n3a_eligible(
         self, logits, draft_tokens, num_contexts: int, batch_size: int, spec_metadata
     ) -> bool:
@@ -1045,7 +906,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         exactly batch_size x (D + 1) verify rows and whose drafts the op takes. Host state and shapes only, so it is
         fixed per captured graph and the same on every rank. Decided before the target tokens are sampled, so the
         sampler runs exactly once either way."""
-        if N3A_DISABLED or spec_metadata is None or spec_metadata.is_ragged_verify:
+        if spec_metadata is None or spec_metadata.is_ragged_verify:
             return False
         if num_contexts != 0 or batch_size <= 0 or draft_tokens.dim() != 2:
             return False
@@ -1096,11 +957,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         the decision is fixed per captured graph and the same on every rank."""
         from tensorrt_llm._torch.modules.linear import TensorParallelMode
 
-        if (
-            N3P_DISABLED
-            or spec_metadata is None
-            or getattr(spec_metadata, "is_ragged_verify", False)
-        ):
+        if spec_metadata is None or getattr(spec_metadata, "is_ragged_verify", False):
             return None
         if attn_metadata.num_contexts != 0 or spec_metadata.gather_ids is None:
             return None
@@ -1158,8 +1015,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         tail, self._f2_tail = self._f2_tail, None
         batch_idx = batch_indices_cuda[:batch_size]
         if (
-            not N3A_DISABLED
-            and next_draft_tokens.dim() == 2
+            next_draft_tokens.dim() == 2
             and next_draft_tokens.shape[0] == batch_size
             and _strict_accept.supports_next_new_tokens(
                 accepted_tokens, num_accepted_tokens, batch_idx, next_draft_tokens

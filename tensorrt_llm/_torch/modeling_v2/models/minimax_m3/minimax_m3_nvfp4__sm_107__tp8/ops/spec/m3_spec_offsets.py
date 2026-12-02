@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp8/ops/spec/m3_spec_offsets.py,
+# minimax_m3_nvfp4__sm_107__tp8/ops/spec/m3_spec_offsets.py; not moved to the family because it holds per-ModelCore
+# module state (_ENGAGED).
 """The overlap scheduler's speculative step correction as one launch (``RuntimeHooks.spec_offsets_op``)."""
 
 from __future__ import annotations

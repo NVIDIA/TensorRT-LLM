@@ -998,51 +998,66 @@ def _m3_text_config(**layout):
 
 
 _M3_TARGETS = "tensorrt_llm._torch.modeling_v2.models.minimax_m3"
+
+
+def _stub_cores(monkeypatch, cores) -> None:
+    """Stand in for the ``(directory, class)`` cores' modeling modules: each class's ``check_deployment`` is the
+    core's (``deployment.check`` under its directory name), without importing the modeling code on this host."""
+    import sys
+    import types
+
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment
+
+    for directory, name in cores:
+        stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
+
+        def check(model_config, llm_args, capability, _core=directory):
+            deployment.check(_core, model_config, llm_args, capability)
+
+        cls = type(name, (), {"__module__": stub.__name__, "check_deployment": staticmethod(check)})
+        setattr(stub, name, cls)
+        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+
+
 _M3_TP2 = dict(world_size=2, tp_size=2, moe_tp_size=2, moe_ep_size=1)
 _M3_TP4 = dict(world_size=4, tp_size=4, moe_tp_size=4, moe_ep_size=1)
 _M3_TP8 = dict(world_size=8, tp_size=8, moe_tp_size=8, moe_ep_size=1)
 
 
-@pytest.mark.parametrize(
-    "capability, mapping_kwargs, target",
-    [
-        ((10, 3), _M3_TP4, "minimax_m3_nvfp4__sm_103__tp4.ModelingV2MiniMaxM3Nvfp4Sm103Tp4"),
-        ((10, 3), _M3_TP8, "minimax_m3_nvfp4__sm_103__tp8.ModelingV2MiniMaxM3Nvfp4Sm103Tp8"),
-        ((10, 7), _M3_TP2, "minimax_m3_nvfp4__sm_107__tp2.ModelingV2MiniMaxM3Nvfp4Sm107Tp2"),
-        ((10, 7), _M3_TP4, "minimax_m3_nvfp4__sm_107__tp4.ModelingV2MiniMaxM3Nvfp4Sm107Tp4"),
-        ((10, 7), _M3_TP8, "minimax_m3_nvfp4__sm_107__tp8.ModelingV2MiniMaxM3Nvfp4Sm107Tp8"),
-        # no GB300 tp2 target
-        ((10, 3), _M3_TP2, None),
-    ],
-)
+_M3_ROUTE_CASES = [
+    ((10, 3), _M3_TP4, "minimax_m3_nvfp4__sm_103__tp4.ModelingV2MiniMaxM3Nvfp4Sm103Tp4"),
+    ((10, 3), _M3_TP8, "minimax_m3_nvfp4__sm_103__tp8.ModelingV2MiniMaxM3Nvfp4Sm103Tp8"),
+    ((10, 7), _M3_TP2, "minimax_m3_nvfp4__sm_107__tp2.ModelingV2MiniMaxM3Nvfp4Sm107Tp2"),
+    ((10, 7), _M3_TP4, "minimax_m3_nvfp4__sm_107__tp4.ModelingV2MiniMaxM3Nvfp4Sm107Tp4"),
+    ((10, 7), _M3_TP8, "minimax_m3_nvfp4__sm_107__tp8.ModelingV2MiniMaxM3Nvfp4Sm107Tp8"),
+    # no GB300 tp2 target
+    ((10, 3), _M3_TP2, None),
+]
+
+
+@pytest.mark.parametrize("capability, mapping_kwargs, target", _M3_ROUTE_CASES)
 def test_minimax_m3_route_picks_the_target_by_architecture_and_width(
     monkeypatch, capability, mapping_kwargs, target
 ):
     """Each (SM, tensor-parallel width) has its own target directory. The target modules are stubbed: this checks the
     decision, not that the modeling code imports on this host."""
-    import sys
     import types
 
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
     from tensorrt_llm.quantization.mode import QuantAlgo
 
-    for directory, name in (
-        ("minimax_m3_nvfp4__sm_103__tp4", "ModelingV2MiniMaxM3Nvfp4Sm103Tp4"),
-        ("minimax_m3_nvfp4__sm_103__tp8", "ModelingV2MiniMaxM3Nvfp4Sm103Tp8"),
-        ("minimax_m3_nvfp4__sm_107__tp2", "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"),
-        ("minimax_m3_nvfp4__sm_107__tp4", "ModelingV2MiniMaxM3Nvfp4Sm107Tp4"),
-        ("minimax_m3_nvfp4__sm_107__tp8", "ModelingV2MiniMaxM3Nvfp4Sm107Tp8"),
-    ):
-        stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
-        setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
-        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    _stub_cores(
+        monkeypatch,
+        [tuple(t.split(".")) for _cap, _mapping, t in _M3_ROUTE_CASES if t is not None],
+    )
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MIXED_PRECISION)
 
     model_config = types.SimpleNamespace(
         pretrained_config=types.SimpleNamespace(text_config=_m3_text_config()),
         mapping=Mapping(**mapping_kwargs),
         spec_config=None,
+        sparse_attention_config=_m3_sparse(),
     )
     llm_args = _m3_llm_args("auto", "nvfp4")
     if target is None:
@@ -1060,10 +1075,12 @@ def test_minimax_m3_route_picks_the_target_by_architecture_and_width(
 def test_minimax_m3_route_takes_the_released_checkpoint(monkeypatch, spec, tp):
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment, routing
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
     monkeypatch.setattr(routing, "_eagle3_one_model_or_none", lambda spec: True)
+    # The drafter checkpoint is test_check_deployment.py's.
+    monkeypatch.setattr(deployment, "_eagle3", lambda model_config: [])
     spec_config = (
         None
         if spec is None
@@ -1074,6 +1091,7 @@ def test_minimax_m3_route_takes_the_released_checkpoint(monkeypatch, spec, tp):
             pretrained_config=SimpleNamespace(text_config=_m3_text_config()),
             mapping=Mapping(world_size=tp, tp_size=tp, moe_tp_size=tp, moe_ep_size=1),
             spec_config=spec_config,
+            sparse_attention_config=_m3_sparse(),
         ),
         _m3_llm_args("auto", "nvfp4"),
         routing._SM,
@@ -1330,10 +1348,12 @@ def test_minimax_m3_honors_a_draft_moe_tactic_only(monkeypatch, tp):
     its own, which no tactic names."""
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment, routing
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
     monkeypatch.setattr(routing, "_eagle3_one_model_or_none", lambda spec: True)
+    # The drafter checkpoint is test_check_deployment.py's.
+    monkeypatch.setattr(deployment, "_eagle3", lambda model_config: [])
     eagle3 = SimpleNamespace(
         spec_dec_mode=SimpleNamespace(name="EAGLE3_ONE_MODEL"), moe_tactic="cutlass"
     )
@@ -1853,7 +1873,9 @@ def test_glm52_tp16_declines_a_tactic_its_kernels_do_not_read(
 # MiniMax-M3.1-Flash: the MiniMax-M3 architecture class and shape with a 1e7 RoPE base, sparse attention on every
 # layer, and MXFP8 dense projections with packed NVFP4 routed experts.
 _M31_LAYOUT = dict(
-    rope_theta=10_000_000, sparse_attention_config=dict(sparse_attention_freq=[1] * 60)
+    rope_theta=10_000_000,
+    sparse_attention_config=dict(sparse_attention_freq=[1] * 60),
+    qk_norm_type="per_head",
 )
 _M31_QUANTIZATION = dict(moe_quant_algo="NVFP4", moe_quant_format="nvfp4-pack-quantized")
 # The M3.1 target directories and classes ``route`` returns, by topology.
@@ -1897,18 +1919,12 @@ _M31_DRAFTER = dict(
 def _m31_route(monkeypatch):
     """``route`` with the M3.1 target modules stubbed and the checkpoint's quantization read as M3.1's.
 
-    The stubs check the decision, not that the modeling code imports on this host; the disaggregated serving role is
-    unset unless a test sets it.
+    The stubs check the decision and each core's ``check_deployment``, not that the modeling code imports on this
+    host; the disaggregated serving role is unset unless a test sets it.
     """
-    import sys
-    import types
-
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
 
-    for directory, name in _M31_TARGETS.values():
-        stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
-        setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
-        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    _stub_cores(monkeypatch, _M31_TARGETS.values())
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MXFP8)
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     monkeypatch.delenv("TRTLLM_M3_KV_POOL_ZERO_INIT", raising=False)
@@ -1927,6 +1943,8 @@ def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoi
         mapping=Mapping(**(topology if isinstance(topology, dict) else _M31_LAYOUTS[topology])),
         spec_config=spec_config,
         quant_config=QuantConfig(kv_cache_quant_algo=kv_checkpoint),
+        sparse_attention_config=_m3_sparse(),
+        moe_backend="MEGAMOE_CUTEDSL",
     )
 
 

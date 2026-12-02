@@ -7,8 +7,8 @@
 form).
 
 A call the op does not take (a width other than 6144, rows that are not contiguous 16-byte-aligned BF16, more than
-65535 rows, a device other than sm_107, torch.compile, the op not built) or ``TRTLLM_M31_DISABLE_NATIVE_ADD_RMSNORM=1``
-(read at import) runs the CuTe DSL kernel (FlashInfer for the plain form), as before.
+65535 rows, a device other than sm_107, torch.compile, the op not built) runs the CuTe DSL kernel (FlashInfer for the
+plain form), as before.
 
 ``install_plain`` routes chosen ``RMSNorm`` instances' fused add + RMSNorm (``RMSNorm.forward``'s FlashInfer branch)
 to the plain form, per instance; a target picks the instances (the DEP target: its model's norms that run that branch,
@@ -31,12 +31,10 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
     FlashinferFusedAddRmsnorm,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import is_torch_compiling
 
-NATIVE_ADD_RMSNORM = not m31_disabled("NATIVE_ADD_RMSNORM")
 HIDDEN = 6144
 #: NORM_L2PF band: the norm -> GEMM chain gains at 88 / 128 rows and not at <= 64.
 L2PF_MIN_ROWS = 65
@@ -49,12 +47,9 @@ _PREFETCH: list = []
 
 
 def add_rmsnorm_op():
-    """``mv2_minimax_m3::minimax_m31_add_rmsnorm`` when it is on and this build carries it, else None (looked up
-    once)."""
+    """``mv2_minimax_m3::minimax_m31_add_rmsnorm`` when this build carries it, else None (looked up once)."""
     if not _OPS:
-        _OPS.append(
-            getattr(family_ops(), "minimax_m31_add_rmsnorm", None) if NATIVE_ADD_RMSNORM else None
-        )
+        _OPS.append(getattr(family_ops(), "minimax_m31_add_rmsnorm", None))
     return _OPS[0]
 
 
@@ -202,7 +197,7 @@ def install_plain(
 ) -> int:
     """Wrap the forward of every ``RMSNorm`` of width 6144 in ``modules`` whose forward is not already replaced and for
     which ``decline_reason`` (the target's "is this FlashInfer's fused add + RMSNorm" check) returns None; returns how
-    many (0 with TRTLLM_M31_DISABLE_NATIVE_ADD_RMSNORM=1 or without the op)."""
+    many (0 without the op)."""
     if add_rmsnorm_op() is None:
         return 0
     count = 0
@@ -222,9 +217,8 @@ def install_plain(
 
 class M31FusedAddRmsnorm(FlashinferFusedAddRmsnorm):
     """The catalog's fused add + RMSNorm for the M3.1 targets: BF16 rows of width 6144 on sm_107 run the family op
-    (:func:`fused_add_rmsnorm`, bit for bit FlashInfer's kernel); every other call, and
-    TRTLLM_M31_DISABLE_NATIVE_ADD_RMSNORM=1, runs the catalog op. Same contract, cells and reference as the catalog
-    entry."""
+    (:func:`fused_add_rmsnorm`, bit for bit FlashInfer's kernel); every other call runs the catalog op. Same contract,
+    cells and reference as the catalog entry."""
 
     def __call__(
         self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float

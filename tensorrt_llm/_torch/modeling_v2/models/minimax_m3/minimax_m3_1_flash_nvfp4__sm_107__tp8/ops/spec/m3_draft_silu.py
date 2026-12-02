@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp8/ops/spec/m3_draft_silu.py,
+# minimax_m3_nvfp4__sm_107__tp8/ops/spec/m3_draft_silu.py; not moved to the family because the family path
+# ops/spec/m3_draft_silu.py holds the TP4 variant; these call the TP8 kernel.
 """The Eagle3 drafter MLP's plain SwiGLU as one C++ launch (modeling's ``DRAFT_SILU_CPP``)."""
 
 from __future__ import annotations

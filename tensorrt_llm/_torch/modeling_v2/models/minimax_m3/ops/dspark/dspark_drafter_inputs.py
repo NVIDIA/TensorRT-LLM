@@ -36,15 +36,11 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-from .dspark_ctx_advance import _GLUE_CPP_OFF, _glue_log
-
 _OP = "minimax_m31_dspark_drafter_inputs"
 _OP_REFRESH = "minimax_m31_dspark_drafter_inputs_refresh"
 
 
 def _op(name: str):
-    if _GLUE_CPP_OFF:
-        return _glue_log(name, "killed (TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1)")
     return getattr(family_ops(), name, None)
 
 

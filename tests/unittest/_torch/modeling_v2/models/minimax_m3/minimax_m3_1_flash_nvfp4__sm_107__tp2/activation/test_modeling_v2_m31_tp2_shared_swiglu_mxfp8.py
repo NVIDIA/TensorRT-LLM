@@ -4,9 +4,8 @@
 the down projection's MXFP8 activation, bitwise to silu_and_mul + mxfp8_quantize, at the TP2 shared width 1536 (the
 cells of 17 and 32 rows: the rows the shared down's GEMV does not serve);
 scale-code-0 blocks are the exception (data quantized with the exact reciprocal 2^127). The dispatch takes it on
-SHARED_DOWN (6144, 1536) at 17..32 rows; TRTLLM_M31_DISABLE_SHARED_SWIGLU_MXFP8=1 empties SWQ_ROWS."""
+SHARED_DOWN (6144, 1536) at 17..32 rows."""
 
-import importlib
 import zlib
 
 import pytest
@@ -16,7 +15,6 @@ from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (
-        m31_switches,
         modeling,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.activation.m3_shared_swiglu_mxfp8 import (
@@ -35,21 +33,11 @@ _gpu = pytest.mark.skipif(
 )
 
 
-def test_swq_rows_default_and_kill(monkeypatch) -> None:
-    """CPU: the shared down at the TP2 width, 17..32 rows, none of them a GEMV row; the kill switch empties it."""
-    assert modeling.SWQ is True
+def test_swq_rows() -> None:
+    """CPU: the shared down at the TP2 width, 17..32 rows, none of them a GEMV row."""
     assert modeling.SWQ_SHARED_DOWN == (6144, 1536) == modeling.SHARED_DOWN
     assert modeling.SWQ_ROWS == {(6144, 1536): frozenset(range(17, 33))}
     assert not modeling.SWQ_ROWS[(6144, 1536)] & modeling.MX_GEMV_ROWS[modeling.SHARED_DOWN]
-    monkeypatch.setenv("TRTLLM_M31_DISABLE_SHARED_SWIGLU_MXFP8", "1")
-    try:
-        importlib.reload(m31_switches)
-        killed = importlib.reload(modeling)
-        assert killed.SWQ is False and killed.SWQ_ROWS == {}
-    finally:
-        monkeypatch.delenv("TRTLLM_M31_DISABLE_SHARED_SWIGLU_MXFP8", raising=False)
-        importlib.reload(m31_switches)
-        importlib.reload(modeling)
 
 
 def test_the_cells_cover_the_tp2_rows() -> None:

@@ -23,7 +23,7 @@ reason, and the stock loop runs (SFP_MC_FI / DEP_MARKOV_GLUE stay its fast path)
 do not take (``markov_sampling.outside_contract``). A target installs it with ``install(tag, switch, enabled)``,
 ``enabled`` read from its own ``TRTLLM_M31_DISABLE_<switch>`` (this family module reads no target's switches); its
 taken / not-taken / engagement lines carry the target's tag and switch name.
-``TRTLLM_M31_DISABLE_NATIVE_MARKOV_SAMPLING=1`` (or a build without the ops) leaves no block sampler, so no target
+A build without the ops leaves no block sampler, so no target
 installs it. Under tensor parallelism the drafter's vocab-sharded logits are gathered first
 (``maybe_gather_sharded_draft_logits``, as the stock loop does), and every rank draws the same block from the same
 Philox stream.
@@ -47,12 +47,10 @@ _NOT_TAKEN: set = set()
 
 
 def block_sampler():
-    """``markov_sampling.sample_markov_block`` when its ops are built and on, else None."""
+    """``markov_sampling.sample_markov_block`` when its ops are built, else None."""
     if "fn" not in _STATE:
         if markov_sampling.ops() is None:
-            _STATE["why"] = (
-                "markov_sampling unavailable: TRTLLM_M31_DISABLE_NATIVE_MARKOV_SAMPLING=1 or the ops are not built"
-            )
+            _STATE["why"] = "markov_sampling unavailable: the ops are not built"
             _STATE["fn"] = None
         else:
             _STATE["fn"] = markov_sampling.sample_markov_block

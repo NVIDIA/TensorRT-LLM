@@ -42,7 +42,6 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
 from ....kernels.m3_moe import M3_MOE16_KERNEL_PATH
-from ...m31_switches import m31_disabled
 from . import op as _op
 from .op import (
     HIDDEN,
@@ -177,10 +176,8 @@ class M3Moe16State:
             # the finalize's out store behind the OUT_SKIP test
             "out_store_guard": 1,
         }
-        # MOE-FINALIZE-DEADSTORE (OUT_SKIP), as op.py: a pushing call skips the dead bf16 out store. Kill switch
-        # TRTLLM_M31_DISABLE_MOE_OUT_SKIP=1.
-        if not m31_disabled("MOE_OUT_SKIP"):
-            self.config["out_skip"] = 1
+        # MOE-FINALIZE-DEADSTORE (OUT_SKIP), as op.py: a pushing call skips the dead bf16 out store.
+        self.config["out_skip"] = 1
         prod_trigger_config(self.config, "TP4 MoE16 engine", num_tokens)
         try:
             self.mod = mod = _kernel_module(self.config, _ENGINE16_PATH)

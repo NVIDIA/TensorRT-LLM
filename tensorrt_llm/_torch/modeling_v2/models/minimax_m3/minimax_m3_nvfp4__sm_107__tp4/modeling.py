@@ -47,7 +47,7 @@ exchange) are passed explicitly from the layer to the producer and back.
 
 **What this target asserts rather than adapts**: SM 10.3, the topology and checkpoint (``routing.py``); the
 MiniMax-M3 MSA sparse attention runtime with the fused five-way QKV/index projection, an FP8 indexer and an FP8 or
-NVFP4 KV cache (``_validate_runtime``); text-only input (the vision
+NVFP4 KV cache (``check_deployment``); text-only input (the vision
 tower is not built and a step carrying image input raises).
 
 With piecewise CUDA graphs, only eligible prefill/mixed batches use torch.compile; decode and above-ceiling
@@ -118,6 +118,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment as _deployment
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import modeling_support as _modeling_support
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import reporting as _reporting
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import _is_vl_config as _is_vl_config
@@ -129,9 +130,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
     _text_model_config as _text_model_config,
-)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
-    _validate_runtime as _validate_runtime,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.activation.m3_silu_and_mul import (
@@ -230,6 +228,10 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels.gemm import m3_target_head_sm107 as m3_target_head_kernel
+from ..ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
+from ..ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
+from ..ops.spec.m3_step_prologue import m3_step_prologue
 from . import weights as _weights
 from .ops import m3_attn_lc, m3_fold_tail, m3_mc_allreduce, m3_prequant, m3_report, m3_spec_tail
 from .ops import m3_draft_lowm as _draft_lowm_kernel
@@ -241,9 +243,7 @@ from .ops import m3_index_score_t2sc as _index_score_t2sc_kernel
 from .ops import m3_sampled_accept as m3_sampled_accept_kernel
 from .ops import m3_select_long_dsl as _select_long_dsl_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
-from .ops import m3_target_head as m3_target_head_kernel
 from .ops import m3_tokmap_guard as _tokmap_guard
-from .ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
 from .ops.attention.m3_draft_attention import m3_draft_attention
 from .ops.attention.m3_fullctx_decode import m3_fullctx_decode
 from .ops.attention.m3_index_score import SPLIT_K as INDEX_SCORE_SPLIT_K
@@ -270,7 +270,6 @@ from .ops.gemm.m3_mx_gemv import (
 )
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
 from .ops.gemm.m3_mxfp8_pinned_gemm import m3_mxfp8_pinned_gemm
-from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from .ops.long_select import long_select_blocks
 from .ops.moe.m3_moe16_engine import M3Moe16State, m3_moe16_engine
 from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine
@@ -282,7 +281,6 @@ from .ops.spec.m3_draft_step import m3_draft_step
 from .ops.spec.m3_force_vec_req import m3_force_vec_req
 from .ops.spec.m3_shard_accept import m3_shard_accept
 from .ops.spec.m3_spec_offsets import m3_spec_offsets
-from .ops.spec.m3_step_prologue import m3_step_prologue
 from .ops.triton_sparse_decode import MERGE_MXFP8, MERGE_MXFP8_MIN_TOKENS
 
 _SM = (10, 7)  # capacity: fixed: the device capability, not a size
@@ -1987,7 +1985,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
     """The MiniMax-M3 text model of this target: its weights, its runtime resources, and the per-step dispatch."""
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        _validate_runtime(model_config)
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -2192,6 +2189,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         w = self.w
         isc1, isc3, isc2 = w[f"l{i}_e_isc1"].data, w[f"l{i}_e_isc3"].data, w[f"l{i}_e_isc2"].data
         if not torch.allclose(isc1, isc3):
+            # MV2-EXCEPTION(routing): the input scales are checkpoint tensors, read only once the weights load.
             raise ValueError(f"layer {i}: the routed experts' w1 and w3 input scales differ")
         fc31_input_scale = isc1.max().reciprocal()
         fc2_input_scale = isc2.max().reciprocal()
@@ -4207,25 +4205,7 @@ class M3Eagle3Draft(nn.Module):
         self.return_hidden_post_norm = bool(
             eagle.get("return_hidden_post_norm", False) or getattr(cfg, "norm_output", False)
         )
-        if (
-            int(cfg.num_hidden_layers) != 1
-            or eagle.get("eh_proj_before_attn", False)
-            or eagle.get("norm_before_fc", False)
-            or not getattr(cfg, "fc_norm", False)
-            or getattr(cfg, "kv_lora_rank", None)
-            or self.capture_layers <= 1
-            or self.hidden_size_in != self.hidden
-            or cfg.draft_vocab_size != cfg.vocab_size
-            or getattr(cfg, "attention_bias", False)
-            or getattr(cfg, "mlp_bias", False)
-            or getattr(cfg, "bias", False)
-            or getattr(cfg, "tie_word_embeddings", False)
-        ):
-            raise ValueError(
-                "this MiniMax-M3 target drafts with a one-layer Llama-style Eagle3 drafter with per-layer "
-                "fc_norms over "
-                "several captured layers, the target's hidden size and vocabulary and no biases"
-            )
+        # The core's check_deployment declines any other drafter before the weights load.
         tp = mapping.tp_size
         self.heads = cfg.num_attention_heads // tp
         self.kv_heads = (cfg.num_key_value_heads + tp - 1) // tp
@@ -4266,10 +4246,6 @@ class M3Eagle3Draft(nn.Module):
             attention_chunk_size=None,
             sparse_params=None,
         )
-        if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
-            raise ValueError(
-                f"the drafter's attention backend {type(self.attn).__name__} must fuse RoPE and QKV"
-            )
         self.attn.update_quant_config(quant_config)
         # The drafter embeds with the target's table, read off the core on every call (the engine materializes the
         # core's weights after construction).
@@ -5596,11 +5572,17 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
-    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
+    @staticmethod
+    def check_deployment(model_config, llm_args, compute_capability) -> None:
+        """Raise ``NoTarget`` naming what of this deployment the core does not run (``deployment.CORE_CHECKS``):
+        ``routing.route`` calls it with the engine"s ``TorchLlmArgs`` and the device"s compute capability before any
+        weight loads, so ``modeling_v2="auto"`` falls back to the built-in model and ``"require"`` fails with the
+        reason."""
+        _deployment.check(
+            "minimax_m3_nvfp4__sm_107__tp4", model_config, llm_args, compute_capability
         )
+
+    def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         # The fused all-reduces run the family library's fixed copies: an installation without the library
         # refuses here (NoTarget), and modeling_v2='auto' keeps the built-in model.
         family_ops()

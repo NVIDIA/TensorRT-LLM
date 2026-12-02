@@ -46,30 +46,11 @@ HYB_ENGINE = {
     "EXT_ROUTE": 1,
     "FUSED_ROUTER": 1,
 }
-# B2LAG off (seams.B2LAG_OFF, TRTLLM_M31_DISABLE_TP4WC_B2LAG=1): the reference shipped (no-B2LAG) engine
-# module: every HYB_ENGINE field but
-# LAG 6 -> 2 and FC1D 8 -> 4.
-HYB_ENGINE_B2LAG_LAG = 6
-HYB_ENGINE_B2LAG_OFF = {
-    "AR_G3": 0,
-    "AR_V3": 0,
-    "AR_CL": 8,
-    "AR_ND": 4,
-    "AR_PRE": 1,
-    "DL": 1,
-    "SHARED": 1,
-    "NSH": 24,
-    "LAG": 2,
-    "FC1D": 4,
-    "XSTAGE": 0,
-    "EXT_ROUTE": 1,
-    "FUSED_ROUTER": 1,
-}
 
 
 def engine_matches(cfg: Dict[str, int]) -> bool:
-    """Whether the built engine module is exactly the HYB engine under this process's B2LAG setting."""
-    return cfg == (HYB_ENGINE_B2LAG_OFF if seams.B2LAG_OFF else HYB_ENGINE)
+    """Whether the built engine module is exactly the HYB engine."""
+    return cfg == HYB_ENGINE
 
 
 HYB_ENGINE_OVERLAY = {
@@ -369,7 +350,6 @@ def _build_prepared(env, i: int, blk, keep: list, locmap) -> HoistBlock:
     if not engine_matches(cfg):
         raise RuntimeError(
             f"m31 tp4 hoist L{i}: engine {cfg} is not the measured HYB engine {HYB_ENGINE}"
-            f" (B2LAG off: {seams.B2LAG_OFF})"
         )
     return HoistBlock(
         layer=i,
@@ -398,7 +378,7 @@ def log_engaged(rank: int, block: HoistBlock, hang_cap_ns: int) -> Optional[str]
         f"[M31_TP4WC_HOIST] engaged: target sm_107 tp4 rank {rank} rows {ROWS} layer {block.layer}.. "
         f"o_proj lr4 ra 16 + post prr4-q + engine ext_route {c['EXT_ROUTE']} lag {c['LAG']} fc1d {c['FC1D']} "
         f"nsh {c['NSH']} dl {c['DL']} placed {int(block.placed)} | hang cap {hang_cap_ns} ns"
-        f" | b2lag {'off' if seams.B2LAG_OFF else 'on'}"
+        " | b2lag on"
     )
     _ENGAGED[key] = line
     print(line, file=sys.stderr, flush=True)

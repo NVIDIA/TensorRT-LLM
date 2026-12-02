@@ -21,9 +21,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
 try:
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm import m3_prequant
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501
         m3_attn_lc,
-        m3_prequant,
         m3_report,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501
@@ -66,10 +66,11 @@ _RMS_ULP = 0.5
 # verify rows (decode_query_len 8) of c1..c4 and a 165521-token request.
 @pytest.fixture(autouse=True)
 def _lc2_band_only(monkeypatch):
-    """These tests cover the Triton route of at most 32 rows: LC2_ALLROWS (LC2 from one row) and LC2_IDENTITY (LC2 on
-    identity steps) are turned off here; their defaults are tested with the LC2 kernel."""
-    monkeypatch.setattr(target_kernel, "LC2_ALLROWS", False)
-    monkeypatch.setattr(target_kernel, "LC2_IDENTITY", False)
+    """These tests cover the Triton route (the fallback of the steps LC2 does not take) at most 32 rows: LC2's lower
+    bound is raised to LC_MIN_ROWS here; LC2 itself is tested with the LC2 kernel."""
+    monkeypatch.setattr(
+        target_kernel, "lc_min_rows", lambda decode_query_len: target_kernel.LC_MIN_ROWS
+    )
     monkeypatch.setattr(target_kernel, "LC_KEYS", target_kernel.LC_KEYS - {"plain"})
 
 
@@ -113,8 +114,6 @@ def test_triton_route_at_tp2_shapes(step, monkeypatch) -> None:
     """Every step runs the Triton route (never the LC op), reports the Triton route's engagement path, stays finite on
     padding rows and lies in the band of the float64 reference."""
     seq_lens, qlen, identity = step
-    # The Triton route itself: K3 steps from 9 rows can opt into LC2 (TP2_LC2_SMALL, its own tests), so pin it off.
-    monkeypatch.setattr(target_kernel, "TP2_LC2_SMALL", False)
     assert len(seq_lens) * qlen < target_kernel.lc_min_rows(qlen), (
         "this test drives the Triton band (<= 32 rows)"
     )
@@ -187,9 +186,8 @@ def test_identity_route_reads_its_own_lengths_not_the_table(requests, fault) -> 
 def test_invalid_slot_fails_closed(fault, head, monkeypatch) -> None:
     """A corrupt selection slot on either KV head (a -1 inside a token's block window, or an id past the block-table
     row) is read as an absent block instead of a wild KV read: the rows equal the reference over the remaining
-    blocks. The Triton route's contract (12 rows can opt into LC2 under TP2_LC2_SMALL, which does not mask an id
-    past the row, as at its 33..128 rows; the selector never writes one), so TP2_LC2_SMALL is pinned off here."""
-    monkeypatch.setattr(target_kernel, "TP2_LC2_SMALL", False)
+    blocks. The Triton route's contract (LC2 does not mask an id past the row; the selector never writes one), so
+    the steps stay on the Triton route here (``_lc2_band_only``)."""
     case = _build_step((1500, 2048, 700), 4, identity=False, seed=303 + head)
     tok, slot = 5, 2
     case.topk[head, tok, slot] = -1 if fault == "neg_in_window" else case.block_table.shape[1] + 7

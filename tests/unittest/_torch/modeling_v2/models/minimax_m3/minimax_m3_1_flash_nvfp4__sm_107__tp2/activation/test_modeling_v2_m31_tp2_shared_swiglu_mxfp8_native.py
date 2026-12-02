@@ -4,8 +4,8 @@
 
 With finite_code0 (the TP2 call) the op is bit for bit the Triton m3_shared_swiglu_mxfp8 on every q and scale byte,
 padding included, scale-code-0 blocks too; without it, bit for bit the stock silu_and_mul + mxfp8_quantize pair on every
-byte. The dispatch takes every SWQ row (17..32) by default; TRTLLM_M31_DISABLE_SHARED_SWIGLU_MXFP8_NATIVE=1 (or the
-native glue switch TRTLLM_M31_DISABLE_GEN_NATIVE_GLUE=1) uses Triton."""
+byte. The dispatch takes every SWQ row (17..32) by default; the
+native glue switch TRTLLM_M31_DISABLE_GEN_NATIVE_GLUE=1 uses Triton."""
 
 import pytest
 import torch

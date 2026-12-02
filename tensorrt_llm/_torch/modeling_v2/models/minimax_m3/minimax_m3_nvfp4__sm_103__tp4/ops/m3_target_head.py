@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code in minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/m3_target_head.py,
+# minimax_m3_nvfp4__sm_103__tp4/ops/m3_target_head.py; not moved to the family because it imports this ModelCore's
+# ops/gemm/m3_target_head, which differs between these ModelCores, and holds module state (_NUM_SMS).
 """The target lm_head shard of a verify step of at most 8 rows, streamed from a lossless 12-bit coding of its BF16
 weight (75% of the bytes; ``ops.gemm.m3_target_head`` has the format).
 

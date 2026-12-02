@@ -8,9 +8,7 @@ of hanging when no bump comes."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops import (  # noqa: E501
-    m3_fc_wait,
-)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.spec import m3_fc_wait
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 

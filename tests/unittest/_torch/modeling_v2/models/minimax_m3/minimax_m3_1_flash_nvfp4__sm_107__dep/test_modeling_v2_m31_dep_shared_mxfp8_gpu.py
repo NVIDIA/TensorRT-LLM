@@ -166,13 +166,10 @@ def _site(monkeypatch):
     if not megamoe_topk_reduce_add_rmsnorm_matches_flashinfer(device, HIDDEN):
         pytest.skip("FlashInfer does not run FusedAddRMSNormKernel with one CTA per row here")
     for module, values in (
-        (router_operand, {"DEP_ROUTER_OPERAND": True, "_BUFFERS": {}}),
+        (router_operand, {"_BUFFERS": {}}),
         (
             shared_mxfp8,
             {
-                "DEP_SHARED_MXFP8": True,
-                "DEP_SHARED_GU_MXFP8": True,
-                "DEP_SHARED_DOWN_MXFP8": True,
                 "_BUFFERS": {},
                 "_WIDTHS": set(),
             },

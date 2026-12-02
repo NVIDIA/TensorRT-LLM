@@ -32,7 +32,6 @@ load this module, so trtllm's import chain does not come back here.
 from __future__ import annotations
 
 import functools
-import os
 import sys
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional, Tuple
@@ -67,6 +66,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ..m31_switches import m31_disabled
 from .kernels.msa_utils import (
     MSA_REQUIRED_HEAD_DIM,
     MSA_REQUIRED_TOPK,
@@ -86,24 +86,18 @@ from .msa_prefill import M31MsaPrefillFmha
 
 # NVFP4_STEP_CACHE (NVFP4 index-K): run_indexer builds the NVFP4 compact page tables once per step, not per
 # layer.
-_NVFP4_STEP_CACHE_OFF = os.environ.get("TRTLLM_M31_DISABLE_NVFP4_STEP_CACHE", "0") == "1"
+_NVFP4_STEP_CACHE_OFF = m31_disabled("NVFP4_STEP_CACHE")
 # MIX_NVFP4_READER (not bitwise): on a mixed step with an NVFP4 index-K cache the generation rows
 # are scored from the NVFP4 pages by the Q8KV4 decode reader (the one every pure-decode step uses: exact FP16
 # dequant) instead of the FP8 scorer on the step's gathered E4M3 copy, so only the context rows' pages are gathered
-# Kill switch: TRTLLM_M31_DISABLE_MIX_NVFP4_READER=1.
-_MIX_NVFP4_READER = os.environ.get("TRTLLM_M31_DISABLE_MIX_NVFP4_READER", "0") != "1"
 # MSA_LAZY_DENSE_PLAN (exact): prepare() stores the dense-layer GQA plan as a thunk that its first reader (a dense,
 # non-sparse layer: fmha/msa_prefill.py) builds, with the same arguments in the same step; an all-sparse model
-# (MiniMax-M3.1) never builds it, which drops one plan_kernel and its host work per prefill step. Kill switch:
-# TRTLLM_M31_DISABLE_MSA_LAZY_DENSE_PLAN=1 (built eagerly in prepare(), as before).
-_LAZY_DENSE_PLAN = os.environ.get("TRTLLM_M31_DISABLE_MSA_LAZY_DENSE_PLAN", "0") != "1"
+# (MiniMax-M3.1) never builds it, which drops one plan_kernel and its host work per prefill step.
 # MSA_LAZY_PROXY_PLAN (exact): while a model's prefill context scorer is armed (msa_indexer.arm_prefill_context_scorer),
 # a pure-prefill step whose host lengths it accepts has its indexer proxy plan (and its oracle / segmented variants)
 # built by the same calls on the first read of it in the step, at most once; a step every layer's scorer takes builds
 # none. A step it declines on its lengths is planned in prepare(), as before; a layer that declines for another reason
-# reads the plan and pays it in the forward. Kill switch: TRTLLM_M31_DISABLE_MSA_LAZY_PROXY_PLAN=1 (built eagerly, as
-# before).
-_LAZY_PROXY_PLAN = os.environ.get("TRTLLM_M31_DISABLE_MSA_LAZY_PROXY_PLAN", "0") != "1"
+# reads the plan and pays it in the forward.
 
 
 _MIX_NVFP4_READER_LOGGED = False
@@ -421,12 +415,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # whatever rows the CuTe DSL scorer did not take. See _msa_attn_plan_rows
     # and _msa_proxy_plan_rows.
     @staticmethod
-    def _first_plan_read(kill_switch: str) -> None:
+    def _first_plan_read() -> None:
         """A deferred plan builds on host lengths and runs a planner kernel, which a CUDA graph cannot replay."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
-                "MiniMax-M3 MSA: the first read of a deferred prefill plan happened under CUDA graph capture; "
-                f"set {kill_switch}=1 to build it in prepare()"
+                "MiniMax-M3 MSA: the first read of a deferred prefill plan happened under CUDA graph capture"
             )
 
     def _ensure_proxy_plan(self) -> None:
@@ -435,7 +428,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         thunk = self._msa_prefill_proxy_plan_thunk
         if thunk is None:
             return
-        self._first_plan_read("TRTLLM_M31_DISABLE_MSA_LAZY_PROXY_PLAN")
+        self._first_plan_read()
         self._msa_prefill_proxy_plan_thunk = None
         self._msa_prefill_proxy_plan, self._msa_prefill_proxy_kv_indices = thunk()
 
@@ -462,7 +455,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         """Context-phase dense GQA plan (MSA_LAZY_DENSE_PLAN: built on its first read in the step)."""
         thunk = self._msa_prefill_dense_plan_thunk
         if thunk is not None:
-            self._first_plan_read("TRTLLM_M31_DISABLE_MSA_LAZY_DENSE_PLAN")
+            self._first_plan_read()
             self._msa_prefill_dense_plan_thunk = None
             self._msa_prefill_dense_plan = thunk()
             logger.info_once(
@@ -1349,8 +1342,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             return plan, plan_kv_indices
 
         if (
-            _LAZY_PROXY_PLAN
-            and proxy_rows is not None
+            proxy_rows is not None
             and self._msa_decode_span is None
             and prefill_context_scorer_accepts(qo_lens_cpu, kv_lens_cpu, qo_offset_cpu)
         ):
@@ -1379,7 +1371,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             num_kv_heads=num_kv_heads,
             use_fp8_kvcache=use_fp8,
         )
-        if _LAZY_DENSE_PLAN and attn_rows is not None:
+        if attn_rows is not None:
             self._msa_prefill_dense_plan_thunk = dense_plan
         else:
             self._msa_prefill_dense_plan = dense_plan()
@@ -1963,7 +1955,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
             rows = int(metadata.num_seqs)
             # MIX_NVFP4_READER: a mixed step gathers only its context rows' pages (they are the prefix of the
             # flattened page order the proxy plan addresses); the generation rows read the NVFP4 pages below.
-            mix_reader = _MIX_NVFP4_READER and span is not None and span.row_first > 0
+            mix_reader = span is not None and span.row_first > 0
             if mix_reader:
                 rows = int(span.row_first)
             # NVFP4_STEP_CACHE: the compact page list, its tables and the gather buffer depend on the step only

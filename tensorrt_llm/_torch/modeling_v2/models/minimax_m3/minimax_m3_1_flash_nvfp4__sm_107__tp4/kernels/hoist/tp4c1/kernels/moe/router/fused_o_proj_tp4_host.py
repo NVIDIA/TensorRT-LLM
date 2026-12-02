@@ -211,11 +211,6 @@ def make_oproj_ra4(blk):
     ck = _ck()
     timed = knob("router_timed", "0") == "1"
     cfg = (base[:11] + (1,) + base[12:] if timed else base) + (NR, ck)
-    from ...comm.allreduce_norm_quant import route_warp_tp4_host as prr4
-
-    ptrig = prr4.ptrig_on()
-    if ptrig:  # DEV: trigger_early survives the push mode (host._resolve); the post waits at its end (PW 1)
-        cfg = cfg[:10] + (1,) + cfg[11:]
     arspec = k2c._prx_spec(t)
     assert arspec[5] == 4 and arspec[3] == 4, arspec
     rank = arspec[2]
@@ -293,12 +288,6 @@ def make_oproj_ra4(blk):
             f"TP4_RA4_OPROJ L{blk.layer_idx} t{t} cfg {list(cfg)} blob {sha} slot {slot.bases_host[0]:#x}",
             flush=True,
         )
-        if ptrig:
-            print(
-                f"M3LL_DEV_OPROJ_PTRIG=1: lr4 o_proj L{blk.layer_idx} ptrig 1 (dependents launch after the wait: "
-                f"GEMV warp 1 + router CTAs)",
-                flush=True,
-            )
 
     def fn():
         hoist._st["rh_building"] = False

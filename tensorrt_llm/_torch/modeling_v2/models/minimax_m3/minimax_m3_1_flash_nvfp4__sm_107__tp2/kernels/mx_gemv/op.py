@@ -30,7 +30,6 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
-from ...m31_switches import m31_disabled
 from .. import m3_report
 
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
@@ -77,29 +76,13 @@ _CONFIGS: Dict[Tuple[int, int], tuple] = {
     (12288, 6144): (2, 12),  # dense gate_up
     (6144, 6144): (2, 12),  # dense down
 }
-# Per-token-count configs (N, K, M): the grid that suits the concurrent routed-expert engine depends on how long
-# that engine runs. At 2 tokens the shared-expert gate_up splits K over 4 CTAs.
-# TP4 had {(1536, 6144, 2): ...}, not a TP2 shape.
-# TP2_GEMVCFG (agg TP2 K3, sweep: SM107, mclk locked, weights rotated past L2, 2 processes): the shared down
-# (6144, 1536) at 9..16 rows takes ring 2 instead of 12 with the same split 2 and contiguous k-tiles (the same fp32
-# order, bit for bit the table's output): 3.81 -> 3.07 us at 12 rows, 4.52 -> 3.10 at 16. In-model (16
-# rows): busy -20 us / step on 6 / 6 windows; the routed experts beside it hide most of it.
-# The swept split-8 shared gate_up at 17..32 rows (8.76 -> 7.58 us alone at 32 rows) is not taken: in-model it slowed
-# the 32-row step by 228 us, its 8x CTAs crowding the concurrent routed experts.
-# Kill switch TRTLLM_M31_DISABLE_TP2_GEMVCFG=1 (the table's configs), read at import.
-TP2_GEMVCFG = not m31_disabled("TP2_GEMVCFG")
-_CONFIGS_BY_M: Dict[Tuple[int, int, int], tuple] = (
-    {(6144, 1536, m): (2, 2, 1) for m in range(9, 17)} if TP2_GEMVCFG else {}
-)  # capacity: fixed: the swept rows per projection
+_CONFIGS_BY_M: Dict[Tuple[int, int, int], tuple] = {
+    (6144, 1536, m): (2, 2, 1) for m in range(9, 17)
+}  # capacity: fixed: the swept rows per projection
 # Above 8 tokens (spec-decode verify rows): the shared-expert gate_up splits K over 4 CTAs.
 _CONFIGS_WIDE: Dict[Tuple[int, int], tuple] = {
     (1536, 6144): (4, 12, 1, 1, 0, 1),
 }
-# VRCFG-SWI: the swiglu-prologue calls (bf16 gate | up in) at up to SWIGLU_CFG_MAX_ROWS rows take their own ring: the
-# prologue's per-k-tile quantize shifts the best ring depth. Same split and k-tile order as the table, so bit for bit
-# its output. SM107 sweep (8 rows, PDL back-to-back, weights rotated past L2): dense down 4.66 vs 5.86 us. Kill
-# switch TRTLLM_M31_DISABLE_MXGEMV_SM107_CFG, read at import.
-MXGEMV_VRCFG = not m31_disabled("MXGEMV_SM107_CFG")
 SWIGLU_CFG_MAX_ROWS = 8  # capacity: fixed: the swept rows
 # TP2: (6144, 1536) is the SHARED down here (TP8: the dense down); empty until a TP2 sweep.
 _CONFIGS_SWIGLU: Dict[Tuple[int, int], tuple] = {}  # TP8: {(6144, 1536): (2, 3, 0)}
@@ -116,24 +99,7 @@ PROD_N = (
 ) * 128  # capacity: fixed: the packed heads
 # The kernel's producer arguments on a call without the producer epilogue (22 addresses / strides, pages, eps).
 PROD_OFF = (0,) * 23 + (0.0,)
-
-# GEMV_PUSHOPT (the sm_107 TP4 target's GEMV_PUSHOPT): the push epilogue of split-K calls that
-# push into the next boundary all-reduce (mode 2: the o_proj into the attention boundary, the dense down projection
-# into the post-MLP one; the shared down projection's set-B push is built but not reached at TP2, where a pushing MoE
-# step runs the folded engine, which pushes routed + shared into set A) takes the kernel's
-# PO_EARLY_PARITY | PO_VEC16 (m3_mx_gemv_kernel): the call parities loaded under the activation loads and MMAs
-# instead of after a second grid wait, and one 16-byte multicast store per lane and 8 tokens instead of 8 4-byte
-# stores per lane pair and token (TP2: also at the 16-column MMA of the 9..16-row pushes). Bit for bit the same y and
-# the same pushed words. SM107 TP4 attention-boundary chains (tests/microbenchmarks/m31_dense, 8 rows): -0.47..-0.93
-# us per layer. Kill switch TRTLLM_M31_DISABLE_GEMV_PUSHOPT=1 (the earlier push epilogue), read at import.
-GEMV_PUSHOPT = not m31_disabled("GEMV_PUSHOPT")
 PUSH_OPT = 1 | 2  # PO_EARLY_PARITY | PO_VEC16
-# GEMV_PUSHOPT16: GEMV_PUSHOPT also at the 16-column MMA (the 9..16-row o_proj pushes of PUSH16; PO_VEC16 there is
-# this target's extension of the TP4 option, two 16-byte store rounds per lane). Kill switch
-# TRTLLM_M31_DISABLE_GEMV_PUSHOPT16=1: the 9..16-row pushes take the earlier push epilogue, the <= 8-row ones keep
-# GEMV_PUSHOPT. Read at import.
-GEMV_PUSHOPT16 = not m31_disabled("GEMV_PUSHOPT16")
-PUSHOPT_MAX_MMA_N_WITHOUT_16 = 8  # capacity: fixed: the MMA width of the TP4 target's PO_VEC16
 # TP2-wide pushes 17..32-row o_proj too (MMA width 32); the push epilogue is certified to 16 columns only: wider
 # pushes keep the earlier epilogue until a test certifies EARLY_PARITY's live parities at 32 columns.
 PUSHOPT_MAX_MMA_N = 16  # capacity: fixed: the widest MMA PO3 is certified at
@@ -265,12 +231,7 @@ def _resolve(
         ar_ws, ar_flags, ar_rank, ar_world, ar_maxt, ar_mode = ar
         if ar_mode == 2:
             trigger_early = False
-            if (
-                GEMV_PUSHOPT
-                and split > 1
-                and (GEMV_PUSHOPT16 or mma_n <= PUSHOPT_MAX_MMA_N_WITHOUT_16)
-                and mma_n <= PUSHOPT_MAX_MMA_N
-            ):
+            if split > 1 and mma_n <= PUSHOPT_MAX_MMA_N:
                 push_opt = PUSH_OPT
     if use_pdl is None:
         use_pdl = get_env_enable_pdl()
