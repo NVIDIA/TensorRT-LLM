@@ -176,12 +176,13 @@ class TritonCustomMaskFmha(PhasedFmha):
         ):
             manager = getattr(self.attn, "_fmha_manager", None)
             from .fallback import FallbackFmha
+            from .trtllm_gen import TrtllmGenFmha
 
-            has_fallback = manager is None or any(
-                isinstance(lib, FallbackFmha) for lib in manager.fmha_libs
+            has_native_varwin = manager is None or any(
+                isinstance(lib, (TrtllmGenFmha, FallbackFmha)) for lib in manager.fmha_libs
             )
             if (
-                has_fallback
+                has_native_varwin
                 and hasattr(self.attn, "_is_variable_window_kernel_available")
                 and self.attn._is_variable_window_kernel_available(
                     dtype=q.dtype,

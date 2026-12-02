@@ -1022,6 +1022,11 @@ class SamplingSharedPrefixFmha(PhasedFmha):
     """Generation-phase library for n-sample requests; see the module docstring."""
 
     supports_workspace_reclamation = False
+
+    @classmethod
+    def serves_dense_mha_generation(cls) -> bool:
+        return False
+
     step_stats_field = "sharedPrefixAttnStats"
 
     @classmethod

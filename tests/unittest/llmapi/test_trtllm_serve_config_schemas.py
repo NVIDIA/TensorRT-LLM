@@ -50,6 +50,32 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
     return result
 
 
+def _turboquant_cold_pages(**options: object) -> dict:
+    return {
+        "kv_cache_compression_config": {
+            "algorithm": "quantization_for_cold_page",
+            "quant": "turboquant",
+            **options,
+        }
+    }
+
+
+def _nvfp4_cold_pages(**options: object) -> dict:
+    return {"kv_cache_compression_config": {"algorithm": "quantization_for_cold_page", **options}}
+
+
+# (config, valid) pairs that the runtime model accepts or rejects for its cross-field rule: the
+# options of the format not selected.
+_COLD_PAGE_FORMAT_CASES = [
+    (_turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7), True),
+    (_turboquant_cold_pages(nvfp4_residual_dim=0), False),
+    (_turboquant_cold_pages(scale_checkpoint_path="/ckpt"), False),
+    (_nvfp4_cold_pages(quant="nvfp4", nvfp4_residual_dim=0, scale_checkpoint_path="/ckpt"), True),
+    (_nvfp4_cold_pages(quant="nvfp4", turboquant_bits=4), False),
+    (_nvfp4_cold_pages(turboquant_seed=1), False),  # quant defaults to nvfp4
+]
+
+
 @pytest.mark.parametrize(
     ("filename", "config", "valid"),
     [
@@ -265,6 +291,25 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             generator.SERVE_SCHEMA,
             {"sparse_attention_config": {"algorithm": "csa2", "gvr_deterministic_topk": True}},
             False,
+        ),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
+        # model_dump() writes the float field as 4.0.
+        (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (
+            generator.DISAGG_SCHEMA,
+            _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
+            True,
+        ),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits="4"), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_mode="prod"), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_seed=-1), False),
+        # Cross-field rules of ColdPageQuantizationCompressionConfig, in both serving schemas.
+        *(
+            (filename, config, valid)
+            for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA)
+            for config, valid in _COLD_PAGE_FORMAT_CASES
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
@@ -520,6 +565,179 @@ def test_config_validation(
     assert (not errors) == valid, [error.message for error in errors]
 
 
+@pytest.mark.parametrize(
+    "steps,valid",
+    [
+        ([], True),
+        ([0, 19], True),
+        ([-1], False),
+        ([True], False),
+        ([1.5], False),
+        (["1"], False),
+        ("0,1", False),
+        (None, False),
+    ],
+)
+@pytest.mark.parametrize("attention", [False, True])
+def test_visual_gen_ignore_steps_schema(schemas, steps, valid, attention):
+    config = (
+        {
+            "attention_config": {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {"ignore_steps": steps},
+            }
+        }
+        if attention
+        else {"quant_config": {"quant_algo": "NVFP4", "dynamic": True, "ignore_steps": steps}}
+    )
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "linear_ignore,attention_ignore,linear_steps,attention_steps,ignore_field",
+    [
+        (["blocks.0.*"], [], [0], [], "ignore"),
+        (["blocks.0.*"], [], [], [0], "exclude_modules"),
+        ([], ["blocks.0.attn1"], [0], [], "ignore"),
+        ([], ["blocks.0.attn1"], [], [0], "ignore"),
+        (["blocks.0.*"], ["blocks.1.attn1"], [], [], "ignore"),
+        ([], [], [0], [1], "ignore"),
+        ("blocks.0", [], [], [], "ignore"),
+        ("blocks.0", [], [0], [], "ignore"),
+        ("blocks.0", [], [], [], "exclude_modules"),
+        ("blocks.0", [], [0], [], "exclude_modules"),
+    ],
+)
+def test_visual_gen_block_and_step_modes_are_globally_exclusive(
+    schemas, linear_ignore, attention_ignore, linear_steps, attention_steps, ignore_field
+):
+    config = {
+        "quant_config": {
+            "quant_algo": "NVFP4",
+            ignore_field: linear_ignore,
+            "ignore_steps": linear_steps,
+        },
+        "attention_config": {
+            "backend": "FLASHINFER",
+            "quant_attention_config": {
+                "qk_dtype": "nvfp4",
+                "v_dtype": "fp8",
+                "ignore": attention_ignore,
+                "ignore_steps": attention_steps,
+            },
+        },
+    }
+    valid = not ((linear_ignore or attention_ignore) and (linear_steps or attention_steps))
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+def test_visual_gen_attention_steps_allow_static_linear_weights_and_lora(schemas):
+    config = {
+        "quant_config": {"quant_algo": "FP8", "dynamic": False},
+        "runtime_lora_config": {"path": "adapter.safetensors"},
+        "attention_config": {
+            "backend": "FLASHINFER",
+            "quant_attention_config": {
+                "qk_dtype": "nvfp4",
+                "v_dtype": "fp8",
+                "ignore_steps": [0, 1],
+            },
+        },
+    }
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config)
+
+
+@pytest.mark.parametrize("steps,valid", [([], True), ([0], False)])
+@pytest.mark.parametrize("attention", [False, True])
+def test_visual_gen_quant_ignore_cache_combinations(schemas, steps, valid, attention):
+    config = {
+        "cache_config": {"cache_backend": "teacache"},
+        "quant_config": {"quant_algo": "NVFP4", "ignore_steps": steps},
+    }
+    if attention:
+        config.pop("quant_config")
+        config["attention_config"] = {
+            "backend": "CUTEDSL",
+            "quant_attention_config": {"ignore_steps": steps},
+        }
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "quant,lora,valid",
+    [
+        ({"quant_algo": "NVFP4", "ignore_steps": []}, True, True),
+        ({"quant_algo": "NVFP4", "ignore_steps": [0]}, True, False),
+        ({"quant_algo": "NVFP4", "ignore_steps": [0]}, False, True),
+        ({"quant_algo": "NVFP4", "dynamic": False, "ignore_steps": [0]}, False, False),
+        ({"quant_algo": "NVFP4", "dynamic": True, "ignore_steps": [0]}, False, True),
+        ({"quant_algo": "W4A16_AWQ", "dynamic": True, "ignore_steps": [0]}, False, True),
+        (
+            {
+                "quant_algo": "FP8",
+                "dynamic": False,
+                "config_groups": {"group_0": {"weights": {"dynamic": True}}},
+                "ignore_steps": [0],
+            },
+            False,
+            True,
+        ),
+        ({"ignore_steps": [0]}, False, False),
+        ({"quant_algo": None, "ignore_steps": [0]}, False, False),
+        ({"quant_algo": "", "ignore_steps": [0]}, False, False),
+        ({"quant_algo": 1, "ignore_steps": [0]}, False, False),
+    ],
+)
+def test_visual_gen_linear_steps_require_quant_and_reject_lora(schemas, quant, lora, valid):
+    config = {"quant_config": quant}
+    if lora:
+        config["runtime_lora_config"] = {"path": "adapter.safetensors"}
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("group_config", "steps", "valid"),
+    [
+        pytest.param({}, [], True, id="no-step-exclusion"),
+        pytest.param({}, [0], False, id="missing-weights"),
+        pytest.param({"weights": {}}, [0], False, id="missing-dynamic"),
+        pytest.param({"weights": {"dynamic": False}}, [0], False, id="static-weights"),
+        pytest.param({"weights": {"dynamic": True}}, [0], True, id="dynamic-weights"),
+    ],
+)
+def test_visual_gen_grouped_linear_steps_require_dynamic_weights(
+    schemas: dict[str, dict], group_config: dict, steps: list[int], valid: bool
+) -> None:
+    config = {
+        "quant_config": {
+            "quant_algo": "FP8",
+            "dynamic": True,
+            "config_groups": {"group_0": group_config},
+            "ignore_steps": steps,
+        }
+    }
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(("config", "valid"), _COLD_PAGE_FORMAT_CASES)
+def test_cold_page_format_rules_match_runtime(config: dict, valid: bool) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
+
+    try:
+        ColdPageQuantizationCompressionConfig(**config["kv_cache_compression_config"])
+    except ValidationError:
+        assert not valid
+    else:
+        assert valid
+
+
 def _tagged_unions(node: object):
     if isinstance(node, dict):
         if "discriminator" in node:
@@ -636,6 +854,7 @@ def test_memory_monitor_config_matches_runtime(schemas: dict[str, dict], filenam
         ({"mode": "full", "ranks": [0, 3], "periodic_report_interval_s": 30}, True),
         ({"mode": "full", "record_stacks": True, "report_dir": "/tmp/reports"}, True),
         ({"oom_report_interval_s": 0}, True),
+        ({"oom_snapshot": False}, False),
         ({"oom_report_interval_s": 7 * 24 * 3600}, True),
         ({"mode": "on"}, False),
         ({"mode": 2}, False),
@@ -1494,6 +1713,47 @@ def test_encoder_attention_backend_schema(
     schemas: dict[str, dict], backend: object, valid: bool
 ) -> None:
     config = {"multimodal_config": {"encoder_attention_backend": {"vision": backend}}}
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("options", "helper_slot_mode", "valid"),
+    [
+        ({"enable_attention_dp": True}, "per_layer_resident", True),
+        ({}, "per_layer_resident", True),  # --enable_attention_dp may come from the CLI.
+        ({"prefill_cuda_graph_backend": "disabled"}, "shared_banks", True),
+        ({"prefill_cuda_graph_backend": "piecewise"}, "per_layer_resident", False),
+        (
+            {
+                "prefill_cuda_graph_backend": None,
+                "torch_compile_config": {"enable_piecewise_cuda_graph": True},
+            },
+            "per_layer_resident",
+            False,
+        ),
+        # --set prefill_capture_num_tokens=[8192] may supply the bucket.
+        ({"prefill_capture_num_tokens": None}, "per_layer_resident", True),
+        ({"prefill_capture_num_tokens": [4096, 8192]}, "per_layer_resident", False),
+        ({"enable_attention_dp": False}, "per_layer_resident", False),
+        ({"enable_attention_dp": True}, "shared_banks", True),
+    ],
+)
+def test_per_layer_dynamic_eplb_prefill_schema(
+    schemas: dict[str, dict], options: dict, helper_slot_mode: str, valid: bool
+) -> None:
+    load_balancer = {
+        "mode": "per_layer_dynamic",
+        "num_slots": 320,
+        "helper_slot_mode": helper_slot_mode,
+    }
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [8192],
+        **options,
+    }
+    config = {name: value for name, value in config.items() if value is not None}
     errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
 
