@@ -1475,9 +1475,11 @@ set wrong has a test that catches it:
   `SchedulerSpinBound` takes from the MoE communication timeout guard: the
   warmup timeout during warmup and AutoTuner profiling, the native bound
   otherwise.
-- `helper_slot_mode=shared_banks`, the default, has all layers alternate
+- `helper_slot_mode=shared_banks`, HALO-Q's default, has all layers alternate
   between two shared helper banks and copies every helper expert in every
-  forward pass. `helper_slot_mode=per_layer_resident` gives each layer its own
+  forward pass. `helper_slot_mode=per_layer_resident`, HALO-R's default
+  (`validate_planner_auxiliary_sms` resolves an unset value per planner),
+  gives each layer its own
   helper-slot set, and the copy keeps a per-layer table of the expert each
   helper slot holds so that it skips experts a whole team already holds. Any
   other writer of those helper rows would invalidate the table. Beyond EP8,

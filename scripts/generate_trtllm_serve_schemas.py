@@ -381,6 +381,9 @@ def _required_property(name: str, schema: dict) -> dict:
 
 def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
     """Describe the constraints on the inline per-layer dynamic EPLB form."""
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+        PER_LAYER_DYNAMIC_PLANNERS,
+    )
     from tensorrt_llm.llmapi.llm_args import (
         _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS,
         PrefillCudaGraphBackend,
@@ -392,6 +395,24 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
         "prefill_capture_num_tokens": {"const": [_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS]},
         "enable_attention_dp": {"const": True},
     }
+    # Mirror TorchLlmArgs.validate_per_layer_dynamic_eplb_cuda_graph(): only a planner whose
+    # layers join the parent MoE graph needs them; the runner captures the others' layer calls.
+    own_capture = _required_property(
+        "moe_config",
+        _required_property(
+            "load_balancer",
+            _required_property(
+                "planner",
+                {
+                    "enum": [
+                        name
+                        for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+                        if not spec.uses_parent_moe_graph
+                    ]
+                },
+            ),
+        ),
+    )
 
     return {
         "if": _required_property("moe_config", _required_property("load_balancer", inline_dynamic)),
@@ -404,9 +425,12 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
                     "not": _required_property("enable_piecewise_cuda_graph", {"const": True}),
                 },
             },
-            "if": _required_property(
-                "prefill_cuda_graph_backend", {"const": PrefillCudaGraphBackend.BREAKABLE}
-            ),
+            "if": {
+                **_required_property(
+                    "prefill_cuda_graph_backend", {"const": PrefillCudaGraphBackend.BREAKABLE}
+                ),
+                "not": own_capture,
+            },
             "then": {"properties": capture_fields},
         },
     }
@@ -425,6 +449,7 @@ def _serve_schema() -> dict:
     from tensorrt_llm.llmapi.llm_args import (
         _HALO_Q_MAX_AUXILIARY_SMS,
         _HALO_R_DEFAULT_AUXILIARY_SMS,
+        _HALO_R_DEFAULT_HELPER_SLOT_MODE,
         _HALO_R_MIN_AUXILIARY_SMS,
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
@@ -461,8 +486,8 @@ def _serve_schema() -> dict:
         inline_dynamic,
         {"type": ["string", "null"]},
     ]
-    # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(),
-    # including the default that an unset auxiliary_sms resolves to with halo_r.
+    # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
+    # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
         {
             "if": {"properties": {"planner": {"const": "halo_r"}}, "required": ["planner"]},
@@ -471,7 +496,8 @@ def _serve_schema() -> dict:
                     "auxiliary_sms": {
                         "default": _HALO_R_DEFAULT_AUXILIARY_SMS,
                         "minimum": _HALO_R_MIN_AUXILIARY_SMS,
-                    }
+                    },
+                    "helper_slot_mode": {"default": _HALO_R_DEFAULT_HELPER_SLOT_MODE},
                 }
             },
             "else": {"properties": {"auxiliary_sms": {"maximum": _HALO_Q_MAX_AUXILIARY_SMS}}},

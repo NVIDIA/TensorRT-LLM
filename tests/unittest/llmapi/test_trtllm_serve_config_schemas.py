@@ -1147,15 +1147,16 @@ def test_load_balancer_schema_matches_runtime(
 def test_load_balancer_schema_defaults_match_runtime(
     schemas: dict[str, dict], filename: str, planner: str
 ) -> None:
-    """An editor completes the auxiliary_sms default that the runtime resolves for each planner."""
+    """An editor completes the defaults that the runtime resolves for each planner."""
     from tensorrt_llm.llmapi.llm_args import MoePerLayerDynamicLoadBalancerConfig
 
     definition = schemas[filename]["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__]
-    default = definition["properties"]["auxiliary_sms"]["default"]
-    if planner == "halo_r":
-        default = definition["then"]["properties"]["auxiliary_sms"]["default"]
     runtime = MoePerLayerDynamicLoadBalancerConfig(num_slots=320, planner=planner)
-    assert default == runtime.auxiliary_sms
+    for field in ("auxiliary_sms", "helper_slot_mode"):
+        default = definition["properties"][field]["default"]
+        if planner == "halo_r":
+            default = definition["then"]["properties"][field]["default"]
+        assert default == getattr(runtime, field), field
 
 
 @pytest.mark.parametrize(
@@ -1832,6 +1833,24 @@ def test_per_layer_dynamic_eplb_prefill_schema(
         **options,
     }
     config = {name: value for name, value in config.items() if value is not None}
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(("planner", "valid"), [("halo_r", True), ("halo_q", False), (None, False)])
+def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planners(
+    schemas: dict[str, dict], planner: str | None, valid: bool
+) -> None:
+    """Only a planner that joins the parent MoE graph needs the 8192 bucket and attention DP."""
+    load_balancer = {"mode": "per_layer_dynamic", "num_slots": 320}
+    if planner is not None:
+        load_balancer["planner"] = planner
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [4096],
+        "enable_attention_dp": False,
+    }
     errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
 

@@ -2399,6 +2399,8 @@ _HALO_R_MIN_AUXILIARY_SMS = 2
 _HALO_R_MAX_AUXILIARY_SMS = 16
 # An unset `auxiliary_sms` gives HALO-R's relay copy the most SMs it supports.
 _HALO_R_DEFAULT_AUXILIARY_SMS = _HALO_R_MAX_AUXILIARY_SMS
+# An unset `helper_slot_mode` keeps HALO-R's helper experts resident per layer.
+_HALO_R_DEFAULT_HELPER_SLOT_MODE = "per_layer_resident"
 # HALO-Q's in-switch TMA copy runs on at most 8 SMs.
 _HALO_Q_MAX_AUXILIARY_SMS = 8
 
@@ -2425,7 +2427,7 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
     helper_slot_mode: Literal["per_layer_resident", "shared_banks"] = Field(
         default="shared_banks",
         description=
-        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank.",
+        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
         status="prototype")
     planner: Literal["halo_q", "halo_r"] = Field(
         default="halo_q",
@@ -2436,12 +2438,14 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
     @model_validator(mode="after")
     def validate_planner_auxiliary_sms(
             self) -> 'MoePerLayerDynamicLoadBalancerConfig':
-        """Check each planner's requirements on the shared per-layer fields.
+        """Check each planner's needs on the shared per-layer fields and resolve its defaults.
 
-        HALO-Q's TMA copy runs on at most 8 SMs, and an unset `auxiliary_sms`
-        keeps the field default of 4. HALO-R's scheduler plans on CTA 0 while
-        the other CTAs map routes, and an unset `auxiliary_sms` gives its relay
-        copy 16 SMs.
+        HALO-Q's TMA copy runs on at most 8 SMs; an unset `auxiliary_sms`
+        keeps the field default of 4 and an unset `helper_slot_mode` the field
+        default, `shared_banks`. HALO-R's scheduler plans on CTA 0 while the
+        other CTAs map routes; an unset `auxiliary_sms` gives its relay copy 16
+        SMs, and an unset `helper_slot_mode` is `per_layer_resident`. Values the
+        user set are kept.
         """
         if self.planner != "halo_r":
             if self.auxiliary_sms > _HALO_Q_MAX_AUXILIARY_SMS:
@@ -2453,6 +2457,9 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
             self.auxiliary_sms = _HALO_R_DEFAULT_AUXILIARY_SMS
             # The resolved default stays unset, like HALO-Q's field default.
             self.model_fields_set.discard("auxiliary_sms")
+        if "helper_slot_mode" not in self.model_fields_set:
+            self.helper_slot_mode = _HALO_R_DEFAULT_HELPER_SLOT_MODE
+            self.model_fields_set.discard("helper_slot_mode")
         if self.auxiliary_sms < _HALO_R_MIN_AUXILIARY_SMS:
             raise ValueError(
                 f"`planner: halo_r` requires `auxiliary_sms` >= "

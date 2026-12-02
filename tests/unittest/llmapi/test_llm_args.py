@@ -444,7 +444,23 @@ class TestMoeConfigPerLayerDynamicEplb:
         if mode is not None:
             values["helper_slot_mode"] = mode
         config = MoePerLayerDynamicLoadBalancerConfig(**values)
-        # HALO-R takes the field's default, shared_banks, like HALO-Q.
+        # HALO-R keeps its helper experts resident unless the user picks a mode.
+        assert config.helper_slot_mode == (mode or "per_layer_resident")
+        assert ("helper_slot_mode" in config.model_fields_set) == (mode
+                                                                   is not None)
+
+    @pytest.mark.parametrize("planner", [None, "halo_q"])
+    @pytest.mark.parametrize("mode",
+                             [None, "per_layer_resident", "shared_banks"])
+    def test_halo_q_helper_slot_mode_defaults_to_shared_banks(
+            self, planner: str | None, mode: str | None) -> None:
+        values = self._per_layer_dynamic()
+        if planner is not None:
+            values["planner"] = planner
+        if mode is not None:
+            values["helper_slot_mode"] = mode
+        config = MoePerLayerDynamicLoadBalancerConfig(**values)
+        assert config.planner == "halo_q"
         assert config.helper_slot_mode == (mode or "shared_banks")
 
     # The planner rejection tests build the config directly: MoeConfig

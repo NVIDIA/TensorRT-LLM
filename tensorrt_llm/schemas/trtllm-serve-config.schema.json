@@ -2756,6 +2756,35 @@
       },
       "then": {
         "if": {
+          "not": {
+            "properties": {
+              "moe_config": {
+                "properties": {
+                  "load_balancer": {
+                    "properties": {
+                      "planner": {
+                        "enum": [
+                          "halo_r"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "planner"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "load_balancer"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "moe_config"
+            ],
+            "type": "object"
+          },
           "properties": {
             "prefill_cuda_graph_backend": {
               "const": "breakable"
@@ -5642,7 +5671,7 @@
         },
         "helper_slot_mode": {
           "default": "shared_banks",
-          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank.",
+          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
           "enum": [
             "per_layer_resident",
             "shared_banks"
@@ -5686,6 +5715,9 @@
           "auxiliary_sms": {
             "default": 16,
             "minimum": 2
+          },
+          "helper_slot_mode": {
+            "default": "per_layer_resident"
           }
         }
       },
