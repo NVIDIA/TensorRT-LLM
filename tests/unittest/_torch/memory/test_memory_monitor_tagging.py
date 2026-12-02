@@ -346,6 +346,23 @@ def test_capture_builds_tag_entries(window, monkeypatch):
         set_frozen_map(TagSnapshot(supported=False))
         del weights
 
+    # After startup_window freezes tags and stops recording, live startup blocks
+    # retain their tagged size in a subsequent on-demand report.
+    from tensorrt_llm._torch.memory.monitor import tagging, triggers
+
+    tagging.stop_tagging_window()
+    kept = None
+    try:
+        with tagging.startup_window():
+            with tag("model"):
+                kept = torch.empty(32 * MB, dtype=torch.uint8, device="cuda")
+        report = triggers.report_now(tag="on_demand", rank=0, force=True, save=False)
+        assert report is not None and report["status"] == "ok"
+        assert report["groups"].get("workspace", 0) >= 32 * MB
+    finally:
+        set_frozen_map(TagSnapshot(supported=False))
+        del kept
+
 
 def test_startup_window(monkeypatch):
     from tensorrt_llm._torch.memory.monitor import tagging, triggers

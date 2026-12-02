@@ -90,6 +90,8 @@ PERIODIC_INTERVAL_VAR = "TLLM_MEM_MONITOR_INTERVAL"
 OOM_INTERVAL_VAR = "TLLM_MEM_MONITOR_OOM_INTERVAL"
 #: Directory to which every report except on-demand ones is also written, one file per report.
 DIR_VAR = "TLLM_MEM_MONITOR_DIR"
+#: Whether PyTorch's OOM observer captures a fault-time memory snapshot before unwinding.
+OOM_SNAPSHOT_VAR = "TLLM_MEM_MONITOR_OOM_SNAPSHOT"
 
 
 class Mode(StrEnum):
@@ -127,7 +129,6 @@ MIN_PERIODIC_INTERVAL_S = 1.0
 #: Minimum seconds between two out-of-memory reports when none is configured.
 DEFAULT_OOM_INTERVAL_S = 60.0
 #: The ``memory_monitor_config`` field each variable stands for.
-OOM_SNAPSHOT_VAR = "TLLM_MEM_MONITOR_OOM_SNAPSHOT"
 _FIELDS: dict[str, str] = {
     ENV_VAR: "mode",
     RANK_ENV_VAR: "ranks",
@@ -459,6 +460,11 @@ def oom_reports_enabled(rank: int | None = None) -> bool:
 
 
 def oom_snapshot_enabled() -> bool:
+    """Whether fault-time OOM snapshots are enabled via ``TLLM_MEM_MONITOR_OOM_SNAPSHOT``.
+
+    Unset, blank, and unrecognized values all mean enabled; only explicit falsy
+    values (``0``, ``off``, ``false``, ``no``) disable snapshots.
+    """
     raw = _environment(OOM_SNAPSHOT_VAR)
     if raw is None:
         return True

@@ -340,14 +340,15 @@ While parts of the runtime are released with `LLM.release()`, the rows show
 only memory that is resident, and one line lists what is released and returns
 on resume.
 
-During PyTorch executor startup, an allocator failure on the construction thread
-also retains a fault-time snapshot and names the failed allocation's Python call
-site in every enabled mode (including default `oom` mode). The report is emitted
-only when the failure matches the exception escaping startup; a successful
-sizing or warmup retry discards its snapshot when startup completes. For a
-repeated failure of the same `(device, rounded size)` within 30 seconds during
-startup, the cached snapshot is reused and labelled with its age while updating
-the newest failure's own counters.
+During monitored executor startup (both LLM `PyExecutor` and VisualGen workers),
+an allocator failure on the construction thread also retains a fault-time snapshot
+and names the failed allocation's Python call site in every enabled mode (including
+default `oom` mode). The report is emitted only when the failure matches the
+exception escaping startup; a successful sizing or warmup retry discards its
+snapshot when startup completes. For a repeated failure of the same
+`(device, rounded size)` within 30 seconds during startup, the cached snapshot is
+reused and labelled with its age while updating the newest failure's own counters
+and failing Python call site.
 
 In `full` mode, the startup tagging window retains up to 1,000,000 allocate/free
 events without per-event stacks (`context="state", stacks="python"`) while
@@ -375,16 +376,18 @@ published only if the failure reaches error handling.
 The snapshot runs synchronously for allocator failures, including failures
 the application catches and recovers from. It temporarily uses host memory
 and can delay exception delivery. The eight-site limit bounds the output;
-collection still scans the allocator snapshot. While serving, the observer
-retains up to eight recent device and size pairs for 30 seconds: an error
-receives a snapshot only when its reported device and rounded size identify
-one failure, repeated indistinguishable failures withhold attribution for that
-key, and exceeding capacity pauses matching until evicted evidence expires.
-If there is no matching snapshot (including non-PyTorch OOMs
-and disabled capture), serving OOMs report the error and mark fault-time
-data unavailable without substituting later component readings, while unmatched
-startup OOMs produce no monitor report in default mode (full mode keeps its
-startup failure breakdown).
+collection still scans the allocator snapshot. While serving, fault-time
+captures are rate-limited to at most one per `oom_report_interval_s` per
+device, and the observer retains up to eight recent device and size pairs for
+30 seconds: an error receives a snapshot only when its reported device and
+rounded size identify one failure, repeated indistinguishable failures withhold
+attribution for that key until the original 30-second entry expires, and
+exceeding capacity pauses matching until evicted evidence expires.
+If there is no matching snapshot (including non-PyTorch OOMs, rate-limited
+captures, and disabled capture), serving OOMs fall back to a post-failure
+breakdown labelled as taken after the failure, while unmatched startup OOMs
+produce no monitor report in default mode (full mode keeps its startup failure
+breakdown).
 
 ## Limitations
 
@@ -439,5 +442,10 @@ PyTorch allocations. Neither mode adds work to the serving executor loop.
 Building one report took 10 to 32 ms on H100 serving Llama-3.1-8B at TP=2
 (measured before startup live-block stack recording); `LLM.get_memory_report()`
 in full mode took 113 to 264 ms, since rank 0 also gathers the other ranks'
-reports. `TLLM_MEM_MONITOR_STACKS=1` continues recording Python stacks while
-serving and slows every serving PyTorch allocation while it is on.
+reports. On B200 (PyTorch 2.14, 2,000 live tensors), one synchronous fault-time
+OOM capture averaged 4.6 ms with negligible RSS growth in default `oom` mode;
+during full-mode startup with an active event ring, one fault-time capture took
+84 to 94 ms (~76 MiB peak RSS delta) at ~84k trace events and ~856 ms (~640 MiB
+peak RSS delta) at a full 1,000,000-event ring. `TLLM_MEM_MONITOR_STACKS=1`
+continues recording Python stacks while serving and slows every serving PyTorch
+allocation while it is on.

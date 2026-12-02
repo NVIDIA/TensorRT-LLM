@@ -283,6 +283,41 @@ def test_real_out_of_memory_is_reported_once_it_escapes(monkeypatch, tmp_path):
         "0.06 GiB" in row for row in text.splitlines() if row.strip().startswith("Model weights")
     )
 
+    # An unmatched native OOM falls back to a post-failure breakdown labelled as such.
+    path.unlink()
+    triggers.notify_error("[TensorRT-LLM][ERROR] CUBLAS_STATUS_ALLOC_FAILED")
+    (fallback_path,) = tmp_path.glob("*_out_of_memory.log")
+    fallback_text = fallback_path.read_text()
+    assert "taken after the failure" in fallback_text
+    assert "This process uses" in fallback_text
+    fallback_path.unlink()
+    triggers.uninstall_oom_reporter()
+
+    # Real startup OOM through startup_snapshot_window + full-mode tagging window:
+    # exercises torch's live observer, freeze_tag_map on a real trace, and site naming.
+    def _real_startup_oom_probe():
+        torch.empty(1 << 50, dtype=torch.uint8, device="cuda")
+
+    startup_model = torch.nn.Module()
+    startup_model.register_buffer("weights", torch.empty(64 * MB, device="cuda", dtype=torch.uint8))
+    claim_module_memory(startup_model, WEIGHTS)
+    try:
+        with pytest.raises(torch.OutOfMemoryError):
+            with triggers.startup_snapshot_window(), tagging.startup_window():
+                _real_startup_oom_probe()
+    finally:
+        del startup_model
+    (startup_path,) = tmp_path.glob("*_out_of_memory.log")
+    startup_text = startup_path.read_text()
+    assert "STARTUP OUT OF MEMORY:" in startup_text
+    assert "_real_startup_oom_probe" in startup_text
+    assert startup_text.count("=== TensorRT-LLM GPU memory monitor: out_of_memory ===") == 1
+    assert any(
+        "0.06 GiB" in row
+        for row in startup_text.splitlines()
+        if row.strip().startswith("Model weights")
+    )
+
 
 @needs_gpu
 def test_worker_thread_allocation_is_named_after_the_running_step(monkeypatch):
