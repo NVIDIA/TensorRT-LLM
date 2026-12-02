@@ -359,39 +359,7 @@ def routing_reference_renormalize_naive(expert_logits, top_k, padding):
     return permute_info, scores
 
 
-def dequant_reference_dsfp8(input, scale, transpose_scale, block_m, block_n):
-    input = input.to(torch.float)
-    scale = scale.to(torch.float)
-    if transpose_scale:
-        scale = scale.t()
-    output = torch.zeros_like(input)
-    m, n = input.shape
-    m_tile = 128 if block_m else 1
-    n_tile = 128 if block_n else 1
-    assert m % m_tile == 0
-    assert n % n_tile == 0
-    assert scale.shape == (m // m_tile, n // n_tile)
-    if m_tile == 1:
-        for j in range(0, n, n_tile):
-            output[:, j:j +
-                   n_tile] = input[:, j:j + n_tile] * scale[:, j //
-                                                            n_tile][:, None]
-    elif n_tile == 1:
-        for i in range(0, m, m_tile):
-            output[i:i + m_tile] = input[i:i + m_tile] * scale[i // m_tile]
-    else:
-        for i in range(0, m, m_tile):
-            for j in range(0, n, n_tile):
-                output[i:i + m_tile, j:j +
-                       n_tile] = input[i:i + m_tile, j:j +
-                                       n_tile] * scale[i // m_tile, j // n_tile]
-    return output
-
-
-def run_moe_dequant(args,
-                    quant_mode=[
-                        "fp4", "dsFp8", "perTensorFp8", "mxe4m3", "bf16"
-                    ]):
+def run_moe_dequant(args, quant_mode: str):
     # Permute
     total_num_padded_tokens = args.permute_info["permutedBufferSize"]
     expanded_idx_to_permuted_idx = args.permute_info[
@@ -405,11 +373,9 @@ def run_moe_dequant(args,
             permuted_idx = expanded_idx_to_permuted_idx[i * args.top_k + j]
             permute_output[permuted_idx] = args.hidden_states[i]
     # Gemm1
-    intermediate_size_factor = 2 if args.act_type in (ActType.SwiGlu,
-                                                      ActType.SiTu) else 1
+    assert args.act_type in (ActType.SwiGlu, ActType.SiTu)
     gemm1_output = torch.full(
-        (total_num_padded_tokens,
-         intermediate_size_factor * args.intermediate_size),
+        (total_num_padded_tokens, 2 * args.intermediate_size),
         float('nan'),
         device='cuda').to(torch.float)
     i = 0
@@ -453,15 +419,8 @@ def run_moe_dequant(args,
         if args.gemm1_bias is not None:
             my_a += args.gemm1_bias[expert_idx]
 
-        # For gated activations (SwiGLU/SiTu), split into gate and up projections
-        # For non-gated activations (ReLU2), only use up projection
-        is_gated_activation = args.act_type in (ActType.SwiGlu, ActType.SiTu)
-        if is_gated_activation:
-            my_x1 = my_a[:, :args.intermediate_size]
-            my_x2 = my_a[:, args.intermediate_size:]
-        else:
-            my_x1 = my_a[:, :args.intermediate_size]
-            my_x2 = None
+        my_x1 = my_a[:, :args.intermediate_size]
+        my_x2 = my_a[:, args.intermediate_size:]
 
         if args.act_type == ActType.SwiGlu:
             alpha = args.gemm1_alpha[
@@ -479,11 +438,7 @@ def run_moe_dequant(args,
 
             act = my_x2 * F.sigmoid(my_x2 * alpha)
             activation_output[i:i + my_num_tokens] = act * (beta + my_x1)
-        elif args.act_type == ActType.Relu2:
-            activation_output[i:i + my_num_tokens] = F.relu(my_x1)**2
-        elif args.act_type == ActType.Silu:
-            activation_output[i:i + my_num_tokens] = F.silu(my_x1)
-        elif args.act_type == ActType.SiTu:
+        else:  # SiTu
             alpha = args.gemm1_alpha[expert_idx]
             beta = args.gemm1_beta[expert_idx]
             linear = beta * torch.tanh(my_x1 / beta)
@@ -492,12 +447,7 @@ def run_moe_dequant(args,
         i += my_num_tokens
         i = (i + args.padding - 1) // args.padding * args.padding
 
-    if quant_mode == "fp4":
-        activation_output, c_global_sf = quant_dequant_fp4(
-            activation_output.to(torch.bfloat16), False, True)
-        activation_output = activation_output.to(torch.float)
-        args.c_global_sf = c_global_sf
-    elif quant_mode == "perTensorFp8":
+    if quant_mode == "perTensorFp8":
         activation_output, c_global_sf = quant_dequant_per_tensor_fp8(
             activation_output.to(torch.bfloat16))
         activation_output = activation_output.to(torch.float)
@@ -508,7 +458,7 @@ def run_moe_dequant(args,
         activation_output = activation_output.to(torch.float)
     elif quant_mode == "bf16":
         activation_output = activation_output.to(torch.bfloat16).to(torch.float)
-    elif quant_mode != "dsFp8":
+    else:
         raise ValueError("Invalid quant mode")
 
     # Gemm2
@@ -560,28 +510,6 @@ def e2m1_and_ufp8_scale_to_float_tensor_v2(e2m1_tensor: torch.Tensor,
     return float_tensor
 
 
-def e2m1_and_ufp8_scale_batches(mat_fp4: torch.Tensor,
-                                scale_tensor: torch.Tensor,
-                                global_scale_tensor: torch.Tensor,
-                                sf_vec_size: int,
-                                ufp8_type: int = 1):
-    num_batches = mat_fp4.size(0)
-
-    scale_tensor = scale_tensor.view(num_batches, -1)
-
-    tensors = [
-        e2m1_and_ufp8_scale_to_float_tensor_v2(mat_fp4[b, :, :],
-                                               scale_tensor[b, :],
-                                               global_scale_tensor[b],
-                                               sf_vec_size)
-        for b in range(num_batches)
-    ]
-
-    result = torch.stack(tensors)
-
-    return result
-
-
 def dequantize_mxe4m3(e4m3_tensor: torch.Tensor,
                       ue8m0_scale_tensor: torch.Tensor,
                       is_sf_swizzled_layout: bool = True):
@@ -611,90 +539,6 @@ def mxe2m1_and_ue8m0_scale_batches(mat_fp4: torch.Tensor,
     result = torch.stack(tensors)
 
     return result
-
-
-def run_moe_reference_fp4(args):
-    sf_vec_size = 16
-
-    hidden_states_dequant = e2m1_and_ufp8_scale_to_float_tensor_v2(
-        args.hidden_states, args.hidden_states_scale,
-        1 / args.hidden_states_scale_global, sf_vec_size).cuda()
-
-    gemm1_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm1_weights, args.gemm1_scales, 1 / args.gemm1_scales_global,
-        sf_vec_size).cuda()
-
-    gemm2_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm2_weights, args.gemm2_scales, 1 / args.gemm2_scales_global,
-        sf_vec_size).cuda()
-
-    args_dequant = moe_args_dequant(args.num_tokens,
-                                    args.num_experts,
-                                    args.hidden_size,
-                                    args.intermediate_size,
-                                    args.top_k,
-                                    args.padding,
-                                    hidden_states_dequant,
-                                    args.expert_logits,
-                                    gemm1_weights_dequant,
-                                    gemm2_weights_dequant,
-                                    args.permute_info,
-                                    args.use_routing_scales_on_input,
-                                    gemm1_bias=args.gemm1_bias,
-                                    gemm1_alpha=args.gemm1_alpha,
-                                    gemm1_beta=args.gemm1_beta,
-                                    gemm1_clamp_limit=args.gemm1_clamp_limit,
-                                    gemm2_bias=args.gemm2_bias,
-                                    act_type=args.act_type)
-
-    return run_moe_dequant(args_dequant, "fp4"), args_dequant
-
-
-def run_moe_reference_fp8_fp4(args):
-
-    sf_vec_size = 32
-    hidden_states_dequant = args.hidden_states.to(
-        torch.float) / args.hidden_states_scale_global
-
-    gemm1_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm1_weights, args.gemm1_scales, 1 / args.gemm1_scales_global,
-        sf_vec_size).cuda()
-
-    gemm2_weights_dequant = e2m1_and_ufp8_scale_batches(
-        args.gemm2_weights, args.gemm2_scales, 1 / args.gemm2_scales_global,
-        sf_vec_size).cuda()
-
-    args_dequant = moe_args_dequant(
-        args.num_tokens, args.num_experts, args.hidden_size,
-        args.intermediate_size, args.top_k, args.padding, hidden_states_dequant,
-        args.expert_logits, gemm1_weights_dequant, gemm2_weights_dequant,
-        args.permute_info, args.use_routing_scales_on_input)
-
-    return run_moe_dequant(args_dequant, "perTensorFp8"), args_dequant
-
-
-def run_moe_reference_dsfp8(args):
-    hidden_states_dequant = dequant_reference_dsfp8(args.hidden_states,
-                                                    args.hidden_states_scale,
-                                                    True, False, True)
-
-    gemm1_weights_dequant = {}
-    for i in range(args.num_experts):
-        gemm1_weights_dequant[i] = dequant_reference_dsfp8(
-            args.gemm1_weights[i], args.gemm1_scales[i], False, True, True)
-
-    gemm2_weights_dequant = {}
-    for i in range(args.num_experts):
-        gemm2_weights_dequant[i] = dequant_reference_dsfp8(
-            args.gemm2_weights[i], args.gemm2_scales[i], False, True, True)
-
-    args_dequant = moe_args_dequant(
-        args.num_tokens, args.num_experts, args.hidden_size,
-        args.intermediate_size, args.top_k, args.padding, hidden_states_dequant,
-        args.expert_logits, gemm1_weights_dequant, gemm2_weights_dequant,
-        args.permute_info, args.use_routing_scales_on_input)
-
-    return run_moe_dequant(args_dequant, "dsFp8"), args_dequant
 
 
 def run_moe_reference_per_tensor_scale_fp8(args):
@@ -779,68 +623,6 @@ def run_moe_reference_bf16_mxe2m1(args):
         args.gemm2_bias, args.act_type)
 
     return run_moe_dequant(args_dequant, "bf16"), args_dequant
-
-
-def quant_fp4(a, use_ue8m0=False, is_sf_swizzled_layout=True):
-    a_global_sf = (448 * 6) / a.float().abs().nan_to_num().max()
-    sf_vec_size = 16
-
-    a_fp4, a_sf = torch.ops.trtllm.fp4_quantize(a.cuda(), a_global_sf.cuda(),
-                                                sf_vec_size, use_ue8m0,
-                                                is_sf_swizzled_layout)
-
-    return a_fp4, a_sf, a_global_sf
-
-
-def quant_fp4_vec_size32(a, is_sf_swizzled_layout=True):
-    # Because of the gemm implementation, e2m1 will be dequantized into e4m3 before MMA.
-    # 448 is the max that e4m3 can hold.
-    a_global_sf = 448.0 / a.abs().nan_to_num().max().float()
-    sf_vec_size = 32
-    a_fp4, a_sf, rep_float = torch.ops.tensorrt_llm.float_to_e2m1_and_ufp8sf_scale(
-        (a.to(torch.float) * a_global_sf).cpu(), sf_vec_size, 1,
-        is_sf_swizzled_layout)
-    return a_fp4.cuda(), a_sf.cuda(), a_global_sf
-
-
-def quant_fp4_batches(a,
-                      num_experts,
-                      use_ue8m0=False,
-                      is_sf_swizzled_layout=True,
-                      vec_size=16):
-    quant_a = []
-    sfs = []
-    global_sfs = []
-    for i in range(num_experts):
-        if vec_size == 32 and not use_ue8m0:
-            a_fp4, a_sf, a_global_sf = quant_fp4_vec_size32(
-                a[i], is_sf_swizzled_layout)
-        else:
-            a_fp4, a_sf, a_global_sf = quant_fp4(a[i], use_ue8m0,
-                                                 is_sf_swizzled_layout)
-        quant_a.append(a_fp4)
-        sfs.append(a_sf)
-        global_sfs.append(a_global_sf)
-
-    result_quant_a = torch.stack(quant_a)
-    result_sfs = torch.stack(sfs)
-    result_global_sfs = torch.stack(global_sfs)
-
-    return result_quant_a, result_sfs, result_global_sfs
-
-
-def quant_dequant_fp4(a, use_ue8m0=False, is_sf_swizzled_layout=True):
-    a_global_sf = (448 * 6) / a.float().abs().nan_to_num().max()
-    sf_vec_size = 16
-
-    a_fp4, a_sf = torch.ops.trtllm.fp4_quantize(a.cuda(), a_global_sf.cuda(),
-                                                sf_vec_size, use_ue8m0,
-                                                is_sf_swizzled_layout)
-
-    a_pt = e2m1_and_ufp8_scale_to_float_tensor_v2(a_fp4.cpu(), a_sf.cpu(),
-                                                  1 / a_global_sf, sf_vec_size)
-
-    return a_pt.cuda(), a_global_sf
 
 
 def quant_fp8_per_tensor(a):
