@@ -185,7 +185,7 @@ class EngineRunner:
         )
         self.seed = seed
         self._batch_stack = contextlib.ExitStack()
-        self._input_ids: Optional[torch.Tensor] = None
+        self._static_input_ids: Optional[torch.Tensor] = None
         self._start_event: Optional[torch.cuda.Event] = None
         self._nvtx_message: Optional[str] = None
         self._replayed = None
@@ -195,8 +195,7 @@ class EngineRunner:
 
     def _before_replay(self, key, num_tokens, static_tensors, current_inputs) -> None:
         self._replayed = key
-        if self._input_ids is not None:
-            static_tensors["input_ids"][:num_tokens].copy_(self._input_ids[:num_tokens])
+        self._static_input_ids = static_tensors["input_ids"][:num_tokens]
         if self._start_event is not None:
             self._start_event.record()
         if self._nvtx_message is not None:
@@ -261,8 +260,8 @@ class EngineRunner:
         """One generation step of ``batch_size`` requests; the arguments mirror ``Runner``.
 
         Each request has ``seq_len_kv_cache`` cached tokens and ``seq_len_q`` tokens per step
-        (1 + the draft). The seeded input ids reach the model through the CUDA graph's static
-        inputs; without CUDA graphs a step feeds the dummy requests' own tokens.
+        (1 + the draft). Every request's input and draft tokens are seeded random ids, on the
+        CUDA graph and the eager path alike.
         """
         if run_type != "GEN":
             raise NotImplementedError("the engine path measures generation steps only")
@@ -274,18 +273,19 @@ class EngineRunner:
         fill_random_(self._cache_regions, self.seed)
         graph_runner = self.model_engine.cuda_graph_runner
         expect_graph = graph_runner is not None and graph_runner.enabled
-        self._input_ids = None
-        if expect_graph:
-            vocab_size = self.model_config.pretrained_config.vocab_size
-            generator = torch.Generator(device="cuda").manual_seed(self.seed)
-            self._input_ids = torch.randint(
-                0,
-                vocab_size,
-                (batch_size * seq_len_q,),
-                dtype=torch.int32,
-                device="cuda",
-                generator=generator,
-            )
+        # The requests carry the seeded ids, so the engine's own input path (whichever copy
+        # stage it defers to the graph) feeds them; the dummy requests' own tokens are all 1.
+        vocab_size = self.model_config.pretrained_config.vocab_size
+        generator = torch.Generator().manual_seed(self.seed)
+        input_ids = torch.randint(
+            0, vocab_size, (batch_size, seq_len_q), dtype=torch.int32, generator=generator
+        )
+        fed_ids = []
+        for request, ids in zip(batch.generation_requests, input_ids.tolist()):
+            request.get_last_tokens = lambda beam=0, token=ids[0]: token
+            request.py_draft_tokens = ids[1 : 1 + len(request.py_draft_tokens or [])]
+            fed_ids += [ids[0], *request.py_draft_tokens]
+        fed_ids = torch.tensor(fed_ids, dtype=torch.int32)
         enable_spec_decode = draft_len > 0 or (
             self.model_engine.spec_config is not None
             and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
@@ -329,6 +329,15 @@ class EngineRunner:
                         f"batch_size {batch_size} draft_len {draft_len} replayed "
                         f"{'no CUDA graph' if key is None else key}; capture this batch size "
                         "(batch_size goes into llm_args.cuda_graph_config.batch_sizes)"
+                    )
+                # The graph's static inputs after the replay: whichever stage copied them, the
+                # step must have run the seeded ids, not the dummy requests' tokens.
+                assert self._static_input_ids is not None
+                fed = self._static_input_ids[: fed_ids.numel()].cpu()
+                if not torch.equal(fed, fed_ids):
+                    raise RuntimeError(
+                        "the replayed step's input_ids are not the seeded ids; the engine's input "
+                        "path no longer reads the requests' tokens"
                     )
                 checked[0] = True
             if check and isinstance(outputs, dict):
