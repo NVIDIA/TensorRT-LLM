@@ -188,11 +188,10 @@ def test_augment_tokens_for_block_reuse_skips_out_of_slice_runs(monkeypatch):
     assert calls == []
 
 
-def test_augment_tokens_for_block_reuse_rejects_incomplete_run_metadata():
-    tokens = list(range(8))
-    manager = _make_manager(1000)
-    req = _make_request(
-        tokens,
+@pytest.mark.parametrize("manager_cls", [KVCacheManagerV2, MambaHybridCacheManagerV2])
+def test_unkeyed_context_advances_private_history(manager_cls):
+    request = _make_request(
+        list(range(8)),
         multimodal_hashes=[_HASH_INTS],
         multimodal_positions=[1],
         multimodal_lengths=[4],
@@ -200,9 +199,21 @@ def test_augment_tokens_for_block_reuse_rejects_incomplete_run_metadata():
         multimodal_run_positions=None,
         multimodal_run_lengths=None,
     )
-
-    with pytest.raises(ValueError, match="provided together"):
-        KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req, start=1, end=3)
+    cache = Mock(is_active=True, num_committed_tokens=0)
+    manager = object.__new__(manager_cls)
+    manager.vocab_size = 1000
+    manager.enable_block_reuse = manager._can_publish_block_reuse = True
+    manager.block_reuse_policy = resource_manager.BlockReusePolicy.ALL_REUSABLE
+    manager.kv_cache_type = resource_manager.CacheTypeCpp.SELF
+    manager._can_commit_generation_blocks = Mock(return_value=False)
+    manager.is_draft = manager._commit_branch_snapshots = False
+    manager._attention_cache_layout_policy = manager.conversation_manager = None
+    manager.kv_cache_map = {request.py_request_id: cache}
+    for end in (4, 8):
+        request.context_current_position = end
+        manager.update_context_resources(SimpleNamespace(context_requests=[request]))
+        cache.commit.assert_not_called()
+        assert cache.resize.called and cache.resize.call_args.args == (None, end)
 
 
 def test_block_reuse_metadata_rejects_non_cpu_tensors():

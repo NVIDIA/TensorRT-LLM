@@ -9966,10 +9966,11 @@ class PyExecutor:
 
     def _validate_request(self, request: LlmRequest) -> None:
         request.raise_if_validation_failed()
-        if getattr(self, "enable_kv_cache_reuse",
-                   False) and llm_request._has_media(request):
-            if not request.py_unkeyed_generation:
-                llm_request._check_mm_identity(request, request.prompt_len)
+        if ((getattr(self, "enable_kv_cache_reuse", False)
+             or getattr(self, "_kv_connector_moves_kv", False))
+                and (getattr(request, "multimodal_hashes", None) is not None
+                     or llm_request.is_unkeyed_request(request))):
+            llm_request._check_mm_identity(request, request.prompt_len)
 
         if getattr(self.model_engine, "_dspark_context_worker", False) is True:
             # Overlap can schedule another step before the context KV is sent.

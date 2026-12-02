@@ -48,7 +48,8 @@ from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          MultimodalItemMetadata, _as_cpu_tensor,
-                         _compute_mm_masks, get_multimodal_item_metadata)
+                         _compute_mm_masks, get_multimodal_item_metadata,
+                         warn_unkeyed_multimodal_request)
 # yapf: enable
 from .multimodal_data import MEDIA_MODALITIES, MultimodalHasher, _DecodedMedia
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
@@ -581,7 +582,7 @@ class BaseMultimodalInputProcessor(ABC):
         multimodal_uuids: dict[str, list[str | None]] | None,
         attached_items: dict[str, Any],
         processor_kwargs: dict[str, Any],
-    ) -> MultimodalInput:
+    ) -> MultimodalInput | None:
         """Locate each attached embedding using the mask consumed by fusion.
 
         Prompt positions and lengths cover embedding slots, excluding framing
@@ -595,9 +596,6 @@ class BaseMultimodalInputProcessor(ABC):
                 f"{type(self).__name__} must publish MultimodalItemMetadata "
                 "with output_embedding_lengths for attached embeddings")
         item_refs = item_metadata.item_refs
-        hashes, uuids = MultimodalHasher.hash_attached_embeddings(
-            self, item_metadata, multimodal_data["multimodal_embedding"],
-            attached_items, multimodal_uuids, processor_kwargs)
         spans = self.find_mm_item_positions(prompt_token_ids,
                                             item_refs,
                                             item_metadata,
@@ -611,11 +609,27 @@ class BaseMultimodalInputProcessor(ABC):
         maybe_compute_mm_embed_cumsum(prompt_token_ids,
                                       {"multimodal_data": multimodal_data},
                                       self)
-        return MultimodalInput.from_components(
-            [
+        embeddings = multimodal_data["multimodal_embedding"]
+        lengths = item_metadata.output_embedding_lengths
+        if (isinstance(embeddings, torch.Tensor)
+                and len(embeddings) != sum(lengths)
+                or not isinstance(embeddings, torch.Tensor)
+                and len(embeddings) != len(lengths)):
+            raise ValueError(
+                "Attached embeddings do not match the item metadata")
+        try:
+            hashes, uuids = MultimodalHasher.hash_attached_embeddings(
+                self, item_metadata, embeddings, attached_items,
+                multimodal_uuids, processor_kwargs)
+            digests = [
                 MultimodalHasher.hexdigest_to_int32(hashes[m][i])
                 for m, i in refs
-            ], layout.multimodal_positions, layout.multimodal_lengths,
+            ]
+        except (TypeError, ValueError, OSError, RuntimeError) as error:
+            warn_unkeyed_multimodal_request(str(error))
+            return None
+        return MultimodalInput.from_components(
+            digests, layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
             layout.multimodal_item_run_cu_offsets,
             layout.multimodal_run_positions, layout.multimodal_run_lengths)
@@ -1783,15 +1797,15 @@ def create_input_processor_with_hash(
                 inputs.get("multi_modal_uuids"),
                 hash_lib,
                 settings_digest=item_scopes)
-        except (TypeError, ValueError, OSError, RuntimeError) as error:
-            logger.warning(
-                f"Could not compute multimodal item identity: {error}")
-            return prompt_ids, extra
-        extra["multimodal_input"] = MultimodalInput.from_components(
-            [
+            digests = [
                 MultimodalHasher.hexdigest_to_int32(hashes[m][i])
                 for m, i in refs
-            ], layout.multimodal_positions, layout.multimodal_lengths,
+            ]
+        except (TypeError, ValueError, OSError, RuntimeError) as error:
+            warn_unkeyed_multimodal_request(str(error))
+            return prompt_ids, extra
+        extra["multimodal_input"] = MultimodalInput.from_components(
+            digests, layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
             layout.multimodal_item_run_cu_offsets,
             layout.multimodal_run_positions, layout.multimodal_run_lengths)

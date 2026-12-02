@@ -151,6 +151,7 @@ def route_client(tmp_path, request):
     def generate_async(*, inputs, **kwargs):
         captured["inputs"] = inputs
         captured["cache_salt"] = kwargs.get("cache_salt")
+        captured["disaggregated_params"] = kwargs.get("disaggregated_params")
         return SimpleNamespace(request_id=1, prompt_token_ids=RELAYED_TOKEN_IDS, finished=True)
 
     server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate_async)
@@ -196,19 +197,19 @@ def test_generation_only_isolates_relayed_media_without_a_context_identity(route
     body = _chat_body("image_url", {"request_type": "generation_only"})
     body["messages"][0]["content"][1] = _unreadable_image_part()
     body["cache_salt"] = "tenant"
-    salts = set()
-    for _ in range(2):
-        response = client.post("/v1/chat/completions", json=body)
-        assert response.status_code == 200, response.text
-        assert captured["inputs"]["prompt_token_ids"] == RELAYED_TOKEN_IDS
-        assert "multi_modal_data" not in captured["inputs"]
-        salts.add(captured["cache_salt"])
-    assert len(salts) == 2 and not salts.intersection({None, "tenant"})
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert captured["inputs"]["prompt_token_ids"] == RELAYED_TOKEN_IDS
+    assert "multi_modal_data" not in captured["inputs"]
+    assert captured["cache_salt"] == "tenant"
+    assert captured["disaggregated_params"].multimodal_positions == []
+    assert captured["disaggregated_params"].multimodal_lengths == []
 
     body["messages"][0]["content"] = "Continue."
     response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200, response.text
     assert captured["cache_salt"] == "tenant"
+    assert captured["disaggregated_params"].multimodal_positions is None
 
 
 def test_generation_only_never_loads_relayed_media(route_client):

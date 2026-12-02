@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..llm_request import LlmRequest
+from ..llm_request import LlmRequest, is_unkeyed_request
 
 # Prompt prefixes are compared in units of this many cache blocks.
 PREFIX_UNIT_BLOCKS = 8
@@ -125,6 +125,7 @@ class PrefixWaitPlanner:
             and req.py_request_id not in self._kv_cache_manager.kv_cache_map
             and not req.is_dummy_request
             and req.multimodal_hashes is None
+            and not is_unkeyed_request(req)
         )
 
     def _drop_finished_owners(self) -> None:

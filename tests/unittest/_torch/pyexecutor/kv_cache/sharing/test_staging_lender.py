@@ -4637,6 +4637,16 @@ UNNAMED = {
         "without digests",
         dict(py_multimodal_data=IMAGE, **DIGESTS),
     ),
+    "multimodal_without_runs": (
+        dict(
+            py_multimodal_data=IMAGE,
+            multimodal_hashes=DIGESTS["multimodal_hashes"],
+            multimodal_positions=[40],
+            multimodal_lengths=[16],
+        ),
+        "exact token runs",
+        dict(py_multimodal_data=IMAGE, **DIGESTS),
+    ),
     "encoder_input": (dict(encoder_input_tokens=list(range(300, 316))), "encoder input", {}),
 }
 
@@ -4655,7 +4665,7 @@ def test_a_request_whose_kv_its_names_miss_is_not_lent(kit, real_manager, case, 
     inputs, why, covered = UNNAMED[case]
     with real_manager() as mgr:
         source = carrying(kit, SOURCE, PROMPT, inputs)
-        kit.prefill(mgr, source)
+        kit.prefill(mgr, source, expect_commit="py_multimodal_data" not in inputs)
         target = carrying(kit, TARGET, OTHER_PROMPT, inputs)
         assert mgr.prepare_context(target)
         control = kit.published(mgr, OTHER, CONTROL_PROMPT, **covered)

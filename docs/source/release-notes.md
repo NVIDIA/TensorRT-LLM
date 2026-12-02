@@ -39,7 +39,7 @@ All published functionality in the Release Notes has been fully tested and verif
   Offline Python callers can still pass `format="pt"` to the image and video loaders or `image_data_format="pt"` to `default_multimodal_input_loader` to decode to tensors.
   Offline requests can reuse a `multi_modal_uuids` value across formats. The cache key also includes the submitted video content and its processing settings.
   For each modality in one request, pass either float inputs or decoded PIL/uint8 inputs. Mixing them raises a `ValueError`.
-  With reuse enabled, each decoder media item needs a digest and known token positions. Generation workers can serve a transferred request without an item record using request-local cache isolation. See the [multimodal input guide](features/multi-modality.md#mixing-image-and-video-representations).
+  If any media item lacks a digest or exact prompt token runs, the request runs without shared KV block reuse. Conflicting identity information still fails validation when reuse is enabled. See [multimodal cache identification](features/kvcache.md#multimodal-uuid-support-for-cache-identification).
   Raw Python image locators use the server loader's orientation and transparency handling. For Qwen, a floating NumPy image with values entirely within `[0, 1]` is assumed scaled. Set `images_kwargs.do_rescale=True` to interpret it as byte-scale.
 - <span style="color: red">**[BREAKING CHANGE] Unified multimodal processor metadata.**</span>
   Multimodal processor extensions now use `get_mm_item_metadata()` and

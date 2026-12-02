@@ -691,14 +691,17 @@ class GenerationResultBase:
                     ctx_usage=ctx_usage,
                 )
             if context_phase_params is not None:
-                existing_disagg_params = self.disaggregated_params
+                existing_disagg_params = self.disaggregated_params or DisaggregatedParams(
+                )
+                unkeyed = getattr(response_result, "unkeyed_request", False)
+                hashes = None if unkeyed else existing_disagg_params.multimodal_hashes
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
                 # `mrope_position_deltas_handle`. However, explicitly set
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
                 self._disaggregated_params = dataclasses.replace(
-                    existing_disagg_params or DisaggregatedParams(),
+                    existing_disagg_params,
                     request_type="context_only",
                     first_gen_tokens=[] if remote_tail_start is not None else
                     context_phase_params.first_gen_tokens,
@@ -710,10 +713,15 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
+                    # Empty spans distinguish unkeyed media from a text-only handoff.
+                    multimodal_positions=[]
+                    if unkeyed else existing_disagg_params.multimodal_positions,
+                    multimodal_lengths=[]
+                    if unkeyed else existing_disagg_params.multimodal_lengths,
+                    multimodal_hashes=hashes,
                     multimodal_input_layout=(
                         existing_disagg_params.multimodal_input_layout
-                        if existing_disagg_params is not None
-                        and existing_disagg_params.multimodal_hashes else None),
+                        if hashes else None),
                 )
 
             if (mm_embedding_handles :=
