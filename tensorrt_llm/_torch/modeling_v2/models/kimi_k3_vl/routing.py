@@ -209,8 +209,6 @@ def _unmet_settings(
             f"kv_cache_config.tokens_per_block {kv_cache_config.tokens_per_block}: the targets "
             f"need {_engine_settings.TOKENS_PER_BLOCK}"
         )
-    if kv_cache_config.enable_block_reuse:
-        unmet.append("kv_cache_config.enable_block_reuse true: the targets need it false")
     if kv_cache_config.use_kv_cache_manager_v2 is not True:
         unmet.append(
             f"kv_cache_config.use_kv_cache_manager_v2 {kv_cache_config.use_kv_cache_manager_v2}: "
