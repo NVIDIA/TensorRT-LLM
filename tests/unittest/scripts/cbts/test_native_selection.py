@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.command import dryrun
+from cbts.command.coverage.selection import artifact
 from cbts.command.native_common import native_impact_lines, native_inputs
 from cbts.coverage.collection.compact_db import merge_databases, write_leaf_database
 from cbts.coverage.collection.compiled_ops import (
@@ -627,3 +629,69 @@ def test_step5_selector_modes_borrowing_and_unchanged_no_row(
     recs, man = native_inputs(coverage_db=db_path)
     assert man == tmp_path / "native_prebuilt_imports.json"
     assert recs == [tmp_path / "native_build_record_x86_64.json"]
+
+
+def test_post5_artifact_native_inputs_and_groovy_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    groovy_text = (_REPO_ROOT / "jenkins/L0_MergeRequest.groovy").read_text(encoding="utf-8")
+    assert re.search(r'def\s+CBTS_NATIVE_MODE\s*=\s*"off"', groovy_text)
+
+    monkeypatch.setattr(
+        artifact,
+        "_fetch_build_artifact",
+        lambda rel: (
+            b'{"format": 3}'
+            if rel.endswith("native_prebuilt_imports.json")
+            else b'{"format": 2, "arch": "x86_64"}'
+        ),
+    )
+    out_dir = tmp_path / "saved_inputs"
+    saved = artifact.save_native_inputs(str(out_dir), 3063)
+    assert saved["native_prebuilt_imports.json"] == 3063
+    assert (out_dir / "native_prebuilt_imports.json").is_file()
+
+    # Regression guards: namespace alias (`tk::`), multiline `#define`, `#pragma`, `extern "C"`, and literal space
+    alias_files = {
+        "cpp/tensorrt_llm/kernels/k.h": "namespace tensorrt_llm::kernels { void runK(); }\n",
+        "cpp/tensorrt_llm/kernels/k.cu": (
+            '#include "tensorrt_llm/kernels/k.h"\n'
+            "namespace tensorrt_llm::kernels { void runK() { int x = 1; } }\n"
+        ),
+        "cpp/tensorrt_llm/thop/op.cpp": (
+            '#include "tensorrt_llm/kernels/k.h"\n'
+            "namespace tk = tensorrt_llm::kernels;\n"
+            "void wrapOp() { tk::runK(); }\n"
+            'TORCH_LIBRARY_FRAGMENT(trtllm, m) { m.def("k_op", &wrapOp); }\n'
+        ),
+    }
+    for rel, content in alias_files.items():
+        ap = tmp_path / rel
+        ap.parent.mkdir(parents=True, exist_ok=True)
+        ap.write_text(content, encoding="utf-8")
+    co_alias = NativeCheckout(tmp_path, read_source=alias_files.get)
+    idx_alias = NativeReferenceIndex(co_alias)
+    fc_alias = idx_alias.file_change_facts(
+        "cpp/tensorrt_llm/kernels/k.cu",
+        "@@ -2,1 +2,1 @@\n"
+        "-namespace tensorrt_llm::kernels { void runK() {} }\n"
+        "+namespace tensorrt_llm::kernels { void runK() { int x = 1; } }\n",
+    )
+    assert [e.key() for e in idx_alias.reach(fc_alias.facts).entries] == ["torch_op:trtllm::k_op"]
+    assert decompose_native_diff(
+        "cpp/a.cpp",
+        'const char* f() { return "a  b"; }\n',
+        '@@ -1,1 +1,1 @@\n-const char* f() { return "a b"; }\n+const char* f() { return "a  b"; }\n',
+    ).seeds
+    assert decompose_native_diff(
+        "cpp/a.h",
+        "#define M(x) \\\n    ((x) + 2)\n",
+        "@@ -1,2 +1,2 @@\n #define M(x) \\\n-    ((x) + 1)\n+    ((x) + 2)\n",
+    ).seeds
+    assert decompose_native_diff(
+        "cpp/a.cu",
+        "void kern() {\n#pragma unroll 4\n    for (int i = 0; i < 4; ++i) {}\n}\n",
+        "@@ -2,1 +2,1 @@\n-#pragma unroll 2\n+#pragma unroll 4\n",
+    ).seeds
+    ext_c = parse_cpp('extern "C" {\nvoid c_api_fn() {}\n}\n', path="cpp/a.cpp")
+    assert any(r.name == "c_api_fn" and r.extern_c for r in ext_c.regions)
