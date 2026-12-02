@@ -249,7 +249,11 @@ is missing, or `0` to skip. An unconfigured worker skips the optimized test.
 The test renders the recipe and runs the same evaluator with 100 questions and the recipe's `max_batch_size`
 as concurrency. The 45-minute timeout includes a cleanup reserve. Its criterion is at least
 95 correct answers, defined in `tests/integration/defs/accuracy/gsm8k_first100/criterion.json`
-and bound to the protocol manifest. Results go to
+and bound to the protocol manifest. On the same server load, the optimized QA case also
+checks DFlash acceptance against its entry in `tests/integration/defs/accuracy/references/acceptance_length.yaml`.
+It reads the speculative counters from each of the 100 scored replies and computes
+`1 + sum(accepted draft tokens) / sum(verification steps)`. Warmup and retried failures
+are excluded. A scored reply without valid counters fails the acceptance check. Results go to
 `<--output-dir>/nvfp4_serving_gsm8k_first100`.
 
 ## Comparing results
