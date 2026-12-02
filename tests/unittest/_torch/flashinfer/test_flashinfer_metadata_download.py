@@ -15,6 +15,7 @@
 
 import builtins
 import hashlib
+import inspect
 import multiprocessing
 import os
 import sys
@@ -23,6 +24,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -684,4 +686,151 @@ def test_flashinfer_metadata_native_recovery_after_owner_exit(
 
 
 def test_flashinfer_metadata_installation_is_active() -> None:
+    from flashinfer.jit import cubin_loader
+
     assert flashinfer_utils.IS_FLASHINFER_AVAILABLE
+    assert getattr(cubin_loader.download_file, "_trtllm_fmha_metadata_lock_timeout", False)
+
+
+@pytest.mark.parametrize("timeout_kind", ["positional-only", "keyword-only"])
+def test_flashinfer_metadata_installs_only_keyword_compatible_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    flashinfer_metadata: SimpleNamespace,
+    timeout_kind: str,
+) -> None:
+    import requests
+    from flashinfer.jit import cubin_loader
+
+    native = inspect.unwrap(cubin_loader.download_file)
+
+    def positional_adapter(
+        source: str,
+        destination: str,
+        retries: int = 4,
+        delay: int = 5,
+        timeout: int = 10,
+        lock_timeout: int = 30,
+        /,
+        session: requests.Session | None = None,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bool | None:
+        return native(
+            source,
+            destination,
+            retries,
+            delay,
+            timeout,
+            lock_timeout,
+            session,
+            expected_sha256=expected_sha256,
+        )
+
+    def keyword_adapter(
+        source: str,
+        destination: str,
+        retries: int = 4,
+        delay: int = 5,
+        timeout: int = 10,
+        session: requests.Session | None = None,
+        *,
+        lock_timeout: int = 30,
+        expected_sha256: str | None = None,
+    ) -> bool | None:
+        return native(
+            source,
+            destination,
+            retries,
+            delay,
+            timeout,
+            lock_timeout,
+            session,
+            expected_sha256=expected_sha256,
+        )
+
+    adapter = positional_adapter if timeout_kind == "positional-only" else keyword_adapter
+    monkeypatch.setattr(cubin_loader, "download_file", adapter)
+    artifacts = flashinfer_metadata
+    relative = "test/fmha/include/flashInferMetaInfo.h"
+    assert cubin_loader.get_artifact(relative, artifacts.header_sha256) == artifacts.content
+    artifacts.header.unlink()
+    installed = install_fmha_metadata_lock_timeout()
+    assert installed is (timeout_kind == "keyword-only")
+    if not installed:
+        assert cubin_loader.download_file is adapter
+    assert cubin_loader.get_artifact(relative, artifacts.header_sha256) == artifacts.content
+    assert artifacts.header.read_bytes() == artifacts.content
+    assert artifacts.requests == [artifacts.header_url, artifacts.header_url]
+
+
+@pytest.mark.parametrize("defaulted_paths", ["source", "destination", "both"])
+def test_flashinfer_metadata_preserves_defaulted_path_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    flashinfer_metadata: SimpleNamespace,
+    defaulted_paths: str,
+) -> None:
+    from flashinfer.jit import cubin_loader
+
+    artifacts = flashinfer_metadata
+    native = inspect.unwrap(cubin_loader.download_file)
+    defaults: dict[str, Any] = {}
+    arguments: dict[str, Any] = {"expected_sha256": artifacts.header_sha256}
+    for name, value in (("source", artifacts.header_url), ("destination", str(artifacts.header))):
+        if defaulted_paths == name or defaulted_paths == "both":
+            defaults[name] = value
+        else:
+            arguments[name] = value
+    adapter = partial(native, **defaults)
+    monkeypatch.setattr(cubin_loader, "download_file", adapter)
+    assert cubin_loader.download_file(**arguments)
+    assert artifacts.header.read_bytes() == artifacts.content
+    artifacts.header.unlink()
+    assert install_fmha_metadata_lock_timeout()
+    assert cubin_loader.download_file(**arguments)
+    assert artifacts.header.read_bytes() == artifacts.content
+    assert artifacts.requests == [artifacts.header_url, artifacts.header_url]
+
+
+def test_flashinfer_metadata_missing_downloader_stays_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from flashinfer.jit import cubin_loader
+
+    monkeypatch.delattr(cubin_loader, "download_file")
+    assert not install_fmha_metadata_lock_timeout()
+    assert not hasattr(cubin_loader, "download_file")
+
+
+@pytest.mark.parametrize("destination_kind", ["opaque", "bytes"])
+def test_flashinfer_metadata_unclassifiable_destination_is_delegated(
+    monkeypatch: pytest.MonkeyPatch,
+    flashinfer_metadata: SimpleNamespace,
+    destination_kind: str,
+) -> None:
+    from flashinfer.jit import cubin_loader
+
+    calls = []
+
+    def adapter(
+        source: str,
+        destination: object,
+        lock_timeout: object = 30,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bool:
+        calls.append((source, destination, lock_timeout, expected_sha256))
+        return True
+
+    artifacts = flashinfer_metadata
+    destination = (
+        object() if destination_kind == "opaque" else bytes(str(artifacts.header), "utf-8")
+    )
+    monkeypatch.setattr(cubin_loader, "download_file", adapter)
+    assert cubin_loader.download_file(
+        artifacts.header_url, destination, expected_sha256=artifacts.header_sha256
+    )
+    assert install_fmha_metadata_lock_timeout()
+    assert cubin_loader.download_file(
+        artifacts.header_url, destination, expected_sha256=artifacts.header_sha256
+    )
+    assert calls == [(artifacts.header_url, destination, 30, artifacts.header_sha256)] * 2

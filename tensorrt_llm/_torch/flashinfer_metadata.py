@@ -19,6 +19,7 @@ Only HTTP metadata downloads with an expected checksum and no supplied
 This is not an idle deadline or a guarantee covering the owner's entire transfer
 and retry budget. FlashInfer still owns its canonical lock, checksum recheck,
 temporary files, publication and cleanup. No progress observer is installed.
+Unclassifiable calls retain the native arguments and timeout.
 """
 
 import inspect
@@ -39,16 +40,21 @@ def install_fmha_metadata_lock_timeout() -> bool:
     except ImportError:
         return False
 
-    original = cubin_loader.download_file
+    original = getattr(cubin_loader, "download_file", None)
     if getattr(original, _INSTALLED_MARKER, False):
         return False
     try:
         signature = inspect.signature(original)
     except (TypeError, ValueError):
         return False
-    if (
-        not {"source", "destination", "lock_timeout", "expected_sha256"}
-        <= signature.parameters.keys()
+    if not {
+        "source",
+        "destination",
+        "lock_timeout",
+        "expected_sha256",
+    } <= signature.parameters.keys() or signature.parameters["lock_timeout"].kind not in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
     ):
         return False
 
@@ -59,15 +65,17 @@ def install_fmha_metadata_lock_timeout() -> bool:
         except TypeError:
             return original(*args, **kwargs)
         if "lock_timeout" not in arguments and arguments.get("expected_sha256") is not None:
-            source = arguments["source"]
+            source = arguments.get("source")
+            destination = arguments.get("destination")
+            if not isinstance(source, str) or not isinstance(destination, (str, Path)):
+                return original(*args, **kwargs)
             artifact_dir = cubin_loader.FLASHINFER_CUBIN_DIR / ArtifactPath.TRTLLM_GEN_FMHA
             if (
-                Path(arguments["destination"])
+                Path(destination)
                 in (
                     artifact_dir / "checksums.txt",
                     artifact_dir / "include" / "flashInferMetaInfo.h",
                 )
-                and isinstance(source, str)
                 and source.lstrip().lower().startswith(("http://", "https://"))
                 and not os.path.exists(source)
             ):
