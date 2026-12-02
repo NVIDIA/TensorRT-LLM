@@ -14751,9 +14751,9 @@ class PyExecutor:
         gate = self._io_gate
         if gate is None or gate.is_open:
             return
-        gate.wait(bypass=(self.is_shutdown or not self.active_requests
-                          or self._fetch_may_block
-                          or self.previous_batch is None))
+        gate.wait(
+            bypass=(self.is_shutdown or not self.active_requests
+                    or self._fetch_may_block or self.previous_batch is None))
 
     @nvtx_range("_handle_first_token_response")
     def _handle_first_token_response(self,

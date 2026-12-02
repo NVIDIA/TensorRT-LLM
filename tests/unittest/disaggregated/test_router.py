@@ -3762,9 +3762,17 @@ async def test_delegating_router_finish_worker_batches_and_respects_bypass():
 
     lb = LoadBalancingRouter(server_role=None, servers=["s1"])
     batched = await _run_worker(lb, 65, batch_enabled=True)
-    assert len(batched) == 2
-    assert len(batched[0]["items"]) == 64
-    assert batched[1] == {"role": "generation", "req_id": 64, "success": True}
+    assert batched == [
+        {
+            "role": "generation",
+            "items": [[rid, True] for rid in range(64)],
+        },
+        {
+            "role": "generation",
+            "req_id": 64,
+            "success": True,
+        },
+    ]
 
     disabled = await _run_worker(lb, 2, batch_enabled=False)
     assert disabled == [
@@ -3826,7 +3834,7 @@ async def test_conversation_router_balances_pinned_sessions_across_servers(
 
 @pytest.mark.asyncio
 async def test_coordinator_single_reaper_and_finish_batch():
-    """Single reaper expires stale reservations without per-request tasks and finish_batch works."""
+    """Single reaper expires stale reservations deterministically and supports finish_batch."""
     from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
                                                   DisaggServerConfig,
                                                   ServerRole)
@@ -3845,40 +3853,52 @@ async def test_coordinator_single_reaper_and_finish_batch():
     coordinator = DisaggCoordinatorService(
         config,
         lambda *args, **kwargs: None,
-        reservation_timeout_secs=0.20,
+        reservation_timeout_secs=0.08,
     )
     assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    try:
+        for rid in range(50):
+            await coordinator.select("generation", {}, rid, None)
+        reaper = coordinator._reaper_task
+        assert reaper is not None and not reaper.done()
+        assert len(coordinator._reservation_tasks) == 50
 
-    for rid in range(50):
-        await coordinator.select("generation", {}, rid, None)
-    reaper = coordinator._reaper_task
-    assert reaper is not None and not reaper.done()
-    assert len(coordinator._reservation_tasks) == 50
+        # Batch-finish 48 items through DisaggCoordinatorService.finish_batch.
+        await coordinator.finish_batch("generation",
+                                       [(rid, True) for rid in range(48)])
+        assert len(coordinator._reservation_tasks) == 2
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 2)
 
-    # Batch-finish 48 items through DisaggCoordinatorService.finish_batch.
-    await coordinator.finish_batch("generation",
-                                   [(rid, True) for rid in range(48)])
-    assert len(coordinator._reservation_tasks) == 2
-    assert (sum(st._num_active_requests
-                for st in coordinator.gen_router._server_state.values()) == 2)
+        # Signal completion when rid=49 expires; give rid=48 a long renewed TTL.
+        expired_49 = asyncio.Event()
+        orig_gen_finish = coordinator.gen_router.finish_request_by_id
 
-    # Renew rid=48 so rid=49 expires via the single reaper while rid=48 stays live.
-    await asyncio.sleep(0.10)
-    await coordinator.renew("generation", 48)
-    await asyncio.sleep(0.14)
-    assert ("generation", 49) not in coordinator._reservation_tasks
-    assert ("generation", 48) in coordinator._reservation_tasks
-    assert (sum(st._num_active_requests
-                for st in coordinator.gen_router._server_state.values()) == 1)
+        async def _track_gen_finish(req_id, success=True):
+            await orig_gen_finish(req_id, success)
+            if req_id == 49 and not success:
+                expired_49.set()
 
-    # Finishing the last reservation wakes the reaper and lets it exit cleanly.
-    await coordinator.finish("generation", 48, True)
-    assert coordinator._reservation_tasks == {}
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert coordinator._reaper_task is None
+        coordinator.gen_router.finish_request_by_id = _track_gen_finish
+        coordinator._reservation_timeout_secs = 60.0
+        await coordinator.renew("generation", 48)
+        await asyncio.wait_for(expired_49.wait(), timeout=2.0)
+        assert ("generation", 49) not in coordinator._reservation_tasks
+        assert ("generation", 48) in coordinator._reservation_tasks
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 1)
 
-    # Earlier deadline wakes a reaper already sleeping on a much longer lease.
+        # Finishing the last reservation wakes the reaper and lets it exit cleanly.
+        await coordinator.finish("generation", 48, True)
+        assert coordinator._reservation_tasks == {}
+        await asyncio.wait_for(reaper, timeout=2.0)
+        assert coordinator._reaper_task is None
+    finally:
+        await coordinator.stop()
+
+    # Earlier deadline wakes a reaper already waiting on a much longer lease.
     pooled_cfg = DisaggServerConfig(
         ctx_router_config=RouterConfig(type="load_balancing",
                                        server_role=ServerRole.CONTEXT),
@@ -3898,13 +3918,84 @@ async def test_coordinator_single_reaper_and_finish_batch():
         reservation_timeout_secs=0.05,
     )
     try:
-        # Arm a long pooled generation reservation first, then a short 50 ms ctx reservation.
+        assert isinstance(pooled_coord.ctx_router, LoadBalancingRouter)
+        ctx_expired = asyncio.Event()
+        orig_ctx_finish = pooled_coord.ctx_router.finish_request_by_id
+
+        async def _track_ctx_finish(req_id, success=True):
+            await orig_ctx_finish(req_id, success)
+            if req_id == 2 and not success:
+                ctx_expired.set()
+
+        pooled_coord.ctx_router.finish_request_by_id = _track_ctx_finish
+
+        # Arm the long pooled generation reservation first and yield so the
+        # reaper enters wakeup.wait() on the long lease before context arrives.
         await pooled_coord.select("generation", {}, 1, None)
+        await asyncio.sleep(0)
+        assert pooled_coord._reaper_wakeup is not None
+        assert not pooled_coord._reaper_wakeup.is_set()
         await pooled_coord.select("context", {}, 2, None)
-        await asyncio.sleep(0.12)
+        await asyncio.wait_for(ctx_expired.wait(), timeout=2.0)
         assert ("context", 2) not in pooled_coord._reservation_tasks
         assert ("generation", 1) in pooled_coord._reservation_tasks
         with pytest.raises(ValueError, match="pooled"):
             await pooled_coord.finish_batch("generation", [(1, True)])
     finally:
         await pooled_coord.stop()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
+    """Compacting >1024 stale heap entries preserves live reservations until expiry."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="round_robin",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.05,
+    )
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    try:
+        expired_ids = set()
+        all_expired = asyncio.Event()
+        orig_finish = coordinator.gen_router.finish_request_by_id
+
+        async def _track_finish(req_id, success=True):
+            await orig_finish(req_id, success)
+            if not success:
+                expired_ids.add(req_id)
+                if {1024, 1025}.issubset(expired_ids):
+                    all_expired.set()
+
+        coordinator.gen_router.finish_request_by_id = _track_finish
+
+        # Arm 1025 reservations, finish 1024 so stale entries remain, then arm
+        # one more (>1024 heap entries vs 2 live) to trigger compaction.
+        for rid in range(1025):
+            await coordinator.select("generation", {}, rid, None)
+        await coordinator.finish_batch("generation",
+                                       [(rid, True) for rid in range(1024)])
+        await coordinator.select("generation", {}, 1025, None)
+        assert len(coordinator._reservation_deadlines) == 2
+        assert len(coordinator._reservation_heap) == 2
+
+        await asyncio.wait_for(all_expired.wait(), timeout=2.0)
+        assert coordinator._reservation_tasks == {}
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 0)
+    finally:
+        await coordinator.stop()

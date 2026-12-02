@@ -2983,11 +2983,10 @@ class CoordinatorDelegatingRouter(Router):
         timeout_s = min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
         for attempt in range(1, COORDINATOR_FINISH_MAX_ATTEMPTS + 1):
             try:
-                async with self.session.post(
-                        f"{self._coordinator_url}/finish",
-                        data=payload,
-                        headers=_MSGPACK_HEADERS,
-                        timeout=timeout_s) as resp:
+                async with self.session.post(f"{self._coordinator_url}/finish",
+                                             data=payload,
+                                             headers=_MSGPACK_HEADERS,
+                                             timeout=timeout_s) as resp:
                     if resp.status in (400, 404):
                         self._batch_finish_supported = False
                         for rid, ok in batch:
@@ -2999,8 +2998,8 @@ class CoordinatorDelegatingRouter(Router):
                             body = msgpack.unpackb(raw_body, raw=False)
                         except Exception:  # noqa: BLE001
                             body = raw_body.decode(errors="replace")
-                        error = (body.get("error", body)
-                                 if isinstance(body, dict) else body)
+                        error = (body.get("error", body) if isinstance(
+                            body, dict) else body)
                         raise _CoordinatorFinishError(
                             resp.status,
                             f"coordinator /finish batch returned {resp.status}: {error}"

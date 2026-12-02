@@ -541,12 +541,16 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     current = self._reservation_deadlines.get(key)
                     if current is not None and current[1] == seq:
                         expired.append((key, seq, current[2]))
-                for key, seq, router in expired:
+
+                async def _release_one(
+                    entry: tuple[tuple[str, int], int, Router],
+                ) -> None:
+                    key, seq, router = entry
                     try:
                         async with self._reservation_lock(key):
                             current = self._reservation_deadlines.get(key)
                             if current is None or current[1] != seq:
-                                continue
+                                return
                             self._reservation_deadlines.pop(key, None)
                             timeout_s = self._reservation_timeout_for(router)
                             logger.warning(
@@ -559,6 +563,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
                             f"Failed releasing stale coordinator reservation for "
                             f"role={key[0]}, req_id={key[1]}: {e}"
                         )
+
+                if len(expired) == 1:
+                    await _release_one(expired[0])
+                elif expired:
+                    await asyncio.gather(*(_release_one(entry) for entry in expired))
         finally:
             if self._reaper_task is asyncio.current_task():
                 self._reaper_task = None
