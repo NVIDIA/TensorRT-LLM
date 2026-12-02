@@ -1481,7 +1481,7 @@ class CompactTPArgmax:
                 and ranks == 1
                 and head.bias is None
                 and local_vocab == vocab
-                and get_sm_version() in (100, 103)
+                and torch.cuda.get_device_capability(normalized.device) in ((10, 0), (10, 3))
             ):
                 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 

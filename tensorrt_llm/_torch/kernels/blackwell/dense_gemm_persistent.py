@@ -87,6 +87,11 @@ from .utils import (
     is_power_of_2,
 )
 
+
+def _identity_epilogue_op(x):
+    return x
+
+
 _NO_ALLOCATE_KWARGS = (
     {"l1c_evict_priority": CacheEvictionPriority.NO_ALLOCATE}
     if CacheEvictionPriority is not None
@@ -417,7 +422,7 @@ class PersistentDenseGemmKernel:
         c: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
-        epilogue_op: cutlass.Constexpr = lambda x: x,
+        epilogue_op: cutlass.Constexpr = _identity_epilogue_op,
         fp8_scale: Optional[cute.Tensor] = None,
         base_tensor: Optional[cute.Tensor] = None,
         argmax_tensor: Optional[cute.Tensor] = None,
@@ -436,6 +441,8 @@ class PersistentDenseGemmKernel:
 
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
+        if cutlass.const_expr(self.argmax_out and epilogue_op is not _identity_epilogue_op):
+            raise ValueError("argmax_out does not support custom epilogue_op")
         if cutlass.const_expr(self.argmax_out != (argmax_tensor is not None)):
             raise ValueError("argmax_out requires argmax_tensor and vice versa")
         if cutlass.const_expr(self.argmax_add_base != (base_tensor is not None)):

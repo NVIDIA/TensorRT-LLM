@@ -205,6 +205,10 @@ def test_fp8_head_feeds_the_chain_its_mxfp8_logits():
 @pytest.mark.parametrize("use_fp8", [False, True], ids=["bf16_k1", "mxfp8_k1"])
 def test_single_step_fused_add_base_argmax_and_graph(monkeypatch, use_fp8):
     """Single-step (K=1) full-vocab CompactTPArgmax fuses base + bias argmax in the GEMM epilogue."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("Fused Blackwell persistent GEMM add-base argmax requires CuTe DSL")
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("Fused Blackwell persistent GEMM add-base argmax requires SM100/SM103")
     if use_fp8:
