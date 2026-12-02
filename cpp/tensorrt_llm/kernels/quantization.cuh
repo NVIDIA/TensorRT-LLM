@@ -866,9 +866,9 @@ quantize_with_block_size(
 
     cudaGridDependencySynchronize();
 
-    // Global scaling factor applied to per-block SFs (next GEMM alpha = 448.f / (Alpha_A / 6.f)). Read after
-    // cudaGridDependencySynchronize() so device-side scale updates from the preceding kernel are visible under
-    // programmatic dependent launch.
+    // Per-tensor global scale, (448 * 6) / amax(input); the next GEMM alpha is 1 / (this scale * weight global scale).
+    // Read after cudaGridDependencySynchronize() so device-side scale updates from the preceding kernel are visible
+    // under programmatic dependent launch.
     [[maybe_unused]] float const SFScaleVal = (kUsesGlobalScale && SFScale != nullptr) ? SFScale[0] : 1.0f;
     // Input tensor batch/row/col loops.
     // Optimization: Iterate over actual rows first (hot path), then padding rows (cold path)
