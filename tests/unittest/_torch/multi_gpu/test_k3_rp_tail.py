@@ -78,11 +78,24 @@ def _setup(world_size):
     return rank
 
 
-def _run_rank_finish(world_size):
-    """The fused finish against the finish kernel + the attn_res kernel on its result."""
+def _run_rank_finish(world_size, entry_release_max_m=0):
+    """The fused finish against the finish kernel + the attn_res kernel on its result.
+
+    ``entry_release_max_m``: the entry release row limit of the early-poll kernel for this run
+    (``k3_attn_res._ENTRY_RELEASE_MAX_M``). Calls of up to that many rows release their dependent
+    grid at entry instead of after their last store; the results are the same bits.
+    """
     rank = _setup(world_size)
     from tensorrt_llm._torch.kernels.blackwell import k3_attn_res
     from tensorrt_llm._torch.kernels.blackwell import k3_lamport_ar as lamport
+
+    # (early poll, entry release) of every kernel the run asks for: arguments 10 and 13 of _compiled.
+    compiled, saved_limit = k3_attn_res._compiled, k3_attn_res._ENTRY_RELEASE_MAX_M
+    requested = []
+
+    def spy(*args):
+        requested.append((args[10], args[13]))
+        return compiled(*args)
 
     # The ops by name: ``torch.ops`` in a function shipped to the workers cannot be pickled.
     attn_ops = k3_attn_res
@@ -95,6 +108,8 @@ def _run_rank_finish(world_size):
 
     comm = MPI.COMM_WORLD
     try:
+        k3_attn_res._compiled = spy
+        k3_attn_res._ENTRY_RELEASE_MAX_M = entry_release_max_m
         mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
         allreduce = AllReduce(
             mapping=mapping, strategy=AllReduceStrategy.MNNVL, dtype=torch.bfloat16
@@ -229,9 +244,17 @@ def _run_rank_finish(world_size):
         assert checked > 0 and early_checked > 0
         assert comm.allreduce(bad) == 0, f"rank {rank}: {bad} bytes differ"
         assert k3_attn_res.MAX_TOKENS >= 64
+        # The entry release is a kernel variant of its own: every early-poll call takes it when the
+        # limit covers its rows (64: all of them), and no call takes it otherwise.
+        early_poll_calls = [released for early_poll, released in requested if early_poll]
+        assert early_poll_calls and all(r == (entry_release_max_m > 0) for r in early_poll_calls)
+        assert not any(released for early_poll, released in requested if not early_poll)
     except Exception:
         traceback.print_exc()
         raise
+    finally:
+        k3_attn_res._compiled = compiled
+        k3_attn_res._ENTRY_RELEASE_MAX_M = saved_limit
     return True
 
 
@@ -328,9 +351,12 @@ def _map(mpi_pool_executor, fn, *args):
 
 
 @skip_pre_blackwell
+@pytest.mark.parametrize("entry_release_max_m", [0, 64])
 @pytest.mark.parametrize("mpi_pool_executor", [2, 4], indirect=True)
-def test_k3_lamport_fused_finish(mpi_pool_executor):
-    assert all(r is True for r in _map(mpi_pool_executor, _run_rank_finish))
+def test_k3_lamport_fused_finish(mpi_pool_executor, entry_release_max_m):
+    """``entry_release_max_m`` 64: every early-poll call of the run (1 to 64 rows, eager and in a
+    CUDA graph) releases its dependents at entry."""
+    assert all(r is True for r in _map(mpi_pool_executor, _run_rank_finish, entry_release_max_m))
 
 
 @skip_pre_blackwell
