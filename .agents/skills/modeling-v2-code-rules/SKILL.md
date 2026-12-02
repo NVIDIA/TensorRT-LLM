@@ -50,8 +50,8 @@ used to fail later, at load or in its first step, is intended.
 
 ## Bounds
 
-- Stay inside the pull request. Code that was on `main` before the rules existed
-  is not covered by them. Do not rewrite it in passing. When the pull request
+- Stay inside the pull request. Code that was on the target branch before the
+  rules existed is not covered by them. Do not rewrite it in passing. When the pull request
   sets out to clean up such code, the parts its description names are in scope,
   and only those.
 - A clean-up that changes what a step runs, such as which kernel is picked, a

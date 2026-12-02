@@ -3,7 +3,8 @@
 
 # Modeling V2 code rules
 
-These rules say what Modeling V2 code looks like when it merges into `main`.
+These rules say what Modeling V2 code looks like when it merges into its target
+branch.
 They are for the people and agents who prepare or review a Modeling V2 pull
 request. The [README](README.md) explains how Modeling V2 works and how to add a
 family or a ModelCore. This file only says what merged code has to satisfy.
@@ -23,8 +24,9 @@ below names where its code is, and the README's
 - The rules describe merged code, not how to produce it. How to write the code,
   how to clean it up and which tests to run afterwards are decided by the author
   of the pull request and the model owner.
-- The rules apply to newly merged code. Code that was on `main` before these
-  rules existed may not follow them and carries no exception comments. When a
+- The rules apply to newly merged code. Code that was on the target branch
+  before these rules existed may not follow them and carries no exception
+  comments. When a
   pull request changes such a file, the rules cover the code it adds or changes,
   not the rest of the file.
 - A pull request can also clean up code that predates the rules. Its description
@@ -50,6 +52,10 @@ below names where its code is, and the README's
 | `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
 | Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
 | Acceptance length | With speculative decoding on, the average number of tokens accepted per step. |
+| Modality | A kind of media input: image, video or audio. |
+| Encoder tower | The encoder of one or more modalities, for example a vision tower that handles images and video. Also called an encoder. |
+| Routed composite | A multimodal model that routing can return: a decoder together with its encoder towers. One composite can have a vision tower for images and video and a separate audio tower. |
+| Multimodal item | The unit that a tower encodes independently, such as one image, one video or one audio clip. An item can hold several frames. |
 | Model owner | The person responsible for the family or the ModelCore. Families record their owners in `.github/CODEOWNERS`. |
 | pre-merge, post-merge, QA | The three CI stages: before merging, after merging, and before a release. |
 
@@ -192,11 +198,11 @@ known in advance, and a performance test takes the same path as serving.
   it is: a base class or an interface through which the engine runs the model
   is a runtime interface and can be subclassed, and code that computes part of
   the model, such as a layer, an attention backend or fused MoE, is Modeling V1
-  model code. A kernel is a kernel wherever it is, and is called through an op.
-  This holds in every part of the ModelCore, including the paths for shapes a
-  fast path does not cover and weight loading. Every kernel the ModelCore runs
-  then has an op with a reference, and a change to Modeling V1 does not change
-  what the ModelCore computes.
+  model code. This holds in every part of the ModelCore, including the paths
+  for shapes a fast path does not cover and weight loading. A kernel is a kernel
+  wherever its code is: when `forward` runs it on every step, it is called
+  through an op (see Op). Every such kernel then has an op with a reference, and
+  a change to Modeling V1 does not change what the ModelCore computes.
 
 **Suggestions**
 
@@ -284,21 +290,26 @@ Optimizing one kind of step does not affect another.
 **Code.** Subclasses of `OpWrapper`. They usually live in `ops/` of a family or
 a ModelCore, and in `catalog/`.
 
-**Purpose.** There are two. First, every kernel call has an explicit contract:
-what it computes, which inputs it must not get, and which input configurations
-it was verified on. When a kernel is replaced or fused, what has to change is
-then clear. Second, every kernel has a reference written in plain PyTorch, so
-each kernel can be checked numerically on its own. An accuracy test of the whole
-model does not detect small numerical errors, so the numerical check is made at
-this layer.
+**Purpose.** Ops and kernels serve performance: they are the code that `forward`
+runs on every step, and the code that gets replaced, fused and tuned. The op
+layer does two things for these kernels. First, every kernel call has an
+explicit contract: what it computes, which inputs it must not get, and which
+input configurations it was verified on. When a kernel is replaced or fused,
+what has to change is then clear. Second, every kernel has a reference written
+in plain PyTorch, so each kernel can be checked numerically on its own. An
+accuracy test of the whole model does not detect small numerical errors, so the
+numerical check is made at this layer.
 
 **Rules**
 
-- Model code calls kernels only through ops, which are subclasses of
-  `OpWrapper`. An op has no state. Weights and configuration are passed as
-  arguments. Plain PyTorch operations, such as a residual add, a reshape or
-  `F.linear`, are not kernels in this sense: `forward` and modules call them
-  directly.
+- A kernel that `forward` runs on every step is called only through an op, a
+  subclass of `OpWrapper`. An op has no state. Weights and configuration are
+  passed as arguments. Plain PyTorch operations, such as a residual add, a
+  reshape or `F.linear`, are not kernels in this sense: `forward` and modules
+  call them directly.
+- A helper that runs once, at load, does not have to be an op, even when it is
+  written in Triton or CuTe DSL. It then has no comparison with a reference;
+  for code that runs once, that is not worth an op.
 - Every op has three things: `reference`, a reference implementation in plain
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
   with the reason it is there; and a test that runs the op on its `CELLS` and
@@ -510,9 +521,9 @@ in the stage that fits its cost and its value.
   possible in that one load: GSM8K, acceptance length, long context and other
   checks run one after another.
 - List the features to verify first, then pick the fewest deployments that cover
-  them. A feature is one way the model is used, such as speculative decoding,
-  long context or multimodal input. Every feature is covered by at least one
-  deployment. Combinations of features do not all have to be tested. Parallel
+  them. A feature is one way the model is used, such as speculative decoding or
+  long context. For a model that accepts them, image, video and audio input are
+  three features. Every feature is covered by at least one deployment. Combinations of features do not all have to be tested. Parallel
   layouts and GPU architectures are not features: the case of each ModelCore
   covers its own. For a ModelCore that serves several, which of them get a case
   is the model owner's decision.
