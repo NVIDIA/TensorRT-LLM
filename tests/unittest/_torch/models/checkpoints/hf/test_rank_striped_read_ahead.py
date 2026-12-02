@@ -418,6 +418,38 @@ def test_kv_cache_host_tier_counts_reclaimable_file_cache(monkeypatch):
     assert limits.local_ranks == 4
 
 
+def test_integrated_gpu_auto_host_tier_respects_cgroup_v1(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as manager
+
+    gib = 1 << 30
+    _fake_files(
+        monkeypatch,
+        {
+            "/proc/self/cgroup": "5:memory:/job",
+            "/proc/meminfo": f"MemAvailable: {80 * gib // 1024} kB",
+            "/sys/fs/cgroup/memory/job/memory.limit_in_bytes": str(16 * gib),
+            "/sys/fs/cgroup/memory/job/memory.usage_in_bytes": str(8 * gib),
+        },
+    )
+    monkeypatch.setattr(
+        read_ahead, "effective_available_host_memory", _EFFECTIVE_AVAILABLE_HOST_MEMORY
+    )
+    monkeypatch.setattr(
+        read_ahead.psutil, "virtual_memory", lambda: SimpleNamespace(available=80 * gib)
+    )
+    monkeypatch.setattr(
+        manager.Distributed, "get", lambda mapping: SimpleNamespace(local_world_size=1)
+    )
+    monkeypatch.setattr(manager.torch.cuda, "mem_get_info", lambda: (60 * gib, 128 * gib))
+
+    limits = manager.get_host_memory_limits(Mapping())
+    available = manager._get_available_memory_for_auto_host_tier(True, limits.mem_available)
+    quota = manager._compute_auto_host_tier_quota(
+        6 * gib, limits.local_ranks, available, float("inf"), shares_device_memory=True
+    )
+    assert quota == gib
+
+
 def test_mapping_mismatch_coordinates_fallback_before_reader_setup(monkeypatch):
     class _Communicator:
         @staticmethod
