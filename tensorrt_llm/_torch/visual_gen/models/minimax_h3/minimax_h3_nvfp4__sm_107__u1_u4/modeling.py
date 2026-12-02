@@ -50,7 +50,7 @@ from ..transformer_minimax_h3 import (
     MiniMaxH3TransformerBlock,
 )
 from .config import SCENARIO
-from .kernels.fused_fp8_qk import fusion_mode, qk_static_descale, set_reduce_group, static_descale
+from .kernels.fused_fp8_qk import diagnostics_enabled, fusion_mode, set_reduce_group, static_descale
 from .kernels.fused_out_a2a import OUT_A2A_FP4_ENABLED, h3_out_a2a_fp4
 from .kernels.fused_out_quant import OUT_QUANT_ENABLED, h3_out_quant_fp4
 from .kernels.fused_out_quant import static_nvfp4_input as _static_nvfp4_input
@@ -139,12 +139,14 @@ class ScenarioAttention(MiniMaxH3Attention):
             qkv = self.qkv_proj(hidden_states)
             cos, sin = rotary_emb
             fp8_device = getattr(hidden_states, "fp4_tensor", hidden_states).device
+            # Only the static mode reads a per-layer table here; qkstatic takes its fixed Q / K
+            # descale inside the op and dynamic needs none, so the traced path stays layer-free.
             if fusion_mode() == "static":
                 descale_in = static_descale(self.layer_idx, fp8_device)
-            elif fusion_mode() == "qkstatic":
-                descale_in = qk_static_descale(self.head_dim, fp8_device)
+                layer_idx = int(self.layer_idx)
             else:
                 descale_in = None
+                layer_idx = int(self.layer_idx) if diagnostics_enabled() else -1
             valid_len = None
             if key_padding_mask is not None:
                 # Trailing padding; the mask spans the full sequence, this rank holds rows
@@ -164,7 +166,7 @@ class ScenarioAttention(MiniMaxH3Attention):
                     float(self.norm_q.variance_epsilon),
                     self.local_num_attention_heads,
                     self.head_dim,
-                    int(self.layer_idx),
+                    layer_idx,
                     valid_len,
                     ulysses,
                 )
@@ -195,7 +197,7 @@ class ScenarioAttention(MiniMaxH3Attention):
                 float(self.norm_q.variance_epsilon),
                 self.local_num_attention_heads,
                 self.head_dim,
-                int(self.layer_idx),
+                layer_idx,
                 valid_len,
             )
             hidden_states = self._attn_impl(

@@ -717,7 +717,9 @@ def _qk_norm_rope_fp8_impl(
     grid = (rows,)
     qk_static = _MODE == "qkstatic"
     if qk_static and static_descale is None:
-        raise ValueError("fp8_scale_fusion=qkstatic needs the qk_static_descale table")
+        # Looked up here, outside the traced forward: the lookup is a compiler-disabled call, which
+        # in a compiled block is a graph break.
+        static_descale = qk_static_descale(head_dim, qkv.device)
     if _split_launch():
         descale, static, sat = _qk_norm_rope_fp8_split(
             qkv,
@@ -1600,6 +1602,15 @@ def static_descale(layer_idx: int, device: torch.device) -> torch.Tensor:
 
 _AMAX_LOG = None  # optional amax / saturation diagnostic logs are disabled by default
 _SAT_LOG = None
+
+
+def diagnostics_enabled() -> bool:
+    """Whether the ops record amax / saturation diagnostics per layer. With them off the caller
+    passes no layer index, so a compiled block reads no per-layer integer and the blocks share
+    one compiled graph instead of one guarded entry per layer."""
+    return _AMAX_LOG is not None or _SAT_LOG is not None
+
+
 _RUNNING: Dict[int, torch.Tensor] = {}
 _SAT: Dict[int, torch.Tensor] = {}
 _SAT_CALLS: Dict[int, int] = {}
