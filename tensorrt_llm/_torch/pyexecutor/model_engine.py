@@ -920,6 +920,14 @@ class ModelEngine:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return
 
+        # Mixed batches require decode support even when capture uses only prefill.
+        model_config = getattr(self.model, "model_config", None)
+        if model_config is not None:
+            for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
+                layer = layer_ref()
+                if layer is not None:
+                    layer.validate_breakable_cuda_graph()
+
         if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
             return
         decoder_model = getattr(self.model, "llm", None)

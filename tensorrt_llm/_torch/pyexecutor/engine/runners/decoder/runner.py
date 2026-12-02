@@ -1085,7 +1085,7 @@ class DecoderRunner(ScheduledModelRunner):
         if moe_reclaimer is not None:
             moe_scope = moe_reclaimer.forward(warmup=is_dummy, num_tokens=metadata.num_tokens)
         with reclaim_scope, moe_scope:
-            return self._model_caller(**kwargs)
+            return self._model_caller(moe_graph_padding=self._inputs.moe_graph_padding, **kwargs)
 
     @nvtx_range("_forward_step")
     def _forward_step(
