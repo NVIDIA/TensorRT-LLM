@@ -1130,6 +1130,7 @@ def test_deco_recipe_selects_deco_in_every_attention_layer(require_deco_kernels)
     blocks = [*model.transformer_blocks, *model.token_refiner.refiner_blocks]
     assert len(blocks) == 2
     for block in blocks:
+        assert isinstance(block, (h3.MiniMaxH3TransformerBlock, h3.MiniMaxH3TokenRefinerBlock))
         assert isinstance(block.attn.attn, H3DenseAttention) and block.attn.attn.deco
 
 

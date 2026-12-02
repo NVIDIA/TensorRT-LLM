@@ -75,6 +75,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "cfg_size=1, ring_size=1, attn2d_size=(1, 1), and "
                     "tp_size * ulysses_size=world_size."
                 )
+            assert vgm is not None
             if vgm.ulysses_size > 1 and not takes_key_padding_mask(pipeline_config.attention):
                 raise NotImplementedError(
                     f"MiniMax-H3 Ulysses requires {PADDED_ATTENTION}. Other attention "

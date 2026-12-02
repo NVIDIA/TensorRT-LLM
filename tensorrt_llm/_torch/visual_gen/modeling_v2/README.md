@@ -3,7 +3,13 @@
 
 # VisualGen Modeling V2
 
-Keep changes for one deployment local to its pipeline so developers can merge work on different deployments independently. A **target** is a pipeline for a checkpoint or deployment. A **family** owns the code its targets share. The public VisualGen API and CLI work across implementations. [LLM Modeling V2 guide](../../modeling_v2/README.md)
+VisualGen Modeling V2 inherits the idea of [LLM Modeling V2](../../modeling_v2/README.md) by decoupling modeling code per model family for engineering efficiency, while the public VisualGen API and CLI work across implementations.
+
+Keep changes for one deployment local to its pipeline so developers can merge work on different deployments independently. Three concepts organize the tree:
+
+- A **target** is a pipeline (such as `XyzPipeline.forward()`) for a checkpoint or deployment scenario like NVFP4 or parallelism.
+- A **family** owns the router and shared components, ops, or kernels reused by its sibling targets.
+- The **catalog** holds model-agnostic operations with explicit inputs, a reference implementation, and unit tests so different families can reuse them unchanged.
 
 ## Architecture
 

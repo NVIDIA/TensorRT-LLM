@@ -42,8 +42,7 @@ python models/qwen_image_edit.py --visual_gen_args configs/qwen-image-edit-2511-
 python models/hunyuan_t2v.py --visual_gen_args configs/hunyuan-t2v-fp8-1gpu.yaml
 ```
 
-See the [MiniMax-H3 notes](../../docs/source/models/visual-generation.md#minimax-h3-notes)
-for supported tasks, the TRTLLM attention restriction, and checkpoint licensing.
+The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory; obtain legal approval before downloading or running the weights.
 
 Install deps from the repo root: `pip install -r requirements-dev.txt`.
 
