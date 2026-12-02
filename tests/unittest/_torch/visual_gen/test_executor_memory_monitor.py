@@ -310,6 +310,68 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         assert exec0.memory_monitor._report_hmac_key == key
         assert exec1.memory_monitor._report_addr == endpoint
         assert exec1.memory_monitor._report_hmac_key == key
+
+        # _drain_registrations bounds continuously readable traffic by count, deadline, and stop.
+        recv_count = [0]
+
+        class _AlwaysReadableQueue:
+            socket = SimpleNamespace(poll=lambda timeout=0: 1)
+
+            def setup_lazily(self):
+                pass
+
+            def _recv_data(self, return_identity=False):
+                recv_count[0] += 1
+                if recv_count[0] > 64:
+                    raise AssertionError("unbounded registration drain")
+                return ("hello", 0), b"peer-0"
+
+        fake_gatherer = object.__new__(MemoryReportGatherer)
+        fake_gatherer._world_size = 2
+        fake_gatherer._queue = _AlwaysReadableQueue()
+        fake_gatherer._stop = threading.Event()
+        fake_gatherer._peers = {}
+        fake_gatherer._drain_registrations(time.monotonic() + 10.0)
+        assert recv_count[0] == 16 and fake_gatherer._peers == {0: b"peer-0"}
+
+        recv_count[0] = 0
+        fake_gatherer._drain_registrations(time.monotonic() - 1.0)
+        assert recv_count[0] == 0, "expired deadline must stop registration drain"
+
+        fake_gatherer._stop.set()
+        fake_gatherer._drain_registrations(time.monotonic() + 10.0)
+        assert recv_count[0] == 0, "stop event must stop registration drain"
+
+        # _stop_report_listener retains the live thread reference if a report is still in flight,
+        # then clears it and stops cleanly once the report finishes.
+        report_started = threading.Event()
+        release_report = threading.Event()
+
+        def _blocking_report(tag, rank=None, **kw):
+            report_started.set()
+            release_report.wait(10.0)
+            return {"tag": tag, "rank": rank, "status": "ok", "groups": {}}
+
+        gather_thread = None
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(triggers, "report_now", _blocking_report)
+                gather_thread = threading.Thread(target=lambda: gatherer.gather(timeout=5.0))
+                gather_thread.start()
+                assert report_started.wait(2.0)
+                live_thread = monitor._report_thread
+                assert live_thread is not None
+                t0 = time.monotonic()
+                assert monitor._stop_report_listener() is False
+                assert time.monotonic() - t0 < 5.0
+                assert monitor._report_thread is live_thread and live_thread.is_alive()
+                release_report.set()
+                assert monitor._stop_report_listener() is True
+                assert monitor._report_thread is None and not live_thread.is_alive()
+        finally:
+            release_report.set()
+            if gather_thread is not None:
+                gather_thread.join(timeout=5.0)
     finally:
         monitor.release()
         monitor.release()
