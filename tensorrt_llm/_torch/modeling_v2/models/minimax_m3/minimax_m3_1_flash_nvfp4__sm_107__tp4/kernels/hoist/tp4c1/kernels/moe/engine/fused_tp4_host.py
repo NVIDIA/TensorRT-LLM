@@ -6,11 +6,11 @@ config)."""
 import contextlib
 import json
 
-from ....runtime.knobs import KNOBS as _K
 from ..knobs import knob
 
 
 def _over():
+    """The TP4 engine keys (TP4_MOE_OVER, bound at load by the moe variants' make from their b2img param)."""
     return json.loads(knob("fused_tp4_engine_cfg", '{"b2img": 1}') or "{}")
 
 
@@ -29,19 +29,6 @@ def _patched():  # compat: comm's TP4 per-token factory still wraps hoist._c1_bu
         yield
     finally:
         hoist._c1_build = orig
-
-
-@contextlib.contextmanager
-def _nsh(n):  # compat: as _patched
-    old = _K.get("H4_NSH4")
-    _K["H4_NSH4"] = str(n)  # h4/k3.py reads it at build (shared CTAs at <= 4 rows; TP4 default 24)
-    try:
-        yield
-    finally:
-        if old is None:
-            _K.pop("H4_NSH4", None)
-        else:
-            _K["H4_NSH4"] = old
 
 
 def _sht_n(blk, n):

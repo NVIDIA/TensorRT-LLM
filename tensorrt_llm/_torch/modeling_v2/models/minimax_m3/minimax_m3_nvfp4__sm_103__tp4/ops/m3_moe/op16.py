@@ -12,9 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host side of ``m3_moe16`` (m3_moe16_kernel.py): the MiniMax-M3 MoE layer (fused router + routed experts + shared
-expert) for 9..16 decode tokens on one TP4 rank. The 1..8-token engine (op.M3MoeState) is untouched; select this
-state only for num_tokens > 8.
+"""Host side of ``m3_moe16`` (the family's ``kernels/m3_moe/m3_moe16_kernel.py``): the MiniMax-M3 MoE layer
+(fused router + routed experts + shared expert) for 9..16 decode tokens on one TP4 rank. The 1..8-token engine
+(op.M3MoeState) is untouched; select this state only for num_tokens > 8.
 
 Output: bf16 [M, 6144] = bf16(shared + routed), the routed part bit for bit TRTLLM-Gen's fused MoE on the fp32 router
 GEMV logits (m3_router_gemv's math), the shared part as the in-model m3_mx_gemv shared expert.
@@ -33,11 +33,11 @@ the B1 counter, so nothing is reset between calls (graph replay safe).
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import torch
 
+from ....kernels.m3_moe import M3_MOE16_KERNEL_PATH
 from .op import (
     HIDDEN,
     SHARED_CTAS,
@@ -122,7 +122,7 @@ def make_phase_plan16(num_ctas: int, m_max: int, lag: int = 2, perm: bool = True
     return plan, max(nbs)
 
 
-_ENGINE16_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m3_moe16_kernel.py")
+_ENGINE16_PATH = M3_MOE16_KERNEL_PATH
 M16_MIN_TOKENS, M16_MAX_TOKENS = 9, 16
 # Default routed CTAs (beside the SHARED_CTAS shared-expert CTAs).
 M16_NUM_CTAS = 128

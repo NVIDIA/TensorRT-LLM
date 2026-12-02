@@ -3,7 +3,7 @@
 """The decode producer of one packed head, for the QKV GEMV's producer epilogue (``QKV_PRODUCER_FOLD``): q / k /
 index-q / index-k RMSNorm + NeoX partial RoPE, NVFP4 K / V and FP8 index-K cache insert, FP8 q / index-q out.
 
-Bit for bit ``torch.ops.trtllm.minimax_m3_sm107_tp2_producer_pw`` (cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp2/
+Bit for bit ``family_ops().minimax_m3_sm107_tp2_producer_pw`` (cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp2/
 producerPw2.cu, m3_producer_kernel) at the TP2 geometry: 32 query heads, 2 KV heads, 2 index-q heads and one index-K
 head, head_dim 128, rotary_dim 64, page 128. The sm_107 TP8 target's m3_layer.phase_producer at these heads: lane l of
 the calling warp holds elements [4l, 4l + 4) of the head exactly as the C++ kernel's warp, so every reduction (the RMS

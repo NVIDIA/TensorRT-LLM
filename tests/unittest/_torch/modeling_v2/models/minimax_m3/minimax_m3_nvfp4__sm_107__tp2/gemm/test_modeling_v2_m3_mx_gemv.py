@@ -64,25 +64,40 @@ def test_certified_cells(cell) -> None:
     compare(out, op.reference(xq, xsf, w, wsf))
 
 
-def test_an_unserved_shape_returns_none() -> None:
-    """Shapes outside the tuned table fall back at the call site; the op says so rather than computing."""
+def _unserved_shape():
     _, xq, xsf, w, wsf = build(256, 512, 1, seed=1)
-    assert op(xq, xsf, w, wsf) is None
+    return (xq, xsf, w, wsf), None
 
 
-def test_guard_refuses_linear_activation_scales() -> None:
-    """A linear [M, K / 32] scale buffer is read as the swizzled one."""
+def _linear_activation_scales():
     x, _, _, w, wsf = build(6144, 4096, 4, seed=2)
     xq, xsf = torch.ops.trtllm.mxfp8_quantize(x, False)
-    with pytest.raises(AssertionError, match="swizzled"):
-        with validating(op):
-            op(xq.view(4, 4096), xsf, w, wsf)
+    return (xq.view(4, 4096), xsf, w, wsf), "swizzled"
 
 
-def test_guard_refuses_a_strided_weight() -> None:
+def _strided_weight():
     _, xq, xsf, w, wsf = build(6144, 4096, 1, seed=3)
     wide = torch.zeros(6144, 8192, dtype=w.dtype, device="cuda")
     wide[:, :4096] = w
-    with pytest.raises(AssertionError, match="contiguous e4m3"):
+    return (xq, xsf, wide[:, :4096], wsf), "contiguous e4m3"
+
+
+#: Operands the kernel would compute a wrong result on: a shape outside the tuned table (the op returns None and the
+#: call site falls back), a linear [M, K / 32] scale buffer (read as the swizzled one), a strided weight (read as
+#: contiguous).
+GUARDS = {
+    "unserved shape": _unserved_shape,
+    "linear activation scales": _linear_activation_scales,
+    "strided weight": _strided_weight,
+}
+
+
+@pytest.mark.parametrize("case", list(GUARDS))
+def test_guard_refuses_operands_it_would_compute_wrong(case) -> None:
+    args, match = GUARDS[case]()
+    if match is None:
+        assert op(*args) is None
+        return
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(xq, xsf, wide[:, :4096], wsf)
+            op(*args)

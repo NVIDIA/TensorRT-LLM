@@ -10,10 +10,12 @@ reports a miss (``ops/m3_report.capture_missed``) and gets None (the caller then
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import m3_report
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import (
+    m3_sampled_accept_sm107 as m3_sampled_accept,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops import (
     m3_draft_step,
-    m3_report,
-    m3_sampled_accept,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -36,6 +38,9 @@ def _refuse(*args, **kwargs):
 def test_a_capture_without_the_workspace_misses_instead_of_creating_it(
     monkeypatch, module, creator
 ):
+    # Kept (graph-specific, not a per-op graph test): what is checked is the workspace lookup's behavior inside a
+    # capture (a miss and None instead of a collective allocation mid-capture), which exists only under capture and
+    # is no op's result; nothing is replayed.
     monkeypatch.setattr(module, "_WS", None)
     owner, _, attr = creator.rpartition(".")
     monkeypatch.setattr(getattr(module, owner) if owner else module, attr, _refuse)

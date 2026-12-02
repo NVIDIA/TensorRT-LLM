@@ -2,18 +2,57 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fake implementations of the MiniMax-M3 decode ops for compile and fake-tensor tracing.
 
-Target packages register these implementations when imported after routing.
+The ops are the family library's (csrc/m3/, namespace mv2_minimax_m3). The family's fake_ops.py registers these
+fakes, calling :func:`register` with that namespace, when the library opens (a fake for an op the library does not
+define would fail the load). The MiniMax-M3 target packages import this module (it used to register the
+torch.ops.trtllm fakes): importing it opens the family library, so the fakes exist before anything traces a target
+(a first ``family_ops()`` inside a torch.compile trace could not open it).
 """
+
+import re
+import sys
 
 import torch
 
+from ...._native import NativeLoadError
+from ...._router_index import NoTarget
 
-@torch.library.register_fake("trtllm::minimax_m3_mxfp8_low_m_gemm")
-def _(x, w, wsf, warps, cluster_k, row_tiles, pdl):
-    return x.new_empty((x.shape[0], w.shape[0]))
+_FAKES = []
 
 
-@torch.library.register_fake("trtllm::minimax_m3_router_gemv")
+def _fake(name, target=None):
+    """Record a fake of ``<ns>::<name>``, or of the target's ``<ns>_<target>::<name>`` (ops a target keeps in its own
+    csrc/)."""
+
+    def record(fn):
+        _FAKES.append((name, target, fn))
+        return fn
+
+    return record
+
+
+def register(ns: str) -> None:
+    """Register the fakes below as ``<ns>::<op>`` (``<ns>_<target>::<op>`` for a target's op, when this library
+    carries the target)."""
+    for name, target, fn in _FAKES:
+        op_ns = ns if target is None else f"{ns}_{re.sub('_{2,}', '_', target)}"
+        if target is not None and not hasattr(getattr(torch.ops, op_ns), name):
+            continue
+        torch.library.register_fake(f"{op_ns}::{name}")(fn)
+
+
+def _returns_none(*args, **kwargs):
+    return None
+
+
+def _host_query(name):
+    def fake(*args, **kwargs):
+        raise NotImplementedError(f"{name} is a setup-time query; call it outside tracing")
+
+    return fake
+
+
+@_fake("minimax_m3_router_gemv")
 def _(x, w, rows, pdl):
     return x.new_empty((x.shape[0], w.shape[0]), dtype=torch.float32)
 
@@ -27,18 +66,18 @@ def _minimax_m3_router_fp4_outputs(x, w):
     ]
 
 
-@torch.library.register_fake("trtllm::minimax_m3_router_gemv_fp4")
+@_fake("minimax_m3_router_gemv_fp4")
 def _(x, w, sf_scale, pdl):
     return _minimax_m3_router_fp4_outputs(x, w)
 
 
-@torch.library.register_fake("trtllm::minimax_m3_router_tc")
+@_fake("minimax_m3_router_tc")
 def _(x, w, sf_scale, pdl):
     outputs = _minimax_m3_router_fp4_outputs(x, w)
     return outputs if sf_scale is not None else outputs[:1]
 
 
-@torch.library.register_fake("trtllm::minimax_m3_producer_pw")
+@_fake("minimax_m3_producer_pw")
 def _(
     packed,
     kv_data,
@@ -64,41 +103,10 @@ def _(
     ]
 
 
-@torch.library.register_fake("trtllm::minimax_m3_mc_allreduce_norm")
-def _(
-    x,
-    x2,
-    residual,
-    norm_w,
-    eps,
-    ws_uc,
-    ws_mc_ptr,
-    flags,
-    rank,
-    world,
-    cluster,
-    pdl,
-    perm,
-    scales,
-    maxt,
-    quant,
-    prepushed,
-    opts,
-):
-    outputs = [torch.empty_like(residual), torch.empty_like(residual)]
-    if quant:
-        m, h = residual.shape
-        outputs += [
-            residual.new_empty((m, h), dtype=torch.float8_e4m3fn),
-            residual.new_empty(((m + 127) // 128 * 128 * (h // 32),), dtype=torch.uint8),
-        ]
-    return outputs
-
-
-# The MiniMax-M3 sm_107 TP2 / TP4 / TP8 decode ops: one producer and one all-reduce + norm op per TP width (Q and
-# index-Q heads per rank from the kernels' producerPw{2,4,8}.h), and the dense QK-norm + RoPE ops.
+# The MiniMax-M3 sm_107 TP2 / TP4 / TP8 decode ops: one producer op per TP width (Q and index-Q heads per rank from
+# the kernels' producerPw{2,4,8}.h), and the dense QK-norm + RoPE ops.
 def _register_minimax_m3_sm107_fakes(tp: int, heads_q: int, heads_index: int) -> None:
-    @torch.library.register_fake(f"trtllm::minimax_m3_sm107_tp{tp}_producer_pw")
+    @_fake(f"minimax_m3_sm107_tp{tp}_producer_pw")
     def _(
         packed,
         kv_data,
@@ -124,40 +132,6 @@ def _register_minimax_m3_sm107_fakes(tp: int, heads_q: int, heads_index: int) ->
             packed.new_empty((num_tokens, heads_index, 128), dtype=torch.float8_e4m3fn),
         ]
 
-    @torch.library.register_fake(f"trtllm::minimax_m3_sm107_tp{tp}_mc_allreduce_norm")
-    def _(
-        x,
-        x2,
-        residual,
-        norm_w,
-        eps,
-        ws_uc,
-        ws_mc_ptr,
-        flags,
-        rank,
-        world,
-        cluster,
-        pdl,
-        perm,
-        scales,
-        maxt,
-        quant,
-        prepushed,
-        opts,
-        cap_out=None,
-        cap_w=None,
-        cap_eps=0.0,
-    ):
-        # [normed, updated residual] (+ [E4M3 rows, swizzled scale bytes] with quant); cap_out is written in place.
-        outputs = [torch.empty_like(residual), torch.empty_like(residual)]
-        if quant:
-            m, h = residual.shape
-            outputs += [
-                residual.new_empty((m, h), dtype=torch.float8_e4m3fn),
-                residual.new_empty(((m + 127) // 128 * 128 * (h // 32),), dtype=torch.uint8),
-            ]
-        return outputs
-
 
 for _tp, _heads_q, _heads_index in ((2, 32, 2), (4, 16, 1), (8, 8, 1)):
     _register_minimax_m3_sm107_fakes(_tp, _heads_q, _heads_index)
@@ -174,4 +148,91 @@ for _name in (
     "minimax_m3_sm107tp4_dense_qk_norm_rope_fp8",
     "minimax_m3_sm107tp4_dense_qk_norm_rope_fp8_kv",
 ):
-    torch.library.register_fake(f"trtllm::{_name}")(_minimax_m3_sm107_dense_qk_norm_rope_fp8_fake)
+    _fake(_name)(_minimax_m3_sm107_dense_qk_norm_rope_fp8_fake)
+
+
+# The decode ops that write their tensor arguments in place and return nothing.
+for _name in (
+    "minimax_m3_capture_norm",
+    "minimax_m3_chunk_norm",
+    "minimax_m3_draft_input",
+    "minimax_m3_draft_step",
+    "minimax_m3_sampled_accept",
+    "minimax_m3_select_long",
+    "minimax_m3_shard_accept",
+    "minimax_m3_slot_scatter",
+    "minimax_m3_sm107_tp2_fold_tail",
+    "minimax_m3_sm107_tp2_fullctx_reduce",
+    "minimax_m3_sm107_tp2_select_long",
+    "minimax_m3_sm107_tp2_silu_and_mul",
+    "minimax_m3_sm107_tp2_spec_offsets",
+    "minimax_m3_sm107_tp2_step_prologue",
+    "minimax_m3_sm107_tp2_swiglu_oai",
+    "minimax_m3_sm107_tp4_fold_tail",
+    "minimax_m3_sm107_tp4_select_long",
+    "minimax_m3_sm107_tp4_silu_and_mul",
+    "minimax_m3_sm107_tp4_sparse_decode_lc",
+    "minimax_m3_sm107_tp4_spec_offsets",
+    "minimax_m3_sm107_tp4_step_prologue",
+    "minimax_m3_sm107_tp4_swiglu_oai",
+    "minimax_m3_sm107_tp8_fold_tail",
+    "minimax_m3_sm107_tp8_fold_tail_one_warp",
+    "minimax_m3_sm107_tp8_silu_and_mul",
+    "minimax_m3_sm107_tp8_spec_offsets",
+    "minimax_m3_sm107_tp8_step_prologue",
+    "minimax_m3_sm107_tp8_swiglu_oai",
+    "minimax_m3_sm107tp2_drafter_rope_fp8_kv",
+    "minimax_m3_sm107tp4_draft_step",
+    "minimax_m3_sm107tp4_drafter_rope_fp8_kv",
+    "minimax_m3_sm107tp4_fullctx_reduce",
+    "minimax_m3_sm107tp4_sampled_accept",
+    "minimax_m3_sm107tp8_draft_step",
+    "minimax_m3_sm107tp8_drafter_rope_fp8_kv",
+    "minimax_m3_sm107tp8_fullctx_reduce",
+    "minimax_m3_sm107tp8_sampled_accept",
+    "minimax_m3_sparse_decode_lc",
+    "minimax_m3_step_gather",
+    "minimax_m3_target_head",
+    "minimax_m3_tp8_sparse_decode_lc8",
+):
+    _fake(_name)(_returns_none)
+
+# Setup-time queries (workspace words, cluster support); tracing never runs them.
+for _name in (
+    "minimax_m3_router_tc_cluster16",
+    "minimax_m3_sampled_accept_ws_words",
+    "minimax_m3_sm107tp4_sampled_accept_ws_words",
+    "minimax_m3_sm107tp8_sampled_accept_ws_words",
+):
+    _fake(_name)(_host_query(_name))
+
+# The ops the MiniMax-M3 targets keep in their own csrc/.
+for _target, _name in (
+    ("minimax_m3_nvfp4__sm_103__tp4", "minimax_m3_attn_c1"),
+    ("minimax_m3_nvfp4__sm_103__tp4", "minimax_m3_attn_mega"),
+    ("minimax_m3_nvfp4__sm_103__tp4", "minimax_m3_fused_decode_attn"),
+    ("minimax_m3_nvfp4__sm_103__tp8", "minimax_m3_tp8_fused_score_select"),
+    ("minimax_m3_nvfp4__sm_107__tp2", "minimax_m3_sm107tp2_draft_step"),
+    ("minimax_m3_nvfp4__sm_107__tp2", "minimax_m3_sm107tp2_sampled_accept"),
+    ("minimax_m3_nvfp4__sm_107__tp8", "minimax_m3_sm107_tp8_sparse_decode_lc8"),
+):
+    _fake(_name, _target)(_returns_none)
+_fake("minimax_m3_sm107tp2_sampled_accept_ws_words", "minimax_m3_nvfp4__sm_107__tp2")(
+    _host_query("minimax_m3_sm107tp2_sampled_accept_ws_words")
+)
+
+
+def _open_family_library() -> None:
+    """Open the family library unless it is open or opening (then its fake_ops.py registers the fakes above). An
+    installation without it, or with one this host cannot load, raises at the first ``family_ops()`` call instead."""
+    if f"{__package__.rpartition('.')[0]}.fake_ops" in sys.modules:
+        return
+    from ..native import family_ops
+
+    try:
+        family_ops()
+    except (NoTarget, NativeLoadError):
+        pass
+
+
+_open_family_library()

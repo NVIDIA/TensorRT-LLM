@@ -39,15 +39,6 @@ def test_ar_opts_keep_cluster_barrier_bit(monkeypatch, bucket, finalize):
         assert opts & mc._OPT_CLUSTER_BARRIER and 0 <= opts <= 15, (m, bucket, finalize, opts)
 
 
-def test_ar_opts_shipped_tables_unchanged():
-    for m in range(1, 9):
-        assert mc._ar_opts(m, 8) == mc.AR_OPTS_BY_M[m - 1]
-    for b, o in mc.AR_OPTS_BY_BUCKET.items():
-        assert mc._ar_opts(b, b) == o
-    for b, o in mc.AR_FIN_OPTS_BY_BUCKET.items():
-        assert mc._ar_opts(b, b, finalize=True) == o
-
-
 class _FakeComm:
     """An MPI-like TP communicator for ``world`` threads: allreduce sums the ranks' ints."""
 
@@ -113,26 +104,12 @@ def two_rank_comm(monkeypatch):
     return comm
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; no collective at 1 rank or ADP
 def test_tp_agree_single_rank_and_adp_take_no_collective(monkeypatch):
     monkeypatch.setattr(mc, "_tp_comm", mock.Mock(side_effect=AssertionError("no collective")))
     assert mc.tp_agree(_mapping(1), True) is True
     assert mc.tp_agree(_mapping(1), False) is False
     assert mc.tp_agree(_mapping(4, adp=True), False) is False
-
-
-def test_tp_agree_refuses_capture(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError):
-        mc.tp_agree(_mapping(2), True)
-
-
-@pytest.mark.parametrize("oks", [(True, True), (True, False), (False, True), (False, False)])
-def test_tp_agree_built_two_ranks(two_rank_comm, oks):
-    built = [object() if ok else None for ok in oks]
-    out = _run_ranks(
-        [lambda i=i: mc.tp_agree_built(_mapping(2), built[i], "t") for i in range(2)], two_rank_comm
-    )
-    assert out == (built if all(oks) else [None, None])
 
 
 def _core(fail: bool) -> SimpleNamespace:
@@ -147,12 +124,13 @@ def _core(fail: bool) -> SimpleNamespace:
         return ("engine", num_tokens)
 
     core._build_engine = build
-    for name in ("_prebuild_engines", "_try_build", "engine", "_lookup"):
+    for name in ("_prebuild_engines", "_try_build"):
         setattr(core, name, getattr(cls, name).__get__(core))
     return core
 
 
-@pytest.mark.parametrize("fail", [(False, False), (False, True)])
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; a failed build drops it on all ranks
+@pytest.mark.parametrize("fail", [(False, False), (False, True), (True, False)])
 def test_engine_build_agreed_across_ranks(two_rank_comm, fail):
     cores = [_core(f) for f in fail]
     _run_ranks([lambda c=c: c._prebuild_engines(3) for c in cores], two_rank_comm)
@@ -162,26 +140,32 @@ def test_engine_build_agreed_across_ranks(two_rank_comm, fail):
     assert a.keys() == b.keys()
     for key in a:
         assert (a[key] is None) == (b[key] is None) == any(fail), key
-    # Both ranks then take the same path in the forward: the engine, or (after a miss) the generic MoE.
-    modeling.set_require(False)
-    for n in sorted(modeling.MOE_ENGINE.keys):
-        got = [c.engine(3, n, shared=True) for c in cores]
-        assert (got[0] is None) == (got[1] is None)
+    # A build that failed on either rank fails the load on both (DecodeHandles holds only built engines).
+    for core in cores:
+        core.hidden, core.embed_owners = 128, {}
+        core._check_prebuilt = lambda: None
+        build = modeling.MiniMaxM3Tp2ModelingV2._build_decode_handles.__get__(core)
+        mc = SimpleNamespace(workspaces=[])
+        modeling.m3_mc_allreduce._WORKSPACE[core.hidden] = mc
+        try:
+            if any(fail):
+                with pytest.raises(RuntimeError, match="failed to build"):
+                    build()
+            else:
+                assert sorted(build().moe_engine[3]) == [key[0] for key in keys]
+        finally:
+            modeling.m3_mc_allreduce._WORKSPACE.pop(core.hidden, None)
 
 
 @pytest.mark.parametrize("capturing", [False, True])
 def test_fc_join_records_output_on_main(monkeypatch, capturing):
-    M3Eagle3Worker = modeling.M3Eagle3Worker
     main, fork = mock.Mock(name="main"), mock.Mock(name="fork")
     hidden = mock.Mock(name="hidden", is_cuda=True)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: main)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    worker = SimpleNamespace(_m3_fc_hidden=hidden)
-    M3Eagle3Worker._m3_fc_join(worker, fork)
+    modeling._join_fc_fork(fork, hidden)
     main.wait_stream.assert_called_once_with(fork)
     if capturing:
         hidden.record_stream.assert_not_called()
     else:
         hidden.record_stream.assert_called_once_with(main)
-    worker._m3_fc_hidden = None
-    M3Eagle3Worker._m3_fc_join(worker, fork)

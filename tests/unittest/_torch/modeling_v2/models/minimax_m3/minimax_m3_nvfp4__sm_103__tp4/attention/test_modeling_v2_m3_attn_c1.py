@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_attn_c1 entry (fused decode attention + o_proj GEMV in one 96-CTA launch)."""
 
+import contextlib
 import inspect
 import zlib
 
@@ -30,6 +31,7 @@ from _m3_fused_attn_step import (  # noqa: E402
     decode_over_written_caches,
     mxfp8_operand,
 )
+from _m3_nvfp4_cache import assert_mxfp8_handoff  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
 
 assert torch.cuda.is_available(), "m3_attn_c1 requires a CUDA device"
@@ -97,41 +99,56 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 -- the fixture
         q8 = ws.q8.view(2, 8, 2048)[parity, :QLEN]
         ex = unswizzle_scales(ws.sf.view(2, -1)[parity], QLEN, 64)
         q8_want, ex_want = mxfp8_rows(out)
-        assert torch.equal(q8, q8_want) and torch.equal(ex, ex_want), "MXFP8 hand-off"
+        assert_mxfp8_handoff(q8, ex, q8_want, ex_want)  # tolerance derived there
         y_staged = mx_gemm(q8, ex, wo.view(torch.uint8), unswizzle_scales(wosf, 6144, 64))
         assert_within_ulp(y.view(-1, 128), y_staged.view(-1, 128), _GEMV_ELEMENT_ULP, _GEMV_RMS_ULP)
+        # Exact: the at-rest marker is a constant fill (0xFF), no arithmetic.
         assert bool((ws.q8.view(2, -1)[parity ^ 1] == 255).all()), (
             "the next call's buffer is at rest"
         )
         assert int(ws.flags[32]) & 1 == parity ^ 1, "the call counter advanced"
 
 
-def test_guard_refuses_a_handoff_not_at_rest() -> None:
+def _stale_handoff():
     """The o_proj units poll the hand-off for codes other than 0xFF: stale codes read as this call's."""
     s = build_step([300], QLEN, seed=5)
     ws = MegaWorkspace(torch.device("cuda"))
     ws.q8.zero_()
-    args = _args(s, ws, 6)
-    with pytest.raises(AssertionError, match="not at rest"):
-        with validating(op):
-            op(*args)
+    return _args(s, ws, 6)
 
 
-def test_guard_refuses_a_slot_the_block_table_does_not_give() -> None:
+def _slot_the_block_table_does_not_give():
+    """The attention reads the inserted page from the cache it loaded: a slot elsewhere is never attended."""
     s = build_step([300], QLEN, seed=5)
     args = _args(s, MegaWorkspace(torch.device("cuda")), 6)
     loc = s.out_cache_loc.clone()
     loc[2] = (loc[2] + 7) % (s.kv_data.shape[0] * 128)
     args[_arg("out_cache_loc")] = loc
-    with pytest.raises(AssertionError, match="out_cache_loc must be the slot"):
-        with validating(op):
-            op(*args)
+    return args
 
 
-def test_op_rejects_another_query_length() -> None:
+def _another_query_length():
     """Compiled for one request of 6 query tokens (96 CTAs, one o_proj unit each) only."""
     s = build_step([300], 4, seed=5)
     args = _args(s, MegaWorkspace(torch.device("cuda")), 6)
     args[_arg("decode_query_len")] = 4
-    with pytest.raises(RuntimeError, match="six query tokens"):
+    return args
+
+
+# (inputs, error, message): without the refusal each would be computed wrong.
+_REFUSED = (
+    (_stale_handoff, AssertionError, "not at rest"),
+    (_slot_the_block_table_does_not_give, AssertionError, "out_cache_loc must be the slot"),
+    (_another_query_length, RuntimeError, "six query tokens"),
+)
+
+
+@pytest.mark.parametrize(
+    "build, error, match", _REFUSED, ids=[b.__name__[1:] for b, _, _ in _REFUSED]
+)
+def test_guard_refuses(build, error, match) -> None:
+    """``is_valid``'s refusals (AssertionError, under ``validating``) and the op's own (RuntimeError)."""
+    args = build()
+    check = validating(op) if error is AssertionError else contextlib.nullcontext()
+    with pytest.raises(error, match=match), check:
         op(*args)

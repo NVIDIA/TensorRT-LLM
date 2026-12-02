@@ -2,17 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Register MiniMax-M3 fake ops.
 
-The trtllm:: decode ops register through their shared kernel module. The family's own native ops (csrc/, namespace
-mv2_minimax_m3) register below; the loader imports this module when the family library opens, so a fake for an op the
-library does not define fails the load.
+The family's native ops (csrc/, namespace mv2_minimax_m3) register below, the decode ops moved from
+cpp/tensorrt_llm/ through kernels/fake_ops.py; the loader imports this module when the family library opens, so a
+fake for an op the library does not define fails the load.
 """
 
 import torch
 
 from ..._native import namespace_of
-from .kernels import fake_ops  # noqa: F401
+from .kernels import fake_ops as _decode_fakes
 
 _NS = namespace_of(__name__)
+_decode_fakes.register(_NS)
 
 
 def _returns_none(*args, **kwargs):
@@ -225,46 +226,6 @@ def _markov_prev_embed_fake(prev, w1):
     return w1.new_empty((prev.shape[0], w1.shape[1]))
 
 
-def _dspark_drafter_inputs_fake(
-    accepted,
-    num_accepted,
-    slots,
-    ctx_len,
-    max_ctx,
-    table,
-    mask_row,
-    bonus,
-    query_positions,
-    ctx_positions,
-    noise,
-):
-    """minimax_m31_dspark_drafter_inputs: writes bonus / query_positions / ctx_positions / noise in place,
-    returns nothing."""
-    return None
-
-
-def _dspark_drafter_inputs_refresh_fake(
-    accepted,
-    num_accepted,
-    slots,
-    ctx_len,
-    max_ctx,
-    table,
-    mask_row,
-    bonus,
-    query_positions,
-    ctx_positions,
-    noise,
-    offsets,
-    divisor,
-    tables,
-    counts,
-):
-    """minimax_m31_dspark_drafter_inputs_refresh: the drafter_inputs outputs plus tables / counts, all written
-    in place; returns nothing."""
-    return None
-
-
 def _dspark_refresh_block_tables_fake(offsets, divisor, tables, counts):
     """minimax_m31_dspark_refresh_block_tables: writes tables / counts in place, returns nothing."""
     return None
@@ -284,14 +245,6 @@ def _dspark_ctx_store_fake(*args):
     """minimax_m31_dspark_ctx_store (DSPARK_CTX_STORE_CPP): writes the drafter's paged cache in place, returns
     nothing."""
     return None
-
-
-def _expand_block_sampling_fake(
-    temps, top_ks, top_ps, min_ps, seeds, offsets, K, slot_offset, span
-):
-    """m31_expand_block_sampling (TAIL_BK3 C): six [n * K] tensors in the inputs' dtypes."""
-    n = temps.shape[0] * K
-    return [t.new_empty((n,)) for t in (temps, top_ks, top_ps, min_ps, seeds, offsets)]
 
 
 def _chain_spec_sampling_mc_fake(
@@ -325,11 +278,6 @@ def _chain_spec_sampling_mc_slots_fake(
         draft_token_ids.new_empty((batch_size, num_draft + 1)),
         draft_token_ids.new_empty((batch_size,)),
     )
-
-
-def _fc_shard_gemm_fake(x, w, cfg):
-    """m31_fc_shard: bf16 x [M, K] times w [N, K]^T -> a new [M, N]."""
-    return x.new_empty((x.shape[0], w.shape[0]))
 
 
 def _sparse_decode_lc_prepare_fake(anchor, kv_heads):
@@ -387,49 +335,6 @@ def _mxfp8_cublaslt_gemm_fake(act, act_scale, weight, weight_scale, algo):
 
 def _tp2ctx_peer_push_fake(src, dst):
     """minimax_m31_tp2ctx_peer_push (TP2CTX_SP): copies src into the peer's IPC slot at dst; returns nothing."""
-    return None
-
-
-def _draft_prob1_fake(
-    base,
-    w1,
-    w2s,
-    voff,
-    k,
-    prev_in,
-    prev0,
-    prev1,
-    tok_out,
-    ws,
-    peers,
-    caches,
-    rank,
-    world,
-    grid,
-    pdl,
-    slot_ids,
-    dummy_slot_row,
-    offsets,
-    rng_base,
-    span,
-    idx_map,
-    sample_pos,
-    temperature,
-    seeds,
-    cache,
-    fault,
-    fault_count,
-    seq,
-    fault_peers,
-    cap_ns,
-    stats,
-    draft_probs,
-    tokens32,
-    vocab,
-):
-    """minimax_m3_sm107tp4_draft_prob1 / minimax_m3_sm107tp8_draft_prob1 (TP4 / TP8 probabilistic
-    Markov draft + draft_probs adapter): writes tok_out / cache / draft_probs / tokens32 (and its workspace) in place;
-    returns nothing."""
     return None
 
 
@@ -687,20 +592,10 @@ _in_place("minimax_m3_sm107_dep_vllm_topk")
 torch.library.register_fake(f"{_NS}::minimax_m31_dflash_merge_later_keys")(
     _dflash_merge_later_keys_fake
 )
-_host_query("minimax_m3_sm107tp4_draft_prob1_max_grid")
-torch.library.register_fake(f"{_NS}::minimax_m3_sm107tp4_draft_prob1")(_draft_prob1_fake)
-_host_query("minimax_m3_sm107tp8_draft_prob1_max_grid")
-torch.library.register_fake(f"{_NS}::minimax_m3_sm107tp8_draft_prob1")(_draft_prob1_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_refresh_block_tables")(
     _dspark_refresh_block_tables_fake
 )
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_ctx_store")(_dspark_ctx_store_fake)
-torch.library.register_fake(f"{_NS}::minimax_m31_dspark_drafter_inputs")(
-    _dspark_drafter_inputs_fake
-)
-torch.library.register_fake(f"{_NS}::minimax_m31_dspark_drafter_inputs_refresh")(
-    _dspark_drafter_inputs_refresh_fake
-)
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_advance")(_dspark_advance_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_indices")(_dspark_indices_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_advance_par")(_dspark_advance_par_fake)
@@ -709,27 +604,17 @@ torch.library.register_fake(f"{_NS}::minimax_m31_dspark_prev_embeddings")(
     _dspark_prev_embeddings_fake
 )
 torch.library.register_fake(f"{_NS}::minimax_m31_dspark_widen_add")(_dspark_widen_add_fake)
-torch.library.register_fake(f"{_NS}::minimax_m31_fc_shard_gemm")(_fc_shard_gemm_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_fill_padding_rows")(_fill_padding_rows_fake)
 torch.library.register_fake(f"{_NS}::minimax_m3_sm107tp4_fsel_topk")(_fsel_topk_fake)
-_in_place("minimax_m3_sm107tp8_idxk_compact")
-_in_place("minimax_m3_sm107tp8_idxk_qx")
-_in_place("minimax_m3_sm107tp8_idxk_topk")
-_in_place("minimax_m3_sm107tp8_idxk_merge")
 _in_place("m31idxk_nvfp4_idxk_write")
 _host_query("minimax_m31_mxfp8_cublaslt_algo_check")
 _host_query("minimax_m31_mxfp8_cublaslt_heuristic")
-_host_query("minimax_m31_sp_addnorm_enable_peer")
 _in_place("m31idxk_nvfp4_idxk_write_from_sink")
 _in_place("m31idxk_nvfp4_idxk_gather_fp8")
 torch.library.register_fake(f"{_NS}::minimax_m31_markov_epilogue")(_markov_epilogue_fake)
-_in_place("minimax_m31_markov_epilogue_bf16")
 torch.library.register_fake(f"{_NS}::minimax_m31_zero_padding_rows")(_zero_padding_rows_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_scatter_rows")(_scatter_rows_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_markov_prev_embed")(_markov_prev_embed_fake)
-torch.library.register_fake(f"{_NS}::minimax_m31_expand_block_sampling")(
-    _expand_block_sampling_fake
-)
 _host_query("minimax_m31_markov_epilogue_splits")
 torch.library.register_fake(f"{_NS}::minimax_m31_markov_pick")(_markov_inplace_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_markov_draw")(_markov_inplace_fake)

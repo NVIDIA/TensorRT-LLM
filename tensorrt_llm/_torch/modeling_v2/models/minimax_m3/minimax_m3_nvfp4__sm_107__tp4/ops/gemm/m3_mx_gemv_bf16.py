@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): differs from minimax_m3_nvfp4__sm_103__tp4/ops/gemm/m3_mx_gemv_bf16.py only in ARCHS; not
+# merged because it runs this ModelCore's GEMV host module ops/mx_gemv/op.py (Rubin-measured split / ring per shape,
+# its compile cache) and takes its projection shapes from its own ops/gemm/m3_mx_gemv, which differ between the
+# ModelCores (sm_107 is tuned separately).
 """The decode MXFP8 GEMV (CuTe DSL) on a bf16 activation, quantized to MXFP8 in the kernel's prologue."""
 
 from __future__ import annotations

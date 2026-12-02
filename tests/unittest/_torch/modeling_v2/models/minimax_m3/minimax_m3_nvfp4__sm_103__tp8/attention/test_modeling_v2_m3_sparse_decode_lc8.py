@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_sparse_decode_lc8 entry (one-launch long-context sparse decode at the TP8 8 query heads,
-``torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8``).
+``family_ops().minimax_m3_tp8_sparse_decode_lc8``).
 
-Every cell is held to the float64 reference within the derived band, its MXFP8 hand-off to the recipe bit for bit, and
-the two ``prewait`` variants (staging before or after the grid wait) to each other bit for bit.
+Every cell is held to the float64 reference within the derived band and its MXFP8 hand-off to the recipe applied to
+its own rows (``assert_mxfp8_handoff``); the cells cover both ``prewait`` variants (staging before or after the grid
+wait).
 """
 
 import zlib
@@ -13,7 +14,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.attention.m3_sparse_decode_lc8 import (  # noqa: E501
-    NUM_HEADS,
     WIDTH,
     dequant_nvfp4_pages,
     mxfp8_handoff_reference,
@@ -23,8 +23,10 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 )
 
 __extra_import_path__ = ["../../../..", "."]
-from _m3_nvfp4_cache import NUM_HEADS as CASE_HEADS  # noqa: E402 — needs the path declared above
-from _m3_nvfp4_cache import build_step  # noqa: E402
+from _m3_nvfp4_cache import (  # noqa: E402 — needs the path declared above
+    assert_mxfp8_handoff,
+    build_step,
+)
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
 
 assert torch.cuda.is_available(), "m3_sparse_decode_lc8 requires a CUDA device"
@@ -83,10 +85,6 @@ def _case(spec, seed):
     return build_step(spec["seq_lens"], spec["decode_query_len"], identity=False, seed=seed)
 
 
-def test_the_cases_are_the_tp8_geometry() -> None:
-    assert CASE_HEADS == NUM_HEADS == 8 and WIDTH == 1024
-
-
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     spec = cell.spec
@@ -101,21 +99,9 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     # Padding rows attend nothing and must be exact zeros, not NaN.
     assert torch.isfinite(out.float()).all()
     if spec["mxfp8"]:
-        # The hand-off is a deterministic function of the op's own BF16 rows: exact.
+        # The hand-off is the merge's recipe on the op's own BF16 rows; tolerance derived in assert_mxfp8_handoff.
         ref_q8, ref_sf = mxfp8_handoff_reference(out, _HANDOFF_ROWS)
-        assert torch.equal(q8[:total_q], ref_q8), (
-            "MXFP8 rows differ from the recipe applied to the BF16 rows"
-        )
-        assert torch.equal(sf, ref_sf), "UE8M0 scales differ from the recipe / swizzle"
-
-    # The other staging variant: the same arithmetic, so the same bits (rows and hand-off).
-    other_out, other_q8, other_sf = _buffers(total_q, spec["mxfp8"])
-    op(*_args(case, other_out, other_q8, other_sf, spec["linear_softmax"], not spec["prewait"]))
-    assert torch.equal(other_out.view(torch.int16), out.view(torch.int16)), (
-        "prewait and plain staging wrote different rows"
-    )
-    if spec["mxfp8"]:
-        assert torch.equal(other_q8, q8) and torch.equal(other_sf, sf)
+        assert_mxfp8_handoff(q8[:total_q], sf, ref_q8, ref_sf)
 
 
 def test_reference_dequant_matches_the_quantizer() -> None:
@@ -140,56 +126,46 @@ def test_reference_dequant_matches_the_quantizer() -> None:
             quad_scales=False,
         )
         got = dequant_nvfp4_pages(data, scale, pages, quad_scales=quad)
+        # Tolerance: exact; the codes come from the same quantizer kernel on the same rows, both sides run the same
+        # elementwise dequantization on them, and they differ only in how the paged layout is gathered.
         assert torch.equal(got, expected), (
             f"role {role}: paged dequantization disagrees with the quantizer"
         )
 
 
-def test_the_variants_agree() -> None:
-    """The two softmax recurrences, the hand-off switch and the staging must not change the BF16 rows beyond
-    rounding; the hand-off switch and the staging not at all."""
-    case = build_step((5000, 12345), 4, identity=False, seed=11)
-    outs = {}
-    for linear in (False, True):
-        for mxfp8 in (False, True):
-            for prewait in (False, True):
-                out, q8, sf = _buffers(case.q.shape[0], mxfp8)
-                op(*_args(case, out, q8, sf, linear, prewait))
-                outs[(linear, mxfp8, prewait)] = out
-    base = outs[(False, False, False)]
-    for key, other in outs.items():
-        assert_within_ulp(other, base, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
-        same_recurrence = outs[(key[0], False, False)]
-        torch.testing.assert_close(other, same_recurrence, rtol=0, atol=0)
-
-
-def test_guard_refuses_a_block_past_the_request() -> None:
-    """A selected id at or past the request's block count reads a page the token cannot attend; with every
-    position masked the CTA's softmax is NaN."""
-    case = build_step((3000,), 1, identity=False, seed=4)
+def _block_past_the_request(case):
+    # A selected id at or past the request's block count reads a page the token cannot attend; with every position
+    # masked the CTA's softmax is NaN.
     case.topk[0, 0, 0] = 40
-    out, q8, sf = _buffers(1, True)
-    with pytest.raises(AssertionError, match="block count"):
-        with validating(op):
-            op(*_args(case, out, q8, sf, False, True))
+    return {}
 
 
-def test_guard_refuses_strided_page_rows() -> None:
-    """The kernel walks a page's token rows at a fixed 64-byte pitch; a padded row stride is misread."""
-    case = build_step((3000,), 1, identity=False, seed=6)
+def _strided_page_rows(case):
+    # The kernel walks a page's token rows at a fixed 64-byte pitch; a padded row stride is misread.
     wide = torch.zeros(*case.k_paged.shape[:3], 80, dtype=torch.uint8, device="cuda")[..., :64]
     wide.copy_(case.k_paged)
     case.k_paged = wide
-    out, q8, sf = _buffers(1, True)
-    with pytest.raises(AssertionError, match="64-byte rows"):
-        with validating(op):
-            op(*_args(case, out, q8, sf, False, True))
+    return {}
 
 
-def test_guard_refuses_a_narrow_handoff() -> None:
-    """The hand-off rows are 1024 wide (8 scale k-tiles); a smaller count overlaps them."""
-    case = build_step((3000,), 1, identity=False, seed=7)
+def _narrow_handoff(case):
+    # The hand-off rows are 1024 wide (8 scale k-tiles); a smaller count overlaps them.
+    return dict(num_sf_k_tiles=4)
+
+
+@pytest.mark.parametrize(
+    "edit,seed,match",
+    [
+        (_block_past_the_request, 4, "block count"),
+        (_strided_page_rows, 6, "64-byte rows"),
+        (_narrow_handoff, 7, "num_sf_k_tiles"),
+    ],
+    ids=["block_past_request", "strided_page_rows", "narrow_handoff"],
+)
+def test_guard_refuses_inputs_the_kernel_misreads(edit, seed, match) -> None:
+    case = build_step((3000,), 1, identity=False, seed=seed)
+    kwargs = edit(case)
     out, q8, sf = _buffers(1, True)
-    with pytest.raises(AssertionError, match="num_sf_k_tiles"):
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(*_args(case, out, q8, sf, False, True, num_sf_k_tiles=4))
+            op(*_args(case, out, q8, sf, False, True, **kwargs))

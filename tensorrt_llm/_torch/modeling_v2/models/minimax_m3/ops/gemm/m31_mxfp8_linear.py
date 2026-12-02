@@ -54,25 +54,28 @@ class M3Mxfp8Linear(OpWrapper):
 
     # The cells each Rubin target runs, by tensor-parallel size; ``CELLS`` is their union.
     CELLS_BY_TP: dict[int, tuple[Cell, ...]] = {
+        # The M3.1 TP2 target's per-rank projections (its ops/gemm/m3_mx_gemv shapes: QKV_SPARSE (4992, 6144),
+        # O_PROJ (6144, 4096), DENSE_DOWN (6144, 6144), SHARED_GATE_UP (3072, 6144)).
         2: (
             Cell(
-                why="sparse-layer QKV, a prefill chunk, native GEMM",
-                spec=dict(m=2048, n=2560, k=6144, path="native"),
+                why="TP2 sparse-layer QKV, a prefill chunk, native GEMM",
+                spec=dict(m=2048, n=4992, k=6144, path="native"),
             ),
             Cell(
-                why="o_proj, a prefill chunk, native GEMM",
-                spec=dict(m=2048, n=6144, k=2048, path="native"),
+                why="TP2 o_proj, a prefill chunk, native GEMM",
+                spec=dict(m=2048, n=6144, k=4096, path="native"),
             ),
             Cell(
-                why="dense down projection, eager decode, native GEMM",
-                spec=dict(m=4, n=6144, k=3072, path="native"),
+                why="TP2 dense down projection, eager decode, native GEMM",
+                spec=dict(m=4, n=6144, k=6144, path="native"),
             ),
             Cell(
-                why="shared gate_up, FlashInfer GEMM",
-                spec=dict(m=64, n=1536, k=6144, path="flashinfer"),
+                why="TP2 shared gate_up, FlashInfer GEMM",
+                spec=dict(m=64, n=3072, k=6144, path="flashinfer"),
             ),
             Cell(
-                why="o_proj, tuned quantize + GEMM", spec=dict(m=64, n=6144, k=2048, path="tuned")
+                why="TP2 o_proj, tuned quantize + GEMM",
+                spec=dict(m=64, n=6144, k=4096, path="tuned"),
             ),
         ),
         4: (
@@ -151,6 +154,27 @@ class M3Mxfp8Linear(OpWrapper):
             else torch.ops.trtllm.mxfp8_mxfp8_gemm
         )
         return gemm(act, act_scale, weight, weight_scale, alpha, output_dtype)
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        alpha: torch.Tensor,
+        output_dtype: torch.dtype,
+        tuned_quantize_gemm: bool,
+        tune: bool,
+        flashinfer: bool,
+        native_tuning: bool,
+    ) -> None:
+        """The native GEMM reads ``alpha`` as one fp32 through a raw pointer, and the tuned quantize + GEMM and the
+        FlashInfer GEMM take no ``alpha`` at all (they compute ``x @ weight^T``): another ``alpha`` is read wrongly or
+        dropped there, while ``reference`` applies it."""
+        assert alpha.numel() == 1 and alpha.dtype == torch.float32, "alpha must be one fp32"
+        if tuned_quantize_gemm or flashinfer:
+            assert float(alpha) == 1.0, (
+                "the tuned quantize + GEMM and the FlashInfer GEMM drop alpha: it must be 1"
+            )
 
     def reference(
         self,

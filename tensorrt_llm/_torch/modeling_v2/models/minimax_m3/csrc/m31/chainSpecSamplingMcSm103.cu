@@ -811,7 +811,7 @@ __global__ void __launch_bounds__(kBlockSize, 1) chainSpecSamplingMcKernelV3(Cha
         });
 }
 
-//! REJ v3 on sm_107 devices unless allowV3 is false (the REJ_V3 kill switch: the v2 kernel); other devices launch v2.
+//! REJ v3 on sm_107 devices unless allowV3 is false (the v2 kernel); other devices launch v2.
 //! The compute capability is read once per device.
 bool rejV3Enabled(bool allowV3)
 {

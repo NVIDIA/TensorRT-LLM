@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The generic layer's feed-forward exit on Eagle3 capture layers, in both targets' bodies (``PrefillTarget._layer``,
-``DecodeTarget._generic_layer``).
+"""The layer boundaries and the Eagle3 capture of both targets' generic layers (``PrefillTarget._layer``,
+``DecodeTarget._generic_layer``) and forwards.
 
 Every layer's MoE / MLP output goes unreduced to the fused boundary (all-reduce + residual + the next layer's input
-norm, the final norm after the last layer), and a capture layer captures the reduced residual sum that boundary
-writes, with no residual of its own. Synthetic attention, feed-forward and collectives isolate the residual routing.
+norm, the final norm after the last layer), the routed part folded into it, and a capture layer captures the reduced
+residual sum that boundary writes, with no residual of its own. Synthetic attention, feed-forward and collectives
+isolate the residual routing.
 """
 
 from types import SimpleNamespace
@@ -24,6 +25,13 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
 from tensorrt_llm._torch.utils import model_extra_attrs, torch_compiling
 
 LAYERS = 4
+ROWS = 12  # a 9..32-row step: the routed and shared experts beside each other, their add in the boundary
+
+
+class _Tag(tuple):
+    """A stand-in activation: a tagged tuple with the step's row count."""
+
+    shape = (ROWS, 2)
 
 
 class _Spec:
@@ -40,126 +48,86 @@ def layer(request, monkeypatch, make_cuda_m3_config):
     core = modeling.MiniMaxM3Tp2ModelingV2(
         make_cuda_m3_config(2, moe_layers=(0, 0, 1, 1), sparse_layers=(0, 0, 1, 1))
     )
-    # The stand-in boundary under test runs when the MC finalize path declines.
-    core._decode = SimpleNamespace(_generic_mc_finalize=lambda i, h, r, norm_w: None)
-    monkeypatch.setattr(modeling, "_can_mc", lambda x, folded=False: False)
-    monkeypatch.setattr(
-        modeling,
-        "_native_allreduce_norm",
-        lambda core, x, r, norm: (("normed", x, norm), ("updated", x, r)),
-    )
 
-    def boundary(self, x, x2, residual, norm_w):
+    def boundary(x, x2, residual, norm_w, plan, pdl):
         calls.append((x, x2, norm_w))
-        return ("next", norm_w), ("sum", x, x2)
+        return _Tag(("next", norm_w)), ("sum", x, x2)
 
-    if request.param == "prefill":
-        cls = modeling.PrefillTarget
-        monkeypatch.setattr(cls, "_moe", lambda self, i, h, **k: (("moe", i), ("routed", i)))
-        monkeypatch.setattr(
-            cls, "_swiglu_mlp", lambda self, h, prefix, low_m, dense=False: ("mlp", prefix)
-        )
-    else:
-        cls = modeling.DecodeTarget
-        monkeypatch.setattr(
-            cls, "_moe", lambda self, i, h, **k: (("moe", i), ("routed", i), False, False)
-        )
-        monkeypatch.setattr(
-            cls,
-            "_swiglu_mlp",
-            lambda self, h, prefix, low_m, push=None, dense=False: (("mlp", prefix), False),
-        )
-        # The 33..48-row MC finalize declines here: the stand-in boundary is the one under test.
-        monkeypatch.setattr(cls, "_generic_mc_finalize", lambda self, i, h, r, norm_w: None)
-    monkeypatch.setattr(cls, "_attention", lambda self, i, *a, **k: (("attn", i), False))
-    monkeypatch.setattr(cls, "_generic_boundary", boundary)
-    target = cls(core)
+    # The boundary collective (it picks the multicast or the built-in all-reduce by rows) stands in for both.
+    monkeypatch.setattr(modeling, "m3_boundary_allreduce_norm", boundary)
+    cls = modeling.PrefillTarget if request.param == "prefill" else modeling.DecodeTarget
+    monkeypatch.setattr(
+        cls, "_moe_parallel", lambda self, i, h: (_Tag(("moe", i)), _Tag(("routed", i)))
+    )
+    monkeypatch.setattr(cls, "_dense_mlp", lambda self, i, h, *push: _Tag(("mlp", i)))
+    attended = (
+        (lambda i: (_Tag(("attn", i)), False))
+        if cls is modeling.PrefillTarget
+        else (lambda i: _Tag(("attn", i)))
+    )
+    monkeypatch.setattr(cls, "_attention", lambda self, i, *a: attended(i))
+    target = object.__new__(cls)
+    target.core = core
+    target.boundary = None  # the plan, which the stand-in collective ignores
     run_layer = target._layer if request.param == "prefill" else target._generic_layer
     return core, run_layer, calls
 
 
 @pytest.mark.parametrize("i", range(LAYERS))
-def test_a_capture_layer_captures_the_boundary_residual_sum(layer, i) -> None:
+def test_the_boundary_applies_the_next_norm_and_folds_the_routed_part(layer, i) -> None:
     core, run, calls = layer
-    captured = []
-    out = run(
-        i,
-        None,
-        torch.ones(2),
-        torch.zeros(2),
-        None,
-        _Spec([i]),
-        lambda spec, layer, h, r: captured.append((layer, h, r)),
-    )
+    out = run(i, None, _Tag(("in", i)), torch.zeros(ROWS, 2), None)
     norm = core.w[f"l{i + 1}_in_norm"] if i + 1 < LAYERS else core.w["final_norm"]
     assert calls[-1][2] is norm, (
         "the boundary applies the next layer's norm (the final norm after the last)"
     )
-    assert captured == [(i, out[1], None)]
+    assert out == (("next", norm), ("sum",) + calls[-1][:2])
     if i in core.moe_layers:
-        assert calls[-1][1] == ("routed", i), "the routed part folds into the boundary"
+        assert calls[-1][:2] == (("moe", i), ("routed", i)), (
+            "the routed part folds into the boundary"
+        )
+    else:
+        assert calls[-1][:2] == (("mlp", i), None)
 
 
-def test_a_layer_without_capture_captures_nothing(layer) -> None:
-    _, run, _ = layer
-    captured = []
-    run(
-        1,
-        None,
-        torch.ones(2),
-        torch.zeros(2),
-        None,
-        _Spec([]),
-        lambda *a: captured.append(a),
+@pytest.mark.parametrize("target", ["prefill", "decode-wide"])
+@pytest.mark.parametrize("captured", [(), (0,), (2,), (3,)], ids=lambda c: f"capture{list(c)}")
+def test_a_capture_layer_captures_the_boundary_residual_sum(monkeypatch, target, captured) -> None:
+    """A capture layer captures its boundary's reduced residual sum (no residual of its own); any other layer captures
+    nothing."""
+    monkeypatch.setattr(modeling, "m3_embedding", lambda ids, w: ("embedded", ids))
+    monkeypatch.setattr(modeling, "flashinfer_rmsnorm", lambda x, w, eps: ("normed", x))
+    core = SimpleNamespace(num_layers=LAYERS, w={"embed": None, "l0_in_norm": None}, rms_eps=1e-6)
+    cls = modeling.PrefillTarget if target == "prefill" else modeling.DecodeTarget
+    run = "_layer" if target == "prefill" else "_generic_layer"
+    monkeypatch.setattr(
+        cls, run, lambda self, i, pos, h, r, step: (("hidden", i), ("residual sum", i))
     )
-    assert not captured
-
-
-def test_a_prefill_moe_layer_takes_the_mc_finalize_boundary_when_it_folds(
-    monkeypatch, make_cuda_m3_config
-) -> None:
-    """PrefillTarget at a MoE layer: the decode target's generic MC finalize (9..48 rows) ends the layer when it folds,
-    its updated residual is the Eagle3 capture, and the generic boundary does not run."""
+    obj = object.__new__(cls)
+    obj.core = core
     seen = []
-
-    def mc_finalize(i, h, r, norm_w):
-        seen.append((i, h, r, norm_w))
-        return ("normed", i), ("updated", i)
-
-    core = modeling.MiniMaxM3Tp2ModelingV2(
-        make_cuda_m3_config(2, moe_layers=(0, 0, 1, 1), sparse_layers=(0, 0, 1, 1))
-    )
-    core._decode = SimpleNamespace(_generic_mc_finalize=mc_finalize)
-    monkeypatch.setattr(modeling, "_can_mc", lambda x, folded=False: False)
-    monkeypatch.setattr(
-        modeling, "_native_allreduce_norm", lambda core, x, r, norm: (("normed", x), ("upd", x, r))
-    )
-    cls = modeling.PrefillTarget
-    monkeypatch.setattr(cls, "_attention", lambda self, i, *a, **k: (("attn", i), False))
-
-    def no_boundary(*a, **k):
-        raise AssertionError("the generic boundary runs after a folded MC finalize")
-
-    monkeypatch.setattr(cls, "_generic_boundary", no_boundary)
-    monkeypatch.setattr(
-        cls, "_moe", lambda self, *a, **k: pytest.fail("the MoE runs outside the fold")
-    )
-    target = cls(core)
-    captured = []
-    out = target._layer(
-        2,
-        None,
-        torch.ones(2),
-        torch.zeros(2),
-        None,
-        _Spec([2]),
-        lambda spec, layer, h, r: captured.append((layer, h, r)),
-    )
-    assert out == (("normed", 2), ("updated", 2))
-    assert seen and seen[0][0] == 2 and seen[0][3] is core.w["l3_in_norm"]
-    assert captured == [(2, ("updated", 2), None)]
+    capture = lambda spec, i, h, r: seen.append((i, h, r))  # noqa: E731
+    ids = torch.zeros(4, dtype=torch.int32)
+    if target == "prefill":
+        obj._contract_pending = False
+        out = obj.forward(
+            SimpleNamespace(kv_cache_manager=None, msa_idx_k_cache=None, msa_out_cache_loc=None),
+            ids,
+            None,
+            None,
+            _Spec(captured),
+            capture,
+            None,
+        )
+    else:
+        out = obj._wide_forward(ids, None, None, {}, _Spec(captured), capture)
+    assert out == ("hidden", LAYERS - 1)
+    assert seen == [(i, ("residual sum", i), None) for i in captured]
 
 
+# Kept, though it replays a graph: it tests the prefill target's attention routing under a breakable graph (the
+# attention runs in the graph's eager break and must read the live row count on every replay), which belongs to no
+# single op; the ops themselves are stand-ins.
 @pytest.mark.parametrize("fused", [False, True], ids=["dense", "fused-sparse"])
 def test_breakable_prefill_replay_uses_live_attention_rows(
     make_cuda_m3_config, monkeypatch, fused
@@ -174,7 +142,7 @@ def test_breakable_prefill_replay_uses_live_attention_rows(
     )
 
     def project(core, x, weight, *args):
-        return (x.repeat(1, 3) if weight == f"l{layer_id}_qkv_w" else x), False
+        return x.repeat(1, 3) if weight == f"l{layer_id}_qkv_w" else x
 
     def producer(core, layer, packed, positions, *cache_args):
         assert packed.shape[0] == positions.shape[-1] == metadata.num_tokens

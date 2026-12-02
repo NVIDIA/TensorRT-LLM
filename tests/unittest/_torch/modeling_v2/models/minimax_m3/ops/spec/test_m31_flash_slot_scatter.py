@@ -50,4 +50,5 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     op(*args)
     torch.cuda.synchronize()
     for name, got in (("da", args[2]), ("db", args[4]), ("dl", args[6]), ("dd", args[8])):
+        # Tolerance: exact; the op does no floating point arithmetic (per-slot index copies).
         assert torch.equal(got, ref[name]), name

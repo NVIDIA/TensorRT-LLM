@@ -18,8 +18,8 @@ from _m3_router import (  # noqa: E402, F401
 from _validating import validating  # noqa: E402 — needs the path declared above
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP8 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 

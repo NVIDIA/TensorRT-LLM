@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ops/dspark/dspark_ctx_store: the one-launch context store writes, bit for bit, what the stock path writes.
+"""ops/dspark/dspark_ctx_store: the one-launch context store writes what the stock path writes (V exactly, K within
+one bf16 rounding of the RoPE; see _assert_store_matches).
 
 Stock = DFlashForCausalLM.precompute_context_kv, the accept mask and DFlashWorker._store_context_kv_paged (flashinfer's
 paged append per layer), run on a tiny real drafter (2 layers, 2 kv heads of 128, k_norm), with full RoPE and with
 the MiniMax-M3.1 drafter's partial RoPE (rotary_dim 64 of head_dim 128: dims 64..127 are not rotated). Both write into
-caches filled with a sentinel, compared in an int16 view, for the private arena (one stacked tensor) and the bound pool
+caches filled with a sentinel, compared, for the private arena (one stacked tensor) and the bound pool
 (a list of per-layer tensors), with masked rows, clamped columns and a placeholder page. Cells written more than once
 (see _single_writer) are excluded: stock's own value there is a race.
 """
@@ -20,6 +21,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_ctx_sto
 )
 from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
+from _validating import assert_within_ulp  # noqa: E402 — needs the path declared above
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
@@ -170,9 +174,35 @@ def _single_writer(c):
     return keep
 
 
-def _as_int16(kv_buf):
-    t = kv_buf if isinstance(kv_buf, torch.Tensor) else torch.stack(kv_buf)
-    return t.view(torch.int16)
+def _as_bf16(kv_buf):
+    return kv_buf if isinstance(kv_buf, torch.Tensor) else torch.stack(kv_buf)
+
+
+def _assert_store_matches(ref, got, keep=None) -> None:
+    """The fused store's caches against stock's ([layers, pages, K / V, kv heads, slots, head_dim] bf16), on the cells
+    ``keep`` selects (whole head vectors; all when None)."""
+    r, g = _as_bf16(ref), _as_bf16(got)
+    if keep is None:
+        keep = torch.ones_like(r, dtype=torch.bool)
+    # Tolerance: exact for V, for masked (zeroed) rows and for every cell neither side writes (the 7.0 sentinel): V is
+    # a copy of the same F.linear output on both sides, and the rest is no floating point arithmetic.
+    v_keep = keep[:, :, 1]
+    assert torch.equal(
+        r[:, :, 1][v_keep].view(torch.int16), g[:, :, 1][v_keep].view(torch.int16)
+    ), "V"
+    # Tolerance for K: 2 ulp (2**-8 each) of the head vector's largest magnitude per element, 0.5 ulp relative RMS.
+    # Both sides take the same F.linear output, torch's own F.rms_norm and the same bf16 weight product; they differ
+    # only in the NeoX RoPE (x * cos - y * sin in fp32, rounded once to bf16), where a different FMA contraction moves
+    # the fp32 value by ~2**-23 of the operands and so the bf16 rounding by at most one ulp of the element (<= 2**-7 of
+    # the vector's largest magnitude). Only elements near a rounding boundary flip, so the RMS stays well under the
+    # 2 ulp of every element flipping; an unrotated, misplaced or unnormed K moves most elements by tens of ulps.
+    k_keep = keep[:, :, 0]
+    assert_within_ulp(
+        g[:, :, 0][k_keep].view(-1, HEAD_DIM),
+        r[:, :, 0][k_keep].view(-1, HEAD_DIM),
+        element_ulp=2.0,
+        rms_ulp=0.5,
+    )
 
 
 @pytest.mark.parametrize("partial_rotary_factor", [1.0, 0.5])
@@ -181,7 +211,7 @@ def _as_int16(kv_buf):
 @pytest.mark.parametrize("placeholder", [True])
 @pytest.mark.parametrize("columns", ["given", "from_counts"])
 @pytest.mark.parametrize("fold", [False, True])
-def test_fused_store_is_the_stock_store_bit_for_bit(
+def test_fused_store_matches_the_stock_store(
     layout, n_req, kp1, placeholder, partial_rotary_factor, columns, fold
 ):
     """fold: the k_norm weight multiply inside the kernel (the drafter's weight is bf16, so it is taken); the stores
@@ -228,4 +258,4 @@ def _check_fused_store(model, layout, n_req, kp1, placeholder, columns, counts_d
         )
         torch.cuda.synchronize()
         keep = _single_writer(c)
-        assert torch.equal(_as_int16(ref)[keep], _as_int16(got)[keep]), f"seed {seed}"
+        _assert_store_matches(ref, got, keep)

@@ -63,11 +63,6 @@ _OPT_ONESHOT_CLUSTER = 32
 # Option 64: the row kernel's max-smem-carveout instance (as option 8 is for the cluster kernel).
 _OPT_ROW_CARVEOUT = 64
 
-# Option 128: the drafter boundary (option 16) on the 8-CTA cluster kernel instead of the world-4 row kernel (routing
-# only; mcAllreduceNormTp4.cu invoke). Exact-class to the row kernel's FlashInfer order: the RMS statistic is the
-# cluster's sum (modeling.DRAFT_MC_AR_CLUSTER).
-_OPT_DRAFTER_CLUSTER = 128
-
 # Option 2 is also the safe ordering of the cluster RMS exchange: its stores into peer CTAs' shared memory follow a
 # cluster barrier arrive / wait pair. Without it they run before any cluster barrier, when a peer need not have
 # started, so every call keeps it.
@@ -205,17 +200,15 @@ def m3_mc_allreduce_norm(
     drafter_norm=False,
     carveout=False,
     capture=None,
-    drafter_cluster=False,
     drafter_wide=False,
 ):
     """Return (normed, updated_residual) or None when unsupported. With ``quant`` the normed row is also published,
     MXFP8-quantized, to m3_prequant.SLOT for the next MXFP8 GEMM. ``capture`` = (out [>= M, H] view, fc_norm weight
     [H], eps): the boundary also writes the Eagle3 capture of the updated residual, bit for bit
-    m3_spec_tail.capture_norm (CAPTURE_NORM_IN_BOUNDARY; not with ``drafter_norm``). ``drafter_cluster``: with
-    ``drafter_norm``, the 8-CTA cluster kernel's drafter form (option 128; its carveout is option 8) instead of the row
-    kernel's. ``drafter_wide``: with ``drafter_norm``, the 16- and 48-token buckets also take the drafter form
-    (option 31 = 16 | 15 on the cluster kernel, the build's ``DRAFTER_WIDE_BUCKETS``; the row kernel's world-4 drafter
-    form and option 128 stay 8-token only).
+    m3_spec_tail.capture_norm (not with ``drafter_norm``). ``drafter_norm`` runs the row kernel's drafter form
+    (option 16; its carveout instance with ``carveout``). ``drafter_wide``: with ``drafter_norm``, the 16- and 48-token
+    buckets also take the drafter form (option 31 = 16 | 15 on the cluster kernel, the build's
+    ``DRAFTER_WIDE_BUCKETS``; the row kernel's world-4 drafter form stays 8-token only).
 
     A None makes the caller take another collective, so it must be the same on every TP rank. It is: it depends only
     on the shapes, dtypes and layouts of the operands (the same code builds them on every rank) and on whether the
@@ -237,12 +230,10 @@ def m3_mc_allreduce_norm(
     if flags is None:
         return None
     # The Eagle3 drafter boundary (opts bit 16, the row kernel's FlashInfer fused_add_rmsnorm order): 8-token bucket,
-    # x only, no MXFP8 copy, never the cluster kernel. ``drafter_wide`` (world != 4, no option 128): the 16- and
-    # 48-token buckets too, on the cluster kernel's option-31 instances.
+    # x only, no MXFP8 copy, never the cluster kernel. ``drafter_wide`` (world != 4): the 16- and 48-token buckets too,
+    # on the cluster kernel's option-31 instances.
     drafter_buckets = (
-        (8,) + DRAFTER_WIDE_BUCKETS
-        if drafter_wide and workspace.world_size != 4 and not drafter_cluster
-        else (8,)
+        (8,) + DRAFTER_WIDE_BUCKETS if drafter_wide and workspace.world_size != 4 else (8,)
     )
     if drafter_norm and (
         workspace.max_tokens not in drafter_buckets
@@ -251,13 +242,7 @@ def m3_mc_allreduce_norm(
         or prepushed not in (0, 2)
     ):
         return None
-    if drafter_norm and drafter_cluster:
-        opts = (
-            (16 | _ar_opts(x.shape[0], workspace.max_tokens)) & ~8
-            | (8 if carveout else 0)
-            | _OPT_DRAFTER_CLUSTER
-        )
-    elif drafter_norm:
+    if drafter_norm:
         opts = (
             16 | _ar_opts(x.shape[0], workspace.max_tokens) | (_OPT_ROW_CARVEOUT if carveout else 0)
         )
@@ -286,7 +271,7 @@ def m3_mc_allreduce_norm(
         *_capture_args(capture, drafter_norm),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...kernels.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]
@@ -313,15 +298,26 @@ def m3_mc_finalize_allreduce_norm(
     use_pdl=False,
     cluster=8,
     quant=False,
+    strict=False,
 ):
     """MoE finalize (sum_k scale * fc2[perm] + shared) + all-reduce + residual + RMSNorm in one kernel.
-    Returns (normed, updated_residual) or None when unsupported. With ``quant`` the normed row is also published,
-    MXFP8-quantized, to m3_prequant.SLOT for the next MXFP8 GEMM. (It runs the shared GB300 op, which has no capture
-    epilogue: a capture layer finalized here keeps the capture_norm kernel.)"""
+    Returns (normed, updated_residual) or None when unsupported; with ``strict`` an unsupported call raises instead (a
+    caller whose operands are the runner's unfinalized outputs, the kernel's layout: a decline is a bug, and the rows
+    have no other collective). With ``quant`` the normed row is also published, MXFP8-quantized, to m3_prequant.SLOT
+    for the next MXFP8 GEMM. (It runs the shared GB300 op, which has no capture epilogue: a capture layer finalized
+    here keeps the capture_norm kernel.)"""
+
+    def declined(why: str):
+        if strict:
+            raise RuntimeError(
+                f"the MC finalize all-reduce rejected the unfinalized MoE outputs: {why}"
+            )
+        return None
+
     m = residual.shape[0]
     workspace = _bucket(workspace, m)
     if workspace is None:
-        return None
+        return declined(f"no workspace bucket holds {m} tokens")
     if (
         residual.dim() != 2
         or m > MAX_TOKENS
@@ -337,10 +333,15 @@ def m3_mc_finalize_allreduce_norm(
         or not scales.is_contiguous()
         or (shared is not None and (shared.shape != residual.shape or not shared.is_contiguous()))
     ):
-        return None
+        return declined(
+            f"operands outside the kernel: fc2 {tuple(fc2.shape)} {fc2.dtype}, perm {tuple(perm.shape)} {perm.dtype}, "
+            f"scales {scales.dtype}, residual {tuple(residual.shape)}"
+        )
     flags = workspace.flags_for(cluster)
     if flags is None:
-        return None
+        return declined(
+            f"no {cluster}-CTA call counters for the {workspace.max_tokens}-token bucket"
+        )
     outs = _finalize_allreduce_norm_op(
         fc2,
         perm,
@@ -361,7 +362,7 @@ def m3_mc_finalize_allreduce_norm(
         _ar_opts(m, workspace.max_tokens, finalize=True),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...kernels.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]

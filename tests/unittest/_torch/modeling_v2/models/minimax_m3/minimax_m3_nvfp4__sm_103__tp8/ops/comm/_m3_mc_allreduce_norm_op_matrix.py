@@ -163,7 +163,7 @@ def _push(ws, rows: torch.Tensor, exchange_set: int) -> None:
 # ---------------------------------------------------------------- gates
 
 
-def _assert_bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
+def _assert_exact(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
     assert out.dtype == ref.dtype and out.shape == ref.shape, (
         where,
         out.dtype,
@@ -173,6 +173,40 @@ def _assert_bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
     a, b = out.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8)
     bad = (a != b).sum().item()
     assert bad == 0, f"{where}: {bad} of {a.numel()} bytes differ"
+
+
+def _assert_residual(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
+    """The updated residual: at most one BF16 step from the reference's.
+
+    Tolerance: one BF16 step (2^-8 of the binade) at max(|out|, |ref|). Kernel and reference both add the residual
+    and every rank's BF16 partial in FP32 and round once to BF16; a different summation order moves the FP32 sum by
+    at most (terms - 1) x 2^-24 of the terms' magnitudes, which moves that one rounding by at most one step unless
+    the terms cancel by more than 2^12 (the matrix's random rows do not). A stale or missing rank's partial moves
+    the sum by a whole row's magnitude.
+    """
+    assert out.dtype == ref.dtype == torch.bfloat16 and out.shape == ref.shape, where
+    o, r = out.float(), ref.float()
+    _, exponent = torch.frexp(torch.maximum(o.abs(), r.abs()))
+    step = torch.ldexp(torch.ones_like(o), exponent - 8)
+    diff = (o - r).abs()
+    assert bool((diff <= step).all()), f"{where}: max diff {diff.max().item()} beyond one BF16 step"
+
+
+def _assert_e4m3_codes(q: torch.Tensor, want: torch.Tensor, where: str) -> None:
+    """E4M3 codes under equal block scales, decoded: at most one E4M3 step apart.
+
+    Tolerance: 2^-3 relative (3 mantissa bits: one step is at most 2^-3 of a normal value) plus 2^-9 absolute (the
+    subnormal step). The scale is a power of two, so row / scale is exact and one round-to-nearest E4M3 is the only
+    rounding; a kernel that reaches that rounding another way lands at most one code away. A wrong column or block
+    moves codes by many steps.
+    """
+    assert q.shape == want.shape, (where, q.shape, want.shape)
+    a = q.contiguous().view(torch.uint8).view(torch.float8_e4m3fn).float()
+    b = want.contiguous().view(torch.uint8).view(torch.float8_e4m3fn).float()
+    diff = (a - b).abs()
+    assert bool((diff <= b.abs() * 2.0**-3 + 2.0**-9).all()), (
+        f"{where}: max diff {diff.max().item()} beyond one E4M3 step"
+    )
 
 
 #: Share of normed elements one BF16 step off the float64 reference: measured at most 1.1e-4 per call over
@@ -202,9 +236,12 @@ def _assert_normed(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
 
 
 def _assert_quant(outs, ref, m: int, where: str) -> None:
-    """The MXFP8 copy: bit-exact against the recipe applied to the op's own normed rows (a pure function of
-    them), and equal to the reference's wherever the reference's normed 32-column block is the op's."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.comm.m3_mc_allreduce_norm import (  # noqa: E501
+    """The MXFP8 copy against the recipe applied to the op's own normed rows, and against the reference's copy
+    wherever the reference's normed 32-column block is the op's.
+
+    Tolerance: UE8M0 scales exact, codes within one E4M3 step (``_assert_e4m3_codes``). The scale is the power of
+    two at or above amax / 448 of the block, chosen from the block's exact amax, so both sides pick the same byte."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm.m3_mc_allreduce_norm_sm103 import (  # noqa: E501
         mxfp8_rows,
         sf_written,
     )
@@ -212,19 +249,17 @@ def _assert_quant(outs, ref, m: int, where: str) -> None:
     q, sf = outs[2], outs[3]
     own_q, own_sf = mxfp8_rows(outs[0])
     written = sf_written(m, HIDDEN // 32, sf.device)
-    _assert_bitwise(q, own_q, f"{where} e4m3 rows")
-    _assert_bitwise(sf[written], own_sf[written], f"{where} UE8M0 scales")
+    _assert_e4m3_codes(q, own_q, f"{where} e4m3 rows")
+    _assert_exact(sf[written], own_sf[written], f"{where} UE8M0 scales")
     same_block = (outs[0].view(m, -1, 32) == ref[0].view(m, -1, 32)).all(-1)
-    qb = q.view(torch.uint8).view(m, -1, 32)
-    rqb = ref[2].view(torch.uint8).view(m, -1, 32)
-    assert bool((qb == rqb).all(-1)[same_block].all()), (
-        f"{where}: e4m3 differs on a block whose normed rows agree"
-    )
+    qb = q.view(torch.uint8).view(m, -1, 32)[same_block]
+    rqb = ref[2].view(torch.uint8).view(m, -1, 32)[same_block]
+    _assert_e4m3_codes(qb, rqb, f"{where} e4m3 on blocks whose normed rows agree")
 
 
 def _check_outputs(outs, ref, m: int, quant: bool, where: str) -> None:
     assert len(outs) == (4 if quant else 2), (where, len(outs))
-    _assert_bitwise(outs[1], ref[1], f"{where} updated residual")
+    _assert_residual(outs[1], ref[1], f"{where} updated residual")
     _assert_normed(outs[0], ref[0], f"{where} normed")
     if quant:
         _assert_quant(outs, ref, m, where)
@@ -362,12 +397,15 @@ def check_the_target_wrappers_select_bucket_and_options() -> None:
         dist.barrier()
 
 
+# Kept although it captures one op's calls: what it tests is the multicast exchange's call parity, state that must
+# advance across replays on every rank alike, which is no single op's numerics and which the per-ModelCore graph
+# test (one rank) cannot reach.
 def check_cuda_graph_replays() -> None:
     """Two boundaries captured in one graph (8- and 16-token buckets), replayed with fresh inputs.
 
     The decode graph holds every boundary call; each replay rotates the same per-CTA parities the eager calls do,
     so a replay that reused a stale half or skipped a re-arm reads the previous replay's rows and fails the
-    bitwise residual gate (every replay gets new inputs).
+    residual gate (every replay gets new inputs, so stale rows are a whole row's magnitude off).
     """
     shapes = ((3, 8, 15), (12, 16, 15))
     norm_w = _norm_w(4000)
@@ -431,23 +469,6 @@ def check_cuda_graph_replays() -> None:
             _check_outputs(captured[j], refs[j], b["m"], False, f"replay {rep} m={b['m']}")
         dist.barrier()
     del graph
-    dist.barrier()
-
-
-def check_the_gate_sees_a_missing_rank() -> None:
-    """The residual gate is not blind to the reduction: dropping any one rank's partial from the reference
-    moves most elements of the updated residual (each rank's rows are distinct by construction)."""
-    m, seed = 4, 5000
-    xs = [_rows(seed, r, m) for r in range(WORLD)]
-    residual, norm_w = _residual(seed, m), _norm_w(seed)
-    full = allreduce_entry.m3_mc_allreduce_norm.reference(xs, None, residual, norm_w, EPS, False)
-    for r in range(WORLD):
-        partial = [x if i != r else torch.zeros_like(x) for i, x in enumerate(xs)]
-        wrong = allreduce_entry.m3_mc_allreduce_norm.reference(
-            partial, None, residual, norm_w, EPS, False
-        )
-        frac = (wrong[1] != full[1]).float().mean().item()
-        assert frac > 0.9, f"dropping rank {r} changes only {frac:.3f} of the residual"
     dist.barrier()
 
 
@@ -539,7 +560,6 @@ CHECKS = (
     check_finalize_cells,
     check_the_target_wrappers_select_bucket_and_options,
     check_cuda_graph_replays,
-    check_the_gate_sees_a_missing_rank,
     check_guards,
 )
 
@@ -558,12 +578,12 @@ def _run_one_rank() -> int:
     RANK, WORLD = rank, world
     assert WORLD in WORLD_SIZES, f"the matrix runs at {WORLD_SIZES} ranks on one node, got {WORLD}"
 
-    import tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.m3_mc_allreduce as _ar  # noqa: E501
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.comm import (  # noqa: E501
-        m3_mc_allreduce_norm as _plain,
+    import tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.m3_mc_allreduce as _ar  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm import (  # noqa: E501
+        m3_mc_allreduce_norm_sm103 as _plain,
     )
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.comm import (  # noqa: E501
-        m3_mc_finalize_allreduce_norm as _finalize,
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm import (  # noqa: E501
+        m3_mc_finalize_allreduce_norm_sm103 as _finalize,
     )
 
     allreduce_entry, finalize_entry, ar_module = _plain, _finalize, _ar

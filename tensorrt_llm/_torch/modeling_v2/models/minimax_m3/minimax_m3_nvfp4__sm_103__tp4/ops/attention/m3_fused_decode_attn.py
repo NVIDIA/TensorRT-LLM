@@ -11,6 +11,7 @@ from typing import NamedTuple, Tuple
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
 
 #: Per-rank attention geometry at tp4: 16 query heads, one KV head, one index head, head_dim 128.
 NUM_HEADS = 16
@@ -511,7 +512,7 @@ class M3FusedDecodeAttn(OpWrapper):
         mxfp8_scale: torch.Tensor,
         use_pdl: bool,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_fused_decode_attn(
+        target_ops("minimax_m3_nvfp4__sm_103__tp4").minimax_m3_fused_decode_attn(
             packed,
             kv_data,
             kv_scale,

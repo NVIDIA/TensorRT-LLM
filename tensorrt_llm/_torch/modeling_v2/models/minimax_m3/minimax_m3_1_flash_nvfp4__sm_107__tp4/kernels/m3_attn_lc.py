@@ -22,12 +22,11 @@ the split-K partials travel by ``st.async`` into each receiving CTA's own mbarri
 Neither changes a value or the merge order.
 
 Geometry: 16 query heads per KV head (TP4), one KV head, head_dim 128, page 128, top-k 16. The kernel is
-``torch.ops.trtllm.minimax_m3_sparse_decode_lc``, called through this target's ``m3_sparse_decode_lc`` entry.
+``family_ops().minimax_m3_sparse_decode_lc``, called through this target's ``m3_sparse_decode_lc`` entry.
 """
 
 import torch
 
-from ..m31_switches import m31_disabled
 from ..ops.attention.m3_sparse_decode_lc import m3_sparse_decode_lc
 
 
@@ -44,12 +43,9 @@ class PrefetchSlot:
 
 
 # Up to this many query rows the split-K merge divides once per output (SM107 TP4: ONE_DIV wins
-# 15.7..19.9 us/step at 4 / 8 rows, ~0 at 16 and loses 2.2..2.3 us/step at 32, where the trigger phase changes).
-# TRTLLM_M31_DISABLE_ONEDIV_CAP=1 keeps ONE_DIV at every row count; TRTLLM_M31_DISABLE_LC_ONEDIV=1 turns it off at every
-# row count (the LSE-weighted merge), and wins over the cap switch.
-ONE_DIV_MAX_ROWS = (
-    0 if m31_disabled("LC_ONEDIV") else 1 << 30 if m31_disabled("ONEDIV_CAP") else 16
-)  # capacity: fixed: measured crossover
+# 15.7..19.9 us/step at 4 / 8 rows, ~0 at 16 and loses 2.2..2.3 us/step at 32, where the trigger phase changes); wider
+# steps keep the LSE-weighted merge.
+ONE_DIV_MAX_ROWS = 16  # capacity: fixed: measured crossover
 
 
 def one_div_applies(total_q: int) -> bool:

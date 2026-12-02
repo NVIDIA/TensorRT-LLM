@@ -20,7 +20,6 @@ from typing import List, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
@@ -31,12 +30,8 @@ BYTES_PER_TOKEN = DIM // 2 + DIM // 16  # 72
 PAGE_BYTES = PAGE * BYTES_PER_TOKEN  # 9216
 
 _STATE = {"loaded": False, "counts": {}}
-# Default ON; the kill restores the original pageable offset copy for item pricing.
-_COMPACT_NOSYNC = not m31_disabled("NVFP4_COMPACT_NOSYNC")
-# Default ON; the kill restores the reader's hpr layout (rows contiguous) for item pricing.
-_NATIVE_LAYOUT = not m31_disabled("DEP_IDXK_NATIVE_LAYOUT")
 # IDX-PDL: pages of each reader CTA's range the decode reader L2-prefetches before its PDL wait (0 = off). A target
-# opts in once, before its first forward (set_decode_prewait_prefetch).
+# sets it once, before its first forward (set_decode_prewait_prefetch).
 _DECODE_PREWAIT_PREFETCH = 0
 
 
@@ -66,7 +61,7 @@ def _load() -> None:
     ):
         raise RuntimeError(
             "MiniMax-M3 indexer_kv_dtype='nvfp4' needs the family's m31idxk_nvfp4_idxk_* kernels, which this build "
-            "does not have; set TRTLLM_M31_DISABLE_AGG_NVFP4_INDEXK=1 to fall back to FP8 index-K"
+            "does not have"
         )
     _STATE["loaded"] = True
     logger.info("[M3.1] AGG_NVFP4_INDEXK kernels loaded")
@@ -150,21 +145,16 @@ def compact_step_pages(
         else torch.empty((0,), dtype=torch.int32, device=device)
     )
     total = int(page_ids.shape[0])
-    if _COMPACT_NOSYNC:
-        # The row offsets go through pinned memory with a non-blocking copy: a pageable host-to-device copy synchronizes
-        # the stream first, which in a breakable-graph replay made the host wait for all queued work at the first sparse
-        # layer of every step with context rows (same values).
-        starts: List[int] = [0] * rows
-        for r in range(1, rows):
-            starts[r] = starts[r - 1] + counts[r - 1]
-        offsets = torch.tensor(starts, dtype=torch.int32)
-        if device.type == "cuda":
-            offsets = maybe_pin_memory(offsets).to(device, non_blocking=True)
-        offsets = offsets.unsqueeze(1)
-    else:
-        offsets = torch.tensor(
-            [sum(counts[:r]) for r in range(rows)], dtype=torch.int32, device=device
-        ).unsqueeze(1)
+    # The row offsets go through pinned memory with a non-blocking copy: a pageable host-to-device copy synchronizes
+    # the stream first, which in a breakable-graph replay made the host wait for all queued work at the first sparse
+    # layer of every step with context rows (same values).
+    starts: List[int] = [0] * rows
+    for r in range(1, rows):
+        starts[r] = starts[r - 1] + counts[r - 1]
+    offsets = torch.tensor(starts, dtype=torch.int32)
+    if device.type == "cuda":
+        offsets = maybe_pin_memory(offsets).to(device, non_blocking=True)
+    offsets = offsets.unsqueeze(1)
     cols = max(1, max(counts) if counts else 1, int(block_table.shape[1]))
     table = offsets + torch.arange(cols, dtype=torch.int32, device=device).unsqueeze(0)
     table = torch.minimum(table, torch.full_like(table, max(total - 1, 0)))
@@ -207,7 +197,7 @@ def score_decode_rows(
 
     batch, cols = int(block_table.shape[0]), int(block_table.shape[1])
     device = idx_q.device
-    native = _NATIVE_LAYOUT and int(query_len) == qi._DECODE_QUERY_LENGTH
+    native = int(query_len) == qi._DECODE_QUERY_LENGTH
     if native:
         scores = torch.empty(
             (batch, int(query_len) * int(num_heads), cols), dtype=torch.float32, device=device

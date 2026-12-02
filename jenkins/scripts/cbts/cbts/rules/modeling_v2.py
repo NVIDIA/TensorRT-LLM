@@ -156,10 +156,10 @@ _EXTRA_SOURCE_UNIT_TESTS = {
     f"{_M3_OPS_SOURCE_ROOT}/comm/m3_allreduce.py": {
         f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/comm/test_modeling_v2_m3_{name}.py"
         for tp in (4, 8)
-        for name in ("mc_allreduce_norm_op_matrix", "mc_finalize_allreduce_norm")
+        for name in ("mc_allreduce_norm_op_matrix",)
     },
     # FP4 routing also protects the target engine checks that consume its operands.
-    f"{_M3_OPS_SOURCE_ROOT}/moe/m3_router_gemv_fp4.py": _M3_SM103_MOE_TESTS
+    f"{_M3_OPS_SOURCE_ROOT}/moe/m3_router_gemv_fp4_sm103.py": _M3_SM103_MOE_TESTS
     | {
         f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_107__tp4/{directory}/test_modeling_v2_m3_{name}.py"
         for directory, name in (

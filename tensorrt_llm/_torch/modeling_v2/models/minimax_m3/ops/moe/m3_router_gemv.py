@@ -8,6 +8,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 _E4M3_MAX = 448.0
 _E2M1_MAX = 6.0
@@ -64,7 +65,9 @@ class M3RouterGemv(OpWrapper):
     multiple of 1024. ``rows`` experts per CTA; only 1 is built.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    # Its cells run in ops/moe/test_modeling_v2_m3_router_sm103.py on SM103 only; the C++ op accepts SM100 / SM103
+    # (checkSmVersion in minimaxM3RouterGemvOp.cpp) and no sm_107 target calls it.
+    ARCHS = frozenset({Arch.SM_103})
 
     # The target takes the GEMV at exactly one token (2..48 go to the tensor-core router): 128 experts, hidden 6144.
     CELLS: tuple[Cell, ...] = (
@@ -81,7 +84,7 @@ class M3RouterGemv(OpWrapper):
     """
 
     def __call__(self, x: torch.Tensor, w: torch.Tensor, rows: int, pdl: bool) -> torch.Tensor:
-        return torch.ops.trtllm.minimax_m3_router_gemv(x, w, rows, pdl)
+        return family_ops().minimax_m3_router_gemv(x, w, rows, pdl)
 
     def reference(self, x: torch.Tensor, w: torch.Tensor, rows: int, pdl: bool) -> torch.Tensor:
         """True fp32 product; ``rows`` and ``pdl`` do not enter the arithmetic."""

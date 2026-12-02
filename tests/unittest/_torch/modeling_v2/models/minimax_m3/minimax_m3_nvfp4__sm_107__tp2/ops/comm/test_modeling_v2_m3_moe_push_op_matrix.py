@@ -13,8 +13,8 @@ import _rank_job  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-        reason="the sm_107 TP2 target runs on SM107 only",
+        not torch.cuda.is_available(),
+        reason="requires a CUDA device",
     ),
     pytest.mark.skipif(
         torch.cuda.device_count() < _rank_job.WORLD_SIZE,
@@ -24,6 +24,10 @@ pytestmark = [
 
 
 # Spawns 2 rank processes over the visible devices; under xdist workers would fight for them.
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op: the MoE engine's push into the 2-rank
+# boundary exchange; bit identity with the unpushed boundary is the push's contract: it does no floating point
+# arithmetic (pure stores of values computed elsewhere: the engine's finalize writes the same BF16 output words with
+# or without the push and also stores each into the exchange slot the unpushed boundary would store it in itself)
 @pytest.mark.no_xdist
 def test_m3_moe_push_op_matrix() -> None:
     _rank_job.run("m3_moe_push", directory=Path(__file__).resolve().parent)

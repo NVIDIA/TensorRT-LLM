@@ -378,15 +378,65 @@ _NO_CI_STAGE = {
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/comm": (
         "2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
+    "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/comm": (
+        "2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
-    "unittest/_torch/modeling_v2/models/minimax_m3/ops/comm": (
-        "4 ranks on sm_103 or sm_107 (all-gather cast, DSpark Markov chain); not on a 4-GPU stage list yet"
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/ops/comm/"
+        "test_modeling_v2_m3_boundary_allreduce_norm_sm107.py"
+    ): (
+        "the boundary collective's sm_107 entries: 2 or 4 ranks on sm_107 (8 over two trays for the TP8 entries); CI "
+        "has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/moe/"
+        "test_modeling_v2_m31_vr_tp4_hoist.py"
+    ): (
+        "an MPI world of 4 on sm_107 (mpirun -n 4); CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
+    # The CUDA graph test of each sm_107 ModelCore (rule 6: one per ModelCore) loads the checkpoint on its ranks.
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/"
+        "test_modeling_v2_m3_sm107_tp2_cuda_graph.py"
+    ): ("2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/"
+        "test_modeling_v2_m3_sm107_tp4_cuda_graph.py"
+    ): ("4 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/"
+        "test_modeling_v2_m3_sm107_tp8_cuda_graph.py"
+    ): ("8 ranks on sm_107 over two trays; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/"
+        "test_modeling_v2_m31_tp2_cuda_graph.py"
+    ): ("2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/"
+        "test_modeling_v2_m31_tp4_cuda_graph.py"
+    ): ("4 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/"
+        "test_modeling_v2_m31_tp8_cuda_graph.py"
+    ): ("8 ranks on sm_107 over two trays; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/"
+        "test_modeling_v2_m31_tp2ctx_cuda_graph.py"
+    ): ("2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/"
+        "test_modeling_v2_m31_dep2ctx_cuda_graph.py"
+    ): ("2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
+        "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep/"
+        "test_modeling_v2_m31_dep_cuda_graph.py"
+    ): ("8 ranks on sm_107 over two trays; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
 }
 
 

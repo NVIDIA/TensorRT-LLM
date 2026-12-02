@@ -79,5 +79,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     for got, want, live in zip(args[9:], op.reference(*args), (batch, batch + 1, total_q, total_q)):
         assert (got is None) == (want is None)
         if got is not None:
+            # Tolerance: exact; the outputs are integer bookkeeping and the stale tail is untouched.
             assert torch.equal(got[:live], want)
             assert bool((got[live:] == _STALE).all())

@@ -222,6 +222,9 @@ def _ref(block, xq, xsf):
     return h, normed, score.topk(4, dim=-1).indices.sort(-1).values
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behaviour that is no single op's (in _NO_CI_STAGE); the TP4WC_HOIST block on 4
+# ranks: residual_out against the fp64 all-reduce of the o_proj partials + residual_mid, normed2 against its RMSNorm,
+# the published routes
 def test_eager_call_against_fp64():
     block = _block()
     xq, xsf = _inputs(7)
@@ -248,6 +251,10 @@ def test_eager_call_against_fp64():
     assert flips <= 1  # ~0.8 % expected (by design); one row of 8 is the band
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behaviour that is no single op's (in _NO_CI_STAGE); kept graph test: the block's
+# cross-rank exchange keeps a device-side parity that must advance across replays on all 4 ranks, which no per-op test
+# and no single-rank ModelCore graph test can see. Exact: the replay runs the same kernels on the same inputs and the
+# all-reduce sums the ranks in a fixed order, so a wrong parity (stale or other-slot rows) is the only way bits move.
 def test_graph_replay_is_the_eager_bits():
     block = _block()
     xq, xsf = _inputs(11)
@@ -271,6 +278,9 @@ def test_graph_replay_is_the_eager_bits():
     _rearm()
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behaviour that is no single op's (in _NO_CI_STAGE); a rank 3 s late must not
+# trip the post's rx deadline (the reference block's 2 s trap). Exact: the same kernels on the same inputs, the ranks
+# summed in a fixed order, so the late call's bits are the on-time call's unless a slot was dropped or read early.
 def test_late_rank_does_not_trap():
     """Rank 2 starts the call 3 s late; with the default hang cap (the reference 2 s deadline would trap) every rank
     completes with the on-time bits."""

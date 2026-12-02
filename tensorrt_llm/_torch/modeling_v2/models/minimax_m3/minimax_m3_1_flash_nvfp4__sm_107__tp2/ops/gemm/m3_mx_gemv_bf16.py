@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate: the TP2 projection shapes and rows (o_proj up to 16 rows at K 4096) on this ModelCore's GEMV host
+# module kernels/mx_gemv/op.py, which differs from the TP4 one.
 """The decode MXFP8 GEMV (CuTe DSL) on a bf16 activation, quantized to MXFP8 in the kernel's prologue."""
 
 from __future__ import annotations

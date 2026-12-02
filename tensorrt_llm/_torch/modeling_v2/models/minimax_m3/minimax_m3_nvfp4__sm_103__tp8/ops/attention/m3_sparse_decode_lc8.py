@@ -15,6 +15,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: The TP8 geometry the kernel is compiled for: 8 query heads on one KV head.
 NUM_HEADS = 8
@@ -282,7 +283,7 @@ class M3SparseDecodeLc8(OpWrapper):
         use_pdl: bool,
         prewait: bool,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8(
+        family_ops().minimax_m3_tp8_sparse_decode_lc8(
             q,
             k,
             v,

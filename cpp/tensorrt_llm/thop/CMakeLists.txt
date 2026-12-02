@@ -79,8 +79,11 @@ target_include_directories(th_common_attention
 # th_common_visual_gen below).
 target_link_libraries(th_common_attention PRIVATE trtllm_gen_fmha_interface)
 
-# MiniMax-M3 torch ops live in minimaxM3/; that directory adds them to
-# th_common_attention with target_sources() so the list stays next to the files.
+# minimaxM3/: the MiniMax-M3 torch ops shared code calls (the Modeling V1 model,
+# the MSA attention backend) and step_inputs_scatter (pyexecutor); that directory
+# adds them to th_common_attention with target_sources(). The ops only the
+# Modeling V2 minimax_m3 family calls are in its library
+# (tensorrt_llm/_torch/modeling_v2/models/minimax_m3/csrc/).
 add_subdirectory(minimaxM3)
 
 add_th_common_family(

@@ -62,25 +62,40 @@ def test_certified_cells(cell) -> None:
     compare(out, op.reference(xq, xsf, w, wsf))
 
 
-def test_an_unserved_shape_returns_none() -> None:
-    """Shapes outside the tuned table fall back at the call site; the op says so rather than computing."""
+def _an_unserved_shape():
+    """Shapes outside the tuned table fall back at the call site; the op says so (None) rather than computing."""
     _, xq, xsf, w, wsf = build(256, 512, 1, seed=1)
-    assert op(xq, xsf, w, wsf) is None
+    return xq, xsf, w, wsf
 
 
-def test_guard_refuses_linear_activation_scales() -> None:
+def _linear_activation_scales():
     """A linear [M, K / 32] scale buffer is read as the swizzled one."""
     x, _, _, w, wsf = build(6144, 2048, 4, seed=2)
     xq, xsf = torch.ops.trtllm.mxfp8_quantize(x, False)
-    with pytest.raises(AssertionError, match="swizzled"):
-        with validating(op):
-            op(xq.view(4, 2048), xsf, w, wsf)
+    return xq.view(4, 2048), xsf, w, wsf
 
 
-def test_guard_refuses_a_strided_weight() -> None:
+def _a_strided_weight():
     _, xq, xsf, w, wsf = build(6144, 2048, 1, seed=3)
     wide = torch.zeros(6144, 4096, dtype=w.dtype, device="cuda")
     wide[:, :2048] = w
-    with pytest.raises(AssertionError, match="contiguous e4m3"):
+    return xq, xsf, wide[:, :2048], wsf
+
+
+# (inputs, message of the refusal under validating, or None: the op declines by returning None).
+_REFUSED = (
+    (_an_unserved_shape, None),
+    (_linear_activation_scales, "swizzled"),
+    (_a_strided_weight, "contiguous e4m3"),
+)
+
+
+@pytest.mark.parametrize("build_args, match", _REFUSED, ids=[b.__name__[1:] for b, _ in _REFUSED])
+def test_guard_refuses(build_args, match) -> None:
+    args = build_args()
+    if match is None:
+        assert op(*args) is None
+        return
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(xq, xsf, wide[:, :2048], wsf)
+            op(*args)

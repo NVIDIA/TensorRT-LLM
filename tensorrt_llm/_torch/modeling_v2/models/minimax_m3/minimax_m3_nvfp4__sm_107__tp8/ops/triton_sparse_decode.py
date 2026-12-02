@@ -83,6 +83,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.sparse_deco
     resolve_num_topk_chunks as resolve_num_topk_chunks,
 )
 
+from ...kernels import m3_report
 from ...kernels.attention.triton_sparse_decode import _dequant_nvfp4_rows as _dequant_nvfp4_rows
 from ...kernels.attention.triton_sparse_decode import _e2m1x2_to_f16x2 as _e2m1x2_to_f16x2
 from ...kernels.attention.triton_sparse_decode import (
@@ -96,7 +97,8 @@ from ...kernels.attention.triton_sparse_decode import (
 )
 from ...kernels.attention.triton_sparse_decode import _rcp_approx_ftz as _rcp_approx_ftz
 from ...kernels.attention.triton_sparse_decode import _store_mxfp8_head as _store_mxfp8_head
-from . import m3_attn_lc8, m3_prequant, m3_report
+from ...ops import m3_prequant
+from . import m3_attn_lc8
 
 # One sparse block is exactly one KV page.
 SPARSE_BLOCK_SIZE = 128  # capacity: fixed: the MSA block size of the checkpoint

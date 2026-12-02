@@ -2,13 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Builds one fused engine state per layer (make_k3) and keeps the push registry the next layer's front reads."""
 
-import json
-import os
-
 import torch
-
-from ....runtime.knobs import KNOBS as _K
-from ..knobs import knob
 
 _st = {}
 
@@ -27,36 +21,6 @@ def _push_reg():
     return _st.setdefault("pushed", {})
 
 
-def _dump_tdbg():
-    import atexit
-
-    if _st.get("dump"):
-        return
-    _st["dump"] = True
-
-    def dump():
-        out = _K.get("MINI_OUT")
-        if not out or not _K.get("M3_TIMING"):
-            return
-        res = {}
-        for i, st in enumerate(_st.get("states", [])):
-            td = st.tdbg.cpu()
-            n = st.num_ctas
-            t0 = td[:n, 0][td[:n, 0] > 0].min().item()
-            row = {}
-            for sid in range(64):
-                off = 0 if sid in (26, 27, 28, 30, 31) else t0  # durations / counts, not timestamps
-                v = sorted(td[c, sid].item() - off for c in range(n) if td[c, sid].item() > 0)
-                if v and sid != 63:
-                    row[sid] = (round(v[len(v) // 2] / 1e3, 2), round(v[-1] / 1e3, 2))
-            res[f"layer{i}"] = row
-        rk = _K.get("RANK", "0")
-        with open(os.path.join(out, f"h4-tdbg-r{rk}.json"), "w") as f:
-            json.dump(res, f, indent=1)
-
-    atexit.register(dump)
-
-
 V5 = {"sf2_w6": 1, "b2buf": 1, "stages": 16, "smem_slack": 3584}
 
 
@@ -64,7 +28,6 @@ def make_k3(blk, cfg_over=None, reg="blks", *, op, sharded=False, shared_ctas_le
     mw, t = blk.mw, blk.t
     if t > 8:
         raise ValueError("H4 make_k3: rows <= 8")
-    _K.setdefault("M3_G1_ITP", str(mw.inter))
     dev = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     tp2 = mw.inter > 768
@@ -72,20 +35,9 @@ def make_k3(blk, cfg_over=None, reg="blks", *, op, sharded=False, shared_ctas_le
     if shared_ctas_le4 is not None and not big:
         nsh = shared_ctas_le4
     else:
-        nsh = int(
-            knob(
-                "fused_shared_ctas_5_8_rows" if big else "fused_shared_ctas_le4_rows",
-                "48" if tp2 else "24",
-            )
-        )
+        nsh = 48 if tp2 else 24  # shared-expert CTAs
     ncta = sms - nsh
-    push = knob("fused_push", "1") == "1"
-    extra = json.loads(
-        knob(
-            "fused_engine_cfg_5_8_rows" if big else "fused_engine_cfg_le4_rows",
-            '{"early0": 0}' if (big and tp2) else "{}",
-        )
-    )
+    extra = {"early0": 0} if (big and tp2) else {}
     if cfg_over:
         extra = dict(extra, **cfg_over)
     if tp2 and not sharded:
@@ -95,52 +47,11 @@ def make_k3(blk, cfg_over=None, reg="blks", *, op, sharded=False, shared_ctas_le
     extra.setdefault(
         "roll_fc2", 1
     )  # FC2 k-tile loops rolled: i-cache hot (C1 -2.2, C2 -4.1 us/layer, bit-exact)
-    arp = None
-    ar_v3 = None
-    if push:
-        g3 = _g3()
-        ext, wss = g3._pr(1)
-        arp, peers, ar_v3 = op.push_params_v3(ext.push_params_bytes(wss[_bucket(t)]), dev)
-        blk.h4_peers = peers  # keep the peer-pointer array alive
-    arin = knob("fused_allreduce_in") == "1" and t % 4 == 0
-    desc = None
-    if arin:
-        import struct
-
-        g3 = _g3()
-        ext, wss = g3._pr(1)
-        b = bytes(ext.push_params_bytes(wss[_bucket(t)]).cpu().numpy().tobytes())
-        peers = struct.unpack_from("<8Q", b, 0)
-        flags = struct.unpack_from("<Q", b, 64)[0]
-        rank, world, maxt, cluster, ndst = struct.unpack_from("<5i", b, 72)
-        if ndst != world:
-            raise ValueError("H4 AR_IN reads the local unicast buffer (ndst == world)")
-        aux = torch.zeros(
-            64, dtype=torch.int32, device=dev
-        )  # counter at 0, xready at +128 B (own line)
-        psq = torch.zeros(
-            ncta * t + 4, dtype=torch.float32, device=dev
-        )  # per-CTA row sum-of-squares partials
-        eps_bits = struct.unpack("<i", struct.pack("<f", g3.EPS))[0]
-        desc = torch.tensor(
-            [
-                peers[rank],
-                flags,
-                rank,
-                maxt,
-                blk.residual_mid.data_ptr(),
-                blk.residual_out.data_ptr(),
-                blk.aw.post_norm.data_ptr(),
-                eps_bits,
-                aux.data_ptr(),
-                aux.data_ptr() + 128,
-                psq.data_ptr(),
-            ],
-            dtype=torch.int64,
-            device=dev,
-        )
-        blk.h4_arin = (desc, aux, psq)
-        extra = dict(extra, ar_in=1, ar_in_w=world, ar_in_cl=cluster)
+    # the finalize pushes its rows into the next boundary's lamport slots
+    g3 = _g3()
+    ext, wss = g3._pr(1)
+    arp, peers, ar_v3 = op.push_params_v3(ext.push_params_bytes(wss[_bucket(t)]), dev)
+    blk.h4_peers = peers  # keep the peer-pointer array alive
     st = op.M3MoeState(
         dev,
         num_tokens=t,
@@ -172,28 +83,20 @@ def make_k3(blk, cfg_over=None, reg="blks", *, op, sharded=False, shared_ctas_le
         lay = st.layer(*mw.experts, *sc, **kw)
     blk.h4_state = st
     _st.setdefault("states", []).append(st)
-    _dump_tdbg()
-    lay(
-        blk.normed2, out=blk.ffn_out
-    )  # compile outside capture (no push, no AR_IN: the slots stay untouched)
+    lay(blk.normed2, out=blk.ffn_out)  # compile outside capture (no push: the slots stay untouched)
     torch.cuda.synchronize()
     # push only when a later boundary_in claims these rows (the last layer has no consumer: unconsumed pushes would
     # race the next step's layer-0 boundary on the same slots); read at capture time, after every layer is built
     base = torch.zeros(8, dtype=torch.int64, device=dev)
-    if desc is not None:
-        base[6] = desc.data_ptr()
-        if arp is not None:
-            arp[6] = desc.data_ptr()
     pfq = bool(
         extra.get("pf_next")
     )  # H4_CFG {"pf_next":1,"pf_where":1}: shared CTAs prefetch the next layer's QKV
     pf2 = bool(extra.get("pf_fc2")) and not sharded
     if pf2:  # arp[7]: the FC2 weight base for the engine's routing-time L2 prefetch
         base[7] = mw.experts[2].data_ptr()
-        if arp is not None:
-            arp[7] = mw.experts[2].data_ptr()
+        arp[7] = mw.experts[2].data_ptr()
     blk.h4_arp0 = base
-    hold = {"arp": base if (desc is not None or pf2 or pfq) else None}
+    hold = {"arp": base if (pf2 or pfq) else None}
     blks = _st.setdefault(reg, [])
     blks.append(blk)
     pfs = {}
@@ -212,12 +115,10 @@ def make_k3(blk, cfg_over=None, reg="blks", *, op, sharded=False, shared_ctas_le
         )
         pfs["tb"] = tb
         for a_ in (base, arp):
-            if a_ is not None:
-                a_[6] = tb.data_ptr()
-                a_[7] = len(segs)
+            a_[6] = tb.data_ptr()
+            a_[7] = len(segs)
 
-    if push:
-        _push_reg()[id(blk.ffn_out)] = (hold, arp, blk.ffn_out)  # the tensor ref pins the id
+    _push_reg()[id(blk.ffn_out)] = (hold, arp, blk.ffn_out)  # the tensor ref pins the id
 
     def fn():
         if pfq and not pfs:

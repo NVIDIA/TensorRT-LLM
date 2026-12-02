@@ -10,6 +10,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 # The dense layers' swigluoai parameters, which the kernel hard-codes (modeling_minimaxm3._build_swiglu_oai_dense_mlp).
 LIMIT, ALPHA, BETA = 7.0, 1.702, 1.0
@@ -75,12 +76,12 @@ class M3DenseSwiglu(OpWrapper):
             return None
         out = torch.empty((x.shape[0], x.shape[1] // 2), dtype=x.dtype, device=x.device)
         if tp_size == 2:
-            torch.ops.trtllm.minimax_m3_sm107_tp2_swiglu_oai(x, out, bool(use_pdl))
+            family_ops().minimax_m3_sm107_tp2_swiglu_oai(x, out, bool(use_pdl))
         elif tp_size == 4:
-            torch.ops.trtllm.minimax_m3_sm107_tp4_swiglu_oai(x, out, bool(use_pdl))
+            family_ops().minimax_m3_sm107_tp4_swiglu_oai(x, out, bool(use_pdl))
         else:
             assert tp_size == 8, tp_size
-            torch.ops.trtllm.minimax_m3_sm107_tp8_swiglu_oai(x, out, bool(use_pdl))
+            family_ops().minimax_m3_sm107_tp8_swiglu_oai(x, out, bool(use_pdl))
         return out
 
     def reference(

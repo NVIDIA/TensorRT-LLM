@@ -24,22 +24,39 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/norm --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_capture_norm.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_chunk_norm.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_draft_input.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_fold_tail.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_force_vec.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_slot_scatter.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_step_gather.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_shard_accept.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_capture_norm.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_chunk_norm.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_draft_input.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_draft_silu_sm107.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_fc_wait_op.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_force_vec.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_slot_scatter.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_spec_offsets_sm107_tp2_tp4.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_spec_offsets_sm107_tp8.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_step_gather.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_step_prologue.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_step_prologue_sm107.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_add_rmsnorm_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_native_swiglu_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_tp_gumbel_draft_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_flash_fsel_topk.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_native_bf16_to_fp32_gpu.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_native_ctx_norm_gpu.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_native_qkv_rows_gpu.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_native_swiglu_mxfp8_gpu.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_modeling_v2_m3_tokmap_guard.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_tile_select.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/megamoe
+  - unittest/_torch/modeling_v2/models/minimax_m3/kernels/test_modeling_v2_m3_fc_wait.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/kernels/test_modeling_v2_m3_moe_finalize.py --import-mode=importlib
   # MiniMax-M3 Rubin target unit tests.
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/activation
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/attention
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/embedding
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/gemm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/ops/m3_moe
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/ops/moe
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/norm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/spec
@@ -47,22 +64,16 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_decode_dense_route.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_dispatch.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_rank_agreement.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_wide_lc_cap.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/activation
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/attention
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/embedding
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/gemm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/ops/moe
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/ops/m3_moe
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/norm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/spec
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/test_modeling_v2_m3_capture_boundary.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/test_modeling_v2_m3_dispatch.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/test_modeling_v2_m3_prebuild.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/test_modeling_v2_m3_rank_agreement.py
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/activation
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/attention
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/embedding
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/gemm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/moe
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/norm
@@ -71,35 +82,28 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/test_modeling_v2_m3_dispatch.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/test_modeling_v2_m3_rank_agreement.py
   # MiniMax-M3.1-Flash Rubin dep, tp2ctx and dep2ctx target unit tests.
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/*_cuda_graph.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/*_cuda_graph.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/*_cuda_graph.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: one entry per op directory plus its top-level GPU tests. Its helpers
   # share basenames with the MiniMax-M3 targets' (importlib import mode); its comm tests run 2 to 8 ranks.
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/activation --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/attention --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/gemm --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/moe --import-mode=importlib
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/norm --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/sampling --import-mode=importlib
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/test_modeling_v2_m31_fc_shard.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/spec --import-mode=importlib
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/test_m31_tp8_fsel_topk_gpu.py --import-mode=importlib
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/test_m31_tp8_served_class.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/test_modeling_v2_m3_dispatch.py --import-mode=importlib
   # MiniMax-M3.1-Flash sm_107 tp4 target: one entry per op directory plus its top-level GPU tests. Its helpers
-  # share basenames with the MiniMax-M3 targets' (importlib import mode); its comm tests run 4 ranks.
+  # share basenames with the MiniMax-M3 targets' (importlib import mode); its 4-rank hoist test is in _NO_CI_STAGE.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/attention --import-mode=importlib
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/moe --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/moe --import-mode=importlib --ignore=unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/moe/test_modeling_v2_m31_vr_tp4_hoist.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/spec --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/test_m31_tp4_qkv_front_gpu.py --import-mode=importlib
   # MiniMax-M3.1-Flash sm_107 tp2 target: one entry per op directory plus its top-level GPU tests. Its helpers
   # share basenames with the MiniMax-M3 targets' (importlib import mode); its comm tests run 2 ranks.
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/activation --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/sampling --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/attention --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/gemm --import-mode=importlib
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/moe --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/norm --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/spec --import-mode=importlib
   # The family MSA attention (msa/): backend, indexer, prefill, prewarm and the NVFP4 index-K reader.

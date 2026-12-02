@@ -13,20 +13,15 @@ nothing), with ``s = slots[i]``:
 
 Integer copies only: the values are the ones the sampler's and the engine's own copies write.
 
-With ``cpp`` the same writes run as this target's C++ op (trtllm::minimax_m3_sm107_tp8_fold_tail,
+With ``cpp`` the same writes run as this target's C++ op (mv2_minimax_m3::minimax_m3_sm107_tp8_fold_tail,
 minimaxM3Sm107Tp8/foldTail.cu: one 32-lane CTA per row) instead of the Triton kernel, for widths up to 32.
-
-With ``next_from`` (FOLD_F2, C++ only) the launch also writes ``src_next`` itself, for every row, from
-spec_next_new_tokens' operands (``takes_next``) before it stores and stages it: the values that op writes.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8 import (
-    native_ops,
-)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 
 @triton.jit
@@ -87,26 +82,6 @@ def _fold_tail_kernel(
         tl.store(kv_off + i, ln - T)
 
 
-def takes_next(rows: int, src_next: torch.Tensor, next_from: tuple) -> bool:
-    """Whether a ``rows``-CTA C++ tail writes all of ``src_next`` [rows, D + 1] from ``next_from`` = (accepted,
-    num_accepted, batch_idx, next_draft [rows, D]): int32 CUDA operands, the 2-D ones with unit column stride, the
-    1-D ones contiguous with at least ``rows`` elements, D + 1 <= 32."""
-    if len(next_from) != 4:
-        return False
-    accepted, num_accepted, batch_idx, next_draft = next_from
-    two = (accepted, next_draft, src_next)
-    one = (num_accepted, batch_idx)
-    return (
-        all(t.is_cuda and t.dtype == torch.int32 for t in two + one)
-        and all(t.dim() == 2 and t.stride(1) == 1 for t in two)
-        and all(t.dim() == 1 and t.stride(0) == 1 and t.numel() >= rows for t in one)
-        and accepted.shape[1] >= 1
-        and next_draft.shape[0] == rows
-        and tuple(src_next.shape) == (rows, next_draft.shape[1] + 1)
-        and next_draft.shape[1] + 1 <= 32
-    )
-
-
 def fold_tail(
     ctrl: torch.Tensor,
     slots: torch.Tensor,
@@ -125,17 +100,9 @@ def fold_tail(
     kv_off: torch.Tensor,
     tokens_per_step: int,
     cpp: bool = False,
-    one_warp: bool = False,
-    next_from: tuple | None = None,
 ) -> bool:
     """Launch over ``rows`` programs (the first ``ctrl[0]`` write); False, having launched nothing, when the inputs
-    are outside what the kernel covers. Store views are 2-D [slots, width] (any strides), sources [rows, width].
-    ``one_warp`` (with ``cpp``): the in-kernel form (one warp looping over the rows, foldTailWarp in
-    minimaxM3Sm107Tp8/foldTail.h) that a caller folding the tail into its own kernel runs; the same writes.
-    ``next_from``: (accepted, num_accepted, batch_idx, next_draft), the launch computing ``src_next`` (False
-    unless ``takes_next``)."""
-    if next_from is not None and (one_warp or not cpp or not takes_next(rows, src_next, next_from)):
-        return False
+    are outside what the kernel covers. Store views are 2-D [slots, width] (any strides), sources [rows, width]."""
     two = (src_new, dst_new, src_next, dst_next, src_draft, dst_draft)
     one = (src_lens, dst_lens, ids, draft_ids, pos_off, kv_off)
     if any(t.dim() != 2 for t in two) or any(t.dim() != 1 or t.stride(0) != 1 for t in one):
@@ -162,21 +129,8 @@ def fold_tail(
         return False
     widths = (src_new.shape[1], dst_new.shape[1], src_next.shape[1], dst_next.shape[1])
     widths += (src_draft.shape[1], dst_draft.shape[1], t_step)
-    if next_from is not None:
-        if max(widths) > 32:
-            return False
-        native_ops.minimax_m3_sm107_tp8_fold_tail_next(
-            ctrl, slots, rows, src_new, dst_new, src_next, dst_next, src_draft, dst_draft,
-            src_lens, dst_lens, ids, draft_ids, pos_off, kv_off, t_step, *next_from,
-        )  # fmt: skip
-        return True
     if cpp and max(widths) <= 32:
-        op = (
-            torch.ops.trtllm.minimax_m3_sm107_tp8_fold_tail_one_warp
-            if one_warp
-            else torch.ops.trtllm.minimax_m3_sm107_tp8_fold_tail
-        )
-        op(
+        family_ops().minimax_m3_sm107_tp8_fold_tail(
             ctrl, slots, rows, src_new, dst_new, src_next, dst_next, src_draft, dst_draft,
             src_lens, dst_lens, ids, draft_ids, pos_off, kv_off, t_step,
         )  # fmt: skip

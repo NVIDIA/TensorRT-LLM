@@ -11,6 +11,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: Largest hidden size the kernel's register tile holds (4 x 256 threads x 8 bf16).
 MAX_HIDDEN = 8192
@@ -28,11 +29,13 @@ class M3DraftInput(OpWrapper):
     hidden[rows]`` (rows default to 0..M-1) in one launch; ids outside the table embed to zero (the masked lookup of
     a vocab-local embedding). Returns ``(out, residual)``."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
-    # Every pass of the fused draft loop (modeling's DRAFT_INPUT) at draft_len 3, drafter hidden 6144, eps 1e-6: the
-    # first pass of 1..8 requests (4..32 rows, the carried hidden read in place) and the later passes of 1..8 requests
-    # (one row each; the second pass gathers the last accepted rows from the first pass's 4 rows per request).
+    # The MiniMax-M3 sm_103 / sm_107 targets and the M3.1-Flash sm_107 TP2 / TP4 targets run the same cells (the
+    # drafter's hidden is not sharded). Every pass of the fused draft loop (DRAFT_INPUT of the target's modeling or
+    # dispatch) at draft_len 3, drafter hidden 6144, eps 1e-6: the first pass of 1..8 requests (4..32 rows, the carried
+    # hidden read in place) and the later passes of 1..8 requests (one row each; the second pass gathers the last
+    # accepted rows from the first pass's 4 rows per request).
     CELLS: tuple[Cell, ...] = (
         *(
             Cell(
@@ -79,7 +82,7 @@ class M3DraftInput(OpWrapper):
         residual: Optional[torch.Tensor],
         pdl: bool = True,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        torch.ops.trtllm.minimax_m3_draft_input(
+        family_ops().minimax_m3_draft_input(
             ids, table, hidden, rows, w_embed, w_hidden, eps_embed, eps_hidden, out, residual, pdl
         )
         return out, residual

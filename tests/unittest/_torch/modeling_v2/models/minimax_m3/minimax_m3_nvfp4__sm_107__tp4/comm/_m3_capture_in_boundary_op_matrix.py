@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CAPTURE_NORM_IN_BOUNDARY on the tp4 multicast all-reduce + RMSNorm op, at 4 ranks.
+"""The capture norm written in the boundary on the tp4 multicast all-reduce + RMSNorm op, at 4 ranks.
 
-With ``cap_out`` the boundary also writes the Eagle3 capture of its updated residual. Asserted bit for bit against
-``m3_spec_tail.capture_norm`` of the op's own updated residual, in a strided [M, H] block of a [rows, 3H] capture
-buffer (the other bytes untouched), and the op's normed / updated / MXFP8 outputs bitwise the same call's without
-``cap_out``. Every kernel a boundary can run:
+With ``cap_out`` the boundary also writes the Eagle3 capture of its updated residual. Asserted within two BF16 steps
+of a float64 RMSNorm of the op's own updated residual, in a strided [M, H] block of a [rows, 3H] capture buffer (the
+other bytes untouched); the op's normed / updated / MXFP8 outputs, with and without ``cap_out``, are held to the op's
+reference by the gates of ``../ops/comm/_m3_mc_allreduce_norm_op_matrix.py``. Every kernel a boundary can run:
 
 - the 8-CTA cluster kernel in the stock oneshot order (options 39 / 47, plain calls up to 8 rows, x and x + x2,
   prepushed 2);
@@ -16,7 +16,8 @@ buffer (the other bytes untouched), and the op's normed / updated / MXFP8 output
 
 at residual scales 1e-3 to 1e3 and the fc_norm eps 1e-6 / 1e-5.
 
-Its own 4-rank launcher, as ``_m3_draft_ar_norm_op_matrix.py`` is; the collected entry point is
+Its own 4-rank launcher, as the family ``ops/comm/_m3_draft_boundary_allreduce_norm_op_matrix.py`` is; the collected
+entry point is
 ``test_modeling_v2_m3_capture_in_boundary.py``.
 
     CUDA_VISIBLE_DEVICES=0,1,2,3 python _m3_capture_in_boundary_op_matrix.py
@@ -49,6 +50,8 @@ EMPTY_WORD = -2147483648
 # Bound inside the rank body: importing the entries pulls in tensorrt_llm.
 allreduce_entry: Any = None
 ar_module: Any = None
+check_outputs: Any = None
+_bf16_step: Any = None
 RANK = 0
 WORLD = 1
 WORKSPACES: Dict[int, Any] = {}
@@ -115,40 +118,46 @@ def _push(ws, rows: torch.Tensor) -> None:
     dist.barrier()
 
 
-def _assert_bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
-    assert out.dtype == ref.dtype and out.shape == ref.shape, (where, out.dtype, ref.dtype)
-    a, b = out.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8)
-    bad = (a != b).sum().item()
-    assert bad == 0, f"{where}: {bad} of {a.numel()} bytes differ"
+def _assert_capture(
+    got: torch.Tensor, updated: torch.Tensor, weight: torch.Tensor, eps: float, where: str
+) -> None:
+    """The capture against a float64 RMSNorm of the op's own updated residual, rounded to BF16 once.
 
-
-def _capture_reference(updated, weight, eps, out) -> None:
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
-        m3_spec_tail,
+    Tolerance: two BF16 steps at max(|got|, |ref|): the kernel's RMS statistic is an fp32 tree of partial sums with an
+    approximate rsqrt (~1e-6 relative on the scaled value, one step at most where that crosses a rounding midpoint),
+    and it may round the normalized row to BF16 before the weight (chunk_norm's rounding; half a step at |x * rstd|,
+    at most one step at the output with |w| ~ 1 +- 0.25 drawn here). A wrong row, statistic or weight moves most
+    elements by many steps."""
+    u = updated.double()
+    ref = (u * torch.rsqrt(u.pow(2).mean(-1, keepdim=True) + eps) * weight.double()).to(
+        torch.bfloat16
     )
-
-    m3_spec_tail.capture_norm(updated, None, weight, eps, out)
+    o, r = got.float(), ref.float()
+    bound = 2 * _bf16_step(torch.maximum(o.abs(), r.abs()))
+    diff = (o - r).abs()
+    assert bool((diff <= bound).all()), (
+        f"{where}: max diff {diff.max().item()} beyond two BF16 steps"
+    )
 
 
 def _one_case(
     kind: str, m: int, maxt: int, opts: int, scale: float, quant: bool, seed: int
 ) -> None:
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.comm.m3_mc_allreduce_norm import (  # noqa: E501
-        sf_written,
-    )
-
     cap_eps = (1e-6, 1e-5)[seed % 2]
     ws = WORKSPACES[maxt]
     residual = (_rows(seed + 7, -1, m).float() * 4.0 * scale).to(torch.bfloat16)
     norm_w, cap_w = _norm_w(seed), _norm_w(seed + 101)
+    xs = [_rows(seed, r, m, scale) for r in range(WORLD)]
+    x2s = [_rows(seed + 3, r, m, scale) for r in range(WORLD)] if kind == "x2" else None
+    ref = allreduce_entry.m3_mc_allreduce_norm.reference(xs, x2s, residual, norm_w, EPS, quant)
     results = []
     for with_cap in (False, True):
         buf = torch.full((m + 3, 3 * HIDDEN), 7.0, dtype=torch.bfloat16, device="cuda")
         cap = buf[:m, HIDDEN : 2 * HIDDEN] if with_cap else None
         cw = cap_w if with_cap else None
         flags = ws.flags_for(CLUSTER)
-        x = _rows(seed, RANK, m, scale)
-        x2 = _rows(seed + 3, RANK, m, scale) if kind == "x2" else None
+        x = xs[RANK]
+        x2 = None if x2s is None else x2s[RANK]
         prepushed = 2 if kind == "prepushed" else 0
         if prepushed:
             _push(ws, x)
@@ -161,16 +170,9 @@ def _one_case(
         dist.barrier()
     (plain, _), (capped, buf) = results
     where = f"{kind} opts {opts} bucket {maxt} rows {m} scale {scale} quant {quant}"
-    assert len(plain) == len(capped), where
-    for i, (a, b) in enumerate(zip(plain, capped)):
-        if i == 3:
-            written = sf_written(m, HIDDEN // 32, a.device)
-            a, b = a[written], b[written]
-        _assert_bitwise(b, a, f"{where}: output {i} with vs without cap_out")
-    ref = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    _capture_reference(capped[1], cap_w, cap_eps, ref)
-    torch.cuda.synchronize()
-    _assert_bitwise(buf[:m, HIDDEN : 2 * HIDDEN], ref, f"{where}: capture vs capture_norm")
+    for name, outs in (("without cap_out", plain), ("with cap_out", capped)):
+        check_outputs(outs, ref, m, quant, f"{where}: {name}", residual)
+    _assert_capture(buf[:m, HIDDEN : 2 * HIDDEN], capped[1], cap_w, cap_eps, f"{where}: capture")
     untouched = buf.clone()
     untouched[:m, HIDDEN : 2 * HIDDEN] = 7.0
     assert bool((untouched == 7.0).all()), f"{where}: bytes outside the capture block changed"
@@ -201,13 +203,13 @@ def _run_matrix() -> None:
         _one_case(kind, m, maxt, opts, scale, quant, 7000 + 37 * n)
         if RANK == 0:
             print(
-                f"[case] {kind} opts {opts} bucket {maxt} rows {m} scale {scale}: bitwise",
+                f"[case] {kind} opts {opts} bucket {maxt} rows {m} scale {scale}: within bounds",
                 flush=True,
             )
 
 
 def _run_one_rank() -> int:
-    global RANK, WORLD, allreduce_entry, ar_module
+    global RANK, WORLD, allreduce_entry, ar_module, check_outputs, _bf16_step
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -224,6 +226,12 @@ def _run_one_rank() -> int:
         )
 
         allreduce_entry, ar_module = _plain, _ar
+        # The op's output gates (updated residual, normed rows, MXFP8 copy) and their derivations live with its
+        # certification matrix.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops" / "comm"))
+        import _m3_mc_allreduce_norm_op_matrix as _gates
+
+        check_outputs, _bf16_step = _gates._check_outputs, _gates._bf16_step
         for maxt in BUCKETS:
             WORKSPACES[maxt] = _make_workspace(maxt)
         _run_matrix()
@@ -244,7 +252,7 @@ def _run_one_rank() -> int:
 
 def _spawn_ranks() -> None:
     """One worker per claimed device, each in its own session; on the first nonzero exit or the deadline every
-    session is killed (as ``_m3_draft_ar_norm_op_matrix.py`` does)."""
+    session is killed (as the family ``_m3_draft_boundary_allreduce_norm_op_matrix.py`` does)."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     assert visible, "set CUDA_VISIBLE_DEVICES to the 4 devices this run owns"
     world_size = len([d for d in visible.split(",") if d.strip()])

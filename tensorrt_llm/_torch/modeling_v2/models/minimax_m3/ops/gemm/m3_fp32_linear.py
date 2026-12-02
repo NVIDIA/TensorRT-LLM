@@ -15,7 +15,7 @@ class M3Fp32Linear(OpWrapper):
     fp32 GEMV and the tensor-core router take 1..48). Whatever fp32 matmul precision the process runs with applies
     (the engine leaves torch's default)."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="a prefill chunk", spec=dict(m=2048, e=128, k=6144)),

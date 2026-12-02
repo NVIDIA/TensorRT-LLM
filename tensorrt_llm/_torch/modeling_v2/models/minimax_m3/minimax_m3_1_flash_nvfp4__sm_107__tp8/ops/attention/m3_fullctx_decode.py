@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate from ops/attention/m3_fullctx_decode.py (the family op, the 16-head TP4 kernel module) and the M3 sm_107
+# TP2 / TP8 copies: it runs this ModelCore's kernels/m3_fullctx_decode, compiled for 8 query heads per rank with its own
+# split-KV merge; one kernel module taking the head count from q would merge them, a kernel change to measure.
 """The dense layers' full-context decode attention at TP8 on SM107 (``kernels/m3_fullctx_decode``): PrimTS split-KV
 decode at the recipe modeling's ``FULLCTX_DECODE_RECIPES`` pins per (query rows per request, requests)."""
 

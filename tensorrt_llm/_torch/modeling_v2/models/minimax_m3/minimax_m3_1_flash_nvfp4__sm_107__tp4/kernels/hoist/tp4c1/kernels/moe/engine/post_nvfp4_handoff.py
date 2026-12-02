@@ -5,29 +5,12 @@ reads it after its grid wait; _ext_x4 builds the engine and checks the pairing."
 
 from __future__ import annotations
 
-import contextlib
-
-from ....runtime.knobs import KNOBS as _K
 from ...comm.allreduce_norm_quant import router_exchange as lbh
 from . import router_hoist_host as hoist
 
 
-@contextlib.contextmanager
-def _env(key, val):
-    old = _K.get(key)
-    _K[key] = val
-    try:
-        yield
-    finally:
-        if old is None:
-            _K.pop(key, None)
-        else:
-            _K[key] = old
-
-
 def _post_x4(factory, blk):
-    with _env("H9_RH_X4", "1"):  # lbh reads it at factory time (lbh._kw)
-        fn = factory(blk)
+    fn = factory(blk)  # every post writes x4 (lbh._kw)
     b = getattr(blk, "h9_x4", None)
     if b is None or not b.post:
         raise RuntimeError(

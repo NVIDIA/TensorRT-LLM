@@ -1,16 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_msa_attention entry of the MiniMax-M3.1-Flash sm_107 tp2 and tp8 targets: one layer's MSA
-backend step against the entry's float64 reference, at each target's per-rank geometry (tp2: 32 query heads over 2 KV
-heads and 2 index heads, query head h reading KV head h // 16, each KV head selecting its own top-k blocks from its own
-index head; tp8: 8 query heads over 1 KV head and 1 index head).
+"""GPU test for the m3_msa_attention entry (ops/attention/m31_msa_attention) of the MiniMax-M3.1-Flash sm_107 tp2
+and tp8 targets: one layer's MSA backend step against the entry's float64 reference, at each target's per-rank
+geometry and its TP's cells (tp2: 32 query heads over 2 KV heads and 2 index heads, query head h reading KV head
+h // 16, each KV head selecting its own top-k blocks from its own index head; tp8: 8 query heads over 1 KV head and 1
+index head).
 
-Every cell runs on the runtime's own objects (the target's ``_m3_attn_runtime_<tp>`` beside its tests): a hybrid NVFP4
-``MiniMaxM3KVCacheManagerV2`` with the requests allocated in it, ``MiniMaxM3MsaSparseAttentionMetadata`` filled by its
-``prepare()``, and the layer's ``MiniMaxM3MsaSparseAttention`` built as the target builds it. Earlier rows (and, on a
-sparse layer, the step's own rows, which the target's producer writes before the call) go into the cache through the
-in-tree scatters, at the slots the manager assigned. The sparse layers' index-K rows are planted so every block's score
-is 1/8 or more apart from every other's: the top-k selection the reference recomputes is then unambiguous.
+Every cell runs on the runtime's own objects (the family ``_m3_attn_runtime.AttnRuntime`` at the target's TP): a
+hybrid NVFP4 ``MiniMaxM3KVCacheManagerV2`` with the requests allocated in it, ``MiniMaxM3MsaSparseAttentionMetadata``
+filled by its ``prepare()``, and the layer's ``MiniMaxM3MsaSparseAttention`` built as the target builds it. Earlier
+rows (and, on a sparse layer, the step's own rows, which the target's producer writes before the call) go into the
+cache through the in-tree scatters, at the slots the manager assigned. The sparse layers' index-K rows are planted so
+every block's score is 1/8 or more apart from every other's: the top-k selection the reference recomputes is then
+unambiguous.
 
 The cells are the target's calls (``_attention_core`` in modeling.py): a dense layer with live bf16 K / V in a
 prefill chunk and live FP8 K / V in a decode step (the dense layers sit in the hybrid cache's FP8 half), a sparse
@@ -19,34 +21,33 @@ step, both with the NVFP4 scales the target passes.
 """
 
 import importlib
-import importlib.util
 import zlib
-from pathlib import Path
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "."]
+from _m3_attn_runtime import AttnRuntime  # noqa: E402 — needs the path declared above
 from _validating import ULP, assert_within_ulp, certifying  # noqa: E402, F401
 
 if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
     pytest.skip("the sm_107 targets run on SM107 only", allow_module_level=True)
 
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.minimax_m3"
-_TESTS = Path(__file__).resolve().parents[2]
-# Target -> its runtime helper's file name (in the target's attention test directory).
+# Target -> its tensor-parallel size (the per-rank geometry of its runtime state).
 _RUNTIMES = {
-    "minimax_m3_1_flash_nvfp4__sm_107__tp2": "_m3_attn_runtime_tp2.py",
-    "minimax_m3_1_flash_nvfp4__sm_107__tp8": "_m3_attn_runtime_tp8.py",
+    "minimax_m3_1_flash_nvfp4__sm_107__tp2": 2,
+    "minimax_m3_1_flash_nvfp4__sm_107__tp8": 8,
 }
 
 
 def _entry(target: str):
+    # Both targets call the family entry (ops/attention/m31_msa_attention); each certifies its TP's cells.
     try:
         return importlib.import_module(
-            f"{_PACKAGE}.{target}.ops.attention.m3_msa_attention"
+            f"{_PACKAGE}.ops.attention.m31_msa_attention"
         ).m3_msa_attention
     except NoTarget:
         return None
@@ -57,14 +58,9 @@ _RT = {}
 
 
 def _rt(target: str):
-    """The target's runtime helper, loaded from its file under a name of its own (the MiniMax-M3 targets' helpers
-    share its module name)."""
+    """The runtime state builders at the target's per-rank geometry (the MiniMax-M3 targets' ``AttnRuntime``)."""
     if target not in _RT:
-        path = _TESTS / target / "attention" / _RUNTIMES[target]
-        spec = importlib.util.spec_from_file_location(f"_m31_flash_attn_runtime_{target}", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _RT[target] = module
+        _RT[target] = AttnRuntime(_RUNTIMES[target])
     return _RT[target]
 
 
@@ -216,7 +212,7 @@ _CELLS = [
     if op is not None
     else pytest.param(target, None, marks=pytest.mark.skip(reason=f"{target} is not built"))
     for target, op in OPS.items()
-    for cell in (op.CELLS if op is not None else (None,))
+    for cell in (op.CELLS_BY_TP[_RUNTIMES[target]] if op is not None else (None,))
 ]
 
 
@@ -264,6 +260,8 @@ def test_certified_cells(target, cell, certifying) -> None:  # noqa: F811 — py
                         got = pool[slots // rt.PAGE, role, h, slots % rt.PAGE]
                         want = src[first : first + n, h * rt.HEAD_DIM : (h + 1) * rt.HEAD_DIM]
                         want = want.to(torch.float8_e4m3fn)
+                        # Tolerance: exact: the cache write converts the same bf16 K / V once to E4M3 with
+                        # round-to-nearest-even (unit KV scale, |x| < 448 here), and that conversion has one result.
                         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
                 first += n
 

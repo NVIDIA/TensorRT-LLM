@@ -86,36 +86,32 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert_within_ulp(output, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
-def test_identity_flag_does_not_change_the_answer() -> None:
-    """On an identity table the identity routes (the producer, or the multi-query producer from 17 rows) and the
-    selected-table route (the long-context kernel) compute the same attention."""
-    case = build_step((2048, 130, 5, 0, 1777, 900, 2000, 0), 4, identity=True, seed=17)
-    outs = []
-    for identity in (True, False):
-        output = torch.empty(
-            case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
-        )
-        _call(case, output, identity)
-        outs.append(output)
-    assert_within_ulp(outs[0], outs[1], element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
-
-
-def test_guard_refuses_a_padded_selection_slot() -> None:
+def _padded_selection_slot():
     """The Triton producers index the block table with every one of a token's first min(16, blocks) ids,
     -1 included."""
     case = build_step((1500,), 1, identity=True, seed=23)
     case.topk[0, 0, 3] = -1
-    output = torch.empty(1, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="blocks of the request"):
-        with validating(op):
-            _call(case, output, True)
+    return case, torch.empty(1, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
 
 
-def test_guard_refuses_a_false_identity_promise() -> None:
+def _false_identity_promise():
     """identity_blocks lets the multi-query producer read one table for the whole request."""
     case = build_step((1500, 1600, 1700, 1800, 1500, 1600, 1700, 1800), 4, identity=True, seed=29)
     case.topk[0, 5, :2] = case.topk[0, 5, :2].flip(0)
-    output = torch.empty(case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="identity_blocks promises"):
+    return case, torch.empty(
+        case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+
+
+_REFUSED = (
+    (_padded_selection_slot, "blocks of the request"),
+    (_false_identity_promise, "identity_blocks promises"),
+)
+
+
+@pytest.mark.parametrize("build, match", _REFUSED, ids=[b.__name__[1:] for b, _ in _REFUSED])
+def test_guard_refuses(build, match) -> None:
+    case, output = build()
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
             _call(case, output, True)

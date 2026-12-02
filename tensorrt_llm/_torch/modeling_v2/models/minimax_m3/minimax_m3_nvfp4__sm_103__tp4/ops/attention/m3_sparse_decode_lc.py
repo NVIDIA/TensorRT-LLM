@@ -15,6 +15,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: The TP4 geometry the kernel is compiled for.
 NUM_HEADS = 16
@@ -244,7 +245,7 @@ class M3SparseDecodeLc(OpWrapper):
         use_pdl: bool,
         early_trigger: bool,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_sparse_decode_lc(
+        family_ops().minimax_m3_sparse_decode_lc(
             q,
             k,
             v,

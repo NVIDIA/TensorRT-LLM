@@ -9,7 +9,7 @@ head): at TP8 (8 query heads and 1 KV head per rank) one request runs on 16 CTAs
 This runs the same arithmetic -- FP8 Q (the same E4M3 rounding of q), FP8 K/V, P quantized to E4M3 per split -- on
 the vendored PrimTS decode kernel (``attention/backends/prims_ts``, SM 10.7 through the sm_100f family) at a pinned
 split-KV recipe, which fans one request out over many more CTAs. The split partials are merged by
-``torch.ops.trtllm.minimax_m3_sm107_tp2_fullctx_reduce`` (``cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp2/
+``family_ops().minimax_m3_sm107_tp2_fullctx_reduce`` (``cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp2/
 fullCtxReduce.cu``, head-count generic, used as is): unnormalized fp32 accumulation over the active splits, one final
 division, one BF16 rounding, the merge form of stock trtllm-gen. Only the split changes against stock
 (modeling's ``FULLCTX_DECODE_RECIPES``).
@@ -27,6 +27,7 @@ from typing import Dict, Mapping, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.fullctx import (
     FullCtxGeometry,
     FullCtxPlanBase,
@@ -104,14 +105,14 @@ TP8_REDUCER = True
 def _reduce_op():
     """The BF16 split-KV merge: the TP8 copy (one row per CTA, its dependent released right after its wait) when the
     TP8 op library carries it, else the image's TP2 op; the same per-row arithmetic, so the same bits."""
-    ops = torch.ops.trtllm
+    ops = family_ops()
     if TP8_REDUCER and hasattr(ops, "minimax_m3_sm107tp8_fullctx_reduce"):
         return ops.minimax_m3_sm107tp8_fullctx_reduce
     return ops.minimax_m3_sm107_tp2_fullctx_reduce
 
 
 def _tp8_reduce_op():
-    return getattr(torch.ops.trtllm, "minimax_m3_sm107tp8_fullctx_reduce", None)
+    return getattr(family_ops(), "minimax_m3_sm107tp8_fullctx_reduce", None)
 
 
 def emits_mxfp8() -> bool:
@@ -121,7 +122,7 @@ def emits_mxfp8() -> bool:
 
 def has_own_reducer() -> bool:
     """Whether this build carries a BF16 split-KV merge op (the TP8 copy or the image's TP2 op)."""
-    ops = torch.ops.trtllm
+    ops = family_ops()
     return hasattr(ops, "minimax_m3_sm107tp8_fullctx_reduce") or hasattr(
         ops, "minimax_m3_sm107_tp2_fullctx_reduce"
     )

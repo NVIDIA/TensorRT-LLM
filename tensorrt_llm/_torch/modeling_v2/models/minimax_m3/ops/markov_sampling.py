@@ -14,8 +14,7 @@ every graph replay draws the same token. Served launch order: the anchor pick, t
 row), then one proposal launch for every ``q_k``; no PDL (the GEMM between draws does not take part in it).
 
 ``sample_markov_block`` returns None only for invalid operands (``outside_contract``: dtype, device, rank, layout) or
-with ``TRTLLM_M31_DISABLE_NATIVE_MARKOV_SAMPLING=1`` (read at import); the caller then runs the stock per-position
-loop.
+on a build without the ops; the caller then runs the stock per-position loop.
 """
 
 from __future__ import annotations
@@ -25,17 +24,15 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-NATIVE_MARKOV_SAMPLING = not m31_disabled("NATIVE_MARKOV_SAMPLING")
 BLOCK = 2048
 _FLOAT = (torch.float32, torch.bfloat16)
 _OPS: list = []
 
 
 def ops():
-    """(pick, draw, proposal) when this build carries them and NATIVE_MARKOV_SAMPLING is on, else None."""
+    """(pick, draw, proposal) when this build carries them, else None."""
     if not _OPS:
         ops = family_ops()
         found = (
@@ -43,7 +40,7 @@ def ops():
             getattr(ops, "minimax_m31_markov_draw", None),
             getattr(ops, "minimax_m31_markov_proposal", None),
         )
-        _OPS.append(found if NATIVE_MARKOV_SAMPLING and all(found) else None)
+        _OPS.append(found if all(found) else None)
     return _OPS[0]
 
 
@@ -62,7 +59,7 @@ def outside_contract(
     fp32 w1 / w2 of one dtype; int32 / int64 anchors; int64 seeds, offsets and slot ids; fp32 temperatures; an fp32
     3-D draft_probs with a unit last stride, or none."""
     if ops() is None:
-        return "off (TRTLLM_M31_DISABLE_NATIVE_MARKOV_SAMPLING=1) or the ops are not built"
+        return "the ops are not built"
     if (
         logits.dim() != 3
         or logits.dtype not in _FLOAT

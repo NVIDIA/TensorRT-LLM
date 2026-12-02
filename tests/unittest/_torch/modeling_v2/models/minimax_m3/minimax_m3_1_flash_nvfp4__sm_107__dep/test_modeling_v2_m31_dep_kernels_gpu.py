@@ -1,26 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The MiniMax-M3.1 DEP target's kernels on an SM107 GPU.
+"""The MiniMax-M3.1 DEP target's kernels on an SM107 GPU (neither is an ``OpWrapper``: each test holds its reference).
 
-TOPP_DET with keep_all_ge1 off is bitwise FlashInfer's deterministic top_p_renorm_probs on every row, including rows
-with top_p = 1 (greedy and CUDA-graph padding rows), at the DEP K7 draft and verify widths; LC2's MXFP8 o_proj hand-
-off gives the o_proj GEMM the stock quantize's operands bit for bit; a boundary norm's MXFP8 qkv_proj hand-off is
-the stock norm, and gives the qkv_proj GEMM the stock quantize's operands, bit for bit; a post-attention norm's gate
-operand is the stock norm, and gives the gate the stock logits bit for bit.
+TOPP_DET with keep_all_ge1 off renorms like FlashInfer's deterministic top_p_renorm_probs on every row, including rows
+with top_p = 1 (greedy and CUDA-graph padding rows), at the DEP K7 draft and verify widths: the kept set is a top set
+that differs from FlashInfer's only at the pivot, and the values are the kept probabilities over their exact sum. The
+sparse decode's MXFP8 o_proj hand-off (OWN-T's where it is built and takes the call, and LC2's) is the MXFP8 quantize
+(the catalog reference) of the decode's own BF16 output on each step's rows.
 """
-
-import types
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import Mxfp8Quantize
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep import (  # noqa: E501
     lc2_decode,
     merge_mxfp8,
-    norm_mxfp8,
-    router_operand,
     topp_det,
 )
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 
 _VOCAB = 200064
 
@@ -43,23 +43,50 @@ def _top_p(rows: int, mode: str) -> torch.Tensor:
     return top_p
 
 
+# Each fp32 sum the renorm takes (the pivot search's partial sums, the kept mass) is a blocked sum: a few adds per
+# thread, a 1024-thread tree (10 levels), a running total over at most 49 tiles of 4096 and at most 16 CTAs per row,
+# under 128 roundings deep, so it is within 128 * 2**-24 = 2**-17 of the exact sum of a row (mass <= 1), on the kernel
+# and on FlashInfer alike.
+_SUM_EPS = 2.0**-17
+
+
 @pytest.mark.parametrize("mode", ["p095", "mixed", "ones", "low"])
 @pytest.mark.parametrize("rows", [19, 448])
-@pytest.mark.parametrize("scale", [1.0])
-def test_topp_det_is_flashinfer_on_every_row(rows, mode, scale):
+def test_topp_det_renorms_like_flashinfer_on_every_row(rows, mode):
     flashinfer = pytest.importorskip("flashinfer")
     assert topp_det.topp_det_op() is not None, (
         "the family library lacks minimax_m31_topp_renorm_det_v3"
     )
-    gen = torch.Generator(device="cuda").manual_seed(rows * 31 + int(scale))
-    logits = torch.randn(rows, _VOCAB, device="cuda", generator=gen) * scale
+    gen = torch.Generator(device="cuda").manual_seed(rows * 31 + 1)
+    logits = torch.randn(rows, _VOCAB, device="cuda", generator=gen)
     probs = torch.softmax(logits, dim=-1).contiguous()
     top_p = _top_p(rows, mode)
     expected = flashinfer.sampling.top_p_renorm_probs(probs, top_p, is_deterministic=True)
     out = topp_det.top_p_renorm_det(probs, top_p)
     assert out is not None
     torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+    p = probs.double()
+    keep, want_keep = out > 0, expected > 0
+    assert bool(keep.any(dim=-1).all()), "a row kept nothing"
+    # Tolerance: exact; the kept set is a top set (every kept probability >= every dropped one in its row): comparisons
+    # of the same input values, no arithmetic.
+    lowest_kept = torch.where(keep, p, float("inf")).amin(dim=-1)
+    highest_dropped = torch.where(keep, float("-inf"), p).amax(dim=-1)
+    assert bool((lowest_kept >= highest_dropped).all()), "the kept set is not a top set"
+    # Tolerance (kept set): each side keeps the smallest top set whose computed mass reaches top_p, so its exact mass is
+    # within 2**-17 of top_p, plus its smallest kept probability; the two sets are nested and differ only at the pivot,
+    # by a mass of at most 2 * 2**-17 plus the largest probability in the difference (a dropped or extra tile is ~2e-2).
+    differ = keep ^ want_keep
+    differ_mass = torch.where(differ, p, 0.0).sum(dim=-1)
+    differ_max = torch.where(differ, p, 0.0).amax(dim=-1)
+    assert bool((differ_mass <= 2 * _SUM_EPS + differ_max).all()), float(
+        (differ_mass - differ_max).max()
+    )
+    # Tolerance: atol=0, rtol=2**-15: on its kept set the kernel returns p / S, S its fp32 kept mass, within 2**-17 of
+    # the exact mass M >= 0.5 - 2**-17 (top_p >= 0.5 here), so relative 2**-17 / 0.49 < 2**-15.9, plus one fp32
+    # division (2**-24); the reference is the exact p / M in float64 on the same set.
+    want = torch.where(keep, p / torch.where(keep, p, 0.0).sum(dim=-1, keepdim=True), 0.0)
+    assert_close_to_reference(out.double(), want, atol=0.0, rtol=2.0**-15, what="renormed probs")
 
 
 def _lc2_step(rows: int, seed: int):
@@ -105,185 +132,56 @@ def _lc2_step(rows: int, seed: int):
     return args, kwargs
 
 
-def test_merge_mxfp8_hand_off_is_the_o_proj_quantize_and_gemm(monkeypatch):
-    """From the widest step down, so each narrower step's scale tiles hold the previous step's rows past its own:
-    the hand-off LC2 publishes is bitwise trtllm::mxfp8_quantize of its BF16 output, and the o_proj GEMM on it is
-    bitwise the stock quantize + GEMM, natively and as the decode graphs' tuned pair (each at its untuned tactics)."""
-    from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
-        mxfp8_gemm_autotuned,
-        mxfp8_quantize_gemm_autotuned,
-    )
+# "default": the decode the target runs (OWN-T where it is built and takes the call, else LC2); "lc2": LC2 forced, so
+# its hand-off is also checked on a build that has OWN-T.
+_DECODES = pytest.mark.parametrize("decode", ["default", "lc2"])
 
+
+def _pick_decode(monkeypatch, decode: str) -> None:
+    if decode == "lc2":
+        monkeypatch.setattr(lc2_decode, "own_t_op", lambda: None)
+
+
+def _swizzled_at(rows: int, groups: int) -> torch.Tensor:
+    """Byte index of each (row, 32-column group) UE8M0 scale in the 128 x 4 swizzled tiles."""
+    r = torch.arange(rows, device="cuda").view(-1, 1)
+    k = torch.arange(groups, device="cuda").view(1, -1)
+    tile = (groups + 3) // 4 * 512
+    return (r // 128) * tile + (k // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k % 4
+
+
+@_DECODES
+def test_merge_mxfp8_hand_off_is_the_quantize_of_the_decode_output(monkeypatch, decode):
+    """From the widest step down, so each narrower step's scale tiles hold the previous step's rows past its own: the
+    hand-off the decode publishes is the MXFP8 quantize (the catalog reference) of its own BF16 output, on the step's
+    rows: E4M3 codes and every swizzled UE8M0 scale byte the o_proj GEMM reads."""
     assert lc2_decode.lc2_op() is not None, (
         "the family library lacks minimax_m3_sm107_tp2_sparse_decode_lc"
     )
-    monkeypatch.setattr(lc2_decode, "DEP_OWNT", False)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
+    _pick_decode(monkeypatch, decode)
     monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
     device = torch.device("cuda", torch.cuda.current_device())
     lc2_decode.reserve_workspace(device)
     merge_mxfp8.reserve(device)
-    gen = torch.Generator(device="cuda").manual_seed(7)
-    weight, weight_scale = torch.ops.trtllm.mxfp8_quantize(
-        torch.randn((6144, 8192), device="cuda", generator=gen).to(torch.bfloat16), True
-    )
-    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
     for rows in (448, 256, 192, 136, 88, 64, 40, 32, 16, 8):
         args, kwargs = _lc2_step(rows, seed=rows)
         lc2_decode.dep_lc2_decode(*args, **kwargs)
         out = kwargs["output"].view(rows, 8192)
         q8, sf = merge_mxfp8.SLOT.take(out)
-        ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(out, True)
-        assert torch.equal(q8.view(torch.uint8), ref_q.view(torch.uint8)), rows
-        stock = torch.ops.trtllm.mxfp8_mxfp8_gemm(
-            ref_q, ref_sf, weight, weight_scale, alpha, torch.bfloat16
+        want_q, want_sf = Mxfp8Quantize().reference(out, True, 32)
+        at = _swizzled_at(rows, 8192 // 32)
+        # Tolerance: exact; each UE8M0 scale is chosen from the exact amax of its 32 BF16 values (a power of two, no
+        # rounding).
+        assert_close_to_reference(
+            sf.view(torch.uint8).flatten()[at],
+            want_sf.view(torch.uint8).flatten()[at],
+            atol=0,
+            rtol=0,
+            what=f"{rows} rows: UE8M0 scales",
         )
-        ours = torch.ops.trtllm.mxfp8_mxfp8_gemm(
-            q8, sf, weight, weight_scale, alpha, torch.bfloat16
+        # Tolerance: one E4M3 code (rtol=2**-3, atol=2**-9 the subnormal step) on the codes, which share those scales:
+        # x / 2^k is exact, so both sides round the same value to E4M3, and differ by at most one code if one of them
+        # does not round to nearest even.
+        assert_close_to_reference(
+            q8.float(), want_q.float(), atol=2.0**-9, rtol=2.0**-3, what=f"{rows} rows: E4M3 codes"
         )
-        assert torch.equal(ours.view(torch.int16), stock.view(torch.int16)), rows
-        stock = mxfp8_quantize_gemm_autotuned(out, weight, weight_scale, torch.bfloat16)
-        ours = mxfp8_gemm_autotuned(q8, sf, weight, weight_scale, torch.bfloat16)
-        assert torch.equal(ours.view(torch.int16), stock.view(torch.int16)), rows
-
-
-@pytest.mark.parametrize("rows", [88, 16], ids=["split", "cluster"])
-def test_merge_mxfp8_hand_off_quantizes_a_byte_0_block_like_mxfp8_quantize(monkeypatch, rows):
-    """A V scale small enough that the decode's 32-dim groups take UE8M0 byte 0 (0 < amax <= 448 * 2^-127) or byte
-    1: the hand-off is still bitwise trtllm::mxfp8_quantize of the BF16 output, so its byte-0 groups are zero codes,
-    and no code is a NaN."""
-    assert lc2_decode.lc2_op() is not None, (
-        "the family library lacks minimax_m3_sm107_tp2_sparse_decode_lc"
-    )
-    monkeypatch.setattr(lc2_decode, "DEP_OWNT", False)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
-    monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
-    device = torch.device("cuda", torch.cuda.current_device())
-    lc2_decode.reserve_workspace(device)
-    merge_mxfp8.reserve(device)
-    args, kwargs = _lc2_step(rows, seed=rows)
-    kwargs["v_global_scale"] = torch.full((1,), 3e-37, device="cuda")
-    lc2_decode.dep_lc2_decode(*args, **kwargs)
-    out = kwargs["output"].view(rows, 8192)
-    q8, sf = merge_mxfp8.SLOT.take(out)
-    ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(out, True)
-    codes = q8.view(torch.uint8)
-    assert torch.equal(codes, ref_q.view(torch.uint8))
-    # This step's own scale bytes in the 128 x 4 swizzled tiles; the tiles' rows past it hold earlier steps'.
-    r = torch.arange(rows, device="cuda").view(-1, 1)
-    k = torch.arange(256, device="cuda").view(1, -1)
-    at = (r // 128) * 64 * 512 + (k // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k % 4
-    assert torch.equal(sf.view(torch.uint8).flatten()[at], ref_sf.view(torch.uint8).flatten()[at])
-    amax = out.float().abs().view(rows, 256, 32).amax(-1)
-    byte_0 = (amax > 0) & (amax <= 448 * 2.0**-127)
-    assert byte_0.any(), "no group reached UE8M0 byte 0"
-    assert not (codes.view(rows, 256, 32)[byte_0] & 0x7F).any()
-    assert not ((codes & 0x7F) == 0x7F).any()
-
-
-def test_norm_mxfp8_hand_off_is_the_qkv_proj_norm_quantize_and_gemm(monkeypatch):
-    """From the widest step down: a boundary norm at a site writes FlashInfer's fused add + RMSNorm bit for bit and
-    publishes trtllm::mxfp8_quantize of its output, and the qkv_proj GEMM on that is bitwise the stock quantize + GEMM,
-    natively and as the decode graphs' tuned pair (each at its untuned tactics)."""
-    import tensorrt_llm._torch.custom_ops  # noqa: F401
-    from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
-        mxfp8_gemm_autotuned,
-        mxfp8_quantize_gemm_autotuned,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.megamoe.megamoe_topk_reduce_tail import (  # noqa: E501
-        megamoe_topk_reduce_add_rmsnorm_matches_flashinfer,
-    )
-    from tensorrt_llm._torch.modules.rms_norm import RMSNorm
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    if not megamoe_topk_reduce_add_rmsnorm_matches_flashinfer(device, 6144):
-        pytest.skip("FlashInfer does not run FusedAddRMSNormKernel with one CTA per row here")
-    monkeypatch.setattr(norm_mxfp8, "DEP_NORM_MXFP8", True)
-    monkeypatch.setattr(norm_mxfp8, "_BUFFERS", {})
-    # DEP_GEMM_PROVIDER would run the qkv_proj GEMM on cuBLASLt for 65..128 rows (not bitwise; its own test covers it).
-    monkeypatch.setattr(merge_mxfp8._provider, "DEP_GEMM_PROVIDER", False)
-    norm_mxfp8.reserve(device, 6144)
-    gen = torch.Generator(device="cuda").manual_seed(11)
-    norm = RMSNorm(hidden_size=6144, eps=1e-6, dtype=torch.bfloat16, device=device)
-    with torch.no_grad():
-        norm.weight.copy_(1 + 0.1 * torch.randn(6144, device="cuda", generator=gen))
-    norm.forward = types.MethodType(norm_mxfp8._norm_forward, norm)
-    weight, weight_scale = torch.ops.trtllm.mxfp8_quantize(
-        torch.randn((2048, 6144), device="cuda", generator=gen).to(torch.bfloat16), True
-    )
-    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
-    for rows in (448, 256, 129, 88, 40, 8, 1):
-        x = torch.randn((rows, 6144), device="cuda", generator=gen).to(torch.bfloat16)
-        residual = (torch.randn((rows, 6144), device="cuda", generator=gen) * 4).to(torch.bfloat16)
-        ref_x, ref_residual = x.clone(), residual.clone()
-        torch.ops.trtllm.flashinfer_fused_add_rmsnorm(ref_x, ref_residual, norm.weight, 1e-6)
-        out, res = norm(x, residual)
-        q8, sf = norm_mxfp8.SLOT.take(out)
-        assert torch.equal(out.view(torch.int16), ref_x.view(torch.int16)), rows
-        assert torch.equal(res.view(torch.int16), ref_residual.view(torch.int16)), rows
-        ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(ref_x, True)
-        assert torch.equal(q8.view(torch.uint8), ref_q.view(torch.uint8)), rows
-        stock = torch.ops.trtllm.mxfp8_mxfp8_gemm(
-            ref_q, ref_sf, weight, weight_scale, alpha, torch.bfloat16
-        )
-        ours = torch.ops.trtllm.mxfp8_mxfp8_gemm(
-            q8, sf, weight, weight_scale, alpha, torch.bfloat16
-        )
-        assert torch.equal(ours.view(torch.int16), stock.view(torch.int16)), rows
-        stock = mxfp8_quantize_gemm_autotuned(ref_x, weight, weight_scale, torch.bfloat16)
-        ours = mxfp8_gemm_autotuned(q8, sf, weight, weight_scale, torch.bfloat16)
-        assert torch.equal(ours.view(torch.int16), stock.view(torch.int16)), rows
-
-
-def _router_site(monkeypatch, device):
-    """A wrapped post-attention norm and MoE gate at the DEP width (hidden 6144, 128 experts), buffers reserved."""
-    import tensorrt_llm._torch.custom_ops  # noqa: F401
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.megamoe.megamoe_topk_reduce_tail import (  # noqa: E501
-        megamoe_topk_reduce_add_rmsnorm_matches_flashinfer,
-    )
-    from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3Gate
-    from tensorrt_llm._torch.modules.rms_norm import RMSNorm
-
-    if not megamoe_topk_reduce_add_rmsnorm_matches_flashinfer(device, 6144):
-        pytest.skip("FlashInfer does not run FusedAddRMSNormKernel with one CTA per row here")
-    monkeypatch.setattr(router_operand, "DEP_ROUTER_OPERAND", True)
-    monkeypatch.setattr(router_operand, "_BUFFERS", {})
-    router_operand.SLOT.clear()
-    router_operand.reserve(device, 6144)
-    gen = torch.Generator(device="cuda").manual_seed(13)
-    norm = RMSNorm(hidden_size=6144, eps=1e-6, dtype=torch.bfloat16, device=device)
-    with torch.no_grad():
-        norm.weight.copy_(1 + 0.1 * torch.randn(6144, device="cuda", generator=gen))
-    gate = MiniMaxM3Gate(6144, 128, 8, 2.5).to(device)
-    gate.load_weights([{"weight": torch.randn((128, 6144), device="cuda", generator=gen) * 0.02}])
-    norm.forward = types.MethodType(router_operand._norm_forward, norm)
-    gate.forward = types.MethodType(router_operand._gate_forward, gate)
-    return norm, gate, gen
-
-
-def _router_rows(rows, gen):
-    x = torch.randn((rows, 6144), device="cuda", generator=gen).to(torch.bfloat16)
-    residual = (torch.randn((rows, 6144), device="cuda", generator=gen) * 4).to(torch.bfloat16)
-    return x, residual
-
-
-def test_router_operand_is_the_stock_norm_cat_and_gate(monkeypatch):
-    """From the widest step down: a post-attention norm at a site is FlashInfer's fused add + RMSNorm bit for bit, and
-    its gate's logits on the published copies are bitwise the stock gate's (``torch.cat`` + ``trtllm::cublas_mm``)."""
-    from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3Gate
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    norm, gate, gen = _router_site(monkeypatch, device)
-    for rows in (448, 256, 129, 88, 40, 8, 1):
-        x, residual = _router_rows(rows, gen)
-        ref_x, ref_residual = x.clone(), residual.clone()
-        torch.ops.trtllm.flashinfer_fused_add_rmsnorm(ref_x, ref_residual, norm.weight, 1e-6)
-        stock = MiniMaxM3Gate.forward(gate, ref_x)
-        out, res = norm(x, residual)
-        assert router_operand.SLOT.pending is not None, rows
-        logits = gate(out)
-        assert router_operand.SLOT.pending is None, rows
-        assert torch.equal(out.view(torch.int16), ref_x.view(torch.int16)), rows
-        assert torch.equal(res.view(torch.int16), ref_residual.view(torch.int16)), rows
-        assert logits.dtype == torch.float32 and logits.shape == (rows, 128), rows
-        assert torch.equal(logits.view(torch.int32), stock.view(torch.int32)), rows

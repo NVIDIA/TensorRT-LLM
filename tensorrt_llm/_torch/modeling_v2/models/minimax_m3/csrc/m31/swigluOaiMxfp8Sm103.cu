@@ -321,7 +321,7 @@ cudaError_t invokeSwigluOaiMxfp8(uint4 const* x, uint64_t* qOut, uint32_t* sfOut
             return e;
         }
     }
-    // The one-row launch (below 1024 rows, the kill switch, or no resident rows-form CTA at this width):
+    // The one-row launch (below 1024 rows, rowsForm false, or no resident rows-form CTA at this width):
     // quantize_with_block_size's grid, one CTA per (padded) row, capped at 2048 / threads CTAs per SM.
     int const blocksPerSm = std::max(1, 2048 / threads);
     cfg.gridDim

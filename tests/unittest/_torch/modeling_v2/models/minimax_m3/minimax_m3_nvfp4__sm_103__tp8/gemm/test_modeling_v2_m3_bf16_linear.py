@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_bf16_linear entry of the MiniMax-M3 tp8 target (the drafter's projections)."""
-
-import zlib
+"""GPU test for the m3_bf16_linear entry of the MiniMax-M3 sm_103 tp8 target (the drafter's projections), over its
+cells. The test body is the family's ops/gemm/_m3_bf16_linear_cases.py, shared with the family m3_bf16_linear of the
+sm_107 targets."""
 
 import pytest
 import torch
@@ -11,21 +11,12 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
     m3_bf16_linear as op,
 )
 
-__extra_import_path__ = ["../../../.."]
-from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
+__extra_import_path__ = ["../../ops/gemm"]
+from _m3_bf16_linear_cases import check_certified_cell  # noqa: E402
 
 assert torch.cuda.is_available(), "m3_bf16_linear requires a CUDA device"
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
 def test_certified_cells(cell) -> None:
-    """Accumulation order (cuBLAS split-K) then one bf16 rounding on both sides: at most 2 units of ULP[bf16] of the
-    row, RMS well under one; measured on GB300: worst 0.5 unit."""
-    spec = cell.spec
-    g = torch.Generator(device="cuda").manual_seed(zlib.crc32(cell.why.encode()) % 2**31)
-    x = torch.randn(spec["m"], spec["k"], generator=g, device="cuda").to(torch.bfloat16)
-    w = (torch.randn(spec["n"], spec["k"], generator=g, device="cuda") * 0.02).to(torch.bfloat16)
-    with validating(op):
-        out = op(x, w)
-    assert out.shape == (spec["m"], spec["n"]) and out.dtype == torch.bfloat16
-    assert_within_ulp(out, op.reference(x, w), element_ulp=2.0, rms_ulp=0.25)
+    check_certified_cell(op, cell)

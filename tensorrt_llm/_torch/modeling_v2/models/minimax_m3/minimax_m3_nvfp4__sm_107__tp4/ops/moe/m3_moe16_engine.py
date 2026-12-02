@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): differs from minimax_m3_nvfp4__sm_103__tp4/ops/moe/m3_moe16_engine.py only in ARCHS; not
+# merged because it binds this ModelCore's MoE16 engine ops/m3_moe/op16 (its CTA range check and INTER differ between
+# the two) and its ops/moe/m3_moe_engine (sm_107 is tuned separately).
 """MiniMax-M3's MoE layer for 9..13 decode rows in one CuTe DSL launch (``m3_moe16``): the router, the routed NVFP4
 experts and the shared MXFP8 expert, on caller-owned state (an ``M3Moe16State`` and one ``M3MoeLayer`` per MoE
 layer)."""

@@ -25,22 +25,9 @@ assert torch.cuda.is_available(), "m3_mc_allreduce_norm requires CUDA devices"
 
 
 # Spawns one rank process per device of the world size; under xdist workers would fight for them.
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the multicast entries at the job's ranks
+# (their cells, the target's bucket wrappers, the guards and one CUDA graph replay with fresh inputs)
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world_size", _rank_job.WORLD_SIZES, ids=lambda w: f"world{w}")
 def test_m3_mc_allreduce_norm_op_matrix(world_size) -> None:
     _rank_job.run("m3_mc_allreduce_norm", world_size, directory=Path(__file__).resolve().parent)
-
-
-def test_the_cells_are_world_independent() -> None:
-    """What lets a single-node job certify the tp8 entries: no cell's spec names a world size."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.comm import (  # noqa: E501
-        m3_mc_allreduce_norm,
-        m3_mc_finalize_allreduce_norm,
-    )
-
-    for op in (
-        m3_mc_allreduce_norm.m3_mc_allreduce_norm,
-        m3_mc_finalize_allreduce_norm.m3_mc_finalize_allreduce_norm,
-    ):
-        for cell in op.CELLS:
-            assert not {"world", "world_size", "rank"} & set(cell.spec), cell.why

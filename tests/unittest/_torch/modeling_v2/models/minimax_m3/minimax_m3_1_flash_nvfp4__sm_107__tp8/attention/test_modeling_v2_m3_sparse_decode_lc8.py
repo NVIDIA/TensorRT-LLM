@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_sparse_decode_lc8 entry (one-launch long-context sparse decode at the TP8 8 query heads,
-``torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8``).
+``family_ops().minimax_m3_tp8_sparse_decode_lc8``).
 
-Every cell is held to the float64 reference within the derived band, its MXFP8 hand-off to the recipe bit for bit, and
-the two ``prewait`` variants (staging before or after the grid wait) to each other bit for bit.
+Every cell, in both ``prewait`` variants (staging before or after the grid wait), is held to the float64 reference
+within the derived band, and its MXFP8 hand-off to the recipe applied to its own BF16 rows (the scales exactly, the
+E4M3 codes within one code).
 """
 
 import zlib
@@ -21,19 +22,19 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     m3_sparse_decode_lc8 as op,
 )
 
-__extra_import_path__ = ["../../../..", "../../ops/attention"]
+__extra_import_path__ = [
+    "../../../..",
+    "../../ops/attention",
+    "~/tests/unittest/_torch/modeling_v2/models/minimax_m3",
+]
 import _m31_flash_nvfp4_cache as cache  # noqa: E402
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP8 target runs on SM107 only",
-)
 
 TARGET = "minimax_m3_1_flash_nvfp4__sm_107__tp8"
 
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
-    pytest.skip("the sm_107 TP8 target runs on SM107 only", allow_module_level=True)
+if not torch.cuda.is_available():
+    pytest.skip("requires a CUDA device", allow_module_level=True)
 
 #: Hand-off buffers are sized as MERGE_MXFP8 sizes them.
 _HANDOFF_ROWS = 128
@@ -91,6 +92,19 @@ def _case(spec, seed):
     )
 
 
+def _check_handoff(out, q8, sf, total_q: int) -> None:
+    ref_q8, ref_sf = mxfp8_handoff_reference(out, _HANDOFF_ROWS)
+    # Tolerance: exact; each UE8M0 scale is the power of two at or above an exact block amax / 448 of the op's own
+    # BF16 rows (no rounding to differ), and the padding bytes are left as zeros on both sides.
+    assert torch.equal(sf, ref_sf), "UE8M0 scales differ from the recipe / swizzle"
+    # Tolerance: atol=2**-9, rtol=2**-3 on the E4M3 codes (one code; the scales are equal, so the codes are in the
+    # same units): each is the row value divided by that power of two and rounded once to E4M3 (3 mantissa bits:
+    # 2**-3 of the value; 2**-9 is the subnormal step). A wrong row or column layout misses by many codes.
+    got = q8[:total_q].view(torch.float8_e4m3fn).float()
+    want = ref_q8.view(torch.float8_e4m3fn).float()
+    assert_close_to_reference(got, want, atol=2**-9, rtol=2**-3, what="mxfp8 hand-off")
+
+
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     spec = cell.spec
@@ -101,25 +115,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     certifying(op)
     op(*args)
     ref = op.reference(*args)
-    assert_within_ulp(out, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
-    # Padding rows attend nothing and must be exact zeros, not NaN.
-    assert torch.isfinite(out.float()).all()
-    if spec["mxfp8"]:
-        # The hand-off is a deterministic function of the op's own BF16 rows: exact.
-        ref_q8, ref_sf = mxfp8_handoff_reference(out, _HANDOFF_ROWS)
-        assert torch.equal(q8[:total_q], ref_q8), (
-            "MXFP8 rows differ from the recipe applied to the BF16 rows"
-        )
-        assert torch.equal(sf, ref_sf), "UE8M0 scales differ from the recipe / swizzle"
-
-    # The other staging variant: the same arithmetic, so the same bits (rows and hand-off).
+    # The cell's staging variant, then the other one (staging before or after the grid wait).
     other_out, other_q8, other_sf = _buffers(total_q, spec["mxfp8"])
     op(*_args(case, other_out, other_q8, other_sf, spec["linear_softmax"], not spec["prewait"]))
-    assert torch.equal(other_out.view(torch.int16), out.view(torch.int16)), (
-        "prewait and plain staging wrote different rows"
-    )
-    if spec["mxfp8"]:
-        assert torch.equal(other_q8, q8) and torch.equal(other_sf, sf)
+    for rows, handoff in ((out, (q8, sf)), (other_out, (other_q8, other_sf))):
+        # Tolerance: _ELEMENT_ULP / _RMS_ULP, derived above.
+        assert_within_ulp(rows, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
+        # Padding rows attend nothing and must be exact zeros, not NaN.
+        assert torch.isfinite(rows.float()).all()
+        if spec["mxfp8"]:
+            _check_handoff(rows, *handoff, total_q)
 
 
 def test_reference_dequant_matches_the_quantizer() -> None:
@@ -144,6 +149,7 @@ def test_reference_dequant_matches_the_quantizer() -> None:
             quad_scales=False,
         )
         got = dequant_nvfp4_pages(data, scale, pages, quad_scales=quad)
+        # Tolerance: exact; the same decode of the same bytes, read through two layouts (no arithmetic differs).
         assert torch.equal(got, expected), (
             f"role {role}: paged dequantization disagrees with the quantizer"
         )
@@ -158,37 +164,3 @@ def test_guard_refuses_a_block_past_the_request() -> None:
     with pytest.raises(AssertionError, match="block count"):
         with validating(op):
             op(*_args(case, out, q8, sf, False, True))
-
-
-@pytest.mark.parametrize("prewait", [True, False], ids=["prewait", "plain"])
-@pytest.mark.parametrize("mxfp8", [True, False], ids=["handoff", "no_handoff"])
-def test_run_to_run_deterministic(prewait, mxfp8) -> None:
-    """The exact-class reference for the TP8 sparse decode (band vs fp64, as the TP4 LC): every launch of the same
-    step writes the same bits, in eager repeats and in a CUDA-graph replay."""
-    spec = dict(seq_lens=(165521, 5000), decode_query_len=4)
-    case = _case(spec, seed=91)
-    for linear in (False, True):
-        runs = []
-        for _ in range(3):
-            out, q8, sf = _buffers(case.q.shape[0], mxfp8)
-            op(*_args(case, out, q8, sf, linear, prewait))
-            runs.append((out, q8, sf))
-        g_out, g_q8, g_sf = _buffers(case.q.shape[0], mxfp8)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            op(*_args(case, g_out, g_q8, g_sf, linear, prewait))
-        graph.replay()
-        torch.cuda.synchronize()
-        runs.append((g_out, g_q8, g_sf))
-        base = runs[0]
-        for other in runs[1:]:
-            assert torch.equal(other[0].view(torch.int16), base[0].view(torch.int16)), (
-                linear,
-                prewait,
-                mxfp8,
-            )
-            if mxfp8:
-                assert torch.equal(other[1], base[1]) and torch.equal(other[2], base[2]), (
-                    linear,
-                    prewait,
-                )

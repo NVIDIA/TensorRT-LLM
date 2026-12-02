@@ -24,20 +24,20 @@ Geometry: 16 query heads per KV head, two KV heads per rank (TP2), head_dim 128,
 is ``family_ops().minimax_m3_sm107_tp2_sparse_decode_lc``, called through this target's ``m3_sparse_decode_lc``
 entry.
 
-M3.1 TP2 (TP2WIDE_LC2): ``triton_sparse_decode`` routes only pure generation steps with a selected top-16 table at
-``LC_MIN_ROWS``..``LC_MAX_ROWS`` (448) query rows here; narrower steps keep the Triton producer + merge.
+M3.1 TP2: ``triton_sparse_decode`` routes every pure generation step on a packed NVFP4 cache with FP8 q at the TP2
+heads here (from one query row, selected or identity table; the MXFP8 hand-off up to ``LC_MAX_ROWS`` (448) rows), and
+``lc2_mixed`` the generation rows of mixed steps; operands the kernel declines keep the Triton producer + merge.
 """
 
 import torch
 
 from tensorrt_llm.logger import logger
 
-from ..m31_switches import m31_disabled
 from ..ops.attention.m3_sparse_decode_lc import m3_sparse_decode_lc
 
 
 class N1Slot:
-    """The sparse layer's N1 id buffer (modeling's ``SPARSE_DECODE_LC_PREFETCH_SELF_KV``), set by the layer around its
+    """The sparse layer's N1 id buffer (modeling's ``n1_ids``, the N1 self-KV prefetch), set by the layer around its
     decode call and taken by the long-context decode; empty means no prefetch."""
 
     def __init__(self) -> None:
@@ -52,13 +52,10 @@ class N1Slot:
 # previous decode step.
 N1_IDS = N1Slot()
 
-# Carried from the TP4 base (LC4's one-division split-K merge), with its switch contract: up to this many query rows
-# the merge would divide once per output. TRTLLM_M31_DISABLE_ONEDIV_CAP=1 keeps ONE_DIV at every row count;
-# TRTLLM_M31_DISABLE_LC_ONEDIV=1 turns it off at every row count, and wins over the cap switch. Inert at TP2: the LC2
-# op (minimax_m3_sm107_tp2_sparse_decode_lc) has no one-division variant, so ``m3_lc_attn`` never reads it.
-ONE_DIV_MAX_ROWS = (
-    0 if m31_disabled("LC_ONEDIV") else 1 << 30 if m31_disabled("ONEDIV_CAP") else 16
-)  # capacity: fixed: the one-division row bound (TP4)
+# Carried from the TP4 base (LC4's one-division split-K merge): up to this many query rows the merge would divide once
+# per output. Inert at TP2: the LC2 op (minimax_m3_sm107_tp2_sparse_decode_lc) has no one-division variant, so
+# ``m3_lc_attn`` never reads it.
+ONE_DIV_MAX_ROWS = 16  # capacity: fixed: the one-division row bound (TP4)
 
 
 def one_div_applies(total_q: int) -> bool:

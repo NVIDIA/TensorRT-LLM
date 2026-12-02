@@ -26,8 +26,8 @@
 * the shared-expert placement (``impl_delta.SharedExpertPlanMixin``).
 
 Importing this module registers it (``register``): its identity, and a rank immediately ahead of the stock leaf in the
-``MEGAMOE_CUTEDSL`` family, so every layer it declines resolves to stock; ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL=1``
-declines every layer. A runtime whose MoE resolution takes no out-of-tree leaf builds the stock leaf.
+``MEGAMOE_CUTEDSL`` family, so every layer it declines resolves to stock. A runtime whose MoE resolution takes no
+out-of-tree leaf builds the stock leaf.
 
 The TAIL lever (the routed output left unreduced as a :class:`MegaMoEDeferredTopkReduce` for the model's tail) is
 declined on this runtime: the generation-phase kernel stores its pre-reduced plane bit-inverted for its own top-k
@@ -64,7 +64,7 @@ from tensorrt_llm.logger import logger
 
 from ....native import family_ops
 from .impl_delta import SharedExpertPlanMixin
-from .local_plan import DISABLE_ENV, lever_enabled, megamoe_local_requested, vd_static_rejection
+from .local_plan import vd_static_rejection
 
 __all__ = [
     "MegaMoECuteDslLocal",
@@ -195,8 +195,7 @@ def _load_flashinfer_nvfp4_quantizer(arch: str):
 class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMegaMoeNvfp4Impl):
     """``trtllm.cutedsl.mega_moe_local.nvfp4``; ``MegaMoECuteDslLocal`` is an alias.
 
-    Tried ahead of the stock leaf unless ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL=1``,
-    for layers the stock leaf admits on SM107 without a load balancer.
+    Tried ahead of the stock leaf, for layers the stock leaf admits on SM107 without a load balancer.
     """
 
     descriptor = MoEImplDescriptor(
@@ -225,9 +224,6 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         per reason, because a decline to the stock sibling resolves as
         ``pinned`` and is otherwise reported only at debug level.
         """
-        environ = dict(d.env.env_flags)
-        if not megamoe_local_requested(environ):
-            return _reject(MoERejectReason.PATH_NOT_ENABLED, f"{DISABLE_ENV}=1 is set.")
         stock = super().can_implement(p, d)
         if not stock.eligible:
             return _reject(stock.reject_reason, stock.detail)
@@ -263,11 +259,6 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._init_shared_expert_plan()
-        self._route_quant_enabled = lever_enabled("ROUTEQ", os.environ)
-        self._route_beside_shared_enabled = lever_enabled("ROUTE_BESIDE_SHARED", os.environ)
-        self._route_quant_split_tail_enabled = lever_enabled("ROUTEQ_SPLIT_TAIL", os.environ)
-        self._route_quant_port_enabled = lever_enabled("ROUTEQ_PORT", os.environ)
-        self._tail_enabled = lever_enabled("TAIL", os.environ)
         # What ``prestage_route_quant`` launched for the next ``try_fused_route_quant``: its inputs' key and result,
         # and optionally a callable run when a call for other inputs uses the seat up (the seat's producer may have
         # left something out that the backend's own route-quant then needs).
@@ -317,8 +308,6 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
     # ------------------------------------------------------------------
     def tail_static_decline_reason(self) -> Optional[str]:
         """Why no launch of this layer can leave its top-k reduce to the caller, or None."""
-        if not self._tail_enabled:
-            return "the TAIL lever is off"
         return TAIL_RUNTIME_DECLINE
 
     def tail_decline_reason(
@@ -354,8 +343,6 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
 
         Never raises. The routing checks come first and need no device.
         """
-        if not self._route_quant_enabled:
-            return "the ROUTEQ lever is off"
         routing_method = self.routing_method
         if type(routing_method) not in _ROUTE_QUANT_ROUTING_METHODS:
             return f"routing method {type(routing_method).__name__}"
@@ -427,11 +414,9 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         rows of a pending ``set_pad_mask``. A seat ``prestage_route_quant`` launched for
         these same tensors is taken instead of a second launch. Above
         ``ROUTEQ_SPLIT_TAIL_MIN_CELLS`` padded cells the launch stages only the live rows
-        and two fills write the same tail bytes
-        (``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_SPLIT_TAIL=1`` keeps the tail in the launch).
-        From ``ROUTEQ_PORT_MIN_ROWS`` rows the routing launch alone writes the ids, weights and
-        tail, and FlashInfer's NVFP4 quantizer the activations
-        (``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_PORT=1`` keeps the fused launch).
+        and two fills write the same tail bytes. From ``ROUTEQ_PORT_MIN_ROWS`` rows the routing
+        launch alone writes the ids, weights and tail, and FlashInfer's NVFP4 quantizer the
+        activations.
         """
         prestaged = self._take_prestaged_route_quant(x, router_logits)
         if prestaged is not None:
@@ -481,13 +466,13 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
             )
             logger.info_once(
                 f"MegaMoECuteDslLocal: from {ROUTEQ_PORT_MIN_ROWS} rows the route-quant seat is the routing launch "
-                "and FlashInfer's NVFP4 quantizer (TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_PORT=1 turns it off).",
+                "and FlashInfer's NVFP4 quantizer.",
                 key="megamoe_local_routeq_port",
             )
             return self._staged_route_quant(bufs, topk_weights, launch_max_t, num_tokens)
-        split_tail = self._route_quant_split_tail_enabled and (
-            (bufs.topk_idx_local.shape[0] - num_tokens) * top_k > ROUTEQ_SPLIT_TAIL_MIN_CELLS
-        )
+        split_tail = (
+            bufs.topk_idx_local.shape[0] - num_tokens
+        ) * top_k > ROUTEQ_SPLIT_TAIL_MIN_CELLS
         stage_rows = num_tokens if split_tail else bufs.topk_idx_local.shape[0]
         ops.noaux_tc_fp4_quantize_stage_out(
             router_logits,
@@ -509,8 +494,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
             topk_weights[num_tokens:].zero_()
             logger.info_once(
                 f"MegaMoECuteDslLocal: the route-quant launch staged {num_tokens} of "
-                f"{bufs.topk_idx_local.shape[0]} rows and two fills reset the padded tail "
-                "(TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ_SPLIT_TAIL=1 turns it off).",
+                f"{bufs.topk_idx_local.shape[0]} rows and two fills reset the padded tail.",
                 key="megamoe_local_routeq_split_tail",
             )
         return self._staged_route_quant(bufs, topk_weights, launch_max_t, num_tokens)
@@ -532,7 +516,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         The quantizer writes linear scale factors in 16-row blocks and treats its outputs as contiguous rows,
         so the stage must hold the whole last block in contiguous buffers.
         """
-        if not self._route_quant_port_enabled or num_tokens < ROUTEQ_PORT_MIN_ROWS:
+        if num_tokens < ROUTEQ_PORT_MIN_ROWS:
             return None
         if (
             self.fc31_input_scale.numel() != 1
@@ -546,9 +530,9 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         """Whether a step whose shared expert runs serially routes and stages beside it on the aux stream instead.
 
         Neither the router GEMM nor the route-quant seat reads the shared expert's output, so both can run beside it,
-        and the routed launch starts after the two. Off with ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTE_BESIDE_SHARED=1``.
+        and the routed launch starts after the two.
         """
-        return self._route_beside_shared_enabled and self.shared_expert_serial(max_tokens_per_rank)
+        return self.shared_expert_serial(max_tokens_per_rank)
 
     def prestage_route_quant(
         self, x: torch.Tensor, router_logits: torch.Tensor, chunk_max_tokens: Optional[int]
@@ -584,7 +568,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
             return None
         logger.info_once(
             f"MegaMoECuteDslLocal: at {rows} rows the routed call took the route-quant seat staged beside the serial "
-            "shared expert (TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTE_BESIDE_SHARED=1 turns it off).",
+            "shared expert.",
             key=f"megamoe_local_route_beside_shared_taken_{rows}",
         )
         return prestaged[1]
@@ -647,16 +631,14 @@ MegaMoECuteDslLocal = TrtllmCutedslMegaMoeLocalNvfp4Impl
 
 
 def register() -> bool:
-    """Make the backend selectable: its identity registered, ranked immediately ahead of the stock leaf in the
-    ``MEGAMOE_CUTEDSL`` family, and its disable switch part of the MoE environment the resolution reads. Idempotent;
-    returns whether the backend is selectable (False on a runtime without the resolution's registration hooks)."""
-    from tensorrt_llm._torch.moe.fused_moe import impl_environment, moe_resolution
+    """Make the backend selectable: its identity registered and ranked immediately ahead of the stock leaf in the
+    ``MEGAMOE_CUTEDSL`` family. Idempotent; returns whether the backend is selectable (False on a runtime without the
+    resolution's registration hook)."""
+    from tensorrt_llm._torch.moe.fused_moe import moe_resolution
 
     rank = getattr(moe_resolution, "register_impl_ahead_of", None)
-    env_flag = getattr(impl_environment, "register_optional_env_flag", None)
-    if rank is None or env_flag is None:
+    if rank is None:
         return False
-    env_flag(DISABLE_ENV)
     rank(
         TrtllmCutedslMegaMoeLocalNvfp4Impl,
         ahead_of=TrtllmCutedslMegaMoeNvfp4Impl,

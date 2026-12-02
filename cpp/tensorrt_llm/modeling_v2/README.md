@@ -109,6 +109,14 @@ ModelCore. Kimi K3 (`models/kimi_k3_vl/`) is an example.
 | `DEPS` | Any of `cublas`, `cublaslt`, `cuda_driver`, `flashmla`, `internal_cutlass`, `nccl`, `trtllm_gen_fmha_interface`. |
 | `REQUIRES` | Any of `MULTI_DEVICE`, `NVSHMEM`. |
 
+A `.cu` source can replace its unit's `ARCHS` with its own, through the source
+property `MODELING_V2_ARCHS` set in the family's `CMakeLists.txt`, e.g.
+`set_source_files_properties(m3/routerGemv.cu PROPERTIES MODELING_V2_ARCHS 100f)`
+for code whose architecture guards accept only `100f` / `103a` images, in a
+unit whose `ARCHS` also lists `107a`. When none of its entries is requested,
+the source compiles as an `80-real` placeholder with `PLACEHOLDER_KERNELS`, as
+`set_cuda_architectures()` does, so no requested GPU loads it.
+
 On aarch64 builds that use Clang, code that declares `flashmla` is compiled
 with GCC as nvcc's host compiler, the way `cpp/tensorrt_llm/flash_mla` is:
 Clang rejects the inline assembly in FlashMLA's headers there. For a ModelCore,

@@ -10,6 +10,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_chunk_norm import rmsnorm_rows
 
 CELLS_BY_TP = {
@@ -86,7 +87,7 @@ class M3CaptureNorm(OpWrapper):
         eps: float,
         dst: torch.Tensor,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_capture_norm(h, r, w, eps, dst)
+        family_ops().minimax_m3_capture_norm(h, r, w, eps, dst)
         return dst
 
     def reference(

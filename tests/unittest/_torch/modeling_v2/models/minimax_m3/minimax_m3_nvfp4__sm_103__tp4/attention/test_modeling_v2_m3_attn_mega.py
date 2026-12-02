@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_attn_mega entry (QKV GEMV + fused decode attention + o_proj GEMV in one launch)."""
 
+import contextlib
 import inspect
 import zlib
 
@@ -31,6 +32,7 @@ from _m3_fused_attn_step import (  # noqa: E402
     decode_over_written_caches,
     mxfp8_operand,
 )
+from _m3_nvfp4_cache import assert_mxfp8_handoff  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
 
 assert torch.cuda.is_available(), "m3_attn_mega requires a CUDA device"
@@ -115,43 +117,57 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 -- the fixture
         q8 = ws.q8.view(2, 8, 2048)[parity, :1]
         ex = unswizzle_scales(ws.sf.view(2, -1)[parity], 1, 64)
         q8_want, ex_want = mxfp8_rows(out)
-        assert torch.equal(q8, q8_want) and torch.equal(ex, ex_want), "MXFP8 hand-off"
+        assert_mxfp8_handoff(q8, ex, q8_want, ex_want)  # tolerance derived there
         y_staged = mx_gemm(q8, ex, wo.view(torch.uint8), unswizzle_scales(wosf, 6144, 64))
         assert_within_ulp(y.view(-1, 128), y_staged.view(-1, 128), _GEMV_ELEMENT_ULP, _GEMV_RMS_ULP)
-        # The next call's buffers are back at rest.
+        # The next call's buffers are back at rest. Exact: the markers are constant fills (0xFFFF, 0xFF), no arithmetic.
         assert bool((ws.qkv_out.view(torch.int16)[parity ^ 1] == -1).all())
         assert bool((ws.q8.view(2, -1)[parity ^ 1] == 255).all())
         assert int(ws.flags[32]) & 1 == parity ^ 1, "the call counter advanced"
 
 
-def test_guard_refuses_a_workspace_not_at_rest() -> None:
+def _workspace_not_at_rest():
     """The attention CTAs poll the QKV rows for the 0xFFFF marker: stale rows read as this call's."""
     s = build_step([300], 1, seed=5)
     ws = MegaWorkspace(torch.device("cuda"))
     ws.qkv_out.zero_()
-    args = _args(s, _operands(6), ws)
-    with pytest.raises(AssertionError, match="not at rest"):
-        with validating(op):
-            op(*args)
+    return _args(s, _operands(6), ws)
 
 
-def test_guard_refuses_a_request_past_the_identity_window() -> None:
+def _request_past_the_identity_window():
+    """16 blocks of 128: a 2049-token request would have its tail unread."""
     s = build_step([300], 1, seed=5)
     args = _args(s, _operands(6), MegaWorkspace(torch.device("cuda")))
     seq_lens = s.seq_lens.clone()
     seq_lens[0] = 2049
     args[_arg("seq_lens")] = seq_lens
-    with pytest.raises(AssertionError, match="identity selection covers 16 blocks"):
-        with validating(op):
-            op(*args)
+    return args
 
 
-def test_op_rejects_more_than_one_token() -> None:
+def _more_than_one_token():
     """Compiled for one request with one query token only."""
     s = build_step([300, 400], 1, seed=5)
     args = _args(s, _operands(6), MegaWorkspace(torch.device("cuda")))
     args[_arg("xq")] = torch.cat([args[_arg("xq")]] * 2)
     args[_arg("output")] = torch.empty(2, 2048, dtype=torch.bfloat16, device="cuda")
     args[_arg("y")] = torch.empty(2, 6144, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="one request with one query token"):
+    return args
+
+
+# (inputs, error, message): without the refusal each would be computed wrong.
+_REFUSED = (
+    (_workspace_not_at_rest, AssertionError, "not at rest"),
+    (_request_past_the_identity_window, AssertionError, "identity selection covers 16 blocks"),
+    (_more_than_one_token, RuntimeError, "one request with one query token"),
+)
+
+
+@pytest.mark.parametrize(
+    "build, error, match", _REFUSED, ids=[b.__name__[1:] for b, _, _ in _REFUSED]
+)
+def test_guard_refuses(build, error, match) -> None:
+    """``is_valid``'s refusals (AssertionError, under ``validating``) and the op's own (RuntimeError)."""
+    args = build()
+    check = validating(op) if error is AssertionError else contextlib.nullcontext()
+    with pytest.raises(error, match=match), check:
         op(*args)

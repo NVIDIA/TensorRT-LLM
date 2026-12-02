@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_select_long entry (top-16 MSA block selection for long decode rows)."""
 
+import contextlib
 import zlib
 
 import pytest
@@ -10,10 +11,10 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     select_blocks_from_maxscore,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.attention.m3_select_long import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_select_long_sm103 import (  # noqa: E501
     TOPK,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.attention.m3_select_long import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_select_long_sm103 import (  # noqa: E501
     m3_select_long as op,
 )
 
@@ -91,12 +92,15 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     out = op(*args)
     ref = op.reference(*args)
 
-    # Selection is an exact claim: the same blocks or a different attention.
+    # Tolerance: exact; the op does no floating point arithmetic (it ranks the given fp32 scores by comparison, forces
+    # the init / local blocks and breaks ties by block index), so kernel and reference compare the same values and
+    # select the same blocks; a different block is a different attention.
     assert out.dtype is torch.int32
     assert torch.equal(out, ref), "selected blocks differ from the reference"
-    # And it is the in-tree selector's answer, bit for bit (the op the target falls back to) -- except on rows
-    # where more than 1024 blocks tie at the 16th-largest score: there the in-tree op does not break the tie to
-    # the smallest blocks, while this op and the reference do.
+    # MV2-EXCEPTION(unit-test): bit identity with the in-tree minimax_m3_select_blocks (the op the target falls back
+    # to) is this op's contract: it does no floating point arithmetic (an index selection by comparing the given
+    # scores) -- except on rows where more than 1024 blocks tie at the 16th-largest score: there the in-tree op does
+    # not break the tie to the smallest blocks, while this op and the reference do.
     scores, nvb, _, init_blocks, local_blocks, _ = args
     in_tree = select_blocks_from_maxscore(
         scores,
@@ -112,48 +116,59 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     )
 
 
-def test_pdl_launch_selects_the_same() -> None:
+@pytest.mark.parametrize(
+    "use_pdl, early_trigger", [(True, False), (True, True)], ids=["pdl", "pdl+early"]
+)
+def test_the_target_launches_select_the_same(use_pdl, early_trigger) -> None:
+    """The cells run without PDL; the target launches with PDL and, for few rows, the early dependents trigger.
+    Neither may change the selection."""
     spec = op.CELLS[2].spec
     scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=1)
-    pdl_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, False)
-    op(scores, nvb, pdl_out, init_blocks, local_blocks, True)
-    assert torch.equal(out, pdl_out)
+    launched = torch.empty_like(out)
+    op(scores, nvb, launched, init_blocks, local_blocks, use_pdl, early_trigger)
+    # Tolerance: exact, as in test_certified_cells (an index selection, no floating point arithmetic).
+    ref = op.reference(scores, nvb, out, init_blocks, local_blocks, False)
+    assert torch.equal(launched, ref)
 
 
-def test_early_trigger_selects_the_same() -> None:
-    """Releasing the dependent grid right after the select's own wait changes only when the next kernel may launch."""
-    spec = op.CELLS[2].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=2)
-    early_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, True, False)
-    op(scores, nvb, early_out, init_blocks, local_blocks, True, True)
-    assert torch.equal(out, early_out)
-
-
-def test_op_refuses_a_row_past_its_width() -> None:
+def _row_past_its_width():
+    """The kernel holds a row of at most 9216 blocks."""
     scores = torch.zeros(1, 9217, 1, device="cuda")
     nvb = torch.ones(1, dtype=torch.int32, device="cuda")
     out = torch.empty(1, 1, TOPK, dtype=torch.int32, device="cuda")
-    with pytest.raises(RuntimeError, match="at most 9216"):
-        op(scores, nvb, out, 0, 1, False)
+    return scores, nvb, out, 0, 1, False
 
 
-def test_guard_refuses_negative_forcing() -> None:
+def _negative_forcing():
     args = list(_case(op.CELLS[0].spec, seed=2))
     args[4] = -1
-    with pytest.raises(AssertionError, match="non-negative"):
-        with validating(op):
-            op(*args)
+    return args
 
 
-def test_guard_refuses_out_aliasing_scores() -> None:
+def _out_aliasing_scores():
     scores, nvb, _, init_blocks, local_blocks, _ = _case(op.CELLS[0].spec, seed=3)
     aliased = (
         scores.view(torch.int32)
         .reshape(-1)[: scores.shape[2] * TOPK]
         .view(scores.shape[2], 1, TOPK)
     )
-    with pytest.raises(AssertionError, match="alias"):
-        with validating(op):
-            op(scores, nvb, aliased, init_blocks, local_blocks, False)
+    return scores, nvb, aliased, init_blocks, local_blocks, False
+
+
+# (inputs, error, message): without the refusal each would select wrong blocks or overrun the kernel's row.
+_REFUSED = (
+    (_row_past_its_width, RuntimeError, "at most 9216"),
+    (_negative_forcing, AssertionError, "non-negative"),
+    (_out_aliasing_scores, AssertionError, "alias"),
+)
+
+
+@pytest.mark.parametrize(
+    "build, error, match", _REFUSED, ids=[b.__name__[1:] for b, _, _ in _REFUSED]
+)
+def test_guard_refuses(build, error, match) -> None:
+    """``is_valid``'s refusals (AssertionError, under ``validating``) and the op's own (RuntimeError)."""
+    args = build()
+    check = validating(op) if error is AssertionError else contextlib.nullcontext()
+    with pytest.raises(error, match=match), check:
+        op(*args)

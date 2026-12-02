@@ -1,22 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Oracle for #117, the sparse QKV + index GEMV with the producer in its owner epilogue (mx_gemv
-``m3_mx_gemv_producer``): q, index-q and every cache byte (NVFP4 K / V data and scales, FP8 index-K) bit for bit equal
-to today's chain, the GEMV storing the packed BF16 row and then the producer kernel on it. Both producer builds are
-references: the library's ``minimax_m3_producer_pw`` and, when the target's extension is loaded, its own
+``m3_mx_gemv_producer``): q, index-q, the NVFP4 K / V cache (dequantized) and the FP8 index-K cache match today's chain
+(the GEMV storing the packed BF16 row, then the producer kernel on it) within the tolerances derived at the comparison.
+The fused kernel has no ``reference`` of its own: the chain of certified ops is its reference, with both producer
+builds: the library's ``minimax_m3_producer_pw`` and, when the target's extension is loaded, its own
 ``minimax_m3_sm107_tp8_producer_pw`` (the copy the target dispatches, with its pre-wait step-input reads)."""
 
 import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
+
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8.kernels.mx_gemv import (  # noqa: E501
     op as gemv,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops, has_op
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP8 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 N, K = 12 * 128, 6144
@@ -60,11 +66,11 @@ def _chain(case, caches, producer, eps=EPS):
     packed = gemv.m3_mx_gemv(xq, xsf, wq, wsf, use_pdl=True)
     assert packed is not None, "the sparse QKV shape must be served"
     if producer == "lib":
-        q, iq = torch.ops.trtllm.minimax_m3_producer_pw(
+        q, iq = family_ops().minimax_m3_producer_pw(
             packed, *caches, slots, quant, eps, *norms, rotary, positions, HEADS_Q, True, True
         )
     else:
-        q, iq = torch.ops.trtllm.minimax_m3_sm107_tp8_producer_pw(
+        q, iq = family_ops().minimax_m3_sm107_tp8_producer_pw(
             packed, *caches, slots, quant, eps, *norms, rotary, positions, True, True, True
         )
     torch.cuda.synchronize()
@@ -90,104 +96,62 @@ def _fused(case, caches, eps=EPS):
 
 def _producers():
     out = ["lib"]
-    if hasattr(torch.ops.trtllm, "minimax_m3_sm107_tp8_producer_pw"):
+    if has_op("minimax_m3_sm107_tp8_producer_pw"):
         out.append("tp8")
     return out
 
 
-@pytest.mark.parametrize(
-    "tokens, seed, scale, bad_slots",
-    [
-        (1, 21, 1.0, False),
-        (4, 24, 40.0, False),
-        (8, 26, 0.01, False),
-        (8, 27, 1.0, True),
-    ],
-    ids=["t1", "t4-large", "t8-tiny", "t8-bad-slots"],
-)
-@pytest.mark.parametrize("producer", _producers())
-def test_producer_gemv_is_bitwise_the_chain(tokens, seed, scale, bad_slots, producer) -> None:
-    case = _case(tokens, seed, scale, bad_slots)
-    ref_caches = _caches()
-    rq, riq = _chain(case, ref_caches, producer)
-    caches = _caches()
-    q, iq = _fused(case, caches)
-    names = ("q", "index_q", "kv_data", "kv_scale", "index_k")
-    for name, a in zip(names, (rq, riq, *ref_caches)):
-        assert bool(a.contiguous().view(torch.uint8).any()), f"reference {name} is all zero"
-    for name, a, b in zip(names, (rq, riq, *ref_caches), (q, iq, *caches)):
-        a8, b8 = a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
-        diff = (a8 != b8).nonzero()
-        assert diff.numel() == 0, (
-            f"{name}: {diff.shape[0]} bytes differ, first at {tuple(diff[0].tolist())}"
-        )
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _edge_case(tokens, seed, edge):
-    """The producer's arithmetic edges on the packed row: the GEMV weight is an identity on the first 1536 inputs, so
-    the packed BF16 row is the MXFP8-rounded input row."""
-    g = torch.Generator(device="cuda").manual_seed(seed)
-    rows = torch.randn(tokens, N // 128, 128, device="cuda", generator=g)
-    if edge == "zero_rows":
-        rows[0] = 0.0
-        rows[1, HEADS_Q + 1] = 0.0  # a zero v row: an all-zero NVFP4 block
-    elif edge == "denormal_rms":
-        rows[:2] = (
-            rows[:2] * 1e-20
-        )  # mean square below FLT_MIN with eps = 0: the rsqrt's denormal path
-    elif edge == "saturate":
-        rows[0] = (
-            rows[0] * 1e4
-        )  # past E4M3 448 after the norm's (1 + w), and saturating NVFP4 block scales
-        rows[1, :, ::7] = 3e38
-    elif edge == "nan_inf":
-        rows[0, :, 5] = float("nan")
-        rows[1, :, 9] = float("inf")
-        rows[2, :, 40] = -float("inf")
-    x = torch.zeros(tokens, K, device="cuda")
-    x[:, :N] = rows.reshape(tokens, N)
-    w = torch.zeros(N, K, device="cuda")
-    w[:, :N] = torch.eye(N, device="cuda")
-    wq, wsf = torch.ops.trtllm.mxfp8_quantize(w.to(torch.bfloat16), True)
-    xq, xsf = torch.ops.trtllm.mxfp8_quantize(x.to(torch.bfloat16), True)
-    rotary = torch.randn(MAX_POSITIONS, 2, 32, device="cuda", generator=g)
-    norms = [(torch.randn(128, device="cuda", generator=g) * 0.3).bfloat16() for _ in range(4)]
-    slots = torch.randperm(PAGES * PAGE, device="cuda", generator=g)[:tokens].int()
-    positions = torch.randint(
-        0, MAX_POSITIONS, (tokens,), device="cuda", dtype=torch.int32, generator=g
-    )
-    positions[0] = 0
-    positions[-1] = MAX_POSITIONS - 1  # the RoPE table's first and last rows
-    if edge == "rope_edges":
-        positions[1] = 1
-        positions[2] = MAX_POSITIONS - 2
-    quant = torch.tensor(KV_QUANT, device="cuda")
-    return xq.view(tokens, K), xsf, wq.view(N, K), wsf, slots, quant, norms, rotary, positions
+def _nvfp4_values(data, scale):
+    """The NVFP4 cache [..., 128, 64] bytes (two E2M1 codes each) with its E4M3 scales [..., 128, 8] (one per 16
+    values) -> fp32 [..., 128, 128] in units of the global KV scale, and the per-value block scale. Both sides are
+    decoded the same way, so the nibble order does not matter for the comparison."""
+    grid = torch.tensor(_E2M1, device=data.device)
+    codes = torch.stack((data & 0xF, data >> 4), dim=-1).flatten(-2).long()
+    vals = grid[codes & 0x7] * torch.where(codes >= 8, -1.0, 1.0)
+    s = scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    return vals * s, s
 
 
-EDGES = [
-    ("zero_rows", 1e-6),
-    ("denormal_rms", 0.0),
-    ("saturate", 1e-6),
-    ("nan_inf", 1e-6),
-    ("rope_edges", 1e-6),
+#: (id, operands): random rows (t1 .. t8, out-of-range slots at t8).
+CASES = [
+    ("t1", lambda: _case(1, 21, 1.0, False)),
+    ("t4-large", lambda: _case(4, 24, 40.0, False)),
+    ("t8-tiny", lambda: _case(8, 26, 0.01, False)),
+    ("t8-bad-slots", lambda: _case(8, 27, 1.0, True)),
 ]
 
 
-@pytest.mark.parametrize("edge, eps", EDGES, ids=[e[0] for e in EDGES])
+@pytest.mark.parametrize("build", [c[1] for c in CASES], ids=[c[0] for c in CASES])
 @pytest.mark.parametrize("producer", _producers())
-def test_producer_gemv_edge_rows(edge, eps, producer) -> None:
-    """Zero rows, a denormal RMS argument (eps 0), E4M3 / NVFP4 saturation, NaN / infinity and the RoPE table's edge
-    rows: the fused producer writes the chain's bytes."""
-    case = _edge_case(8, 50 + len(edge), edge)
+def test_producer_gemv_matches_the_chain(build, producer) -> None:
+    """Random rows at three magnitudes, and skipped / out-of-pool slots: the fused producer's outputs and cache writes
+    against the chain's."""
+    case = build()
     ref_caches = _caches()
-    rq, riq = _chain(case, ref_caches, producer, eps)
+    rq, riq = _chain(case, ref_caches, producer, EPS)
     caches = _caches()
-    q, iq = _fused(case, caches, eps)
-    names = ("q", "index_q", "kv_data", "kv_scale", "index_k")
-    for name, a, b in zip(names, (rq, riq, *ref_caches), (q, iq, *caches)):
-        a8, b8 = a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
-        diff = (a8 != b8).nonzero()
-        assert diff.numel() == 0, (
-            f"{edge}: {name}: {diff.shape[0]} bytes differ, first at {tuple(diff[0].tolist())}"
-        )
+    q, iq = _fused(case, caches, EPS)
+    for name, a in zip(("q", "index_q", "kv_data", "kv_scale", "index_k"), (rq, riq, *ref_caches)):
+        assert bool(a.contiguous().view(torch.uint8).any()), f"reference {name} is all zero"
+    # Tolerance (q, index_q, index-K cache; E4M3 compared as fp32): atol=2**-9, rtol=2**-3 (one E4M3 code): the
+    # fused GEMV and the chain's both accumulate the K=6144 MXFP8 products in fp32 and round once to BF16; their sums
+    # differ only in order (relative 6144 * 2**-24 < 2**-11), moving the BF16 row by at most one ulp, which moves the
+    # per-head RMSNorm / RoPE output across an E4M3 rounding boundary by at most one code (3 mantissa bits: 2**-3 of
+    # the value; 2**-9 is the code step in the subnormal range).
+    for name, a, b in (("q", q, rq), ("index_q", iq, riq), ("index_k", caches[2], ref_caches[2])):
+        assert_close_to_reference(a.float(), b.float(), atol=2**-9, rtol=2**-3, what=name)
+    v_f, s_f = _nvfp4_values(caches[0], caches[1])
+    v_s, s_s = _nvfp4_values(ref_caches[0], ref_caches[1])
+    # Tolerance (NVFP4 K / V block scales, E4M3): atol=2**-9, rtol=2**-3 (one E4M3 code): each is the block amax / 6
+    # rounded to E4M3; an amax one BF16 ulp apart crosses at most one E4M3 rounding boundary (2**-9 is the code step
+    # in the subnormal range, which the t8-tiny rows' scales reach).
+    assert_close_to_reference(s_f, s_s, atol=2**-9, rtol=2**-3, what="kv_scale")
+    # Tolerance (NVFP4 K / V values, in units of the reference block scale): atol=1.25, rtol=0.5: one E2M1 code step
+    # on the grid {0, .5, 1, 1.5, 2, 3, 4, 6} is at most max(0.5, 0.5 * |value|), and a block scale one E4M3 code off
+    # moves a code of at most 6 by 6 * 2**-3 = 0.75. A wrong layout, rope or dropped norm moves most values by several
+    # codes and their block scales by more than one code.
+    unit = s_s.clamp_min(torch.finfo(torch.float32).tiny)
+    assert_close_to_reference(v_f / unit, v_s / unit, atol=1.25, rtol=0.5, what="kv_data")

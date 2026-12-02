@@ -30,8 +30,6 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
-from ...m31_switches import m31_disabled
-
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
 MMA_WIDTHS = (
     8,
@@ -85,10 +83,9 @@ _CONFIGS_BY_M: Dict[Tuple[int, int, int], tuple] = {}
 _CONFIGS_WIDE: Dict[Tuple[int, int], tuple] = {}
 # MXGEMV_SM107_CFG: the swiglu-prologue calls (bf16 gate | up in) at up to SWIGLU_CFG_MAX_ROWS rows take their own
 # ring: the prologue's per-k-tile quantize shifts the best ring depth. Same split and k-tile order as the table, so bit
-# for bit its output. Kill switch TRTLLM_M31_DISABLE_MXGEMV_SM107_CFG, read at import.
-MXGEMV_VRCFG = not m31_disabled("MXGEMV_SM107_CFG")
+# for bit its output.
 SWIGLU_CFG_MAX_ROWS = 8  # capacity: fixed: the swept rows
-_CONFIGS_SWIGLU: Dict[Tuple[int, int], tuple] = {(6144, 1536): (2, 3, 0)} if MXGEMV_VRCFG else {}
+_CONFIGS_SWIGLU: Dict[Tuple[int, int], tuple] = {(6144, 1536): (2, 3, 0)}
 
 # Defaults of the optional config fields: contiguous k-tile ranges per split rank, one TMEM accumulator, the A
 # operand staged in TMEM (when its columns fit), st.async split-K partial exchange.
@@ -118,8 +115,7 @@ def _arg(t: torch.Tensor, align: int = 16):
 
 # (Not bitwise against the contiguous order, deterministic) The decode projections at up to STRIDED_MAX_ROWS rows split
 # K over strided k-tiles per split rank (contig 0: rank r owns k-tiles r, r + split, ...) instead of contiguous ranges:
-# another fixed fp32 order, with the contiguous order's max error against the fp64 product. Kill: False.
-STRIDED_K_TILES = True
+# another fixed fp32 order, with the contiguous order's max error against the fp64 product.
 STRIDED_MAX_ROWS = 8  # capacity: fixed: the strided-input kernels' built rows
 _STRIDED = frozenset({(1536, 6144), (1280, 6144), (6144, 1024), (3072, 6144), (6144, 1536)})
 
@@ -138,13 +134,7 @@ def get_config(n: int, k: int, m: Optional[int] = None) -> Optional[tuple]:
     # The split-K epilogue gives each of the split CTAs 128 // split rows of a 128-row output tile.
     if cfg is None or n % 128 != 0 or k % 128 != 0 or (k // 128) % cfg[0] != 0 or 128 % cfg[0] != 0:
         return None
-    if (
-        STRIDED_K_TILES
-        and m is not None
-        and m <= STRIDED_MAX_ROWS
-        and (n, k) in _STRIDED
-        and len(cfg) == 2
-    ):
+    if m is not None and m <= STRIDED_MAX_ROWS and (n, k) in _STRIDED and len(cfg) == 2:
         cfg = cfg + (0,)
     return cfg
 

@@ -100,7 +100,7 @@ int64_t rowStride(
     return t.stride(0);
 }
 
-//! The launch choice the op arguments carry (CBNQ_P2 / CBNQ_2CTA kill switches and the ring depths).
+//! The launch choice the op arguments carry (CBNQ_P2 / CBNQ_2CTA and the ring depths).
 void setChoice(tk::CtxBoundaryNormQuantParams& p, bool p2, bool twoCta, int64_t stages, int64_t p2Stages)
 {
     p.p2 = p2;
@@ -318,114 +318,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> minimaxM31CtxBoundaryNor
     cudaError_t const e
         = tk::invokeCtxBoundaryTopkNormQuant(p, enablePdl, at::cuda::getCurrentCUDAStream(shared.get_device()));
     TORCH_CHECK(e != cudaErrorNotSupported, op,
-        ": needs an sm_10x device whose per-block shared-memory opt-in holds the three-stage ring (and hidden in "
+        ": needs an sm_10x device whose per-block shared-memory optin holds the three-stage ring (and hidden in "
         "[256, 6144])");
     TORCH_CHECK(e == cudaSuccess, op, " launch: ", cudaGetErrorString(e));
     return {normOut, qOut, sfOut};
-}
-
-namespace
-{
-
-//! Launch parameters of a flavor on rows shaped like inter (rows x hidden), with placeholder pointers: for the shape
-//! queries only (nothing is launched or read).
-tk::CtxBoundaryNormQuantParams shapeParams(
-    char const* op, torch::Tensor const& inter, bool add, bool writeNorm, bool writeF32, bool fp4)
-{
-    TORCH_CHECK(inter.is_cuda() && inter.dim() >= 2, op, ": a CUDA [rows, hidden]");
-    int64_t const hidden = inter.size(-1);
-    alignas(16) static uint64_t dummy[2];
-    tk::CtxBoundaryNormQuantParams p;
-    p.rows = static_cast<int>(inter.numel() / std::max<int64_t>(hidden, 1));
-    p.hidden = static_cast<int>(hidden);
-    auto* any = reinterpret_cast<__nv_bfloat16*>(dummy);
-    p.inter = any;
-    p.weight = any;
-    p.residual = add ? any : nullptr;
-    p.normOut = writeNorm ? any : nullptr;
-    p.qOut = add ? dummy : nullptr;
-    p.sfOut = add ? reinterpret_cast<uint8_t*>(dummy) : nullptr;
-    p.f32Out = writeF32 ? reinterpret_cast<float*>(dummy) : nullptr;
-    if (fp4)
-    {
-        p.fp4Out = reinterpret_cast<uint32_t*>(dummy);
-        p.fp4SfOut = reinterpret_cast<uint8_t*>(dummy);
-        p.fp4GlobalScale = reinterpret_cast<float const*>(dummy);
-        p.fp4SfStride = hidden / 16;
-    }
-    return p;
-}
-
-} // namespace
-
-//! (CTAs per SM, grid, dynamic shared memory bytes) the boundary launch would use on rows shaped like inter (rows x
-//! hidden, on its device) with these flags; nothing is launched or read. The UT checks it against the pure-Python
-//! plan (ctx_boundary_plan.py).
-std::tuple<int64_t, int64_t, int64_t> minimaxM31CtxBoundaryNormQShape(torch::Tensor const& inter, bool add,
-    bool writeNorm, bool writeF32, bool fp4, bool p2, bool twoCta, int64_t stages, int64_t p2Stages)
-{
-    char const* op = "minimax_m31_ctx_boundary_normq_shape";
-    tk::CtxBoundaryNormQuantParams p = shapeParams(op, inter, add, writeNorm, writeF32, fp4);
-    setChoice(p, p2, twoCta, stages, p2Stages);
-    int ctas = 0;
-    int grid = 0;
-    int smem = 0;
-    at::cuda::CUDAGuard const guard(inter.device());
-    cudaError_t const e = tk::ctxBoundaryNormQuantLaunchShape(p, &ctas, &grid, &smem);
-    TORCH_CHECK(e == cudaSuccess, op, ": ", cudaGetErrorString(e));
-    return {ctas, grid, smem};
-}
-
-//! (chunks per thread, CTAs per SM, grid, dynamic shared memory bytes, ring depth) of that launch: chunks 2 is the
-//! CBNQ_P2 kernel (hidden / 16 threads), 1 the hidden / 8-thread kernel. For the UT and the MB receipts.
-std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t> minimaxM31CtxBoundaryNormQForm(torch::Tensor const& inter,
-    bool add, bool writeNorm, bool writeF32, bool fp4, bool p2, bool twoCta, int64_t stages, int64_t p2Stages)
-{
-    char const* op = "minimax_m31_ctx_boundary_normq_form";
-    tk::CtxBoundaryNormQuantParams p = shapeParams(op, inter, add, writeNorm, writeF32, fp4);
-    setChoice(p, p2, twoCta, stages, p2Stages);
-    int chunks = 0;
-    int ctas = 0;
-    int grid = 0;
-    int smem = 0;
-    int ringStages = 0;
-    at::cuda::CUDAGuard const guard(inter.device());
-    cudaError_t const e = tk::ctxBoundaryNormQuantLaunchForm(p, &chunks, &ctas, &grid, &smem, &ringStages);
-    TORCH_CHECK(e == cudaSuccess, op, ": ", cudaGetErrorString(e));
-    return {chunks, ctas, grid, smem, ringStages};
-}
-
-//! (dual, CTAs per SM, grid, dynamic shared memory bytes) of the top-k fold's launch on rows shaped like shared (rows
-//! x hidden): dual 1 is the CBNQ_TOPK_DUAL kernel (two row groups per CTA), 0 the one-group fold. Nothing is launched
-//! or read. For the UT and the MB receipts.
-std::tuple<int64_t, int64_t, int64_t, int64_t> minimaxM31CtxBoundaryNormQTopkForm(
-    torch::Tensor const& shared, bool writeNorm, bool dual)
-{
-    char const* op = "minimax_m31_ctx_boundary_normq_topk_form";
-    TORCH_CHECK(shared.is_cuda() && shared.dim() == 2, op, ": a CUDA [rows, hidden]");
-    alignas(16) static uint64_t dummy[2];
-    auto* any = reinterpret_cast<__nv_bfloat16*>(dummy);
-    tk::CtxBoundaryTopkNormQuantParams p;
-    p.shared = any;
-    p.plane = any;
-    p.scores = reinterpret_cast<float const*>(dummy);
-    p.topk = 4;
-    p.residual = any;
-    p.weight = any;
-    p.normOut = writeNorm ? any : nullptr;
-    p.qOut = dummy;
-    p.sfOut = reinterpret_cast<uint8_t*>(dummy);
-    p.rows = static_cast<int>(shared.size(0));
-    p.hidden = static_cast<int>(shared.size(1));
-    p.dual = dual;
-    int dualForm = 0;
-    int ctas = 0;
-    int grid = 0;
-    int smem = 0;
-    at::cuda::CUDAGuard const guard(shared.device());
-    cudaError_t const e = tk::ctxBoundaryTopkNormQuantLaunchForm(p, &dualForm, &ctas, &grid, &smem);
-    TORCH_CHECK(e == cudaSuccess, op, ": ", cudaGetErrorString(e));
-    return {dualForm, ctas, grid, smem};
 }
 
 } // namespace torch_ext
@@ -447,28 +343,14 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "Tensor(h!)? stage_ids=None, Tensor(i!)? stage_weights=None, int stage_topk=0, bool enable_pdl=False, "
         "bool p2=True, bool two_cta=True, int stages=3, int p2_stages=3) -> ()");
     m.def(
-        "minimax_m31_ctx_boundary_normq_shape(Tensor inter, bool add, bool write_norm, bool write_f32, bool fp4, "
-        "bool p2=True, bool two_cta=True, int stages=3, int p2_stages=3) -> "
-        "(int, int, int)");
-    m.def(
         "minimax_m31_ctx_boundary_normq_topk(Tensor(a!) shared, Tensor plane, Tensor scores, Tensor residual, "
         "Tensor weight, float eps, bool write_norm, bool enable_pdl=False, bool dual=True) -> (Tensor, Tensor, "
         "Tensor)");
-    m.def(
-        "minimax_m31_ctx_boundary_normq_form(Tensor inter, bool add, bool write_norm, bool write_f32, bool fp4, "
-        "bool p2=True, bool two_cta=True, int stages=3, int p2_stages=3) -> "
-        "(int, int, int, int, int)");
-    m.def(
-        "minimax_m31_ctx_boundary_normq_topk_form(Tensor shared, bool write_norm, bool dual=True) -> (int, int, int, "
-        "int)");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("minimax_m31_ctx_boundary_normq", &TRTLLM_MV2_NS::torch_ext::minimaxM31CtxBoundaryNormQ);
     m.impl("minimax_m31_ctx_boundary_normq_out", &TRTLLM_MV2_NS::torch_ext::minimaxM31CtxBoundaryNormQOut);
-    m.impl("minimax_m31_ctx_boundary_normq_shape", &TRTLLM_MV2_NS::torch_ext::minimaxM31CtxBoundaryNormQShape);
     m.impl("minimax_m31_ctx_boundary_normq_topk", &TRTLLM_MV2_NS::torch_ext::minimaxM31CtxBoundaryNormQTopk);
-    m.impl("minimax_m31_ctx_boundary_normq_form", &TRTLLM_MV2_NS::torch_ext::minimaxM31CtxBoundaryNormQForm);
-    m.impl("minimax_m31_ctx_boundary_normq_topk_form", &TRTLLM_MV2_NS::torch_ext::minimaxM31CtxBoundaryNormQTopkForm);
 }

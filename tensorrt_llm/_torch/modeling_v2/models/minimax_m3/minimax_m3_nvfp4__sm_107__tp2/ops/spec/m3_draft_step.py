@@ -14,6 +14,7 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul as true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import (
     decode as decode_coded,  # noqa: F401 — used by the bound family implementation
 )
@@ -97,8 +98,8 @@ class M3DraftStep(OpWrapper):
     # Every pass of the fused draft loop (modeling's DRAFT_STEP): draft_len 3 at the TP2 GEN worker's 1..2 requests,
     # the drafter's full-vocabulary BF16 head (100032 rows per rank of 2, hidden 6144; 6252 tiles, 30 per CTA on 212
     # SMs). Pass 0 reads the verify rows' hidden (4 per request) through x_rows and rolls the KV back; the later passes
-    # read one row per request. BF16 fragments only: on sm_107 the 12-bit coded head is slower than the BF16 stream
-    # (modeling's DRAFT_HEAD_CODED is False).
+    # read one row per request. BF16 fragments only: on sm_107 the 12-bit coded head is slower than the BF16 stream,
+    # so the target streams the fragments.
     CELLS: tuple[Cell, ...] = (
         *(
             Cell(
@@ -235,7 +236,7 @@ class M3DraftStep(OpWrapper):
         bnd: Optional[torch.Tensor] = None,
         bnd_cnt: Optional[torch.Tensor] = None,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_sm107tp2_draft_step(
+        target_ops("minimax_m3_nvfp4__sm_107__tp2").minimax_m3_sm107tp2_draft_step(
             x,
             x_rows,
             rows,

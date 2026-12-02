@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The fused index score + top-16 select of a decode span of at most ``dispatch.FUSED_SCORE_SELECT_MAX_REQUESTS``
-requests (``ops/attention/m3_fused_score_select``), with its scratch and arrival counters.
+"""The fused index score + top-16 select's (``ops/attention/m3_fused_score_select``) geometry check, which the core
+runs at load (``MiniMaxM3Tp8ModelingV2._build_decode_handles``), and its scratch and arrival counters, made at the
+first decode step (``DecodeHandles.score_select_scratch``).
 
 One scratch [2, 8, ceil4(max_tiles)] and one zeroed counter pair per (device, engine block count) serve every sparse
 layer: the layers run one after another on one stream, and the kernel returns each counter to zero. They are
@@ -14,12 +15,9 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
 from ..ops.attention.m3_fused_score_select import (
     MAX_DECODE_QUERY_LEN,
     MAX_ROWS,
-    m3_fused_score_select,
     ring_fits,
     scratch_shape,
 )
@@ -70,41 +68,3 @@ def buffers(device: torch.device, max_tiles: int) -> Optional[Tuple[torch.Tensor
             torch.zeros(scratch_shape(max_tiles)[0], dtype=torch.int32, device=device),
         )
     return found
-
-
-def fused_score_select(
-    idx_q,
-    idx_k_pages,
-    block_table,
-    seq_lens,
-    n_valid,
-    *,
-    decode_query_len,
-    num_kv_heads,
-    init_blocks,
-    local_blocks,
-    max_tiles,
-    scratch,
-    counters,
-):
-    """The [total_q, num_kv_heads, 16] table (a view of a head-major [num_kv_heads, total_q, 16] backing)."""
-    total_q = int(idx_q.shape[0])
-    out = torch.empty((num_kv_heads, total_q, 16), dtype=torch.int32, device=idx_q.device).permute(
-        1, 0, 2
-    )
-    return m3_fused_score_select(
-        idx_q,
-        idx_k_pages,
-        block_table,
-        seq_lens,
-        n_valid,
-        out,
-        scratch,
-        counters,
-        int(decode_query_len),
-        int(num_kv_heads),
-        int(init_blocks),
-        int(local_blocks),
-        int(max_tiles),
-        get_env_enable_pdl(),
-    )

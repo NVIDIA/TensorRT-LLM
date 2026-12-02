@@ -36,11 +36,11 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
+from ...kernels import m3_report
 from ..ops.comm.m3_mc_allreduce_norm import m3_mc_allreduce_norm as _allreduce_norm_op
 from ..ops.comm.m3_mc_finalize_allreduce_norm import (
     m3_mc_finalize_allreduce_norm as _finalize_allreduce_norm_op,
 )
-from . import m3_report
 
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
 BUCKETS = (8, 16, 48)  # token capacity of each workspace (grid = bucket * cluster CTAs)
@@ -245,7 +245,7 @@ def m3_mc_allreduce_norm(
         own_op=own_op(),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...kernels.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]
@@ -313,7 +313,7 @@ def m3_mc_finalize_allreduce_norm(
         own_op=own_op(),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...kernels.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]

@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # PyTorch oracle ported from vLLM (Apache-2.0), _reference_decode_index_score:
 # https://github.com/vllm-project/vllm/blob/6f91edf96d3f3272945809c04702380053bff4de/tests/kernels/attention/test_minimax_m3.py#L188
+# Kept separate: it runs the index scorer copy in ops/m3_index_score (the sm_103 targets'); the M3.1 op runs the copy
+# in kernels/m3_index_score. Both are vendored from vLLM's index_decode_score and now differ (91% the same code).
 """The MSA index scorer of a sparse decode step: per (index head, query token, KV block) the causal max of Q . K over
 the block's 128 index-K positions, with the pre-wait schedule of ``ops/m3_index_score``."""
 
@@ -23,7 +25,7 @@ SPLIT_K = 512
 def compiled_scorer(key: tuple):
     """The compiled kernel of ``key`` (dtype, heads, query length, head dim, split_k, early), compiling it on a miss
     (the target compiles every key it can take before warmup: ``layers.prebuild_index_scorer``)."""
-    from ..m3_index_score import IndexScoreRunner
+    from ....ops.m3_index_score import IndexScoreRunner
 
     if key not in IndexScoreRunner.kernel_cache:
         IndexScoreRunner._compile(*key)

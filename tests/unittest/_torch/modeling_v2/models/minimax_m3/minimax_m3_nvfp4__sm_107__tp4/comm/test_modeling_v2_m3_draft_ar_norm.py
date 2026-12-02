@@ -1,16 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Collected entry point for the fast draft loop's layer boundaries against stock Eagle3's.
+"""Collected entry point for the fused draft loop's layer boundaries of this target (tp4, world 4) against an fp64
+reference of stock Eagle3's boundary and the family op's reference.
 
-The matrix is ``_m3_draft_ar_norm_op_matrix.py`` beside this file, its own 4-rank launcher; see ``_rank_job``. It
-requires the target's drafter boundary (``modeling.M3Eagle3Worker._m3_draft_ar_norm``: the multicast all-reduce +
-residual + RMSNorm in its drafter form at the rows ``DRAFT_MC_AR`` covers, else and when that declines
-``M3Eagle3Draft.ar_norm`` on the strategy's all-reduce) to equal stock Eagle3's boundary (plain all-reduce, then the
-``RMSNorm`` module with the residual) bit for bit under every strategy, and reports both against an fp64 reference as a
-warning, one line per strategy, path and case.
+The matrix is the family launcher ``ops/comm/_m3_draft_boundary_allreduce_norm_op_matrix.py``, run over this
+target's 4 devices by ``_rank_job``. It holds the target's drafter boundary (the family op
+``m3_draft_boundary_allreduce_norm`` on the target's plan: the multicast all-reduce + residual + RMSNorm in its
+drafter form at the rows ``DRAFT_MC_AR`` covers, else, and with a plan without the multicast form, the strategy's
+all-reduce and FlashInfer's fused add + RMSNorm) within derived bounds of an fp64 reference of stock Eagle3's
+boundary (plain all-reduce, then the ``RMSNorm`` module with the residual) under every strategy, holds the op to its
+``reference`` over its world-4 ``CELLS``, and reports both against the fp64 reference as a warning, one line per
+strategy, path and case.
 """
 
 import warnings
+from pathlib import Path
 
 import _rank_job
 import pytest
@@ -20,14 +24,15 @@ if not torch.cuda.is_available():
     pytest.skip("the fused all-reduce + RMSNorm requires CUDA devices", allow_module_level=True)
 
 _RESULT_TAG = "[ulp]"
+_FAMILY_COMM = Path(__file__).resolve().parents[2] / "ops" / "comm"
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the 4-rank drafter boundary (multicast or
+# built-in, per row count and strategy) vs an fp64 reference of stock Eagle3's
 # Spawns 4 rank processes over the visible devices; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 def test_m3_draft_ar_norm_is_stock_eagle3() -> None:
-    out = _rank_job.run("m3_draft_ar_norm")
+    out = _rank_job.run("m3_draft_boundary_allreduce_norm", _FAMILY_COMM)
     lines = [line for line in out.splitlines() if line.startswith(_RESULT_TAG)]
     assert lines, f"the launcher reported no measurements:\n{out}"
-    warnings.warn(
-        "draft boundary (= stock Eagle3) vs fp64, max BF16 ulps\n" + "\n".join(lines), stacklevel=1
-    )
+    warnings.warn("draft boundary vs fp64, max BF16 ulps\n" + "\n".join(lines), stacklevel=1)

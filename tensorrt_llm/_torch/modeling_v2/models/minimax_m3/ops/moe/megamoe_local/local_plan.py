@@ -14,183 +14,57 @@
 # limitations under the License.
 """Host planning of the MiniMax-M3.1 MegaMoE local backend (``TrtllmCutedslMegaMoeLocalNvfp4Impl``).
 
-The switches of the backend and its levers, the shared-expert placement around its launches (serial after the launch,
-or beside it on the aux stream with an optional pinned GEMM), and the deployments the backend cannot serve.
+The shared-expert placement around its launches (serial after the launch, or beside it on the aux stream with the pinned
+CuTe DSL GEMM), and the deployments the backend cannot serve.
 
 Pure Python with no torch dependency: everything here is integer bookkeeping that has to be identical on every rank.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Optional, Tuple
 
-DISABLE_ENV = "TRTLLM_M31_DISABLE_MEGAMOE_LOCAL"
-SHARED_SERIAL_DISABLE_ENV = "TRTLLM_M31_DISABLE_MEGAMOE_SHARED_SERIAL"
-SHARED_CORUN_PIN_DISABLE_ENV = "TRTLLM_M31_DISABLE_MEGAMOE_SHARED_CORUN_PIN"
-SHARED_SERIAL_MAX_ROWS_ENV = "TRTLLM_M31_MEGAMOE_SHARED_SERIAL_MAX_ROWS"
-#: Default largest token bucket (rows per rank) whose MegaMoE launches run the shared expert after the routed launch
-#: instead of beside it on the aux stream: every generation-phase bucket.
+#: Largest token bucket (rows per rank) whose MegaMoE launches run the shared expert after the routed launch instead of
+#: beside it on the aux stream: every generation-phase bucket.
 SHARED_SERIAL_MAX_ROWS = 1024
-SHARED_SERIAL_MIN_EP_SIZE_ENV = "TRTLLM_M31_MEGAMOE_SHARED_SERIAL_MIN_EP_SIZE"
-#: Default smallest expert-parallel size whose steps may run the shared expert serially: every size.
-SHARED_SERIAL_MIN_EP_SIZE = 1
-#: ``LO:HI`` rows per rank: the launch buckets above LO up to HI keep the shared expert beside the launch. Unset: none.
-SHARED_CORUN_BAND_ENV = "TRTLLM_M31_MEGAMOE_SHARED_CORUN_BAND"
-#: ``1``: no co-run band, whatever ``SHARED_CORUN_BAND_ENV`` or a default says.
-SHARED_CORUN_BAND_DISABLE_ENV = "TRTLLM_M31_DISABLE_MEGAMOE_SHARED_CORUN_BAND"
-SHARED_CORUN_PIN_ABOVE_ROWS_ENV = "TRTLLM_M31_MEGAMOE_SHARED_CORUN_PIN_ABOVE_ROWS"
-#: Default token bucket (rows per rank) above which a shared expert beside the MegaMoE launch on the aux stream runs
-#: its MXFP8 linears on the pinned GEMM, per pin kernel: the CuTe DSL GEMM pins every bucket that runs beside the
-#: launch, the native GEMM only the larger ones.
-SHARED_CORUN_PIN_ABOVE_ROWS = 64
-SHARED_CORUN_PIN_CUTE_DSL_ABOVE_ROWS = 32
-SHARED_CORUN_PIN_KERNEL_ENV = "TRTLLM_M31_MEGAMOE_SHARED_CORUN_PIN_KERNEL"
-#: The pinned GEMM: FlashInfer's CuTe DSL GEMM (the default) or the native CUTLASS GEMM.
-SHARED_CORUN_PIN_KERNELS = ("cute_dsl", "cutlass")
-#: The backend's levers; ``TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_<LEVER>=1`` turns one off.
-LEVERS = (
-    "ROUTEQ",
-    "TAIL",
-    "ROUTE_BESIDE_SHARED",
-    "ROUTEQ_SPLIT_TAIL",
-    "ROUTEQ_PORT",
-)
+#: Token bucket (rows per rank) above which a shared expert beside the MegaMoE launch on the aux stream runs its MXFP8
+#: linears on FlashInfer's CuTe DSL GEMM: every bucket that runs beside the launch.
+SHARED_CORUN_PIN_ABOVE_ROWS = 32
 
 NUM_DOMAINS = 2
 
 
-def megamoe_local_requested(environ: Mapping[str, str]) -> bool:
-    """On unless the master DISABLE switch is set."""
-    return environ.get(DISABLE_ENV) != "1"
-
-
-def lever_enabled(lever: str, environ: Mapping[str, str]) -> bool:
-    """A lever is on unless the backend is off or its own DISABLE switch is set."""
-    if lever not in LEVERS:
-        raise ValueError(f"unknown MegaMoE-local lever {lever!r}; known: {LEVERS}")
-    return megamoe_local_requested(environ) and environ.get(f"{DISABLE_ENV}_{lever}") != "1"
-
-
-def _non_negative_int(environ: Mapping[str, str], name: str, default: int) -> int:
-    value = environ.get(name)
-    if value is None:
-        return default
-    try:
-        number = int(value)
-    except ValueError:
-        raise ValueError(f"{name} must be a non-negative integer, got {value!r}") from None
-    if number < 0:
-        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
-    return number
-
-
-def shared_serial_max_rows(environ: Mapping[str, str]) -> int:
-    """The serial row threshold: ``TRTLLM_M31_MEGAMOE_SHARED_SERIAL_MAX_ROWS``, else ``SHARED_SERIAL_MAX_ROWS``."""
-    return _non_negative_int(environ, SHARED_SERIAL_MAX_ROWS_ENV, SHARED_SERIAL_MAX_ROWS)
-
-
-def shared_serial_min_ep_size(environ: Mapping[str, str]) -> int:
-    """The smallest expert-parallel size that runs serially: ``TRTLLM_M31_MEGAMOE_SHARED_SERIAL_MIN_EP_SIZE``,
-    else ``SHARED_SERIAL_MIN_EP_SIZE``."""
-    return _non_negative_int(environ, SHARED_SERIAL_MIN_EP_SIZE_ENV, SHARED_SERIAL_MIN_EP_SIZE)
-
-
-def shared_corun_band(environ: Mapping[str, str]) -> Optional[Tuple[int, int]]:
-    """The co-run band ``(LO, HI)`` from ``TRTLLM_M31_MEGAMOE_SHARED_CORUN_BAND=LO:HI``, else None; None with
-    ``TRTLLM_M31_DISABLE_MEGAMOE_SHARED_CORUN_BAND=1``."""
-    if environ.get(SHARED_CORUN_BAND_DISABLE_ENV) == "1":
-        return None
-    value = environ.get(SHARED_CORUN_BAND_ENV)
-    if value is None:
-        return None
-    low, separator, high = value.partition(":")
-    try:
-        band = (int(low), int(high))
-    except ValueError:
-        band = None
-    if not separator or band is None or not 0 <= band[0] < band[1]:
+def validate_corun_band(band: Tuple[int, int]) -> Tuple[int, int]:
+    """``band`` as ``(LO, HI)`` rows per rank; raises unless ``0 <= LO < HI``."""
+    low, high = int(band[0]), int(band[1])
+    if not 0 <= low < high:
         raise ValueError(
-            f"{SHARED_CORUN_BAND_ENV} must be LO:HI rows per rank with 0 <= LO < HI, got {value!r}"
+            f"a co-run band must be LO:HI rows per rank with 0 <= LO < HI, got {band!r}"
         )
-    return band
+    return low, high
 
 
-def shared_expert_serial(
-    launch_bucket: Optional[int], ep_size: int, environ: Mapping[str, str]
-) -> bool:
-    """Whether a MegaMoE launch of token bucket ``launch_bucket`` (rows per rank), at ``ep_size``-way expert
-    parallelism, runs the shared expert serially.
+def shared_expert_serial(launch_bucket: Optional[int], band: Optional[Tuple[int, int]]) -> bool:
+    """Whether a MegaMoE launch of token bucket ``launch_bucket`` (rows per rank) runs the shared expert serially.
 
     The test is on the launch's bucket, not its row count, so every batch that a captured bucket serves gets the
     same answer. A shared expert on the aux stream beside the persistent MegaMoE kernel can stall it, so every
-    generation-phase bucket runs it serially by default; ``TRTLLM_M31_MEGAMOE_SHARED_SERIAL_MAX_ROWS`` narrows that
-    scope, ``TRTLLM_M31_MEGAMOE_SHARED_CORUN_BAND=LO:HI`` keeps the aux stream for the buckets above LO up to HI, and
-    ``TRTLLM_M31_DISABLE_MEGAMOE_SHARED_SERIAL=1`` keeps it at every size. An unknown bucket runs serially.
+    generation-phase bucket (up to ``SHARED_SERIAL_MAX_ROWS``) runs it serially; the co-run ``band`` ``(LO, HI)``
+    keeps the aux stream for the buckets above LO up to HI. An unknown bucket runs serially.
     """
-    if environ.get(SHARED_SERIAL_DISABLE_ENV) == "1":
-        return False
-    if ep_size < shared_serial_min_ep_size(environ):
-        return False
-    band = shared_corun_band(environ)
     if band is not None and launch_bucket is not None and band[0] < launch_bucket <= band[1]:
         return False
-    return launch_bucket is None or launch_bucket <= shared_serial_max_rows(environ)
+    return launch_bucket is None or launch_bucket <= SHARED_SERIAL_MAX_ROWS
 
 
-def shared_corun_pin_kernel(environ: Mapping[str, str]) -> str:
-    """The pinned GEMM: ``TRTLLM_M31_MEGAMOE_SHARED_CORUN_PIN_KERNEL`` (``cute_dsl`` or ``cutlass``), else
-    ``cute_dsl``."""
-    kernel = (
-        environ.get(SHARED_CORUN_PIN_KERNEL_ENV, "").strip().lower() or SHARED_CORUN_PIN_KERNELS[0]
-    )
-    if kernel not in SHARED_CORUN_PIN_KERNELS:
-        raise ValueError(
-            f"{SHARED_CORUN_PIN_KERNEL_ENV}={environ[SHARED_CORUN_PIN_KERNEL_ENV]!r}: expected one of "
-            f"{', '.join(SHARED_CORUN_PIN_KERNELS)}"
-        )
-    return kernel
-
-
-def shared_corun_pin_above_rows(environ: Mapping[str, str]) -> int:
-    """The pin's row floor: ``TRTLLM_M31_MEGAMOE_SHARED_CORUN_PIN_ABOVE_ROWS``, else the pin kernel's default
-    (``SHARED_CORUN_PIN_CUTE_DSL_ABOVE_ROWS`` for ``cute_dsl``, ``SHARED_CORUN_PIN_ABOVE_ROWS`` for ``cutlass``)."""
-    default = (
-        SHARED_CORUN_PIN_CUTE_DSL_ABOVE_ROWS
-        if shared_corun_pin_kernel(environ) == "cute_dsl"
-        else SHARED_CORUN_PIN_ABOVE_ROWS
-    )
-    return _non_negative_int(environ, SHARED_CORUN_PIN_ABOVE_ROWS_ENV, default)
-
-
-def shared_corun_pin(launch_bucket: Optional[int], environ: Mapping[str, str]) -> bool:
+def shared_corun_pin(launch_bucket: Optional[int]) -> bool:
     """Whether a shared expert beside a MegaMoE launch of token bucket ``launch_bucket`` (rows per rank) on the aux
-    stream runs its MXFP8 linears on the pinned GEMM (``shared_corun_pin_kernel``).
+    stream runs its MXFP8 linears on the pinned CuTe DSL GEMM.
 
-    Only above ``shared_corun_pin_above_rows`` rows per rank; smaller buckets keep the automatic backend choice. An
-    unknown bucket (one launch at the full bucket) is pinned. Off with
-    ``TRTLLM_M31_DISABLE_MEGAMOE_SHARED_CORUN_PIN=1``.
+    Only above ``SHARED_CORUN_PIN_ABOVE_ROWS`` rows per rank; smaller buckets keep the automatic backend choice. An
+    unknown bucket (one launch at the full bucket) is pinned.
     """
-    if environ.get(SHARED_CORUN_PIN_DISABLE_ENV) == "1":
-        return False
-    return launch_bucket is None or launch_bucket > shared_corun_pin_above_rows(environ)
-
-
-def lever_environ(environ: Mapping[str, str]) -> Dict[str, str]:
-    """The entries of ``environ`` that the MegaMoE-local levers, the shared-serial scope and the shared-corun pin
-    read."""
-    return {
-        key: value
-        for key, value in environ.items()
-        if key.startswith("TRTLLM_M31_DISABLE_MEGAMOE")
-        or key
-        in (
-            SHARED_SERIAL_MAX_ROWS_ENV,
-            SHARED_SERIAL_MIN_EP_SIZE_ENV,
-            SHARED_CORUN_BAND_ENV,
-            SHARED_CORUN_PIN_ABOVE_ROWS_ENV,
-            SHARED_CORUN_PIN_KERNEL_ENV,
-        )
-    }
+    return launch_bucket is None or launch_bucket > SHARED_CORUN_PIN_ABOVE_ROWS
 
 
 def vd_static_rejection(

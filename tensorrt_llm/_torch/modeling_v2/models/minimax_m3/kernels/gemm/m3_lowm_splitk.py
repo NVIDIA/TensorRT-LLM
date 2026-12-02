@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate: this copy (the MiniMax-M3 targets' split-K GEMM) has the SwiGLU-into-B operand path (b_swiglu), the
+# dense SwiGLU entry points and the drafter push at a row offset; the M3.1 copies compile through cute_aot's cache and
+# have none of these. One file would put them behind compile-time keys, a kernel change to measure. The #21848
+# synchronization fixes (c67e03ec34) are here and in kernels/m3_lowm_splitk.py.
 """Blackwell low-M BF16/FP16 GEMM with an in-kernel cluster split-K reduction.
 
 This target's copy of FlashInfer's ``flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py`` (the Eagle3

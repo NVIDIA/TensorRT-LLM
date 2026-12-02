@@ -12,6 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Kept separate from kernels/gemm/m3_mx_gemv_kernel.py (the M3 targets' GEMV kernel): this copy adds a gate/up SwiGLU
+# epilogue (the gu_swiglu compile key) and calls this ModelCore's own phase producer (kernels/m3_layer/phase_producer)
+# where that one calls kernels/attention/producer_tp8; one file would put the epilogue behind a compile-time key and
+# settle one producer, a kernel change to measure on this target.
 """MXFP8 decode GEMV on tcgen05: ``y[M, N] = x[M, K] @ W[N, K]^T`` for M <= 8, block-scaled E4M3 x E4M3.
 
 The weight is the MMA's A operand (128 output features per CTA), the activation is B (8 token columns),

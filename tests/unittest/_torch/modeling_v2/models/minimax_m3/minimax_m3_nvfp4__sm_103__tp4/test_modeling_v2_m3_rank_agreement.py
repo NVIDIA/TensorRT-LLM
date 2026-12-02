@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Decode robustness without a GPU kernel: the multicast all-reduce epilogue options keep the cluster-barrier bit,
-an engine build that fails on one TP rank drops that engine on every rank (two ranks simulated with threads), and
+an engine build that fails on one TP rank fails the load on every rank (two ranks simulated with threads), and
 the Eagle3 fc fork's output is recorded on the stream that reads it."""
 
 import threading
@@ -14,7 +14,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4 import (  # noqa: E501
     modeling,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import (  # noqa: E501
     m3_mc_allreduce as mc,
 )
 
@@ -37,15 +37,6 @@ def test_ar_opts_keep_cluster_barrier_bit(monkeypatch, bucket, finalize):
     for m in range(1, min(bucket, 8) + 1):
         opts = mc._ar_opts(m, bucket, finalize=finalize)
         assert opts & mc._OPT_CLUSTER_BARRIER and 0 <= opts <= 15, (m, bucket, finalize, opts)
-
-
-def test_ar_opts_shipped_tables_unchanged():
-    for m in range(1, 9):
-        assert mc._ar_opts(m, 8) == mc.AR_OPTS_BY_M[m - 1]
-    for b, o in mc.AR_OPTS_BY_BUCKET.items():
-        assert mc._ar_opts(b, b) == o
-    for b, o in mc.AR_FIN_OPTS_BY_BUCKET.items():
-        assert mc._ar_opts(b, b, finalize=True) == o
 
 
 class _FakeComm:
@@ -107,26 +98,6 @@ def two_rank_comm(monkeypatch):
     return comm
 
 
-def test_tp_agree_single_rank_and_adp_take_no_collective(monkeypatch):
-    monkeypatch.setattr(mc, "_tp_comm", mock.Mock(side_effect=AssertionError("no collective")))
-    assert mc.tp_agree(_mapping(1), True) is True
-    assert mc.tp_agree(_mapping(1), False) is False
-    assert mc.tp_agree(_mapping(4, adp=True), False) is False
-
-
-def test_tp_agree_refuses_capture(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError):
-        mc.tp_agree(_mapping(2), True)
-
-
-@pytest.mark.parametrize("oks", [(True, True), (True, False), (False, True), (False, False)])
-def test_tp_agree_built_two_ranks(two_rank_comm, oks):
-    built = [object() if ok else None for ok in oks]
-    out = _run_ranks([lambda i=i: mc.tp_agree_built(_mapping(2), built[i], "t") for i in range(2)])
-    assert out == (built if all(oks) else [None, None])
-
-
 def _core(fail: bool) -> SimpleNamespace:
     """The engine-building half of the core (``MiniMaxM3Tp4ModelingV2``) on one of two simulated TP ranks, its
     engine builds stubbed (and failing on one rank)."""
@@ -140,27 +111,35 @@ def _core(fail: bool) -> SimpleNamespace:
 
     core._build_engine = build
     core._build_moe16_engine = lambda i, num_tokens: build(i, num_tokens)
-    for name in ("_prebuild_engines", "_try_build", "engine", "moe16_engine", "_lookup"):
+    for name in ("_prebuild_engines", "_agreed_build"):
         setattr(core, name, getattr(cls, name).__get__(core))
     return core
 
 
-@pytest.mark.parametrize("fail", [(False, False), (False, True)])
+def _prebuild(core) -> str:
+    try:
+        core._prebuild_engines(3)
+    except RuntimeError as err:
+        return str(err)
+    return "built"
+
+
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; a build that fails on one rank fails the
+# load on every rank at the same engine (the decode layer takes the engines without a fallback, so no rank may serve
+# with an engine another rank lacks)
+@pytest.mark.parametrize("fail", [(False, False), (False, True), (True, False), (True, True)])
 def test_engine_build_agreed_across_ranks(two_rank_comm, fail):
     cores = [_core(f) for f in fail]
-    _run_ranks([lambda c=c: c._prebuild_engines(3) for c in cores])
-    keys = sorted(cores[0].moe_engines[3]) + sorted(cores[0].moe16_engines[3])
-    assert keys and two_rank_comm.calls == 2 * len(keys)
+    out = _run_ranks([lambda c=c: _prebuild(c) for c in cores])
+    if any(fail):
+        assert all("is not built on every TP rank" in o for o in out), out
+        return
+    assert out == ["built", "built"]
+    assert sorted(cores[0].moe_engines[3]) == sorted(modeling.MOE_ENGINE.keys)
+    assert sorted(cores[0].moe16_engines[3]) == sorted(modeling.MOE16_ENGINE.keys)
     for engines in ("moe_engines", "moe16_engines"):
         a, b = getattr(cores[0], engines)[3], getattr(cores[1], engines)[3]
-        assert a.keys() == b.keys()
-        for key in a:
-            assert (a[key] is None) == (b[key] is None) == any(fail), (engines, key)
-    # Both ranks then take the same path in the forward: the engine, or (after a miss) the generic MoE.
-    modeling.set_require(False)
-    for n in sorted(modeling.MOE_ENGINE.keys):
-        got = [c.engine(3, n, shared=True) for c in cores]
-        assert (got[0] is None) == (got[1] is None)
+        assert a.keys() == b.keys() and all(v is not None for v in (*a.values(), *b.values()))
 
 
 @pytest.mark.parametrize("capturing", [False, True])
@@ -170,12 +149,10 @@ def test_fc_join_records_output_on_main(monkeypatch, capturing):
     hidden = mock.Mock(name="hidden", is_cuda=True)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: main)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    worker = SimpleNamespace(_m3_fc_hidden=hidden)
-    M3Eagle3Worker._m3_fc_join(worker, fork)
+    step = modeling.M3SpecStep(fork=fork, fc_hidden=hidden)
+    M3Eagle3Worker._m3_fc_join(None, step)
     main.wait_stream.assert_called_once_with(fork)
     if capturing:
         hidden.record_stream.assert_not_called()
     else:
         hidden.record_stream.assert_called_once_with(main)
-    worker._m3_fc_hidden = None
-    M3Eagle3Worker._m3_fc_join(worker, fork)

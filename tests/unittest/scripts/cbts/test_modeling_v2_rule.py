@@ -286,7 +286,7 @@ def _m3_companion_tests() -> tuple[set[str], set[str], set[str]]:
     comm = {
         f"{root}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/comm/test_modeling_v2_m3_{name}.py"
         for tp in (4, 8)
-        for name in ("mc_allreduce_norm_op_matrix", "mc_finalize_allreduce_norm")
+        for name in ("mc_allreduce_norm_op_matrix",)
     }
     moe = {
         f"{root}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/moe/test_modeling_v2_m3_{name}.py"

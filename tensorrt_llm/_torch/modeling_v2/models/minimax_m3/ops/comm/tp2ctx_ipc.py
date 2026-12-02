@@ -16,8 +16,7 @@ the producer writes its partial into ``input_slot(T)``; ``reduce_scatter_owned``
 caller writes its owned outputs into ``gather_view(kind, T)`` at ``own_rows(T)`` (the scale factors at
 ``own_sf_slice(T)``); ``push_owned(kinds, T)`` pushes them into the peer's views and barriers.
 Two barriers per boundary make single-buffered slots safe: a peer's read of buffer n finishes before
-either rank passes the next barrier, and every overwrite of buffer n + 1 comes after it. Eager prefill only. Kill
-switch: TRTLLM_M31_DISABLE_TP2CTX_SP=1.
+either rank passes the next barrier, and every overwrite of buffer n + 1 comes after it. Eager prefill only.
 """
 
 from __future__ import annotations
@@ -27,30 +26,11 @@ import os
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 _DEFAULT_FUSION_WORKSPACE_BYTES = 64 * 1024 * 1024
 _SF_VEC = 32  # MXFP8 scale-factor block
 _SF_TILE_ROWS = 128  # swizzled scale-factor tile: 128 rows x 4 scale columns
-
-
-def enabled() -> bool:
-    """Default ON; TRTLLM_M31_DISABLE_TP2CTX_SP=1 restores the all-reduce boundary."""
-    return not m31_disabled("TP2CTX_SP")
-
-
-# TP2CTX_ROUTER_ZC (prefill): the pre-MoE boundary writes its fp32 router rows straight into this
-# rank's rows of the router's full-step buffer (``router_owned_input``), and ``route_owned_full_shape`` no longer
-# zeroes the [T, K] buffer or copies the owned rows in per call. The rows outside this rank's own hold earlier router
-# inputs (or the zeros of the allocation): each output row of the router GEMM depends only on its own input row, and the
-# call's shape and algorithm are unchanged, so the owned logits stay bit for bit. Default ON;
-# TRTLLM_M31_DISABLE_TP2CTX_ROUTER_ZC=1 restores the per-call zero + copy. Read once at import.
-_ROUTER_ZC = not m31_disabled("TP2CTX_ROUTER_ZC")
-
-
-def router_zc_enabled() -> bool:
-    return _ROUTER_ZC
 
 
 def _nccl_fallback_bytes() -> int:
@@ -323,9 +303,7 @@ class Tp2ctxIpcWorkspace:
 
     def router_owned_input(self, num_tokens: int, k: int):
         """TP2CTX_ROUTER_ZC: this rank's rows of the router's full-step input buffer ([own count, K] fp32,
-        contiguous), for the boundary to write its fp32 router rows into; None when the item is off."""
-        if not _ROUTER_ZC:
-            return None
+        contiguous), for the boundary to write its fp32 router rows into."""
         first, count = self.own_rows(num_tokens)
         return self._router_full(num_tokens, k)[first : first + count]
 
@@ -337,13 +315,14 @@ class Tp2ctxIpcWorkspace:
         The router is a cuBLAS fp32 / TF32 GEMM whose algorithm depends on M (split-K at small M), so running it at
         M = T / 2 changes the K-reduction order. Instead the owned rows go to their own row offsets in a [T, K]
         buffer and the SAME call as today's (F.linear at M = T) runs: identical shape, identical algorithm, identical
-        per-row result. The cost is today's full-step router GEMM. With TP2CTX_ROUTER_ZC an ``x_owned`` that already
-        is ``router_owned_input(T, K)`` is used in place, and the other rows are not re-zeroed (see _ROUTER_ZC)."""
+        per-row result. The cost is today's full-step router GEMM. An ``x_owned`` that already is
+        ``router_owned_input(T, K)`` is used in place (TP2CTX_ROUTER_ZC), and the buffer is not zeroed per call: the
+        rows outside this rank's own hold earlier router inputs (or the zeros of the allocation), each output row of
+        the GEMM depends only on its own input row, and the call's shape and algorithm are unchanged, so the owned
+        logits stay bit for bit."""
         first, count = self.own_rows(num_tokens)
         full = self._router_full(num_tokens, x_owned.shape[1])
         owned = full[first : first + count]
-        if not _ROUTER_ZC:
-            full.zero_()
         if x_owned.data_ptr() != owned.data_ptr():
             owned.copy_(x_owned)
         return torch.nn.functional.linear(full, weight)[first : first + count]

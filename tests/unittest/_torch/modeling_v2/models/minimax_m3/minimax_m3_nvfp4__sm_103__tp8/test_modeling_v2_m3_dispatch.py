@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The tp8 decode target's dispatch table (``modeling.py``, imported here as ``dispatch``): its row ranges against the
-catalog cells that certify them and the kernels' own limits, the selection for every decode row count, and the miss /
-uncovered policy.
+catalog cells that certify them and the kernels' own limits, and the selections where another choice would compute a
+wrong result or fault (a kernel past its rows, heads or draft length, an activation or a drafter head it misreads, a
+context step on the decode target). Selections that only change the speed are not tested.
 
 CPU only: nothing here launches a kernel.
 """
 
-import ast
-import importlib.util
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,14 +16,11 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8 import (  # noqa: E501
     modeling as dispatch,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops import (
     m3_attn_lc8,
     m3_draft_step,
-    m3_fused_score_select,
-    m3_mc_allreduce,
-    m3_shard_accept,
     triton_sparse_decode,
-)
+)  # noqa: E501
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.attention import (  # noqa: E501
     m3_fused_score_select as fused_score_select_entry,
 )
@@ -33,14 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
     m3_sparse_decode_lc8 as lc8_entry,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.gemm import (  # noqa: E501
-    m3_draft_lowm as draft_lowm_entry,
-)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.gemm.m3_mx_gemv import (  # noqa: E501
-    DENSE_DOWN,
-    DENSE_GATE_UP,
-    O_PROJ,
-    QKV,
-    QKV_SPARSE,
+    m3_draft_linear as draft_linear_entry,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.mx_gemv import (  # noqa: E501
     op as mx_gemv,
@@ -48,15 +36,10 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.spec import (  # noqa: E501
     m3_draft_step as draft_step_entry,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import m3_mc_allreduce, m3_shard_accept
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 
-_TARGET = "tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8"
-
-PROJECTIONS = (QKV_SPARSE, QKV, O_PROJ, DENSE_GATE_UP, DENSE_DOWN)
 ROWS = range(1, dispatch.DECODE_MAX_TOKENS + 2)  # every decode row count and the first one past it
-
-# The Eagle3 drafter's BF16 linears at TP8 (per-rank qkv, o_proj, gate_up, down shards and the replicated fc).
-DRAFTER_LINEARS = ((1280, 12288), (6144, 1024), (4608, 6144), (6144, 2304), (6144, 18432))
 
 
 @pytest.fixture(autouse=True)
@@ -67,20 +50,6 @@ def _policy():
     yield
     dispatch.set_require(False)
     dispatch.reset_logged()
-
-
-class _Log:
-    def __init__(self):
-        self.info, self.warning = [], []
-
-
-@pytest.fixture
-def log(monkeypatch) -> _Log:
-    """The dispatch's log lines, by level."""
-    rec = _Log()
-    monkeypatch.setattr(dispatch.logger, "info", rec.info.append)
-    monkeypatch.setattr(dispatch.logger, "warning", rec.warning.append)
-    return rec
 
 
 # ------------------------------------------------------------------ the ranges against their certificates
@@ -95,99 +64,13 @@ def test_every_covered_shape_is_a_certified_cell(fast_path) -> None:
     )
 
 
-def test_the_fast_path_names_are_unique() -> None:
-    names = [r.path for r in dispatch.FAST_PATHS]
-    assert len(names) == len(set(names))
-
-
-def test_the_removed_tp4_paths_are_gone() -> None:
-    """The tp8 target carries none of the tp4 target's coded heads, low-M MXFP8 GEMM, 9..13-row MoE engine or
-    attention megakernels: no fast path, range constant or kernel module of theirs is left to select."""
-    names = {r.path for r in dispatch.FAST_PATHS}
-    assert not names & {
-        "m3_target_head",
-        "mxfp8_low_m_gemm",
-        "m3_moe16_engine",
-        "attn_mega",
-        "attn_c1",
-        "fused_decode_attn",
-    }
-    for constant in (
-        "TARGET_HEAD",
-        "TARGET_HEAD_MAX_ROWS",
-        "DRAFT_HEAD_CODED",
-        "LOW_M_GEMM",
-        "LOW_M_GEMM_PATH",
-        "LOW_M_GEMM_MAX_TOKENS",
-        "MOE16_ENGINE",
-        "MOE16_MIN_TOKENS",
-        "MOE16_MAX_TOKENS",
-        "ATTN_MEGA",
-        "ATTN_C1",
-        "ATTN_C1_QUERY_LEN",
-        "FUSED_DECODE_ATTN",
-        "FUSED_ATTN_MAX_QUERY_LEN",
-        "FUSED_ATTN_MAX_TOKENS",
-        "SHARED_GATE_UP",
-        "SHARED_DOWN",
-    ):
-        assert not hasattr(dispatch, constant), constant
-    for module in (
-        "ops.m3_target_head",
-        "ops.mxfp8_low_m_gemm",
-        "ops.m3_attn_mega",
-        "ops.m3_attn_mega_c1",
-        "ops.m3_fused_attn",
-        "ops.m3_attn_lc",
-        "ops.gemm.m3_target_head",
-        "ops.gemm.mxfp8_low_m_gemm",
-        "ops.moe.m3_moe16_engine",
-        "ops.attention.m3_attn_mega",
-        "ops.attention.m3_attn_c1",
-        "ops.attention.m3_fused_decode_attn",
-        "ops.attention.m3_sparse_decode_lc",
-    ):
-        assert importlib.util.find_spec(f"{_TARGET}.{module}") is None, module
-    for method in ("prebuild_target_head", "_m3_coded_head"):
-        assert not hasattr(dispatch.M3Eagle3Worker, method), method
-    for method in ("moe16_engine", "_build_moe16_engine"):
-        assert not hasattr(dispatch.MiniMaxM3Tp8ModelingV2, method), method
-
-
 # ------------------------------------------------------------------ the ranges against the kernels' own limits
 
 
-@pytest.mark.parametrize("nk", PROJECTIONS, ids=str)
-def test_gemv_rows_are_the_rows_the_kernel_serves(nk) -> None:
-    n, k = nk
-    served = {m for m in range(1, mx_gemv.MAX_TOKENS + 1) if mx_gemv.serves(n, k, m, False)}
-    assert dispatch.MX_GEMV_ROWS[nk] == served
-    served_bf16 = [m for m in range(1, mx_gemv.MAX_TOKENS + 1) if mx_gemv.serves(n, k, m, True)]
-    assert served_bf16 == list(range(1, dispatch.MX_GEMV_BF16_MAX_TOKENS[nk] + 1))
-
-
-def test_the_gemv_tables_are_the_tp8_projections() -> None:
-    assert set(dispatch.MX_GEMV_ROWS) == set(dispatch.MX_GEMV_BF16_MAX_TOKENS) == set(PROJECTIONS)
-    assert PROJECTIONS == ((1536, 6144), (1280, 6144), (6144, 1024), (3072, 6144), (6144, 1536))
-    for n, k in PROJECTIONS:
-        assert mx_gemv.get_config(n, k) is not None, (n, k)
-
-
-@pytest.mark.parametrize("nk,push", [((768, 6144), None), ((6144, 384), "moe")], ids=str)
-def test_the_shared_expert_projections_take_no_gemv(nk, push) -> None:
-    """At TP8 the shared expert (768 x 6144 gate_up, 6144 x 384 down) runs inside the MoE engine on decode rows and on
-    the generic GEMM otherwise: the GEMV has no config for it and the dispatch never routes a call there."""
-    assert mx_gemv.get_config(*nk) is None
-    call_n, call_k = nk
-    assert dispatch._gemv_variants(call_n, call_k, push, 8) == []
-
-
-def test_the_plans_are_the_all_reduce_buckets() -> None:
-    assert tuple(p.max_tokens for p in dispatch.DECODE_PLANS) == m3_mc_allreduce.BUCKETS
-    assert dispatch.DECODE_MAX_TOKENS == m3_mc_allreduce.MAX_TOKENS == mx_gemv.MAX_TOKENS
-
-
 def test_the_thresholds_are_the_kernels() -> None:
+    """The dispatch's row limits against the limits the kernels and their workspaces are sized for."""
+    assert m3_mc_allreduce.BUCKETS[0] == dispatch.MC_AR_MAX_TOKENS == dispatch.MOE_ENGINE_MAX_TOKENS
+    assert dispatch.DECODE_MAX_TOKENS == m3_mc_allreduce.MAX_TOKENS == mx_gemv.MAX_TOKENS
     assert dispatch.SPARSE_DECODE_MQ_MIN_TOKENS == triton_sparse_decode.MQ_MIN_TOKENS
     assert (
         dispatch.MOE_ENGINE_MAX_TOKENS < dispatch.ATTN_PUSH_MAX_TOKENS <= dispatch.DECODE_MAX_TOKENS
@@ -197,62 +80,20 @@ def test_the_thresholds_are_the_kernels() -> None:
     assert verify_rows == dispatch.DECODE_MAX_TOKENS == m3_shard_accept.SHARD_ROWS
     assert dispatch.FUSED_SCORE_SELECT_MAX_REQUESTS == fused_score_select_entry.MAX_REQUESTS == 2
     assert dispatch.INDEX_SCORE_EARLY_MAX_REQUESTS == 0
-    assert dispatch.FC_EARLY_MAX_ROWS == 0
     assert dispatch.LC8_PREWAIT_MAX_ROWS == 8
-
-
-def test_no_fast_path_quantizes_a_bf16_head_or_the_drafter() -> None:
-    """The target carries the exact-numerics configuration only: the lm_head and the Eagle3 drafter run at the
-    checkpoint's precision, so no fast path (nor a range constant) of an FP8 / NVFP4 / pruned head or of a quantized
-    drafter projection is left to select."""
-    names = {r.path for r in dispatch.FAST_PATHS}
-    assert not names & {
-        "fp8_lm_head",
-        "draft_head",
-        "m3_draft_gemv",
-        "m3_draft_in_gemv",
-        "m3_gemv_ar",
-    }
-    for constant in (
-        "FP8_LM_HEAD",
-        "FP8_LM_HEAD_MAX_TOKENS",
-        "DRAFT_HEAD",
-        "DRAFT_HEAD_MAX_TOKENS",
-    ):
-        assert not hasattr(dispatch, constant), constant
 
 
 # ------------------------------------------------------------------ selection, every decode row count
 
 
-def _expected_moe(rows: int):
-    if rows <= 8:
-        return "m3_moe_engine"
-    if rows <= 48:
-        return "mc_finalize_allreduce_norm"
-    return None
-
-
-def _expected_router(rows: int):
-    if rows == 1:
-        return "m3_router_gemv"
-    if rows <= 48:
-        return "m3_router_tc"
-    return None
-
-
 @pytest.mark.parametrize("rows", ROWS)
 def test_selection(rows) -> None:
-    assert dispatch.is_decode_step(rows) == (rows <= 48)
-    if rows <= 48:
-        assert dispatch.plan_for(rows).name == (
-            "tiny" if rows <= 8 else "small" if rows <= 16 else "verify"
-        )
-    else:
-        with pytest.raises(AssertionError, match="no decode plan"):
-            dispatch.plan_for(rows)
-    assert dispatch.moe_path(rows) == _expected_moe(rows)
-    assert dispatch.router_path(rows) == _expected_router(rows)
+    """The rows each fast path covers: the MoE engine up to 8 rows, the unfinalized MoE with the finalize in the
+    boundary all-reduce above, the fused router's GEMV at one row and its tensor-core router to 48."""
+    assert dispatch.MOE_ENGINE.covers(rows) == (rows <= 8)
+    assert dispatch.MC_FINALIZE.covers(rows) == (9 <= rows <= 48)
+    assert dispatch.ROUTER_GEMV_FP4.covers(rows) == (rows == 1)
+    assert dispatch.ROUTER_TC.covers(rows) == (2 <= rows <= 48)
     assert dispatch.EMBED_FIRSTNORM.covers(rows) == (rows <= 8)
     assert dispatch.ATTN_PUSH.covers(rows) == (rows <= 16)
     assert dispatch.MOE_PUSH.covers(rows) == (rows <= 8)
@@ -260,37 +101,11 @@ def test_selection(rows) -> None:
     assert dispatch.FUSED_SCORE_SELECT.covers(rows) == (rows <= 2)
 
 
-@pytest.mark.parametrize("rows", ROWS)
-def test_linear_selection(rows) -> None:
-    bf16_max = {
-        QKV_SPARSE: 16,
-        QKV: 16,
-        O_PROJ: 48,
-        DENSE_GATE_UP: 16,
-        DENSE_DOWN: 32,
-    }
-    for nk in PROJECTIONS:
-        assert dispatch.linear_path(*nk, rows, True) == (
-            "m3_mx_gemv" if rows <= 48 else "flashinfer_mxfp8_gemm"
-        )
-        assert dispatch.linear_path(*nk, rows, False) == (
-            "m3_mx_gemv_bf16" if rows <= bf16_max[nk] else "mxfp8_gemm"
-        )
-    # A projection outside the table (the shared expert's, which runs in the MoE engine) takes the generic GEMM.
-    for nk in ((768, 6144), (6144, 384), (4096, 4096)):
-        assert dispatch.linear_path(*nk, rows, True) == "flashinfer_mxfp8_gemm"
-        assert dispatch.linear_path(*nk, rows, False) == "mxfp8_gemm"
-
-
 def test_draft_step_selection() -> None:
     """The fused draft loop takes the configured draft length at 1..8 requests (one head row per request, the
-    kernel's limit); its draft input every pass's rows: the first pass's 4 per request, then one per request."""
-    assert (
-        dispatch.DRAFT_STEP_MAX_REQUESTS
-        == draft_step_entry.MAX_TOKENS
-        == m3_draft_step.MAX_TOKENS
-        == 8
-    )
+    kernel's limit); its draft input every pass's rows: the first pass's 4 per request, then one per request. The
+    fused verify takes the configured draft length up to the 48 rows its kernel holds."""
+    assert dispatch.DRAFT_STEP_MAX_REQUESTS == draft_step_entry.MAX_TOKENS == 8
     assert dispatch.DRAFT_STEP_DRAFT_LEN == dispatch.SHARD_ACCEPT_DRAFT_LEN
     assert draft_step_entry.WORLD == 8 and draft_step_entry.DRAFT_SHARD * 8 == 200064
     for draft_len in range(1, 6):
@@ -298,34 +113,13 @@ def test_draft_step_selection() -> None:
             covered = draft_len == 3 and nreq <= 8
             assert dispatch.DRAFT_STEP.covers((draft_len, nreq)) == covered
     assert dispatch.DRAFT_INPUT.keys == frozenset(range(1, 9)) | {12, 16, 20, 24, 28, 32}
-
-
-def test_verify_selection() -> None:
     for draft_len in range(1, 6):
         for nreq in range(1, 14):
             covered = draft_len == 3 and nreq * (draft_len + 1) <= 48
             assert dispatch.SHARD_ACCEPT.covers((draft_len, nreq)) == covered
 
 
-def test_the_index_scorer_runs_its_prefetching_schedule_only() -> None:
-    """Spans of at most two requests score in the fused score + select; the scorer covers only the prefetching
-    kernel (no one-request early-issue schedule is ever selected)."""
-    assert dispatch.INDEX_SCORE.keys == frozenset({"prefetch"})
-    assert not dispatch.INDEX_SCORE.covers("early")
-    for cell in dispatch.INDEX_SCORE.entry.CELLS:
-        assert not cell.spec["early"]
-        assert len(cell.spec["seq_lens"]) > dispatch.FUSED_SCORE_SELECT_MAX_REQUESTS
-
-
 # ------------------------------------------------------------------ the long-context sparse decode (lc8)
-
-
-def test_lc8_variants_are_the_prewait_threshold() -> None:
-    assert dispatch.SPARSE_DECODE_LC8.keys == frozenset({"prewait", "plain"})
-    for cell in lc8_entry.m3_sparse_decode_lc8.CELLS:
-        rows = len(cell.spec["seq_lens"]) * cell.spec["decode_query_len"]
-        if cell.spec["prewait"]:
-            assert rows <= dispatch.LC8_PREWAIT_MAX_ROWS, cell.why
 
 
 def _lc8_operands(total_q: int):
@@ -372,23 +166,6 @@ def test_lc8_takes_the_tp8_geometry_only() -> None:
     assert not m3_attn_lc8.lc8_applies(q16, pages, pages, topk, scales, scales, out16)
 
 
-# ------------------------------------------------------------------ require mode and fallback logging
-
-
-def test_a_miss_raises_under_require() -> None:
-    dispatch.set_require(True)
-    with pytest.raises(dispatch.FastPathUnavailable, match=r"'m3_moe_engine'.* 5 rows.*not built"):
-        dispatch.missed("m3_moe_engine", 5, "the engine is not built")
-
-
-def test_a_miss_logs_once_per_reason_otherwise(log) -> None:
-    for _ in range(3):
-        dispatch.missed("m3_moe_engine", 5, "the engine is not built")
-    dispatch.missed("m3_moe_engine", 6, "the engine failed to build")
-    assert len(log.warning) == 2
-    assert "m3_moe_engine at 5 rows: the engine is not built" in log.warning[0]
-
-
 # ------------------------------------------------------------------ the phase split
 
 
@@ -426,26 +203,49 @@ def _decode_metadata(num_tokens: int) -> SimpleNamespace:
     return md
 
 
-def test_the_decode_projection_states_the_phase_and_reads_no_count_back() -> None:
-    md = _decode_metadata(4)
-    step = dispatch.DecodeTarget(SimpleNamespace()).step_args(md)
-    assert step["num_contexts"] == 0 and step["num_ctx_tokens"] == 0
-    assert step["metadata"] is md and step["msa_short_ok"] is md._msa_short_ok
+def _decode_core(layers: int) -> SimpleNamespace:
+    """What ``DecodeTarget`` reads off the core at construction and in its forward, for stand-in layers."""
+    return SimpleNamespace(
+        num_layers=layers,
+        w={"embed": None, "l0_in_norm": None},
+        rms_eps=1e-6,
+        handles=None,
+        main_kv_is_fp8=False,
+        main_kv_is_nvfp4=True,
+        heads=8,
+        kv_heads=1,
+        index_heads=1,
+        fused_projection=True,
+        sparse_layers=frozenset(),
+        moe_layers=frozenset(range(1, layers)),
+    )
+
+
+@pytest.fixture
+def stand_ins(monkeypatch):
+    """The decode forward's kernels outside the layers replaced by tags (CPU only)."""
+    monkeypatch.setattr(dispatch, "m3_embedding", lambda ids, table: ("embedded", int(ids.numel())))
+    monkeypatch.setattr(dispatch, "flashinfer_rmsnorm", lambda x, w, eps: ("normed", x))
+    monkeypatch.setattr(dispatch, "flashinfer_mxfp8_decode_graph_capture_active", lambda: True)
+    monkeypatch.setattr(
+        dispatch,
+        "m3_embedding_firstnorm",
+        lambda ids, *a: (("fused", int(ids.numel())), "residual"),
+    )
 
 
 @pytest.mark.parametrize(
     "rows,embeds", [(49, False), (64, False), (4, True)], ids=["49_rows", "64_rows", "embeds"]
 )
 def test_a_wide_generation_step_runs_every_layer_generically_in_decode(
-    monkeypatch, rows, embeds
+    monkeypatch, stand_ins, rows, embeds
 ) -> None:
     """Past the decode kernels' rows (or with embeddings) the decode target runs its own generic layer for every
     layer, with its own projection, and never the decode-kernel layer."""
     layers, seen = 3, []
-    core = SimpleNamespace(num_layers=layers, w={"embed": None})
-    monkeypatch.setattr(dispatch, "m3_embedding", lambda ids, table: ("embedded", int(ids.numel())))
+    core = _decode_core(layers)
 
-    def generic(self, i, position_ids, hidden, residual, step, spec_metadata, capture):
+    def generic(self, i, position_ids, hidden, residual, step):
         seen.append((i, step["num_contexts"], step["metadata"]))
         return ("hidden", i), ("residual", i)
 
@@ -463,80 +263,36 @@ def test_a_wide_generation_step_runs_every_layer_generically_in_decode(
     assert seen == [(i, 0, md) for i in range(layers)]
 
 
-def test_uncovered_never_raises_and_logs_once(log) -> None:
-    dispatch.set_require(True)
-    for _ in range(3):
-        dispatch.uncovered("m3_fused_score_select", "more than 2 requests: scorer + selector")
-    assert len(log.info) == 1 and not log.warning
-
-
-class _Core:
-    """The parts of the core ``DecodeTarget``'s embedding and push targets read: no embedding owners built."""
-
-    def __init__(self):
-        self.embed_owners = {}
-        self.w = {"embed": torch.arange(64 * 4, dtype=torch.float32).view(64, 4)}
-        self.mapping = None
-        self.hidden = 6144
-
-
-@pytest.mark.parametrize("rows", (1, 8))
-def test_embedding_without_its_owner_raises_under_require(rows) -> None:
-    dispatch.set_require(True)
-    with pytest.raises(
-        dispatch.FastPathUnavailable, match=rf"'embed_firstnorm'.* {rows} rows.*owner"
-    ):
-        dispatch.DecodeTarget(_Core())._embed(torch.arange(rows, dtype=torch.int32), rows)
-
-
-def test_embedding_without_its_owner_falls_back_and_logs_once(log) -> None:
-    target = dispatch.DecodeTarget(_Core())
-    for _ in range(2):
-        hidden, residual = target._embed(torch.arange(3, dtype=torch.int32), 3)
-    assert residual is None and hidden.shape == (3, 4)
-    assert len(log.warning) == 1 and "embed_firstnorm at 3 rows" in log.warning[0]
-
-
-def test_embedding_past_its_rows_is_uncovered_in_every_mode(log) -> None:
-    dispatch.set_require(True)
-    hidden, residual = dispatch.DecodeTarget(_Core())._embed(torch.arange(9, dtype=torch.int32), 9)
-    assert residual is None and hidden.shape == (9, 4)
-    assert len(log.info) == 1 and "embed_firstnorm" in log.info[0] and not log.warning
-
-
-def test_a_push_without_its_workspace_raises_under_require(monkeypatch) -> None:
-    monkeypatch.setattr(m3_mc_allreduce, "get_workspace", lambda mapping, hidden: None)
-    dispatch.set_require(True)
-    with pytest.raises(dispatch.FastPathUnavailable, match=r"'attn_push'.* 4 rows"):
-        dispatch.DecodeTarget(_Core())._attn_push_target(4)
-
-
-def test_a_push_without_its_workspace_falls_back_and_logs_once(monkeypatch, log) -> None:
-    monkeypatch.setattr(m3_mc_allreduce, "get_workspace", lambda mapping, hidden: None)
-    target = dispatch.DecodeTarget(_Core())
-    assert target._attn_push_target(4) is None
-    assert target._moe_push_targets(4) is None
-    assert target._attn_push_target(4) is None
-    assert len(log.warning) == 2
-    assert "attn_push at 4 rows" in log.warning[0] and "moe_push at 4 rows" in log.warning[1]
-
-
-def test_the_target_has_no_dispatch_module_left() -> None:
-    """The dispatch tables live in ``modeling.py``: no module of the target still reaches a ``dispatch`` module."""
-    target_dir = Path(dispatch.__file__).parent
-    assert not (target_dir / "dispatch.py").exists()
-    stale = []
-    for path in sorted(target_dir.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.ImportFrom) and any(a.name == "dispatch" for a in node.names):
-                stale.append(f"{path.relative_to(target_dir)}:{node.lineno}")
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "dispatch"
-            ):
-                stale.append(f"{path.relative_to(target_dir)}:{node.lineno}: dispatch.{node.attr}")
-    assert not stale, stale
+@pytest.mark.parametrize("rows", [1, 8, 9, 48])
+def test_the_fused_embedding_takes_its_rows_and_the_first_layer_is_generic_past_them(
+    monkeypatch, stand_ins, rows
+) -> None:
+    """Up to 8 rows the fused embedding + first norm feeds the decode-kernel layer from layer 0; past them (up to the
+    decode kernels' 48) the step embeds, the first layer runs generically and the rest on the decode kernels."""
+    layers, seen = 4, []
+    monkeypatch.setattr(
+        dispatch.DecodeTarget,
+        "_generic_layer",
+        lambda self, i, *a: seen.append(("generic", i)) or (i, i),
+    )
+    monkeypatch.setattr(
+        dispatch.DecodeTarget,
+        "_layer",
+        lambda self, i, graph, *a: seen.append(("layer", i)) or (i, i),
+    )
+    core = _decode_core(layers)
+    core.handles = SimpleNamespace(
+        embed={
+            (rows, torch.int32): SimpleNamespace(
+                table=None, weight=None, eps=0, raw=None, output=None, use_pdl=True
+            )
+        }
+    )
+    dispatch.DecodeTarget(core).forward(
+        _decode_metadata(rows), torch.arange(rows, dtype=torch.int32), None, None, None, None
+    )
+    first = "layer" if rows <= dispatch.EMBED_FIRSTNORM_MAX_TOKENS else "generic"
+    assert seen == [(first, 0), ("layer", 1), ("layer", 2), ("layer", 3)]
 
 
 # ------------------------------------------------------------------ the fused index score + top-16 select
@@ -550,331 +306,199 @@ class _FssConfig:
     local_blocks = 1
 
 
-def _fss_core():
-    """What ``DecodeTarget._fused_score_select`` reads of the core: layer 5's MSA backend configuration."""
-    return SimpleNamespace(attn={5: SimpleNamespace(m3_config=_FssConfig())})
+def _span_target(monkeypatch, max_requests: int):
+    """A decode target whose sparse decode reads stand-in metadata and records which selection ran (CPU only)."""
+    backend = SimpleNamespace(
+        m3_config=_FssConfig(), indexer=SimpleNamespace(config=SimpleNamespace(num_kv_heads=1))
+    )
+    core = _decode_core(1)
+    core.attn = {5: backend}
+    core.main_kv_is_nvfp4 = False
+    core.head_dim = 128
+    core.sm_scale = lambda i: 1.0
+    core.handles = SimpleNamespace(fused_select_max_requests=max_requests)
+    ran = []
+    monkeypatch.setattr(dispatch, "msa_paged_kv", lambda manager, i: (None, None))
+    monkeypatch.setattr(dispatch, "m3_sparse_decode", lambda *a, **k: None)
+    monkeypatch.setattr(
+        dispatch.DecodeTarget,
+        "_fused_score_select",
+        lambda self, *a: ran.append("fused") or torch.zeros(1, 1, 16, dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        dispatch.DecodeTarget,
+        "_select_blocks",
+        lambda self, *a: ran.append("scorer+selector") or torch.zeros(1, 1, 16, dtype=torch.int32),
+    )
+    return dispatch.DecodeTarget(core), ran
 
 
-def _fss_step(rows: int, qlen: int, max_tiles: int = 8192, n_valid: bool = True):
-    """A decode span's ``step_args`` entries as the fused score + select reads them (CPU stand-ins, never
-    launched)."""
+def _span_step(rows: int, qlen: int = 4) -> dict:
     return dict(
-        msa_idx_k_cache=lambda layer_idx: torch.zeros(4, 1, 128, 128, dtype=torch.float8_e4m3fn),
-        msa_worst_case_max_k_tiles=max_tiles,
-        msa_n_valid_blocks=torch.ones(rows * qlen, dtype=torch.int32) if n_valid else None,
+        num_tokens=rows * qlen,
+        num_seqs=rows,
+        msa_decode_span=SimpleNamespace(query_len=qlen, row_first=0),
         msa_block_table=torch.zeros(rows, 4, dtype=torch.int32),
-        msa_seq_lens_cuda=torch.full((rows,), 300, dtype=torch.int32),
+        msa_seq_lens_cuda=torch.full((rows,), 3000, dtype=torch.int32),
+        msa_short_ok=False,
+        msa_short_table=None,
+        kv_cache_manager=None,
     )
 
 
-def _fss(rows: int, qlen: int = 4, dtype=torch.float8_e4m3fn, **md):
-    idx_q = torch.zeros(rows * qlen, 128, dtype=dtype)
-    return dispatch.DecodeTarget(_fss_core())._fused_score_select(
-        5, idx_q, _fss_step(rows, qlen, **md), rows, qlen, rows * qlen
-    )
-
-
-def test_fused_score_select_covers_one_and_two_requests() -> None:
-    assert dispatch.FUSED_SCORE_SELECT.keys == frozenset({1, 2})
-    assert {c.spec["batch"] for c in dispatch.FUSED_SCORE_SELECT.entry.CELLS} == {1, 2}
-
-
-@pytest.mark.parametrize(
-    "kwargs,reason",
-    [
-        (dict(dtype=torch.bfloat16), "not FP8"),
-        (dict(qlen=5), "not the kernel's geometry"),
-        (dict(max_tiles=16384), "do not fit the stage ring"),
-        (dict(n_valid=False), "not one decode span"),
-    ],
-    ids=["bf16_index", "qlen5", "ring", "no_valid_counts"],
-)
-@pytest.mark.parametrize("rows", [1, 2])
-def test_a_covered_span_failing_a_precondition_raises_under_require(rows, kwargs, reason) -> None:
-    dispatch.set_require(True)
-    with pytest.raises(
-        dispatch.FastPathUnavailable, match=rf"'m3_fused_score_select'.* {rows} rows.*{reason}"
-    ):
-        _fss(rows, **kwargs)
-
-
-def test_a_covered_span_failing_a_precondition_falls_back_and_logs_once(log) -> None:
-    for _ in range(2):
-        assert _fss(2, dtype=torch.bfloat16) is None
-    assert len(log.warning) == 1 and "m3_fused_score_select at 2 rows" in log.warning[0]
-
-
-def test_a_capture_without_the_select_scratch_raises_under_require(monkeypatch) -> None:
-    monkeypatch.setattr(m3_fused_score_select, "buffers", lambda device, max_tiles: None)
-    dispatch.set_require(True)
-    with pytest.raises(
-        dispatch.FastPathUnavailable, match=r"'m3_fused_score_select'.* 1 rows.*scratch.*captured"
-    ):
-        _fss(1)
-
-
-@pytest.mark.parametrize("rows", [3, 8])
-def test_a_span_past_two_requests_is_uncovered_in_every_mode(rows, log) -> None:
-    dispatch.set_require(True)
-    assert _fss(rows) is None
-    assert len(log.info) == 1 and "m3_fused_score_select" in log.info[0] and not log.warning
+@pytest.mark.parametrize("rows", [1, 2, 3, 8])
+def test_a_span_past_two_requests_never_takes_the_fused_score_select(monkeypatch, rows) -> None:
+    """The fused kernel's arrival counters and scratch cover two requests: a wider span scores and selects in two
+    kernels. The load-time limit is the kernel's (or 0 when its geometry does not fit the decode query lengths)."""
+    assert dispatch.FUSED_SCORE_SELECT_MAX_REQUESTS == fused_score_select_entry.MAX_REQUESTS == 2
+    for max_requests in (dispatch.FUSED_SCORE_SELECT_MAX_REQUESTS, 0):
+        target, ran = _span_target(monkeypatch, max_requests)
+        q = torch.zeros(rows * 4, 8 * 128, dtype=torch.bfloat16)
+        target._sparse_decode(5, q, torch.zeros(rows * 4, 128), _span_step(rows))
+        assert ran == ["fused" if rows <= max_requests else "scorer+selector"]
 
 
 # ------------------------------------------------------------------ the drafter's low-M linears
 
 
-def test_draft_lowm_keys_are_the_tactic_rows() -> None:
-    tactics = draft_lowm_entry.TACTICS
-    assert set(tactics) == set(DRAFTER_LINEARS) == set(dispatch.DRAFT_LOWM_ROWS)
-    expected = frozenset(
-        (nk, m) for nk, table in tactics.items() for m in range(1, table[-1][0] + 1)
-    )
-    assert dispatch.DRAFT_LOWM.keys == expected
-    for nk, table in tactics.items():
-        rows = [entry[0] for entry in table]
-        assert rows == sorted(rows) and len(set(rows)) == len(rows), nk
-        for m in range(1, table[-1][0] + 1):
-            assert draft_lowm_entry.tactic_for(*nk, m) is not None, (nk, m)
-        assert draft_lowm_entry.tactic_for(*nk, table[-1][0] + 1) is None, nk
-
-
 def _lowm_operands(nk, m: int):
-    """An [N, K] BF16 weight (a broadcast view: the dispatch reads its shape and dtype only) and an [m, K] input."""
+    """An [N, K] BF16 weight (a broadcast view: the op reads its shape only here) and an [m, K] input."""
     n, k = nk
     weight = torch.zeros(1, 1, dtype=torch.bfloat16).expand(n, k)
     return weight, torch.zeros(m, k, dtype=torch.bfloat16)
 
 
-_IN_TREE = "the in-tree BF16 GEMM"
+_IN_TREE = "the BF16 GEMM"
+_KERNEL = "the low-M kernel"
 
 
 @pytest.fixture(autouse=True)
 def _in_tree_gemm(monkeypatch):
-    """The in-tree BF16 GEMM a drafter linear falls back to, stubbed (nothing here launches a kernel)."""
+    """The BF16 GEMM the target's generic paths call, stubbed (nothing here launches a kernel)."""
     monkeypatch.setattr(dispatch, "m3_bf16_linear", lambda x, weight: _IN_TREE)
 
 
-def _draft_linear(weight, x):
-    return dispatch._draft_linear(x, weight)
-
-
-@pytest.mark.parametrize("nk", DRAFTER_LINEARS, ids=str)
-def test_draft_linear_without_its_prebuilt_kernel_raises_under_require(monkeypatch, nk) -> None:
-    monkeypatch.setattr(dispatch, "_DRAFT_LOWM_BUILT", set())
-    weight, x = _lowm_operands(nk, 1)
-    dispatch.set_require(True)
-    with pytest.raises(
-        dispatch.FastPathUnavailable, match=r"'m3_draft_lowm'.* 1 rows.*not compiled before warmup"
-    ):
-        _draft_linear(weight, x)
-
-
-def test_draft_linear_without_its_prebuilt_kernel_falls_back_and_logs_once(
-    monkeypatch, log
-) -> None:
-    monkeypatch.setattr(dispatch, "_DRAFT_LOWM_BUILT", set())
-    weight, x = _lowm_operands((6144, 1024), 2)
-    for _ in range(2):
-        assert _draft_linear(weight, x) is _IN_TREE
-    assert len(log.warning) == 1 and "m3_draft_lowm at 2 rows" in log.warning[0]
-
-
-def test_draft_linear_on_a_non_bf16_activation_is_a_miss() -> None:
-    weight, x = _lowm_operands((6144, 1024), 1)
-    dispatch.set_require(True)
-    with pytest.raises(dispatch.FastPathUnavailable, match=r"'m3_draft_lowm'.*not BF16"):
-        _draft_linear(weight, x.float())
-
-
-def test_draft_linear_on_a_strided_activation_keeps_the_in_tree_gemm(log) -> None:
-    """The first pass's fc may read a column window of the captured hidden states: uncovered, never raised."""
-    weight, x = _lowm_operands((6144, 1024), 2)
-    wide = x.new_zeros(2, 2048)
-    wide[:, :1024] = x
-    assert not wide[:, :1024].is_contiguous()
-    dispatch.set_require(True)
-    assert _draft_linear(weight, wide[:, :1024]) is _IN_TREE
-    assert len(log.info) == 1 and not log.warning
-
-
-def test_draft_linear_past_its_rows_is_uncovered_in_every_mode(monkeypatch, log) -> None:
-    monkeypatch.setattr(dispatch, "_DRAFT_LOWM_BUILT", set())
-    dispatch.set_require(True)
-    weight, x = _lowm_operands((6144, 1024), 3)  # the o_proj table ends at 2 rows
-    assert _draft_linear(weight, x) is _IN_TREE
-    weight, x = _lowm_operands((1280, 12288), 9)
-    assert _draft_linear(weight, x) is _IN_TREE
-    weight, x = _lowm_operands((4096, 1024), 1)  # not a drafter shape
-    assert _draft_linear(weight, x) is _IN_TREE
-    assert len(log.info) == 3 and not log.warning
-
-
-def test_draft_linear_on_a_batched_activation_is_uncovered(monkeypatch, log) -> None:
-    monkeypatch.setattr(dispatch, "_DRAFT_LOWM_BUILT", set())
-    dispatch.set_require(True)
-    weight, x = _lowm_operands((6144, 1024), 1)
-    assert _draft_linear(weight, x[None]) is _IN_TREE
-    assert len(log.info) == 1 and not log.warning
-
-
-def test_prebuild_drafter_linears(monkeypatch) -> None:
-    """Covered drafter linear calls compile before warmup; without a drafter nothing is built."""
-    built = []
-    monkeypatch.setattr(dispatch, "_prebuild_draft_lowm", lambda dm: built.append(dm) or 17)
-    worker = dispatch.M3Eagle3Worker.__new__(dispatch.M3Eagle3Worker)
-    assert worker.prebuild_drafter_linears(None) == 0 and not built
-    attn = SimpleNamespace()
-    drafter = SimpleNamespace(attn=attn)
-    assert worker.prebuild_drafter_linears(drafter) == 17
-    assert built == [drafter]
-
-
-# ------------------------------------------------------------------ the fused draft loop's preconditions
-
-_HEAD_ROWS = 64
-_HIDDEN = 32
-
-
-def _drafter(head_weight=None):
-    """A drafter with only what M3Eagle3Worker._m3_drafter_supported reads: its vocab-sharded BF16 head at TP8 (the
-    drafter's one-layer shape is validated when ``M3Eagle3Draft`` is built)."""
-    weight = (
-        head_weight
-        if head_weight is not None
-        else torch.zeros((_HEAD_ROWS, _HIDDEN), dtype=torch.bfloat16)
+@pytest.mark.parametrize("case", ["contiguous", "past_the_table", "strided", "batched"])
+def test_draft_linear_runs_the_kernel_only_on_an_activation_it_reads(monkeypatch, case) -> None:
+    """The low-M kernel reads a dense 2-D activation as packed: ``m3_draft_linear`` gives it the rows its table serves
+    of a dense one; more rows, a strided view (read as packed it would compute wrong silently) or a batched one take
+    the BF16 GEMM. The kernels are stubbed: nothing here launches one."""
+    monkeypatch.setattr(draft_linear_entry, "m3_draft_lowm", lambda *args: _KERNEL)
+    monkeypatch.setattr(draft_linear_entry, "m3_bf16_linear", lambda x, weight: _IN_TREE)
+    n, k = 6144, 1024
+    m = 3 if case == "past_the_table" else 2
+    weight, x = _lowm_operands((n, k), m)
+    if case == "strided":
+        x = x.new_zeros(m, 2 * k)[:, :k]
+    elif case == "batched":
+        x = x[None]
+    assert draft_linear_entry.m3_draft_linear(x, weight, True) is (
+        _KERNEL if case == "contiguous" else _IN_TREE
     )
-    lm_head = SimpleNamespace(
-        weight=weight, bias=None, tp_mode=TensorParallelMode.COLUMN, padding_size=0, tp_size=8
+
+
+def test_the_drafter_linears_take_the_low_m_kernel_on_the_rows_the_load_compiles() -> None:
+    """The rows ``m3_draft_linear`` serves with the low-M kernel are ``DRAFT_LOWM``'s, the calls the load compiles
+    (``_prebuild_draft_lowm``)."""
+    for (n, k), rows in dispatch.DRAFT_LOWM_ROWS.items():
+        for m in range(1, max(rows) + 2):
+            assert (
+                draft_linear_entry.tactic_for(n, k, m) is not None
+            ) == dispatch.DRAFT_LOWM.covers(((n, k), m))
+
+
+# ------------------------------------------------------------------ the speculative step plan (load-time handles)
+
+
+def _handles(**overrides) -> "dispatch.SpecHandles":
+    """The load-time handles of a deployment every fused path serves (stand-ins: the plan reads the flags only)."""
+    fields = dict(
+        lm_head=None,
+        draft=SimpleNamespace(rms_eps=1e-6),
+        fused=True,
+        verify=True,
+        sampled=False,
+        loop=True,
+        fc_norm_w=torch.zeros(3, 8),
+        aux=None,
+        accept_ws=None,
+        sampled_ws=None,
+        draft_head=None,
+        draft_ws=None,
+        num_sms=148,
     )
-    return SimpleNamespace(lm_head=lm_head)
+    fields.update(overrides)
+    return dispatch.SpecHandles(**fields)
 
 
-def _worker():
-    """An M3Eagle3Worker past the step's verify: the fused verify left the first-pass gather rows and the fused
-    first draft inputs; nothing else of the in-tree worker is read."""
+def _plan_worker(**overrides):
     worker = dispatch.M3Eagle3Worker.__new__(dispatch.M3Eagle3Worker)
-    worker.mapping = SimpleNamespace(tp_size=8, tp_rank=1, enable_attention_dp=False)
-    worker._d2t = None
-    worker._m3_draft_head = None
-    worker._m3_first_gather_ids = torch.zeros(1, dtype=torch.int64)
-    worker._m3_fused_first_inputs = True
+    worker._m3 = _handles(**overrides)
     return worker
 
 
-_ATTN_MD = SimpleNamespace(kv_lens_cuda=None)
-_SPEC_MD = SimpleNamespace(runtime_draft_len=3)
+def _attn(nreq: int, contexts: int = 0):
+    return SimpleNamespace(num_seqs=nreq, num_contexts=contexts)
 
 
-@pytest.fixture
-def no_gpu_draft_head(monkeypatch):
-    """The fused head's CUDA-only lookups replaced: a 148-SM device, and a built exchange workspace."""
-    monkeypatch.setattr(m3_draft_step, "_num_sms", lambda: 148)
-    monkeypatch.setattr(m3_draft_step, "_WS", object())
+def _spec(draft_len: int = 3, greedy: bool = True, advanced: bool = False):
+    return SimpleNamespace(
+        runtime_draft_len=draft_len,
+        is_all_greedy_sample=greedy,
+        wants_advanced_draft_sampling=advanced,
+    )
 
 
-def test_draft_loop_without_the_prebuilt_head_raises_under_require(no_gpu_draft_head) -> None:
-    dispatch.set_require(True)
-    with pytest.raises(dispatch.FastPathUnavailable, match=r"'m3_draft_step'.* 4 rows.*prebuild"):
-        _worker()._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 4, _drafter())
+def _off(step) -> bool:
+    return not (step.verify or step.first or step.loop) and step.capture_norm is None
 
 
-def test_draft_loop_without_the_prebuilt_head_falls_back_and_logs_once(
-    no_gpu_draft_head, log
-) -> None:
-    worker = _worker()
-    for _ in range(2):
-        assert not worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 4, _drafter())
-    assert len(log.warning) == 1 and "m3_draft_step at 4 rows" in log.warning[0]
+@pytest.mark.parametrize("nreq", range(1, 13))
+def test_a_greedy_decode_step_takes_the_fused_paths_its_kernels_cover(nreq) -> None:
+    """Greedy decode at the built draft length 3: the fused verify up to 12 requests (48 verify rows), the fused
+    draft loop up to 8 requests (the draft-step kernel's rows), the captures normed on every fused-verify step."""
+    step = _plan_worker().begin_step(_attn(nreq), _spec())
+    assert step.verify and step.first and step.greedy
+    assert step.loop == (nreq <= 8)
+    assert step.capture_norm is not None
 
 
-def test_draft_loop_with_a_head_built_for_another_weight_raises_under_require(
-    no_gpu_draft_head,
-) -> None:
-    worker = _worker()
-    assert worker.prebuild_draft_head(_drafter())
-    dispatch.set_require(True)
-    with pytest.raises(dispatch.FastPathUnavailable, match=r"'m3_draft_step'"):
-        worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 2, _drafter())
+@pytest.mark.parametrize(
+    "case",
+    ["context_rows", "past_the_decode_rows", "no_draft", "rejection_sampling", "guided_or_sa"],
+)
+def test_steps_off_the_fused_paths_run_in_tree(case) -> None:
+    """A step with context rows, wider than the decode kernels (13 requests x 4 rows), with no draft, whose drafts
+    are rejection-sampled, or under guided decoding / a suffix-automaton enhancer (``fused`` fixed at setup) takes
+    every in-tree path."""
+    worker, attn, spec = _plan_worker(), _attn(2), _spec()
+    if case == "context_rows":
+        attn = _attn(2, contexts=1)
+    elif case == "past_the_decode_rows":
+        attn = _attn(13)
+    elif case == "no_draft":
+        spec = _spec(draft_len=0)
+    elif case == "rejection_sampling":
+        spec = _spec(greedy=False, advanced=True)
+    else:
+        worker = _plan_worker(fused=False)
+    assert _off(worker.begin_step(attn, spec))
 
 
-def test_draft_loop_takes_a_covered_step_once_the_head_is_built(no_gpu_draft_head) -> None:
-    dispatch.set_require(True)
-    drafter = _drafter()
-    worker = _worker()
-    assert worker.prebuild_draft_head(drafter)
-    head = worker._m3_draft_head
-    assert head.weight is drafter.lm_head.weight and head.vocab_offset == _HEAD_ROWS
-    assert torch.equal(draft_step_entry.from_fragments(head.wf), drafter.lm_head.weight)
-    for nreq in range(1, 9):
-        assert worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, nreq, drafter)
+def test_another_draft_length_keeps_only_the_fused_first_inputs() -> None:
+    """A runtime draft length the kernels are not built for (2): the step verifies and drafts in-tree from the fused
+    first inputs (the in-tree acceptance seeds their gather rows)."""
+    step = _plan_worker().begin_step(_attn(2), _spec(draft_len=2))
+    assert step.first and not step.verify and not step.loop and step.capture_norm is None
 
 
-def test_draft_loop_streams_the_bf16_fragments_only(no_gpu_draft_head) -> None:
-    """The tp8 draft head is the fragment-ordered BF16 copy at every K (no coded copy is built, whatever K), it
-    decodes to the weight bit for bit, and the op refuses a coded stream."""
-    dispatch.set_require(True)
-    g = torch.Generator().manual_seed(11)
-    weight = (torch.randn((_HEAD_ROWS, 128), generator=g) * 0.02).to(torch.bfloat16)
-    drafter = _drafter(weight)
-    worker = _worker()
-    assert worker.prebuild_draft_head(drafter)
-    head = worker._m3_draft_head
-    assert not hasattr(head, "coded") and not hasattr(head, "exc_off")
-    assert head.weight is weight and head.vocab_offset == _HEAD_ROWS
-    decoded = draft_step_entry.head_weight(head.wf, 128)
-    assert torch.equal(decoded.view(torch.int16), weight.view(torch.int16))
-    with pytest.raises(NotImplementedError, match="BF16 fragments only"):
-        draft_step_entry.head_weight(head.wf, 128, torch.zeros(5, dtype=torch.int32))
-    assert all(not c.spec["coded"] for c in draft_step_entry.m3_draft_step.CELLS)
-    for nreq in range(1, 9):
-        assert worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, nreq, drafter)
-
-
-def test_draft_loop_past_its_requests_is_uncovered_in_every_mode(no_gpu_draft_head, log) -> None:
-    dispatch.set_require(True)
-    drafter = _drafter()
-    worker = _worker()
-    assert worker.prebuild_draft_head(drafter)
-    assert not worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 9, drafter)
-    assert not worker._m3_fused_loop_ok(_ATTN_MD, SimpleNamespace(runtime_draft_len=2), 4, drafter)
-    assert len(log.info) == 2 and not log.warning
-
-
-def test_draft_loop_needs_the_fused_first_inputs(no_gpu_draft_head, log) -> None:
-    """A step whose first draft inputs came from the in-tree path (or that the fused verify did not prepare) drafts
-    with the in-tree loop, silently: it is not a draft-step shape."""
-    dispatch.set_require(True)
-    drafter = _drafter()
-    worker = _worker()
-    assert worker.prebuild_draft_head(drafter)
-    worker._m3_fused_first_inputs = False
-    assert not worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 4, drafter)
-    worker._m3_fused_first_inputs, worker._m3_first_gather_ids = True, None
-    assert not worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 4, drafter)
-    assert not log.info and not log.warning
-
-
-def test_an_unsupported_drafter_is_uncovered(no_gpu_draft_head, log) -> None:
-    dispatch.set_require(True)
-    worker = _worker()
-    padded = _drafter()
-    padded.lm_head.padding_size = 16
-    for drafter in (padded,):
-        assert not worker.prebuild_draft_head(drafter)
-        assert not worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 4, drafter)
-    assert log.info and not log.warning
-
-
-def test_a_capture_without_the_exchange_workspace_raises_under_require(monkeypatch) -> None:
-    monkeypatch.setattr(m3_draft_step, "_num_sms", lambda: 148)
-    monkeypatch.setattr(m3_draft_step, "_WS", None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    drafter = _drafter()
-    worker = _worker()
-    assert worker.prebuild_draft_head(drafter)
-    dispatch.set_require(True)
-    with pytest.raises(dispatch.FastPathUnavailable, match=r"'m3_draft_step'.*workspace.*captured"):
-        worker._m3_fused_loop_ok(_ATTN_MD, _SPEC_MD, 4, drafter)
+@pytest.mark.parametrize("contract", [False, True], ids=["full_sampling", "no_topk"])
+def test_a_sampled_step_verifies_fused_only_under_the_sampled_contract(contract) -> None:
+    """Sampled rows verify with the fused sampled kernel only where the deploy-time mode guarantees its contract
+    (no top-k, top-p kept); otherwise the step verifies in-tree and still drafts with the fused loop."""
+    step = _plan_worker(sampled=contract).begin_step(_attn(2), _spec(greedy=False))
+    assert step.first and step.loop and not step.greedy
+    assert step.verify == contract and (step.capture_norm is not None) == contract
 
 
 # ------------------------------------------------------------------ the fc fork (never early at tp8)
@@ -891,49 +515,74 @@ class _CaptureMetadata:
         self.captured.append(layer_id)
 
 
-def _fc_early_worker(monkeypatch, eligible: bool = True):
-    worker = dispatch.M3Eagle3Worker.__new__(dispatch.M3Eagle3Worker)
-    worker._m3_capture_norm = None
-    worker._m3_fc_norm_w = None
-    worker._m3_fc_early_drafter = None
-    worker._m3_fc_early_stream = None
+@pytest.mark.parametrize("final_state", [False, True], ids=["decoder_layers", "with_final_state"])
+@pytest.mark.parametrize("nreq", [1, 2, 3, 8])
+def test_no_early_fork_at_tp8(monkeypatch, nreq, final_state) -> None:
+    """No verify (not even one request's 4 rows) forks the drafter's fc at the last captured layer, also when the
+    captures include the final-state column; every captured layer still captures (the fc forks beside the verify
+    head instead)."""
+    worker = _plan_worker()
     forks = []
-    monkeypatch.setattr(worker, "tail_eligible", lambda *args: eligible)
-
-    def fork(md, num_tokens, draft_model):
-        forks.append((num_tokens, draft_model))
-        return f"stream-{len(forks)}"
-
-    monkeypatch.setattr(worker, "_m3_fc_fork", fork)
-    return worker, forks
-
-
-@pytest.mark.parametrize("nreq,eligible", [(1, True), (2, True), (3, True), (8, True), (1, False)])
-def test_no_early_fork_at_tp8(monkeypatch, nreq, eligible) -> None:
-    """``FC_EARLY_MAX_ROWS`` is 0: no verify (not even one request's 4 rows) forks the drafter's fc at the last
-    captured layer; every captured layer still captures and the fc forks beside the verify head instead."""
-    worker, forks = _fc_early_worker(monkeypatch, eligible)
+    monkeypatch.setattr(worker, "_m3_fc_fork", lambda *args, **kwargs: forks.append(args))
     md = _CaptureMetadata(nreq)
-    worker._m3_fc_early_stream = "stale"
-    worker.arm_capture_norm(SimpleNamespace(num_seqs=nreq), md, object(), object())
-    assert worker._m3_fc_early_drafter is None
-    for layer_id in md.layers_to_capture:
-        worker.capture_hidden_states(md, layer_id, None)
-    worker.capture_hidden_states(md, dispatch.FINAL_HIDDEN_LAYER_ID, None)
-    assert md.captured == [1, 29, 56, dispatch.FINAL_HIDDEN_LAYER_ID]
-    assert not forks and worker._m3_fc_early_stream is None
+    if final_state:
+        md.layers_to_capture = (dispatch.FINAL_HIDDEN_LAYER_ID, 29, 56)
+        order = (29, 56, dispatch.FINAL_HIDDEN_LAYER_ID)
+    else:
+        order = (1, 29, 56, dispatch.FINAL_HIDDEN_LAYER_ID)
+    step = worker.begin_step(_attn(nreq), _spec())
+    assert step.verify
+    step.capture_norm = None  # the capture's own kernel is not what this test drives
+    for layer_id in order:
+        worker.capture_hidden_states(step, md, layer_id, None)
+    assert md.captured == list(order)
+    assert not forks and step.fork is None
 
 
-def test_no_early_fork_with_a_final_state_capture(monkeypatch) -> None:
-    """The final-state column is written after the model returns, so captures that include it keep the fc at its
-    stock place instead of forking at the last captured decoder layer."""
-    worker, forks = _fc_early_worker(monkeypatch)
-    md = _CaptureMetadata(1)
-    md.layers_to_capture = (dispatch.FINAL_HIDDEN_LAYER_ID, 29, 56)
-    worker.arm_capture_norm(SimpleNamespace(num_seqs=1), md, object(), object())
-    for layer_id in (29, 56, dispatch.FINAL_HIDDEN_LAYER_ID):
-        worker.capture_hidden_states(md, layer_id, None)
-    assert not forks and worker._m3_fc_early_stream is None
+# ------------------------------------------------------------------ the drafter head built at load
+
+_HEAD_ROWS = 64
+_HIDDEN = 32
+
+
+def _drafter_head(padding_size: int = 0):
+    return SimpleNamespace(
+        weight=torch.zeros((_HEAD_ROWS, _HIDDEN), dtype=torch.bfloat16),
+        bias=None,
+        tp_mode=TensorParallelMode.COLUMN,
+        padding_size=padding_size,
+        tp_size=8,
+    )
+
+
+@pytest.fixture
+def no_gpu_draft_head(monkeypatch):
+    """The fused head's CUDA-only lookup replaced: a 148-SM device."""
+    monkeypatch.setattr(m3_draft_step, "_num_sms", lambda: 148)
+
+
+def test_only_an_unpadded_sharded_drafter_head_takes_the_fused_loop(no_gpu_draft_head) -> None:
+    """The fused loop's load-time condition: a vocab-sharded BF16 head without padding that the kernel can own; its
+    streamed copy is the BF16 fragments of this rank's shard, at this rank's first global id."""
+    for lm_head, served in ((_drafter_head(), True), (_drafter_head(padding_size=16), False)):
+        assert (dispatch._sharded_head(lm_head) and m3_draft_step.head_supported(lm_head)) == served
+    head = m3_draft_step.prepare_head(_drafter_head(), 3)
+    assert head.vocab_offset == 3 * _HEAD_ROWS and head.wf.shape == (
+        _HEAD_ROWS // 16,
+        _HIDDEN // 16,
+        256,
+    )
+
+
+def test_installing_a_guided_decoder_turns_the_fused_paths_off() -> None:
+    """The guided decoder is installed at setup, after the load built the handles: from then on every step is
+    in-tree (the guided decoder masks the full logits)."""
+    worker = _plan_worker()
+    worker.sa_enhancer = None
+    worker.guided_decoder = None
+    assert worker.begin_step(_attn(1), _spec()).verify
+    assert worker.set_guided_decoder(object())
+    assert not worker._m3.fused and _off(worker.begin_step(_attn(1), _spec()))
 
 
 # ------------------------------------------------------------------ the NVFP4 producer's coverage
@@ -945,8 +594,7 @@ def _producer_core(nvfp4: bool = True, heads: int = 8):
 
 
 def test_the_producer_covers_the_tp8_nvfp4_layers_only() -> None:
-    """``PRODUCER`` covers a sparse layer on an NVFP4 cache at the TP8 heads (8 query, one KV and one index head);
-    elsewhere the generic producer runs without a miss."""
+    """``PRODUCER`` covers a sparse layer on an NVFP4 cache at the TP8 heads (8 query, one KV and one index head)."""
     covered = dispatch._producer_covered
     assert covered(_producer_core())
     assert not covered(_producer_core(nvfp4=False))
@@ -955,85 +603,6 @@ def test_the_producer_covers_the_tp8_nvfp4_layers_only() -> None:
     assert dispatch.PRODUCER.keys == frozenset({"nvfp4_tp8"})
     assert dispatch.PRODUCER.covers("nvfp4_tp8")
     assert not dispatch.PRODUCER.covers("nvfp4_tp4")
-
-
-def _produce(core):
-    # The packed TP8 projection: 8 query heads, K, V, index Q and index K of 128 each.
-    packed = torch.zeros(4, 12 * 128, dtype=torch.bfloat16)
-    return dispatch._sparse_qkv_producer(core, 3, packed, None, None, None, None)
-
-
-def test_a_covered_producer_layer_missing_a_precondition_raises_under_require() -> None:
-    """A TP8 NVFP4 sparse layer whose step lacks a producer precondition (here the position ids) is a miss."""
-    dispatch.set_require(True)
-    with pytest.raises(
-        dispatch.FastPathUnavailable, match=r"'m3_producer' covers this step at 4 rows"
-    ):
-        _produce(_producer_core())
-
-
-def _runtime(fused: bool, indexer: str = "fp8", kv: str = "fp8"):
-    """A model config with the runtime fields ``_validate_runtime`` reads."""
-    sparse = SimpleNamespace(
-        algorithm="minimax_m3",
-        implementation="msa",
-        fuse_qkv_index_projection=fused,
-        indexer_kv_dtype=indexer,
-    )
-    mode = SimpleNamespace(
-        has_fp8_kv_cache=lambda: kv == "fp8", has_fp4_kv_cache=lambda: kv == "nvfp4"
-    )
-    return SimpleNamespace(
-        sparse_attention_config=sparse, quant_config=SimpleNamespace(quant_mode=mode)
-    )
-
-
-@pytest.mark.parametrize("fused", [True, False], ids=["five_way", "unfused"])
-def test_the_target_takes_both_projection_layouts(fused) -> None:
-    """The packed five-way projection and the separate QKV + BF16 index projections
-    (fuse_qkv_index_projection=False) are both this target's; a BF16 indexer or a BF16 KV cache is not."""
-    dispatch._validate_runtime(_runtime(fused))
-    dispatch._validate_runtime(_runtime(fused, kv="nvfp4"))
-    with pytest.raises(ValueError, match="indexer_kv_dtype='fp8'"):
-        dispatch._validate_runtime(_runtime(fused, indexer="bf16"))
-    with pytest.raises(ValueError, match="FP8 or NVFP4 KV cache"):
-        dispatch._validate_runtime(_runtime(fused, kv="bf16"))
-
-
-@pytest.mark.parametrize("target", ["PrefillTarget", "DecodeTarget"])
-def test_an_unfused_layer_the_producer_covers_is_a_miss(target) -> None:
-    """As the built-in target: a layer the NVFP4 producer covers needs the five-way projection, so the unfused path is
-    a miss there (raised under require) before anything runs, in either target."""
-    dispatch.set_require(True)
-    attention = getattr(dispatch, target)(_producer_core())._unfused_sparse_attention
-    with pytest.raises(dispatch.FastPathUnavailable, match="fuse_qkv_index_projection is disabled"):
-        if target == "PrefillTarget":
-            attention(3, None, None, None)
-        else:
-            attention(3, None, None, None, None)
-
-
-def test_a_covered_producer_miss_falls_back_and_logs_once(log) -> None:
-    core = _producer_core()
-    assert _produce(core) is None and _produce(core) is None
-    assert len(log.warning) == 1 and "m3_producer at 4 rows" in log.warning[0]
-
-
-@pytest.mark.parametrize("nvfp4,heads", [(False, 8), (True, 16)], ids=["fp8_cache", "tp4_heads"])
-def test_an_uncovered_producer_layer_falls_back_silently(log, nvfp4, heads) -> None:
-    dispatch.set_require(True)
-    assert _produce(_producer_core(nvfp4, heads)) is None
-    assert not log.warning
-
-
-def test_a_covered_producer_layer_with_the_wrong_pool_layout_is_not_supported() -> None:
-    """The pool-layout check the covered branch takes before the generic producer (then a miss)."""
-    pool = torch.zeros(4, 2, 1, 128, 32, dtype=torch.uint8)
-    scales = torch.zeros(4, 2, 1, 128, 8, dtype=torch.uint8)
-    assert not dispatch._producer_layout(pool, scales)
-    good = torch.zeros(4, 2, 1, 128, 64, dtype=torch.uint8)
-    assert dispatch._producer_layout(good, scales)
-    assert not dispatch._producer_layout(good, scales.transpose(3, 4).contiguous().transpose(3, 4))
 
 
 # ------------------------------------------------------------------ the shell's speculative plumbing

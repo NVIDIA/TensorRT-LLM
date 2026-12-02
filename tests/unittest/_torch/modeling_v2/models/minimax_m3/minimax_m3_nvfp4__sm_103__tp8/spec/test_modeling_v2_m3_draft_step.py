@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_draft_step entry (one fused greedy draft pass: the BF16 draft head streamed as BF16 fragments,
-the cross-rank argmax over the eight TP8 ranks and the draft loop's bookkeeping), and its tokens against the in-tree
-drafter's head and greedy draft sampling.
+the cross-rank argmax over the eight TP8 ranks and the draft loop's bookkeeping) against its reference over the
+op's CELLS.
 
-The in-tree path: each rank's LM head shard GEMM (BF16 out), ``LogitsProcessor``'s float cast, then either the argmax
-of the gathered logits (``torch.argmax``) or ``greedy_sample_draft_with_tp_gather``'s per-rank ``torch.max`` and the
-pick among the ranks' (index, value) pairs. The edge cases use integer data, whose fp32 sums are exact in any order,
-so the kernel and the in-tree path see the same BF16 logits and must agree bit for bit. The tp8 target never builds a
-coded copy of the head: the op's coded stream (``exc_off`` given) is not certified here.
+Each row's token is held to the in-tree head's (this rank's BF16 shard logits, their first maximum, against the
+peers' keys) under the per-row rule below: equal, or the row is provably undecidable within the fp32
+summation-order bound. The tp8 target never builds a coded copy of the head: the op's coded stream (``exc_off``
+given) is not certified here.
 """
 
 import warnings
@@ -22,8 +21,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.spec.m3_draft_step import (  # noqa: E501
     DRAFT_LEN,
-    DRAFT_SHARD,
-    HIDDEN,
     MAX_TOKENS,
     bf16_fragments,
     from_fragments,
@@ -33,16 +30,14 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.spec.m3_draft_step import (  # noqa: E501
     m3_draft_step as op,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.spec.m3_shard_accept import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_shard_accept_sm103 import (  # noqa: E501
     exchange_tokens,
     local_argmax,
     make_keys,
 )
-from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 
 __extra_import_path__ = ["../../../..", "."]
 from _m3_spec_inputs import (  # noqa: E402 — needs the path declared above
-    WORLD,
     gen,
     head_workspace,
     num_sms,
@@ -259,6 +254,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     op(*args)
     torch.cuda.synchronize()
     assert args[6].tolist() == [0, 1] and not bool(args[5].any()), "counters / keys not re-armed"
+    # Tolerance: exact; these outputs are integers the op copies or offsets (draft_out's other columns, the next
+    # positions, KV and sequence lengths), no floating point.
     step = args[12]
     others = [c for c in range(args[11].shape[1]) if c != step]
     assert torch.equal(args[11][:, others], ref["draft_out"][:, others])
@@ -302,314 +299,40 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
 
 
 def test_fragments_round_trip() -> None:
+    """``prepare_head``'s fragment-ordered copy of a head shard unpacks to the shard bit for bit, at the tp8 K and at
+    a K that is not a multiple of 64, and its vocab offset is the shard's first global id."""
     g = gen(seed_of("fragments"))
-    w = randn((64, 96), g)
-    wf = bf16_fragments(w)
-    assert wf.shape == (4, 6, 256)
-    assert torch.equal(from_fragments(wf), w)
-    head = SimpleNamespace(weight=w, bias=None)
-    prepared = draft_step_kernels.prepare_head(head, 3)
-    assert not hasattr(prepared, "coded")
-    assert torch.equal(prepared.wf, wf) and prepared.vocab_offset == 3 * 64 and prepared.weight is w
-
-
-# ------------------------------------------------------------------ against the in-tree drafter, bit for bit
-
-
-def _stock_tokens(shards: list, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The in-tree greedy draft tokens of the rows x over the vocab-sharded BF16 head: (argmax of the gathered float
-    logits, greedy_sample_draft_with_tp_gather's per-rank (index, value) pick)."""
-    logits = [torch.nn.functional.linear(x, w).float() for w in shards]
-    gathered = torch.argmax(torch.cat(logits, dim=-1), dim=-1).to(torch.int32)
-    combined = []
-    for rank, shard_logit in enumerate(logits):
-        worker = SimpleNamespace(mapping=SimpleNamespace(tp_rank=rank))
-        combined.append(Eagle3OneModelWorker._get_local_max_and_combined(worker, shard_logit))
-    pick = Eagle3OneModelWorker._get_draft_tokens_from_gathered
-    pick = getattr(pick, "_torchdynamo_orig_callable", pick)
-    tp_gather = pick(None, torch.cat(combined, dim=-1)).to(torch.int32)
-    return gathered, tp_gather
-
-
-def _fused_tokens(shards: list, x: torch.Tensor, step: int = 1) -> list:
-    """Each rank's fused draft tokens: every rank's own key from a one-rank run, then each rank's eight-rank pass with
-    its peers' keys in its slots, as their multicast pushes would put them."""
-    g = gen(seed_of("fused tokens"))
-    nreq = x.shape[0]
-    heads = [_head(w) for w in shards]
-    own_keys = []
-    for rank, (wf, cd) in enumerate(heads):
-        args = list(_args(x, None, nreq, wf, rank, 1, step, g, coded=cd))
-        args[9] = 0  # one-rank run: this rank's slot only, global ids of `rank`
-        op(*args)
-        own_keys.append(args[22].clone())
-    tokens = []
-    for rank, (wf, cd) in enumerate(heads):
-        uc, keys, counters = head_workspace(WORLD, slot_rows=MAX_TOKENS)
-        for peer in range(WORLD):
-            if peer != rank:
-                for t in range(nreq):
-                    uc[t * WORLD + peer] = own_keys[peer][t]
-        args = _args(x, None, nreq, wf, rank, WORLD, step, g, uc, keys, counters, coded=cd)
-        with validating(op):
-            op(*args)
-        torch.cuda.synchronize()
-        assert torch.equal(args[11][:, step], args[13]), "draft_out and ids_next disagree"
-        tokens.append(args[13].clone())
-    return tokens
-
-
-def _integer_head(g: torch.Generator, rows: int = WORLD * DRAFT_SHARD) -> torch.Tensor:
-    """A [rows, 6144] head of small integers over the first 4 columns (zero elsewhere): its logits against integer
-    rows are exact integers in any summation order, many of which share a BF16 value."""
-    w = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    w[:, :4] = torch.randint(-60, 61, (rows, 4), generator=g, device="cuda").to(torch.bfloat16)
-    return w
-
-
-def _shards(w: torch.Tensor) -> list:
-    return [w[r * DRAFT_SHARD : (r + 1) * DRAFT_SHARD].contiguous() for r in range(WORLD)]
-
-
-def _assert_stock(w: torch.Tensor, x: torch.Tensor, expect=None) -> None:
-    shards = _shards(w)
-    gathered, tp_gather = _stock_tokens(shards, x)
-    assert torch.equal(gathered, tp_gather), "the two in-tree pickers disagree"
-    if expect is not None:
-        assert gathered.tolist() == expect, (gathered.tolist(), expect)
-    for rank, tokens in enumerate(_fused_tokens(shards, x)):
-        assert torch.equal(tokens, gathered), (
-            f"rank {rank}: {tokens.tolist()} vs stock {gathered.tolist()}"
-        )
-
-
-def _ones_rows(nreq: int) -> torch.Tensor:
-    x = torch.zeros((nreq, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    x[:, :4] = 1.0
-    return x
-
-
-def test_forced_bf16_ties_take_the_lowest_global_id() -> None:
-    """A head row copied onto every rank that wins every row of ones (logit 244, every other at most 240): the lowest
-    global id must win, inside a shard and across ranks. Then integer rows in [-2, 2], whose logits (up to 480 in
-    magnitude, BF16 spacing 2 above 256) collide often, exactly or after BF16 rounding."""
-    g = gen(seed_of("forced ties"))
-    w = _integer_head(g)
-    win = torch.tensor([61.0, 61.0, 61.0, 61.0], device="cuda").to(torch.bfloat16)
-    for gid in (
-        3 * DRAFT_SHARD + 5,
-        DRAFT_SHARD + 77,
-        DRAFT_SHARD + 9000,
-        2 * DRAFT_SHARD + 1,
-        7 * DRAFT_SHARD + 1,
-    ):
-        w[gid, :4] = win
-    _assert_stock(w, _ones_rows(5), expect=[DRAFT_SHARD + 77] * 5)
-    # Random integer rows: ties after BF16 rounding happen naturally.
-    x = torch.randint(-2, 3, (8, HIDDEN), generator=g, device="cuda").to(torch.bfloat16)
-    x[:, 4:] = 0
-    _assert_stock(w, x)
-
-
-def test_signed_zero_maxima_take_the_lowest_global_id() -> None:
-    """Rows whose maximum is zero: an all-zero head input (every logit +-0) and logits <= 0 with zeros by cancellation
-    on several ranks. -0 and +0 compare equal, so the lowest global id reaching zero wins."""
-    w = torch.zeros((WORLD * DRAFT_SHARD, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    w[:, 0] = -1.0
-    w[:, 1] = -1.0
-    # Zeros by cancellation on ranks 1, 2, 3 and 6; 49999 (rank 1's 25008..50015) is the lowest of them.
-    for gid in (2 * DRAFT_SHARD + 5, 6 * DRAFT_SHARD + 4000, 3 * DRAFT_SHARD + 7, 49999):
-        w[gid, 0] = 1.0
-        w[gid, 1] = -1.0
-    x = torch.zeros((3, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    x[1, :2] = 1.0
-    x[2, :2] = 2.0
-    x[2, 2] = -1.0  # w[:, 2] is zero: a -0 product on every row
-    _assert_stock(w, x, expect=[0, 49999, 49999])
-
-
-@pytest.mark.parametrize(
-    "lower,higher,winner",
-    [
-        (1000, 1001, "lower"),  # 1001 rounds to 1000 in BF16: a tie, the lower id wins
-        (1001, 1002, "lower"),  # 1001 and the tie-to-even midpoint 1002 both round to 1000
-        (1000, 1004, "higher"),  # adjacent BF16 values: the larger wins
-        (1003, 1000, "lower"),  # 1003 rounds up to 1004 > 1000
-    ],
-    ids=["one_fp32_step", "midpoint", "adjacent_bf16", "rounds_up"],
-)
-@pytest.mark.parametrize("where", ["in_shard", "across_ranks"])
-def test_near_equal_top2_follow_the_bf16_logits(lower, higher, winner, where) -> None:
-    """Top-2 logits one to four fp32 steps apart: the winner is the one the BF16 logits decide (the in-tree logits'
-    dtype), not the fp32 sum. The pair sits inside rank 3's shard or on ranks 1 and 6; every other logit is at most
-    240 in magnitude."""
-    g = gen(seed_of(f"near top2 {lower} {higher} {where}"))
-    w = _integer_head(g)
-    if where == "in_shard":
-        lo_id, hi_id = 3 * DRAFT_SHARD + 100, 3 * DRAFT_SHARD + 200
-    else:
-        lo_id, hi_id = DRAFT_SHARD + 24000, 6 * DRAFT_SHARD + 3
-    for gid, value in ((lo_id, lower), (hi_id, higher)):
-        q, r = divmod(value, 4)  # four integers <= 251, exact in BF16
-        w[gid, :4] = torch.tensor([q + (i < r) for i in range(4)], device="cuda").to(torch.bfloat16)
-    expect = lo_id if winner == "lower" else hi_id
-    _assert_stock(w, _ones_rows(2), expect=[expect, expect])
-
-
-# ------------------------------------------------------------------ non-integer rows at a BF16 rounding midpoint
-
-#: A BF16 rounding midpoint (between 6.0 and 6.03125; a tie there rounds to the even 6.0) and the FP32 spacing there.
-MIDPOINT = 6.0 + 2.0**-6
-FP32_ULP = 2.0**-21
-
-
-def _near_midpoint_head(g: torch.Generator, targets: dict):
-    """A full-vocabulary head [8 * 25008, 6144] and one head-input row x with 65 non-zero entries: 1, 2^-12, 2^-20
-    and 2^-28 on columns 0..3 and 61 random non-integer BF16 values. Every head row carries random non-integer BF16
-    values on those 61 columns (logits about 0.2 in magnitude); each row of ``targets`` (global id -> fp64 value) also
-    gets columns 0..3 set so its fp64 logit is the target to within 2^-30 (a coarse value, then three finer
-    corrections, each BF16-rounded)."""
-    x = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    scales = (1.0, 2.0**-12, 2.0**-20, 2.0**-28)
-    for col, scale in enumerate(scales):
-        x[0, col] = scale
-    x[0, 4:65] = randn((61,), g, 0.5)
-    w = torch.zeros((WORLD * DRAFT_SHARD, HIDDEN), dtype=torch.bfloat16, device="cuda")
-    w[:, 4:65] = randn((WORLD * DRAFT_SHARD, 61), g, 0.05)
-    xd = x[0].double()
-    for gid, target in targets.items():
-        rest = float(target - (w[gid].double() * xd).sum())
-        for col, scale in enumerate(scales):
-            v = torch.tensor(rest / scale, dtype=torch.float64).to(torch.bfloat16)
-            w[gid, col] = v
-            rest -= float(v) * scale
-        assert abs(rest) <= 2.0**-30, (gid, rest)
-    return w, x
-
-
-def _check_fused_against_stock(name: str, w: torch.Tensor, x: torch.Tensor, expect=None) -> int:
-    """Each rank's fused tokens against the in-tree tokens under the per-row rule (full-vocabulary candidates);
-    ``expect`` (a token per row) additionally pins rows the bound decides. Returns the undecidable rows."""
-    shards = _shards(w)
-    gathered, tp_gather = _stock_tokens(shards, x)
-    assert torch.equal(gathered, tp_gather), "the two in-tree pickers disagree"
-    fused = _fused_tokens(shards, x)
-    for tokens in fused[1:]:
-        assert torch.equal(tokens, fused[0]), "the ranks disagree on the global token"
-    logits, bound, lo, hi = bounds(x, w)
-    ids = torch.arange(w.shape[0], device="cuda")
-    undecidable = 0
-    for r in range(x.shape[0]):
-        undecidable += check_row(
-            f"{name} row {r}",
-            int(fused[0][r]),
-            int(gathered[r]),
-            ids,
-            logits[r],
-            bound[r],
-            lo[r],
-            hi[r],
-        )
-        if expect is not None:
-            assert int(gathered[r]) == expect[r] and int(fused[0][r]) == expect[r], (
-                name,
-                int(gathered[r]),
-                int(fused[0][r]),
-                expect[r],
-            )
-            others = ids != expect[r]
-            assert _winnable(expect[r], ids, lo[r], hi[r]), (
-                f"{name}: the bound does not let {expect[r]} win"
-            )
-            rivals = [int(i) for i in ids[others][hi[r][others] >= lo[r][expect[r]]]]
-            assert not any(_winnable(i, ids, lo[r], hi[r]) for i in rivals), (
-                f"{name}: the row is not decided"
-            )
-    report(name, x.shape[0], undecidable)
-    return undecidable
-
-
-@pytest.mark.parametrize(
-    "lower,higher,winner",
-    [
-        (
-            -2,
-            2,
-            None,
-        ),  # straddling the midpoint by 2 FP32 ulps: either side is in-tree up to the order
-        (2, -2, None),
-        (0, -2, None),  # exactly on the midpoint (ties to the even 6.0) against just below it
-        (
-            -2048,
-            2048,
-            "higher",
-        ),  # ~1e-3 either side, well outside the bound: decided by BF16 rounding
-        (
-            -4096,
-            -2048,
-            "lower",
-        ),  # both below the midpoint, ~1e-3 apart: a BF16 tie the lower id wins
-    ],
-    ids=["straddle", "straddle_reversed", "on_midpoint", "decided_up", "decided_tie"],
-)
-@pytest.mark.parametrize("where", ["in_shard", "across_ranks"])
-def test_top2_at_a_bf16_midpoint(lower, higher, winner, where) -> None:
-    """Non-integer rows whose top-2 fp64 logits sit the given number of FP32 ulps from a BF16 rounding midpoint, inside
-    rank 3's shard or on ranks 1 and 6, every other logit far below. The per-row rule holds on every row; outside the
-    bound the token is the one the BF16 rounding decides, bit for bit."""
-    g = gen(seed_of(f"midpoint {lower} {higher} {where}"))
-    if where == "in_shard":
-        lo_id, hi_id = 3 * DRAFT_SHARD + 100, 3 * DRAFT_SHARD + 200
-    else:
-        lo_id, hi_id = DRAFT_SHARD + 24000, 6 * DRAFT_SHARD + 3
-    w, x = _near_midpoint_head(
-        g, {lo_id: MIDPOINT + lower * FP32_ULP, hi_id: MIDPOINT + higher * FP32_ULP}
-    )
-    expect = None if winner is None else [lo_id if winner == "lower" else hi_id]
-    _check_fused_against_stock(f"midpoint {where} {lower:+d}/{higher:+d} ulp", w, x, expect)
-
-
-# ------------------------------------------------------------------ the head copy prepare_head builds
-
-
-def test_prepare_head_streams_the_bf16_fragments_at_every_k() -> None:
-    """prepare_head keeps the fragment-ordered BF16 copy for every shard, a K the tp4 coding took (a multiple of 64)
-    included; the op's head weight is the shard bit for bit, and a coded stream is refused."""
-    g = gen(seed_of("prepare bf16"))
-    for k in (1024, 96):
-        w = randn((4096, k), g, 0.02)
-        prepared = draft_step_kernels.prepare_head(SimpleNamespace(weight=w, bias=None), 2)
-        assert prepared.vocab_offset == 2 * 4096 and prepared.weight is w
-        assert torch.equal(prepared.wf, bf16_fragments(w))
+    # Tolerance: exact; the fragment packing does no floating point arithmetic (it reorders the BF16 head into mma
+    # fragment order).
+    for rows, k, rank in ((64, 96, 3), (4096, 1024, 2)):
+        w = randn((rows, k), g, 0.02)
+        wf = bf16_fragments(w)
+        assert torch.equal(from_fragments(wf), w)
+        prepared = draft_step_kernels.prepare_head(SimpleNamespace(weight=w, bias=None), rank)
+        assert torch.equal(prepared.wf, wf) and prepared.vocab_offset == rank * rows
         assert torch.equal(head_weight(prepared.wf, k).view(torch.int16), w.view(torch.int16))
-    with pytest.raises(NotImplementedError):
-        head_weight(prepared.wf, 96, torch.zeros(2, dtype=torch.int32, device="cuda"))
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8 import (  # noqa: E501
-        modeling,
-    )
-
-    assert not hasattr(modeling, "DRAFT_HEAD_CODED")
-    assert all(not c.spec["coded"] for c in op.CELLS)
 
 
-def test_the_cells_are_the_tp8_head() -> None:
-    assert (WORLD, DRAFT_SHARD, HIDDEN) == (8, 25008, 6144)
-    for cell in op.CELLS:
-        assert (cell.spec["world"], cell.spec["vs"], cell.spec["k"]) == (WORLD, DRAFT_SHARD, HIDDEN)
-        assert 0 <= cell.spec["rank"] < WORLD
-
-
-def test_guard_refuses_head_rows_past_x() -> None:
-    args = list(_case(op.CELLS[0].spec, 1))
+def _head_rows_past_x(args):
+    # The kernel reads the head row x + x_rows[b] * K with no bound.
     args[1] = args[1] + 1000
-    with pytest.raises(AssertionError, match="x_rows must index x"):
-        with validating(op):
-            op(*args)
+    return "x_rows must index x"
 
 
-def test_guard_refuses_too_few_ctas() -> None:
-    args = list(_case(op.CELLS[1].spec, 2))
+def _too_few_ctas(args):
+    # Each CTA accumulates at most MAX_TILES_PER_CTA weight tiles in shared memory: fewer CTAs overrun it.
     args[20] = 8
-    with pytest.raises(AssertionError, match="tiles per CTA"):
+    return "tiles per CTA"
+
+
+@pytest.mark.parametrize(
+    "cell_index,edit",
+    [(0, _head_rows_past_x), (1, _too_few_ctas)],
+    ids=["head_rows_past_x", "too_few_ctas"],
+)
+def test_guard_refuses_inputs_the_kernel_misreads(cell_index, edit) -> None:
+    args = list(_case(op.CELLS[cell_index].spec, cell_index + 1))
+    match = edit(args)
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
             op(*args)

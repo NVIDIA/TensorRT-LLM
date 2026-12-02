@@ -16,23 +16,16 @@
 # DSpark / DFlash drafter glue: the one install every M3.1 target can call
 # =============================================================================
 #
-# The TP targets' prebuild set (the lean glue, the full-slot arena, the fused drafter glue: ctx K / V store, drafter
-# inputs, ctx advance (+ ADV_PAR), block-table refresh (+ its grid form), forward indices; the q / k norm + RoPE (+ the
+# The TP targets' prebuild set (the lean glue, the full-slot arena, the fused drafter glue: ctx K / V store, ctx
+# advance (+ ADV_PAR), block-table refresh (+ its grid form), forward indices; the q / k norm + RoPE (+ the
 # K / V append form) and the draft KV-length rewind), installed through the in-tree DFlashWorker hooks. Every hook keeps
 # the stock lines for any layout its op does not reproduce, and every op here is CUDA C++ (or the existing CuTe DSL
 # rewind): without the op the catalog wrapper returns None and the stock torch lines run, never Triton. Each item is
 # bitwise to the stock lines, except the lean glue at draft lengths above 3 on the TP targets (see S10_MAX_DRAFT_LEN),
 # which stays off there; a target without the drafter all-reduce (DEP) passes ``s10_any_draft_len``.
-#
-# Switches (read by the caller's ``disabled``, by default the TRTLLM_M31_DISABLE_ environment words): DRAFTER_LEAN_GLUE,
-# DRAFTER_FUSED_GLUE (all of the fused glue), DRAFTER_CTX_KV_STORE_FUSED, DRAFTER_BLOCK_TABLE_REFRESH_FUSED,
-# DRAFTER_BLOCK_TABLE_REFRESH_GRID, DRAFTER_INPUTS_FUSED, DRAFTER_CTX_ADVANCE_FUSED, ADV_PAR,
-# DRAFTER_FORWARD_INDICES_FUSED, EX11 (the q / k norm + RoPE), DRAFT_APPEND_FUSE, STRICT_ACCEPT_FUSED,
-# DRAFT_KV_REWIND_FUSED.
 
 import functools
-import os
-from typing import Callable, Dict, Optional
+from typing import Dict, Optional
 
 import torch
 
@@ -40,7 +33,6 @@ from . import strict_accept as _strict_accept
 from .dspark_block_tables import enable_parallel_refresh, refresh_block_tables
 from .dspark_ctx_advance import advance_ctx_and_read_view
 from .dspark_ctx_store import fused_ctx_store
-from .dspark_drafter_inputs import drafter_inputs as _drafter_inputs
 from .dspark_forward_indices import forward_indices
 from .dspark_qk_norm_rope import qk_norm_rope, qk_norm_rope_append
 
@@ -48,54 +40,6 @@ from .dspark_qk_norm_rope import qk_norm_rope, qk_norm_rope_append
 #: 7 run diverges from its run without the glue); 4..6 are not checked. The divergence is the TP drafter all-reduce;
 #: DEP has none, and its lean-glue sites at draft length 7 are bitwise (``s10_any_draft_len``).
 S10_MAX_DRAFT_LEN = 3
-
-_SET = ("1", "true", "on", "yes")
-
-
-def _env_disabled(item: str) -> bool:
-    return os.environ.get(f"TRTLLM_M31_DISABLE_{item}", "").strip().lower() in _SET
-
-
-def replicated_embedding_inputs(
-    embed_tokens,
-    accepted,
-    num_accepted,
-    slots,
-    ctx_len,
-    max_ctx,
-    mask_token_id,
-    trained_mask_embedding,
-    block_size,
-    tokens_per_request,
-):
-    """The fused drafter inputs for the in-tree ``Embedding`` when it is an exact gather of a replicated table: one rank
-    (tp_size 1, the attention-DP form) and no padding. Its forward then masks an id outside [0, vocab) to +0, as the op
-    does. None for any other embedding (a TP target passes its own wrapper): the stock path runs."""
-    from tensorrt_llm._torch.modules.embedding import Embedding
-
-    if (
-        type(embed_tokens) is not Embedding
-        or getattr(embed_tokens, "tp_size", 1) != 1
-        or getattr(embed_tokens, "padding_size", 0) != 0
-    ):
-        return None
-    table = embed_tokens.weight
-    if table.dim() != 2:
-        return None
-    mask_row = (
-        trained_mask_embedding if trained_mask_embedding is not None else table[int(mask_token_id)]
-    )
-    return _drafter_inputs(
-        accepted,
-        num_accepted,
-        slots,
-        ctx_len,
-        max_ctx,
-        table,
-        mask_row,
-        block_size,
-        tokens_per_request,
-    )
 
 
 class KvRewind:
@@ -121,61 +65,33 @@ def install_dspark_glue(
     *,
     draft_len: int,
     device: Optional[torch.device],
-    inputs: Optional[Callable] = replicated_embedding_inputs,
     s10_any_draft_len: bool = False,
-    disabled: Callable[[str], bool] = _env_disabled,
 ) -> Dict[str, bool]:
     """Install the set on ``spec_worker`` (an in-tree DFlashWorker) and ``draft_model``; return {item: on}. Empty for a
-    worker without the hooks. ``inputs`` is the fused drafter-inputs wrapper for the target's embedding (None: off);
-    ``device`` None skips the KV-length rewind (its compiles need one); ``s10_any_draft_len`` lifts the lean glue's
-    draft-length bound (a target without the drafter all-reduce; DISABLE_DRAFTER_LEAN_GLUE still wins)."""
+    worker without the hooks. ``device`` None skips the KV-length rewind (its compiles need one);
+    ``s10_any_draft_len`` lifts the lean glue's draft-length bound (a target without the drafter all-reduce)."""
     on: Dict[str, bool] = {}
     if spec_worker is None or not hasattr(spec_worker, "enable_fused_ctx_store"):
         return on
-    lean = not disabled("DRAFTER_LEAN_GLUE") and (
-        s10_any_draft_len or int(draft_len) <= S10_MAX_DRAFT_LEN
-    )
+    lean = s10_any_draft_len or int(draft_len) <= S10_MAX_DRAFT_LEN
     spec_worker.enable_lean_glue(draft_model, lean)
     on["S10"] = lean
     spec_worker.enable_full_slot_arena()
     on["ARENA"] = True
-    s10c = not disabled("DRAFTER_FUSED_GLUE")
-
-    def pick(item: str, fn):
-        return fn if s10c and not disabled(item) else None
-
-    on["S10C_A"] = spec_worker.enable_fused_ctx_store(
-        pick("DRAFTER_CTX_KV_STORE_FUSED", fused_ctx_store)
-    )
-    on["S10C_C"] = spec_worker.enable_fused_drafter_inputs(pick("DRAFTER_INPUTS_FUSED", inputs))
+    on["S10C_A"] = spec_worker.enable_fused_ctx_store(fused_ctx_store)
     on["S10C_D"] = spec_worker.enable_fused_ctx_advance(
-        pick(
-            "DRAFTER_CTX_ADVANCE_FUSED",
-            functools.partial(advance_ctx_and_read_view, parallel=not disabled("ADV_PAR")),
-        )
+        functools.partial(advance_ctx_and_read_view, parallel=True)
     )
-    on["S10C_B"] = spec_worker.enable_fused_block_refresh(
-        pick("DRAFTER_BLOCK_TABLE_REFRESH_FUSED", refresh_block_tables)
-    )
-    on["S10C_B2"] = bool(
-        enable_parallel_refresh(on["S10C_B"] and not disabled("DRAFTER_BLOCK_TABLE_REFRESH_GRID"))
-    )
-    on["S10C_E"] = spec_worker.enable_fused_forward_indices(
-        draft_model, pick("DRAFTER_FORWARD_INDICES_FUSED", forward_indices)
-    )
-    on["EX11"] = spec_worker.enable_fused_qk_norm_rope(
-        draft_model, None if disabled("EX11") else qk_norm_rope
-    )
+    on["S10C_B"] = spec_worker.enable_fused_block_refresh(refresh_block_tables)
+    on["S10C_B2"] = bool(enable_parallel_refresh(on["S10C_B"]))
+    on["S10C_E"] = spec_worker.enable_fused_forward_indices(draft_model, forward_indices)
+    on["EX11"] = spec_worker.enable_fused_qk_norm_rope(draft_model, qk_norm_rope)
     on["APPEND"] = spec_worker.enable_fused_qk_norm_rope_append(
         draft_model,
-        qk_norm_rope_append if on["EX11"] and not disabled("DRAFT_APPEND_FUSE") else None,
+        qk_norm_rope_append if on["EX11"] else None,
     )
     rewind = None
-    if (
-        device is not None
-        and not disabled("STRICT_ACCEPT_FUSED")
-        and not disabled("DRAFT_KV_REWIND_FUSED")
-    ):
+    if device is not None:
         rewind = KvRewind(device)
     on["N3A_KV"] = spec_worker.enable_fused_kv_rewind(rewind)
     return on

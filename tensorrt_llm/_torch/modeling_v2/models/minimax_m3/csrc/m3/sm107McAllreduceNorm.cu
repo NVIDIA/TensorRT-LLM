@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(THREADS) mc_allreduce_norm_kernel(__nv_bfloat1
     bool const active = t < M && threadIdx.x * 8 < cols;
     int64_t const half_words = static_cast<int64_t>(MAXT) * world * (H / 2);
 
-    // Bit 8 of prepushed (set by the op when its ar2_order_fix argument is false, the AR2_ORDER_FIX kill switch): the
+    // Bit 8 of prepushed (set by the op when its ar2_order_fix argument is false (AR2_ORDER_FIX off)): the
     // legacy early parity rotation.
     bool const legacyRotate = (prepushed & kAr2LegacyRotateBit) != 0;
     prepushed &= ~kAr2LegacyRotateBit;
@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(THREADS) mc_allreduce_norm_kernel(__nv_bfloat1
     }
     if constexpr ((OPTS & 4) != 0)
     {
-        // Legacy order (the AR2_ORDER_FIX kill switch): rotate once thread 0's own poll is done.
+        // Legacy order (ar2_order_fix false): rotate once thread 0's own poll is done.
         if (legacyRotate && threadIdx.x == 0)
             flags[blockIdx.x] = parity ^ 1;
     }

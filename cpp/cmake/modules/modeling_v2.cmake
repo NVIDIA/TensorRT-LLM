@@ -54,7 +54,14 @@ SOURCES   Paths or globs relative to the unit's csrc/ directory: the
           declaring it is what makes the library carry it.
           Source properties the family's CMakeLists.txt sets with
           set_source_files_properties (e.g. COMPILE_OPTIONS) apply to shared
-          and target sources alike.
+          and target sources alike. A .cu source's MODELING_V2_ARCHS property
+          (NN, NNa or NNf entries, resolved like ARCHS) replaces the unit's
+          ARCHS for that source, for code whose architecture guards need
+          other targets than the rest of the unit (e.g. NNa-only tcgen05
+          code, or code that must not get an NNa image of a newer GPU). When
+          none of its entries is requested, the source compiles as an 80-real
+          placeholder with PLACEHOLDER_KERNELS, as set_cuda_architectures()
+          does: no requested GPU loads it.
 DEPS      From a closed list: cublas, cublaslt, cuda_driver, flashmla,
           internal_cutlass, nccl, trtllm_gen_fmha_interface. On aarch64
           builds with Clang, flashmla makes nvcc use GCC as the host compiler:
@@ -385,9 +392,11 @@ endfunction()
 
 #[[
 Create the OBJECT libraries of one unit (a target, or a family's shared code):
-`<name>_kernels` for the .cu sources, compiled for `archs` without torch, and
-`<name>_ops` for the .cpp torch bindings. Both get the unit's namespaces as
-compile definitions (see common/torchLibrary.h and common/namespace.h).
+`<name>_kernels` for the .cu sources, compiled for `archs` without torch
+(`<name>_kernels_<archs>` for the sources whose MODELING_V2_ARCHS property
+gives others), and `<name>_ops` for the .cpp torch bindings. All get the unit's
+namespaces as compile definitions (see common/torchLibrary.h and
+common/namespace.h).
 #]]
 function(
   _modeling_v2_add_objects
@@ -434,17 +443,65 @@ function(
   get_filename_component(models_dir "${family_dir}" DIRECTORY)
   get_filename_component(models_dir "${models_dir}" DIRECTORY)
 
+  # Group the .cu sources by architectures: the unit's, or the requested part
+  # of a source's own MODELING_V2_ARCHS. A source none of whose own
+  # architectures is requested compiles as set_cuda_architectures() does then:
+  # an 80-real placeholder image with PLACEHOLDER_KERNELS, which no requested GPU
+  # loads (a launch fails cleanly), not the unit's images, in which its
+  # architecture guards may leave a trapping body.
+  set(groups "")
+  set(unit_sources "")
+  foreach(source IN LISTS cu_sources)
+    get_source_file_property(own "${source}" DIRECTORY "${family_dir}"
+                                                       MODELING_V2_ARCHS)
+    set(own_resolved "")
+    if(own)
+      _modeling_v2_resolve_archs(own_resolved DECLARED ${own})
+      if(NOT own_resolved)
+        set(own "placeholder")
+        set(own_resolved "80-real")
+      endif()
+    endif()
+    if(own_resolved)
+      string(MAKE_C_IDENTIFIER "${own}" key)
+      if(NOT key IN_LIST groups)
+        list(APPEND groups "${key}")
+        set(group_archs_${key} "${own_resolved}")
+        set(group_sources_${key} "")
+      endif()
+      list(APPEND group_sources_${key} "${source}")
+    else()
+      list(APPEND unit_sources "${source}")
+    endif()
+  endforeach()
+
   set(objects "")
-  if(cu_sources)
-    add_library(${name}_kernels OBJECT ${cu_sources})
-    set_target_properties(
-      ${name}_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_ARCHITECTURES
-                                                              "${archs}")
-    target_compile_definitions(${name}_kernels PRIVATE ${definitions})
-    target_include_directories(${name}_kernels PRIVATE "${models_dir}")
-    _modeling_v2_apply_compile_deps(${name}_kernels ${deps})
-    list(APPEND objects ${name}_kernels)
+  set(all_archs "")
+  if(unit_sources)
+    list(APPEND groups unit)
+    set(group_archs_unit "${archs}")
+    set(group_sources_unit "${unit_sources}")
   endif()
+  foreach(key IN LISTS groups)
+    if(key STREQUAL "unit")
+      set(library ${name}_kernels)
+    else()
+      set(library ${name}_kernels_${key})
+    endif()
+    add_library(${library} OBJECT ${group_sources_${key}})
+    set_target_properties(
+      ${library} PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_ARCHITECTURES
+                                                         "${group_archs_${key}}")
+    target_compile_definitions(${library} PRIVATE ${definitions})
+    target_include_directories(${library} PRIVATE "${models_dir}")
+    _modeling_v2_apply_compile_deps(${library} ${deps})
+    list(APPEND objects ${library})
+    if(key STREQUAL "placeholder")
+      target_compile_definitions(${library} PRIVATE PLACEHOLDER_KERNELS)
+    else()
+      list(APPEND all_archs ${group_archs_${key}})
+    endif()
+  endforeach()
   if(cpp_sources)
     add_library(${name}_ops OBJECT ${cpp_sources})
     set_target_properties(${name}_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -456,7 +513,8 @@ function(
   endif()
   set_property(GLOBAL APPEND PROPERTY MODELING_V2_${family}_OBJECTS ${objects})
   set_property(GLOBAL APPEND PROPERTY MODELING_V2_${family}_DEPS ${deps})
-  set_property(GLOBAL APPEND PROPERTY MODELING_V2_${family}_ARCHS ${archs})
+  set_property(GLOBAL APPEND PROPERTY MODELING_V2_${family}_ARCHS ${archs}
+                                                                 ${all_archs})
 endfunction()
 
 # Decide whether a unit builds: "" when it does, otherwise why not.

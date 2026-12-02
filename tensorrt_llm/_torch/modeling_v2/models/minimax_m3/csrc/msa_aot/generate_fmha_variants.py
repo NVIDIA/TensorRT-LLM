@@ -16,8 +16,8 @@
 
 The MSA package fmha_sm100 (fetched and patched by CMake, see the msa entry of 3rdparty/fetch_content.json)
 compiles each FMHA variant at run time from two jinja
-templates. The opt-in ahead-of-time build compiles the variants the MiniMax-M3.1 targets call: this script
-renders those templates for the variants in VARIANTS into the output directory, with the parameters
+templates. The optional ahead-of-time build (off by default) compiles the variants the MiniMax-M3.1 targets call:
+this script renders those templates for the variants in VARIANTS into the output directory, with the parameters
 the package's jit.py would use, and the CMake file in this directory runs it at configure time and
 compiles the rendered sources with jit.py's flags. Files are rewritten only when their content
 changes, so an unchanged render does not rebuild anything.

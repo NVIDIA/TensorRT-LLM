@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax-M3 MSA context-row select and mixed-step host trims, bitwise against the stock paths.
+"""MiniMax-M3 MSA context-row select and mixed-step host trims against the stock paths: bit for bit where the path does
+no floating point arithmetic (selection, CSR build, block counts), within a derived band for the attention output.
 
 * the prefill tile select (minimax_m31_select_prefill_tile, sm_103) against minimax_m3_select_blocks;
 * the pure-prefill select_blocks path against the stock path;
@@ -13,6 +14,9 @@ import types
 
 import pytest
 import torch
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa import msa_indexer
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.msa_utils import (
@@ -78,6 +82,8 @@ def _plan_k_tiles(max_kv_len: int) -> int:
 # --------------------------------------------------------------------------------------------- per_token_valid_blocks
 
 
+# MV2-EXCEPTION(unit-test): bit identity with the torch expansion it replaced is this function's contract: it does no
+# floating point arithmetic (integer per-token block counts)
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("with_offset", [True, False])
@@ -157,6 +163,8 @@ def tile_all_rows(monkeypatch):
     monkeypatch.setattr(msa_indexer, "PREFILL_SELECT_TILE_MIN_BLOCKS", 1)
 
 
+# MV2-EXCEPTION(unit-test): bit identity with select_blocks_from_maxscore is this op's contract: it does no floating
+# point arithmetic (a top-16 index selection comparing the same fp32 scores, ties to the smaller block)
 @needs_tile
 @pytest.mark.parametrize("prefix", [1024, 600_000])
 @pytest.mark.parametrize("chunk", [1, 256, 16_384])
@@ -170,6 +178,8 @@ def test_tile_select_matches_stock_causal_chunk(tile_all_rows, prefix, chunk, ki
     _assert_tile_matches_stock(scores, n_valid, 0, 1)
 
 
+# MV2-EXCEPTION(unit-test): bit identity with select_blocks_from_maxscore is this op's contract: it does no floating
+# point arithmetic (a top-16 index selection comparing the same fp32 scores, ties to the smaller block)
 @needs_tile
 @pytest.mark.parametrize(("init_blocks", "local_blocks"), [(0, 0), (0, 1), (20, 8)])
 @pytest.mark.parametrize("kind", ["randn", "ties", "fp16ties", "nonfinite"])
@@ -232,6 +242,9 @@ def _proxy_plan(fmha_sm100, qo, kv, off, *, segmented, kv_indices):
     return plan, kv_indices
 
 
+# MV2-EXCEPTION(unit-test): bit identity with the stock select path is this path's contract: it does no floating point
+# arithmetic of its own (the same proxy kernel and plan score both paths; they differ in the score buffer's pre-fill
+# and in a top-16 selection comparing the same scores)
 @needs_sm100f
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
 @pytest.mark.parametrize(
@@ -374,6 +387,8 @@ def _run_csr_attention(case, topk, monkeypatch, reuse: bool) -> torch.Tensor:
     return out
 
 
+# MV2-EXCEPTION(unit-test): bit identity of the CSR with sparse.build_k2q_csr is this path's contract: it does no
+# floating point arithmetic (an integer key-to-query CSR and work schedule)
 @needs_sm100f
 @pytest.mark.parametrize(
     ("prefixes", "chunks"),
@@ -410,23 +425,29 @@ def test_reused_k2q_csr_workspace_matches_build_k2q_csr(monkeypatch, prefixes, c
         assert sched.work_capacity == ref.work_capacity
         assert torch.equal(sched.work_count, ref.work_count)
         assert torch.equal(sched.split_counts, ref.split_counts)
-        # Work items are appended in atomic order, so the list is compared as a set; the attention
-        # outputs below are compared bitwise.
+        # Work items are appended in atomic order, so the list is compared as a set.
         work = int(ref.work_count.item())
         assert sorted(map(tuple, sched.scheduler_metadata[:work].tolist())) == sorted(
             map(tuple, ref.scheduler_metadata[:work].tolist())
         )
     assert metadata._msa_csr_workspace is not None
 
+    # Tolerance: atol = 2**-15 * max|stock|, rtol = 2**-7. Both runs are the same attention kernel on the same CSR
+    # (checked above); they can differ only in the order the work items' fp32 partials are combined (the schedule is
+    # appended in atomic order), which moves the fp32 result by a few fp32 ulps of the largest partial (far below
+    # 2**-15 of the largest output for any split count the schedule makes), and the final bf16 rounding by at most
+    # one ulp of the output (rtol). A stale workspace attends to other blocks and moves outputs by their own size.
+    def assert_matches(got, want, what):
+        atol = 2**-15 * float(want.float().abs().max())
+        assert_close_to_reference(got, want, atol=atol, rtol=2**-7, what=what)
+
     stock = _run_csr_attention(case, topk, monkeypatch, reuse=False)
-    assert torch.equal(_run_csr_attention(case, topk, monkeypatch, reuse=False), stock), (
-        "stock path not deterministic"
-    )
-    assert torch.equal(_run_csr_attention(case, topk, monkeypatch, reuse=True), stock)
+    assert_matches(_run_csr_attention(case, topk, monkeypatch, reuse=True), stock, "reused")
     # A second layer's table on the same (now warm) workspace.
     want_other = _run_csr_attention(case, other, monkeypatch, reuse=False)
-    assert torch.equal(_run_csr_attention(case, other, monkeypatch, reuse=True), want_other)
-    assert torch.equal(_run_csr_attention(case, topk, monkeypatch, reuse=True), stock)
+    got_other = _run_csr_attention(case, other, monkeypatch, reuse=True)
+    assert_matches(got_other, want_other, "second layer")
+    assert_matches(_run_csr_attention(case, topk, monkeypatch, reuse=True), stock, "first again")
 
 
 # ------------------------------------------------------------------------ NVFP4 attention combined straight into place

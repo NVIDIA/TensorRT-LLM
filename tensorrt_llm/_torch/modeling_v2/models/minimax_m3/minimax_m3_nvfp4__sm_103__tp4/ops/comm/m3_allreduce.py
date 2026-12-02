@@ -43,6 +43,33 @@ class M3AllReduce(OpWrapper):
     def __call__(self, x: torch.Tensor, comm: AllReduce, params: Optional[AllReduceParams]):
         return comm(x, all_reduce_params=params)
 
+    def is_valid(self, x: torch.Tensor, comm: AllReduce, params: Optional[AllReduceParams]) -> None:
+        """The fused residual add + RMSNorm reads ``params.residual`` and ``params.norm_weight`` as packed memory of
+        ``x``'s dtype through raw pointers (only ``x`` is made contiguous; the Lamport / NCCL paths check neither dtype
+        nor shape nor stride, ``thop/allreduceOp.cpp``): another dtype, shape or stride is read as other memory."""
+        if params is None:
+            return
+        residual, norm_weight = (
+            getattr(params, "residual", None),
+            getattr(params, "norm_weight", None),
+        )
+        if residual is not None:
+            assert (
+                residual.dtype == x.dtype and residual.shape == x.shape and residual.is_contiguous()
+            ), (
+                f"residual must be a contiguous {x.dtype} {tuple(x.shape)}, got {residual.dtype} "
+                f"{tuple(residual.shape)} contiguous={residual.is_contiguous()}"
+            )
+        if norm_weight is not None:
+            assert (
+                norm_weight.dtype == x.dtype
+                and norm_weight.is_contiguous()
+                and norm_weight.numel() == x.shape[-1]
+            ), (
+                f"norm_weight must be {x.shape[-1]} contiguous {x.dtype} elements, got {norm_weight.dtype} "
+                f"{tuple(norm_weight.shape)} contiguous={norm_weight.is_contiguous()}"
+            )
+
     def reference(self, xs, comm: AllReduce, params: Optional[AllReduceParams]):
         """``xs``: every rank's ``x`` in rank order (a collective's reference takes the group's inputs)."""
         total = torch.stack([x.float() for x in xs]).sum(0)

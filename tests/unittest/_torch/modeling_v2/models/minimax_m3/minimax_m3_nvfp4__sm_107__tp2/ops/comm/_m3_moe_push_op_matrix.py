@@ -6,15 +6,21 @@ The decode forward's MoE boundary (MOE_PUSH rows): the engine pushes its bf16 su
 the boundary's multicast exchange while it writes it, and the boundary all-reduce runs with ``prepushed`` 2, reading
 the pushed words instead of loading and pushing the rows itself. Certified against the unpushed boundary the target
 runs otherwise: the same engine call without ``arp``, then ``m3_mc_allreduce_norm`` with ``prepushed`` 0. Every
-output must be bit for bit the same: the engine's own output tensor, the updated residual, the normed rows and, with
-``quant``, the MXFP8 hand-off it publishes. Both read the same bf16 words, so the reduction and the norm see equal
-inputs; any difference is a push that stored the wrong word, slot or parity.
+output must be byte for byte the same: the engine's own output tensor, the updated residual, the normed rows and,
+with ``quant``, the MXFP8 hand-off it publishes. That is the push's contract, and the push does no floating point
+arithmetic: it is pure stores of values computed elsewhere. The engine's finalize computes its BF16 output words the
+same way with or without ``arp`` and only also stores each word into the exchange slot (``kernels/m3_moe/
+m3_moe_kernel.py``: "every output word is also pushed"), the slot the unpushed boundary would otherwise store the same
+word into itself. Both paths then run the same boundary kernel over the same words, so any difference is a push that
+stored the wrong word, slot or parity. (Each op's arithmetic is checked against its reference in its
+own test: ``ops/moe/test_modeling_v2_m3_moe_engine.py``, ``test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py``.)
 
 Each rank holds its own expert shard (operand seed per rank) and the same hidden rows, residual and norm weight, as
 the TP2 decode step does. Eager calls alternate pushed and unpushed in both orders so both call parities of the
 exchange are exercised; a CUDA graph of the pushed engine + boundary is replayed on fresh rows against eager
-unpushed references. The engine's early PDL release (EARLY_AR, the target's default) is checked against the release
-after the push: scheduling only, the same bits.
+unpushed references (kept: the exchange's parity must advance across replays, which belongs to no single op). The
+engine's early PDL release (EARLY_AR, the target's default) is checked against the release after the push: it only
+moves when the boundary may start, so a premature release shows as a boundary that read words not yet pushed.
 
 Its own launcher, as ``_m3_mc_allreduce_norm_op_matrix.py`` is: run plainly it spawns one rank process per device
 in CUDA_VISIBLE_DEVICES and kills them all on the first failure or on the deadline (a rank whose peer never pushes
@@ -300,7 +306,7 @@ def _run_one_rank() -> int:
     assert WORLD == 2, f"the push is certified at 2 ranks, got {WORLD}"
 
     import tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_mc_allreduce as _ar  # noqa: E501
-    import tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_prequant as _pq  # noqa: E501
+    import tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.m3_prequant as _pq  # noqa: E501
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.comm.m3_mc_allreduce_norm import (  # noqa: E501
         sf_written as _sf_written,
     )

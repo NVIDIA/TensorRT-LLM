@@ -522,10 +522,10 @@ def m3_mx_gemv_kernel(
     prod: cutlass.Constexpr[bool],
     # PO_* bitmask (split > 1 with ar_push only); 0: the push epilogue as before
     push_opt: cutlass.Constexpr[int],
-    # gu_swiglu (DMLP_MX14): the weight is a gate_up projection with its rows interleaved per 128-row tile (rows 0..63
-    # = gate features 64 i .. 64 i + 63, rows 64..127 = their up rows; op.gu_interleave). The owners pair each gate
-    # row with its up row (the RoPE ownership) and store swigluoai(bf16(gate), bf16(up)) into y [M, N / 2] instead of
-    # the rows. Split > 1 only (the totals reach the epilogue through the mailbox).
+    # gu_swiglu (no caller in this target: every compile passes False): the weight is a gate_up projection with its
+    # rows interleaved per 128-row tile (rows 0..63 = gate features 64 i .. 64 i + 63, rows 64..127 = their up rows).
+    # The owners pair each gate row with its up row (the RoPE ownership) and store swigluoai(bf16(gate), bf16(up))
+    # into y [M, N / 2] instead of the rows. Split > 1 only (the totals reach the epilogue through the mailbox).
     gu_swiglu: cutlass.Constexpr[bool],
 ):
     k_tiles = num_k_tiles(k_in)

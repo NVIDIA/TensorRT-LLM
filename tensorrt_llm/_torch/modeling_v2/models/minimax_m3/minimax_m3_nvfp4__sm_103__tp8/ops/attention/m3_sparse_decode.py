@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code as minimax_m3_nvfp4__sm_103__tp4/ops/attention/m3_sparse_decode.py except the
+# module its reference imports and the head count in its note; not moved to the family because it imports this
+# ModelCore's ops/triton_sparse_decode and ops/attention/m3_sparse_decode_lc8 (8 query heads per rank), which differ
+# between the ModelCores.
 """This target's block-sparse decode attention (Triton, with the one-launch long-context route)."""
 
 from __future__ import annotations

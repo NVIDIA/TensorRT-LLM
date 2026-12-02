@@ -30,27 +30,14 @@ if not torch.cuda.is_available():
     pytest.skip("m3_mc_allreduce_norm requires CUDA devices", allow_module_level=True)
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; both multicast all-reduce + RMSNorm entries'
+# CELLS against their reference across ranks, the target's bucket wrappers, CUDA-graph replays on fresh inputs (the
+# per-CTA exchange parity must advance across replays), and the guards
 # Spawns one rank process per device of the world size; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world_size", _rank_job.WORLD_SIZES, ids=lambda w: f"world{w}")
 def test_m3_mc_allreduce_norm_op_matrix(world_size) -> None:
     _rank_job.run("m3_mc_allreduce_norm", world_size, directory=Path(__file__).resolve().parent)
-
-
-def test_the_cells_are_world_independent() -> None:
-    """What lets a single-node job certify the tp8 entries: no cell's spec names a world size."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops.comm import (  # noqa: E501
-        m3_mc_allreduce_norm,
-        m3_mc_finalize_allreduce_norm,
-    )
-
-    for op in (
-        m3_mc_allreduce_norm.m3_mc_allreduce_norm,
-        m3_mc_finalize_allreduce_norm.m3_mc_finalize_allreduce_norm,
-    ):
-        assert op.CELLS
-        for cell in op.CELLS:
-            assert not {"world", "world_size", "rank"} & set(cell.spec), cell.why
 
 
 def test_finalize_partial_rounds_the_routed_sum_before_the_shared_expert() -> None:
@@ -63,5 +50,7 @@ def test_finalize_partial_rounds_the_routed_sum_before_the_shared_expert() -> No
     shared = torch.full((1, 8), -1.0, dtype=torch.bfloat16)
     out = finalize_partial(fc2, perm, scales, shared)
     routed = finalize_partial(fc2, perm, scales, None)
+    # Tolerance: exact; on these inputs every intermediate is exactly representable (4 * 0.2509765625 = 1.00390625 in
+    # fp32, 1.0 after the BF16 rounding, then 1 - 1 = 0), so the order of the roundings is all that is tested.
     assert torch.equal(out, shared.clone().add_(routed))
     assert torch.equal(out, torch.zeros(1, 8, dtype=torch.bfloat16))

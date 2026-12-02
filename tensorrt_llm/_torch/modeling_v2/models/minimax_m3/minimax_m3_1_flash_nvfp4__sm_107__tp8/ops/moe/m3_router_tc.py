@@ -10,6 +10,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 _E4M3_MAX = 448.0
 _E2M1_MAX = 6.0
@@ -119,7 +120,7 @@ class M3RouterTc(OpWrapper):
     def __call__(
         self, x: torch.Tensor, w: torch.Tensor, sf_scale: Optional[torch.Tensor], pdl: bool
     ) -> list[torch.Tensor]:
-        return torch.ops.trtllm.minimax_m3_router_tc(x, w, sf_scale, pdl)
+        return family_ops().minimax_m3_router_tc(x, w, sf_scale, pdl)
 
     def reference(
         self, x: torch.Tensor, w: torch.Tensor, sf_scale: Optional[torch.Tensor], pdl: bool

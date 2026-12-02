@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate: the TP2 per-rank projection shapes and rows up to 48 (served_max_rows) on this ModelCore's GEMV host
+# module ops/mx_gemv/op.py (its split / ring table per shape and its compile cache); the TP8 copy serves its shapes up
+# to 8 rows on its own module.
 """The decode MXFP8 x MXFP8 GEMV (tcgen05, block-scaled, CuTe DSL) on an activation its producer already quantized."""
 
 from __future__ import annotations

@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_select_long_dsl entry of the MiniMax-M3.1-Flash sm_107 tp2 and tp8 targets: the long-row top-16
-select from one 384-thread CTA per row, against the reference and bit for bit against the 1024-thread m3_select_long
-the target pairs it with, on every cell. On tp2 also at the two KV heads per rank the target runs, plus the K7 rows."""
+select from one 384-thread CTA per row, against the reference on every cell. On tp2 also at the two KV heads per rank
+the target runs, plus the K7 rows.
+
+Tolerance: exact. The op computes nothing on the scores (they are its input, compared as given), so no selection can
+hinge on a near-tie at some tolerance; exact ties are broken by the lower block index in the op and in the reference
+alike. (The 1024-thread m3_select_long the target pairs it with is held to the same reference by its own test.)"""
 
 import importlib
 import zlib
@@ -113,11 +117,6 @@ def _check_against_both(entry, spec, seed, certify=None) -> None:
     out = entry.op(*args)
     assert out.dtype is torch.int32
     assert torch.equal(out, entry.op.reference(*args)), "selected blocks differ from the reference"
-    # Every row, mass ties included, is the 1024-thread kernel's answer.
-    scores, nvb, _, init_blocks, local_blocks, _ = args
-    long_out = torch.empty_like(out)
-    entry.m3_select_long(scores, nvb, long_out, init_blocks, local_blocks, False)
-    assert torch.equal(out, long_out), "selected blocks differ from m3_select_long"
 
 
 _CELLS = [
@@ -170,7 +169,7 @@ _TP2_SPECS = _tp2_specs()
     ),
 )
 def test_two_kv_heads(spec) -> None:
-    """At two KV heads: the reference's blocks and the 1024-thread kernel's, bit for bit, on every row."""
+    """At two KV heads: the reference's blocks on every row."""
     _check_against_both(ENTRIES[_TP2], spec, zlib.crc32(repr(spec).encode()) % 2**31)
 
 
@@ -188,7 +187,7 @@ _LAYOUTS = [
 
 
 @pytest.mark.parametrize("case", _LAYOUTS)
-def test_layouts_and_widths_match_the_1024_thread_select(case) -> None:
+def test_layouts_and_widths_match_the_reference(case) -> None:
     """Both score layouts the scorer can hand over, at a valid count in each key width."""
     target, layout, valid = case
     entry = ENTRIES[target]
@@ -199,9 +198,8 @@ def test_layouts_and_widths_match_the_1024_thread_select(case) -> None:
         s = s.permute(0, 2, 1).contiguous().permute(0, 2, 1)
     nvb = torch.tensor([valid - (t % 2) for t in range(8)], dtype=torch.int32, device="cuda")
     out = torch.empty(1, 8, entry.topk, dtype=torch.int32, device="cuda").permute(1, 0, 2)
-    ref = torch.empty_like(out)
+    ref = entry.op.reference(s, nvb, torch.empty_like(out), 0, 1, False)
     entry.op(s, nvb, out, 0, 1, False)
-    entry.m3_select_long(s, nvb, ref, 0, 1, False)
     assert torch.equal(out, ref)
 
 

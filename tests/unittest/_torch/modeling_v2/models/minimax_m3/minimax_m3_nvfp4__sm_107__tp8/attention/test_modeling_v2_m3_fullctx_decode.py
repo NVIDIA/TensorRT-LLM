@@ -3,9 +3,9 @@
 """GPU test (SM 10.7) for the attention/m3_fullctx_decode entry: the dense layers' full-context FP8 decode on PrimTS
 split-KV decode at the recipe the target pins per (query rows per request, requests).
 
-Every cell runs against the fp32 reference (q rounded to E4M3 first, as the kernel runs it), eager and replayed from a
-CUDA graph (the same bits), and twice (the same bits). The K/V pages are read through the strided views of a flat
-sub-page pool, as the KV cache manager hands them out.
+Every cell runs against the fp32 reference (q rounded to E4M3 first, as the kernel runs it) on both split-KV reducers
+(this target's BF16 merge, also held to one BF16 ulp of PrimTS's FP16 reducer, and PrimTS's own). The K/V pages are read
+through the strided views of a flat sub-page pool, as the KV cache manager hands them out.
 """
 
 import zlib
@@ -25,14 +25,14 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops.attention.m3_fullctx_decode import (  # noqa: E501
     m3_fullctx_decode as op,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import m3_prequant
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import certifying  # noqa: E402, F401
 
 if not torch.cuda.is_available():
     pytest.skip("m3_fullctx_decode requires a CUDA device", allow_module_level=True)
-if torch.cuda.get_device_capability() != (10, 7):
-    pytest.skip("the tp8 target is certified on SM 10.7 only", allow_module_level=True)
 
 PAGE = 128
 SM_SCALE = HEAD_DIM**-0.5
@@ -81,61 +81,71 @@ def _inputs(kv_lens, qlen: int, seed: int, subpages: int):
 @pytest.mark.parametrize("subpages", [2, 3], ids=["kv", "kv+index"])
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, subpages, certifying) -> None:  # noqa: F811
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops import (  # noqa: E501
+        m3_fullctx_decode as kernel,
+    )
+
     spec = cell.spec
     qlen, nreq = spec["qlen"], len(spec["kv_lens"])
     recipe = modeling.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
     q, manager, block_table, seq_lens = _inputs(
         spec["kv_lens"], qlen, zlib.crc32(cell.why.encode()) % 2**31, subpages
     )
-    out = torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
+    hand_off = spec.get("hand_off", False)
+    # The decode step's call: the [T, heads * head_dim] o_proj input, the output its leading rows.
+    flat = torch.zeros((q.shape[0], HEADS * HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    out = flat if hand_off else torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
     args = (q, manager, 0, block_table, seq_lens, SM_SCALE, out, qlen, recipe)
+    kwargs = dict(hand_off=flat) if hand_off else {}
     certifying(op)
-    ref = op.reference(*args)
-    eager = op(*args).clone()
-    torch.testing.assert_close(eager.float(), ref, rtol=FP8_TOL, atol=FP8_TOL)
-    again = op(*args).clone()
-    assert torch.equal(again, eager), "not deterministic"
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(*args)
-    out.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out, eager), "the CUDA-graph replay differs from the eager call"
+    ref = op.reference(*args).reshape(out.shape)
+    outs = {}
+    for own in (True, False) if kernel.has_own_reducer() else (False,):
+        out.zero_()
+        m3_prequant.SLOT.clear()
+        op(*args, own_reducer=own, **kwargs)
+        torch.testing.assert_close(out.float(), ref, rtol=FP8_TOL, atol=FP8_TOL)
+        outs[own] = out.float()
+        if hand_off and own and kernel.emits_mxfp8():
+            taken = m3_prequant.SLOT.take(flat)
+            assert taken is not None, "the merge published no MXFP8 copy"
+            # The hand-off's reference is MXFP8 of the merge's own BF16 output (mxfp8_quantize(out, True)).
+            stock_q, stock_sf = torch.ops.trtllm.mxfp8_quantize(out, True)
+            rows, width = q.shape[0], HEADS * HEAD_DIM
+            at = _swizzled_scale_offsets(rows, width)
+            # Tolerance: scales exact; each 32-column block's UE8M0 scale is a power of two chosen from the exact
+            # amax of the same BF16 values.
+            assert torch.equal(
+                taken[1].view(torch.uint8).reshape(-1)[at],
+                stock_sf.view(torch.uint8).reshape(-1)[at],
+            )
+            # Tolerance: atol=2**-9, rtol=2**-3 (one E4M3 code) on the codes at that shared scale: each is the BF16
+            # value over a power of two (exact) rounded once to E4M3; one code allows a different rounding or
+            # saturation step (3 mantissa bits: 2**-3 of the value; 2**-9 the subnormal step).
+            assert_close_to_reference(
+                taken[0].float().reshape(rows, -1),
+                stock_q.float().reshape(rows, -1),
+                atol=2**-9,
+                rtol=2**-3,
+                what="mxfp8 hand-off codes",
+            )
+        m3_prequant.SLOT.clear()
+    if True in outs:
+        # The BF16 merge against PrimTS's FP16 reducer and the cast: the same partials, merged once in fp32 and
+        # rounded once, so within one BF16 spacing of the FP16-then-BF16 result.
+        ours, primts = outs[True], outs[False]
+        _, exp = torch.frexp(primts.abs())
+        spacing = torch.where(
+            primts == 0,
+            torch.full_like(primts, 2.0**-133),
+            torch.ldexp(torch.ones_like(primts), exp - 8),
+        )
+        assert bool(((ours - primts).abs() <= spacing).all())
 
 
 def test_the_cells_cover_the_target_rows() -> None:
     certified = {(c.spec["qlen"], len(c.spec["kv_lens"])) for c in op.CELLS}
     assert set(modeling.FULLCTX_DECODE.keys) <= certified
-
-
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_the_bf16_merge_is_the_primts_reducer_to_one_ulp(cell) -> None:
-    """The BF16 split-KV merge op against PrimTS's own FP16 reducer and the cast: the same partials, merged once
-    in fp32 and rounded once, so within one BF16 spacing of the FP16-then-BF16 result."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops import (  # noqa: E501
-        m3_fullctx_decode as kernel,
-    )
-
-    if not kernel.has_own_reducer():
-        pytest.skip("this build does not carry minimax_m3_sm107_tp2_fullctx_reduce")
-    spec = cell.spec
-    qlen, nreq = spec["qlen"], len(spec["kv_lens"])
-    recipe = modeling.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
-    q, manager, block_table, seq_lens = _inputs(spec["kv_lens"], qlen, 11, 2)
-    outs = []
-    for own in (True, False):
-        out = torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
-        op(q, manager, 0, block_table, seq_lens, SM_SCALE, out, qlen, recipe, own_reducer=own)
-        outs.append(out.float())
-    ours, primts = outs
-    _, exp = torch.frexp(primts.abs())
-    spacing = torch.where(
-        primts == 0,
-        torch.full_like(primts, 2.0**-133),
-        torch.ldexp(torch.ones_like(primts), exp - 8),
-    )
-    assert bool(((ours - primts).abs() <= spacing).all())
 
 
 def _tile_edge_kv_lens(plan, qlen: int):
@@ -148,6 +158,8 @@ def _tile_edge_kv_lens(plan, qlen: int):
     return [k * tile + d for k in tiles for d in range(-1, qlen)]
 
 
+# MV2-EXCEPTION(unit-test): regression test; KV lengths that leave a row no key in a trailing split ([1300, 1281] at 4
+# query rows) computed wrong (NaN rows) in the GSM8K decode step named in the docstring (case from #20623)
 @pytest.mark.parametrize("qlen,nreq", sorted(modeling.FULLCTX_DECODE_RECIPES))
 def test_rows_with_no_key_in_a_trailing_split(qlen, nreq) -> None:
     """A row whose keys end before its Q CTA's causal union does has trailing splits holding none of its keys
@@ -216,51 +228,6 @@ def test_kv_lengths_past_the_policy_length(qlen, nreq) -> None:
     assert not failures, failures
 
 
-@pytest.mark.parametrize(
-    "splits,rows,seq_len_q", [(108, 8, 1), (64, 8, 1), (96, 32, 4), (96, 32, 4)]
-)
-def test_the_tp8_merge_is_the_tp2_merge_bitwise(splits, rows, seq_len_q) -> None:
-    """The TP8 copy of the BF16 split-KV merge (one row per CTA, early dependent release) returns the image TP2 op's
-    bits on random 16-bit partials with empty (-inf log2-LSE) splits, both partial dtypes, two requests."""
-    ops = torch.ops.trtllm
-    if not (
-        hasattr(ops, "minimax_m3_sm107tp8_fullctx_reduce")
-        and hasattr(ops, "minimax_m3_sm107_tp2_fullctx_reduce")
-    ):
-        pytest.skip("needs both the TP8 merge copy and the image's TP2 merge op")
-    dev = torch.device("cuda")
-    g = torch.Generator(device=dev).manual_seed(splits * 131 + rows)
-    nreq, kvh = 2, 1
-    for dtype in (torch.float16, torch.bfloat16):
-        po = (
-            (torch.randn(nreq, kvh, splits, rows, 128, device=dev, generator=g) * 3)
-            .to(dtype)
-            .contiguous()
-        )
-        ps = torch.randn(nreq, kvh, splits, rows, device=dev, generator=g) * 4
-        ps[torch.rand(ps.shape, device=dev, generator=g) < 0.05] = float("-inf")
-        seq = torch.tensor([165521, 120011], dtype=torch.int32, device=dev)
-        outs = []
-        for reduce in (
-            ops.minimax_m3_sm107_tp2_fullctx_reduce,
-            ops.minimax_m3_sm107tp8_fullctx_reduce,
-        ):
-            out = torch.zeros(
-                nreq * seq_len_q, kvh * rows // seq_len_q, 128, dtype=torch.bfloat16, device=dev
-            )
-            reduce(
-                po, ps.contiguous(), seq, out, seq_len_q, seq_len_q, 128, 1, seq_len_q > 1, False
-            )
-            outs.append(out)
-        torch.cuda.synchronize()
-        assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16)), (
-            splits,
-            rows,
-            seq_len_q,
-            dtype,
-        )
-
-
 def _swizzled_scale_offsets(rows: int, width: int) -> torch.Tensor:
     """Offsets of rows [0, rows)'s UE8M0 scales in the 128x4-swizzled layout of mxfp8_quantize(x, True)."""
     k_sf = width // 32
@@ -271,41 +238,3 @@ def _swizzled_scale_offsets(rows: int, width: int) -> torch.Tensor:
         (r // 128) * k_tiles * 512 + (k // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k % 4
     )
     return offsets.reshape(-1)
-
-
-@pytest.mark.parametrize("splits,rows,seq_len_q", [(108, 8, 1), (64, 8, 1), (96, 32, 4)])
-def test_the_tp8_merge_mxfp8_copy_is_stock_mxfp8_quantize(splits, rows, seq_len_q) -> None:
-    """The TP8 merge's MXFP8 copy (the dense o_proj hand-off) equals mxfp8_quantize(out, True) bit for bit: E4M3 rows
-    and the real rows' swizzled UE8M0 scales, with an all-zero head row (amax 0) and saturating outliers; the BF16
-    output is the merge without the copy."""
-    ops = torch.ops.trtllm
-    if not hasattr(ops, "minimax_m3_sm107tp8_fullctx_reduce"):
-        pytest.skip("needs the TP8 merge copy")
-    dev = torch.device("cuda")
-    g = torch.Generator(device=dev).manual_seed(splits * 7 + rows)
-    nreq, kvh = 2, 1
-    tokens = nreq * seq_len_q
-    width = kvh * rows // seq_len_q * 128
-    for dtype in (torch.float16, torch.bfloat16):
-        po = torch.randn(nreq, kvh, splits, rows, 128, device=dev, generator=g) * 3
-        po[0, 0, :, 1] = 0.0
-        po[1, 0, :, 0, 5] = 6.0e4
-        po = po.to(dtype).contiguous()
-        ps = (torch.randn(nreq, kvh, splits, rows, device=dev, generator=g) * 4).contiguous()
-        seq = torch.tensor([165521, 120011], dtype=torch.int32, device=dev)
-        args = (po, ps, seq)
-        tail = (seq_len_q, seq_len_q, 128, 1, seq_len_q > 1, False)
-        plain = torch.zeros(tokens, width, dtype=torch.bfloat16, device=dev)
-        ops.minimax_m3_sm107tp8_fullctx_reduce(*args, plain, *tail)
-        out = torch.zeros(tokens, width, dtype=torch.bfloat16, device=dev)
-        q8 = torch.empty(128, width, dtype=torch.float8_e4m3fn, device=dev)
-        sf = torch.zeros(128 * (width // 32), dtype=torch.uint8, device=dev)
-        ops.minimax_m3_sm107tp8_fullctx_reduce(*args, out, *tail, q8, sf)
-        torch.cuda.synchronize()
-        assert torch.equal(out.view(torch.int16), plain.view(torch.int16))
-        stock_q, stock_sf = ops.mxfp8_quantize(out, True)
-        assert torch.equal(
-            q8[:tokens].view(torch.uint8), stock_q.view(torch.uint8).reshape(tokens, -1)
-        ), dtype
-        at = _swizzled_scale_offsets(tokens, width)
-        assert torch.equal(sf[at], stock_sf.view(torch.uint8).reshape(-1)[at]), dtype

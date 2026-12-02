@@ -132,7 +132,7 @@ constexpr int kSmemBlk = kSmemSeg + kMaxSegs * 40;
 constexpr int kSmemBar = kSmemBlk + kMaxBlocks * 16;
 constexpr int kSmemMisc = kSmemBar + 512;
 constexpr int kSmemBytes = kSmemMisc + 64;
-static_assert(kSmemBytes <= 227 * 1024, "the main kernel's dynamic shared memory exceeds the SM10x opt-in limit");
+static_assert(kSmemBytes <= 227 * 1024, "the main kernel's dynamic shared memory exceeds the SM10x per-block maximum");
 
 constexpr uint32_t kTmemCols = 512;
 // Lane = query (row 16 r + head). S buffer b: fp32, column = key, of the blocks x with x % 2 = b; WG g's P (FP16 pairs,
@@ -1631,9 +1631,8 @@ __global__ void __launch_bounds__(256, 2) own_t_merge_wide(Params const p, Ws co
 #endif // MINIMAX_M3_OWN_T_ENABLED
 }
 
-// DEP_OWNT_FASTPLAN: the main kernel's plan derives the union's block weights (kFastPlan) when they are fixed
-// (kFixedBlockWeights) and the caller allows it; otherwise (the kill switch, or weights that are not fixed) they are
-// loaded. Both give the same split, bitwise.
+// The main kernel's plan derives the union's block weights (kFastPlan) when they are fixed (kFixedBlockWeights) and the
+// caller allows it; otherwise they are loaded. Both give the same split, bitwise.
 bool fastPlan(bool allowed)
 {
     return kFixedBlockWeights && allowed;

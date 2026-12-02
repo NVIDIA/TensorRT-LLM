@@ -153,7 +153,7 @@ constexpr int kBuckets = fa::NUM_BUCKETS; // 2048
 constexpr int kSmemBytes = 32768;
 
 // Privatized pass histograms per CTA: kCopies (a kernel template parameter) copies, one per group of warps; 8 (V4K8,
-// default) or 4 (TRTLLM_M31_DISABLE_TOPPDET_K8).
+// default) or 4 (the caller's choice).
 template <int kCopies>
 constexpr size_t dynSmemBytes()
 {

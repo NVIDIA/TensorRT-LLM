@@ -27,10 +27,9 @@ from both domains on every CTA. This variant (kernel m31_local_moe_kernel.py, LO
 - plan: local_plan.make_domain_phase_plan gives domain p's CTAs exactly half p's FC1 units and FC2 blocks; every
   unit's split stage (head + tail sums) is the stock plan's (local_plan.split_structure), so outputs are bit-identical.
 
-Package: the TP8 target's ``local_moe`` (see ``aot_sources``).
-Kill switch TRTLLM_M31_DISABLE_LOCAL_MOE (read at state build, i.e. load / capture time): :func:`make_state` builds
-the stock :class:`M3MoeState` instead (its own CUDA graphs, stock weights only). Both states log an engagement line.
-The variant compiles under its own AOT key ("m31_local_moe ...").
+Package: the TP8 target's ``local_moe`` (see ``aot_sources``). :func:`make_state` decides at state build (load /
+capture time) between the variant and the stock :class:`M3MoeState` (other row counts, no shared expert); both log an
+engagement line. The variant compiles under its own AOT key ("m31_local_moe ...").
 """
 
 from __future__ import annotations
@@ -45,29 +44,18 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.m3ll import locality as _locality
 
 from ..kernels.m3_moe import op as _stock
-from ..m31_switches import m31_disabled
 from . import local_plan
 
-# The stock engine's four 8-row tunings in the variant's kernel (k128, sfa_bulk, xdefer, b1split), all on. Kill switch
-# TRTLLM_M31_DISABLE_TP8_MOETUNE=1 (none: the variant's original config and kernel). A tuning is set (as the kernel's
-# local_* key) only where the stock engine has it on at these rows, so the stock kill switches
-# TRTLLM_M31_DISABLE_MOE_{SFA_BULK,K128,XDEFER,B1SPLIT} still turn it off.
+# The stock engine's four 8-row tunings in the variant's kernel (k128, sfa_bulk, xdefer, b1split), all on. A tuning is
+# set (as the kernel's local_* key) only where the stock engine has it on at these rows.
 TUNES = ("k128", "sfa_bulk", "xdefer", "b1split")
-TUNES_DEFAULT = TUNES
-
-
-def tune_request() -> tuple:
-    """The tunings asked for, in TUNES order."""
-    if m31_disabled("TP8_MOETUNE"):
-        return ()
-    return TUNES_DEFAULT
 
 
 def _apply_tunes(cfg: dict, stock_cfg: dict) -> dict:
     """Set the kernel's local_* key of each requested tuning the stock engine has on at these rows (stock_cfg = the
     inherited M3MoeState config); returns {tuning: "on" | "held (stock off)"}."""
     got = {}
-    for t in tune_request():
+    for t in TUNES:
         ok = bool(stock_cfg.get(t)) and (t != "sfa_bulk" or bool(stock_cfg.get("sfa_cp")))
         if ok:
             cfg["local_" + t] = 1
@@ -133,10 +121,6 @@ _PLACED: Dict[tuple, tuple] = {}
 _LOGGED: set = set()
 
 
-def local_moe_enabled() -> bool:
-    return not m31_disabled("LOCAL_MOE")
-
-
 def _log(msg: str):
     from tensorrt_llm.logger import logger
 
@@ -144,15 +128,11 @@ def _log(msg: str):
 
 
 def make_state(device, num_tokens: int, shared: bool = True, **kw):
-    """The m3_moe state for ``num_tokens`` rows: the locality variant at LOCAL_TOKENS on a two-domain device unless
-    TRTLLM_M31_DISABLE_LOCAL_MOE, else the stock engine. Decided once here (load / capture time)."""
+    """The m3_moe state for ``num_tokens`` rows: the locality variant at LOCAL_TOKENS on a two-domain device, else the
+    stock engine. Decided once here (load / capture time)."""
     why = None
-    if not local_moe_enabled():
-        why = "TRTLLM_M31_DISABLE_LOCAL_MOE"
-    elif num_tokens not in LOCAL_TOKENS or not shared:
+    if num_tokens not in LOCAL_TOKENS or not shared:
         why = f"tokens={num_tokens} shared={shared} (variant: {sorted(LOCAL_TOKENS)} rows, shared expert on)"
-    elif not _stock.SH20:
-        why = "SH20 off (the variant needs 192 routed + 20 shared CTAs)"
     if why is None:
         st = LocalMoeState(device, num_tokens, **kw)
         key = ("on", torch.device(device).index, num_tokens)
@@ -265,7 +245,7 @@ class LocalMoeState(_stock.M3MoeState):
             local=1,
             local_pd=LOCAL_PD,
             sf2_half_atoms=sf2_half_pad // 512,
-            fc1_geometry=0 if m31_disabled("MOE_FC1_GEOMETRY") else 1,
+            fc1_geometry=1,
         )
         tunes = _apply_tunes(cfg, self.config)  # the 8-row tunings: the kernel's local_* keys
         if timing:

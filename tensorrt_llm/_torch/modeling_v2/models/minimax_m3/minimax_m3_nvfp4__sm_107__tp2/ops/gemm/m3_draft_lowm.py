@@ -97,7 +97,7 @@ class M3DraftLowM(OpWrapper):
         ar: Optional[tuple] = None,
     ) -> torch.Tensor:
         if kind == "d" and ar is not None:
-            # The boundary push (modeling's DRAFT_AR_PUSH_DIRECT): this target's copy of the direct kernel, whose
+            # The boundary push (modeling's M3Eagle3Draft.arm_push): this target's copy of the direct kernel, whose
             # output is FlashInfer's, also stores the rows into the boundary all-reduce's exchange.
             from ..m3_lowm_direct import DirectTactic, run_direct_dense_push
 
@@ -111,7 +111,7 @@ class M3DraftLowM(OpWrapper):
             run_direct_dense(x, weight.t(), out, use_pdl, DirectTactic(*tactic))
         elif own_splitk:
             # The shared split-K kernel (kernels/gemm/m3_lowm_splitk): bit for bit FlashInfer's; with ``ar``
-            # it also pushes the rows into a drafter boundary all-reduce (modeling's DRAFT_AR_PUSH).
+            # it also pushes the rows into a drafter boundary all-reduce (modeling's M3Eagle3Draft.arm_push).
             from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm.m3_lowm_splitk import (
                 SplitKTactic,
                 run_splitk_dense,

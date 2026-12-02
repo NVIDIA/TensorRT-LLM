@@ -30,7 +30,6 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
-from ...m31_switches import m31_disabled
 from .. import m3_report
 
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
@@ -86,20 +85,16 @@ _CONFIGS: Dict[Tuple[int, int], tuple] = {
 # rows): busy -20 us / step on 6 / 6 windows; the routed experts beside it hide most of it.
 # The swept split-8 shared gate_up at 17..32 rows (8.76 -> 7.58 us alone at 32 rows) is not taken: in-model it slowed
 # the 32-row step by 228 us, its 8x CTAs crowding the concurrent routed experts.
-# Kill switch TRTLLM_M31_DISABLE_TP2_GEMVCFG=1 (the table's configs), read at import.
-TP2_GEMVCFG = not m31_disabled("TP2_GEMVCFG")
-_CONFIGS_BY_M: Dict[Tuple[int, int, int], tuple] = (
-    {(6144, 1536, m): (2, 2, 1) for m in range(9, 17)} if TP2_GEMVCFG else {}
-)  # capacity: fixed: the swept rows per projection
+_CONFIGS_BY_M: Dict[Tuple[int, int, int], tuple] = {
+    (6144, 1536, m): (2, 2, 1) for m in range(9, 17)
+}  # capacity: fixed: the swept rows per projection
 # Above 8 tokens (spec-decode verify rows): the shared-expert gate_up splits K over 4 CTAs.
 _CONFIGS_WIDE: Dict[Tuple[int, int], tuple] = {
     (1536, 6144): (4, 12, 1, 1, 0, 1),
 }
 # VRCFG-SWI: the swiglu-prologue calls (bf16 gate | up in) at up to SWIGLU_CFG_MAX_ROWS rows take their own ring: the
 # prologue's per-k-tile quantize shifts the best ring depth. Same split and k-tile order as the table, so bit for bit
-# its output. SM107 sweep (8 rows, PDL back-to-back, weights rotated past L2): dense down 4.66 vs 5.86 us. Kill
-# switch TRTLLM_M31_DISABLE_MXGEMV_SM107_CFG, read at import.
-MXGEMV_VRCFG = not m31_disabled("MXGEMV_SM107_CFG")
+# its output. SM107 sweep (8 rows, PDL back-to-back, weights rotated past L2): dense down 4.66 vs 5.86 us.
 SWIGLU_CFG_MAX_ROWS = 8  # capacity: fixed: the swept rows
 # TP2: (6144, 1536) is the SHARED down here (TP8: the dense down); empty until a TP2 sweep.
 _CONFIGS_SWIGLU: Dict[Tuple[int, int], tuple] = {}  # TP8: {(6144, 1536): (2, 3, 0)}
@@ -125,15 +120,10 @@ PROD_OFF = (0,) * 23 + (0.0,)
 # instead of after a second grid wait, and one 16-byte multicast store per lane and 8 tokens instead of 8 4-byte
 # stores per lane pair and token (TP2: also at the 16-column MMA of the 9..16-row pushes). Bit for bit the same y and
 # the same pushed words. SM107 TP4 attention-boundary chains (tests/microbenchmarks/m31_dense, 8 rows): -0.47..-0.93
-# us per layer. Kill switch TRTLLM_M31_DISABLE_GEMV_PUSHOPT=1 (the earlier push epilogue), read at import.
-GEMV_PUSHOPT = not m31_disabled("GEMV_PUSHOPT")
+# us per layer.
 PUSH_OPT = 1 | 2  # PO_EARLY_PARITY | PO_VEC16
 # GEMV_PUSHOPT16: GEMV_PUSHOPT also at the 16-column MMA (the 9..16-row o_proj pushes of PUSH16; PO_VEC16 there is
-# this target's extension of the TP4 option, two 16-byte store rounds per lane). Kill switch
-# TRTLLM_M31_DISABLE_GEMV_PUSHOPT16=1: the 9..16-row pushes take the earlier push epilogue, the <= 8-row ones keep
-# GEMV_PUSHOPT. Read at import.
-GEMV_PUSHOPT16 = not m31_disabled("GEMV_PUSHOPT16")
-PUSHOPT_MAX_MMA_N_WITHOUT_16 = 8  # capacity: fixed: the MMA width of the TP4 target's PO_VEC16
+# this target's extension of the TP4 option, two 16-byte store rounds per lane).
 # TP2-wide pushes 17..32-row o_proj too (MMA width 32); the push epilogue is certified to 16 columns only: wider
 # pushes keep the earlier epilogue until a test certifies EARLY_PARITY's live parities at 32 columns.
 PUSHOPT_MAX_MMA_N = 16  # capacity: fixed: the widest MMA PO3 is certified at
@@ -240,8 +230,8 @@ def _resolve(
         # one token per cluster rank, the st.async exchange, MXFP8 input, no all-reduce push.
         return None
     if gu_swiglu and not (split > 1 and n % 128 == 0 and not x_swiglu and not prod and ar is None):
-        # DMLP_MX14's SwiGLU epilogue: the owners' totals through the mailbox (split > 1), whole interleaved 128-row
-        # gate_up tiles, bf16 h out (no push, no producer, no swiglu prologue).
+        # The kernel's SwiGLU epilogue (no caller in this target: every call passes gu_swiglu=False): the owners'
+        # totals through the mailbox (split > 1), whole interleaved 128-row gate_up tiles, bf16 h out.
         return None
     if nacc != 1:
         # More than one TMEM accumulator is broken on SM107 (nondeterministic or garbage
@@ -265,12 +255,7 @@ def _resolve(
         ar_ws, ar_flags, ar_rank, ar_world, ar_maxt, ar_mode = ar
         if ar_mode == 2:
             trigger_early = False
-            if (
-                GEMV_PUSHOPT
-                and split > 1
-                and (GEMV_PUSHOPT16 or mma_n <= PUSHOPT_MAX_MMA_N_WITHOUT_16)
-                and mma_n <= PUSHOPT_MAX_MMA_N
-            ):
+            if split > 1 and mma_n <= PUSHOPT_MAX_MMA_N:
                 push_opt = PUSH_OPT
     if use_pdl is None:
         use_pdl = get_env_enable_pdl()
@@ -613,34 +598,6 @@ def m3_mx_gemv_swiglu(
     ):
         return None
     return _run(gate_up, None, weight, weight_scale, True, trigger_early, cfg, use_pdl, ar, True)
-
-
-def gu_interleave(weight: torch.Tensor) -> torch.Tensor:
-    """A gate_up weight [2F, K] (gate rows then up rows, F a multiple of 64) reordered per 128-row tile for the SwiGLU
-    epilogue (DMLP_MX14): tile i holds gate rows 64 i .. 64 i + 63 then up rows 64 i .. 64 i + 63. Rows only move, so
-    each output feature's dot product (bytes and K order) is unchanged. (The sm_107 TP8 target's gu_interleave.)"""
-    f = weight.shape[0] // 2
-    gate, up = weight[:f].reshape(f // 64, 64, -1), weight[f:].reshape(f // 64, 64, -1)
-    return torch.cat([gate, up], dim=1).reshape(2 * f, -1).contiguous()
-
-
-def m3_mx_gemv_gu_swiglu(
-    xq: torch.Tensor,
-    xsf: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    trigger_early: bool = True,
-    cfg: Optional[tuple] = None,
-    use_pdl: Optional[bool] = None,
-) -> Optional[torch.Tensor]:
-    """DMLP_MX14: ``swiglu(m3_mx_gemv(xq, xsf, gate_up))`` in one launch for an already-quantized activation (``xq``
-    E4M3 [M, K], ``xsf`` its 128x4-swizzled UE8M0 scales): ``weight`` / ``weight_scale`` are the MXFP8 form of a
-    ``gu_interleave``d gate_up [2F, K]; returns bf16 h [M, F], bit for bit the GEMV's bf16 gate_up rows followed by the
-    swigluoai of the Triton silu_and_mul kernel (alpha 1.702, limit 7, (up + 1)). None when not served (split 1,
-    shapes, frozen compiles)."""
-    return _run(
-        xq, xsf, weight, weight_scale, False, trigger_early, cfg, use_pdl, None, False, None, True
-    )
 
 
 def m3_mx_gemv_producer(

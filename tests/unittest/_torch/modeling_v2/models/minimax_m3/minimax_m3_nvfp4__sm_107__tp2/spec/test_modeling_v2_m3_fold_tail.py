@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the forward-tail spec fold (ops/m3_fold_tail and M3SpecStepFold.in_forward).
+"""GPU test for the forward-tail spec fold (modeling.m3_fold_tail: the family ops/spec/fold_tail with this target's
+C++ op, and M3SpecStepFold.in_forward).
 
 The tail must write exactly what the sampler's store (slot_scatter) and then the engine's next-step gathers
 (step_gather, rows = the stored rows in order, first previous row 0) write, for the rows the step armed, and nothing
@@ -13,10 +14,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2 import modeling
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (
-    m3_fold_tail,
-    m3_spec_tail,
-)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import m3_spec_tail_sm107 as m3_spec_tail
 
 if not torch.cuda.is_available():
     pytest.skip("m3_fold_tail requires a CUDA device", allow_module_level=True)
@@ -113,7 +111,7 @@ def _reference(store, engine, slots, out, t):
 
 def _tail(store, engine, ctrl, slots_buf, out, t, rows, cpp=False):
     ids, draft, pos_off, kv_off = engine
-    assert m3_fold_tail.fold_tail(
+    assert modeling.m3_fold_tail(
         ctrl,
         slots_buf,
         rows,
@@ -137,8 +135,10 @@ def _tail(store, engine, ctrl, slots_buf, out, t, rows, cpp=False):
 @pytest.mark.parametrize("cpp", [False, True], ids=["triton", "cpp"])
 @pytest.mark.parametrize("rows", [1, 2, 4, 8])
 @pytest.mark.parametrize("widths", [(4, 4, 3), (8, 8, 7)], ids=["store=step", "store wider"])
-def test_tail_matches_scatter_then_gather(rows, widths, cpp) -> None:
-    """Store bit for bit; engine rows [0, P*T) / [0, P) bit for bit (the forward reads only those rows)."""
+@pytest.mark.parametrize("armed", [True, False], ids=["armed", "unarmed"])
+def test_tail_matches_scatter_then_gather(rows, widths, cpp, armed) -> None:
+    """Store bit for bit; engine rows [0, P*T) / [0, P) bit for bit (the forward reads only those rows). With
+    ctrl[0] = 0 (the step was not armed) the store and the engine buffers are untouched."""
     t = 4
     g = torch.Generator(device="cuda").manual_seed(1000 * rows + widths[0])
     store = _store(widths, g)
@@ -146,36 +146,21 @@ def test_tail_matches_scatter_then_gather(rows, widths, cpp) -> None:
     slots = torch.randperm(NUM_SLOTS, generator=g, device="cuda")[:rows]
     ref_store, tail_store = _clone(store), _clone(store)
     ref_engine, tail_engine = _engine(t), _engine(t)
-    _reference(ref_store, ref_engine, slots, out, t)
-    ctrl = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    if armed:
+        _reference(ref_store, ref_engine, slots, out, t)
+    ctrl = torch.tensor([rows if armed else 0], dtype=torch.int32, device="cuda")
     slots_buf = torch.zeros(MAX_ROWS, dtype=torch.long, device="cuda")
     slots_buf[:rows] = slots
     _tail(tail_store, tail_engine, ctrl, slots_buf, out, t, rows, cpp)
     torch.cuda.synchronize()
+    # Tolerance: exact; the tail does no floating point arithmetic (it scatters int32 tokens and lengths into the
+    # store's slots and gathers the next step's int32 inputs from them).
     for name in vars(store):
         assert torch.equal(getattr(ref_store, name), getattr(tail_store, name)), name
-    spans = (rows * t, rows * (t - 1), rows * t, rows)
+    spans = (rows * t, rows * (t - 1), rows * t, rows) if armed else (0, 0, 0, 0)
     for k, (ref, got, n) in enumerate(zip(ref_engine, tail_engine, spans)):
         assert torch.equal(ref[:n], got[:n]), k
         assert torch.all(got[n:] == STALE), k
-
-
-@pytest.mark.parametrize("cpp", [False, True], ids=["triton", "cpp"])
-def test_unarmed_tail_writes_nothing(cpp) -> None:
-    """ctrl[0] = 0 (the step was not armed): the store and the engine buffers are untouched."""
-    t, rows = 4, 2
-    g = torch.Generator(device="cuda").manual_seed(7)
-    store = _store((4, 4, 3), g)
-    out = _outputs(rows, t, g)
-    before, engine = _clone(store), _engine(t)
-    ctrl = torch.zeros(1, dtype=torch.int32, device="cuda")
-    slots_buf = torch.arange(MAX_ROWS, dtype=torch.long, device="cuda")
-    _tail(store, engine, ctrl, slots_buf, out, t, rows, cpp)
-    torch.cuda.synchronize()
-    for name in vars(store):
-        assert torch.equal(getattr(before, name), getattr(store, name)), name
-    for buf in engine:
-        assert torch.all(buf == STALE)
 
 
 def _fold():
@@ -188,9 +173,11 @@ def _fold():
     return fold, g, t
 
 
-def test_fold_handshake_stages_only_confirmed_rows() -> None:
-    """begin_step arms; the sampler confirms only the armed rows from the tail's outputs; the next step is staged only
-    for exactly those rows in that order."""
+def test_the_sampler_skips_its_store_only_for_rows_the_tail_stored() -> None:
+    """begin_step arms; the sampler confirms only the armed rows, in order, from the tail's own outputs, and the next
+    step is staged only for exactly those rows. Outputs the tail did not run on (another dict, a mixed step, an
+    unarmed step, skipped rows) are never reported stored: the sampler then stores itself, instead of leaving stale
+    tokens in the store."""
     fold, g, t = _fold()
     assert fold.begin_step([3, 5], 2) is False  # nothing staged before the first forward
     out = _outputs(2, t, g)
@@ -199,22 +186,17 @@ def test_fold_handshake_stages_only_confirmed_rows() -> None:
     assert fold.begin_step([3, 5], 2) is True
     out = _outputs(2, t, g)
     fold.store_in_forward(out)
-    assert (
-        fold.sampler_rows_stored(out, 0, [5, 3]) is False
-    )  # other order: the sampler stores itself
+    assert fold.sampler_rows_stored(out, 0, [5, 3]) is False  # other order
     assert fold.begin_step([5, 3], 2) is False
 
-
-def test_fold_handshake_needs_the_tail_outputs() -> None:
-    """Outputs the tail did not run on (another dict, a mixed step, an unarmed step) are never reported stored."""
     fold, g, t = _fold()
     fold.begin_step([1], 1)
     fold.store_in_forward(_outputs(1, t, g))
-    assert fold.sampler_rows_stored(_outputs(1, t, g), 0, [1]) is False
+    assert fold.sampler_rows_stored(_outputs(1, t, g), 0, [1]) is False  # another dict
     fold.begin_step(None, 1)
     out = _outputs(1, t, g)
     fold.store_in_forward(out)
-    assert fold.sampler_rows_stored(out, 0, [1]) is False
+    assert fold.sampler_rows_stored(out, 0, [1]) is False  # unarmed step
     fold.begin_step([1], 1)
     out = _outputs(1, t, g)
     fold.store_in_forward(out)
@@ -242,56 +224,3 @@ def test_a_padded_step_after_an_armed_one_writes_nothing() -> None:
         assert torch.equal(getattr(store_before, name), getattr(fold.store, name)), name
     for before, buf in zip(engine_before, fold.step_inputs):
         assert torch.equal(before, buf)
-
-
-def test_the_fold_stores_in_the_forward_once_bound() -> None:
-    """The fold always stores and stages at the forward's tail; before the engine binds its buffers nothing is armed."""
-    fold = modeling.M3SpecStepFold()
-    assert fold.in_forward
-    assert fold.begin_step([0], 1) is False
-
-
-def test_the_store_copy_event_is_recorded_at_binding():
-    """An external event the sampler records after its side-stream store copies and the forward's tail waits on,
-    recorded once at binding so a captured wait has a completed record to wait on."""
-    fold = modeling.M3SpecStepFold()
-    device = torch.device("cuda")
-    fold.bind_engine_buffers(
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros(8, dtype=torch.int32, device=device),
-        4,
-    )
-    assert fold.store_copies_done is not None
-    fold.store_copies_done.synchronize()
-
-
-def test_the_store_wait_precedes_only_a_plain_launch_under_capture():
-    """The store wait is an external-event wait node under graph capture, which drops the next kernel's PDL edge:
-    it may precede the fold tail (a plain launch); any other launch fails the capture (eager steps are not checked)."""
-    fold = modeling.M3SpecStepFold()
-    device = torch.device("cuda")
-    call_input_ids, call_draft_tokens, call_position_id_offsets, call_kv_lens_offsets = (
-        torch.zeros(8, dtype=torch.int32, device=device) for _ in range(4)
-    )
-    fold.bind_engine_buffers(
-        call_input_ids, call_draft_tokens, call_position_id_offsets, call_kv_lens_offsets, 4
-    )
-    assert fold.STORE_WAIT_BEFORE == frozenset({"fold_tail"})
-    fold._wait_store_copies(before="draft_step")  # eager: allowed
-    x = torch.zeros(4, device=device)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            fold._wait_store_copies(before="fold_tail")
-            x.add_(1)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(x, torch.ones(4, device=device))
-        bad = torch.cuda.CUDAGraph()
-        with pytest.raises(RuntimeError, match="PDL edge"):
-            with torch.cuda.graph(bad, stream=stream):
-                fold._wait_store_copies(before="draft_step")

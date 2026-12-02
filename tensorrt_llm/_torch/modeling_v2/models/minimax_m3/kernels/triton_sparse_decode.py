@@ -1587,7 +1587,7 @@ def minimax_m3_sparse_attn_decode(
             USE_LINEAR_SOFTMAX=use_linear_softmax,
             SCALE_COLS=scale_cols,
             DIRECT_OUTPUT=direct_output,
-            # Identity selection from the lengths this kernel reads, not the staged table (dispatch kill switch).
+            # Identity selection from the lengths this kernel reads, not the staged table (identity_blocks).
             IDENTITY=device_identity,
             **single_kernel_args["options"],
             **pair_kernel_options,

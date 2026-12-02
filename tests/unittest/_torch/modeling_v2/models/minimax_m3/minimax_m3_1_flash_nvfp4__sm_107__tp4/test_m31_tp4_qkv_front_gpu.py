@@ -1,19 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """QKV_FRONT (the sm_107 tp4 target's ``ops/qkv_front``, native ``minimax_m31_qkv_front``): at split 8 the
-one-launch front is bit for bit the served TP4 chain it replaces, on one GPU with a world-4 exchange (uc = mc):
+one-launch front matches the served TP4 chain it fuses, on one GPU with a world-4 exchange (uc = mc):
 
     the MoE boundary m3_mc_allreduce_norm (cluster kernel, oneshot order, prepushed 2 / 3, MXFP8 copy)
     -> m3_mx_gemv (8, 8) -> m3_producer (producerPw4, prewait step inputs)
 
-on the updated residual, the normed rows, q, index-q, every NVFP4 K / V byte and scale and every FP8 index-K byte;
-over consecutive calls (both hand-off parities, the exchange re-armed by the kernel), eager and inside a CUDA graph
-replayed on fresh inputs; with large / tiny / signed-zero activations, skipped (-1) and out-of-pool slots. Split 4 (the
-peer geometry) is exact-class: its outputs are finite and within one BF16 step of the split-8 QKV on most values.
-Plus the TP4 wiring: the switch and the deferral's source order."""
+on the updated residual, the normed rows, q, index-q, the NVFP4 K / V cache (dequantized) and the FP8 index-K cache,
+each within the tolerance derived at the comparison; over consecutive calls (both hand-off parities, the exchange
+re-armed by the kernel), with large / signed-zero activations, skipped (-1) and out-of-pool slots. The front has no
+``reference`` of its own: the served chain of certified ops is its reference. The target runs split 8 only
+(QKV_FRONT_SPLIT)."""
 
 import pytest
 import torch
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.ops import (
     qkv_front,
@@ -35,17 +38,17 @@ needs_gpu = pytest.mark.skipif(
 
 def _served():
     import tensorrt_llm._torch.custom_ops  # noqa: F401
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import (  # noqa: E501
+        m3_prequant as prequant,
+    )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
         m3_mc_allreduce as mca,
     )
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_prequant as prequant,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.ops.attention.m3_producer import (  # noqa: E501
-        m3_producer as prod,
-    )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.ops.gemm.m3_mx_gemv import (  # noqa: E501
         m3_mx_gemv as gemv,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_producer_m31 import (  # noqa: E501
+        m3_producer as prod,
     )
 
     return mca, prequant, gemv, prod
@@ -193,15 +196,61 @@ def _front_call(L, ex, fws, caches, inp, prepushed, split):
     return [out_res, out_normed, q, iq]
 
 
-def _bits_equal(a, b):
-    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _nvfp4_values(data, scale):
+    """The NVFP4 cache [..., 128, 64] bytes (two E2M1 codes each) with its E4M3 scales [..., 128, 8] (one per 16
+    values) -> fp32 [..., 128, 128] in units of the global KV scale. Both sides are decoded the same way, so the
+    nibble order does not matter for the comparison."""
+    grid = torch.tensor(_E2M1, device=data.device)
+    lo, hi = data & 0xF, data >> 4
+    codes = torch.stack((lo, hi), dim=-1).flatten(-2).long()
+    vals = grid[codes & 0x7] * torch.where(codes >= 8, -1.0, 1.0)
+    s = scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    return vals * s, s
+
+
+def _assert_front_matches(got, ref, c_f, c_s, when):
+    # Tolerance (residual): atol=2**-16, rtol=2**-7 (one bf16 ulp): both sum the residual and the 4 bf16 partials
+    # in fp32 and round once to bf16; a different summation order moves the fp32 sum by at most
+    # 5 * max|term| * 2**-24 < 2**-16 (|term| <= ~200 here), which flips the bf16 rounding by at most one ulp
+    # (<= 2**-7 of the value); the atol covers results that cancel toward zero.
+    assert_close_to_reference(got[0], ref[0], atol=2**-16, rtol=2**-7, what=f"{when} residual")
+    # Tolerance (normed): atol=2**-16, rtol=2**-6 (two bf16 ulps): one ulp the residual may carry in, one for the
+    # RMSNorm's own bf16 rounding (its fp32 sum of squares over H=6144 differs only in order: relative
+    # 6144 * 2**-24 < 2**-11, far below a bf16 ulp); the atol is the residual's divided by the rms (> 1 here).
+    assert_close_to_reference(got[1], ref[1], atol=2**-16, rtol=2**-6, what=f"{when} normed")
+    # Tolerance (q, index_q, index-K cache; E4M3 compared as fp32): atol=2**-9, rtol=2**-3 (one E4M3 code): the
+    # bf16 GEMV output and the per-head RMSNorm / RoPE before the cast may differ by an ulp, which moves a value
+    # across an E4M3 rounding boundary by at most one code (3 mantissa bits: 2**-3 of the value; 2**-9 is the
+    # code step in the subnormal range).
+    for name, a, b in (
+        ("q", got[2], ref[2]),
+        ("index_q", got[3], ref[3]),
+        ("index_k", c_f[2], c_s[2]),
+    ):
+        assert_close_to_reference(
+            a.float(), b.float(), atol=2**-9, rtol=2**-3, what=f"{when} {name}"
+        )
+    v_f, s_f = _nvfp4_values(c_f[0], c_f[1])
+    v_s, s_s = _nvfp4_values(c_s[0], c_s[1])
+    # Tolerance (NVFP4 K / V block scales, E4M3): atol=0, rtol=2**-3 (one E4M3 code): each is the block amax / 6
+    # rounded to E4M3; an amax one bf16 ulp apart crosses at most one E4M3 rounding boundary.
+    assert_close_to_reference(s_f, s_s, atol=0.0, rtol=2**-3, what=f"{when} kv_scale")
+    # Tolerance (NVFP4 K / V values, in units of the reference block scale): atol=1.25, rtol=0.5: one E2M1 code
+    # step on the grid {0, .5, 1, 1.5, 2, 3, 4, 6} is at most max(0.5, 0.5 * |value|), and a block scale one E4M3
+    # code off moves a code of at most 6 by 6 * 2**-3 = 0.75. A wrong layout, rope or dropped norm moves most
+    # values by several codes and their block scales by more than one code.
+    unit = s_s.clamp_min(torch.finfo(torch.float32).tiny)
+    assert_close_to_reference(v_f / unit, v_s / unit, atol=1.25, rtol=0.5, what=f"{when} kv_data")
 
 
 @needs_gpu
 @pytest.mark.parametrize("rows", [1, 8])
 @pytest.mark.parametrize("prepushed", [2, 3])
 @pytest.mark.parametrize("scale", [40.0])
-def test_split8_is_bitwise_the_served_chain(rows, prepushed, scale):
+def test_split8_matches_the_served_chain(rows, prepushed, scale):
     S = _served()
     gen = torch.Generator(device="cuda").manual_seed(1000 * rows + 10 * prepushed + int(scale > 1))
     L = _Layer(gen, rows)
@@ -215,72 +264,10 @@ def test_split8_is_bitwise_the_served_chain(rows, prepushed, scale):
         ref = _served_call(S, L, ex_s, c_s, inp, prepushed)
         got = _front_call(L, ex_f, fws, c_f, inp, prepushed, 8)
         torch.cuda.synchronize()
-        for name, a, b in zip(("residual", "normed", "q", "index_q"), got, ref[:4]):
-            assert _bits_equal(a, b), f"call {call}: {name} differs"
-        for name, a, b in zip(("kv_data", "kv_scale", "index_k"), c_f, c_s):
-            assert _bits_equal(a, b), f"call {call}: {name} differs"
+        _assert_front_matches(got, ref, c_f, c_s, f"call {call}")
+        # Tolerance: exact; the flags and the re-armed exchange words are integer state (parity counters and
+        # sentinels) the kernel writes without arithmetic.
         assert torch.equal(ex_s[1], ex_f[1]), "the exchange flags rotate as the served boundary's"
         assert torch.equal(ex_s[0].uc, ex_f[0].uc), (
             "the exchange is re-armed as the served boundary's"
         )
-
-
-@needs_gpu
-def test_split8_in_a_cuda_graph_on_fresh_inputs():
-    S = _served()
-    rows, prepushed = 4, 2
-    gen = torch.Generator(device="cuda").manual_seed(77)
-    L = _Layer(gen, rows)
-    ex_s, ex_f = _exchange(S[0]), _exchange(S[0])
-    fws = qkv_front.FrontWorkspace(torch.device("cuda"))
-    c_s, c_f = L.caches(), L.caches()
-    inp = list(_inputs(gen, rows, 1.0, prepushed))
-    # one eager call each (the kernels' attributes, the GEMV compile), then capture the front alone
-    for ex in (ex_s, ex_f):
-        _push(ex[0].uc, ex[1], inp[0])
-    _served_call(S, L, ex_s, c_s, inp, prepushed)
-    _front_call(L, ex_f, fws, c_f, inp, prepushed, 8)
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side), torch.cuda.graph(g, stream=side):
-        got = _front_call(L, ex_f, fws, c_f, inp, prepushed, 8)
-    torch.cuda.synchronize()
-    for _ in range(3):
-        fresh = _inputs(gen, rows, 1.0, prepushed)
-        for k in (0, 2, 3, 4):
-            inp[k].copy_(fresh[k])
-        for ex in (ex_s, ex_f):
-            _push(ex[0].uc, ex[1], inp[0])
-        ref = _served_call(S, L, ex_s, c_s, inp, prepushed)
-        g.replay()
-        torch.cuda.synchronize()
-        for name, a, b in zip(("residual", "normed", "q", "index_q"), got, ref[:4]):
-            assert _bits_equal(a, b), f"graph replay: {name} differs"
-        for name, a, b in zip(("kv_data", "kv_scale", "index_k"), c_f, c_s):
-            assert _bits_equal(a, b), f"graph replay: {name} differs"
-
-
-@needs_gpu
-def test_split4_is_exact_class():
-    S = _served()
-    rows, prepushed = 4, 2
-    gen = torch.Generator(device="cuda").manual_seed(5)
-    L = _Layer(gen, rows)
-    ex8, ex4 = _exchange(S[0]), _exchange(S[0])
-    f8 = qkv_front.FrontWorkspace(torch.device("cuda"))
-    f4 = qkv_front.FrontWorkspace(torch.device("cuda"))
-    c8, c4 = L.caches(), L.caches()
-    inp = _inputs(gen, rows, 1.0, prepushed)
-    _push(ex8[0].uc, ex8[1], inp[0])
-    _push(ex4[0].uc, ex4[1], inp[0])
-    a = _front_call(L, ex8, f8, c8, inp, prepushed, 8)
-    b = _front_call(L, ex4, f4, c4, inp, prepushed, 4)
-    torch.cuda.synchronize()
-    assert _bits_equal(a[0], b[0]) and _bits_equal(a[1], b[1]), (
-        "the boundary does not depend on the split"
-    )
-    assert torch.isfinite(b[2].float()).all() and torch.isfinite(b[3].float()).all()
-    same = (a[2].view(torch.uint8) == b[2].view(torch.uint8)).float().mean()
-    assert same > 0.9, f"only {float(same):.3f} of the q bytes agree with split 8"

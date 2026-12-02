@@ -30,19 +30,16 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 # DSPARK_GLUE_CPP (no Triton in served paths): the C++ op family_ops().minimax_m31_dspark_indices
 # (kernels/minimaxM31/dsparkGlueSm107.cu; an arch-generic single-CTA kernel, built for every target arch) computes the
 # prelude, bit for bit the Triton _indices_kernel it replaced. The Triton fallback is deleted: non-contiguous
 # num_ctx / batch_idx go through .contiguous() (query_positions may have any strides, the op reads them). Without the
-# op, or with TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1 (read once, at import), forward_indices returns None and the caller
-# keeps the stock lines.
+# op, forward_indices returns None and the caller keeps the stock lines.
 # Note (latent bug, now gone): the deleted Triton fallback took num_ctx / batch_idx as contiguous and ignored their
 # strides, so a strided num_ctx / batch_idx that reached it (the C++ op's contiguity guard sent those there) read the
 # wrong elements. The .contiguous() route reads them by value.
-_GLUE_CPP_OFF = m31_disabled("DSPARK_GLUE_CPP")
 _OP = "minimax_m31_dspark_indices"
 _glue_logged = set()
 
@@ -63,8 +60,6 @@ def _glue_log(name: str, why: Optional[str] = None):
 
 def _indices_op():
     """The C++ op, or None with the reason logged once (the caller keeps the stock lines)."""
-    if _GLUE_CPP_OFF:
-        return _glue_log(_OP, "killed (TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1)")
     op = getattr(family_ops(), _OP, None)
     return op if op is not None else _glue_log(_OP, "the op is not registered")
 

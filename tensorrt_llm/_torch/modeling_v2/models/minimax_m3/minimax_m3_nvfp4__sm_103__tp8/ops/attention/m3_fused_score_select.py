@@ -8,9 +8,10 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
 
+from ....ops.attention.m3_select_long_sm103 import m3_select_long
 from .m3_index_score import m3_index_score
-from .m3_select_long import m3_select_long
 
 #: Requests per launch the kernel takes.
 MAX_REQUESTS = 2
@@ -103,7 +104,7 @@ class M3FusedScoreSelect(OpWrapper):
         max_tiles: int,
         use_pdl: bool,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_tp8_fused_score_select(
+        target_ops("minimax_m3_nvfp4__sm_103__tp8").minimax_m3_tp8_fused_score_select(
             idx_q,
             idx_k_pages,
             block_table,

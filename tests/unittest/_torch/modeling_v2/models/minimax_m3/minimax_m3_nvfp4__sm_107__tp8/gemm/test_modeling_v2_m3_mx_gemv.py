@@ -64,25 +64,34 @@ def test_certified_cells(cell) -> None:
     compare(out, op.reference(xq, xsf, w, wsf))
 
 
+def _linear_scales():
+    """A linear [M, K / 32] scale buffer, which the kernel would read as the swizzled one: wrong scales, no error."""
+    x, _, _, w, wsf = build(6144, 4096, 4, seed=2)
+    xq, xsf = torch.ops.trtllm.mxfp8_quantize(x, False)
+    return (xq.view(4, 4096), xsf, w, wsf)
+
+
+def _strided_weight():
+    """The kernel reads the weight from data_ptr() as a dense [N, K] buffer."""
+    _, xq, xsf, w, wsf = build(6144, 4096, 1, seed=3)
+    wide = torch.zeros(6144, 8192, dtype=w.dtype, device="cuda")
+    wide[:, :4096] = w
+    return (xq, xsf, wide[:, :4096], wsf)
+
+
+@pytest.mark.parametrize(
+    "make, match",
+    [(_linear_scales, "swizzled"), (_strided_weight, "contiguous e4m3")],
+    ids=["linear activation scales", "strided weight"],
+)
+def test_guard_refuses(make, match) -> None:
+    """Operands the kernel would read at the wrong layout (a wrong result, no error) are refused."""
+    with pytest.raises(AssertionError, match=match):
+        with validating(op):
+            op(*make())
+
+
 def test_an_unserved_shape_returns_none() -> None:
     """Shapes outside the tuned table fall back at the call site; the op says so rather than computing."""
     _, xq, xsf, w, wsf = build(256, 512, 1, seed=1)
     assert op(xq, xsf, w, wsf) is None
-
-
-def test_guard_refuses_linear_activation_scales() -> None:
-    """A linear [M, K / 32] scale buffer is read as the swizzled one."""
-    x, _, _, w, wsf = build(6144, 4096, 4, seed=2)
-    xq, xsf = torch.ops.trtllm.mxfp8_quantize(x, False)
-    with pytest.raises(AssertionError, match="swizzled"):
-        with validating(op):
-            op(xq.view(4, 4096), xsf, w, wsf)
-
-
-def test_guard_refuses_a_strided_weight() -> None:
-    _, xq, xsf, w, wsf = build(6144, 4096, 1, seed=3)
-    wide = torch.zeros(6144, 8192, dtype=w.dtype, device="cuda")
-    wide[:, :4096] = w
-    with pytest.raises(AssertionError, match="contiguous e4m3"):
-        with validating(op):
-            op(xq, xsf, wide[:, :4096], wsf)

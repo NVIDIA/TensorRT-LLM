@@ -9,7 +9,7 @@ def install(model, *, rank, make_state):
     """Bind the proven factory and emit one INFO receipt per new engine state.
 
     The caller owns target routing and pre-traffic dual-residency admission.
-    Stock fallback and LOCAL_MOE kill semantics belong to make_state unchanged.
+    The stock fallback belongs to make_state unchanged.
     """
     if hasattr(model, "_local_moe_state_factory"):
         raise RuntimeError("TP8 locality state factory already installed")

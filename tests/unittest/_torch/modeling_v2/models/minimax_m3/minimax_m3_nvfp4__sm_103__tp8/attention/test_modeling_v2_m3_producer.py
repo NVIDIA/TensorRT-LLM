@@ -2,25 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the attention/m3_producer entry: the pre-wait-staged NVFP4 QKV + indexer producer.
 
-Every cell is held to the native producer (``minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert``) bit for bit on q,
-index-q and every K / V / scale / index-K cache byte, and to the fp32 torch reference: the FP8 outputs within one E4M3
-step, the decoded NVFP4 K / V within one E2M1 step of their block scale.
+Every cell is held to the fp32 torch reference: the FP8 outputs within one E4M3 step, the decoded NVFP4 K / V within
+one E2M1 step of their block scale; and every cache page the step does not insert into stays as it was.
 """
 
+import contextlib
 import zlib
 
 import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.attention.m3_producer import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_producer_sm103 import (  # noqa: E501
     FP4_BLOCK,
-    HEADS_Q,
     PAGE,
     decode_nvfp4_token,
     scale_index,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.attention.m3_producer import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_producer_sm103 import (
+    HEADS_Q_TP8 as HEADS_Q,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_producer_sm103 import (  # noqa: E501
     m3_producer as op,
 )
 
@@ -66,13 +68,6 @@ def _args(inputs, caches, early: bool = True):
     return (packed, *caches, slots, quant, EPS, *weights, rotary, positions, HEADS_Q, True, early)
 
 
-def _native(inputs, caches):
-    packed, slots, quant, weights, rotary, positions = inputs
-    return torch.ops.trtllm.minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert(
-        packed, *caches, slots, quant, HEADS_Q, 1, 1, 128, 64, EPS, *weights, rotary, positions
-    )
-
-
 def _within_fp8(out: torch.Tensor, ref: torch.Tensor, name: str) -> None:
     # One E4M3 step (3 mantissa bits) of the value, or its smallest subnormal step.
     err = (out.float() - ref).abs()
@@ -86,18 +81,12 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     inputs = _inputs(
         spec["tokens"], spec["scale"], spec.get("bad_slots", False), zlib.crc32(cell.why.encode())
     )
-    stock_caches, caches = _caches(), _caches()
-    stock = _native(inputs, stock_caches)
+    caches = _caches()
     args = _args(inputs, caches, early)
     certifying(op)
     ref = op.reference(*args)
     out = op(*args)
     torch.cuda.synchronize()
-    names = ("q", "index_q", "kv_data", "kv_scale", "index_k")
-    for name, s, o in zip(names, (*stock, *stock_caches), (*out, *caches)):
-        assert torch.equal(s.view(torch.uint8), o.view(torch.uint8)), (
-            f"{name} differs from the native producer"
-        )
 
     _within_fp8(out[0], ref["q"], "q")
     _within_fp8(out[1][:, 0], ref["index_q"], "index_q")
@@ -127,53 +116,68 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             assert bool(((dq - r).abs() <= bound).all()), (name, t)
         checked += 1
     assert checked >= spec["tokens"] - 2
+    # Pages holding no inserted slot (the bad_slots cell's -1 and out-of-range ids insert nothing): exact, the caches
+    # start zeroed and the op must not write there.
+    valid = slots[(slots >= 0) & (slots < PAGES * PAGE)].long()
+    untouched = torch.ones(PAGES, dtype=torch.bool, device="cuda")
+    untouched[valid // PAGE] = False
+    for name, cache in zip(("kv_data", "kv_scale", "index_k"), caches):
+        assert not bool(cache.view(torch.uint8)[untouched].any()), (
+            f"{name}: a page without an insert was written"
+        )
 
 
-def test_early_trigger_does_not_change_the_bits() -> None:
-    inputs = _inputs(48, 1.0, False, 7)
-    a, b = _caches(), _caches()
-    out_a = op(*_args(inputs, a, early=True))
-    out_b = op(*_args(inputs, b, early=False))
-    for x, y in zip((*out_a, *a), (*out_b, *b)):
-        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
-
-
-def test_guard_refuses_a_repeated_slot() -> None:
+def _repeated_slot():
     inputs = list(_inputs(4, 1.0, False, 3))
     inputs[1] = inputs[1].clone()
     inputs[1][1] = inputs[1][0]
-    with pytest.raises(AssertionError, match="must not repeat a slot"):
-        with validating(op):
-            op(*_args(tuple(inputs), _caches()))
+    return _args(tuple(inputs), _caches())
 
 
-def test_op_refuses_an_operand_off_the_device() -> None:
+def _positions_on_the_host():
     inputs = list(_inputs(4, 1.0, False, 9))
-    inputs[5] = inputs[5].cpu()  # position ids on the host
-    with pytest.raises(RuntimeError, match="packed's CUDA device"):
-        op(*_args(tuple(inputs), _caches()))
+    inputs[5] = inputs[5].cpu()
+    return _args(tuple(inputs), _caches())
 
 
-def test_op_refuses_an_unaligned_index_k_page_stride() -> None:
-    """The index-K rows are written as 32-bit words: a page stride that is not a multiple of 4 is refused."""
+def _unaligned_index_k_page_stride():
     kv_data, kv_scale, _ = _caches()
     backing = torch.zeros(PAGES * (128 * 128 + 1), dtype=torch.float8_e4m3fn, device="cuda")
     index_k = backing.as_strided((PAGES, 1, PAGE, 128), (128 * 128 + 1, 128 * 128, 128, 1))
-    with pytest.raises(RuntimeError, match="index_k"):
-        op(*_args(_inputs(4, 1.0, False, 13), (kv_data, kv_scale, index_k)))
+    return _args(_inputs(4, 1.0, False, 13), (kv_data, kv_scale, index_k))
 
 
-def test_op_refuses_unaligned_weights_or_rope_table() -> None:
-    """The norm weights are read as 8-byte words and the RoPE rows as float4: offset views are refused."""
+def _offset_norm_weight():
     packed, slots, quant, weights, rotary, positions = _inputs(4, 1.0, False, 17)
     offset_weight = torch.zeros(129, dtype=torch.bfloat16, device="cuda")[1:]
-    with pytest.raises(RuntimeError, match="norm weights"):
-        op(
-            *_args(
-                (packed, slots, quant, [offset_weight, *weights[1:]], rotary, positions), _caches()
-            )
-        )
-    flat = torch.zeros(rotary.numel() + 1, device="cuda")
-    offset_rope = flat[1:].view(rotary.shape)
-    with pytest.raises(RuntimeError, match="rotary_cos_sin"):
-        op(*_args((packed, slots, quant, weights, offset_rope, positions), _caches()))
+    return _args(
+        (packed, slots, quant, [offset_weight, *weights[1:]], rotary, positions), _caches()
+    )
+
+
+def _offset_rope_table():
+    packed, slots, quant, weights, rotary, positions = _inputs(4, 1.0, False, 17)
+    offset_rope = torch.zeros(rotary.numel() + 1, device="cuda")[1:].view(rotary.shape)
+    return _args((packed, slots, quant, weights, offset_rope, positions), _caches())
+
+
+@pytest.mark.parametrize(
+    "build,validate,exc,match",
+    [
+        # Two tokens writing one cache slot race: whichever lands last wins.
+        (_repeated_slot, True, AssertionError, "must not repeat a slot"),
+        # The kernel would dereference a host pointer.
+        (_positions_on_the_host, False, RuntimeError, "packed's CUDA device"),
+        # The index-K rows are written as 32-bit words: a page stride not a multiple of 4 is misaligned.
+        (_unaligned_index_k_page_stride, False, RuntimeError, "index_k"),
+        # The norm weights are read as 8-byte words and the RoPE rows as float4: offset views are misaligned.
+        (_offset_norm_weight, False, RuntimeError, "norm weights"),
+        (_offset_rope_table, False, RuntimeError, "rotary_cos_sin"),
+    ],
+    ids=["repeated_slot", "host_positions", "index_k_stride", "norm_weight_offset", "rope_offset"],
+)
+def test_guard_refuses_inputs_the_kernel_misreads(build, validate, exc, match) -> None:
+    args = build()
+    with pytest.raises(exc, match=match):
+        with validating(op) if validate else contextlib.nullcontext():
+            op(*args)

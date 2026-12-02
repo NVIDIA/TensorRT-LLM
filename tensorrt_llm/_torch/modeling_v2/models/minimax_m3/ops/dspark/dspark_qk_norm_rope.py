@@ -34,12 +34,12 @@
 #
 # The launch is the CUDA C++ op family_ops().minimax_m31_dspark_qk_norm_rope (kernels/minimaxM31/dsparkGlueSm107.cu,
 # No Triton; bit for bit the Triton kernel it replaced; PDL launch, 4 warps per CTA, vector loads when aligned,
-# else the same kernel with element loads). Where the op is not taken (not an sm_107 device, the op not built,
-# TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1) both entry points return None and the caller keeps the stock flashinfer path.
+# else the same kernel with element loads). Where the op is not taken (not an sm_107 device, the op not built) both
+# entry points return None and the caller keeps the stock flashinfer path.
 
 import torch
 
-# The family-level DSPARK_GLUE_CPP gate (kill switch, sm_107, op registered) and its engagement lines.
+# The family-level DSPARK_GLUE_CPP gate (sm_107, op registered) and its engagement lines.
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_ctx_advance import (
     _glue_cpp_op,
     _glue_log,

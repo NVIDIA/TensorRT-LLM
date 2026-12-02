@@ -26,6 +26,7 @@ class TestModelingV2MiniMaxM3Nvfp4Sm103Tp4(_MiniMaxM3Target):
     """MiniMax-M3 NVFP4 / sm_103 / tp4: four GB300s."""
 
     TP = 4
+    ACCEPTANCE_KEY = "TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance"
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)

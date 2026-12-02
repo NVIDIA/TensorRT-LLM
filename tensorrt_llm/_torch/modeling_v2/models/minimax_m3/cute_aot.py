@@ -8,9 +8,9 @@ DSL and TVM-FFI versions and the GPU architecture; the digest is that of ``key``
 ``key`` must name everything the compile specializes on (kernel, constexpr arguments, argument dtypes / static shapes
 / alignments, compile options), since an object is served for any compile under the same key; ``sources`` are the
 files whose code the kernel is built from (its module and the modules it traces), so an edited kernel no longer matches
-its old object. The key also carries the process's model switches and CuTe DSL settings (``TRTLLM_M31_DISABLE_*``
-and ``CUTE_DSL_*`` other than directories and logging), which kernel modules may read when they
-are traced: objects are exported under the serving environment, and a process with other settings compiles.
+its old object. The key also carries the process's CuTe DSL settings (``CUTE_DSL_*`` other than directories and
+logging), which kernel modules may read when they are traced: objects are exported under the serving environment, and
+a process with other settings compiles.
 Without an object, ``compile_fn()`` runs and one ``[M31_CUTE_AOT] compile <key>`` line is logged, so a run can count
 the kernels that compiled in-process.
 
@@ -36,8 +36,27 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from tensorrt_llm.logger import logger
 
+# The three switches are read when a key is first compiled or loaded in this process (once ``arm`` ran), never for a
+# key already resolved; none of them changes the device code a kernel runs.
+
+#: TRTLLM_M31_CUTE_AOT_DIR: the directory of exported objects (``<dir>/<toolchain>/<digest>.o``).
+#: Why it exists: the M3.1-Flash ModelCores compile their CuTe DSL kernels in-process at load; an object exported from
+#: the same kernel source under the same key and toolchain loads instead, with the same device code, and saves that
+#: time. Default: off (unset): every kernel compiles in-process; no objects ship with the package.
+#: Turn it on: when load time matters and the directory holds objects exported (TRTLLM_M31_CUTE_AOT_EXPORT_DIR) for
+#: this CuTe DSL / TVM-FFI version, GPU architecture and kernel source; a missing, stale or foreign object compiles.
 DIR_ENV = "TRTLLM_M31_CUTE_AOT_DIR"
+#: TRTLLM_M31_CUTE_AOT_EXPORT_DIR: export every kernel this process compiles into this directory, in the layout
+#: TRTLLM_M31_CUTE_AOT_DIR reads. Why it exists: it is the only producer of those objects.
+#: Default: off (unset): nothing is written.
+#: Turn it on: for one run under the serving environment (same toolchain, GPU and ``CUTE_DSL_*`` settings) that builds
+#: the directory later deployments load from.
 EXPORT_DIR_ENV = "TRTLLM_M31_CUTE_AOT_EXPORT_DIR"
+#: TRTLLM_M31_CUTE_AOT_DISABLE: 1 / true / on / yes compiles every kernel even when TRTLLM_M31_CUTE_AOT_DIR is set.
+#: Why it exists: to rule out a loaded object while debugging a kernel, without changing the environment that sets the
+#: directory. Default: off.
+#: Turn it on: only to compare a run on loaded objects with one on in-process compiles (unsetting
+#: TRTLLM_M31_CUTE_AOT_DIR does the same).
 DISABLE_ENV = "TRTLLM_M31_CUTE_AOT_DISABLE"
 
 # The shared CuTe DSL Blackwell helpers the kernels trace (``tensorrt_llm._torch.kernels.blackwell``): part of the
@@ -88,7 +107,7 @@ def digest(key: str) -> str:
     return "k" + hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
-_ENV_PREFIXES = ("TRTLLM_M31_DISABLE_", "CUTE_DSL_")
+_ENV_PREFIXES = ("CUTE_DSL_",)
 _ENV_IGNORED_SUFFIXES = (
     "_DIR",
     "_PATH",

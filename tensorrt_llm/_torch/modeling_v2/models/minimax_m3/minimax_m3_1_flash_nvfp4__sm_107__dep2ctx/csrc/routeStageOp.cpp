@@ -33,9 +33,9 @@ namespace torch_ext
 //! minimax_m31_ctx_boundary_normq_out), from the stock router's logits (fp32 [M, E], unit column stride, E <= 256 =
 //! bias.numel()): bit for bit what noaux_tc_fp4_quantize_stage_out(logits, bias, x, ..., pad_mask) + stage_appended
 //! write into rows 0..M-1 of topk_indices / topk_weights (the top-k ids and weights; -1 / 0 on pad-mask rows; with
-//! appended_slot >= 0 the slot / 1.0 in column topk). With fp32_weight (NOAUX_TC_FP32, default) the weights take the
-//! FP32 form the family's noaux_tc_fp4_quantize_stage_out uses (the same values as the FP64 expression); false (its
-//! kill switch) evaluates the FP64 expression for every weight.
+//! appended_slot >= 0 the slot / 1.0 in column topk). With fp32_weight (NOAUX_TC_FP32, what the target passes) the
+//! weights take the FP32 form the family's noaux_tc_fp4_quantize_stage_out uses (the same values as the FP64
+//! expression); false evaluates the FP64 expression for every weight.
 void minimaxM31RouteStage(torch::Tensor const& logits, torch::Tensor const& bias, std::optional<torch::Tensor> padMask,
     int64_t topk, double routedScalingFactor, int64_t appendedSlot, torch::Tensor& topkIndices,
     torch::Tensor& topkWeights, bool pdl, bool fp32Weight)

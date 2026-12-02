@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Top-16 block select for MiniMax-M3 decode rows of up to 9216 blocks, one row per 384-thread CTA (CuTe DSL).
 
-Bit for bit the selection of this target's ``m3_select_long`` (``torch.ops.trtllm.minimax_m3_sm107_tp2_select_long``,
+Bit for bit the selection of this target's ``m3_select_long`` (``family_ops().minimax_m3_sm107_tp2_select_long``,
 one 1024-thread CTA per row), from a CTA of 384 threads:
 
 * Every block's score is forced (the first ``init_blocks`` and the last ``local_blocks`` of the row's valid blocks) and

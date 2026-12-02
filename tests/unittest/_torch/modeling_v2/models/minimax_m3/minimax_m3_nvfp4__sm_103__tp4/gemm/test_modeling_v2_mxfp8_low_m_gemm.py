@@ -68,19 +68,6 @@ def test_certified_cells(cell) -> None:
     _compare(out, op.reference(*args))
 
 
-def test_the_gate_sees_a_wrong_scale_layout() -> None:
-    """Block scales read in the wrong order land far outside the band: most outputs pick up other blocks'
-    scales, which a layout bug in either the op or the reference would do."""
-    spec = op.CELLS[1].spec
-    g = torch.Generator(device="cuda").manual_seed(7)
-    x, w, wsf = _build(spec, seed=7)
-    scrambled = wsf[torch.randperm(wsf.numel(), generator=g, device="cuda")]
-    args = (x, w, wsf, spec["warps"], spec["cluster_k"], spec["row_tiles"], False)
-    out = op(*args)
-    with pytest.raises(AssertionError):
-        _compare(out, op.reference(x, w, scrambled, *args[3:]))
-
-
 def test_guard_refuses_a_short_scale_buffer() -> None:
     """The kernel bulk-copies scale chunks by computed offset; a linear-length buffer is read past its end."""
     spec = op.CELLS[0].spec

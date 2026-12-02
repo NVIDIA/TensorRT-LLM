@@ -250,7 +250,7 @@ def _k2q_csr_with_schedule(
     so the same bytes. Each layer's attention reads them on the stream before
     the next layer's build rewrites them.
 
-    schedule_order "lpt" (the caller's per-layer opt-in, msa_k2q_lpt_reuse): the
+    schedule_order "lpt" (the caller's per-layer choice, msa_k2q_lpt_reuse): the
     LPT build of SparseK2qCsrBuilderSm100 (the fused build + order when the
     extension has it, else the build then the reorder) on the same workspace,
     whatever PREFILL_HOST_TRIMS says; a build without those parts takes
@@ -542,7 +542,8 @@ def _combine_takes(fn, name: str) -> bool:
 
 _TP2CTX_BF16X_STATE: dict = {"taken": 0, "skip": {}, "e4m3x_taken": 0}
 
-# The BF16X / E4M3X fork is a model opt-in (RuntimeHooks.msa_prefill_fork), armed by the executor (arm_prefill_fork).
+# The BF16X / E4M3X fork runs only in a process an M3.1 target armed (arm_prefill_fork, through
+# engine.arm_target_paths; RuntimeHooks.msa_prefill_fork).
 _PREFILL_FORK_ARMED = False
 
 
@@ -555,15 +556,10 @@ def arm_prefill_fork() -> None:
 def _tp2ctx_bf16x_run():
     """(run, reason): fmha_sm100.prefill_bf16x.run_prefill (BF16X fork m3b) when TP2CTX_BF16X may run here, else None.
 
-    Armed by a model opt-in; TRTLLM_M31_DISABLE_TP2CTX_BF16X=1 (read per call) keeps the CuTe-DSL forward. The probe
-    is cached.
+    Only in an armed process (arm_prefill_fork). The probe is cached.
     """
-    import os
-
     if not _PREFILL_FORK_ARMED:
         return None, "not_armed"
-    if os.environ.get("TRTLLM_M31_DISABLE_TP2CTX_BF16X", "0") == "1":
-        return None, "disabled_by_env"
     if "run" not in _TP2CTX_BF16X_STATE:
         run, reason = None, None
         if torch.cuda.get_device_capability() != (10, 7):  # validated on SM107
@@ -593,13 +589,9 @@ def _tp2ctx_counters_atexit() -> None:
 def _tp2ctx_e4m3x_ok():
     """None when TP2CTX_E4M3X may take an fp8-q call, else the skip reason.
 
-    TRTLLM_M31_DISABLE_TP2CTX_E4M3X=1 (read per call) keeps the CuTe-DSL fp8 forward. The loaded fork must be an E4M3X
-    build (its E4M3 path the exact DSL transcription), else the upstream Q8KV4 kernel would run: probed once.
+    The loaded fork must be an E4M3X build (its E4M3 path the exact DSL transcription), else the upstream Q8KV4 kernel
+    would run: probed once.
     """
-    import os
-
-    if os.environ.get("TRTLLM_M31_DISABLE_TP2CTX_E4M3X", "0") == "1":
-        return "e4m3x_disabled_by_env"
     if "e4m3x_build" not in _TP2CTX_BF16X_STATE:
         try:
             from fmha_sm100_prefill_bf16x import jit as _bf16x_jit
@@ -653,10 +645,7 @@ def _tp2ctx_fwd_path_log(bf16x_run, bf16x_reason) -> None:
         return
     _TP2CTX_BF16X_STATE["path_logged"] = True
     if bf16x_run is not None:
-        path = (
-            "BF16X for bf16 q / E4M3X for fp8 q (default; TRTLLM_M31_DISABLE_TP2CTX_BF16X=1 or "
-            "TRTLLM_M31_DISABLE_TP2CTX_E4M3X=1 keeps the DSL)"
-        )
+        path = "BF16X for bf16 q / E4M3X for fp8 q"
     else:
         path = f"DSL (BF16X off: {bf16x_reason})"
     logger.info(f"[M3.1 prefill-fwd] active path: {path}")
@@ -671,13 +660,8 @@ def _prefill_split_workspace(device: torch.device):
     On a GPU with several memory locality domains (SM107) the partials go to one persistent PrefillWorkspace per
     (device, stream), whose pages alternate between the domains, and the combine reads every tile from the SMs of its
     own domain. The workspace outlives the call, so the memory profiling run counts it as memory used outside torch
-    and sizes the KV cache around it. TRTLLM_M31_DISABLE_PREFILL_SPLIT_WORKSPACE=1 (read per call) keeps the per-call
-    partials.
+    and sizes the KV cache around it.
     """
-    import os
-
-    if os.environ.get("TRTLLM_M31_DISABLE_PREFILL_SPLIT_WORKSPACE", "0") == "1":
-        return None
     # Growing the workspace synchronizes the device.
     if torch.cuda.is_current_stream_capturing():
         return None

@@ -33,7 +33,7 @@ from ..ops.attention.m3_sparse_decode_lc import m3_sparse_decode_lc
 
 
 class N1Slot:
-    """The sparse layer's N1 id buffer (modeling's ``SPARSE_DECODE_LC_PREFETCH_SELF_KV``), set by the layer around its
+    """The sparse layer's N1 id buffer (modeling's ``n1_ids``), set by the layer around its
     decode call and taken by the long-context decode; empty means no prefetch."""
 
     def __init__(self) -> None:

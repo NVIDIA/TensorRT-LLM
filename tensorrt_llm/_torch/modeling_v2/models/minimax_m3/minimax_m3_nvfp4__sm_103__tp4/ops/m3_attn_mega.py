@@ -7,7 +7,7 @@ activation as produced by the all-reduce, the split-K partials reduced in the ow
 and rounded to bf16), the fused decode attention and the o_proj GEMV run in one persistent grid, joined by per-tile
 ready counters instead of a PDL boundary.
 
-The kernel is ``torch.ops.trtllm.minimax_m3_attn_mega`` (``cpp/tensorrt_llm/kernels/minimaxM3/attnMega.cu``),
+The kernel is ``target_ops().minimax_m3_attn_mega`` (``cpp/tensorrt_llm/kernels/minimaxM3/attnMega.cu``),
 compiled for geometry (1, 1, 1) with the MXFP8 hand-off only.
 
 Grid: 7 clusters of 16 CTAs. The first attention cluster(s) run the attention; the last 80 CTAs are the QKV units
@@ -52,6 +52,8 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
+
 from ..ops.attention.m3_attn_mega import m3_attn_mega as _m3_attn_mega_op
 
 NUM_HEADS = 16
@@ -68,13 +70,13 @@ def _load_module():
     global _module
     if _module is None:
         try:
-            torch.ops.trtllm.minimax_m3_attn_mega
+            target_ops("minimax_m3_nvfp4__sm_103__tp4").minimax_m3_attn_mega
         except AttributeError as exc:
             raise RuntimeError(
-                "torch.ops.trtllm.minimax_m3_attn_mega is not registered: this TensorRT-LLM build lacks "
+                "target_ops().minimax_m3_attn_mega is not registered: this TensorRT-LLM build lacks "
                 "cpp/tensorrt_llm/kernels/minimaxM3/attnMega.cu"
             ) from exc
-        _module = torch.ops.trtllm
+        _module = target_ops("minimax_m3_nvfp4__sm_103__tp4")
     return _module
 
 

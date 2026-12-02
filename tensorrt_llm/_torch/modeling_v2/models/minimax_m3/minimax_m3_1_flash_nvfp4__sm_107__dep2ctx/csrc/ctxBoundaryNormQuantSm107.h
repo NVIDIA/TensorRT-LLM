@@ -74,15 +74,6 @@ bool ctxBoundaryNormQuantSupported(int hidden);
 //! or device (sm_10x only), else the launch's error.
 cudaError_t invokeCtxBoundaryNormQuant(CtxBoundaryNormQuantParams const& params, bool enablePdl, cudaStream_t stream);
 
-//! (CTAs per SM, grid) the launch would use for this flavor and row count on the current device; for tests and the MB.
-cudaError_t ctxBoundaryNormQuantLaunchShape(
-    CtxBoundaryNormQuantParams const& params, int* ctasPerSm, int* grid, int* smemBytes);
-
-//! The launch form as well: chunks per thread (2: the CBNQ_P2 kernel at hidden / 16 threads, two CTAs per SM; 1: the
-//! hidden / 8-thread kernel) and the ring depth, with the launch shape; for tests and the MB.
-cudaError_t ctxBoundaryNormQuantLaunchForm(CtxBoundaryNormQuantParams const& params, int* chunksPerThread,
-    int* ctasPerSm, int* grid, int* smemBytes, int* stages);
-
 //! DEP2CTX_TOPK_FOLD (K5 U2): the next-layer boundary of a MoE layer whose MegaMoE launch deferred its top-k reduce.
 //! Per row, megamoe_topk_reduce_shared_add (moe = bf16(shared + bf16(sum_k plane[k] * scores[k]))) and then the
 //! boundary's residual add + RMSNorm + MXFP8 (+ BF16 norm) of moe, in one pass: every output bit for bit those two
@@ -105,19 +96,10 @@ struct CtxBoundaryTopkNormQuantParams
 };
 
 //! Launches the fold on stream. Returns cudaErrorNotSupported unless topk == 4, the hidden size is supported, the
-//! three-stage ring fits the device's per-block shared-memory opt-in, every pointer is 16-byte aligned and the device
+//! three-stage ring fits the device's per-block shared-memory optin, every pointer is 16-byte aligned and the device
 //! is sm_10x; cudaErrorInvalidValue on a missing required pointer; else the launch's error.
 cudaError_t invokeCtxBoundaryTopkNormQuant(
     CtxBoundaryTopkNormQuantParams const& params, bool enablePdl, cudaStream_t stream);
-
-//! (CTAs per SM, grid, dynamic shared memory bytes) the fold's launch would use; for tests and the MB.
-cudaError_t ctxBoundaryTopkNormQuantLaunchShape(
-    CtxBoundaryTopkNormQuantParams const& params, int* ctasPerSm, int* grid, int* smemBytes);
-
-//! The fold's launch form as well: dual = 1 for the CBNQ_TOPK_DUAL kernel (two hidden / 16-thread row groups per CTA,
-//! sm_107), 0 for the one-group fold; for tests.
-cudaError_t ctxBoundaryTopkNormQuantLaunchForm(
-    CtxBoundaryTopkNormQuantParams const& params, int* dual, int* ctasPerSm, int* grid, int* smemBytes);
 
 } // namespace kernels::minimaxM31
 

@@ -8,12 +8,10 @@ CUDA op does that in one launch, within one bf16 ULP of the eager form on ``|out
 
 ``install`` registers it as the merge of the built-in DFlash windowed block attention, where the runtime takes one
 (``modeling_dflash.set_dflash_merge_future_override``); operands outside the op's contract keep the eager merge.
-``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1`` installs nothing. Read at import.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import torch
@@ -22,15 +20,6 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm.logger import logger
 
 from ...native import family_ops
-
-NATIVE_DFLASH_MERGE = os.environ.get(
-    "TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE", ""
-).strip().lower() not in (
-    "1",
-    "true",
-    "on",
-    "yes",
-)
 
 
 def outside_contract(
@@ -100,10 +89,7 @@ def merge_later_keys_(
 
 def install() -> bool:
     """Register the CUDA merge with the built-in DFlash windowed block attention; returns whether it is registered.
-    Process-wide; installs nothing with ``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1``, on a runtime without the
-    attention's merge hook, or without the family op."""
-    if not NATIVE_DFLASH_MERGE:
-        return False
+    Process-wide; installs nothing on a runtime without the attention's merge hook, or without the family op."""
     from tensorrt_llm._torch.models import modeling_dflash
 
     register = getattr(modeling_dflash, "set_dflash_merge_future_override", None)

@@ -913,8 +913,8 @@ cudaError_t launchSelectPrefillTile(float const* scores, int64_t headStride, int
     {
         return cudaErrorInvalidValue;
     }
-    // The narrow-row kernel is measured on sm_107 only; narrowAllowed = false (the TSEL_NARROW kill switch) turns it
-    // off.
+    // The narrow-row kernel is measured on sm_107 only; narrowAllowed = false (the caller's choice) turns
+    // it off.
     static bool const narrowArch = common::getSMVersion() == 107;
     bool const narrow = narrowAllowed && narrowArch;
     static std::once_flag logged;
@@ -934,7 +934,7 @@ cudaError_t launchSelectPrefillTile(float const* scores, int64_t headStride, int
             else
             {
                 TLLM_LOG_INFO("minimaxM3SelectPrefillTile%s: narrow rows NOT ENGAGED (%s)", layout,
-                    narrowAllowed ? "not sm_107" : "TRTLLM_M31_DISABLE_TSEL_NARROW=1");
+                    narrowAllowed ? "not sm_107" : "not allowed by the caller");
             }
         });
     if (narrow && numBlocks <= kNarrowMaxBlocks)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_draft_attention entry: the Eagle3 drafter layer's attention against its float64 reference.
 
-Every cell runs on the runtime's own objects (``_m3_attn_runtime_tp4``): the target's hybrid NVFP4
+Every cell runs on the runtime's own objects (``_m3_attn_runtime`` at TP4): the target's hybrid NVFP4
 ``MiniMaxM3KVCacheManagerV2`` with its one-model Eagle3 draft layer, the requests allocated in it, drafter
 ``TrtllmAttentionMetadata`` over the manager's FP8 draft view (the manager the runtime's draft swap installs) filled
 by its ``prepare()``, and the drafter's ``TrtllmAttention`` built as ``M3Eagle3Draft`` builds it (fused NeoX RoPE at
@@ -19,9 +19,11 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107_
     m3_draft_attention as op,
 )
 
-__extra_import_path__ = ["../../../..", "."]
-import _m3_attn_runtime_tp4 as rt  # noqa: E402 — needs the path declared above
+__extra_import_path__ = ["../../../..", "../../ops/attention"]
+from _m3_attn_runtime import AttnRuntime  # noqa: E402 — needs the path declared above
 from _validating import ULP, assert_within_ulp, certifying  # noqa: E402, F401
+
+rt = AttnRuntime(4)
 
 if not torch.cuda.is_available():
     pytest.skip("m3_draft_attention requires a CUDA device", allow_module_level=True)
@@ -117,6 +119,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             got_v = pool[slots // rt.PAGE, 1, 0, slots % rt.PAGE]
             step = want_k.abs().clamp_min(2.0**-6) * 2.0**-3
             assert bool(((got_k - want_k).abs() <= step).all()), "K is appended rotated, in E4M3"
+            # Tolerance: exact on V; at unit KV scale its append is one round-to-nearest-even cast of the same BF16
+            # value to E4M3 on both sides, which has one result.
             assert torch.equal(got_v.view(torch.uint8), want_v.view(torch.uint8))
             first += n
 

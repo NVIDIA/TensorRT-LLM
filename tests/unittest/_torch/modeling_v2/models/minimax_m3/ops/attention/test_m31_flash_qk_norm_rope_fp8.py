@@ -46,6 +46,8 @@ def _e4m3_steps(a, b) -> int:
         # Sign-magnitude to a line: -0 and +0 both map to 0.
         return torch.where(c >= 128, 128 - c, c)
 
+    if a.numel() == 0:  # a cell without these heads
+        return 0
     return int((signed(a) - signed(b)).abs().max())
 
 
@@ -59,5 +61,10 @@ def test_certified_cells(cell) -> None:
     ref = op.reference(*args)
     assert out.dtype == torch.float8_e4m3fn and out.shape == ref.shape
     v_start = (cell.spec["q"] + cell.spec["kv"]) * HEAD_DIM
+    # Tolerance: V exact: the op and the reference each convert the same bf16 V once to E4M3 with round-to-nearest-
+    # even (|v| < 448 for these inputs), and that conversion has one result.
     assert torch.equal(out[:, v_start:].view(torch.uint8), ref[:, v_start:].view(torch.uint8))
+    # Tolerance: Q and K within one E4M3 code: the op rounds the fp32 norm + RoPE once to E4M3, the reference
+    # rounds it to bf16 first (relative 2**-9) and then to E4M3, so the two E4M3 roundings can land on adjacent
+    # codes; a wrong rotation, weight or head layout moves many elements by many codes.
     assert _e4m3_steps(out[:, :v_start], ref[:, :v_start]) <= 1

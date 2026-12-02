@@ -15,8 +15,7 @@ from the mask, so the launch does not scale with the real rows; other rows take 
 
 Contract: a contiguous 2-D float32 / bfloat16 / float16 CUDA ``rows`` and a contiguous bool ``is_padding`` with one
 entry per row on the same device, on a build that carries the op. Anything else returns None, and the stock fills
-(``masked_fill`` and the column-0 write) run. Kill switch:
-``TRTLLM_M31_DISABLE_DEP_PAD_FILL=1`` installs no override. Read at import.
+(``masked_fill`` and the column-0 write) run.
 """
 
 from __future__ import annotations
@@ -28,9 +27,6 @@ import torch
 from tensorrt_llm.logger import logger
 
 from ..ops import row_ops
-from .m31_switches import m31_disabled
-
-DEP_PAD_FILL = not m31_disabled("DEP_PAD_FILL")
 
 _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
@@ -67,8 +63,6 @@ def pad_rows_fill(
 
 def engagement() -> str:
     """The log line's state: what the override does in this process."""
-    if not DEP_PAD_FILL:
-        return "off (TRTLLM_M31_DISABLE_DEP_PAD_FILL=1); stock full-vocab masked fills"
     if row_ops.fill_padding_rows_op() is None:
         return "engaged, but mv2_minimax_m3::minimax_m31_fill_padding_rows is not built; stock full-vocab masked fills"
     return (

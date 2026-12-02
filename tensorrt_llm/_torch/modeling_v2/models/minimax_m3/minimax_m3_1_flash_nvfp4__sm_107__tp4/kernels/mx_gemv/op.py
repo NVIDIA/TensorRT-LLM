@@ -30,8 +30,6 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
-from ...m31_switches import m31_disabled
-
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
 MMA_WIDTHS = (
     8,
@@ -98,9 +96,7 @@ _ensured = set()
 # instead of 8 4-byte stores per lane pair. Bit for bit the same y and the same pushed words. SM107 TP4 attention
 # boundary chains (tests/microbenchmarks/m31_dense: 8 rows, 24 layers, 4 ranks, the real m3_lc_attn before the
 # o_proj, the real multicast all-reduce after it): -0.6..-1.0 us per layer. (Also tried and dropped: releasing the
-# all-reduce once the accumulators are ready, +0.14..+0.34 us per layer; y stored after the pushes, flat.) Kill switch
-# TRTLLM_M31_DISABLE_GEMV_PUSHOPT=1 (the deployed epilogue), read at import.
-GEMV_PUSHOPT = not m31_disabled("GEMV_PUSHOPT")
+# all-reduce once the accumulators are ready, +0.14..+0.34 us per layer; y stored after the pushes, flat.)
 PUSH_OPT = 1 | 2  # PO_EARLY_PARITY | PO_VEC16
 
 # The producer epilogue (m3_mx_gemv_kernel PR_*): the sparse layers' fused QKV + index projection (20 heads of 128)
@@ -218,7 +214,7 @@ def _resolve(
         ar_ws, ar_flags, ar_rank, ar_world, ar_maxt, ar_mode = ar
         if ar_mode == 2:
             trigger_early = False
-            if GEMV_PUSHOPT and split > 1:
+            if split > 1:
                 push_opt = PUSH_OPT
     if prod:
         if (

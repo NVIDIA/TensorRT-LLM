@@ -55,29 +55,6 @@ __global__ void markovPrevEmbedKernel(
     }
 }
 
-__global__ void expandBlockSamplingKernel(float const* temps, int32_t const* topKs, float const* topPs,
-    float const* minPs, int64_t const* seeds, int64_t const* offsets, int32_t n, int32_t K, int64_t slotOffset,
-    int64_t span, float* tempsOut, int32_t* topKsOut, float* topPsOut, float* minPsOut, int64_t* seedsOut,
-    int64_t* offsetsOut)
-{
-    int32_t const r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= n * K)
-    {
-        return;
-    }
-    int32_t const i = r / K;
-    int32_t const j = r - i * K;
-    tempsOut[r] = temps[i];
-    topKsOut[r] = topKs[i];
-    topPsOut[r] = topPs[i];
-    minPsOut[r] = minPs[i];
-    seedsOut[r] = seeds[i];
-    // torch: (offsets + slot * SPAN).repeat_interleave(K) + arange(K).repeat(n) * SPAN, int64 two's-complement wrap.
-    uint64_t const o = static_cast<uint64_t>(offsets[i]) + static_cast<uint64_t>(slotOffset)
-        + static_cast<uint64_t>(static_cast<int64_t>(j) * span);
-    offsetsOut[r] = static_cast<int64_t>(o);
-}
-
 } // namespace
 
 void invokeMarkovPrevEmbed(int64_t const* prev, int32_t n, __nv_bfloat16 const* w1, int64_t vocab, int32_t rank,
@@ -89,21 +66,6 @@ void invokeMarkovPrevEmbed(int64_t const* prev, int32_t n, __nv_bfloat16 const* 
     }
     int32_t const threads = rank / 8 >= 128 ? 128 : 64;
     markovPrevEmbedKernel<<<n, threads, 0, stream>>>(prev, w1, vocab, rank, out);
-}
-
-void invokeExpandBlockSampling(float const* temps, int32_t const* topKs, float const* topPs, float const* minPs,
-    int64_t const* seeds, int64_t const* offsets, int32_t n, int32_t K, int64_t slotOffset, int64_t span,
-    float* tempsOut, int32_t* topKsOut, float* topPsOut, float* minPsOut, int64_t* seedsOut, int64_t* offsetsOut,
-    cudaStream_t stream)
-{
-    int32_t const total = n * K;
-    if (total <= 0)
-    {
-        return;
-    }
-    int32_t const threads = 128;
-    expandBlockSamplingKernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(temps, topKs, topPs, minPs,
-        seeds, offsets, n, K, slotOffset, span, tempsOut, topKsOut, topPsOut, minPsOut, seedsOut, offsetsOut);
 }
 
 } // namespace minimaxM31

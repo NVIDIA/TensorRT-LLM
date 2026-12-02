@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate: it runs the M3 split-K kernel (kernels/gemm/m3_lowm_splitk); the family op (M3.1 TP2 / TP4) runs the
+# M3.1 copy (kernels/m3_lowm_splitk).
 """BF16 x BF16 -> BF16 low-M GEMM of the Eagle3 drafter's linears at fixed FlashInfer tactics (SM10x)."""
 
 from __future__ import annotations
@@ -96,7 +98,7 @@ class M3DraftLowM(OpWrapper):
             run_direct_dense(x, weight.t(), out, use_pdl, DirectTactic(*tactic))
         elif own_splitk:
             # The shared split-K kernel (kernels/gemm/m3_lowm_splitk): bit for bit FlashInfer's; with ``ar``
-            # it also pushes the rows into a drafter boundary all-reduce (modeling.DRAFT_AR_PUSH).
+            # it also pushes the rows into a drafter boundary all-reduce (M3Eagle3Worker._m3_arm_draft_push).
             from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm.m3_lowm_splitk import (
                 SplitKTactic,
                 run_splitk_dense,

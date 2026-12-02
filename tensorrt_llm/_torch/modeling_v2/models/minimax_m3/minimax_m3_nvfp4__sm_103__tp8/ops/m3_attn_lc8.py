@@ -20,7 +20,7 @@ length, the query rows and the request's block-table row before that wait, overl
 when it releases this grid early (``SELECT_EARLY_MAX_ROWS`` in modeling.py). Neither changes a value.
 
 Geometry: 8 query heads per KV head (TP8), one KV head, head_dim 128, page 128, top-k 16. The kernel is
-``torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8``, called through this target's ``m3_sparse_decode_lc8`` entry.
+``family_ops().minimax_m3_tp8_sparse_decode_lc8``, called through this target's ``m3_sparse_decode_lc8`` entry.
 """
 
 import torch

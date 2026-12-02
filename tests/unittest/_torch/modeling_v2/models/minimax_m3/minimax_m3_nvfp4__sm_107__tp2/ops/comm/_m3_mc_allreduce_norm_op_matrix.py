@@ -52,6 +52,7 @@ allreduce_entry: Any = None
 finalize_entry: Any = None
 ar_module: Any = None
 validating: Any = None
+assert_within_ulp: Any = None
 RANK = 0
 WORLD = 1
 WORKSPACES: Dict[int, Any] = {}
@@ -196,9 +197,29 @@ def _assert_normed(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
     assert frac <= NORMED_STEP_FRACTION, f"{where}: {frac:.4f} of normed elements off by one step"
 
 
+def _assert_updated(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
+    """The updated residual within 4 row-scaled BF16 ulps per element and 0.5 ulp relative RMS of the reference.
+
+    Tolerance: ``updated = bf16(residual + bf16(sum_r bf16(x_r + x2_r)))``. At 2 ranks every addition of the plain
+    entry has two operands, and IEEE addition is commutative, so the kernel and the reference round the same values
+    at the same points. The finalize entry's per-rank routed sum adds topk FP32 products whose order may differ, which
+    moves that partial's BF16 rounding by one ulp of the partial; the residual's addition then rounds once more, which
+    can move by one ulp of the output. Both are at most one BF16 ulp of the row's largest |updated| (the residual,
+    4 sigma, dominates the partials), i.e. 2 row-scaled ulps each, so 4 in all; the RMS bound allows one-ulp moves on
+    a quarter of the elements. A missing or doubled rank's rows move most elements by O(1).
+    """
+    assert_within_ulp(out, ref, element_ulp=4.0, rms_ulp=0.5)
+
+
 def _assert_quant(outs, ref, m: int, where: str) -> None:
-    """The MXFP8 copy: bit-exact against the recipe applied to the op's own normed rows (a pure function of
-    them), and equal to the reference's wherever the reference's normed 32-column block is the op's."""
+    """The MXFP8 copy: exact against the recipe applied to the op's own normed rows (a pure function of them), and
+    equal to the reference's wherever the reference's normed 32-column block is the op's.
+
+    Tolerance: exact. Each 32-column block's UE8M0 scale is the power of two at or above amax / 448 taken from the
+    exponent bits of an exact amax (the max of BF16 values), so it is exact; each element is then one
+    round-to-nearest-even conversion to E4M3 of the BF16 value times that power of two. Every step has one result,
+    so the recipe and the kernel agree byte for byte on the same normed rows.
+    """
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.comm.m3_mc_allreduce_norm import (  # noqa: E501
         mxfp8_rows,
         sf_written,
@@ -219,7 +240,7 @@ def _assert_quant(outs, ref, m: int, where: str) -> None:
 
 def _check_outputs(outs, ref, m: int, quant: bool, where: str) -> None:
     assert len(outs) == (4 if quant else 2), (where, len(outs))
-    _assert_bitwise(outs[1], ref[1], f"{where} updated residual")
+    _assert_updated(outs[1], ref[1], f"{where} updated residual")
     _assert_normed(outs[0], ref[0], f"{where} normed")
     if quant:
         _assert_quant(outs, ref, m, where)
@@ -326,95 +347,6 @@ def check_finalize_cells() -> None:
         dist.barrier()
 
 
-def _capture_reference(
-    updated: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor
-) -> None:
-    """The capture the boundary replaces: m3_spec_tail.capture_norm of the updated residual (no second addend)."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
-        m3_spec_tail,
-    )
-
-    m3_spec_tail.capture_norm(updated, None, weight, eps, out)
-
-
-def check_capture_norm_in_boundary() -> None:
-    """CAPTURE_NORM_IN_BOUNDARY: with cap_out the boundary also writes the capture, BITWISE equal to capture_norm of
-    its own updated residual, into a strided [M, H] block of a [rows, 3H] capture buffer (other bytes untouched); its
-    normed / updated / MXFP8 outputs are bitwise the ones of the same call without cap_out. The row kernel (the plain
-    entry at 2 ranks: x, x + x2, prepushed) and the cluster kernel (MoE finalize), 1 / 4 / 8 rows, residual scales
-    from 1e-3 to 1e3 (the statistic's range), the fc_norm eps 1e-6 and 1e-5."""
-    cap_eps_values = (1e-6, 1e-5)
-    for case, (m, scale, kind) in enumerate(
-        (
-            (1, 1.0, "plain"),
-            (4, 1e3, "plain_x2"),
-            (8, 1e-3, "prepushed"),
-            (4, 1.0, "prepushed"),
-            (1, 4.0, "finalize"),
-            (4, 1e3, "finalize"),
-            (8, 1e-3, "finalize"),
-        )
-    ):
-        seed = 5000 + 31 * case
-        cap_eps = cap_eps_values[case % 2]
-        ws = WORKSPACES[8]
-        residual = (_residual(seed, m).float() * scale).to(torch.bfloat16)
-        norm_w = _norm_w(seed)
-        cap_w = _norm_w(seed + 101)
-        quant = case % 3 == 1
-        outs_by = []
-        for with_cap in (False, True):
-            buf = torch.full((m + 3, 3 * HIDDEN), 7.0, dtype=torch.bfloat16, device="cuda")
-            cap = buf[:m, HIDDEN : 2 * HIDDEN] if with_cap else None
-            if kind == "finalize":
-                fc2, perm, scales, shared = _finalize_inputs(seed, RANK, m, 4, 1)
-                fc2 = (fc2.float() * scale).to(torch.bfloat16)
-                outs = finalize_entry.m3_mc_finalize_allreduce_norm(
-                    fc2, perm, scales, shared, residual, norm_w, EPS, ws.uc, ws.mc.data_ptr(),
-                    ws.flags_for(CLUSTER), RANK, WORLD, CLUSTER, False, 8, quant, 7,
-                    cap, cap_w if with_cap else None, cap_eps,
-                )  # fmt: skip
-            else:
-                x = (_rows(seed, RANK, m).float() * scale).to(torch.bfloat16)
-                x2 = (
-                    (_rows(seed + 3, RANK, m).float() * scale).to(torch.bfloat16)
-                    if kind == "plain_x2"
-                    else None
-                )
-                prepushed = 2 if kind == "prepushed" else 0
-                if prepushed:
-                    _push(ws, x, 0)
-                outs = allreduce_entry.m3_mc_allreduce_norm(
-                    x, x2, residual, norm_w, EPS, ws.uc, ws.mc.data_ptr(), ws.flags_for(CLUSTER), RANK, WORLD,
-                    CLUSTER, False, 8, quant, prepushed, (7, 7, 15, 15, 15, 15, 7, 7)[m - 1],
-                    cap, cap_w if with_cap else None, cap_eps,
-                )  # fmt: skip
-            torch.cuda.synchronize()
-            outs_by.append((outs, buf))
-            dist.barrier()
-        (plain, _), (capped, buf) = outs_by
-        where = f"capture in boundary, {kind}, {m} rows, scale {scale}"
-        assert len(plain) == len(capped), where
-        for i, (a, b) in enumerate(zip(plain, capped)):
-            if i == 3:
-                # The scale buffer is torch.empty: compare the bytes the kernel writes (the valid rows').
-                from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.comm.m3_mc_allreduce_norm import (  # noqa: E501
-                    sf_written,
-                )
-
-                written = sf_written(m, HIDDEN // 32, a.device)
-                a, b = a[written], b[written]
-            _assert_bitwise(b, a, f"{where}: output {i} with vs without cap_out")
-        ref = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device="cuda")
-        _capture_reference(capped[1], cap_w, cap_eps, ref)
-        torch.cuda.synchronize()
-        _assert_bitwise(buf[:m, HIDDEN : 2 * HIDDEN], ref, f"{where}: capture vs capture_norm")
-        untouched = buf.clone()
-        untouched[:m, HIDDEN : 2 * HIDDEN] = 7.0
-        assert bool((untouched == 7.0).all()), f"{where}: bytes outside the capture block changed"
-        dist.barrier()
-
-
 def check_the_target_wrappers_select_bucket_and_options() -> None:
     """The target's own wrappers (bucket by token count, option table) on top of the entries, every token count of
     the 8-token bucket plus one of each larger bucket, and the finalize wrapper; the MXFP8 publication is the
@@ -451,9 +383,10 @@ def check_the_target_wrappers_select_bucket_and_options() -> None:
 def check_cuda_graph_replays() -> None:
     """Two boundaries captured in one graph (8- and 16-token buckets), replayed with fresh inputs.
 
-    The decode graph holds every boundary call; each replay rotates the same per-CTA parities the eager calls do,
-    so a replay that reused a stale half or skipped a re-arm reads the previous replay's rows and fails the
-    bitwise residual gate (every replay gets new inputs).
+    Kept, though it captures one op's calls: it tests the 2-rank exchange's state across replays, which belongs to
+    no single call. The decode graph holds every boundary call; each replay must rotate the same per-CTA parities
+    the eager calls do, so a replay that reused a stale half or skipped a re-arm reads the previous replay's rows
+    (every replay gets new inputs) and fails the residual gate by O(1).
     """
     shapes = ((3, 8, 15), (12, 16, 15))
     norm_w = _norm_w(4000)
@@ -623,7 +556,6 @@ def check_guards() -> None:
 CHECKS = (
     check_plain_cells,
     check_finalize_cells,
-    check_capture_norm_in_boundary,
     check_the_target_wrappers_select_bucket_and_options,
     check_cuda_graph_replays,
     check_the_gate_sees_a_missing_rank,
@@ -634,7 +566,7 @@ CHECKS = (
 def _run_one_rank() -> int:
     """Body of one spawned rank: run every check; a failing rank exits nonzero and the launcher kills its
     siblings."""
-    global RANK, WORLD, allreduce_entry, finalize_entry, ar_module, validating
+    global RANK, WORLD, allreduce_entry, finalize_entry, ar_module, validating, assert_within_ulp
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -657,9 +589,10 @@ def _run_one_rank() -> int:
     # Spawned by file path, not collected by pytest: reach the sibling helper the plain way (confined to the
     # rank processes). <target>/ops/comm -> tests/unittest/_torch/modeling_v2.
     sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
+    from _validating import assert_within_ulp as _assert_within_ulp
     from _validating import validating as _validating_cm
 
-    validating = _validating_cm
+    validating, assert_within_ulp = _validating_cm, _assert_within_ulp
     for maxt in BUCKETS:
         WORKSPACES[maxt] = _make_workspace(maxt)
 

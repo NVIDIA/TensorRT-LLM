@@ -22,14 +22,12 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from ..m31_switches import m31_disabled
 from ..ops.attention.msa_kv_update import msa_kv_update as _kv_update_op
 from ..ops.attention.msa_kv_update import msa_kv_update_tail as _kv_update_tail_op
 
 # FOLD_F4A: the MSA metadata's forward-staged out_cache_loc tail fill (-1 past the live slots) is written by this
 # update's launch (msa_kv_update_tail) instead of a fill of its own; the metadata keeps its own fill whenever the
-# update is not called or declines. Default ON; kill switch TRTLLM_M31_DISABLE_FOLD_KV_LOC_TAIL_FILL=1, read at import.
-FOLD_F4A = not m31_disabled("FOLD_KV_LOC_TAIL_FILL")
+# update is not called or declines.
 
 
 def _takes(

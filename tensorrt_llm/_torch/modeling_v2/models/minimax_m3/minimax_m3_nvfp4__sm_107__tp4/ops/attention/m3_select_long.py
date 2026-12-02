@@ -11,6 +11,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.select_reference import (
     SelectReferenceTarget,
 )
@@ -103,7 +104,7 @@ class M3SelectLong(OpWrapper):
         trigger_phase: int = 0,
         fast_tail: bool = True,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_sm107_tp4_select_long(
+        family_ops().minimax_m3_sm107_tp4_select_long(
             scores,
             n_valid_blocks,
             out,

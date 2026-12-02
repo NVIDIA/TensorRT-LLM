@@ -5,11 +5,10 @@ reading the partials a producer pushed into the lamport workspace."""
 
 import torch
 
-from ....runtime.knobs import KNOBS as _K
 from . import allreduce_norm_quant_build as lbcore
 
 EPS = 1e-6
-CL = int(_K.get("H9_CFG", "0"))  # 0: per-row-count specialization; else cl*10 + rows per CTA
+CL = 0  # the tagged all-reduce's per-row-count specialization
 
 
 def _call(blk, x, residual, gamma, res_out, norm_out, mxq=None, mxs=None):

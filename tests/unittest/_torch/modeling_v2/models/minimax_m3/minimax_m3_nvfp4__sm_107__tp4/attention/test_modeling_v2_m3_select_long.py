@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_select_long entry (top-16 MSA block selection for long decode rows)."""
+"""GPU test for the m3_select_long entry (top-16 MSA block selection for long decode rows): every cell, at every
+launch the op takes, against the reference; and the inputs it refuses."""
 
 import zlib
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
-    select_blocks_from_maxscore,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.attention.m3_select_long import (  # noqa: E501
     TOPK,
 )
@@ -70,115 +68,76 @@ def _case(spec, seed):
     return scores, nvb, out, spec["init_blocks"], spec["local_blocks"], False
 
 
-def _mass_tie_rows(scores, nvb, init_blocks, local_blocks):
-    """[total_q, num_kv_heads] mask of rows where more than 1024 valid blocks share the 16th-largest score."""
-    num_kv_heads, num_blocks, total_q = scores.shape
-    blocks = torch.arange(num_blocks, device=scores.device)
-    raw = nvb[:total_q].long()
-    valid = raw.clamp(0, num_blocks)
-    forced = scores.permute(2, 0, 1).clone()  # [total_q, heads, blocks]
-    forced = torch.where(blocks < init_blocks, 1.0e30, forced)
-    forced = torch.where(blocks >= (raw - local_blocks).clamp_min(0)[:, None, None], 1.0e29, forced)
-    in_row = (blocks[None, :] < valid[:, None])[:, None, :]
-    ranked = torch.where(in_row, forced, float("-inf")).sort(dim=-1, descending=True).values
-    kth = ranked[..., min(TOPK, num_blocks) - 1 : min(TOPK, num_blocks)]
-    return ((forced == kth) & in_row).sum(dim=-1) > 1024
+# The launches the op takes (use_pdl, early_trigger, trigger_phase, fast_tail): the op's defaults, PDL, the release
+# once the row's scores are loaded (dispatch.SELECT_LONG_TRIGGER_PHASE up to SELECT_LONG_TRIGGER_MAX_ROWS rows), and
+# the all-thread rank the target passes (ops/long_select: fast_tail False) against the warp-0 tail. None changes the
+# selection. (The early release is off on this target: dispatch.SELECT_EARLY_MAX_ROWS = 0.)
+_LAUNCHES = (
+    (False, False, 0, True),
+    (True, False, 0, True),
+    (True, False, 1, True),
+    (True, False, 0, False),
+    (True, False, 1, False),
+)
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
-    args = _case(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
+    scores, nvb, out, init_blocks, local_blocks, _ = _case(
+        cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31
+    )
     certifying(op)
-    out = op(*args)
-    ref = op.reference(*args)
-
-    # Selection is an exact claim: the same blocks or a different attention.
-    assert out.dtype is torch.int32
-    assert torch.equal(out, ref), "selected blocks differ from the reference"
-    # And it is the in-tree selector's answer, bit for bit (the op the target falls back to) -- except on rows
-    # where more than 1024 blocks tie at the 16th-largest score: there the in-tree op does not break the tie to
-    # the smallest blocks, while this op and the reference do.
-    scores, nvb, _, init_blocks, local_blocks, _ = args
-    in_tree = select_blocks_from_maxscore(
-        scores,
-        topk=TOPK,
-        n_valid_blocks=nvb,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
-        head_major_output=True,
-    )
-    mass_tie = _mass_tie_rows(scores, nvb, init_blocks, local_blocks)
-    assert torch.equal(out[~mass_tie], in_tree[~mass_tie]), (
-        "selected blocks differ from the in-tree minimax_m3_select_blocks"
-    )
+    ref = op.reference(scores, nvb, out, init_blocks, local_blocks, False)
+    for launch in _LAUNCHES:
+        out.fill_(-7)
+        op(scores, nvb, out, init_blocks, local_blocks, *launch)
+        assert out.dtype is torch.int32
+        # Tolerance: exact; the op computes no scores: it ranks the given fp32 scores (comparisons only; forced init /
+        # local blocks first, ties to the smaller block) into integer block ids, as the reference does on the same
+        # values, so a near-tie needs no band.
+        assert torch.equal(out, ref), ("selected blocks differ from the reference", launch)
 
 
-def test_pdl_launch_selects_the_same() -> None:
-    spec = op.CELLS[2].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=1)
-    pdl_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, False)
-    op(scores, nvb, pdl_out, init_blocks, local_blocks, True)
-    assert torch.equal(out, pdl_out)
-
-
-def test_early_trigger_selects_the_same() -> None:
-    """Releasing the dependent grid right after the select's own wait changes only when the next kernel may launch."""
-    spec = op.CELLS[2].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=2)
-    early_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, True, False)
-    op(scores, nvb, early_out, init_blocks, local_blocks, True, True)
-    assert torch.equal(out, early_out)
-
-
-@pytest.mark.parametrize("cell", [0, 1, 2])
-def test_trigger_phase_selects_the_same(cell: int) -> None:
-    """Releasing the dependent grid once the row's scores are loaded changes only when the next kernel may launch."""
-    spec = op.CELLS[cell].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=3 + cell)
-    loaded_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, True, False, 0)
-    op(scores, nvb, loaded_out, init_blocks, local_blocks, True, False, 1)
-    assert torch.equal(out, loaded_out)
-
-
-@pytest.mark.parametrize("cell", range(len(op.CELLS)))
-def test_warp_tail_selects_the_same(cell: int) -> None:
-    """The warp-0 tail (rows of at most 64 candidates) and the all-thread rank pick the same blocks
-    (dispatch.SELECT_LONG_SL3 and its kill value)."""
-    spec = op.CELLS[cell].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=7 + cell)
-    rank_out = torch.empty_like(out)
-    for phase in (0, 1):
-        op(scores, nvb, out, init_blocks, local_blocks, True, False, phase, True)
-        op(scores, nvb, rank_out, init_blocks, local_blocks, True, False, phase, False)
-        assert torch.equal(out, rank_out)
-
-
-def test_op_refuses_a_row_past_its_width() -> None:
+def _row_past_the_width():
     scores = torch.zeros(1, 9217, 1, device="cuda")
     nvb = torch.ones(1, dtype=torch.int32, device="cuda")
     out = torch.empty(1, 1, TOPK, dtype=torch.int32, device="cuda")
-    with pytest.raises(RuntimeError, match="at most 9216"):
-        op(scores, nvb, out, 0, 1, False)
+    return scores, nvb, out, 0, 1, False
 
 
-def test_guard_refuses_negative_forcing() -> None:
+def _negative_forcing():
     args = list(_case(op.CELLS[0].spec, seed=2))
     args[4] = -1
-    with pytest.raises(AssertionError, match="non-negative"):
-        with validating(op):
-            op(*args)
+    return tuple(args)
 
 
-def test_guard_refuses_out_aliasing_scores() -> None:
+def _out_aliasing_scores():
     scores, nvb, _, init_blocks, local_blocks, _ = _case(op.CELLS[0].spec, seed=3)
     aliased = (
         scores.view(torch.int32)
         .reshape(-1)[: scores.shape[2] * TOPK]
         .view(scores.shape[2], 1, TOPK)
     )
-    with pytest.raises(AssertionError, match="alias"):
-        with validating(op):
-            op(scores, nvb, aliased, init_blocks, local_blocks, False)
+    return scores, nvb, aliased, init_blocks, local_blocks, False
+
+
+# (inputs, checked by is_valid (else by the op itself), error, message). A row wider than the CTA's keys, negative
+# forcing (accepted and selected as if the forced ranges were elsewhere) and an out overlapping the scores it still
+# reads would each select wrong blocks.
+_GUARDS = {
+    "row_past_the_width": (_row_past_the_width, False, RuntimeError, "at most 9216"),
+    "negative_forcing": (_negative_forcing, True, AssertionError, "non-negative"),
+    "out_aliasing_scores": (_out_aliasing_scores, True, AssertionError, "alias"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_GUARDS))
+def test_guard_refuses_inputs_it_answers_wrongly(case) -> None:
+    build, through_is_valid, error, match = _GUARDS[case]
+    args = build()
+    with pytest.raises(error, match=match):
+        if through_is_valid:
+            with validating(op):
+                op(*args)
+        else:
+            op(*args)

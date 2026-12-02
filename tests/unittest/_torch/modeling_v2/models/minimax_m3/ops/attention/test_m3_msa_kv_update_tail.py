@@ -95,6 +95,7 @@ def test_the_tail_fill_and_nothing_else_differs(cell, tail):
     ref_seq, ref_cu, ref_loc, ref_nv = entry.reference(
         *_case(cell.spec, zlib.crc32(cell.why.encode()) % 2**31)
     )
+    # Tolerance: exact; the update and its tail fill do no floating point arithmetic (integer lengths and slots).
     assert torch.equal(base[9][: base[7]], ref_seq) and torch.equal(base[11][:total_q], ref_loc)
     # Every output but the tail is byte-equal to the base op's.
     for i in (9, 10, 12):

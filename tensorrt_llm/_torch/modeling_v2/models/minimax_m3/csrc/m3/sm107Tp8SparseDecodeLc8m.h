@@ -95,7 +95,7 @@ struct MinimaxM3Tp8SparseDecodeLc8Params
 //! wait; outputs are bit-identical to prewait=false.
 //!
 //! With extract (LC8_EXTRACT, default on) the NVFP4 dequant converts each K / V byte with fewer moves (one unpack per
-//! word, one byte permute per scale pair); outputs are bit-identical with extract false (its kill switch).
+//! word, one byte permute per scale pair); outputs are bit-identical with extract false.
 //!
 //! Instantiated variants: linearSoftmax x mxfp8 x prewait x params.one_div x extract, all in {false, true}. The device
 //! code is SM100-family only; on other architectures the kernel compiles to an empty body, so callers check the device

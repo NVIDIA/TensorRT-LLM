@@ -12,7 +12,7 @@ table rather than live tuning keeps the choice identical across runs and nodes.
 This is the family's own table, served by ``run`` and ``tactic_for`` only for calls made inside ``engaged_for()``.
 TRT-LLM's FlashInfer runner reads the engine's table (``tensorrt_llm._torch.custom_ops.mxfp8_cute_pinned_tactics``,
 armed through RuntimeHooks.mxfp8_pinned_tactics), not this one, so a GEMM that reaches the engine runner inside
-``engaged_for()`` keeps the engine's choice. Kill switch: TRTLLM_M31_DISABLE_MXFP8_CUTE_PIN=1 (read at import).
+``engaged_for()`` keeps the engine's choice.
 """
 
 import contextlib
@@ -21,11 +21,11 @@ from typing import Dict, Iterator, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-ENABLED = not m31_disabled("MXFP8_CUTE_PIN")
+# Always True; the TP2 target (minimax_m3_1_flash_nvfp4__sm_107__tp2/modeling.py) still reads it.
+ENABLED = True
 MIN_ROWS = 33  # 1..32 rows keep FlashInfer's split-K low-M path (its tuned tactics there are split-K: not bitwise)
 MAX_BUCKET = 16384
 
@@ -142,7 +142,7 @@ def _bucket(m: int) -> int:
 
 def tactic_for(m: int, n: int, k: int) -> Optional[Tactic]:
     """The pinned tactic of an [m, k] x [n, k]^T call, or None (FlashInfer's own path)."""
-    if not ENABLED or _CALLER.get() is None:
+    if _CALLER.get() is None:
         return None
     if m < MIN_ROWS or m > MAX_BUCKET or get_sm_version() != 107:
         return None
@@ -178,9 +178,7 @@ def run(
                 _gb._cute_dsl_gemm_mxfp8_runner(major, minor, True, out_dtype),
                 _gb._get_cache_buf("mm_mxfp8_workspace", _gb.DEFAULT_WORKSPACE_SIZE, act.device),
             )
-            logger.info(
-                "[MXFP8 GEMM] pinned CuTe DSL tactics engaged above 32 rows (TRTLLM_M31_DISABLE_MXFP8_CUTE_PIN unset)"
-            )
+            logger.info("[MXFP8 GEMM] pinned CuTe DSL tactics engaged above 32 rows")
         runner, workspace = st
         out = torch.empty((m, n), dtype=out_dtype, device=act.device)
         runner(

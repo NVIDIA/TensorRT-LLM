@@ -25,13 +25,11 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from .....runtime.knobs import KNOBS as _K
 from ...knobs import knob
 
 HIDDEN = 6144
-INTER = int(
-    knob("routed_inter_per_rank", "768")
-)  # the routed intermediate per TP rank (G1: per process)
+# the routed intermediate per TP rank (G1: per process); seams.install binds it at load (768 at TP4)
+INTER = int(knob("routed_inter_per_rank", "768"))
 NUM_EXPERTS = 128
 SHARED_INTER = INTER  # the shared expert's intermediate per TP rank (the routed one)
 SHARED_CTAS = 24  # m3_moe's shared-expert CTAs (beside num_ctas routed CTAs)
@@ -66,11 +64,9 @@ HB_REPL_BY_M: Tuple[int, ...] = (32, 32, 8, 8, 1, 1, 1, 1)
 # exchange; bit-identical outputs). Above that the kernel's default applies.
 LG_REPL = 32
 LG_REPL_MAX_TOKENS = 4
-# Byte-balanced FC1 ranges below one unit per CTA (:func:`_fine_ranges`) for groups too small to give every CTA a
-# whole unit; False gives such groups whole units on the CTAs with the least FC2 work.
-FINE_PLAN = True
-# m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag).
-M3_MOE_LAG = int(knob("fused_phase_lag", "2"))  # H4: env override (plan and kernel together)
+# m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag; a 5..8
+# row engine's own schedule is the B2LAG cfg keys, fused_die_local_host._c2).
+M3_MOE_LAG = 2
 
 
 _ENGINE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel.py")
@@ -330,7 +326,6 @@ def make_phase_plan(
     lag: int = 2,
     tail_w: float = 1.0,
     early0: bool = False,
-    fine: bool = FINE_PLAN,
     nb2: Optional[int] = None,
     units: int = U1,
     ioff: int = 0,
@@ -341,8 +336,8 @@ def make_phase_plan(
     contiguous per-CTA ranges (the same for every group), and per group p (slots 4 p ..) a range of its unit-major FC1
     stages per CTA, balancing the bytes each CTA streams in phase p (FC1 of group p plus FC2 of group p - lag, and the
     trailing FC2s with the last group). Ranges are empty or >= 6 stages (a unit is split over at most two CTAs); a
-    group too small for every CTA gets whole units on the CTAs with the least FC2 work, or (``fine``) byte-balanced
-    ranges of any length with at most one CTA boundary inside a unit (:func:`_fine_ranges`). Returns int32
+    group too small for every CTA gets byte-balanced ranges of any length with at most one CTA boundary inside a unit
+    (:func:`_fine_ranges`) rather than whole units on the CTAs with the least FC2 work. Returns int32
     [4 m_max + 1, num_ctas, m_max + 1] (per group i0 | i1 << 16, then b0 | nb << 16) and the largest block count."""
     gcap = TOP_K * m_max
     nb2 = nb2 or HIDDEN // 32
@@ -394,7 +389,7 @@ def make_phase_plan(
                     )
                     items[c] -= 1
                     extra -= 1
-            elif fine:
+            else:
                 # water-fill: CTA c streams fc2[c] + w_c item bytes, equal where w_c > 0
                 lo_f, hi_f = 0.0, float(max(fc2) + total * _ITEM_BYTES)
                 for _ in range(100):
@@ -406,10 +401,6 @@ def make_phase_plan(
                 wts = [max(0.0, (hi_f - f) / _ITEM_BYTES) for f in fc2]
                 sw = sum(wts)
                 items = _fine_ranges([w * total / sw for w in wts], total)
-            else:
-                chosen = sorted(sorted(range(num_ctas), key=lambda c: (fc2[c], c))[: total // _S1])
-                for c in chosen:
-                    items[c] = _S1
             i0 = 0
             for c in range(num_ctas):
                 if items[c]:
@@ -517,8 +508,7 @@ class M3MoeState:
             M3_MOE_LAG,
             0.0 if num_tokens == 1 else 1.0,
             True,
-            zero_ok=bool((extra_cfg or {}).get("bal"))
-            or bool(__import__("json").loads(knob("fused_state_cfg_overlay") or "{}").get("bal")),
+            zero_ok=bool((extra_cfg or {}).get("bal")),
         )
         self.config = {
             "m_max": num_tokens,
@@ -571,18 +561,8 @@ class M3MoeState:
             self.config.update(
                 {"ar_v3": 1, "ar_cl": int(ar_v3[0]), "ar_nd": int(ar_v3[1]), "ar_pre": 1}
             )
-        # G1: debug builds and per-key trace-time overrides from the environment
-        if M3_MOE_LAG != 2:
-            self.config["lag"] = M3_MOE_LAG
-        for _k, _env in (("hang_dbg", "M3_HANG_DBG"), ("timing", "M3_TIMING")):
-            if _K.get(_env):
-                self.config[_k] = 1
         if extra_cfg:
             self.config.update(extra_cfg)
-        if knob("fused_state_cfg_overlay"):
-            import json as _json
-
-            self.config.update(_json.loads(knob("fused_state_cfg_overlay")))
         # W6 ext_route: routes from outside (1 = the post's tagged route lines, 2 = a static table)
         self.ext_route = int(self.config.get("ext_route", 0))
         if self.ext_route and (

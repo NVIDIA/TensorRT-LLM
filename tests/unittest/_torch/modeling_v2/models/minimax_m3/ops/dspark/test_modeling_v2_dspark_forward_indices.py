@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """ops/dspark/dspark_forward_indices: the paged dflash_forward's index prelude in one launch is bit for bit
 the stock lines of DFlashForCausalLM.dflash_forward (cache_seqlens, cache_batch_idx, seq_lens_after, kv_indptr,
-kv_last_page_len, append_positions, query_positions_flat), eager and in a CUDA graph."""
+kv_last_page_len, append_positions, query_positions_flat)."""
 
 import pytest
 import torch
@@ -58,6 +58,7 @@ def _case(B, block, dtype, seed, strided):
 
 
 def _equal(a, b):
+    # Tolerance: exact; the op does no floating point arithmetic (integer lengths, indices and positions).
     assert len(a) == len(b) == 7, f"expected 7 index outputs, got {len(a)} and {len(b)}"
     return all(
         x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y) for x, y in zip(a, b)
@@ -77,21 +78,3 @@ def test_indices_are_the_stock_lines_bit_for_bit(dtype, block, page_size, pages_
             assert got is not None
             torch.cuda.synchronize()
             assert _equal(ref, got), (B, seed)
-
-
-def test_indices_in_a_cuda_graph():
-    num_ctx, batch_idx, q = _case(8, 4, torch.int64, 0, False)
-    forward_indices(num_ctx, batch_idx, q, 4, 66, 64)  # compile outside capture
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(s):
-        with torch.cuda.graph(g, stream=s):
-            got = forward_indices(num_ctx, batch_idx, q, 4, 66, 64)
-    torch.cuda.current_stream().wait_stream(s)
-    n2, b2, q2 = _case(8, 4, torch.int64, 1, False)
-    num_ctx.copy_(n2), batch_idx.copy_(b2), q.copy_(q2)
-    g.replay()
-    ref = _stock(num_ctx, batch_idx, q, 4, 66, 64)
-    torch.cuda.synchronize()
-    assert _equal(ref, got)

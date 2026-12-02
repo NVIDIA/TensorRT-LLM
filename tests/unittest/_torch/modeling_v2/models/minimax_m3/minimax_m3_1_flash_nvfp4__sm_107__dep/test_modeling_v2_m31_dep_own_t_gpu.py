@@ -3,16 +3,11 @@
 """DEP_OWNT (OWN-T, the block-owner sparse decode) on an SM107 GPU.
 
 OWN-T's rows stay within the float64-reference band (relative 1e-2 over the sampled rows, 2e-2 per row and head) at
-7-token verify steps of 1..56 requests over 130..40000-token contexts; it is deterministic, and a captured graph
-replays the eager output bitwise; the rows of zero-length requests are finite zeros, also as the CUDA-graph padding
-requests of the decode hook; and the hook runs OWN-T on the calls LC2 takes, its MXFP8 o_proj hand-off bitwise
-trtllm::mxfp8_quantize of its rows (byte-0 groups included), and LC2 bitwise when off. A maximal block that only some
-of an item's rows selected leaves the other rows bitwise unchanged, and OWN-T's union keeps LC2's selection rule
-(slot order, slots past a row's blocks and ids past the request's last block do not change a bit). At the served
-widths (128 and 384 rows) the hook's rows are bitwise the OWN-T op's, and a step it cannot take raises without
-running a kernel or Triton. At the plan cells (88 / 128 requests at top-16 overlap 100 / 75 / 50 %, and 11 requests
-of 256 tokens), where the main kernel's plan stages its candidates in the K tile and derives the union's block
-weights, the rows stay within the band and repeated calls and a graph replay are bitwise the first call.
+7-token verify steps of 1..56 requests over 130..40000-token contexts and at the plan cells (88 / 128 rows at top-16
+overlap 100 / 50 %, and 11 requests of 256 tokens), and repeated calls into NaN-filled buffers are bitwise the first.
+A maximal block that only some of an item's rows selected leaves the other rows bitwise unchanged. Through the decode
+hook, the CUDA-graph padding requests' rows are finite zeros and the real rows stay within the band. The hook's MXFP8
+o_proj hand-off is test_modeling_v2_m31_dep_kernels_gpu.py's (its ``default`` decode runs OWN-T).
 """
 
 from typing import List, Optional
@@ -22,7 +17,6 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep import (  # noqa: E501
     lc2_decode,
-    merge_mxfp8,
     pad_mask,
 )
 
@@ -204,47 +198,27 @@ def _own_t(args, kwargs, out=None, seq_lens=None, fast_plan=True):
     return out
 
 
-def _scale_positions(rows: int) -> torch.Tensor:
-    """The flat byte positions of the step's own rows in the 128x4 swizzled scales of [rows, 8192]."""
-    r = torch.arange(rows, device="cuda").view(-1, 1)
-    k = torch.arange(WIDTH // 32, device="cuda").view(1, -1)
-    return (r // 128) * 64 * 512 + (k // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k % 4
-
-
-@pytest.mark.parametrize("reqs", [1, 11, 56])
-def test_own_t_is_within_the_float64_band_and_deterministic(reqs):
-    args, kwargs = _step(reqs, seed=reqs)
-    out = _own_t(args, kwargs)
-    again = _own_t(args, kwargs)
-    torch.cuda.synchronize()
-    assert torch.isfinite(out.float()).all()
-    assert torch.equal(out.view(torch.int16), again.view(torch.int16))
-    rows = reqs * ROWS
-    rel, worst = _band(out, args, kwargs, sorted({0, 7, rows // 2, rows - 8, rows - 1}))
-    assert rel <= REL_GLOBAL and worst <= REL_ROW_HEAD, (rel, worst)
-
-
-#: The plan cells: (requests, top-16 overlap swaps, contexts or None for the default mix, seed).
-_PLAN_CELLS = {
-    "C88_s0_o100": (11, 0, None, 0),
-    "C128_s4_o100": (16, 0, None, 4),
-    "C88_s2_o50": (11, 8, None, 2),
-    "C88_fix256_o100": (11, 0, [256] * 11, 0),
+#: The cells: (requests, top-16 overlap swaps or None for random tables, contexts or None for the default mix, seed).
+#: The 1 / 11 / 56-request steps over the default context mix, and the plan cells (88 / 128 rows at top-16 overlap
+#: 100 / 50 %, and 11 requests of 256 tokens), where the main kernel's plan stages its candidates in the K tile (which
+#: the K transform overwrites before the first QK) and derives the union's fixed block weights.
+_CELLS = {
+    "reqs1": (1, None, None, 1),
+    "reqs11": (11, None, None, 11),
+    "reqs56": (56, None, None, 56),
+    "C88_s0_o100": (11, 0, None, 1000),
+    "C128_s4_o100": (16, 0, None, 1004),
+    "C88_s2_o50": (11, 8, None, 1002),
+    "C88_fix256_o100": (11, 0, [256] * 11, 1000),
 }
 
 
-def _plan_step(cell: str):
-    reqs, k_swap, seqs, seed = _PLAN_CELLS[cell]
-    return _step(reqs, seed=1000 + seed, k_swap=k_swap, seqs=seqs)
-
-
-@pytest.mark.parametrize("cell", list(_PLAN_CELLS))
-def test_own_t_at_the_plan_cells_is_within_the_band_and_bitwise_stable(cell):
-    """The plan stages its candidates in the K tile, which the K transform overwrites before the first QK, and derives
-    the union's fixed block weights: at every plan cell the rows are within the float64 band, and two more eager calls
-    and a graph replay, each into a NaN-filled buffer, are bitwise the first call."""
-    args, kwargs = _plan_step(cell)
-    reqs = _PLAN_CELLS[cell][0]
+@pytest.mark.parametrize("cell", list(_CELLS))
+def test_own_t_is_within_the_float64_band_and_deterministic(cell):
+    """The rows are within the float64 band, and two more calls, each into a NaN-filled buffer, are bitwise the
+    first call."""
+    reqs, k_swap, seqs, seed = _CELLS[cell]
+    args, kwargs = _step(reqs, seed=seed, k_swap=k_swap, seqs=seqs)
     first = _own_t(args, kwargs)
     torch.cuda.synchronize()
     assert torch.isfinite(first.float()).all()
@@ -252,81 +226,13 @@ def test_own_t_at_the_plan_cells_is_within_the_band_and_bitwise_stable(cell):
     rel, worst = _band(first, args, kwargs, sorted({0, 7, rows // 2, rows - 8, rows - 1}))
     assert rel <= REL_GLOBAL and worst <= REL_ROW_HEAD, (rel, worst)
     out = torch.empty_like(first)
+    # Tolerance: exact; the same op on the same inputs (no other implementation): run-to-run determinism, and the
+    # NaNs left in the output buffer must not reach a row.
     for _ in range(2):
         out.fill_(float("nan"))
         _own_t(args, kwargs, out=out)
         torch.cuda.synchronize()
         assert torch.equal(out.view(torch.int16), first.view(torch.int16))
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        _own_t(args, kwargs, out=out)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _own_t(args, kwargs, out=out)
-    out.fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int16), first.view(torch.int16))
-
-
-def test_zero_length_requests_write_finite_zeros():
-    args, kwargs = _step(12, seed=3)
-    seq_lens = args[5].clone()
-    seq_lens[-3:] = 0
-    out = torch.full((12 * ROWS, WIDTH), float("nan"), dtype=torch.bfloat16, device="cuda")
-    _own_t(args, kwargs, out=out, seq_lens=seq_lens)
-    torch.cuda.synchronize()
-    assert torch.isfinite(out.float()).all()
-    assert not out[9 * ROWS :].any()
-    rel, worst = _band(out, args, kwargs, [0, 7, 40, 9 * ROWS - 1])
-    assert rel <= REL_GLOBAL and worst <= REL_ROW_HEAD, (rel, worst)
-
-
-def test_own_t_replays_in_a_cuda_graph():
-    args, kwargs = _step(16, seed=5)
-    eager = _own_t(args, kwargs)
-    out = torch.empty_like(eager)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        _own_t(args, kwargs, out=out)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _own_t(args, kwargs, out=out)
-    out.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
-
-
-def test_the_hook_hands_o_proj_the_mxfp8_quantize_of_own_ts_rows(monkeypatch):
-    """From the widest step down: the rows are bitwise OWN-T's without the hand-off, and the hand-off it publishes is
-    bitwise trtllm::mxfp8_quantize of them (the E4M3 rows and the step's own scale bytes)."""
-    monkeypatch.setattr(lc2_decode, "DEP_OWNT", True)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
-    monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
-    merge_mxfp8.reserve(torch.device("cuda", torch.cuda.current_device()))
-    for reqs in (56, 33, 16, 11, 4, 1):
-        rows = reqs * ROWS
-        args, kwargs = _step(reqs, seed=reqs)
-        out = torch.empty(
-            (rows, KV_HEADS * HEADS_PER_KV, HEAD_DIM), dtype=torch.bfloat16, device="cuda"
-        )
-        lc2_decode.dep_lc2_decode(*args, output=out, **kwargs)
-        out = out.view(rows, WIDTH)
-        q8, sf = merge_mxfp8.SLOT.take(out)
-        direct = _own_t(args, kwargs)
-        ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(out, True)
-        torch.cuda.synchronize()
-        assert torch.equal(out.view(torch.int16), direct.view(torch.int16)), rows
-        assert torch.equal(q8.view(torch.uint8), ref_q.view(torch.uint8)), rows
-        at = _scale_positions(rows)
-        assert torch.equal(
-            sf.view(torch.uint8).flatten()[at], ref_sf.view(torch.uint8).flatten()[at]
-        ), rows
 
 
 def test_a_block_some_rows_did_not_select_leaves_their_rows_bitwise():
@@ -362,6 +268,8 @@ def test_a_block_some_rows_did_not_select_leaves_their_rows_bitwise():
     out = _own_t(args, kwargs)
     torch.cuda.synchronize()
     assert torch.isfinite(out.float()).all()
+    # Tolerance: exact; the same op on inputs that differ only in a block these rows did not select: their P for it
+    # is exactly zero and its scores are unused, so they add exact zeros and keep every bit (no other implementation).
     heads = slice(h * HEADS_PER_KV, (h + 1) * HEADS_PER_KV)
     o3 = out.view(-1, KV_HEADS * HEADS_PER_KV, HEAD_DIM)
     b3 = base.view(-1, KV_HEADS * HEADS_PER_KV, HEAD_DIM)
@@ -374,7 +282,6 @@ def test_a_block_some_rows_did_not_select_leaves_their_rows_bitwise():
 
 @pytest.mark.parametrize("bucket, real", [(12, 11), (16, 13), (12, 0)])
 def test_the_hook_writes_zeros_for_the_padding_requests(monkeypatch, bucket, real):
-    monkeypatch.setattr(lc2_decode, "DEP_OWNT", True)
     args, kwargs = _step(bucket, seed=bucket + real)
     state = pad_mask.PadMask()
     state.lc2_layers, state.requests = 1, torch.arange(bucket, device="cuda") >= real

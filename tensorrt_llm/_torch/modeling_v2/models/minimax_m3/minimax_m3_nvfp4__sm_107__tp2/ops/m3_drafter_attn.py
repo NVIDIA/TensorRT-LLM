@@ -44,6 +44,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate as fp8_e4m3_saturate,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention import (
     drafter as _drafter_shared,
 )
@@ -90,7 +91,7 @@ class M3DrafterFullCtxFmha(DrafterFullCtxBase):
     GEOMETRY_ERROR = "not the TP2 FP8 drafter geometry"
 
     def _launch_rope(self, *args) -> None:
-        torch.ops.trtllm.minimax_m3_sm107tp2_drafter_rope_fp8_kv(*args, ROPE_CARVEOUT)
+        family_ops().minimax_m3_sm107tp2_drafter_rope_fp8_kv(*args, ROPE_CARVEOUT)
 
     def __init__(
         self,

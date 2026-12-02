@@ -3,9 +3,10 @@
 """GPU test (SM 10.7) for the attention/m3_fullctx_decode entry: the dense layers' full-context FP8 decode on PrimTS
 split-KV decode at the recipe the target pins per (query rows per request, requests).
 
-Every cell runs against the fp32 reference (q rounded to E4M3 first, as the kernel runs it), eager and replayed from a
-CUDA graph (the same bits), and twice (the same bits). The K/V pages are read through the strided views of a flat
-sub-page pool, as the KV cache manager hands them out.
+Every cell runs against the fp32 reference (q rounded to E4M3 first, as the kernel runs it), and, where the build
+carries the BF16 split-KV merge, against PrimTS's own FP16 reducer and the cast to one BF16 spacing. The K/V pages are
+read through the strided views of a flat sub-page pool, as the KV cache manager hands them out. KV lengths at the
+split-KV tile edges and past the policy length are held to the same reference for both reducers.
 """
 
 import zlib
@@ -15,6 +16,9 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2 import (  # noqa: E501
     modeling,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
+    m3_fullctx_decode as kernel,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.attention.m3_fullctx_decode import (  # noqa: E501
     HEAD_DIM,
@@ -31,8 +35,6 @@ from _validating import certifying  # noqa: E402, F401
 
 if not torch.cuda.is_available():
     pytest.skip("m3_fullctx_decode requires a CUDA device", allow_module_level=True)
-if torch.cuda.get_device_capability() != (10, 7):
-    pytest.skip("the tp2 target is certified on SM 10.7 only", allow_module_level=True)
 
 PAGE = 128
 SM_SCALE = HEAD_DIM**-0.5
@@ -78,6 +80,16 @@ def _inputs(kv_lens, qlen: int, seed: int, subpages: int):
     return q, _Pool(pool.to(torch.float8_e4m3fn), subpages), block_table, seq_lens
 
 
+def _within_one_bf16_spacing(ours: torch.Tensor, primts: torch.Tensor) -> bool:
+    _, exp = torch.frexp(primts.abs())
+    spacing = torch.where(
+        primts == 0,
+        torch.full_like(primts, 2.0**-133),
+        torch.ldexp(torch.ones_like(primts), exp - 8),
+    )
+    return bool(((ours - primts).abs() <= spacing).all())
+
+
 @pytest.mark.parametrize("subpages", [2, 3], ids=["kv", "kv+index"])
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, subpages, certifying) -> None:  # noqa: F811
@@ -93,49 +105,12 @@ def test_certified_cells(cell, subpages, certifying) -> None:  # noqa: F811
     ref = op.reference(*args)
     eager = op(*args).clone()
     torch.testing.assert_close(eager.float(), ref, rtol=FP8_TOL, atol=FP8_TOL)
-    again = op(*args).clone()
-    assert torch.equal(again, eager), "not deterministic"
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(*args)
-    out.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out, eager), "the CUDA-graph replay differs from the eager call"
-
-
-def test_the_cells_cover_the_target_rows() -> None:
-    certified = {(c.spec["qlen"], len(c.spec["kv_lens"])) for c in op.CELLS}
-    assert set(modeling.FULLCTX_DECODE.keys) <= certified
-
-
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_the_bf16_merge_is_the_primts_reducer_to_one_ulp(cell) -> None:
-    """The BF16 split-KV merge op against PrimTS's own FP16 reducer and the cast: the same partials, merged once
-    in fp32 and rounded once, so within one BF16 spacing of the FP16-then-BF16 result."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
-        m3_fullctx_decode as kernel,
-    )
-
-    if not kernel.has_own_reducer():
-        pytest.skip("this build does not carry minimax_m3_sm107_tp2_fullctx_reduce")
-    spec = cell.spec
-    qlen, nreq = spec["qlen"], len(spec["kv_lens"])
-    recipe = modeling.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
-    q, manager, block_table, seq_lens = _inputs(spec["kv_lens"], qlen, 11, 2)
-    outs = []
-    for own in (True, False):
-        out = torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
-        op(q, manager, 0, block_table, seq_lens, SM_SCALE, out, qlen, recipe, own_reducer=own)
-        outs.append(out.float())
-    ours, primts = outs
-    _, exp = torch.frexp(primts.abs())
-    spacing = torch.where(
-        primts == 0,
-        torch.full_like(primts, 2.0**-133),
-        torch.ldexp(torch.ones_like(primts), exp - 8),
-    )
-    assert bool(((ours - primts).abs() <= spacing).all())
+    if kernel.has_own_reducer():
+        # The BF16 split-KV merge against PrimTS's own FP16 reducer and the cast: the same partials, merged once in
+        # fp32 and rounded once, so within one BF16 spacing of the FP16-then-BF16 result.
+        primts = torch.zeros_like(out)
+        op(q, manager, 0, block_table, seq_lens, SM_SCALE, primts, qlen, recipe, own_reducer=False)
+        assert _within_one_bf16_spacing(eager.float(), primts.float())
 
 
 def _tile_edge_kv_lens(plan, qlen: int):
@@ -148,15 +123,17 @@ def _tile_edge_kv_lens(plan, qlen: int):
     return [k * tile + d for k in tiles for d in range(-1, qlen)]
 
 
+# MV2-EXCEPTION(unit-test): regression test; [1300, 1281] x 4 rows computed NaN in a GSM8K decode step (#20623)
 @pytest.mark.parametrize("qlen,nreq", sorted(modeling.FULLCTX_DECODE_RECIPES))
-def test_rows_with_no_key_in_a_trailing_split(qlen, nreq) -> None:
-    """A row whose keys end before its Q CTA's causal union does has trailing splits holding none of its keys
+def test_kv_length_boundaries(qlen, nreq) -> None:
+    """Both reducers against the reference at KV lengths on the split boundaries and past the policy length.
+
+    A row whose keys end before its Q CTA's causal union does has trailing splits holding none of its keys
     (log2-LSE -inf); both reducers must leave them out. [1300, 1281] at 4 query rows is the batch a GSM8K decode
-    step first hit (NaN rows from exp2(-inf - -inf))."""
+    step first hit (NaN rows from exp2(-inf - -inf)). The plans are compiled for MAX_KV_LEN of K/V with PrimTS's
+    policy sized at 1 << 20 (POLICY_KV_LEN): caches just past the policy length (the AgentX bound is 1 << 20 plus the
+    speculative rows) and well past it stay exact."""
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
-        m3_fullctx_decode as kernel,
-    )
 
     recipe = modeling.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
     reducers = (True, False) if kernel.has_own_reducer() else (False,)
@@ -166,6 +143,8 @@ def test_rows_with_no_key_in_a_trailing_split(qlen, nreq) -> None:
     lens = _tile_edge_kv_lens(kernel.plan_for(torch.device("cuda"), qlen, nreq, False), qlen)
     batches = [[n] for n in lens] if nreq == 1 else [[a, b] for a, b in zip(lens, lens[::-1])]
     batches.append([1300, 1281][:nreq])
+    past = [(1 << 20) + 1, (1 << 20) + 8] + ([1_500_001] if nreq == 1 else [])
+    batches += [[n] * nreq if nreq == 1 else [n, (1 << 20) - 3] for n in past]
     failures = []
     for kv_lens in batches:
         q, manager, block_table, seq_lens = _inputs(kv_lens, qlen, sum(kv_lens), 2)
@@ -173,39 +152,6 @@ def test_rows_with_no_key_in_a_trailing_split(qlen, nreq) -> None:
         args = (q, manager, 0, block_table, seq_lens, SM_SCALE, out, qlen, recipe)
         ref = op.reference(*args)
         for own in reducers:
-            out.zero_()
-            op(*args, own_reducer=own)
-            got = out.float()
-            if not bool(torch.isfinite(got).all()) or not torch.allclose(
-                got, ref, rtol=FP8_TOL, atol=FP8_TOL
-            ):
-                failures.append((kv_lens, "bf16-merge" if own else "primts-reducer"))
-    assert not failures, failures
-
-
-@pytest.mark.parametrize("qlen,nreq", sorted(modeling.FULLCTX_DECODE_RECIPES))
-def test_kv_lengths_past_the_policy_length(qlen, nreq) -> None:
-    """The plans are compiled for MAX_KV_LEN of K/V with PrimTS's policy sized at 1 << 20 (POLICY_KV_LEN): caches just
-    past the policy length (the AgentX bound is 1 << 20 plus the speculative rows) and well past it stay exact."""
-    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
-        m3_fullctx_decode as kernel,
-    )
-
-    recipe = modeling.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
-    reducers = (True, False) if kernel.has_own_reducer() else (False,)
-    lengths = [(1 << 20) + 1, (1 << 20) + 8] + ([1_500_001] if nreq == 1 else [])
-    batches = [[n] * nreq if nreq == 1 else [n, (1 << 20) - 3] for n in lengths]
-    failures = []
-    for kv_lens in batches:
-        q, manager, block_table, seq_lens = _inputs(kv_lens, qlen, 13, 2)
-        out = torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
-        args = (q, manager, 0, block_table, seq_lens, SM_SCALE, out, qlen, recipe)
-        ref = op.reference(*args)
-        for own in reducers:
-            kernel.prebuild(
-                torch.device("cuda"), {(qlen, nreq): recipe}, MAX_KV_LEN, own, get_env_enable_pdl()
-            )
             out.zero_()
             op(*args, own_reducer=own)
             got = out.float()

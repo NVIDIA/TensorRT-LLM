@@ -60,11 +60,6 @@ _OPT_ONESHOT_CLUSTER = 32
 # Option 64: the row kernel's max-smem-carveout instance (as option 8 is for the cluster kernel).
 _OPT_ROW_CARVEOUT = 64
 
-# Option 128: the drafter boundary (option 16) on the 8-CTA cluster kernel instead of the world-4 row kernel (routing
-# only; mcAllreduceNormTp4.cu invoke). Exact-class to the row kernel's FlashInfer order: the RMS statistic is the
-# cluster's sum (modeling.DRAFT_MC_AR_CLUSTER).
-_OPT_DRAFTER_CLUSTER = 128
-
 # Option 2 is also the safe ordering of the cluster RMS exchange: its stores into peer CTAs' shared memory follow a
 # cluster barrier arrive / wait pair. Without it they run before any cluster barrier, when a peer need not have
 # started, so every call keeps it.
@@ -134,14 +129,11 @@ def m3_mc_allreduce_norm(
     drafter_norm=False,
     carveout=False,
     capture=None,
-    drafter_cluster=False,
 ):
     """Return (normed, updated_residual) or None when unsupported. With ``quant`` the normed row is also published,
     MXFP8-quantized, to m3_prequant.SLOT for the next MXFP8 GEMM. ``capture`` = (out [>= M, H] view, fc_norm weight
     [H], eps): the boundary also writes the Eagle3 capture of the updated residual, bit for bit
-    m3_spec_tail.capture_norm (CAPTURE_NORM_IN_BOUNDARY; not with ``drafter_norm``). ``drafter_cluster``: with
-    ``drafter_norm``, the 8-CTA cluster kernel's drafter form (option 128; its carveout is option 8) instead of the row
-    kernel's.
+    m3_spec_tail.capture_norm (not with ``drafter_norm``). ``drafter_norm`` runs the row kernel's drafter form.
 
     A None makes the caller take another collective, so it must be the same on every TP rank. It is: it depends only
     on the shapes, dtypes and layouts of the operands (the same code builds them on every rank) and on whether the
@@ -168,13 +160,7 @@ def m3_mc_allreduce_norm(
         workspace.max_tokens != 8 or x2 is not None or quant or prepushed not in (0, 2)
     ):
         return None
-    if drafter_norm and drafter_cluster:
-        opts = (
-            (16 | _ar_opts(x.shape[0], workspace.max_tokens)) & ~8
-            | (8 if carveout else 0)
-            | _OPT_DRAFTER_CLUSTER
-        )
-    elif drafter_norm:
+    if drafter_norm:
         opts = (
             16 | _ar_opts(x.shape[0], workspace.max_tokens) | (_OPT_ROW_CARVEOUT if carveout else 0)
         )
@@ -203,7 +189,7 @@ def m3_mc_allreduce_norm(
         *_capture_args(capture, drafter_norm),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...ops.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]
@@ -278,7 +264,7 @@ def m3_mc_finalize_allreduce_norm(
         _ar_opts(m, workspace.max_tokens, finalize=True),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...ops.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]

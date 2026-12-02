@@ -3,8 +3,8 @@
 """One-launch long-context sparse decode over the selected NVFP4 blocks (16-CTA clusters), SM107 TP2 geometry.
 
 LC2 (``mv2_minimax_m3::minimax_m3_sm107_tp2_sparse_decode_lc``), ported from the M3 sm_107 TP2 target; the M3.1 TP2
-target takes it on pure generation steps with a selected table at 33..128 query rows (TP2WIDE_LC2,
-``kernels/triton_sparse_decode``).
+target takes it on every pure generation step on a packed NVFP4 cache with FP8 q, from one query row
+(``kernels/triton_sparse_decode``), and on the generation rows of mixed steps (``kernels/lc2_mixed``).
 
 Also the plain-torch block-sparse attention and MXFP8 hand-off mirrors the
 Triton sparse decode entry (``m3_sparse_decode``) reuses: both compute the same
@@ -21,12 +21,6 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-from ...m31_switches import m31_disabled
-
-#: TP2WIDE_LC2_SPLIT: steps of 33..448 query rows run LC2 without its thread-block cluster (the per-(row, block) work
-#: split over CTAs, then merged), bit for bit the cluster kernel. Kill switch TRTLLM_M31_DISABLE_TP2WIDE_LC2_SPLIT=1
-#: runs the cluster kernel at every row count.
-LC2_SPLIT = not m31_disabled("TP2WIDE_LC2_SPLIT")
 #: The TP2 geometry the kernel is compiled for: 16 query heads on each of 2 KV heads per rank.
 HEADS_PER_KV = 16
 KV_HEADS = 2
@@ -43,10 +37,13 @@ WIDTH = NUM_HEADS * HEAD_DIM
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
+# TP2WIDE_LC2_SPLIT: the op passes ``allow_split``, so steps of 33..448 query rows run LC2 without its thread-block
+# cluster (LC2-split: the per-(row, block) work split over CTAs, then merged), bit for bit the cluster kernel.
 def prepare_lc2_split_workspace(kv_heads: int) -> int:
-    """Reserve LC2-split's persistent scratch before executor KV capacity profiling (0 bytes with the split off)."""
+    """Reserve LC2-split's persistent scratch before executor KV capacity profiling (0 bytes when the op is not
+    built)."""
     prepare = getattr(family_ops(), "minimax_m3_sm107_tp2_sparse_decode_lc_prepare", None)
-    if prepare is None or not LC2_SPLIT:
+    if prepare is None:
         return 0
     anchor = torch.empty(0, dtype=torch.uint8, device="cuda")
     return prepare(anchor, kv_heads)
@@ -416,12 +413,13 @@ class M3SparseDecodeLc(OpWrapper):
     4096-wide o_proj input) and buffers with at least as many rows as the step;
     `MERGE_MXFP8` sizes them at `MergeMxfp8.MAX_ROWS` (448) rows.
 
-    The M3.1 TP2 target calls it at 33..LC_MAX_ROWS (448) query rows only
-    (TP2WIDE_LC2, TP2WIDE_LC2_448): the qlen-8 (K7) cells at 5 / 8 / 12 / 16 /
-    46 / 56 requests (40 / 64 / 96 / 128 / 368 / 448 rows) and the qlen-4 (K3)
-    cells at 46 / 56 / 64 requests (184 / 224 / 256 rows) certify that range in
-    the variant it runs (log-domain recurrence, no pre-wait, MXFP8 hand-off on);
-    the narrower cells are kept from the M3 target.
+    The M3.1 TP2 target calls it from one query row, with the MXFP8 hand-off
+    up to LC_MAX_ROWS (448) rows (TP2WIDE_LC2, TP2WIDE_LC2_448): the qlen-8
+    (K7) cells at 5 / 8 / 12 / 16 / 46 / 56 requests (40 / 64 / 96 / 128 /
+    368 / 448 rows) and the qlen-4 (K3) cells at 46 / 56 / 64 requests (184 /
+    224 / 256 rows) certify the hand-off range in the variant it runs
+    (log-domain recurrence, no pre-wait, MXFP8 hand-off on); the narrower cells
+    are kept from the M3 target.
     """
 
     def __call__(
@@ -468,7 +466,7 @@ class M3SparseDecodeLc(OpWrapper):
             use_pdl,
             prewait,
             n1_ids,
-            LC2_SPLIT,
+            True,  # allow_split: LC2-split at 33..448 rows (TP2WIDE_LC2_SPLIT)
         )
         return out
 

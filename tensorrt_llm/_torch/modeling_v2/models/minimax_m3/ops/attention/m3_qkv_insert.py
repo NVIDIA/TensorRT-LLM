@@ -20,11 +20,11 @@ class M3QkvInsert(OpWrapper):
 
     ``kv_scale`` given: the main cache is NVFP4 (packed E2M1 data [pages, 2, kv, 128, 64] uint8 + E4M3 scale pool
     [pages, 2, kv, 128, 8], ``kv_quant_scale`` the fp32 (Q, K, V) quantization scales); None: FP8 E4M3
-    [pages, 2, kv, 128, 128]. Token-major and step-type agnostic. ``m3_producer`` takes the NVFP4 cache at the tp2
-    heads; this entry takes the FP8 cache and NVFP4 pools outside that layout.
+    [pages, 2, kv, 128, 128]. Token-major and step-type agnostic. ``m3_producer`` takes the NVFP4 cache at its
+    target's heads; this entry takes the FP8 cache and NVFP4 pools outside that layout.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="FP8 main cache, a prefill chunk", spec=dict(m=1024, cache="fp8")),
@@ -77,6 +77,34 @@ class M3QkvInsert(OpWrapper):
             )
         return torch.ops.trtllm.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert(
             packed, kv_cache, index_k_cache, out_cache_loc, *common
+        )
+
+    def is_valid(
+        self,
+        packed: torch.Tensor,
+        kv_cache: torch.Tensor,
+        kv_scale: Optional[torch.Tensor],
+        index_k_cache: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        kv_quant_scale: Optional[torch.Tensor],
+        num_heads: int,
+        num_kv_heads: int,
+        num_index_heads: int,
+        head_dim: int,
+        rotary_dim: int,
+        eps: float,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        index_q_norm: torch.Tensor,
+        index_k_norm: torch.Tensor,
+        rotary_cos_sin: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> None:
+        """The producers read row ``position_ids[t]`` of ``rotary_cos_sin`` with no bound (the op checks only the
+        table's shape, ``thop/fusedQKNormRopeOp.cpp``): a position past the table's rows reads other memory as the
+        RoPE angle."""
+        assert bool(((position_ids >= 0) & (position_ids < rotary_cos_sin.shape[0])).all()), (
+            f"every position must index a row of the {rotary_cos_sin.shape[0]}-row cos/sin table"
         )
 
     def reference(

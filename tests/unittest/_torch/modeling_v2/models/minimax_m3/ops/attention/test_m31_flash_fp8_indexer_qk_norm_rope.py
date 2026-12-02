@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the attention/m31_fp8_indexer_qk_norm_rope entry of the MiniMax-M3.1-Flash sm_107 targets: index-Q
-out and index-K in the cache against the in-place fused norm + RoPE followed by the E4M3 cast, byte for byte up to
-the 0.1% budget the in-tree test of the kernel allows."""
+out and index-K in the cache against the in-place fused norm + RoPE followed by the E4M3 cast, within one E4M3 code
+(derived at ``_bytes_close``)."""
 
 import zlib
 
@@ -13,7 +13,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m31_fp8_ind
     m3_fp8_indexer_qk_norm_rope as op,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import validating  # noqa: E402 — needs the path declared above
 
 if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
@@ -25,9 +26,13 @@ CELLS = list({repr(c): c for c in op.CELLS}.values())
 
 
 def _bytes_close(a: torch.Tensor, b: torch.Tensor) -> None:
+    # Tolerance: one E4M3 code (atol=2**-9, rtol=2**-3). The op and the reference both compute the RMS norm and the
+    # RoPE in fp32, round to BF16 and cast to E4M3; their fp32 values differ by a few fp32 ulps (another order of the
+    # 128-term sum of squares and another sin/cos evaluation), which can move the BF16 rounding by one BF16 ulp and so
+    # the E4M3 cast by at most one code: 2**-3 of the value for a normal E4M3 value (3 mantissa bits), 2**-9 absolute
+    # in E4M3's subnormal range. A wrong head, position or weight moves values by many codes.
     assert a.shape == b.shape and a.dtype == b.dtype == torch.float8_e4m3fn
-    differ = int((a.view(torch.uint8) != b.view(torch.uint8)).sum())
-    assert differ <= (a.numel() - 1) // 1000, f"{differ} of {a.numel()} E4M3 bytes differ"
+    assert_close_to_reference(a.float(), b.float(), atol=2**-9, rtol=2**-3, what="e4m3")
 
 
 @pytest.mark.parametrize("cell", CELLS, ids=[f"{c.why[:40]}-h{c.spec['heads']}" for c in CELLS])

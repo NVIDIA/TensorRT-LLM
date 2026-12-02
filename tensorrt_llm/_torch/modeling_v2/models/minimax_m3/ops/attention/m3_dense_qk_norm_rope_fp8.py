@@ -12,12 +12,13 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 
 class M3DenseQkNormRopeFp8(OpWrapper):
     """``qkv`` [T, (q + 2 kv) heads x 128] bf16 -> [T, same] E4M3: Q and K heads normed and roped in fp32, rounded to
     BF16 and then to E4M3 (saturating), V cast; ``qkv`` untouched
-    (``trtllm::minimax_m3_sm107tp4_dense_qk_norm_rope_fp8``).
+    (``mv2_minimax_m3::minimax_m3_sm107tp4_dense_qk_norm_rope_fp8``).
 
     With ``kv_buffers`` (the layer's HND FP8 pool [pages, 2, kv heads, 128, 128]), ``out_cache_loc`` (the step's int32
     cache slots) and ``num_live_tokens``, the kernel also stores the live tokens' K and V rows into the pool (the bytes
@@ -76,10 +77,10 @@ class M3DenseQkNormRopeFp8(OpWrapper):
             use_gemma,
         )
         if kv_buffers is not None:
-            return torch.ops.trtllm.minimax_m3_sm107tp4_dense_qk_norm_rope_fp8_kv(
+            return family_ops().minimax_m3_sm107tp4_dense_qk_norm_rope_fp8_kv(
                 *args, kv_buffers, out_cache_loc, num_live_tokens, q_compact
             )
-        return torch.ops.trtllm.minimax_m3_sm107tp4_dense_qk_norm_rope_fp8(*args)
+        return family_ops().minimax_m3_sm107tp4_dense_qk_norm_rope_fp8(*args)
 
     def reference(
         self,

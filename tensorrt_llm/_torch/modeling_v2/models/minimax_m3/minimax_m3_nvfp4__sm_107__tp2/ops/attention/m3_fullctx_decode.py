@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate: it runs this ModelCore's ops/m3_fullctx_decode, the full-context decode compiled for 32 query heads
+# per rank (TP2); the family copy runs the 16-head (TP4) kernel module.
 """The dense layers' full-context decode attention at TP2 on Rubin (``ops/m3_fullctx_decode``): PrimTS split-KV
 decode at the recipe modeling's ``FULLCTX_DECODE_RECIPES`` pins per (query rows per request, requests)."""
 

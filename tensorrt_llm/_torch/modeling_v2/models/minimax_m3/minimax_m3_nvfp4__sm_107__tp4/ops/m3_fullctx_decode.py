@@ -10,7 +10,7 @@ per call at 165k tokens.
 This runs the same arithmetic -- FP8 Q (the same E4M3 rounding of q), FP8 K/V, P quantized to E4M3 per split -- on
 the vendored PrimTS decode kernel (``attention/backends/prims_ts``, SM 10.7 through the sm_100f family) at a pinned
 split-KV recipe, which fans one request out over 96-108 CTAs. The split partials are merged by
-``torch.ops.trtllm.minimax_m3_sm107tp4_fullctx_reduce`` (``cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp4/
+``family_ops().minimax_m3_sm107tp4_fullctx_reduce`` (``cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp4/
 fullCtxReduce.cu``, head-count generic, reused by name): unnormalized fp32 accumulation over the active splits, one
 final division, one BF16 rounding, the merge form of stock trtllm-gen. Only the split changes against stock
 (``modeling.FULLCTX_DECODE_RECIPES``).
@@ -28,6 +28,7 @@ from typing import Dict, Mapping, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.fullctx import (
     FullCtxGeometry,
     FullCtxPlanBase,
@@ -89,9 +90,9 @@ class FullCtxPlan(FullCtxPlanBase):
                 self.pdl,
             )
             if mxfp8 is not None and emits_mxfp8():
-                torch.ops.trtllm.minimax_m3_sm107tp4_fullctx_reduce(*args, mxfp8[0], mxfp8[1])
+                family_ops().minimax_m3_sm107tp4_fullctx_reduce(*args, mxfp8[0], mxfp8[1])
                 return True
-            torch.ops.trtllm.minimax_m3_sm107tp4_fullctx_reduce(*args)
+            family_ops().minimax_m3_sm107tp4_fullctx_reduce(*args)
             return False
         output.view(self.staging.shape).copy_(self.staging)
         return False
@@ -103,13 +104,13 @@ def _check_layout(cfg, qlen: int, splits: int) -> None:
 
 def emits_mxfp8() -> bool:
     """Whether the loaded merge op can also write the o_proj MXFP8 hand-off (its schema takes q8 / sf)."""
-    op = torch.ops.trtllm.minimax_m3_sm107tp4_fullctx_reduce
+    op = family_ops().minimax_m3_sm107tp4_fullctx_reduce
     return "q8" in str(op.default._schema)
 
 
 def has_own_reducer() -> bool:
     """Require the BF16 split-KV merge op supplied by this target build."""
-    torch.ops.trtllm.minimax_m3_sm107tp4_fullctx_reduce
+    family_ops().minimax_m3_sm107tp4_fullctx_reduce
     return True
 
 

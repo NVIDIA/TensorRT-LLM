@@ -110,9 +110,6 @@ HB_REPL_BY_M: Tuple[int, ...] = (32, 32, 8, 8, 1, 1, 1, 1)
 # exchange; bit-identical outputs). Above that the kernel's default applies.
 LG_REPL = 32
 LG_REPL_MAX_TOKENS = 4  # capacity: fixed: measured crossover
-# Byte-balanced FC1 ranges below one unit per CTA (:func:`_fine_ranges`) for groups too small to give every CTA a
-# whole unit; False gives such groups whole units on the CTAs with the least FC2 work.
-FINE_PLAN = True
 # m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag).
 M3_MOE_LAG = 2
 
@@ -163,14 +160,13 @@ def make_phase_plan(
     lag: int = 2,
     tail_w: float = 1.0,
     early0: bool = False,
-    fine: bool = FINE_PLAN,
 ):
     """The work split of ``m3_moe`` for each distinct-expert count G (4 .. 4 m_max): FC2 32-row output blocks in
     contiguous per-CTA ranges (the same for every group), and per group p (slots 4 p ..) a range of its unit-major FC1
     stages per CTA, balancing the bytes each CTA streams in phase p (FC1 of group p plus FC2 of group p - lag, and the
     trailing FC2s with the last group). Ranges are empty or >= 6 stages (a unit is split over at most two CTAs); a
-    group too small for every CTA gets whole units on the CTAs with the least FC2 work, or (``fine``) byte-balanced
-    ranges of any length with at most one CTA boundary inside a unit (:func:`_fine_ranges`). Returns int32
+    group too small for every CTA gets byte-balanced ranges of any length with at most one CTA boundary inside a unit
+    (:func:`_fine_ranges`). Returns int32
     [4 m_max + 1, num_ctas, m_max + 1] (per group i0 | i1 << 16, then b0 | nb << 16) and the largest block count."""
     return _shared_make_phase_plan(
         num_ctas=num_ctas,
@@ -178,7 +174,7 @@ def make_phase_plan(
         lag=lag,
         tail_w=tail_w,
         early0=early0,
-        fine=fine,
+        fine=True,
         geometry=MoePlanGeometry(
             top_k=TOP_K,
             hidden=HIDDEN,

@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): differs from minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/m3_layer/phase_producer.py only in
+# the reciprocal square root (rsqrt.approx.ftz.f32 here, rsqrt.approx.f32 there: a different result only for a denormal
+# argument); not merged because one instruction for both would change one target's numerics, which this cleanup keeps as
+# they are.
 """The decode producer as a phase of the TP8 per-layer kernel (m3_layer): q / k / index-q / index-k RMSNorm + NeoX
 partial RoPE, NVFP4 K / V and FP8 index-K cache insert, FP8 q / index-q out.
 
-Bit for bit ``torch.ops.trtllm.minimax_m3_producer_pw`` (cpp/tensorrt_llm/kernels/minimaxM3/producerPw.cu,
+Bit for bit ``family_ops().minimax_m3_producer_pw`` (cpp/tensorrt_llm/kernels/minimaxM3/producerPw.cu,
 m3_producer_kernel<8, *>) at the TP8 geometry: 8 query heads, 1 KV head, 1 index head, head_dim 128, rotary_dim 64,
 page 128. One work item = one decode token; the CTA's warp w (< 12) owns packed head w of it, lane l holds elements
 [4l, 4l + 4) exactly as the C++ kernel, so every reduction (the RMS sum of squares, the RoPE pair exchange, the

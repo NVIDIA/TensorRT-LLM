@@ -10,6 +10,7 @@ from typing import NamedTuple
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
 
 from .m3_fused_decode_attn import (
     HEAD_DIM,
@@ -143,7 +144,7 @@ class M3AttnMega(OpWrapper):
         ar_max_tokens: int,
         ar_mode: int,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_attn_mega(
+        target_ops("minimax_m3_nvfp4__sm_103__tp4").minimax_m3_attn_mega(
             xq,
             xsf,
             qkv_weight,

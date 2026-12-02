@@ -35,16 +35,6 @@ namespace minimaxM31
 void invokeMarkovPrevEmbed(int64_t const* prev, int32_t n, __nv_bfloat16 const* w1, int64_t vocab, int32_t rank,
     __nv_bfloat16* out, cudaStream_t stream);
 
-//! TAIL_BK3 (C): the block draft sampler's per-row parameters in one launch, bitwise the in-tree
-//! ``request_*[start:end].repeat_interleave(K)`` and ``_rng_state_per_request(..., repeat=K, slot=s)``. For row
-//! r = i * K + j (i < n requests, j < K): temps / topKs / topPs / minPs [r] = the request's value; seeds[r] = seeds[i];
-//! offsets[r] = offsets[i] + slotOffset + j * span (int64, wrapping as torch does). Inputs are the request slices
-//! (contiguous, n entries); outputs are contiguous [n * K]. Graph-safe.
-void invokeExpandBlockSampling(float const* temps, int32_t const* topKs, float const* topPs, float const* minPs,
-    int64_t const* seeds, int64_t const* offsets, int32_t n, int32_t K, int64_t slotOffset, int64_t span,
-    float* tempsOut, int32_t* topKsOut, float* topPsOut, float* minPsOut, int64_t* seedsOut, int64_t* offsetsOut,
-    cudaStream_t stream);
-
 } // namespace minimaxM31
 } // namespace kernels
 

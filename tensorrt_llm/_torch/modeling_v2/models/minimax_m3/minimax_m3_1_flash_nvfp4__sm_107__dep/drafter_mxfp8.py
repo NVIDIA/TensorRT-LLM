@@ -17,10 +17,9 @@ context K/V projection, which keeps its fused BF16 weight. fc, the Markov / conf
 in the checkpoint and stay so. Rows: MIN_ROWS..MAX_ROWS (the draft block rows of a decode step, 7 per request); other
 row counts, LoRA, bias, under torch.compile, or a GEMM cuBLASLt declines run the stock BF16 path.
 
-The output is not the BF16 GEMM's (the MXFP8 activation: rel-L2 about 2.7e-2 against it): drafter-only precision,
-gated on the natural acceptance length. ``TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1`` installs nothing (read at import).
-Engagement: the install line and one "[M3.1 DEP] MXDRAFT_DEP taken" line per projection kind and row count, from the
-code doing the work."""
+The output is not the BF16 GEMM's (the MXFP8 activation: rel-L2 about 2.7e-2 against it): drafter-only precision, gated
+on the natural acceptance length. Engagement: the install line and one "[M3.1 DEP] MXDRAFT_DEP taken" line per
+projection kind and row count, from the code doing the work."""
 
 from __future__ import annotations
 
@@ -29,17 +28,14 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
 from .. import m31_mxfp8_cublaslt as _cublaslt
 from ..ops.mxfp8_recover import mxfp8_from_bf16, swizzle_sf
 from .gemm_provider import CUBLASLT_ALGO66
-from .m31_switches import m31_disabled
 from .merge_mxfp8 import scale_bytes
-
-DEP_MXDRAFT = not m31_disabled("DEP_DRAFTER_MXFP8")
+from .pdl import ENABLE_PDL
 
 TAG = "[M3.1 DEP] MXDRAFT_DEP"
 #: The drafter block rows taken (7 rows a request), inclusive.
@@ -187,7 +183,7 @@ def route_mlp(mlp) -> bool:
             sf = torch.zeros(scale_bytes(rows, width), dtype=torch.uint8, device=h1.device)
             alpha, beta, limit = swiglu_constants(_mlp)
             swiglu_kernel()(
-                h1, h2, q, sf, alpha=alpha, beta=beta, limit=limit, enable_pdl=get_env_enable_pdl()
+                h1, h2, q, sf, alpha=alpha, beta=beta, limit=limit, enable_pdl=ENABLE_PDL
             )
             out = gemm(q, sf, _w8, _sf)
             if out is not None:
@@ -228,8 +224,8 @@ def _unroute(linear) -> None:
 def install(draft_model) -> Tuple[int, int]:
     """Route each drafter layer's qkv_proj / o_proj / gate_up_proj / down_proj (and the MLP's down chain) whose weight
     is an exact MXFP8 dequantization; compiles the SwiGLU kernel and probes each GEMM now (outside capture). Returns
-    (projections routed, MLP down chains routed); (0, 0) with TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1 or no drafter."""
-    if not DEP_MXDRAFT or draft_model is None:
+    (projections routed, MLP down chains routed); (0, 0) without a drafter."""
+    if draft_model is None:
         return 0, 0
     projections = mlps = 0
     for layer in getattr(getattr(draft_model, "model", None), "layers", []) or []:
@@ -264,15 +260,13 @@ def install(draft_model) -> Tuple[int, int]:
                     alpha=alpha,
                     beta=beta,
                     limit=limit,
-                    enable_pdl=get_env_enable_pdl(),
+                    enable_pdl=ENABLE_PDL,
                 )
     return projections, mlps
 
 
 def engagement(counts: Tuple[int, int]) -> str:
     """The install line's state."""
-    if not DEP_MXDRAFT:
-        return "off (TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1); drafter projections BF16"
     projections, mlps = counts
     if not projections:
         return "not installed (no drafter, or no projection is an exact MXFP8 dequantization)"

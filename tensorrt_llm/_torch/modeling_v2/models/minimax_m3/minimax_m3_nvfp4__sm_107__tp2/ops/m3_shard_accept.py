@@ -13,7 +13,7 @@ one kernel over this rank's BF16 logits shard (the target lm_head's own local GE
 
 The argmax is taken over the BF16 logits without arithmetic, so the tokens are those of the in-tree path's argmax
 over the gathered logits. The kernel is compiled into TensorRT-LLM (cpp/tensorrt_llm/kernels/minimaxM3/
-shardAccept.cu) and called as ``torch.ops.trtllm.minimax_m3_shard_accept``.
+shardAccept.cu) and called as ``family_ops().minimax_m3_shard_accept``.
 """
 
 from dataclasses import dataclass
@@ -21,18 +21,15 @@ from typing import Any, Optional
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.accept_workspace import (
     create_accept_workspace,
 )
 
-from . import m3_report
+from ...kernels import m3_report
 
 #: Verify rows per call, and exchange rows per call half of the workspace.
 SHARD_ROWS = 48  # capacity: fixed: the kernel's built verify rows
-# A verify step of more than SHARD_ROWS rows (13..48 requests at the built draft length) runs in chunks of whole
-# requests, each chunk a call of the certified geometry on its own rows; greedy chunks are bitwise the gathered argmax
-# (lowest index on ties). Rubin TP2 W1b 797141. Kill: False (past SHARD_ROWS the gathered logits + argmax run).
-WIDE_SPEC_TAIL = True
 
 
 @dataclass(eq=False)
@@ -112,7 +109,7 @@ def shard_accept(
         or logits.stride(1) != 1
     ):
         return None
-    if logits.shape[0] > SHARD_ROWS and not (WIDE_SPEC_TAIL and SHARD_ROWS // (draft_len + 1) >= 1):
+    if logits.shape[0] > SHARD_ROWS and SHARD_ROWS // (draft_len + 1) < 1:
         return None
     ws = _workspace(mapping, logits.device)
     if ws is None:
@@ -122,9 +119,11 @@ def shard_accept(
     num_accepted = torch.empty(nreq, dtype=torch.int32, device=dev)
     gather_ids = torch.empty(nreq, dtype=torch.int64, device=dev)
     if logits.shape[0] > SHARD_ROWS:
-        # WIDE_SPEC_TAIL: whole requests per launch (SHARD_ROWS // (D + 1) of them), each chunk a call of the
-        # certified geometry on its own rows; batch_idx is the identity layout (Eagle3 metadata), so a chunk passes
-        # its local rows and its gather ids are shifted back to the step's verify layout.
+        # A verify step of more than SHARD_ROWS rows (13..48 requests at the built draft length): whole requests per
+        # launch (SHARD_ROWS // (D + 1) of them), each chunk a call of the certified geometry on its own rows; greedy
+        # chunks are bitwise the gathered argmax (lowest index on ties; Rubin TP2 W1b 797141). batch_idx is the
+        # identity layout (Eagle3 metadata), so a chunk passes its local rows and its gather ids are shifted back to
+        # the step's verify layout.
         per = SHARD_ROWS // (draft_len + 1)
         local = _local_rows(per, dev)
         for c0 in range(0, nreq, per):
@@ -164,7 +163,7 @@ def _launch(
     logits, vocab_offset, ws, draft_tokens, batch_idx, force_total, next_new, force_vec,
     accepted, num_accepted, gather_ids,
 ) -> None:  # fmt: skip
-    torch.ops.trtllm.minimax_m3_shard_accept(
+    family_ops().minimax_m3_shard_accept(
         logits,
         vocab_offset,
         ws.keys,

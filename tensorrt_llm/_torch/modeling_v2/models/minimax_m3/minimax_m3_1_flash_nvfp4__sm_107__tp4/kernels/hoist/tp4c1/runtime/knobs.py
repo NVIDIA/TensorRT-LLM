@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""KNOBS: the process-wide knob table that replaces os.environ inside copied legacy modules.
-bind() refuses a conflicting value; scope() sets values temporarily."""
+"""KNOBS: the process-wide knob table that replaces os.environ inside copied legacy modules. Every value is bound at
+load (seams.install, the variants' make); bind() refuses a conflicting value."""
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import MutableMapping
 
 
@@ -54,21 +53,6 @@ class Knobs(MutableMapping):
             self[k] = v
             self._owner.setdefault(k, owner)
 
-    @contextlib.contextmanager
-    def scope(self, values: dict):
-        """Temporarily set values (the legacy save/set/restore-around-a-call pattern), restoring on exit."""
-        saved = {k: self._d.get(k) for k in values}
-        try:
-            for k, v in values.items():
-                self[k] = v
-            yield self
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    self._d.pop(k, None)
-                else:
-                    self._d[k] = v
-
     def snapshot(self) -> dict[str, str]:
         return dict(self._d)
 
@@ -81,17 +65,3 @@ class Knobs(MutableMapping):
 
 
 KNOBS = Knobs()
-
-
-def stage_scoped(fn, values: dict):
-    """Re-push the knobs a make() bound around every Python-side call of its Stage, so legacy code sees this Stage's
-    values."""
-    values = dict(values)
-
-    def call():
-        with KNOBS.scope(values):
-            fn()
-
-    call.__wrapped__ = fn
-    call.knobs = values
-    return call

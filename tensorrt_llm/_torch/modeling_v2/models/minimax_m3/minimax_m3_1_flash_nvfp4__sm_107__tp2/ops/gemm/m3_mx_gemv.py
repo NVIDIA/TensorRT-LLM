@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): differs from minimax_m3_1_flash_nvfp4__sm_107__tp4/ops/gemm/m3_mx_gemv.py only in the
+# projection shape constants (the TP2 per-rank shapes); not merged because it runs this ModelCore's GEMV host module
+# kernels/mx_gemv/op.py (its split / ring table per shape and its compile cache), which differs between the M3.1 TP2
+# and TP4 ModelCores.
 """The decode MXFP8 x MXFP8 GEMV (tcgen05, block-scaled, CuTe DSL) on an activation its producer already quantized."""
 
 from __future__ import annotations
@@ -32,10 +36,6 @@ PROJECTIONS = {
     "dense gate_up": DENSE_GATE_UP,
     "dense down": DENSE_DOWN,
 }
-# SM107_GEMV_48_ROWS: the projections the GEMV also serves on 33..48-row generation steps instead of cuBLASLt's
-# MXFP8 GEMM (the dense-attention QKV is the sparse one's shape class).
-GEMV48_SHAPES = (QKV_SPARSE, QKV, SHARED_GATE_UP)
-GEMV48_MIN_TOKENS = 33  # capacity: fixed: past the TP8 decode-layer bound (32 rows)
 
 
 def served_cells(named: tuple[Cell, ...], x_bf16: bool, max_m: int) -> tuple[Cell, ...]:

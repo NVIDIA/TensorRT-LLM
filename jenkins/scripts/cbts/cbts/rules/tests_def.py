@@ -81,7 +81,6 @@ _M3_SM107_MOE_TEST_GROUPS = {
             "ops/m3_moe/test_modeling_v2_m3_moe_flat_gate.py",
             "ops/m3_moe/test_modeling_v2_m3_moe_sh_take.py",
             "ops/moe/test_modeling_v2_m3_moe_triton_finalize.py",
-            "ops/moe/test_modeling_v2_m3_fp32_router_rows.py",
             "ops/moe/test_modeling_v2_m3_moe_finalize_rows.py",
         ),
         4: (
@@ -144,7 +143,6 @@ MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
             "comm/test_modeling_v2_m3_allreduce.py",
             "ops/comm/_m3_mc_allreduce_norm_op_matrix.py",
             "ops/comm/test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py",
-            "ops/comm/test_modeling_v2_m3_mc_finalize_allreduce_norm.py",
         )
     },
     **{

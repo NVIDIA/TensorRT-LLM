@@ -21,17 +21,16 @@ dispatch state the engine tunes. The shell passes the step's phase as ``has_cont
 can derive it from the attention metadata:
 
 * ``DecodeTarget`` takes every pure generation step. Up to ``DECODE_MAX_TOKENS`` tokens (up to 8 requests, each one
-  token or a draft verify of 1 + 3 rows) with 1-D input ids it runs the decode-step kernels and picks each layer
-  boundary's collective by the step's token bucket (``DECODE_PLANS``); it runs its own generic layer for the first
-  layer when the fused embedding does not take the step, for every layer whose output Eagle3 captures, and for every
-  layer of a wider step.
+  token or a draft verify of 1 + 3 rows) with 1-D input ids it runs the decode-step kernels, every layer boundary on
+  the multicast all-reduce; it runs its own generic layer for the first layer when the fused embedding does not take
+  the step, and for every layer of a wider step. Every kernel handle it uses is built at load (``DecodeHandles``).
 * ``PrefillTarget`` takes every step with context rows: prefill chunks and mixed steps, every layer in its generic
   form over the MSA backend.
 
 The two targets share no body: each owns its layer, attention and MoE compositions and its ``step_args``, the one
-projection of the step metadata its forward reads. What both call are the module-level op adapters, each picking the
-kernel for one call from shapes and layouts (``_linear``, ``_qk_norm_rope``, ``_sparse_qkv_producer``, the router and
-MoE-runner calls, the all-reduce + norm calls), which read no step metadata themselves.
+projection of the step metadata its forward reads. What both call are the ops and a few module-level adapters
+(``_linear``, ``_qk_norm_rope``, ``_sparse_qkv_producer``, the MoE-runner call, the all-reduce + norm calls), which
+read no step metadata themselves.
 
 Every fast path the decode step can take, the rows each covers (``FAST_PATHS``, each paired with the entry whose
 ``CELLS`` certify it) and what a step that cannot take one does are below: **uncovered** (outside every covered
@@ -47,7 +46,7 @@ exchange) are passed explicitly from the layer to the producer and back.
 
 **What this target asserts rather than adapts**: SM 10.3, the topology and checkpoint (``routing.py``); the
 MiniMax-M3 MSA sparse attention runtime with the fused five-way QKV/index projection, an FP8 indexer and an FP8 or
-NVFP4 KV cache (``_validate_runtime``); text-only input (the vision
+NVFP4 KV cache (``deployment.py``); text-only input (the vision
 tower is not built and a step carrying image input raises).
 
 With piecewise CUDA graphs, only eligible prefill/mixed batches use torch.compile; decode and above-ceiling
@@ -58,6 +57,7 @@ from __future__ import annotations
 
 import atexit
 import dataclasses
+import functools
 import os
 import sys
 import threading
@@ -84,19 +84,11 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
-from tensorrt_llm._torch.attention.backends.interface import (
-    AttentionInputType,
-    PositionalEmbeddingParams,
-    RopeParams,
-)
+from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
     msa_paged_kv,
-    write_msa_phase_kv,
-)
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
-    fp8_e4m3_saturate,
 )
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
@@ -105,6 +97,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
+    NoTarget,
     resolved_mode,
     step_contract_enabled,
 )
@@ -130,9 +123,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
     _text_model_config as _text_model_config,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
-    _validate_runtime as _validate_runtime,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.activation.m3_silu_and_mul import (
     m3_silu_and_mul,
@@ -152,26 +142,15 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_qk_norm_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_qkv_insert import (
     m3_qkv_insert,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_select_blocks import (
-    m3_select_blocks,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm.m3_allreduce import m3_allreduce
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.embedding.m3_embedding import (
     m3_embedding,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_bf16_linear import m3_bf16_linear
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_dense_swiglu import (
-    m3_dense_swiglu,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_fp32_linear import m3_fp32_linear
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_mxfp8_gemm import m3_mxfp8_gemm
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_mxfp8_linear import (
     m3_mxfp8_linear as m3_mxfp8_linear,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import (
-    MAX_ROWS as TARGET_HEAD_KERNEL_MAX_ROWS,
-)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import m3_target_head
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.mxfp8_state import MxMode as MxMode
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.mxfp8_state import (
     _mx_mode as _mx_mode,
@@ -181,7 +160,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.mxfp8_state impo
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.m3_router_tc import m3_router_tc
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_draft_input import m3_draft_input
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_force_vec import m3_force_vec
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.prefill_ops import (
     prefill_attention,
     prefill_routed_experts,
@@ -210,16 +188,13 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
-from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
     _FORCE_ACCEPT_RNG_POOL_SIZE,
-    _FORCE_ACCEPT_RNG_SLOT_STRIDE,
 )
 from tensorrt_llm._torch.speculative.interface import (
     should_use_separate_draft_kv_cache as should_use_separate_draft_kv_cache,
@@ -230,8 +205,28 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels import m3_report
+from ..ops import m3_prequant
+from ..ops import m3_select_long_dsl_sm107 as _select_long_dsl_kernel
+from ..ops import m3_tokmap_guard as _tokmap_guard
+from ..ops.activation.m3_dense_swiglu_oai import m3_dense_swiglu_oai as _m3_dense_swiglu_oai
+from ..ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
+from ..ops.attention.m3_producer_sm107 import m3_producer
+from ..ops.comm.m3_draft_boundary_allreduce_norm import (
+    DraftBoundaryPlan,
+    m3_draft_boundary_allreduce_norm,
+)
+from ..ops.gemm.m3_draft_linear import DraftLinearTable, m3_draft_linear
+from ..ops.moe.m3_router_logits import TC_MAX_ROWS as ROUTER_TC_GEN_MAX_ROWS
+from ..ops.moe.m3_router_logits import TC_MIN_ROWS as ROUTER_TC_GEN_MIN_ROWS
+from ..ops.moe.m3_router_logits import m3_router_logits
+from ..ops.norm.m3_embedding_firstnorm_sm107 import DecodeEmbedding, m3_embedding_firstnorm
+from ..ops.spec.m3_chunk_norm import m3_chunk_norm
+from ..ops.spec.m3_draft_silu_sm107 import m3_draft_silu
+from ..ops.spec.m3_spec_offsets import m3_spec_offsets
+from ..ops.spec.m3_step_prologue import m3_step_prologue
 from . import weights as _weights
-from .ops import m3_attn_lc, m3_fold_tail, m3_mc_allreduce, m3_prequant, m3_report, m3_spec_tail
+from .ops import m3_attn_lc, m3_fold_tail, m3_mc_allreduce, m3_spec_tail
 from .ops import m3_draft_lowm as _draft_lowm_kernel
 from .ops import m3_draft_step as m3_draft_step_kernel
 from .ops import m3_drafter_attn as _drafter_attn_kernel
@@ -239,51 +234,53 @@ from .ops import m3_fullctx_decode as _fullctx_decode_kernel
 from .ops import m3_index_score as _index_score_kernel
 from .ops import m3_index_score_t2sc as _index_score_t2sc_kernel
 from .ops import m3_sampled_accept as m3_sampled_accept_kernel
-from .ops import m3_select_long_dsl as _select_long_dsl_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
-from .ops import m3_target_head as m3_target_head_kernel
-from .ops import m3_tokmap_guard as _tokmap_guard
-from .ops.attention.m3_dense_qk_norm_rope_fp8 import m3_dense_qk_norm_rope_fp8
+from .ops.attention.m3_decode_index_score import (
+    EARLY_MAX_REQUESTS as INDEX_SCORE_EARLY_MAX_REQUESTS,
+)
+from .ops.attention.m3_decode_index_score import T2SC_SPLIT_K as INDEX_SCORE_T2SC_SPLIT_K
+from .ops.attention.m3_decode_index_score import m3_decode_index_score
+from .ops.attention.m3_decode_index_score import t2sc_schedule as index_score_t2sc_schedule
 from .ops.attention.m3_draft_attention import m3_draft_attention
 from .ops.attention.m3_fullctx_decode import m3_fullctx_decode
 from .ops.attention.m3_index_score import SPLIT_K as INDEX_SCORE_SPLIT_K
 from .ops.attention.m3_index_score import m3_index_score
 from .ops.attention.m3_index_score_t2sc import m3_index_score_t2sc
 from .ops.attention.m3_msa_attention import m3_msa_attention
-from .ops.attention.m3_producer import m3_producer
 from .ops.attention.m3_select_long import m3_select_long
 from .ops.attention.m3_select_long_dsl import m3_select_long_dsl
+from .ops.attention.m3_select_top16 import TRIGGER_PHASE as SELECT_LONG_TRIGGER_PHASE
+from .ops.attention.m3_select_top16 import m3_select_top16
 from .ops.attention.m3_sparse_decode import m3_sparse_decode
 from .ops.comm.m3_mc_allreduce_norm import m3_mc_allreduce_norm
 from .ops.comm.m3_mc_finalize_allreduce_norm import m3_mc_finalize_allreduce_norm
 from .ops.gemm.m3_draft_lowm import ROWS as DRAFT_LOWM_TACTIC_ROWS
 from .ops.gemm.m3_draft_lowm import m3_draft_lowm
-from .ops.gemm.m3_mx_gemv import (
-    DENSE_DOWN,
-    DENSE_GATE_UP,
-    O_PROJ,
-    QKV,
-    QKV_SPARSE,
-    SHARED_DOWN,
-    SHARED_GATE_UP,
-    m3_mx_gemv,
-)
+from .ops.gemm.m3_draft_lowm import tactic_for as draft_lowm_tactic_for
+from .ops.gemm.m3_mx_gemv import m3_mx_gemv
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
-from .ops.gemm.m3_mxfp8_pinned_gemm import m3_mxfp8_pinned_gemm
-from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
-from .ops.long_select import long_select_blocks
+from .ops.gemm.m3_projection import (
+    MX_GEMV_BF16_MAX_TOKENS,
+    MX_GEMV_ROWS,
+    m3_projection,
+    mx_gemv_cfg,
+)
 from .ops.moe.m3_moe16_engine import M3Moe16State, m3_moe16_engine
 from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine
 from .ops.mx_gemv import op as mx_gemv
-from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
-from .ops.spec.m3_draft_silu import m3_draft_silu
 from .ops.spec.m3_draft_step import MAX_TOKENS as DRAFT_STEP_KERNEL_MAX_TOKENS
 from .ops.spec.m3_draft_step import m3_draft_step
 from .ops.spec.m3_force_vec_req import m3_force_vec_req
+from .ops.spec.m3_sampled_accept import m3_sampled_accept
 from .ops.spec.m3_shard_accept import m3_shard_accept
-from .ops.spec.m3_spec_offsets import m3_spec_offsets
-from .ops.spec.m3_step_prologue import m3_step_prologue
-from .ops.triton_sparse_decode import MERGE_MXFP8, MERGE_MXFP8_MIN_TOKENS
+
+#: The dense MLP's SwiGLU-OAI activation: the family op at this target's TP width (the TP4 C++ launch and its
+#: certified rows), bound once here.
+m3_dense_swiglu_oai = functools.partial(_m3_dense_swiglu_oai, tp_size=4)
+#: ``TRTLLM_ENABLE_PDL``, the engine-wide programmatic-dependent-launch switch (on unless set to anything but "1"; it
+#: is the engine's, not this ModelCore's), read once at import: every launch below passes this value, so no step reads
+#: the environment.
+PDL = get_env_enable_pdl()
 
 _SM = (10, 7)  # capacity: fixed: the device capability, not a size
 # --------------------------------------------------------------------------------------------------------------------
@@ -294,68 +291,32 @@ _SM = (10, 7)  # capacity: fixed: the device capability, not a size
 DECODE_MAX_TOKENS = 48  # capacity: fixed: the decode kernels' step bound
 
 
-@dataclass(frozen=True)
-class DecodePlan:
-    """The layer-boundary collectives of one decode token bucket (GB300 tp4 measurements in the comments)."""
-
-    name: str
-    max_tokens: int
-    # The attention boundary's multicast all-reduce + residual + RMSNorm (5.05 vs 5.27 us native at 1 token).
-    attn_mc_ar: bool
-    # The same kernel at the MoE boundary with the shared + routed add folded in: wins up to 48 tokens.
-    moe_mc_ar: bool
-    # The MoE-boundary all-reduce also emits the next QKV activation in MXFP8 for the decode GEMV / GEMM.
-    qkv_prequant: bool
-
-
-# tiny: every step up to 8 tokens (c1..c8 without speculation, the c1 verify, every draft pass); small: the c2
-# verify; verify: the c4 / c8 verifies. Each is one multicast all-reduce bucket (ops/m3_mc_allreduce.BUCKETS).
-# SM 10.7 TP4: one bucket. MC_AR_TP4 puts every decode boundary on the multicast all-reduce + residual + RMSNorm
-# (mv2_minimax_m3::minimax_m3_sm107_tp4_mc_allreduce_norm, its row kernel: bitwise to the stock TP4 oneshot all-reduce
-# fusion on the residual and the normed rows) with the MXFP8 copy for the next QKV; False = the built-in all-reduce.
-MC_AR_TP4 = True
+# Every decode boundary up to DECODE_MAX_TOKENS rows runs the multicast all-reduce + residual
+# + RMSNorm (mv2_minimax_m3::minimax_m3_sm107_tp4_mc_allreduce_norm, its row kernel: bitwise to the stock TP4 oneshot
+# all-reduce fusion on the residual and the normed rows) with the MXFP8 copy for the next QKV.
 # Up to this many rows the decode all-reduces (not the MoE finalize) take the 8-CTA cluster kernel instead of the row
 # kernel: the same stock oneshot order (opts bit 32: per-column sum of squares, warp butterflies, 6-warp groups, 4 group
 # sums from 0.f), so bitwise the row kernel's output, with each row's exchange spread over 8 CTAs. Rubin TP4 synth, both
 # orders: c1 (4 rows) -12, c2 (8 rows) -38 us/step, but c4 / c8 (16 / 32 rows) +5 / +45, where
-# 8x the CTAs per row cost more than they save. 0 = the row kernel at every row count.
+# 8x the CTAs per row cost more than they save.
 MC_AR_CLUSTER_MAX_ROWS = 8  # capacity: fixed: measured cluster-kernel crossover
-# Every decode / drafter boundary all-reduce launches with the max-smem carveout preference (the cluster kernel's
-# option 8 at every row count, the row kernel's carveout instance), so the next kernel's CTAs (the QKV GEMV's staged
-# tiles) can co-reside early. Launch attribute only: bitwise unchanged. Kill: False (the GB option table).
-MC_AR_CARVEOUT = True
-# The fused draft loop's boundary all-reduces (M3Eagle3Worker._m3_draft_ar_norm) launch WITHOUT that carveout: the
-# kernel after the drafter's last boundary is the draft step (one CTA per SM, ~145 KB of shared memory) rather than a
-# staged GEMV, and TP4 alone of the sm_107 targets ran its draft pass ~74-80 us in-model vs ~57 us standalone at world 4
-# in the step census. Launch attribute only: bitwise unchanged. Kill: MC_AR_CARVEOUT (the shared setting).
-DRAFT_MC_AR_CARVEOUT = False
+# Every decode boundary all-reduce (_mc_allreduce_norm) launches with the max-smem carveout preference (the cluster
+# kernel's option 8 at every row count, the row kernel's carveout instance), so the next kernel's CTAs (the QKV GEMV's
+# staged tiles) can co-reside early. Launch attribute only: bitwise unchanged.
+# The fused draft loop's boundary all-reduces (m3_draft_boundary_allreduce_norm) launch without it: the kernel after
+# the drafter's last boundary is the draft step (one CTA per SM, ~145 KB of shared memory) rather than a staged GEMV,
+# and with the carveout TP4 alone of the sm_107 targets ran its draft pass ~74-80 us in-model vs ~57 us standalone at
+# world 4 in the step census.
 # The fused draft loop's two all-reduce boundaries per pass (o_proj -> post-attention norm, down -> final norm) of up
 # to this many rows run the multicast all-reduce + residual + RMSNorm's row kernel in its drafter form (opts bit 16:
 # FlashInfer fused_add_rmsnorm's reduction order on the unrounded FP32 sum, so bitwise the drafter's stock plain
-# all-reduce + RMSNorm) instead of the built-in all-reduce and the separate norm. Kill: 0.
-DRAFT_MC_AR_MAX_ROWS = (
-    8 if MC_AR_TP4 else 0
-)  # capacity: fixed: the drafter boundary kernel's certified rows
-# Those drafter boundaries run the 8-CTA cluster kernel's drafter form (opts bit 128; TP8's drafter boundary kernel)
-# instead of the 1-CTA row kernel. Exact-class: deterministic, the updated residual bitwise, the RMS sum of
-# squares in the cluster's order instead of FlashInfer's, so a normed row can differ by one BF16 rounding step (7/64
-# rows at 1 row, 14/256 at 4). Rubin world 4, both orders: 4.39 -> 3.75 us per boundary at 1 row,
-# 4.79 -> 4.14 at 4 rows, ~ -2..-3.5 us/step. Kill: False (the row kernel, bitwise the stock boundary).
-# OFF: in-model timing was flat and natural acceptance length was grey (lower bound -1.16% vs the -1% line).
-DRAFT_MC_AR_CLUSTER = False
+# all-reduce + RMSNorm) instead of the built-in all-reduce and the separate norm.
+DRAFT_MC_AR_MAX_ROWS = 8  # capacity: fixed: the drafter boundary kernel's certified rows
 # The drafter's o_proj and down projection, on the shared split-K kernel (kernels/gemm/m3_lowm_splitk), push their rows
 # into the drafter boundary all-reduce's exchange (the row kernel's slots: the canonical words its own push would store,
 # at the (token, 768-column slice) call parity), which then runs prepushed 2 instead of pushing x itself; the copy
 # releases its dependents only after its own grid wait and the pushes (the prepushed >= 2 contract). Bitwise. The TP8
-# port: ~ -4 us/step at world 8. Kill: False.
-DRAFT_AR_PUSH = True
-# The drafter boundary all-reduce fed by its projection's push (DRAFT_AR_PUSH): its own taken / not-taken lines.
-DRAFT_AR_PUSH_PATH = "m3_draft_ar_push"
-DECODE_PLANS = (
-    DecodePlan(
-        "tiny", DECODE_MAX_TOKENS, attn_mc_ar=MC_AR_TP4, moe_mc_ar=MC_AR_TP4, qkv_prequant=MC_AR_TP4
-    ),
-)
+# port: ~ -4 us/step at world 8.
 
 # The dense layers' decode attention (trtllm-gen, msa_decode.dense_decode_max_seq_len): the max_seq_len it is handed
 # per request count. It only sizes the multi-CTA KV split (every CTA still covers its share of the actual length; the
@@ -372,8 +333,7 @@ GENERIC_MC_AR_FOLDED_MAX_TOKENS = 0  # capacity: fixed: off at TP4 (the built-in
 # rmsnorm(updated residual) * fc_norm[i], bit for bit the capture_norm kernel, which then does not run. The MoE
 # finalize runs the shared GB300 op and keeps the capture_norm kernel. Wired at the generic layer's fused boundary
 # (layers.M3DecoderLayer._feed_forward_boundary) and through M3DecodeTarget._layer's boundaries (``capture``) for a
-# capture layer on the fast decode layer. Kill: False (the capture_norm kernel after the boundary).
-CAPTURE_NORM_IN_BOUNDARY = True
+# capture layer on the fast decode layer.
 
 # TP4 skeleton: no cap (the built-in split) until a TP4 SM 10.7 cap is measured and certified.
 DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH: Mapping[int, int] = MappingProxyType({})
@@ -410,27 +370,19 @@ FULLCTX_DECODE_RECIPES: Mapping[Tuple[int, int], Mapping[str, Any]] = MappingPro
         (1, 2): MappingProxyType({"config": {}, "splits": 80}),
     }
 )  # capacity: fixed: pinned recipes per certified (rows, requests)
-# Kill constant: False puts the dense layers back on the trtllm-gen call at every shape.
-FULLCTX_DECODE_ENABLED = True
 # The dense layers' FP8 q/k/v (decode steps of the hybrid cache): the op minimax_m3_sm107tp4_dense_qk_norm_rope_fp8
 # (head-count generic) rounds Q/K to BF16 and then to E4M3 in its store, the bits of the BF16 fused_qk_norm_rope output
-# cast to FP8. False (or a build without the op) keeps the single-rounding fused_qk_norm_rope FP8 output.
-DENSE_QKV_FP8_VIA_BF16 = True
-# On a full-context decode step that op also stores the new K/V rows into the layer's paged pool (the bytes
-# write_msa_phase_kv's indexed copies store, one launch instead of about ten). False writes them with
-# write_msa_phase_kv.
-DENSE_KV_INSERT_FUSED = True
+# cast to FP8 (a build without the op keeps the single-rounding fused_qk_norm_rope FP8 output). On a full-context
+# decode step that op also stores the new K/V rows into the layer's paged pool (the bytes write_msa_phase_kv's indexed
+# copies store, one launch instead of about ten).
 # The engagement line of that fused store (taken, one per row count and rank).
 DENSE_KV_INSERT_PATH = "m3_dense_kv_insert"
-# The drafter MLP's C++ SwiGLU (DRAFT_SILU_CPP, M3Eagle3Draft.mlp): its own taken / not-taken lines.
-DRAFT_SILU_PATH = "m3_draft_silu"
 # The split-KV merge on the BF16 op (minimax_m3_sm107tp4_fullctx_reduce, head-count generic) instead of PrimTS's FP16
 # reducer and a cast.
 FULLCTX_DECODE_OWN_REDUCER = True
 # The merge also writes the MXFP8 copy of its BF16 rows (E4M3 + 128x4-swizzled UE8M0, bit for bit
 # trtllm::mxfp8_quantize) into the MERGE_MXFP8 buffers and publishes it to m3_prequant.SLOT, so the dense layer's
-# MXFP8 o_proj skips its own quantization. Kill: False leaves the o_proj to quantize its BF16 input.
-FULLCTX_DECODE_MXFP8 = True
+# MXFP8 o_proj skips its own quantization.
 FULLCTX_DECODE_MXFP8_PATH = "m3_fullctx_merge_mxfp8"
 # The K/V length bound the full-context plans are compiled for; a step whose cache length bound is longer is a miss. It
 # covers the long-context serving config's max_seq_len (1 << 20) plus the speculative rows the cache reserves past it.
@@ -439,20 +391,17 @@ FULLCTX_DECODE_MAX_KV_LEN = (
 )  # capacity: fixed: the plans' KV-length bound (1M context + spec rows)
 # The Eagle3 drafter layer's generation phase on the same full-context decode (ops/m3_drafter_attn: the in-tree
 # RoPE + FP8 K/V append, then the pinned PrimTS recipe) instead of thop.attention's in-tree runner, which caps its
-# split at 8 CTAs per (request, KV head) on SM 10.7: 45.4 us per draft pass at 165k. Kill constant.
-DRAFTER_FULLCTX_ENABLED = True
+# split at 8 CTAs per (request, KV head) on SM 10.7: 45.4 us per draft pass at 165k.
 # On those passes the drafter's RoPE, FP8 query and FP8 K/V append run as one launch (the op
 # minimax_m3_sm107tp4_drafter_rope_fp8_kv: the in-tree preprocess's GPT-NeoX rotation and unit-scale E4M3 store, and
-# the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast. Kill constant.
-DRAFTER_ROPE_FUSED = True
+# the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast.
 # The engagement line of that launch (taken, one per row count and rank).
 DRAFTER_ROPE_PATH = "m3_drafter_rope"
 # thop.trtllm_gen_generation_preprocess builds its workspace token map only for several requests, yet a one-request
 # multi-token generation (the drafter's first pass at one request, any stock trtllm-gen fallback) places its rows by
 # that map: without a rebuild it applies the last multi-request call's map (rows on another request's length and pages,
 # token-0 drafts). ops/m3_tokmap_guard writes the one-request map (0, t) into the op's map slice right before such
-# calls: what the build writes (padded rows included), so bitwise the op with a fresh map. Kill: False.
-PREPROCESS_TOKMAP_FIX = True
+# calls: what the build writes (padded rows included), so bitwise the op with a fresh map.
 PREPROCESS_TOKMAP_PATH = "m3_preprocess_tokmap"
 # How the rotation's products are summed, as the in-tree preprocess build sums them (0: two products then the add,
 # 1: fma(cos, x, sin * pair), 2: fma(sin, pair, cos * x)); the op's bitwise test pins it.
@@ -460,45 +409,32 @@ DRAFTER_ROPE_MODE = 1  # capacity: fixed: a launch mode, not a size
 
 # The sparse layers' NVFP4 QKV + indexer producer (ops/attention/m3_producer, every step its geometry fits) triggers its
 # dependent kernel on entry, so the index scorer launches and stages its pre-wait loads while the producer runs (its
-# outputs are read only after the scorer's own grid wait).
-PRODUCER_EARLY_TRIGGER = True
-# Steps of up to this many rows keep the producer's trigger at its exit instead. On Rubin TP4 the early-launched scorer
-# (its grid doubles with the requests, its pre-wait index-K prefetch running) is resident through the producer's whole
-# post-QKV segment and slows the producer's dependent loads; from 16 rows the overlap pays. In-model, locked memory
-# clock, tactic- and FlashInfer-pinned, A and B in one job: -75 / -176 us per decode step at 1 / 2 requests,
-# +67 at 4 with the trigger at the exit. Timing only: the scorer reads the producer's outputs after its own grid wait.
-# Kill: 0 (the early trigger at every row count). Set to 0 on the shipped stack: with the long-row select's late release
-# and post-load trigger, the scorer's pre-wait overlap with the producer is worth more than the producer's own
-# segment (both orders, double-pinned: -12 / -42 us at 1 / 2 requests with 0).
-PRODUCER_LATE_TRIGGER_MAX_ROWS = 0  # capacity: fixed: measured trigger crossover (0: off)
+# outputs are read only after the scorer's own grid wait), at every row count: with the long-row select's late
+# release and post-load trigger, the scorer's pre-wait overlap with the producer is worth more than the producer's own
+# segment (Rubin TP4 in-model, both orders, double-pinned: -12 / -42 us per decode step at 1 / 2 requests against
+# keeping the trigger at the producer's exit on small steps).
 # The producer reads its per-step inputs (position ids, cache slots, RoPE rows) before its grid wait, leaving only the
-# packed QKV row after it: this target's copy of the producer (trtllm::minimax_m3_sm107_tp4_producer_pw,
-# minimaxM3Sm107/producerPw.cu, specialized at 16 query heads). Their writers are host-to-device copies
-# before the replay and plain-launched kernels earlier in the step (the input preprocessing, msa_kv_update or its torch
-# fallback), so they are final before the producer can start; a PDL-launched writer of any of them would have to turn
-# this off. The call site's packed.contiguous() and position-id copies are plain launches too. Bit-identical outputs.
-# Kill: False (the shared minimax_m3_producer_pw at 16 query heads, which reads them after its wait).
-PRODUCER_PREWAIT_STEP_INPUTS = True
+# packed QKV row after it: this target's copy of the producer (mv2_minimax_m3::minimax_m3_sm107_tp4_producer_pw,
+# minimaxM3Sm107/producerPw.cu, specialized at 16 query heads; the shared minimax_m3_producer_pw reads them after its
+# wait). Their writers are host-to-device copies before the replay and plain-launched kernels earlier in the step (the
+# input preprocessing, msa_kv_update or its torch fallback), so they are final before the producer can start; a
+# PDL-launched writer of any of them would break that (see the PRE-WAIT WRITER CONTRACT below). The call site's
+# packed.contiguous() and position-id copies are plain launches too. Bit-identical outputs.
 
 # The fused embedding + first RMSNorm kernel: one owner per row count and index dtype.
 EMBED_FIRSTNORM_MAX_TOKENS = 8  # capacity: fixed: built rows; wider steps embed generically
 # The o_proj pushes its rows into the attention boundary's multicast all-reduce (prepushed mode 2) up to this many
 # tokens; wider steps run the GEMV and a plain multicast all-reduce.
-ATTN_PUSH_MAX_TOKENS = 8 if MC_AR_TP4 else 0  # capacity: fixed: measured push crossover
+ATTN_PUSH_MAX_TOKENS = 8  # capacity: fixed: measured push crossover
 # The dense layers' MLP down projection pushes its rows into the post-MLP boundary's multicast all-reduce (prepushed
 # mode 2), as the o_proj does into the attention boundary (TP2: those hops end 5.5-5.8 us after the down
-# GEMV unpushed vs 2.4-2.5 us pushed). Bitwise equal to the unpushed boundary (the same bf16 words). Kill: False.
-DENSE_PUSH_TP4 = True
-DENSE_PUSH_MAX_TOKENS = (
-    8 if (MC_AR_TP4 and DENSE_PUSH_TP4) else 0
-)  # capacity: fixed: the GEMV push rows
+# GEMV unpushed vs 2.4-2.5 us pushed). Bitwise equal to the unpushed boundary (the same bf16 words).
+DENSE_PUSH_MAX_TOKENS = 8  # capacity: fixed: the GEMV push rows
 AR_PUSH_MODE = 2  # capacity: fixed: an exchange mode, not a size
 # The 1..8-token MoE engine (router, routed experts and the shared expert in one launch). It pushes its sum into the
-# MoE boundary's multicast all-reduce (prepushed mode 2) on the rows MOE_PUSH covers (with MC_AR_TP4).
+# MoE boundary's multicast all-reduce (prepushed mode 2) on the rows MOE_PUSH covers.
 MOE_ENGINE_MAX_TOKENS = 8  # capacity: fixed: the engine's built rows
-MOE_PUSH_MAX_TOKENS = (
-    MOE_ENGINE_MAX_TOKENS if MC_AR_TP4 else 0
-)  # capacity: fixed: the engine's rows
+MOE_PUSH_MAX_TOKENS = MOE_ENGINE_MAX_TOKENS  # capacity: fixed: the engine's rows
 # The 9..13-row engine (router, routed and shared experts in one kernel); its bf16 sum goes to the boundary.
 MOE16_MIN_TOKENS = 9  # capacity: fixed: the 9..13-row engine's lower bound
 MOE16_MAX_TOKENS = 13  # capacity: fixed: the 9..13-row engine's built rows
@@ -518,87 +454,46 @@ SHARD_ACCEPT_MAX_REQUESTS = DECODE_MAX_TOKENS // (
 # count a decode step holds.
 SAMPLED_VERIFY_MAX_REQUESTS = SHARD_ACCEPT_MAX_REQUESTS  # capacity: fixed: a decode step's requests
 # The sampled verify runs the sm_107 tp4 copy of the TP2 sampled-accept kernel
-# (trtllm::minimax_m3_sm107tp4_sampled_accept: a row's CTAs launch as one thread-block cluster, bounded record polls).
-# Same records and tokens. Kill: False (the shared kernel, trtllm::minimax_m3_sampled_accept: every CTA of the grid
-# co-resident, unbounded polls).
-SAMPLED_ACCEPT_SM107TP4 = True
-# The sm_107 tp4 sampled verify loads each row's sampling parameters (temperature, top-p, Philox seed and offset: step
-# inputs, not the head's output) before its PDL dependency wait, overlapping the head GEMM's tail; the same values and
-# tokens. Kill: False (they load after the wait; the shared kernel always loads them after). Rubin TP2 microbench:
-# verify end 20.48 -> 19.97 us at top-p 0.95.
-SAMPLED_ACCEPT_PREWAIT_PARAMS = True
-# The sm_107 tp4 sampled verify releases its dependents (the first draft pass's input) right after its dependency wait
-# instead of at the acceptance epilogue: the dependent launches early and parks at its own griddepcontrol.wait, which
-# returns only once the verify has completed, so the values are the same; it saves the launch latency after the verify
-# (TP2: draft_input started 2.0-2.4 us after the verify / fc join). Kill: False. Off until its sampled-column
-# in-model pairs read.
-SAMPLED_ACCEPT_EARLY_TRIGGER = False
-# SA-1R: the sm_107 tp4 sampled verify also multicasts each CTA's largest logits with its round-0 record (82: each
-# thread's top 2 pooled, the CTA's top 8 plus the bound of everything it does not list; 9: an exact top-9 list), so a
-# row whose first candidate is provably in the nucleus decides in round 0 instead of exchanging a second round. The
-# same tokens, accepted counts and Philox draws as the two-round kernel, bit for bit (a fp32 margin m * 2^-21 * S
-# covers the summation order; any doubt runs round 1). The prototype was exact on 39,968 rows; real
-# long-context serving logits decide all 4 rows in round 0 on 79.5% (82) / 80.8% (9) of steps. Off (0, the two-round
-# kernel): exact, but the untimed decode step reads +47 / +65 us slower with it on at TP4 (the earlier dependent
-# launch it enables costs more than the saved round).
-SAMPLED_ACCEPT_1R_K = 0  # capacity: fixed: a kernel variant, not a size
-# The sm_107 tp4 sampled verify's owner walk (the one thread that finds its row's drawn token by a serial
-# prefix over its strided tokens) takes those tokens 8 at a time: their weights are computed independently, then
-# summed in the same order with the same early exit, so the draw, tokens and Philox draws are the one-token walk's,
-# bit for bit. Rubin TP4 bench (one request, top_p 0.95): -1.06 / -1.07 us per call at SA-1R K 0 / 82. Kill: False
-# (the one-token walk, the stock instantiation; the shared kernel has no 8-token walk).
-# Off until its in-model TP4 pair passes.
-SAMPLED_ACCEPT_ILP_WALK = False
+# (mv2_minimax_m3::minimax_m3_sm107tp4_sampled_accept: a row's CTAs launch as one thread-block cluster, bounded record
+# polls;
+# the same records and tokens as the shared mv2_minimax_m3::minimax_m3_sampled_accept). It loads each row's sampling
+# parameters (temperature, top-p, Philox seed and offset: step inputs, not the head's output) before its PDL dependency
+# wait, overlapping the head GEMM's tail; the same values and tokens (Rubin TP2 microbench: verify end 20.48 -> 19.97 us
+# at top-p 0.95). It runs the two-round exchange, releases its dependents at the acceptance epilogue and walks its
+# owner's strided tokens one at a time (one_round_k 0, early_trigger False, ilp_walk False at the call).
 # A step verified by the in-tree path takes the fused first drafter inputs (the capture norms and the first pass's
 # gather) up to this many requests: every request count a decode step holds.
 FIRST_DRAFTER_INPUTS_MAX_REQUESTS = SHARD_ACCEPT_MAX_REQUESTS  # capacity: fixed: step requests
-# A fused-verify step of up to this many verify rows (one or two requests at draft length 3) computes the target
-# logits shard from the 12-bit coded copy of the BF16 head (ops/m3_target_head; the same BF16 x BF16 -> fp32
-# arithmetic, 75% of the bytes) instead of the in-tree head GEMM; wider verifies keep the in-tree GEMM.
-# Off at TP4 (as at TP2): at the TP4 shard (50,016 x 6144) the in-tree BF16 cuBLAS head is faster than the coded kernel,
-# 47.9 vs 56.8 us at 4 and 8 rows (TP2: 93 vs 109). True re-enables the coded head.
-TARGET_HEAD_CODED = False
-TARGET_HEAD_MAX_ROWS = (
-    TARGET_HEAD_KERNEL_MAX_ROWS if TARGET_HEAD_CODED else 0
-)  # capacity: fixed: the coded head's built rows (off at TP4)
-# On a fused-verify step of up to this many verify rows the drafter's first fc is forked onto the aux stream right
-# after the last captured target layer, overlapping the remaining target layers and the head (M3Eagle3Worker).
-FC_EARLY_MAX_ROWS = 0  # capacity: fixed: measured fork crossover (0: off)
-# A sampled fused verify of up to this many verify rows on the in-tree head GEMM forks the drafter's first fc after the
-# head instead of beside it (M3Eagle3Worker), as the coded head's verify already does: the fc's split-K grid otherwise
-# holds the SMs first and the head GEMM starts late (TP2: 17.4 us late). Kill: 0.
+# The fused verify computes the target logits shard with the in-tree head GEMM at every row count: at the TP4 shard
+# (50,016 x 6144) the in-tree BF16 cuBLAS head is faster than the 12-bit coded kernel (ops/m3_target_head), 47.9 vs
+# 56.8 us at 4 and 8 rows (TP2: 93 vs 109).
+# A sampled fused verify of up to this many verify rows forks the drafter's first fc after the head GEMM instead of
+# beside it (M3Eagle3Worker): the fc's split-K grid otherwise holds the SMs first and the head GEMM starts late (TP2:
+# 17.4 us late).
 FC_AFTER_HEAD_MAX_ROWS = 8  # capacity: fixed: measured fork-after-head crossover
 # A decode-only Eagle3 step of up to this many requests drafts with the fused draft loop (M3Eagle3Worker): per pass the
 # draft input in one launch (ops/m3_spec_tail.draft_input), the drafter layer's in-tree attention, MLP and
-# all-reduces, and one kernel for the draft head (its 12-bit coded copy, or the BF16 fragments when the coding does
-# not decode bit for bit), the cross-rank argmax and the pass's bookkeeping (ops/m3_draft_step), at the
-# configured draft length. The head kernel takes one row per request, at most 8.
-# The fused draft loop streams the 12-bit coded copy of the draft head (when it decodes bit for bit); False keeps the
-# BF16 fragments.
-DRAFT_HEAD_CODED = False
+# all-reduces, and one kernel for the draft head (streaming the fragment-ordered BF16 copy of its shard), the cross-rank
+# argmax and the pass's bookkeeping (ops/m3_draft_step), at the configured draft length. The head kernel takes one row
+# per request, at most 8.
 DRAFT_STEP_DRAFT_LEN = SHARD_ACCEPT_DRAFT_LEN  # capacity: fixed: the built draft length
 DRAFT_STEP_MAX_REQUESTS = DRAFT_STEP_KERNEL_MAX_TOKENS
 # The Eagle3 capture layers (decoder layers whose output the drafter reads) run the fast decode layer, with its
 # o_proj / MoE / dense-down pushes into the boundary all-reduces, and capture the MoE / dense boundary's reduced
-# residual sum (the same BF16 words the generic layer's fused boundary captures). Kill: False (the generic layer,
-# no boundary pushes). Rubin TP2: the capture layers' hops end 4.4-5.3 us after their producing
-# GEMV unpushed vs 2.4-2.5 us pushed.
-CAPTURE_LAYERS_FAST = True
-# An Eagle3 capture layer (one with a next norm) ends at the fused boundary (all-reduce + residual + next RMSNorm in
-# one kernel) and captures that kernel's reduced residual sum. Kill: False keeps the feed-forward module's own
-# all-reduce, captures hidden + residual and runs the next norm separately, as the built-in model does; it also
-# turns CAPTURE_LAYERS_FAST off, which captures the fused boundary's sum.
-CAPTURE_FUSED_BOUNDARY = True
+# residual sum (the same BF16 words the generic layer's fused boundary captures) instead of the generic layer, which
+# has no boundary pushes. Rubin TP2: the capture layers' hops end 4.4-5.3 us after their producing GEMV unpushed vs
+# 2.4-2.5 us pushed. An Eagle3 capture layer (one with a next norm) ends at the fused boundary (all-reduce + residual +
+# next RMSNorm in one kernel) and captures that kernel's reduced residual sum, instead of the feed-forward module's own
+# all-reduce, hidden + residual and a separate next norm as the built-in model does.
 # The Eagle3 drafter's BF16 linears (qkv, o_proj, gate_up, down, fc) run FlashInfer's fixed-tactic low-M kernels
 # (ops/gemm/m3_draft_lowm, the TP2 target's port with the TP4 table) at the rows its table is certified for, up to this
-# many rows; other calls keep the in-tree cuBLAS GEMM (split-K + reduce). Kill: 0. Rubin TP4 sweep (locked memory
+# many rows; other calls keep the in-tree cuBLAS GEMM (split-K + reduce). Rubin TP4 sweep (locked memory
 # clock) at 1 row: qkv 8.15 -> 5.90, o 5.36 -> 3.40, gate_up 12.93 -> 9.93, down 7.68 -> 6.16 us.
 DRAFT_LOWM_MAX_ROWS = 4  # capacity: fixed: the low-M tactic table's certified rows
 # The drafter MLP's activation (the plain SwiGLU of its in-tree GatedMLP) runs this target's C++ op
 # (ops/spec/m3_draft_silu, minimaxM3Sm107/siluAndMul.cu) instead of the Triton silu_and_mul: bit for bit, one launch
-# either way (no Triton on the generation decode path). The fused draft loop's MLP (M3Eagle3Draft.mlp) routes the
-# call; the in-tree draft path keeps the Triton op. Kill: False.
-DRAFT_SILU_CPP = True
+# either way (no Triton on the generation decode path). The fused draft loop's MLP (M3Eagle3Draft.fused_mlp) routes the
+# call; the in-tree draft path keeps the Triton op.
 DRAFT_LOWM_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = {
     nk: frozenset(m for m in rows if m <= DRAFT_LOWM_MAX_ROWS)
     for nk, rows in DRAFT_LOWM_TACTIC_ROWS.items()
@@ -615,151 +510,56 @@ LONG_SELECT_KEY_WIDTHS = (2, 4, 9)  # capacity: fixed: compiled keys per thread
 # request length before its wait) up to this many query rows. On Rubin TP4 the early-launched attention CTAs crowd the
 # select and the o_proj GEMV already at 2 requests (8 rows), so the early release is off at every row count: in-model,
 # locked memory clock, pinned tactics, long-context draws, 2 instances vs the stored baseline, the replay period with
-# the trigger phase below is -209 us per step at 2 requests (mean of draws), -39 at 4 and -12 at 8.
+# the trigger phase (ops/attention/m3_select_top16.TRIGGER_PHASE) is -209 us per step at 2 requests (mean of draws), -39
+# at 4 and -12 at 8.
 SELECT_EARLY_MAX_ROWS = 0  # capacity: fixed: measured early-release crossover (0: off)
-# The long-context sparse decode runs this target's copy of the op (trtllm::minimax_m3_sm107_tp4_sparse_decode_lc,
+# The long-context sparse decode runs this target's copy of the op
+# (mv2_minimax_m3::minimax_m3_sm107_tp4_sparse_decode_lc,
 # minimaxM3Sm107Tp4/sparseDecodeLc4.cu): its split-K merge forms the 16 weights once per CTA (16 threads, through shared
 # memory) instead of in each of the 128 threads. Same values in the same order: bitwise the image op's output. The
-# SM107 TP2 sparse decode's -0.17 / -0.23 us per layer at 1 / 2 requests. Kill: False (the image op).
-SPARSE_DECODE_LC_MERGE_ONCE = True
-# With SPARSE_DECODE_LC_MERGE_ONCE, that op's CTAs also pull the layer's o_proj weight and scales into L2 before
-# their grid dependency (cp.async.bulk.prefetch.L2, a hint: no value changes), so the o_proj GEMV after it finds them
-# L2-warm. The o_proj's own pre-wait staging streams part of them already; the cold-vs-hot GEMV gap left is ~0.18 us
-# per layer. Kill: False.
-SPARSE_DECODE_LC_PREFETCH_OPROJ = True
-# With SPARSE_DECODE_LC_MERGE_ONCE, that op also records each step's selected block ids per layer and pulls into L2
-# the K/V pages + scales of the blocks the NEXT sparse layer selected at the previous step (65-68% of a layer's
-# distinct selected blocks recur one step later, measured on all 4 ranks), so that layer's sparse decode reads
-# them L2-warm. Hints only; up to N1_MAX_ROWS query rows. Kill: False.
-SPARSE_DECODE_LC_PREFETCH_NEXT_KV = True
+# SM107 TP2 sparse decode's -0.17 / -0.23 us per layer at 1 / 2 requests.
+# That op's CTAs also pull the layer's o_proj weight and scales into L2 before their grid dependency
+# (cp.async.bulk.prefetch.L2, a hint: no value changes), so the o_proj GEMV after it finds them L2-warm. The o_proj's
+# own pre-wait staging streams part of them already; the cold-vs-hot GEMV gap left is ~0.18 us per layer.
+# That op also records each step's selected block ids per layer and pulls into L2 the K/V pages + scales of the blocks
+# the NEXT sparse layer selected at the previous step (65-68% of a layer's distinct selected blocks recur one step
+# later, measured on all 4 ranks), so that layer's sparse decode reads them L2-warm. Hints only; up to N1_MAX_ROWS
+# query rows. The per-layer id buffers are allocated with the core (MiniMaxM3Tp4ModelingV2.n1_ids).
 N1_MAX_ROWS = 128  # capacity: fixed: the next-KV id buffer's rows
-# With SPARSE_DECODE_LC_MERGE_ONCE, short-sequence identity steps (every request within 16 blocks,
-# MSA_SHORT_SEQUENCE_IDENTITY) also run that op instead of the Triton producer: CTA r attends block r of its request
-# when r < min(16, blocks), taken from the device sequence length (the table is not read, so a host-staged identity
-# table that misses the in-flight accepted tokens cannot drop a block). Exact-class like every LC row (band vs the
-# fp64 reference); removes the Triton decode from the GEN path at TP4. Kill: False (the Triton identity producer).
-# Identity steps skip the select, so the producer's entry trigger used to release LC4's pre-wait q read before the
+# Short-sequence identity steps (every request within 16 blocks, MSA_SHORT_SEQUENCE_IDENTITY) also run that op instead
+# of the Triton producer: CTA r attends block r of its request when r < min(16, blocks), taken from the device sequence
+# length (the table is not read, so a host-staged identity table that misses the in-flight accepted tokens cannot drop
+# a block). Exact-class like every LC row (band vs the fp64 reference); removes the Triton decode from the GEN path at
+# TP4. Identity steps skip the select, so the producer's entry trigger used to release LC4's pre-wait q read before the
 # producer wrote q (NUL tokens in GSM8K outputs). LC4 reads q after the grid wait, which clears that race (0 NUL).
-# Matched ON-vs-OFF GSM8K pairs, greedy and sampled, show no accuracy change; acceptance length +0.024.
-SPARSE_DECODE_LC_IDENTITY = True
+# Matched GSM8K pairs against the Triton identity producer, greedy and sampled, show no accuracy change; acceptance
+# length +0.024.
 # Up to SELECT_LONG_TRIGGER_MAX_ROWS query rows and without the early release, the long-row select releases the sparse
-# decode once every score of its row is loaded (SELECT_LONG_TRIGGER_PHASE 1, before the exact rank of the candidates)
-# instead of at its exit (0, the kill value); wider steps keep the exit. The release still follows the select's own
-# grid wait, which the sparse decode's pre-wait q / length / block-table reads rely on.
-SELECT_LONG_TRIGGER_PHASE = 1  # capacity: fixed: a trigger phase, not a size
-SELECT_LONG_TRIGGER_MAX_ROWS = 8  # capacity: fixed: measured trigger crossover
-# The long-row select ranks a row's candidates on warp 0 when they number at most 64 (a 64-key bitonic network; the
-# other warps exit) and reads the row's valid count before its grid wait; the picks are the same. Kill: False (the
-# all-thread rank). In-model, locked memory clock, double-pinned, A and B in one job, both orders: flat within
-# noise (mean of draws -5 / -60 us at 1 / 2 requests; replay period at the 323K request +14 / +54); a FLAT-but-exact
-# stack item (post-wait select time 1.76 -> 1.54 us per layer at 1 request, 165K tokens). OFF by default: at TP2 the
-# warp-0 tail runs ~0.95 us/layer slower in-model next to the early-launched sparse decode (+53 us/step);
-# on at TP4 only after an in-model A,B shows a gain.
-SELECT_LONG_SL3 = False
+# decode once every score of its row is loaded (SELECT_LONG_TRIGGER_PHASE 1) instead of at its exit (phase 0): the
+# choice is the op's (ops/attention/m3_select_top16), whose constants these are.
 # The long-row select runs as ops/m3_select_long_dsl (ops/attention/m3_select_long_dsl): one 384-thread CTA per row
 # instead of one 1024-thread CTA, the same selection bit for bit, with 4, 11 or 24 keys per thread
-# (LONG_SELECT_DSL_KEY_WIDTHS) and the same trigger choices (SELECT_LONG_SL3 does not apply). TP4 has the TP8 target's
-# per-rank select geometry (1 KV head, 4 rows per request), where on the Rubin decode chain (57 layers behind the
-# producer stream, 1 / 2 requests) the select is -0.15 / -0.12 us per layer at 165K tokens, 0.00 / -0.01 at 323K and
-# -0.04 / -0.04 at 500K against the 1024-thread kernel. Kill: False (the 1024-thread kernel).
-SELECT_LONG_DSL = True
+# (LONG_SELECT_DSL_KEY_WIDTHS) and the same trigger choices. TP4 has the TP8 target's per-rank select geometry (1 KV
+# head, 4 rows per request), where on the Rubin decode chain (57 layers behind the producer stream, 1 / 2 requests) the
+# select is -0.15 / -0.12 us per layer at 165K tokens, 0.00 / -0.01 at 323K and -0.04 / -0.04 at 500K against the
+# 1024-thread kernel. A key not compiled before warmup falls back to the 1024-thread kernel, which ranks its
+# candidates with all threads (not the warp-0 tail).
 LONG_SELECT_DSL_KEY_WIDTHS = (4, 11, 24)  # capacity: fixed: compiled keys per thread
-# The MSA index scorer (ops/attention/m3_index_score) prefetches the older index-K pages into L2 before its grid wait
-# at every batch; up to this many requests it also issues Q and the first K tile right after the wait and caps that
-# prefetch at one block per CTA (larger batches are bandwidth bound, where the extra early tiles only crowd the
-# prefetch). On Rubin TP4 the 2-request step keeps the early schedule: with the producer's trigger at its exit
-# (PRODUCER_LATE_TRIGGER_MAX_ROWS) the scorer no longer overlaps the producer, and the capped prefetch shortens its
-# exposed pre-wait stream. In-model, locked memory clock, tactic- and FlashInfer-pinned, A and B in one job, both
-# orders: -260 us per decode step at 2 requests (replay period at the 323K P90 request; -82 mean of draws), flat at
-# 1 / 4 / 8. Timing only: the tiles are read after the wait. Kill: 1.
-INDEX_SCORE_EARLY_MAX_REQUESTS = 2  # capacity: fixed: measured early-issue crossover
-# T2SC: up to 2 requests the sparse decode scores with this target's copy of the sm_107 TP2 / TP8 scorer
-# (ops/m3_index_score_t2sc; ops/attention/m3_index_score_t2sc), whose split is chosen per request count and which
-# TMA-loads an all-old first block before its grid wait; the scores are bit-identical
-# to the in-tree scorer. TP4 has the TP8 target's per-rank indexer geometry (1 index head over the replicated index-K
-# of its KV group), where this schedule is ~100 us per decode step faster at 1 request than split 512 without the
-# prestage (TP8 in-model, greedy early column, both orders). Wider steps keep the sm_103-derived scorer above.
-# Kill: False (the sm_103-derived scorer at every request count).
-INDEX_SCORE_T2SC = True
-# At 1 request the split is one wave of CTAs (1272 = 212 SMs x 6 resident at this CTA's shared memory): at the
-# 1-index-head geometry (57-layer chain behind the producer, scores and the selection bitwise) -0.03 / -0.27 / +0.06 us
-# per layer at 165K / 323K / 500K tokens against 1536. Kill: 1536.
-INDEX_SCORE_T2SC_SPLIT_K: Mapping[int, int] = MappingProxyType(
-    {1: 1272, 2: 768}
-)  # capacity: fixed: measured splits per request count
+# The MSA index scorer of a non-identity sparse decode step: T2SC (this target's copy of the sm_107 TP2 / TP8 scorer)
+# at INDEX_SCORE_T2SC_SPLIT_K's request counts, the sm_103-derived scorer (ops/attention/m3_index_score) beyond, early
+# issue up to INDEX_SCORE_EARLY_MAX_REQUESTS: the choice is the op's (ops/attention/m3_decode_index_score), whose
+# constants these are, with the measurements behind them.
 
-# The decode MXFP8 GEMVs, per projection (N, K): the rows each serves. On an activation its producer quantized
-# (the MoE boundary for the QKV, the attention merge for the o_proj) the GEMV serves every row up to 48 but the
-# unsplit K=768 shared down projection at 17..32 rows, where FlashInfer's GEMM is faster.
-# The QKV MXFP8 GEMVs' (split, ring) at decode rows up to GEMV_QKV_CFG_MAX_ROWS: a TP4-owned override of the shared
-# GB300-tuned table (ops/mx_gemv/op.py). SM107 TP4 sweep
-# (4 rows): sparse-layer QKV (8, 8) 2.70 us vs (4, 12) 3.01, dense-attention QKV (8, 8) 2.60 vs 2.83. Split 8
-# sums K in a different fp32 split-K order than split 4: exact-class, not bitwise to the shared config. Kill: False.
-GEMV_QKV_SPLIT8_TP4 = True
-GEMV_QKV_CFG_MAX_ROWS = 8  # capacity: fixed: the measured override's rows
-MX_GEMV_CFG: Dict[Tuple[int, int], tuple] = {
-    QKV_SPARSE: (8, 8),
-    QKV: (8, 8),
-}  # capacity: fixed: (split, ring) per projection
-# (exact-class, deterministic) The o_proj GEMV at decode rows up to GEMV_QKV_CFG_MAX_ROWS with strided k-tiles per split
-# rank (contig 0: rank r owns k-tiles r, r + split, ...) instead of contiguous ranges, the shared (2, 8): another
-# fixed fp32 order. SM107 TP4 4 rows: 2.513 / 2.533 vs 2.550 / 2.563 us; deterministic (3 runs bitwise) and
-# max error vs the fp64 product equal to the contiguous order's. Kill: False.
-GEMV_OPROJ_STRIDED_TP4 = True
-MX_GEMV_CFG_STRIDED: Dict[Tuple[int, int], tuple] = {
-    O_PROJ: (2, 8, 0)
-}  # capacity: fixed: (split, ring, contig) per projection
-
-
-def mx_gemv_cfg(n: int, k: int, rows: int) -> Optional[tuple]:
-    """The TP4 GEMV config override for an [rows, k] x [n, k]^T MXFP8 GEMV call, or None for the shared table's."""
-    if rows > GEMV_QKV_CFG_MAX_ROWS:
-        return None
-    if GEMV_QKV_SPLIT8_TP4 and (n, k) in MX_GEMV_CFG:
-        return MX_GEMV_CFG[(n, k)]
-    if GEMV_OPROJ_STRIDED_TP4:
-        return MX_GEMV_CFG_STRIDED.get((n, k))
-    return None
-
+# The decode MXFP8 GEMVs' rows per projection (MX_GEMV_ROWS on a producer's MXFP8 hand-off, MX_GEMV_BF16_MAX_TOKENS on
+# a bf16 activation), this target's (split, ring) overrides (mx_gemv_cfg) and MX-TAC's pinned tactics are the
+# projection op's (ops/gemm/m3_projection), with the measurements behind them; the prebuild compiles the GEMVs they
+# name.
 
 # Synth only (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, fractional): the fused verify's forced accepted counts are
 # drawn per request, keyed by the request's KV length at the verify (its prompt plus what it has accepted), instead of
 # from the server-wide counter, so a request's forced counts do not depend on what the server ran before (A/B draws
-# become history-independent). Production sampling never forces counts. Kill: False (the shared counter, the in-tree
-# sequence).
-FORCE_AL_PER_REQUEST = True
-
-_ALL_ROWS = frozenset(range(1, DECODE_MAX_TOKENS + 1))  # capacity: decode rows
-MX_GEMV_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = {
-    QKV_SPARSE: _ALL_ROWS,
-    QKV: _ALL_ROWS,
-    O_PROJ: _ALL_ROWS,
-    SHARED_GATE_UP: _ALL_ROWS,
-    SHARED_DOWN: _ALL_ROWS - frozenset(range(17, 33)),
-    DENSE_GATE_UP: _ALL_ROWS,
-    DENSE_DOWN: _ALL_ROWS,
-}  # capacity: decode rows per projection
-# On a bf16 activation the GEMV quantizes it in its prologue, which pays only up to 8 32-element blocks per thread:
-# the most rows each projection takes.
-MX_GEMV_BF16_MAX_TOKENS: Dict[Tuple[int, int], int] = {
-    QKV_SPARSE: 16,
-    QKV: 16,
-    O_PROJ: 32,
-    SHARED_GATE_UP: 16,
-    SHARED_DOWN: 16,
-    DENSE_GATE_UP: 8,
-    DENSE_DOWN: 16,
-}  # capacity: fixed: measured bf16-GEMV crossover per projection
-# MX-TAC (the TP2 target's, ported): the decode-graph MXFP8 projections the GEMVs do not serve (SHARED_DOWN at 17..32
-# rows, rows over DECODE_MAX_TOKENS or a bf16 activation over MX_GEMV_BF16_MAX_TOKENS, or a GEMV decline) take one fixed
-# decision instead of the AutoTuner's per-start, per-rank choice: FlashInfer's CuTe DSL quantize and CuTe DSL GEMM.
-# The quantizers match bitwise; GEMM outputs from different tactics can differ
-# (gemm/test_modeling_v2_m3_mxfp8_pinned_gemm.py). A constant is rank-agreed and start-independent by construction.
-# False returns these projections to the AutoTuner.
-MX_TAC_TP4 = True
-# The tactics below are MXFP8QuantizeRunner.CUTE_DSL / FlashInferMXFP8GemmRunner.CUTE_DSL (0).
-MXFP8_DECODE_QUANT_TACTIC = 0  # capacity: fixed: a tactic id, not a size
-MXFP8_DECODE_GEMM_TACTIC = 0  # capacity: fixed: a tactic id, not a size
+# become history-independent). Production sampling never forces counts. Without the lengths the shared counter
+# draws them (the in-tree sequence).
 
 Key = Hashable
 
@@ -845,11 +645,6 @@ INDEX_SCORE = RowRange(
 )
 
 
-def index_score_t2sc_schedule(requests: int) -> Tuple[int, bool]:
-    """T2SC's (CTAs per request, early issue) at this many requests (a request count in INDEX_SCORE_T2SC_SPLIT_K)."""
-    return INDEX_SCORE_T2SC_SPLIT_K[requests], requests <= INDEX_SCORE_EARLY_MAX_REQUESTS
-
-
 def _index_score_t2sc_requests(spec: Mapping[str, Any]) -> Iterable[Key]:
     """A cell certifies its request count when it drives this target's 1 index head with that count's schedule."""
     requests = len(spec["seq_lens"])
@@ -862,7 +657,7 @@ def _index_score_t2sc_requests(spec: Mapping[str, Any]) -> Iterable[Key]:
 
 INDEX_SCORE_T2SC_PATH = RowRange(
     "m3_index_score_t2sc",
-    frozenset(INDEX_SCORE_T2SC_SPLIT_K) if INDEX_SCORE_T2SC else frozenset(),
+    frozenset(INDEX_SCORE_T2SC_SPLIT_K),
     m3_index_score_t2sc,
     _index_score_t2sc_requests,
 )
@@ -880,13 +675,13 @@ def _long_select_dsl_widths(spec: Mapping[str, Any]) -> Iterable[Key]:
 
 LONG_SELECT_DSL = RowRange(
     "long_select_dsl",
-    frozenset(LONG_SELECT_DSL_KEY_WIDTHS) if SELECT_LONG_DSL else frozenset(),
+    frozenset(LONG_SELECT_DSL_KEY_WIDTHS),
     m3_select_long_dsl,
     _long_select_dsl_widths,
 )
 MC_ALLREDUCE = RowRange(
     "mc_allreduce_norm",
-    _rows(1, DECODE_MAX_TOKENS) if MC_AR_TP4 else frozenset(),
+    _rows(1, DECODE_MAX_TOKENS),
     m3_mc_allreduce_norm,
     _spec_rows("m", prepushed=0, drafter=None),
 )
@@ -930,12 +725,10 @@ MOE16_ENGINE = RowRange(
     m3_moe16_engine,
     _spec_rows("tokens"),
 )
-# The router of a pure generation step of 9..16 rows when the MoE runs unfused (above the MoE engine's 8; at 9..13 an
-# MoE16 engine miss, 14..16 always): the TF32 tensor-core router (minimax_m3_router_tc, 16-CTA clusters, one reduction
+# The router of a pure generation step of 9..16 rows when the MoE runs unfused (above the MoE engine's 8; at 9..13 off a
+# decode graph, 14..16 always): the TF32 tensor-core router (minimax_m3_router_tc, 16-CTA clusters, one reduction
 # order), the arithmetic the built-in gate takes on SM107 at these rows. Devices that cannot co-schedule 16-CTA
-# clusters keep the fp32 router. Context steps never take it.
-ROUTER_TC_GEN_MIN_ROWS = 9  # capacity: fixed: past the MoE engine's 8 rows
-ROUTER_TC_GEN_MAX_ROWS = 16  # capacity: fixed: the built-in gate's router_tc range
+# clusters keep the fp32 router. Context steps never take it. The choice is ops/moe/m3_router_logits'.
 ROUTER_TC_GEN = RowRange(
     "m3_router_tc",
     _rows(ROUTER_TC_GEN_MIN_ROWS, ROUTER_TC_GEN_MAX_ROWS),
@@ -975,7 +768,7 @@ DENSE_DECODE_SPLIT = RowRange(
 # (query rows per request, requests) of a decode step whose dense-layer attention runs on PrimTS split-KV decode.
 FULLCTX_DECODE = RowRange(
     "m3_fullctx_decode",
-    frozenset(FULLCTX_DECODE_RECIPES) if FULLCTX_DECODE_ENABLED else frozenset(),
+    frozenset(FULLCTX_DECODE_RECIPES),
     m3_fullctx_decode,
     lambda spec: ((spec["qlen"], len(spec["kv_lens"])),),
 )
@@ -983,17 +776,9 @@ FULLCTX_DECODE = RowRange(
 # (query rows per request, requests) of a generation-only drafter pass that runs on the full-context decode.
 DRAFTER_FULLCTX = RowRange(
     "m3_drafter_fullctx",
-    frozenset(FULLCTX_DECODE_RECIPES) if DRAFTER_FULLCTX_ENABLED else frozenset(),
+    frozenset(FULLCTX_DECODE_RECIPES),
     m3_fullctx_decode,
     lambda spec: ((spec["qlen"], len(spec["kv_lens"])),),
-)
-
-# Verify rows of a fused-verify step whose target logits come from the coded head.
-TARGET_HEAD = RowRange(
-    "m3_target_head",
-    _rows(1, TARGET_HEAD_MAX_ROWS),
-    m3_target_head,
-    _spec_rows("m"),
 )
 
 # (draft length, requests) of a fused draft loop, and the rows of its passes' draft input: the first pass's
@@ -1043,30 +828,25 @@ STEP_PACK_EPOCH = True
 # The prologue is one launch of this target's op (ops/spec/m3_step_prologue, minimaxM3Sm107/stepPrologue.cu): the
 # host copies, a CTA barrier, the device copies, the header clear and the epoch, where the default prologue runs two
 # Triton scatter launches and an ATen fill (3 graph kernels -> 1, no Triton at the head of the decode graph). Same bytes
-# written. Needs STEP_PACK_EARLY_COPY. Kill: False.
-STEP_PACK_CPP_PROLOGUE = True
+# written. Needs STEP_PACK_EARLY_COPY.
 # PRE-WAIT WRITER CONTRACT (rubin-20261015/PREWAIT_AUDIT.md item b): the kernels that read step inputs (seq_lens,
 # block tables, positions, cache slots, the sampled-accept pre-wait parameters) before their grid-dependency wait rely
 # on every writer of them being a host-to-device copy before the replay or a PLAIN launch earlier in the step:
 # msa_kv_update, the step-input prologue (Triton scatter or the C++ op), the spec fold tail (Triton or C++), the pack
-# scatter and any step-head op (the spec step correction, STEP_SPEC_OFFSETS_ONE_LAUNCH). Never give one of them a PDL
+# scatter and any step-head op (the spec step correction, ops/spec/m3_spec_offsets). Never give one of them a PDL
 # attribute with an early trigger.
 STEP_SKIP_UNCHANGED_H2D = True
 # A changed packed 2-D metadata upload stages only each row's changed column span. On a step where a request crosses
 # into a new page the MSA block table changed by one entry, but the whole padded table (32 KB a request) was staged,
 # overflowing the 16 KB in-graph window into an eager upload and scatter between the step graphs (57-69 us at the
-# ~1 in 19 block-crossing steps; TTFT inter-graph scan). Kill: False.
-STEP_H2D_CHANGED_SPAN = True
+# ~1 in 19 block-crossing steps; TTFT inter-graph scan).
 # A speculative overlap step re-derives the MSA KV-length metadata once, after the forward's KV-length correction,
 # instead of also before it (RuntimeHooks.kv_lens_update_once): the first pass (a fill, the out_cache_loc tail fill and
-# an msa_kv_update at the head of the decode graph, 2.13 us at TP4) is rewritten in full by the second. Kill: False.
-STEP_KV_LENS_UPDATE_ONCE = True
+# an msa_kv_update at the head of the decode graph, 2.13 us at TP4) is rewritten in full by the second.
 # The overlap scheduler's speculative step correction (position_ids += offsets, kv_lens += offsets) runs as this
 # target's one plain launch (RuntimeHooks.spec_offsets_op, ops/spec/m3_spec_offsets) instead of two ATen adds at the
 # head of the decode graph: the same int32 adds. TP8 graph bench (the work is per token, not per rank; 64 steps
 # per graph, a predecessor kernel each): -1.27 us/step at 4 tokens / 1 request, -0.72..-0.78 at 8-32 tokens.
-# Kill: False.
-STEP_SPEC_OFFSETS_ONE_LAUNCH = True
 STEP_LOOP_ON_EXECUTION_STREAM = True
 STEP_MERGE_TUNED_TACTICS = True
 STEP_SKIP_GREEDY_RNG_UPLOAD = True
@@ -1083,8 +863,7 @@ STEP_SPEC_FOLD = True
 STEP_SPEC_FOLD_IN_FORWARD = True
 # The forward's tail (STEP_SPEC_FOLD_IN_FORWARD) runs as this target's C++ op (ops/m3_fold_tail cpp=,
 # minimaxM3Sm107/foldTail.cu) instead of the Triton kernel: the same integer copies, one launch either way (no
-# Triton on the generation decode path). Kill: False.
-STEP_FOLD_TAIL_CPP = True
+# Triton on the generation decode path).
 # With STEP_SPEC_FOLD_IN_FORWARD the spec sampler's host copies of its store (new tokens, lengths, draft tokens) still
 # ran on the main stream between the step graphs (the forward, not the sampler, wrote the store, and it rewrites it at
 # the next replay's tail). They run on the D2H side stream instead, and the forward's tail waits on an event the
@@ -1097,10 +876,9 @@ STEP_SAMPLER_D2H_SIDE_STREAM = True
 # record sits between two step graphs on the main stream (the reported step times are the same).
 STEP_ONE_TIMING_EVENT = True
 MSA_SHORT_SEQUENCE_IDENTITY = True
-# The sparse decode (the LC, the Triton merge) also writes the MXFP8 o_proj hand-off (bit
-# for bit torch.ops.trtllm.mxfp8_quantize of its BF16 rows) and publishes it to m3_prequant.SLOT. Kill: False publishes
-# nothing, so the o_proj quantizes its BF16 input itself as the built-in path does.
-MERGE_MXFP8_HANDOFF = True
+# The sparse decode (the LC, the Triton merge) also writes the MXFP8 o_proj hand-off (bit for bit
+# torch.ops.trtllm.mxfp8_quantize of its BF16 rows) and publishes it to m3_prequant.SLOT, so the o_proj skips its own
+# quantization (ops/triton_sparse_decode.MERGE_MXFP8).
 MSA_KV_UPDATE = True
 MSA_SKIP_UNCHANGED_BLOCK_OFFSETS = True
 MSA_REUSE_POOL_VIEWS = True
@@ -1128,7 +906,6 @@ FAST_PATHS: Tuple[RowRange, ...] = (
     MX_GEMV,
     MX_GEMV_BF16,
     SHARD_ACCEPT,
-    TARGET_HEAD,
     DRAFT_STEP,
     DRAFT_LOWM,
     DRAFT_INPUT,
@@ -1139,57 +916,16 @@ FAST_PATHS: Tuple[RowRange, ...] = (
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def plan_for(num_tokens: int) -> DecodePlan:
-    for plan in DECODE_PLANS:
-        if num_tokens <= plan.max_tokens:
-            return plan
-    raise AssertionError(f"no decode plan covers {num_tokens} tokens")
-
-
 def is_decode_step(num_tokens: int) -> bool:
     """Whether a pure generation step of ``num_tokens`` rows runs the decode kernels (else generic layers)."""
     return num_tokens <= DECODE_MAX_TOKENS
 
 
-def moe_path(num_tokens: int) -> Optional[str]:
-    """The MoE kernel of a decode step: an engine, the unfinalized MoE + finalize all-reduce, or None (generic)."""
-    if MOE_ENGINE.covers(num_tokens):
-        return MOE_ENGINE.path
-    if MOE16_ENGINE.covers(num_tokens):
-        return MOE16_ENGINE.path
-    if MC_FINALIZE.covers(num_tokens):
-        return MC_FINALIZE.path
-    return None
-
-
-MX_GEMV_PATH = MX_GEMV.path
-MX_GEMV_BF16_PATH = MX_GEMV_BF16.path
-# The dense layers' swigluoai activation (where the fold above would apply) as this target's C++ op
-# (ops/gemm/m3_dense_swiglu, minimaxM3Sm107/swigluOai.cu: bit for bit the Triton silu_and_mul), PDL-launched with
-# an early release so the down GEMV stages its weights during it; the down GEMV reads the activation only after its own
-# grid wait. TP2 chain bench: -0.69 us per dense layer vs the Triton kernel. Kill constant: False
-# runs the Triton kernel.
-DENSE_SWIGLU_CPP = True
-DENSE_SWIGLU_CPP_PATH = "m3_dense_swiglu"
-# FlashInfer's CuTe DSL MXFP8 GEMM on the producer's MXFP8 activation (rows the GEMV does not serve).
-PREQUANT_GEMM_PATH = "flashinfer_mxfp8_gemm"
-# The MXFP8 quantize (tuned backend) and FlashInfer's CuTe DSL GEMM: every row the decode kernels do not serve.
-GENERIC_GEMM_PATH = "mxfp8_gemm"
-
-
-def linear_path(n: int, k: int, num_tokens: int, prequant: bool, low_m_gemm: bool) -> str:
-    """The decode-graph MXFP8 GEMM of an [N, K] projection on ``num_tokens`` rows.
-
-    ``prequant``: the producer published the activation in MXFP8. ``low_m_gemm`` is accepted for the call sites'
-    symmetry: no low-M GEMM configuration is certified at TP4, so it selects nothing.
-    """
-    if prequant:
-        if num_tokens in MX_GEMV_ROWS.get((n, k), ()):
-            return MX_GEMV_PATH
-        return PREQUANT_GEMM_PATH
-    if num_tokens <= MX_GEMV_BF16_MAX_TOKENS.get((n, k), 0):
-        return MX_GEMV_BF16_PATH
-    return GENERIC_GEMM_PATH
+# The dense layers' swigluoai activation as this target's C++ op (ops/gemm/m3_dense_swiglu, minimaxM3Sm107/swigluOai.cu:
+# bit for bit the Triton silu_and_mul), PDL-launched with an early release so the down GEMV stages its weights during
+# it; the down GEMV reads the activation only after its own grid wait. TP2 chain bench: -0.69 us per dense layer vs the
+# Triton kernel. Past its certified rows, or inside a torch.compile trace, the Triton kernel runs
+# (ops/activation/m3_dense_swiglu_oai).
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1222,12 +958,8 @@ def _log_once(level: Callable[[str], None], path: str, reason: str, message: str
 
 def long_select_dsl_keys() -> Tuple[Tuple[bool, bool, int], ...]:
     """The (PDL launch, early trigger, trigger phase) keys of the 384-thread select a decode step can launch, compiled
-    before warmup; none when ``SELECT_LONG_DSL`` is off."""
-    if not LONG_SELECT_DSL.keys:
-        return ()
-    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
-    pdl = get_env_enable_pdl()
+    before warmup."""
+    pdl = PDL
     keys = [(pdl, False, SELECT_LONG_TRIGGER_PHASE), (pdl, False, 0)]
     if SELECT_EARLY_MAX_ROWS:
         keys.append((pdl, True, 0))
@@ -1317,7 +1049,7 @@ if _VALUE_DUMP:
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Projections: the MXFP8 GEMM dispatch (``linear_path``) and its hand-offs
+# Projections: the MXFP8 projection (``m3_projection`` on decode graphs) and its hand-offs
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -1383,133 +1115,38 @@ def _precompile_cfg(
     return key
 
 
-_MX_TAC_ENGAGED: set = set()
-
-
-def _note_mx_tac(kind: str, n: int, k: int, rows: int) -> None:
-    """MX-TAC's engagement line, once per (activation kind, projection, rows)."""
-    key = (kind, n, k, rows)
-    if key not in _MX_TAC_ENGAGED:
-        _MX_TAC_ENGAGED.add(key)
-        logger.info(
-            f"[M3 sm_107 tp4] MX-TAC engaged: pinned MXFP8 decision (quantize tactic "
-            f"{MXFP8_DECODE_QUANT_TACTIC}, GEMM tactic {MXFP8_DECODE_GEMM_TACTIC}) "
-            f"for the [{n}, {k}] projection at {rows} rows, {kind} activation"
-        )
-
-
-def _uncompiled_note() -> str:
-    key = mx_gemv.last_uncompiled
-    return "" if key is None else f" (its kernel {key} was not compiled before warmup)"
-
-
-def _linear(
-    core, x: torch.Tensor, wk: str, sk: str, low_m_gemm: bool, push: Optional[tuple] = None
-) -> Tuple[torch.Tensor, bool]:
-    """One MXFP8 projection ``x @ w[wk]^T``; returns (output, whether its GEMV pushed into ``push``).
-
-    Outside decode CUDA graphs: the engine-tuned MXFP8 quantize + GEMM. Inside them the projection's (N, K) and the
-    step's rows pick one path (``linear_path``):
-
-    1. an activation its producer already quantized to MXFP8 (``m3_prequant.SLOT``, taken here): the tcgen05 decode
-       GEMV on the rows it serves, else the decode-graph MXFP8 GEMM on that activation (AutoTuner-selected backend
-       per token bucket);
-    2. a bf16 activation on the rows the GEMV serves quantizing in its prologue;
-    3. otherwise the engine-tuned MXFP8 quantize + GEMM.
-
-    A kernel declining rows its path covers is a miss; the chain then continues down the list. ``push`` (an
-    ``m3_mx_gemv`` ``ar`` tuple) is the boundary all-reduce exchange the GEMV writes its rows into. ``low_m_gemm``
-    is accepted for the call sites' symmetry (``linear_path``): no TP4 low-M GEMM configuration is built.
-    """
+def _linear(core, x: torch.Tensor, wk: str, sk: str, push: Optional[tuple] = None) -> torch.Tensor:
+    """One MXFP8 projection ``x @ w[wk]^T``: outside decode CUDA graphs the engine-tuned MXFP8 quantize + GEMM;
+    inside them ``m3_projection``, which picks the kernel from the projection's (N, K), the rows and the activation's
+    MXFP8 hand-off (``m3_prequant.SLOT``, taken here from the producer that published it: the MoE boundary for the
+    next QKV, the attention merge for the o_proj). ``push`` (an ``m3_mx_gemv`` ``ar`` tuple, armed by the decode layer
+    on a decode graph only) is the boundary all-reduce exchange the GEMV writes its rows into."""
     w, s = core.w[wk], core.w[sk]
     x = x.contiguous()
     mode = _mx_mode(core.mxfp8)
+    # MV2-EXCEPTION(target): not a choice by shape: the engine's execution mode (a decode CUDA-graph capture or not,
+    # fixed per capture) picks the engine-tuned quantize + GEMM or the decode kernels for the same product. Its place is
+    # the m3_projection op (as in sm_103 tp4); the family's CPU trace test (test_prefill_fullgraph.py, outside this
+    # ModelCore) stubs _mxfp8_linear here, so the move waits on that test.
     if not mode.decode_graph:
-        return _mxfp8_linear(core, x, w, s, mode), False
-    use_pdl = get_env_enable_pdl()
-    rows = x.shape[0]
-    n, k = w.shape
+        return _mxfp8_linear(core, x, w, s, mode)
     prequant = m3_prequant.SLOT.take(x)
-    if prequant is None and x.dtype != torch.bfloat16:
-        path = GENERIC_GEMM_PATH
-    else:
-        path = linear_path(n, k, rows, prequant is not None, low_m_gemm)
-    _record("linear", (n, k), rows, path, push is not None)
-    output = None
-    # MX-TAC: the decode-graph MXFP8 quantize and GEMM at the target's fixed tactics, no AutoTuner.
-    pinned = MX_TAC_TP4 and core.mxfp8.quant_method.tune_mxfp8_backends
-    if prequant is not None:
-        act, act_scale = prequant
-        if path == MX_GEMV_PATH:
-            cfg = mx_gemv_cfg(n, k, rows)
-            output = m3_mx_gemv(act, act_scale, w, s, True, cfg, use_pdl, push)
-            if output is not None:
-                split = f", split {cfg[0]}" if cfg is not None else ""
-                taken(path, rows, f"[{n}, {k}] mxfp8 in{split}")
-                return output, push is not None and mx_gemv.last_pushed
-            missed(
-                path,
-                rows,
-                f"the GEMV declined the [{n}, {k}] projection's MXFP8 activation"
-                + _uncompiled_note(),
-            )
-        if path == PREQUANT_GEMM_PATH:
-            uncovered(MX_GEMV_PATH, f"the [{n}, {k}] projection at rows the GEMV does not serve")
-        if pinned:
-            output = m3_mxfp8_pinned_gemm(
-                act, act_scale, w, s, torch.bfloat16, MXFP8_DECODE_GEMM_TACTIC
-            )
-            _note_mx_tac("mxfp8", n, k, rows)
-            return output, False
-        return m3_mxfp8_gemm(act, act_scale, w, s, torch.bfloat16, mode.autotune), False
-    if path == MX_GEMV_BF16_PATH:
-        output = m3_mx_gemv_bf16(x, w, s, True, None, use_pdl, push)
-        if output is not None:
-            taken(path, rows, f"[{n}, {k}] bf16 in")
-            return output, push is not None and mx_gemv.last_pushed
-        missed(
-            path, rows, f"the GEMV declined the [{n}, {k}] projection's input" + _uncompiled_note()
-        )
-    if path == GENERIC_GEMM_PATH:
-        uncovered(
-            MX_GEMV_BF16_PATH,
-            f"the [{n}, {k}] projection's bf16 input beyond the decode GEMV's rows",
-        )
-    if pinned and x.dtype == torch.bfloat16:
-        act, act_scale = m3_mxfp8_pinned_quantize(x, MXFP8_DECODE_QUANT_TACTIC)
-        output = m3_mxfp8_pinned_gemm(
-            act, act_scale, w, s, torch.bfloat16, MXFP8_DECODE_GEMM_TACTIC
-        )
-        _note_mx_tac("bf16", n, k, rows)
-        return output, False
-    # Stock's decode-graph dispatch for this shape (the tuned quantize + GEMM).
-    return _mxfp8_linear(core, x, w, s, mode), False
-
-
-def _dense_swiglu(core, gu: torch.Tensor) -> torch.Tensor:
-    """A dense MLP's SwiGLU-OAI activation: this target's C++ op (``DENSE_SWIGLU_CPP``, bit for bit the Triton kernel,
-    PDL-launched with an early release) up to its certified rows, in any graph or eager step; else the Triton
-    kernel."""
-    rows = int(gu.shape[0])
-    path = DENSE_SWIGLU_CPP_PATH
-    max_rows = max(cell.spec["rows"] for cell in m3_dense_swiglu.CELLS_BY_TP[4])
-    if DENSE_SWIGLU_CPP and not is_torch_compiling():
-        if rows > max_rows:
-            uncovered(path, f"the dense swigluoai op: {rows} rows, past its certified {max_rows}")
-        else:
-            act = m3_dense_swiglu(
-                gu,
-                core.swiglu_limit,
-                core.swiglu_alpha,
-                core.swiglu_beta,
-                get_env_enable_pdl(),
-                tp_size=4,
-            )
-            if act is not None:
-                taken(path, rows)
-                return act
-            uncovered(path, "the gate_up layout")
-    return m3_silu_and_mul(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
+    act, act_scale = (None, None) if prequant is None else prequant
+    return m3_projection(
+        x,
+        act,
+        act_scale,
+        w,
+        s,
+        core.mx_alpha,
+        mode.tuned_quantize_gemm,
+        mode.autotune,
+        mode.flashinfer,
+        mode.native_tuning,
+        PDL,
+        require_mode(),
+        push,
+    )
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1517,43 +1154,65 @@ def _dense_swiglu(core, gu: torch.Tensor) -> torch.Tensor:
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def _can_mc(x, folded: bool = False) -> bool:
-    """Whether the generic boundary takes the multicast all-reduce + residual + RMSNorm (``GENERIC_MC_AR_MAX_TOKENS``,
-    with the shared + routed add folded in ``GENERIC_MC_AR_FOLDED_MAX_TOKENS``)."""
-    return (
-        isinstance(x, torch.Tensor)
-        and x.dim() == 2
-        and x.shape[0] <= (GENERIC_MC_AR_FOLDED_MAX_TOKENS if folded else GENERIC_MC_AR_MAX_TOKENS)
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-    )
+def _prepushed(push: Optional[object]) -> int:
+    """The boundary all-reduce's ``prepushed`` mode: ``AR_PUSH_MODE`` when its producer pushed its rows into the
+    exchange (``push`` armed), else 0."""
+    return 0 if push is None else AR_PUSH_MODE
 
 
 def _mc_allreduce_norm(core, x, x2, residual, norm_w, *, quant=False, prepushed=0, capture=None):
-    """The multicast all-reduce + optional second addend + residual + RMSNorm (``m3_mc_allreduce_norm``), or None
-    without a workspace or for operands the kernel does not take (the same on every rank). With ``quant`` the normed
-    rows are also published, MXFP8-quantized, to ``m3_prequant.SLOT`` for the next MXFP8 projection; ``capture`` =
-    (out, fc_norm weight, eps): the boundary also writes the Eagle3 capture norm of the updated residual. Up to
-    ``MC_AR_CLUSTER_MAX_ROWS`` rows the one-shot 8-CTA cluster form runs; ``MC_AR_CARVEOUT`` sets its shared-memory
-    carveout."""
-    workspace = m3_mc_allreduce.get_workspace(core.mapping, x.shape[-1])
-    if workspace is None:
-        return None
-    _record("m3_mc_allreduce_norm", x.shape[0], x2 is not None, quant, prepushed)
-    return m3_mc_allreduce.m3_mc_allreduce_norm(
+    """The multicast all-reduce + optional second addend + residual + RMSNorm (``m3_mc_allreduce_norm``) on the
+    workspace built at load (``DecodeHandles.buckets``). With ``quant`` the normed rows are also published,
+    MXFP8-quantized, to ``m3_prequant.SLOT`` for the next MXFP8 projection; ``prepushed`` is the mode its producers
+    already pushed their rows in (2: set A); ``capture`` = (out, fc_norm weight, eps): the boundary also writes the
+    Eagle3 capture norm of the updated residual. Up to ``MC_AR_CLUSTER_MAX_ROWS`` rows the one-shot 8-CTA cluster
+    form runs (the adapter's launch form by rows); it launches with the max-smem carveout. Raises on operands the
+    kernel declines (the same on every rank)."""
+    workspace = core.handles.buckets
+    fused = m3_mc_allreduce.m3_mc_allreduce_norm(
         x,
         residual.contiguous(),
         norm_w,
         core.rms_eps,
         workspace,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=PDL,
         x2=x2,
         quant=quant,
         prepushed=prepushed,
         oneshot_cluster=x.shape[0] <= MC_AR_CLUSTER_MAX_ROWS,
-        carveout=MC_AR_CARVEOUT,
+        carveout=True,
         capture=capture,
     )
+    if fused is None:
+        raise FastPathUnavailable(
+            "m3_mc_allreduce_norm declined: "
+            + m3_mc_allreduce.decline_reason(x, residual, workspace, x2=x2)
+        )
+    return fused
+
+
+def _mc_finalize_allreduce_norm(core, fc2, scales, perm, shared, residual, norm_w, *, quant=False):
+    """The MoE finalize (sum_k scale * fc2[perm] + shared) + multicast all-reduce + residual + RMSNorm in one launch
+    (``m3_mc_finalize_allreduce_norm``, the shared GB300 op: no capture epilogue) on the workspace built at load;
+    ``quant`` as ``_mc_allreduce_norm``. Raises on operands the kernel declines."""
+    rows = residual.shape[0]
+    fused = m3_mc_allreduce.m3_mc_finalize_allreduce_norm(
+        fc2,
+        perm.view(rows, -1).to(torch.int32),
+        scales.reshape(rows, -1),
+        shared,
+        residual,
+        norm_w,
+        core.rms_eps,
+        core.handles.buckets,
+        use_pdl=PDL,
+        quant=quant,
+    )
+    if fused is None:
+        raise RuntimeError(
+            f"the MC finalize all-reduce rejected the unfinalized MoE outputs at {rows} rows"
+        )
+    return fused
 
 
 def _native_allreduce_norm(core, x, residual, norm_w):
@@ -1590,32 +1249,6 @@ class _MoeScalars:
     act_alpha: torch.Tensor
     act_beta: torch.Tensor
     act_clamp: torch.Tensor
-
-
-def _router_logits(core, i: int, h: torch.Tensor) -> torch.Tensor:
-    """The fp32 router logits of MoE layer ``i`` when the MoE runs unfused (the decode steps' engines route
-    in-kernel): ``F.linear(float(h), w)``, the built-in gate's arithmetic outside its tensor-core router's rows. The
-    experts quantize their bf16 input themselves."""
-    _record("m3_fp32_linear", h.shape[0] if h.dim() == 2 else 0)
-    return m3_fp32_linear(h, core.w[f"l{i}_router"])
-
-
-def _decode_router_logits(core, i: int, h: torch.Tensor) -> torch.Tensor:
-    """The router logits of a pure generation step: ``ROUTER_TC_GEN``'s rows take the TF32 tensor-core router when
-    the device co-schedules 16-CTA clusters (decided at prebuild) and the operands are the built-in gate's (2-D bf16,
-    unit column stride, 16-byte aligned rows); every other step the fp32 router (``_router_logits``)."""
-    rows = h.shape[0] if h.dim() == 2 else 0
-    if (
-        ROUTER_TC_GEN.covers(rows)
-        and core.router_tc_cluster16
-        and h.dtype == torch.bfloat16
-        and h.stride(1) == 1
-        and (h.stride(0) * 2) % 16 == 0
-    ):
-        taken(ROUTER_TC_GEN.path, rows)
-        _record("m3_router_tc", rows)
-        return m3_router_tc(h, core.w[f"l{i}_router"], None, get_env_enable_pdl())[0]
-    return _router_logits(core, i, h)
 
 
 def _routed_experts(core, i: int, x, x_sf, router_logits, do_finalize: bool):
@@ -1821,7 +1454,7 @@ def _sparse_qkv_producer(
         and (core.heads, core.kv_heads, core.index_heads) == (16, 1, 1)
         and _producer_layout(buffers, scale_buffers)
     ):
-        early_trigger = PRODUCER_EARLY_TRIGGER and rows > PRODUCER_LATE_TRIGGER_MAX_ROWS
+        early_trigger = rows > 0
         _record("m3_producer", rows, early_trigger)
         q, index_q = m3_producer(
             packed.contiguous(),
@@ -1838,17 +1471,16 @@ def _sparse_qkv_producer(
             cos_sin,
             pos,
             core.heads,
-            get_env_enable_pdl(),
+            PDL,
             early_trigger,
-            PRODUCER_PREWAIT_STEP_INPUTS,
+            True,
         )
         # Every token count takes the producer: rows past a decode step log once as one line.
         decode_rows = is_decode_step(rows)
         taken(
             PRODUCER.path,
             rows if decode_rows else None,
-            f"nvfp4_tp4, {'entry' if early_trigger else 'exit'} trigger, "
-            f"prewait_step_inputs={PRODUCER_PREWAIT_STEP_INPUTS}"
+            f"nvfp4_tp4, {'entry' if early_trigger else 'exit'} trigger, prewait_step_inputs=True"
             if decode_rows
             else "nvfp4_tp4, past the decode rows",
         )
@@ -1889,14 +1521,13 @@ def _qk_norm_rope(
 ) -> torch.Tensor:
     """The per-head Gemma RMSNorm of Q and K and the partial NeoX RoPE of a layer's packed [Q | K | V], in one kernel:
     in place, or an FP8 copy (Q / K normed and roped, V cast) when ``out_fp8``. A dense layer's FP8 copy carries the
-    BF16 output's bits cast to E4M3 (``m3_dense_qk_norm_rope_fp8``, ``DENSE_QKV_FP8_VIA_BF16``); with ``kv_dest`` =
+    BF16 output's bits cast to E4M3 (``m3_dense_qk_norm_rope_fp8``); with ``kv_dest`` =
     (the layer's HND pool, the step's cache slots, live tokens, a [tokens, q heads, 128] FP8 buffer) that kernel also
     stores the live tokens' K / V rows into the pool and every row's Q into the buffer."""
     qkv = qkv.contiguous()
     pos = position_ids.reshape(-1).contiguous().to(torch.int32)
     if (
         out_fp8
-        and DENSE_QKV_FP8_VIA_BF16
         and i not in core.sparse_layers
         and qkv.dtype == torch.bfloat16
         and core.head_dim == 128
@@ -1963,14 +1594,54 @@ def _fp8_index_qk_norm_rope(
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def _plain_capture(spec_metadata, layer_id: int, hidden_states, residual) -> None:
-    """The in-tree Eagle3 hidden-state capture."""
+def _plain_capture(
+    spec_metadata, layer_id: int, hidden_states, residual, written: bool = False
+) -> None:
+    """The in-tree Eagle3 hidden-state capture (``written`` is the decode target's: with no capture target no
+    boundary writes one, so it is always False here)."""
     spec_metadata.maybe_capture_hidden_states(layer_id, hidden_states, residual)
 
 
 def _next_norm(core, i: int) -> torch.Tensor:
     """The norm the boundary after layer ``i`` applies: the next layer's input norm, the final norm after the last."""
     return core.w[f"l{i + 1}_in_norm"] if i + 1 < core.num_layers else core.w["final_norm"]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# What the decode kernels use beyond the weights, built once at load
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Exchange:
+    """One token bucket of the boundary all-reduce's multicast workspace and the push targets into its set A: the
+    o_proj / dense down GEMVs' ``ar`` tuple (prepushed mode 2) and the MoE engine's ``arp`` descriptor."""
+
+    max_tokens: int
+    attn_push: tuple
+    moe_push: torch.Tensor
+
+
+@dataclass(frozen=True)
+class DecodeHandles:
+    """Every per-step resource of the decode kernels, built once at load on every rank in the same order
+    (``MiniMaxM3Tp4ModelingV2._build_decode_handles``, after ``prebuild_kernels``); a step only looks them up.
+
+    ``buckets``: the boundary all-reduce's multicast workspaces (``m3_mc_allreduce.McBuckets``), ``exchanges`` their
+    push targets per bucket; ``embed``: the fused embedding + first RMSNorm's owners per (rows, id dtype);
+    ``moe_engine``: the 1..8-row engines (router, routed and shared experts in one launch) per layer and row count;
+    ``moe16_engine``: the 9..13-row engines per layer and row count.
+    """
+
+    buckets: Any
+    exchanges: Tuple[Exchange, ...]
+    embed: Mapping[Tuple[int, torch.dtype], DecodeEmbedding]
+    moe_engine: Mapping[int, Mapping[int, Any]]
+    moe16_engine: Mapping[int, Mapping[int, Any]]
+
+    def exchange(self, rows: int) -> Exchange:
+        """The bucket that holds ``rows`` (the all-reduce kernel picks the same one)."""
+        return next(e for e in self.exchanges if rows <= e.max_tokens)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1987,7 +1658,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
     """The MiniMax-M3 text model of this target: its weights, its runtime resources, and the per-step dispatch."""
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        _validate_runtime(model_config)
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -2079,10 +1749,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                 ),
             )
             backend.update_quant_config(quant_config)
-            if not isinstance(backend, MiniMaxM3MsaSparseAttention):
-                raise ValueError(
-                    f"layer {i}: expected the MiniMax-M3 MSA backend, got {type(backend).__name__}"
-                )
             if i not in self.sparse_layers:
                 # The KV split trtllm-gen dense decode runs at, per request count.
                 backend.dense_decode_max_seq_len_by_batch = DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
@@ -2100,21 +1766,19 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         # Whether the 9..16-row generation router (ROUTER_TC_GEN) runs; decided at prebuild.
         self.router_tc_cluster16 = False
         # Each sparse layer's selected block ids per query row at its last long-context decode, read by the previous
-        # sparse layer's decode to prefetch this layer's KV (``SPARSE_DECODE_LC_PREFETCH_NEXT_KV``).
-        self.n1_ids: Dict[int, torch.Tensor] = (
-            {
-                i: torch.full(
-                    (N1_MAX_ROWS, 16),
-                    -1,
-                    dtype=torch.int32,
-                    device=torch.device("cuda", torch.cuda.current_device()),
-                )
-                for i in sorted(self.sparse_layers)
-            }
-            if SPARSE_DECODE_LC_PREFETCH_NEXT_KV
-            else {}
-        )
+        # sparse layer's decode to prefetch this layer's KV (the next-KV L2 prefetch).
+        self.n1_ids: Dict[int, torch.Tensor] = {
+            i: torch.full(
+                (N1_MAX_ROWS, 16),
+                -1,
+                dtype=torch.int32,
+                device=torch.device("cuda", torch.cuda.current_device()),
+            )
+            for i in sorted(self.sparse_layers)
+        }
         self._built_for: Optional[tuple] = None
+        # Built after the prebuild (``_build_decode_handles``); None until the weights are real.
+        self.handles: Optional[DecodeHandles] = None
         self._prefill: Optional[PrefillTarget] = None
         self._decode: Optional[DecodeTarget] = None
 
@@ -2173,6 +1837,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         }
         self._build_embed_owners()
         self.prebuild_kernels()
+        self.handles = self._build_decode_handles()
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
         self._built_for = identity
@@ -2192,7 +1857,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         w = self.w
         isc1, isc3, isc2 = w[f"l{i}_e_isc1"].data, w[f"l{i}_e_isc3"].data, w[f"l{i}_e_isc2"].data
         if not torch.allclose(isc1, isc3):
-            raise ValueError(f"layer {i}: the routed experts' w1 and w3 input scales differ")
+            # MV2-EXCEPTION(routing): the input scales are checkpoint tensors, known only once the weights are
+            # read; the kernels take one gate/up input scale, so a checkpoint whose two differ declines here.
+            raise NoTarget(f"layer {i}: the routed experts' w1 and w3 input scales differ")
         fc31_input_scale = isc1.max().reciprocal()
         fc2_input_scale = isc2.max().reciprocal()
         ws2_1, ws2_3, ws2_2 = (
@@ -2274,7 +1941,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self.router_tc_cluster16 = (
             self.num_experts == 128
             and self.hidden % 1024 == 0
-            and bool(torch.ops.trtllm.minimax_m3_router_tc_cluster16(self.hidden))
+            and bool(family_ops().minimax_m3_router_tc_cluster16(self.hidden))
         )
         logger.info(
             f"[M3 prebuild] rank {mpi_rank()}: TF32 tensor-core router for {ROUTER_TC_GEN_MIN_ROWS}.."
@@ -2287,17 +1954,16 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         )
         if not self.mxfp8.quant_method.use_cutlass:
             raise ValueError("the MiniMax-M3 decode dispatch needs the CUTLASS MXFP8 GEMM")
-        if PREPROCESS_TOKMAP_FIX:
-            # Every path that can run the stock generation preprocess (the drafter's full-context decode or its
-            # fallback, any trtllm-gen fallback), so it is installed whatever else is enabled.
-            _tokmap_guard.install(
-                torch.device("cuda", torch.cuda.current_device()),
-                DECODE_MAX_TOKENS,
-                lambda rows: taken(PREPROCESS_TOKMAP_PATH, rows, "one-request token map"),
-                lambda rows, reason: missed(PREPROCESS_TOKMAP_PATH, rows, reason),
-            )
+        # Every path that can run the stock generation preprocess (the drafter's full-context decode or its
+        # fallback, any trtllm-gen fallback), so it is installed whatever else is enabled.
+        _tokmap_guard.install(
+            torch.device("cuda", torch.cuda.current_device()),
+            DECODE_MAX_TOKENS,
+            lambda rows: taken(PREPROCESS_TOKMAP_PATH, rows, "one-request token map"),
+            lambda rows, reason: missed(PREPROCESS_TOKMAP_PATH, rows, reason),
+        )
         mx_gemv.freeze(False)
-        use_pdl = get_env_enable_pdl()
+        use_pdl = PDL
         world = int(self.mapping.tp_size)
         start = time.perf_counter()
         for wk, sk, push in self.projections():
@@ -2329,26 +1995,22 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         torch.cuda.synchronize()
         times["scorer_s"] = time.perf_counter() - start
         start = time.perf_counter()
-        times["select_keys"] = []
-        if long_select_dsl_keys():
-            # The 384-thread long-row select (LONG_SELECT_DSL): one kernel per launch key.
-            times["select_keys"] = _select_long_dsl_kernel.prebuild(
-                long_select_dsl_keys(), self.w["embed"].device
-            )
-            torch.cuda.synchronize()
+        # The 384-thread long-row select (LONG_SELECT_DSL): one kernel per launch key.
+        times["select_keys"] = _select_long_dsl_kernel.prebuild(
+            long_select_dsl_keys(), self.w["embed"].device
+        )
+        torch.cuda.synchronize()
         times["select_s"] = time.perf_counter() - start
         start = time.perf_counter()
-        times["fullctx_plans"] = 0
-        if FULLCTX_DECODE.keys:
-            # The dense layers' full-context decode: one compiled PrimTS plan per covered (rows, requests).
-            times["fullctx_plans"] = _fullctx_decode_kernel.prebuild(
-                self.w["embed"].device,
-                {key: FULLCTX_DECODE_RECIPES[key] for key in FULLCTX_DECODE.keys},
-                FULLCTX_DECODE_MAX_KV_LEN,
-                FULLCTX_DECODE_OWN_REDUCER and _fullctx_decode_kernel.has_own_reducer(),
-                get_env_enable_pdl(),
-            )
-            torch.cuda.synchronize()
+        # The dense layers' full-context decode: one compiled PrimTS plan per covered (rows, requests).
+        times["fullctx_plans"] = _fullctx_decode_kernel.prebuild(
+            self.w["embed"].device,
+            {key: FULLCTX_DECODE_RECIPES[key] for key in FULLCTX_DECODE.keys},
+            FULLCTX_DECODE_MAX_KV_LEN,
+            FULLCTX_DECODE_OWN_REDUCER and _fullctx_decode_kernel.has_own_reducer(),
+            PDL,
+        )
+        torch.cuda.synchronize()
         times["fullctx_s"] = time.perf_counter() - start
         mx_gemv.freeze(True)
         logger.info(
@@ -2394,32 +2056,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
             w[f"l{i}_sh_dn_w"].data.view(torch.float8_e4m3fn),
             w[f"l{i}_sh_dn_s"].data,
         )
-
-    def engine(self, i: int, num_tokens: int, shared: bool) -> Optional[object]:
-        """Layer ``i``'s prebuilt routed-expert engine for ``num_tokens`` (1..8), router folded in (and the shared
-        expert with ``shared``). None after a miss: the build failed or was never made (a forward never builds one)."""
-        return self._lookup(
-            i, self.moe_engines[i], (num_tokens, True, shared), MOE_ENGINE.path, num_tokens
-        )
-
-    def moe16_engine(self, i: int, num_tokens: int) -> Optional[object]:
-        """Layer ``i``'s prebuilt 9..13-row engine (router, routed and shared experts in one kernel), or None."""
-        if not MOE16_MIN_TOKENS <= num_tokens <= MOE16_MAX_TOKENS:
-            return None
-        return self._lookup(i, self.moe16_engines[i], num_tokens, MOE16_ENGINE.path, num_tokens)
-
-    def _lookup(self, i: int, engines: dict, key, path: str, num_tokens: int) -> Optional[object]:
-        if key not in engines:
-            what = f"layer {i}'s engine"
-            if torch.cuda.is_current_stream_capturing():
-                capture_missed(path, num_tokens, what)
-            else:
-                missed(path, num_tokens, f"{what} was not built before warmup")
-            return None
-        engine = engines[key]
-        if engine is None:
-            missed(path, num_tokens, "its build failed (logged)")
-        return engine
 
     def _prebuild_engines(self, i: int) -> None:
         """Build (compile, on first use of each shared state, and warm) every engine a decode step of layer ``i`` can
@@ -2569,6 +2205,31 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         count's schedule (``index_score_t2sc_schedule``) for every sparse layer geometry and decode query length, and
         launch each once on real-shaped dummy operands (loading its module). Returns the keys."""
         runner = _index_score_t2sc_kernel.IndexScoreRunner
+        keys = self._t2sc_variants(query_lens)
+        page = runner.SUPPORTED_PAGE_SIZE
+        for key, rows in keys:
+            dtype, heads, qlen, dim, split_k, early = key
+            runner._compile(dtype, heads, qlen, dim, split_k, early)
+            blocks = 2
+            tokens = rows * qlen
+            idx_q = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16, device=device).to(dtype)
+            idx_k = torch.zeros(
+                rows * blocks, 1, page, dim, dtype=torch.bfloat16, device=device
+            ).to(dtype)
+            block_table = torch.arange(rows * blocks, dtype=torch.int32, device=device).view(
+                rows, blocks
+            )
+            seq_lens = torch.full((rows,), blocks * page, dtype=torch.int32, device=device)
+            score = torch.empty(heads, blocks, tokens, dtype=torch.float32, device=device)
+            runner.kernel_cache[key](
+                idx_q, idx_k.squeeze(1), block_table, score.transpose(1, 2), seq_lens
+            )
+        return [key for key, _ in keys]
+
+    def _t2sc_variants(self, query_lens) -> list:
+        """T2SC's (key, requests) a decode step can take: every sparse layer geometry at each decode query length and
+        covered request count, where the kernel serves it."""
+        runner = _index_score_t2sc_kernel.IndexScoreRunner
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
@@ -2595,25 +2256,99 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                     )
                     if all(key != seen for seen, _ in keys):
                         keys.append((key, requests))
-        page = runner.SUPPORTED_PAGE_SIZE
-        for key, rows in keys:
-            dtype, heads, qlen, dim, split_k, early = key
-            runner._compile(dtype, heads, qlen, dim, split_k, early)
-            blocks = 2
-            tokens = rows * qlen
-            idx_q = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16, device=device).to(dtype)
-            idx_k = torch.zeros(
-                rows * blocks, 1, page, dim, dtype=torch.bfloat16, device=device
-            ).to(dtype)
-            block_table = torch.arange(rows * blocks, dtype=torch.int32, device=device).view(
-                rows, blocks
+        return keys
+
+    # ------------------------------------------------------------------------------------------ the decode handles
+
+    def _build_decode_handles(self) -> DecodeHandles:
+        """``DecodeHandles``: the boundary all-reduce's multicast workspace (created collectively on every TP rank) and
+        its push targets per bucket, the fused embedding's owners, and the engines ``_prebuild_engines`` built. An
+        engine a TP rank failed to build fails the load (every rank agreed on it). The kernels ``prebuild_kernels``
+        compiled for the decode steps are checked here once (``_check_prebuilt``)."""
+        buckets = m3_mc_allreduce.get_workspace(self.mapping, self.hidden)
+        if buckets is None:
+            raise RuntimeError(
+                "the decode boundary all-reduce's multicast workspace was not created"
             )
-            seq_lens = torch.full((rows,), blocks * page, dtype=torch.int32, device=device)
-            score = torch.empty(heads, blocks, tokens, dtype=torch.float32, device=device)
-            runner.kernel_cache[key](
-                idx_q, idx_k.squeeze(1), block_table, score.transpose(1, 2), seq_lens
+        exchanges = []
+        for ws in buckets.workspaces:
+            flags = ws.flags_for(8)
+            exchanges.append(
+                Exchange(
+                    max_tokens=ws.max_tokens,
+                    attn_push=(
+                        ws.mc.data_ptr(),
+                        flags.data_ptr(),
+                        ws.rank,
+                        ws.world_size,
+                        ws.max_tokens,
+                        AR_PUSH_MODE,
+                    ),
+                    moe_push=ar_push_desc(
+                        ws.mc.data_ptr(),
+                        flags.data_ptr(),
+                        ws.rank,
+                        ws.world_size,
+                        ws.max_tokens,
+                        flags.device,
+                    ),
+                )
             )
-        return [key for key, _ in keys]
+        moe_engine, moe16_engine = {}, {}
+        for i in sorted(self.moe_layers):
+            built = {rows: e for (rows, _, _), e in self.moe_engines[i].items()}
+            built16 = dict(self.moe16_engines[i])
+            failed = sorted(r for r, e in (*built.items(), *built16.items()) if e is None)
+            if failed:
+                raise RuntimeError(
+                    f"[M3 dispatch] layer {i}'s MoE engine at {failed} rows failed to build on a TP rank (logged)"
+                )
+            moe_engine[i] = MappingProxyType(built)
+            moe16_engine[i] = MappingProxyType(built16)
+        self._check_prebuilt()
+        return DecodeHandles(
+            buckets=buckets,
+            exchanges=tuple(exchanges),
+            embed=MappingProxyType(dict(self.embed_owners)),
+            moe_engine=MappingProxyType(moe_engine),
+            moe16_engine=MappingProxyType(moe16_engine),
+        )
+
+    def _check_prebuilt(self) -> None:
+        """The decode kernels ``prebuild_kernels`` compiled, each key a decode step can launch: the index scorers at
+        every sparse layer's geometry and decode query length (T2SC at its request counts, the sm_103-derived scorer
+        without the early issue beyond them), the 384-thread long-row select at each trigger phase, the full-context
+        decode plans. A missing key is a miss (raises under ``modeling_v2='require'``; otherwise its op compiles it on
+        first use). The decode selection reads one index head per KV head per rank; another split raises."""
+        for i in sorted(self.sparse_layers):
+            config = self.attn[i].m3_config
+            if config.num_index_heads != config.num_kv_heads:
+                raise ValueError(
+                    f"layer {i}: the decode selection takes one index head per KV head per rank, got "
+                    f"{config.num_index_heads} index heads over {config.num_kv_heads} KV heads"
+                )
+        query_lens = self.decode_query_lens()
+        t2sc = _index_score_t2sc_kernel.IndexScoreRunner.kernel_cache
+        for key, _ in self._t2sc_variants(query_lens):
+            if key not in t2sc:
+                missed(
+                    INDEX_SCORE_T2SC_PATH.path, None, f"the T2SC index scorer {key} is not compiled"
+                )
+        own = _index_score_kernel.IndexScoreRunner.kernel_cache
+        for key in self._scorer_variants(query_lens):
+            if not key[-1] and key not in own:
+                missed(INDEX_SCORE.path, None, f"the index scorer {key} is not compiled")
+        for pdl, early, phase in long_select_dsl_keys():
+            key = _select_long_dsl_kernel.kernel_key(pdl, early, phase)
+            if key not in _select_long_dsl_kernel.kernel_cache:
+                missed(LONG_SELECT_DSL.path, None, f"the 384-thread select {key} is not compiled")
+        device = self.w["embed"].device
+        for qlen, nreq in sorted(FULLCTX_DECODE.keys):
+            plan = _fullctx_decode_kernel.plan_for(device, qlen, nreq, FULLCTX_DECODE_OWN_REDUCER)
+            if plan is None:
+                missed(
+                    FULLCTX_DECODE.path, None, f"the decode plan ({qlen}, {nreq}) is not prebuilt"
+                )
 
     # --------------------------------------------------------------------------------------------- the dispatch
 
@@ -2630,8 +2365,8 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         has_context: Optional[bool] = None,
         **kwargs,
     ) -> torch.Tensor:
-        """``capture_target``: the worker's capture-norm target (``CAPTURE_NORM_IN_BOUNDARY``) for a capture layer
-        on the decode fast path; None: the capture runs its own norm."""
+        """``capture_target``: the worker's capture-norm target (the boundary all-reduce writes the capture norm) for a
+        capture layer on the decode fast path; None: the capture runs its own norm."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         if kwargs.get("lora_params") is not None:
@@ -2723,10 +2458,16 @@ def _run_routed_chunks(
 
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
-    layer runs in its generic form; the attention core is the MSA backend's for every row."""
+    layer runs in its generic form; the attention core is the MSA backend's for every row.
+
+    Branches: model structure (dense or sparse attention, the five-way projection, dense MLP or MoE, an Eagle3 capture
+    layer) and this step's input (its rows, and the engine's execution mode: a compiled piecewise trace, eager, the
+    warmup tuning pass). Every kernel handle was built at load (``DecodeHandles``).
+    """
 
     def __init__(self, core: MiniMaxM3Tp4ModelingV2) -> None:
         self.core = core
+        self.handles = core.handles
         self._core_key = register_prefill_core(
             core,
             _sparse_qkv_producer,
@@ -2734,6 +2475,9 @@ class PrefillTarget:
             _fp8_index_qk_norm_rope,
             _run_routed_chunks,
         )
+        if _producer_covered(core) and not core.fused_projection:
+            # Decided at load: the NVFP4 producer needs the five-way projection (raises under require).
+            missed(PRODUCER.path, None, "fuse_qkv_index_projection is disabled")
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than per forward.
         self._contract_pending = step_contract_enabled()
 
@@ -2767,149 +2511,107 @@ class PrefillTarget:
         capture,
         capture_target,
     ):
-        """``capture_target`` is unused: the generic boundary takes no multicast all-reduce at this TP
-        (``GENERIC_MC_AR_MAX_TOKENS`` 0), so a capture layer always runs its own capture norm."""
+        """``capture_target`` is unused: the generic boundary takes the built-in all-reduce at this TP, so a capture
+        layer always runs its own capture norm."""
         core = self.core
-        # Check the compilation policy before reading the breakable graph context.
-        if not is_torch_compiling() and is_in_breakable_cuda_graph():
-            raise RuntimeError(
-                "This MiniMax-M3 target does not support prefill_cuda_graph_backend='breakable'. "
-                "Use prefill_cuda_graph_backend='piecewise'."
-            )
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
-        if _VALUE_DUMP and not torch.compiler.is_compiling():
-            _record("prefill", int(attn_metadata.num_tokens), int(attn_metadata.num_contexts))
-        hidden = (
+        residual = (
             m3_embedding(input_ids, core.w["embed"]) if inputs_embeds is None else inputs_embeds
         )
-        residual = None
+        hidden = flashinfer_rmsnorm(residual, core.w["l0_in_norm"], core.rms_eps)
         for i in range(core.num_layers):
-            hidden, residual = self._layer(
-                i, position_ids, hidden, residual, step, spec_metadata, capture
-            )
+            hidden, residual = self._layer(i, position_ids, hidden, residual, step)
+            # Model structure: an Eagle3 capture layer captures the boundary's reduced residual sum.
+            if spec_metadata is not None and spec_metadata.is_layer_capture(i):
+                capture(spec_metadata, i, residual, None)
         return hidden
 
-    def _swiglu_mlp(
-        self, h: torch.Tensor, prefix: str, low_m_gemm: bool, dense: bool = False
-    ) -> torch.Tensor:
-        """A gated MXFP8 MLP (the dense MLP with ``dense``, the shared expert): gate_up, SwiGLU-OAI, down, no
-        reduction."""
+    def _layer(self, i: int, position_ids, hidden, residual, step):
+        """Layer ``i`` in its generic form: attention, the attention boundary, the MoE (or the dense MLP) and the
+        boundary into the next layer's input norm, every collective the built-in all-reduce fused with the residual
+        add and the norm."""
         core = self.core
-        gu, _ = _linear(core, h, f"{prefix}_gu_w", f"{prefix}_gu_s", low_m_gemm)
-        if dense:
-            act = _dense_swiglu(core, gu)
+        hidden, _ = self._attention(i, position_ids, hidden, step)
+        hidden, residual = _native_allreduce_norm(core, hidden, residual, core.w[f"l{i}_post_norm"])
+        if i not in core.moe_layers:  # model structure: the dense MLP
+            out = self._dense_mlp(i, hidden)
         else:
-            act = m3_silu_and_mul(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
-        out, _ = _linear(core, act, f"{prefix}_dn_w", f"{prefix}_dn_s", low_m_gemm)
-        return out
+            out = self._moe(i, hidden)
+        return _native_allreduce_norm(core, out, residual, _next_norm(core, i))
 
-    def _routed_chunks(self, i: int, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
-        """Run routed experts, keeping the chunk loop outside the compiled graph."""
+    # ------------------------------------------------------------------------------- the MLPs and the MoE
+
+    def _dense_mlp(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """The dense MLP: gate_up, SwiGLU-OAI (the C++ launch on the rows it certifies, else Triton), down."""
         core = self.core
-        if is_torch_compiling() and core.moe_max_num_tokens < core.max_num_tokens:
-            # One op for any number of chunks: the graph neither unrolls them nor guards on their count.
-            return prefill_routed_experts(x, router_logits, self._core_key, i)
-        return _run_routed_chunks(core, i, x, router_logits)
+        gu = _linear(core, h, f"l{i}_mlp_gu_w", f"l{i}_mlp_gu_s")
+        act = m3_dense_swiglu_oai(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta, PDL)
+        return _linear(core, act, f"l{i}_mlp_dn_w", f"l{i}_mlp_dn_s")
 
-    def _routed(self, i: int, h: torch.Tensor):
-        """Router + routed experts, finalized: the fp32 router logits and the experts quantizing their bf16 input
-        (chunked)."""
-        return self._routed_chunks(i, h, _router_logits(self.core, i, h))
-
-    def _moe(self, i: int, h: torch.Tensor, *, return_parts: bool):
-        """The MoE block of layer ``i`` without its reduction. Returns ``(out, routed)``: with ``return_parts`` the
-        shared and routed parts (routed None when the engine folded the shared expert in), else their sum in
-        ``out``."""
+    def _shared_expert(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """The MoE's shared expert: gate_up, SwiGLU-OAI, down."""
         core = self.core
-        rows = h.shape[0] if h.dim() == 2 else 0
-        if (
-            not is_torch_compiling()
-            and h.dim() == 2
-            and h.dtype == torch.bfloat16
-            and 1 <= rows <= MOE_ENGINE_MAX_TOKENS
-            and rows >= MOE_FOLD_MIN_TOKENS
-        ):
-            engine = core.engine(i, rows, shared=True)
-            if engine is not None:
-                _record("m3_moe_engine", rows, False)
-                folded = m3_moe_engine(h.contiguous(), engine, None, None)
-                return folded, None
+        gu = _linear(core, h, f"l{i}_sh_gu_w", f"l{i}_sh_gu_s")
+        act = m3_silu_and_mul(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
+        return _linear(core, act, f"l{i}_sh_dn_w", f"l{i}_sh_dn_s")
+
+    def _moe(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """The MoE block of layer ``i`` without its reduction: the shared and routed parts added."""
+        core = self.core
+        # Step input (rows 1..8 of an eager step): router, routed and shared experts in one engine.
+        if not is_torch_compiling() and h.shape[0] <= MOE_ENGINE_MAX_TOKENS:
+            return m3_moe_engine(h.contiguous(), self.handles.moe_engine[i][h.shape[0]], None, None)
         routed_out, shared_out = maybe_execute_in_parallel(
             lambda: self._routed(i, h),
-            lambda: self._swiglu_mlp(h, f"l{i}_sh", False),
+            lambda: self._shared_expert(i, h),
             core.moe_events[i][0],
             core.moe_events[i][1],
-            # The warmup tuning pass profiles the shared expert's GEMMs: keep it on the main stream, between the
-            # same collectives on every rank (the capture pass and serving still overlap it on the aux stream).
+            # Step input: the warmup tuning pass profiles the shared expert's GEMMs: keep it on the main stream, between
+            # the same collectives on every rank (the capture pass and serving still overlap it on the aux stream).
             None
             if is_torch_compiling() or flashinfer_mxfp8_autotune_active()
             else core.aux_stream_moe,
             disable_on_compile=True,
         )
-        if return_parts:
-            return shared_out, routed_out
         # In-place add into the shared output to avoid allocating a temporary.
-        return shared_out.add_(routed_out), None
+        return shared_out.add_(routed_out)
 
-    def _generic_boundary(self, x, x2, residual, norm_w):
-        """A generic layer boundary: the multicast all-reduce + residual + RMSNorm on the rows it takes (with the
-        shared + routed add folded in), else the built-in fused all-reduce."""
+    def _routed(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """Router + routed experts, finalized: the fp32 router logits and the experts quantizing their bf16 input
+        (chunked)."""
         core = self.core
-        if _can_mc(x, folded=x2 is not None):
-            fused = _mc_allreduce_norm(core, x, x2, residual, norm_w)
-            if fused is not None:
-                return fused
-        if x2 is not None:
-            x = x.add_(x2)
-        return _native_allreduce_norm(core, x, residual, norm_w)
+        router_logits = m3_fp32_linear(h, core.w[f"l{i}_router"])
+        # MV2-EXCEPTION(target): not a kernel choice: the same routed-expert runner calls, launched through the family's
+        # custom op (prefill_ops.prefill_routed_experts) in a compiled trace of a chunking MoE (moe_max_num_tokens below
+        # max_num_tokens, fixed at load), so the trace neither unrolls the chunks nor guards on their count, and
+        # directly otherwise. The chunk loop is several runner calls on two streams (orchestration, not an op) and the
+        # custom op is the family's.
+        if is_torch_compiling() and core.moe_max_num_tokens < core.max_num_tokens:
+            return prefill_routed_experts(h, router_logits, self._core_key, i)
+        return _run_routed_chunks(core, i, h, router_logits)
 
-    def _layer(self, i: int, position_ids, hidden, residual, step, spec_metadata, capture):
-        """Layer ``i`` in its generic form: input norm (first layer without the fused embedding), attention, the
-        attention boundary, the MoE (or the dense MLP) and the boundary into the next layer's input norm, every
-        collective fused with the residual add and the norm. An Eagle3 capture layer captures the boundary's reduced
-        residual sum."""
-        core = self.core
-        if residual is None:
-            residual = hidden
-            hidden = flashinfer_rmsnorm(hidden, core.w[f"l{i}_in_norm"], core.rms_eps)
-        hidden, _ = self._attention(i, position_ids, hidden, step)
-        if _can_mc(hidden):
-            fused = _mc_allreduce_norm(core, hidden, None, residual, core.w[f"l{i}_post_norm"])
-            hidden, residual = (
-                fused
-                if fused is not None
-                else _native_allreduce_norm(core, hidden, residual, core.w[f"l{i}_post_norm"])
-            )
-        else:
-            hidden, residual = _native_allreduce_norm(
-                core, hidden, residual, core.w[f"l{i}_post_norm"]
-            )
-        if i in core.moe_layers:
-            out, routed = self._moe(i, hidden, return_parts=_can_mc(hidden, folded=True))
-        else:
-            out = self._swiglu_mlp(hidden, f"l{i}_mlp", True, dense=True)
-            routed = None
-        normed, updated = self._generic_boundary(out, routed, residual, _next_norm(core, i))
-        if spec_metadata is not None and spec_metadata.is_layer_capture(i):
-            capture(spec_metadata, i, updated, None)
-        return normed, updated
+    # ------------------------------------------------------------------------------- attention
 
     def _attention(self, i: int, position_ids, hidden, step):
         """Attention of layer ``i`` up to its o_proj (no reduction). Returns (o_proj output, pushed): a prefill step
         arms no boundary push, so pushed is always False."""
         core = self.core
-        if i not in core.sparse_layers:
-            # Dense layers 0-2: QKV, the fused norm + RoPE (FP8 q/k/v for an FP8 cache, else in place in bf16), the
-            # MSA backend (it writes the layer's cache), o_proj.
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
+        if i not in core.sparse_layers:  # model structure: the dense layers 0-2
+            # QKV, the fused norm + RoPE (FP8 q/k/v for an FP8 cache, else in place in bf16), the MSA backend (it
+            # writes the layer's cache), o_proj.
+            qkv = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
             fused = _qk_norm_rope(core, i, qkv, position_ids, core.main_kv_is_fp8)
             q, k, v = fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
             o = self._attention_core(i, q, k, v, None, step)
-            return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True)
-        if not core.fused_projection:
-            return self._unfused_sparse_attention(i, position_ids, hidden, step)
-        packed, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
+            return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s"), False
+        if not core.fused_projection:  # model structure: separate QKV and index projections
+            return self._unfused_sparse_attention(i, position_ids, hidden, step), False
+        packed = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
+        # MV2-EXCEPTION(target): not a kernel choice: the engine's execution mode (fixed per capture) picks how the same
+        # producer + MSA backend kernels are launched: the family's piecewise-boundary custom op (prefill_ops) in a
+        # compiled trace, a direct call otherwise. The attention boundary is several kernels (orchestration, not an
+        # op).
         if is_torch_compiling():
             output = packed.new_empty(
                 (packed.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16
@@ -2925,7 +2627,7 @@ class PrefillTarget:
                 self._core_key,
                 i,
             )
-            return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s", True)
+            return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s"), False
         horizontal = _sparse_qkv_producer(
             core,
             i,
@@ -2935,26 +2637,24 @@ class PrefillTarget:
             step["msa_idx_k_cache"],
             step["msa_out_cache_loc"],
         )
-        if horizontal is None:
+        if horizontal is None:  # a guard: the deployment admits only caches a producer takes
             raise RuntimeError(
                 f"MiniMax-M3 sparse layer {i}: no horizontal producer takes this step's caches (an FP8 or NVFP4 HND "
                 "pool with an FP8 index-K cache)"
             )
         q, idx_q = horizontal
         o = self._attention_core(i, q, None, None, idx_q, step)
-        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True)
+        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s"), False
 
     def _unfused_sparse_attention(self, i: int, position_ids, hidden, step):
         """A sparse layer without the five-way projection (``fuse_qkv_index_projection=False``): the QKV projection
         and its fused norm + RoPE (FP8 q/k/v into an FP8 cache) on the current stream, the BF16 index projection and
         the FP8 indexer kernel on the attention aux stream, then the MSA backend (it writes the main KV cache) and the
-        o_proj. A layer the NVFP4 producer covers is a miss first: the producer needs the five-way projection."""
+        o_proj."""
         core = self.core
-        if _producer_covered(core):
-            missed(PRODUCER.path, None, "fuse_qkv_index_projection is disabled")
 
         def _main():
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
+            qkv = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
             fused = _qk_norm_rope(core, i, qkv, position_ids, core.main_kv_is_fp8)
             return fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
 
@@ -2964,6 +2664,10 @@ class PrefillTarget:
                 core, i, idx_qk, position_ids, step["msa_idx_k_cache"], step["msa_out_cache_loc"]
             )
 
+        # MV2-EXCEPTION(target): not a kernel choice: the execution mode changes the stream layout and the hand-off: a
+        # compiled trace runs the QKV and the index branch on one stream and hands the bf16 index projection to the
+        # attention custom op (which writes the index cache), an eager step runs them on two streams and writes the
+        # index cache before attention.
         if is_torch_compiling():
             q, k, v = _main()
             idx_qk = m3_bf16_linear(hidden, core.w[f"l{i}_idx_w"])
@@ -2980,7 +2684,7 @@ class PrefillTarget:
                 disable_on_compile=True,
             )
             o = self._attention_core(i, q, k, v, idx_q, step)
-        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True)
+        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s")
 
     def _attention_core(
         self, i: int, q, k, v, idx_q, step, *, idx_qk=None, position_ids=None
@@ -2990,6 +2694,10 @@ class PrefillTarget:
         selection, the FMHA over the context rows and any generation rows beside them)."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
+        # MV2-EXCEPTION(target): not a kernel choice: the engine's execution mode (fixed per capture) picks how the same
+        # MSA backend kernels (and, unfused, the index-K write) are launched: the family's piecewise-boundary custom op
+        # (prefill_ops) in a compiled trace, a direct call otherwise. The attention boundary is several kernels
+        # (orchestration, not an op).
         if is_torch_compiling():
             prefill_attention(None, position_ids, q, k, v, idx_qk, output, self._core_key, i)
             return output
@@ -3000,21 +2708,39 @@ class PrefillTarget:
 class DecodeTarget:
     """A pure generation step (no context rows), of any width.
 
-    Up to ``DECODE_MAX_TOKENS`` tokens with 1-D input ids, per layer: attention (o_proj all-reduce deferred, its rows
-    pushed into the boundary all-reduce up to 16 tokens) -> attention boundary (all-reduce + residual + post-attention
-    RMSNorm) -> MoE (the 1..8 / 9..13-row engines, the first pushing its sum into the boundary all-reduce; the
-    unfinalized MoE with the finalize in the all-reduce from 14 rows) or dense MLP -> MoE boundary (all-reduce +
-    shared/routed add + residual + the next layer's RMSNorm, emitting the next QKV's MXFP8 activation). A layer whose
-    output Eagle3 captures runs the generic layer, as does the first layer when the fused embedding does not take the
-    step. A wider step (or one carrying embeddings) runs every layer in its generic form, with this target's attention
-    (the decode selection and sparse decode where the producer wrote the caches).
+    Up to ``DECODE_MAX_TOKENS`` tokens with 1-D input ids (up to 8 requests verifying 1 + 3 rows), per layer
+    (``_layer``): attention (on a decode graph up to 8 rows its o_proj pushes its rows into the boundary all-reduce)
+    -> attention boundary (multicast all-reduce + residual + post-attention RMSNorm) -> MoE (the 1..8-row engine, on a
+    decode graph pushing its sum into the boundary all-reduce; at 9..13 rows the 9..13-row engine on a decode graph,
+    else the unfinalized MoE with the finalize in the boundary all-reduce; at 14..48 rows the routed and shared experts
+    side by side, their add folded into the boundary) or dense MLP (on a decode graph up to 8 rows its down projection
+    pushing into the post-MLP boundary) -> MoE / dense boundary (all-reduce + residual + the next layer's RMSNorm, the
+    MoE boundary handing the next QKV its activation in MXFP8). An Eagle3 capture layer runs the same decode layer;
+    given a target by the worker its feed-forward boundary also writes the capture norm. The first layer runs the
+    generic layer when the fused embedding does not take the step (9..48 rows). A wider step (or one carrying
+    embeddings) runs every layer in its generic form (``_wide_forward``), with this target's attention.
+
+    Branches: model structure (dense or sparse attention, the five-way projection, the KV cache format, dense MLP or
+    MoE, an Eagle3 capture layer, the last layer) and this step's input (its rows and requests, whether it is a decode
+    CUDA-graph capture, the metadata's generation span and identity selection). Every kernel handle was built at load
+    (``DecodeHandles``).
     """
 
     def __init__(self, core: MiniMaxM3Tp4ModelingV2) -> None:
         self.core = core
-        self._moe_push_descs: Dict[tuple, Any] = {}
-        # Set by a fused feed-forward boundary that wrote the layer's Eagle3 capture (see _layer's ``capture``).
-        self._capture_written = False
+        self.handles = core.handles
+        if _producer_covered(core) and not core.fused_projection:
+            # Decided at load: the NVFP4 producer needs the five-way projection (raises under require).
+            missed(PRODUCER.path, None, "fuse_qkv_index_projection is disabled")
+        # Decided at load: the dense layers' q/k/v go out in FP8 on an FP8 or NVFP4 (hybrid) KV cache, whose dense
+        # layers sit in an FP8 pool, and only there does the full-context decode take a covered step.
+        self._dense_fp8 = core.main_kv_is_fp8 or core.main_kv_is_nvfp4
+        self._fullctx_shapes = FULLCTX_DECODE.keys if self._dense_fp8 else frozenset()
+        # Decided at load: the MSA backend takes the KV (Q, K, V) scales on an NVFP4 cache only.
+        self._msa_scales = {
+            i: (core.inv_kv_scales[i], core.kv_scales[i]) if core.main_kv_is_nvfp4 else (None, None)
+            for i in range(core.num_layers)
+        }
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than per forward.
         self._contract_pending = step_contract_enabled()
 
@@ -3035,12 +2761,12 @@ class DecodeTarget:
         States the two context counts instead of reading them back: this target runs only when ``num_contexts`` is
         zero, so reading them would ask the metadata to confirm what the routing already decided.
 
-        Graph classes: counts, the generation span, the identity-selection flag and the worst-case score extent are
-        host values fixed per capture (prepare() stages them before the forward); the block table, lengths, cache
-        slots, identity table and valid-block counts are the metadata's persistent buffers, held by reference and
-        refreshed in place every step; ``msa_idx_k_cache`` / ``msa_proxy_max_score_view`` are the metadata's getters
-        of the per-layer index-K cache and of the score scratch view. ``metadata`` is the prepared object itself: the
-        MSA backend's step (``m3_msa_attention``) takes it as its argument.
+        Graph classes: counts, the generation span, the identity-selection flag, the worst-case score extent and the
+        cache length bound are host values fixed per capture (prepare() stages them before the forward); the block
+        table, lengths, cache slots, identity table and valid-block counts are the metadata's persistent buffers, held
+        by reference and refreshed in place every step; ``msa_idx_k_cache`` / ``msa_proxy_max_score_view`` are the
+        metadata's getters of the per-layer index-K cache and of the score scratch view. ``metadata`` is the prepared
+        object itself: the MSA backend's step (``m3_msa_attention``) takes it as its argument.
         """
         return dict(
             num_contexts=0,
@@ -3072,496 +2798,255 @@ class DecodeTarget:
         capture,
         capture_target,
     ):
+        """``capture``: the Eagle3 capture of a layer; ``capture_target``: where a capture layer's feed-forward
+        boundary writes the capture norm itself (the worker's, None without one)."""
         core = self.core
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
-        # The decode kernels' rows (a per-capture constant): up to DECODE_MAX_TOKENS tokens of 1-D input ids.
-        kernels = (
-            inputs_embeds is None and input_ids.ndim == 1 and is_decode_step(input_ids.numel())
-        )
-        if kernels:
-            num_tokens = int(input_ids.numel())
-            plan = plan_for(num_tokens)
-            _record("decode", num_tokens, plan.name)
-            hidden, residual = self._embed(input_ids, num_tokens)
-        else:
-            if is_in_breakable_cuda_graph():
-                raise RuntimeError(
-                    "This MiniMax-M3 target does not support prefill_cuda_graph_backend='breakable'. "
-                    "Use prefill_cuda_graph_backend='piecewise'."
-                )
-            plan = None
-            _record("decode", int(step["num_tokens"]), "generic")
-            hidden = (
-                m3_embedding(input_ids, core.w["embed"]) if inputs_embeds is None else inputs_embeds
+        # Step input: wider than the decode kernels' rows (or embeddings): every layer in its generic form.
+        if (
+            inputs_embeds is not None
+            or input_ids.ndim != 1
+            or input_ids.numel() > DECODE_MAX_TOKENS
+        ):
+            return self._wide_forward(
+                input_ids, position_ids, inputs_embeds, step, spec_metadata, capture
             )
-            residual = None
-        for i in range(core.num_layers):
-            is_capture = spec_metadata is not None and spec_metadata.is_layer_capture(i)
-            if (
-                kernels
-                and residual is not None
-                and is_capture
-                and CAPTURE_LAYERS_FAST
-                and CAPTURE_FUSED_BOUNDARY
-            ):
-                # The capture layer on the fast path (its boundary pushes); the capture reads the MoE / dense
-                # boundary's reduced residual sum. With CAPTURE_NORM_IN_BOUNDARY the boundary all-reduce writes the
-                # capture norm itself.
-                capture_out = (
+        num_tokens = int(input_ids.numel())
+        # Step input: a decode CUDA-graph capture (or its warmup) runs the decode GEMVs and the boundary pushes; an
+        # eager step neither. The engine fixes it per capture.
+        graph = flashinfer_mxfp8_decode_graph_capture_active()
+        # Step input (rows): up to 8 rows the fused embedding + first RMSNorm; wider, the first layer is generic.
+        if num_tokens <= EMBED_FIRSTNORM_MAX_TOKENS:
+            owner = self.handles.embed[(num_tokens, input_ids.dtype)]
+            hidden, residual = m3_embedding_firstnorm(
+                input_ids,
+                owner.table,
+                owner.weight,
+                owner.eps,
+                owner.raw,
+                owner.output,
+                owner.use_pdl,
+            )
+            first = 0
+        else:
+            residual = m3_embedding(input_ids, core.w["embed"])
+            hidden = flashinfer_rmsnorm(residual, core.w["l0_in_norm"], core.rms_eps)
+            hidden, residual = self._generic_layer(0, position_ids, hidden, residual, step)
+            if spec_metadata is not None and spec_metadata.is_layer_capture(0):
+                capture(spec_metadata, 0, residual, None)
+            first = 1
+        for i in range(first, core.num_layers):
+            # Model structure: an Eagle3 capture layer runs the decode layer and captures its feed-forward boundary's
+            # reduced residual sum; given a target by the worker, that boundary also writes the capture norm (all but
+            # the MoE finalize all-reduce, which has no capture epilogue: ``written`` says which ran).
+            if spec_metadata is not None and spec_metadata.is_layer_capture(i):
+                target = (
                     capture_target(spec_metadata, i, num_tokens)
-                    if capture_target is not None and CAPTURE_NORM_IN_BOUNDARY
+                    if capture_target is not None
                     else None
                 )
-                self._capture_written = False
-                hidden, residual = self._layer(
-                    i, plan, position_ids, hidden, residual, step, capture=capture_out
+                hidden, residual, written = self._layer(
+                    i, graph, position_ids, hidden, residual, step, target
                 )
-                taken("capture_layer_fast", num_tokens, f"layer {i}")
-                if capture_out is not None and self._capture_written:
-                    taken("capture_norm_in_boundary", num_tokens, f"layer {i}")
-                    capture(spec_metadata, i, residual, None, written=True)
-                else:
-                    capture(spec_metadata, i, residual, None)
-            elif not kernels or residual is None or is_capture:
-                hidden, residual = self._generic_layer(
-                    i, position_ids, hidden, residual, step, spec_metadata, capture
-                )
+                capture(spec_metadata, i, residual, None, written=written)
             else:
-                hidden, residual = self._layer(i, plan, position_ids, hidden, residual, step)
+                hidden, residual, _ = self._layer(i, graph, position_ids, hidden, residual, step)
         return hidden
 
-    def _embed(self, input_ids: torch.Tensor, num_tokens: int):
-        """(hidden, residual) of the fused embedding + first RMSNorm; (embedding, None) when it does not run, so the
-        first layer runs its own input norm."""
+    def _wide_forward(self, input_ids, position_ids, inputs_embeds, step, spec_metadata, capture):
+        """A step past the decode kernels' rows (or with embeddings): every layer generic."""
         core = self.core
-        if not EMBED_FIRSTNORM.covers(num_tokens):
-            uncovered(EMBED_FIRSTNORM.path, f"more than {EMBED_FIRSTNORM_MAX_TOKENS} tokens")
-            return m3_embedding(input_ids, core.w["embed"]), None
-        owner = core.embed_owners.get((num_tokens, input_ids.dtype))
-        if owner is None or not input_ids.is_contiguous():
-            missed(
-                EMBED_FIRSTNORM.path,
-                num_tokens,
-                f"no embedding owner for {input_ids.dtype} ids (built for int32 / int64 after the load)"
-                if owner is None
-                else "the input ids are not contiguous",
-            )
-            return m3_embedding(input_ids, core.w["embed"]), None
-        _record("m3_embedding_firstnorm", num_tokens, input_ids.dtype)
-        taken(EMBED_FIRSTNORM.path, num_tokens, str(input_ids.dtype))
-        return m3_embedding_firstnorm(
-            input_ids, owner.table, owner.weight, owner.eps, owner.raw, owner.output, owner.use_pdl
+        residual = (
+            m3_embedding(input_ids, core.w["embed"]) if inputs_embeds is None else inputs_embeds
         )
+        hidden = flashinfer_rmsnorm(residual, core.w["l0_in_norm"], core.rms_eps)
+        for i in range(core.num_layers):
+            hidden, residual = self._generic_layer(i, position_ids, hidden, residual, step)
+            # Model structure: an Eagle3 capture layer captures the boundary's reduced residual sum.
+            if spec_metadata is not None and spec_metadata.is_layer_capture(i):
+                capture(spec_metadata, i, residual, None)
+        return hidden
 
-    def _bucket_flags(self, num_tokens: int):
-        """(bucket workspace, its 8-CTA call counters) of the boundary all-reduce for ``num_tokens``, or None."""
-        workspace = m3_mc_allreduce.get_workspace(self.core.mapping, self.core.hidden)
-        workspace = None if workspace is None else m3_mc_allreduce._bucket(workspace, num_tokens)
-        flags = None if workspace is None else workspace.flags_for(8)
-        return None if flags is None else (workspace, flags)
+    # ------------------------------------------------------------------------------- the decode-kernel layer
 
-    @staticmethod
-    def _no_bucket(path: str, num_tokens: int) -> None:
-        if torch.cuda.is_current_stream_capturing():
-            capture_missed(path, num_tokens, "the multicast all-reduce workspace")
-        else:
-            missed(path, num_tokens, "no multicast all-reduce bucket holds the step")
+    def _layer(self, i: int, graph: bool, position_ids, hidden, residual, step, capture=None):
+        """Layer ``i`` on the decode kernels (1..48 rows). ``capture``: (out, fc_norm weight, eps) for the feed-forward
+        boundary to also write the layer's Eagle3 capture norm. Returns (normed, residual, whether the boundary wrote
+        the capture norm).
 
-    def _attn_push_target(self, num_tokens: int):
-        """The o_proj's push tuple into the attention boundary's all-reduce, or None (after a miss).
-
-        None comes only from the token count or from workspace state created collectively in the same eager call on
-        every rank, so all ranks agree. (A lone non-pushing rank would still be safe: its all-reduce pushes the same
-        bf16 rows into the same set A.)"""
-        found = self._bucket_flags(num_tokens)
-        if found is None:
-            self._no_bucket(ATTN_PUSH.path, num_tokens)
-            return None
-        workspace, flags = found
-        return (
-            workspace.mc.data_ptr(),
-            flags.data_ptr(),
-            workspace.rank,
-            workspace.world_size,
-            workspace.max_tokens,
-            AR_PUSH_MODE,
-        )
-
-    def _moe_push_targets(self, num_tokens: int):
-        """(engine push descriptor, shared down-projection push tuple) for the MoE boundary's exchange sets, or None
-        (after a miss).
-
-        This decision must match across ranks: prepushed 3 reads set B of every rank, which a non-pushing rank never
-        fills. None comes only from the token count or from state created in the same eager call on every rank
-        (workspace, flags, the descriptor cache), and the engine it is armed for is agreed at build time
-        (``_prebuild_engines``), so it does."""
-        hidden = self.core.hidden
-        found = self._bucket_flags(num_tokens)
-        if found is None:
-            self._no_bucket(MOE_PUSH.path, num_tokens)
-            return None
-        workspace, flags = found
-        key = (workspace.mc.data_ptr(), flags.data_ptr())
-        desc = self._moe_push_descs.get(key)
-        if desc is None:
-            if torch.cuda.is_current_stream_capturing():
-                capture_missed(MOE_PUSH.path, num_tokens, "the MoE engine's push descriptor")
-                return None
-            desc = self._moe_push_descs[key] = ar_push_desc(
-                workspace.mc.data_ptr(),
-                flags.data_ptr(),
-                workspace.rank,
-                workspace.world_size,
-                workspace.max_tokens,
-                flags.device,
-            )
-        set_b = workspace.mc.data_ptr() + 2 * 4 * workspace.max_tokens * workspace.world_size * (
-            hidden // 2
-        )
-        return desc, (
-            set_b,
-            flags.data_ptr(),
-            workspace.rank,
-            workspace.world_size,
-            workspace.max_tokens,
-            2,
-        )
-
-    def _boundary(self, use_mc: bool, x, residual, norm_w, x2=None, quant=False, capture=None):
-        """All-reduce + (second addend) + residual + RMSNorm: the multicast kernel, else the built-in all-reduce.
-        ``capture``: the Eagle3 capture the multicast kernel also writes (``_capture_written`` records it)."""
-        core = self.core
-        if use_mc:
-            fused = _mc_allreduce_norm(core, x, x2, residual, norm_w, quant=quant, capture=capture)
-            if fused is not None:
-                if capture is not None:
-                    self._capture_written = True
-                rows = x.shape[0]
-                taken(
-                    MC_ALLREDUCE.path,
-                    rows,
-                    ("x + x2" if x2 is not None else "x")
-                    + (", MXFP8 copy" if quant else "")
-                    + (", cluster" if rows <= MC_AR_CLUSTER_MAX_ROWS else ""),
-                )
-                return fused
-            workspace = m3_mc_allreduce.get_workspace(core.mapping, x.shape[-1])
-            missed(
-                MC_ALLREDUCE.path,
-                x.shape[0],
-                m3_mc_allreduce.decline_reason(x, residual, workspace, x2=x2),
-            )
-        if x2 is not None:
-            x = x.add_(x2)
-        return _native_allreduce_norm(core, x, residual, norm_w)
-
-    def _prepushed(self, i: int, x, residual, norm_w, quant, prepushed, x2=None, capture=None):
-        fused = _mc_allreduce_norm(
-            self.core, x, x2, residual, norm_w, quant=quant, prepushed=prepushed, capture=capture
-        )
-        if fused is None:
-            raise RuntimeError(f"layer {i}: rows were pushed into an all-reduce that did not run")
-        if capture is not None:
-            self._capture_written = True
-        rows = x.shape[0]
-        taken(
-            MC_ALLREDUCE.path,
-            rows,
-            f"prepushed {prepushed}" + (", cluster" if rows <= MC_AR_CLUSTER_MAX_ROWS else ""),
-        )
-        return fused
-
-    def _layer(self, i: int, plan: DecodePlan, position_ids, hidden, residual, step, capture=None):
-        """``capture``: (out, fc_norm weight, eps) for the feed-forward boundary to write the layer's Eagle3 capture
-        norm (CAPTURE_NORM_IN_BOUNDARY, for a capture layer on this path); a fused boundary that writes it sets
-        ``_capture_written``."""
-        core = self.core
-        num_tokens = hidden.shape[0]
-        # Padded rows: the boundary all-reduce polls and re-arms rows t < M = residual.shape[0], CUDA-graph padding
-        # rows included. Every producer pushes all rows of the same tensor: the o_proj / shared down GEMV t < m =
-        # x.shape[0] (its row count comes from the host shape, not a live count), the MoE engine every row of the
-        # num_tokens it was built for (= num_tokens here). The all-reduce checks x.sizes() == residual.sizes(), so
-        # no padded row is left with a stale flag.
-        # The GEMV dispatch (and with it every push into a boundary all-reduce) is a decode-graph one.
-        decode_graph = flashinfer_mxfp8_decode_graph_capture_active()
-        if not decode_graph:
-            uncovered(
-                "decode_graph",
-                "an eager decode step: the decode-graph GEMV dispatch and the boundary pushes are off",
-            )
-        push = plan.attn_mc_ar and decode_graph and ATTN_PUSH.covers(num_tokens)
-        armed = self._attn_push_target(num_tokens) if push else None
-        hidden, attn_pushed = self._attention(i, position_ids, hidden, step, armed)
-        post_norm = core.w[f"l{i}_post_norm"]
-        if armed is not None and attn_pushed:
-            taken(ATTN_PUSH.path, num_tokens)
-            hidden, residual = self._prepushed(i, hidden, residual, post_norm, False, AR_PUSH_MODE)
-        else:
-            if armed is not None:
-                missed(
-                    ATTN_PUSH.path,
-                    num_tokens,
-                    "the o_proj did not push its rows into the armed boundary all-reduce",
-                )
-            hidden, residual = self._boundary(plan.attn_mc_ar, hidden, residual, post_norm)
-
-        norm_w = _next_norm(core, i)
-        if i not in core.moe_layers:
-            # A dense layer: its MLP's down projection pushes into the post-MLP boundary's all-reduce, as the o_proj
-            # does into the attention one (the same slot; the gate_up projection never pushes).
-            dense_push = plan.attn_mc_ar and decode_graph and DENSE_PUSH.covers(num_tokens)
-            armed = self._attn_push_target(num_tokens) if dense_push else None
-            out, dense_pushed = self._swiglu_mlp(hidden, f"l{i}_mlp", True, armed, dense=True)
-            if armed is not None and dense_pushed:
-                taken(DENSE_PUSH.path, num_tokens)
-                return self._prepushed(
-                    i, out, residual, norm_w, False, AR_PUSH_MODE, capture=capture
-                )
-            if armed is not None:
-                missed(
-                    DENSE_PUSH.path,
-                    num_tokens,
-                    "the dense MLP's down projection did not push its rows into the armed boundary all-reduce",
-                )
-            return self._boundary(plan.attn_mc_ar, out, residual, norm_w, capture=capture)
-
-        quant = plan.qkv_prequant and i + 1 < core.num_layers
-        path = moe_path(num_tokens)
-        moe_push = None
-        if path == MOE_ENGINE.path:
-            # The engine runs inside the MoE; looked up (or found missing) here first so a push is armed only for an
-            # engine that will take it.
-            engine = core.engine(i, num_tokens, shared=True)
-            if (
-                engine is not None
-                and plan.moe_mc_ar
-                and decode_graph
-                and MOE_PUSH.covers(num_tokens)
-            ):
-                moe_push = self._moe_push_targets(num_tokens)
-        elif path == MOE16_ENGINE.path and decode_graph:
-            # Router, routed and shared experts in one kernel; its bf16 sum goes to the boundary all-reduce.
-            engine = core.moe16_engine(i, num_tokens)
-            if engine is not None:
-                _record("m3_moe16_engine", num_tokens)
-                out = m3_moe16_engine(hidden.contiguous(), engine)
-                taken(MOE16_ENGINE.path, num_tokens)
-                return self._boundary(
-                    plan.moe_mc_ar, out, residual, norm_w, quant=quant, capture=capture
-                )
-        if path in (MOE16_ENGINE.path, MC_FINALIZE.path) and plan.moe_mc_ar:
-            if self._bucket_flags(num_tokens) is None:
-                self._no_bucket(MC_FINALIZE.path, num_tokens)
-            else:
-                (shared, fc2, scales, perm), _, _, _ = self._moe(
-                    i, hidden, return_parts=False, do_finalize=False
-                )
-                _record("m3_mc_finalize_allreduce_norm", num_tokens, quant)
-                fused = m3_mc_allreduce.m3_mc_finalize_allreduce_norm(
-                    fc2,
-                    perm.view(num_tokens, -1).to(torch.int32),
-                    scales.reshape(num_tokens, -1),
-                    shared,
-                    residual,
-                    norm_w,
-                    core.rms_eps,
-                    m3_mc_allreduce.get_workspace(core.mapping, core.hidden),
-                    use_pdl=get_env_enable_pdl(),
-                    quant=quant,
-                )
-                if fused is None:
-                    raise RuntimeError(
-                        "the MC finalize all-reduce rejected the unfinalized MoE outputs"
-                    )
-                taken(MC_FINALIZE.path, num_tokens)
-                return fused
-        shared, routed, engine_pushed, shared_pushed = self._moe(
-            i, hidden, return_parts=True, push=moe_push
-        )
-        if moe_push is not None:
-            if routed is None:
-                # The engine folded the shared expert in and pushed routed + shared into set A.
-                if engine_pushed:
-                    taken(MOE_PUSH.path, num_tokens, "engine, routed + shared")
-                    return self._prepushed(i, shared, residual, norm_w, quant, 2, capture=capture)
-            else:
-                if engine_pushed and shared_pushed:
-                    taken(MOE_PUSH.path, num_tokens, "routed, shared")
-                    return self._prepushed(
-                        i, shared, residual, norm_w, quant, 3, x2=routed, capture=capture
-                    )
-                if engine_pushed or shared_pushed:
-                    raise RuntimeError("only one MoE part pushed into the boundary all-reduce")
-            missed(
-                MOE_PUSH.path,
-                num_tokens,
-                "the MoE did not push its output into the armed boundary all-reduce",
-            )
-        return self._boundary(
-            plan.moe_mc_ar, shared, residual, norm_w, x2=routed, quant=quant, capture=capture
-        )
-
-    def _swiglu_mlp(
-        self,
-        h: torch.Tensor,
-        prefix: str,
-        low_m_gemm: bool,
-        push: Optional[tuple] = None,
-        dense: bool = False,
-    ):
-        """A gated MXFP8 MLP (the dense MLP with ``dense``, the shared expert): gate_up, SwiGLU-OAI, down, no
-        reduction. Returns (output, whether the down projection's GEMV pushed into ``push``)."""
-        core = self.core
-        gu, _ = _linear(core, h, f"{prefix}_gu_w", f"{prefix}_gu_s", low_m_gemm)
-        if dense:
-            act = _dense_swiglu(core, gu)
-        else:
-            act = m3_silu_and_mul(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
-        return _linear(core, act, f"{prefix}_dn_w", f"{prefix}_dn_s", low_m_gemm, push)
-
-    def _routed(self, i: int, h: torch.Tensor, do_finalize: bool):
-        """Router + routed experts: the router logits of a generation step (``_decode_router_logits``) and the experts
-        quantizing their bf16 input."""
-        core = self.core
-        router_logits = _decode_router_logits(core, i, h)
-        if not do_finalize:
-            return _routed_experts(core, i, h, None, router_logits, False)
-        return _run_routed_chunks(core, i, h, router_logits)
-
-    def _moe(
-        self, i: int, h: torch.Tensor, *, return_parts: bool, do_finalize: bool = True, push=None
-    ):
-        """The MoE block of layer ``i`` without its reduction.
-
-        ``push`` = (the engine's ``arp`` descriptor, the shared down projection's ``ar`` tuple) the decode layer armed
-        for the MoE boundary's exchange sets, or None. Returns ``(out, routed, engine_pushed, shared_pushed)``: with
-        ``return_parts`` the shared and routed parts (routed None when the engine folded the shared expert in), else
-        their sum in ``out``; with ``do_finalize=False`` ``out`` is ``[shared, fc2 out, expert scales, permuted
-        index]``.
+        Padded rows: the boundary all-reduce polls and re-arms rows t < M = residual.shape[0], CUDA-graph padding rows
+        included. Every producer pushes all rows of the same tensor: the o_proj / dense down GEMV t < m = x.shape[0]
+        (its row count comes from the host shape, not a live count), the MoE engine every row of the num_tokens it was
+        built for (= num_tokens here). The all-reduce checks x.sizes() == residual.sizes(), so no padded row is left
+        with a stale flag.
         """
         core = self.core
-        engine_arp, shared_ar = push if push is not None else (None, None)
-        rows = h.shape[0] if h.dim() == 2 else 0
-        if (
-            do_finalize
-            and h.dim() == 2
-            and h.dtype == torch.bfloat16
-            and 1 <= rows <= MOE_ENGINE_MAX_TOKENS
-            and rows >= MOE_FOLD_MIN_TOKENS
-        ):
-            engine = core.engine(i, rows, shared=True)
-            if engine is not None:
-                _record("m3_moe_engine", rows, engine_arp is not None)
-                folded = m3_moe_engine(h.contiguous(), engine, None, engine_arp)
-                taken(MOE_ENGINE.path, rows)
-                return folded, None, engine_arp is not None, False
-        routed_out, (shared_out, shared_pushed) = maybe_execute_in_parallel(
-            lambda: self._routed(i, h, do_finalize),
-            lambda: self._swiglu_mlp(h, f"l{i}_sh", False, shared_ar),
+        num_tokens = hidden.shape[0]
+        exchange = self.handles.exchange(num_tokens)
+        # Step input: on a decode graph up to 8 rows the o_proj GEMV also writes its rows into the attention
+        # boundary's exchange.
+        attn_push = exchange.attn_push if graph and num_tokens <= ATTN_PUSH_MAX_TOKENS else None
+        hidden = self._attention(i, position_ids, hidden, step, attn_push)
+        hidden, residual = _mc_allreduce_norm(
+            core,
+            hidden,
+            None,
+            residual,
+            core.w[f"l{i}_post_norm"],
+            prepushed=_prepushed(attn_push),
+        )
+        norm_w = _next_norm(core, i)
+        written = capture is not None
+        if i not in core.moe_layers:  # model structure: the dense MLP
+            # Step input: on a decode graph up to 8 rows its down projection pushes into the post-MLP boundary (the
+            # same exchange, as the o_proj does into the attention one; bitwise equal to the unpushed boundary).
+            mlp_push = exchange.attn_push if graph and num_tokens <= DENSE_PUSH_MAX_TOKENS else None
+            out = self._dense_mlp(i, hidden, mlp_push)
+            normed, residual = _mc_allreduce_norm(
+                core, out, None, residual, norm_w, prepushed=_prepushed(mlp_push), capture=capture
+            )
+            return normed, residual, written
+        # Model structure: the boundary hands the next layer's QKV its input in MXFP8 too (no next layer after the
+        # last).
+        quant = i + 1 < core.num_layers
+        # Step input (rows 1..8): router, routed and shared experts in one engine; on a decode graph it also writes its
+        # sum into the MoE boundary's exchange.
+        if num_tokens <= MOE_ENGINE_MAX_TOKENS:
+            push = exchange.moe_push if graph else None
+            out = m3_moe_engine(
+                hidden.contiguous(), self.handles.moe_engine[i][num_tokens], None, push
+            )
+            normed, residual = _mc_allreduce_norm(
+                core,
+                out,
+                None,
+                residual,
+                norm_w,
+                quant=quant,
+                prepushed=_prepushed(push),
+                capture=capture,
+            )
+            return normed, residual, written
+        # Step input (rows 9..13): on a decode graph the 9..13-row engine (router, routed and shared experts in one
+        # kernel), its bf16 sum to the boundary; an eager step runs the unfinalized MoE, its finalize (top-k gather,
+        # routing weights, the shared expert's add) inside the boundary all-reduce, which writes no capture.
+        if num_tokens <= MOE16_MAX_TOKENS:
+            if graph:
+                out = m3_moe16_engine(hidden.contiguous(), self.handles.moe16_engine[i][num_tokens])
+                normed, residual = _mc_allreduce_norm(
+                    core, out, None, residual, norm_w, quant=quant, capture=capture
+                )
+                return normed, residual, written
+            shared, fc2, scales, perm = self._moe_unfinalized(i, hidden)
+            normed, residual = _mc_finalize_allreduce_norm(
+                core, fc2, scales, perm, shared, residual, norm_w, quant=quant
+            )
+            return normed, residual, False
+        # Rows 14..48: the routed and shared experts beside each other, their add folded into the boundary.
+        shared, routed = self._moe_parallel(i, hidden)
+        normed, residual = _mc_allreduce_norm(
+            core, shared, routed, residual, norm_w, quant=quant, capture=capture
+        )
+        return normed, residual, written
+
+    # ------------------------------------------------------------------------------- the generic layer
+
+    def _generic_layer(self, i: int, position_ids, hidden, residual, step):
+        """Layer ``i`` in its generic form: attention, the attention boundary, the MoE (or the dense MLP) and the
+        boundary into the next layer's input norm, every collective the built-in all-reduce fused with the residual
+        add and the norm, nothing pushed and nothing handed over in MXFP8."""
+        core = self.core
+        hidden = self._attention(i, position_ids, hidden, step, None)
+        hidden, residual = _native_allreduce_norm(core, hidden, residual, core.w[f"l{i}_post_norm"])
+        if i not in core.moe_layers:  # model structure: the dense MLP
+            out = self._dense_mlp(i, hidden, None)
+        else:
+            out = self._moe(i, hidden)
+        return _native_allreduce_norm(core, out, residual, _next_norm(core, i))
+
+    def _moe(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """The MoE of layer ``i`` on the generic layer, without its reduction: the shared and routed parts added."""
+        # Step input (rows 1..8, a step carrying embeddings): router, routed and shared experts in one engine.
+        if h.shape[0] <= MOE_ENGINE_MAX_TOKENS:
+            return m3_moe_engine(h.contiguous(), self.handles.moe_engine[i][h.shape[0]], None, None)
+        shared, routed = self._moe_parallel(i, h)
+        # In-place add into the shared output to avoid allocating a temporary.
+        return shared.add_(routed)
+
+    # ------------------------------------------------------------------------------- the MLPs and the MoE
+
+    def _dense_mlp(self, i: int, h: torch.Tensor, push: Optional[tuple]) -> torch.Tensor:
+        """The dense MLP: gate_up, SwiGLU-OAI (the C++ launch on the rows it certifies, else Triton), down; ``push``:
+        the post-MLP boundary's exchange the down GEMV writes its rows into."""
+        core = self.core
+        gu = _linear(core, h, f"l{i}_mlp_gu_w", f"l{i}_mlp_gu_s")
+        act = m3_dense_swiglu_oai(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta, PDL)
+        return _linear(core, act, f"l{i}_mlp_dn_w", f"l{i}_mlp_dn_s", push)
+
+    def _shared_expert(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """The MoE's shared expert: gate_up, SwiGLU-OAI, down."""
+        core = self.core
+        gu = _linear(core, h, f"l{i}_sh_gu_w", f"l{i}_sh_gu_s")
+        act = m3_silu_and_mul(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
+        return _linear(core, act, f"l{i}_sh_dn_w", f"l{i}_sh_dn_s")
+
+    def _moe_parallel(self, i: int, h: torch.Tensor):
+        """(shared, routed) of MoE layer ``i``: the finalized routed experts on the current stream, the shared expert on
+        the MoE aux stream."""
+        core = self.core
+        routed, shared = maybe_execute_in_parallel(
+            lambda: self._routed(i, h),
+            lambda: self._shared_expert(i, h),
             core.moe_events[i][0],
             core.moe_events[i][1],
-            # The warmup tuning pass profiles the shared expert's GEMMs: keep it on the main stream, between the same
-            # collectives on every rank (the capture pass and serving still overlap it on the aux stream).
+            # Step input: the warmup tuning pass profiles the shared expert's GEMMs: keep it on the main stream, between
+            # the same collectives on every rank (the capture pass and serving still overlap it on the aux stream).
             None if flashinfer_mxfp8_autotune_active() else core.aux_stream_moe,
             disable_on_compile=True,
         )
-        if not do_finalize:
-            return [shared_out, *routed_out], None, False, shared_pushed
-        if return_parts:
-            return shared_out, routed_out, False, shared_pushed
-        # In-place add into the shared output to avoid allocating a temporary.
-        return shared_out.add_(routed_out), None, False, shared_pushed
+        return shared, routed
 
-    def _generic_boundary(self, x, x2, residual, norm_w):
-        """A generic layer boundary: the multicast all-reduce + residual + RMSNorm on the rows it takes (with the
-        shared + routed add folded in), else the built-in fused all-reduce."""
+    def _moe_unfinalized(self, i: int, h: torch.Tensor):
+        """(shared, fc2 out, expert scales, permuted index) of MoE layer ``i``: the router + routed experts without
+        their finalize on the current stream, the shared expert on the MoE aux stream."""
         core = self.core
-        if _can_mc(x, folded=x2 is not None):
-            fused = _mc_allreduce_norm(core, x, x2, residual, norm_w)
-            if fused is not None:
-                return fused
-        if x2 is not None:
-            x = x.add_(x2)
-        return _native_allreduce_norm(core, x, residual, norm_w)
+        routed, shared = maybe_execute_in_parallel(
+            lambda: self._routed_unfinalized(i, h),
+            lambda: self._shared_expert(i, h),
+            core.moe_events[i][0],
+            core.moe_events[i][1],
+            # Step input: the warmup tuning pass keeps the shared expert on the main stream (see _moe_parallel).
+            None if flashinfer_mxfp8_autotune_active() else core.aux_stream_moe,
+            disable_on_compile=True,
+        )
+        fc2, scales, perm = routed
+        return shared, fc2, scales, perm
 
-    def _generic_layer(self, i: int, position_ids, hidden, residual, step, spec_metadata, capture):
-        """Layer ``i`` in its generic form: input norm (first layer without the fused embedding), attention, the
-        attention boundary, the MoE (or the dense MLP) and the boundary into the next layer's input norm, every
-        collective fused with the residual add and the norm. An Eagle3 capture layer captures the boundary's reduced
-        residual sum."""
+    def _routed(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        """Router + routed experts, finalized (chunked past ``moe_max_num_tokens``); the experts quantize their bf16
+        input."""
         core = self.core
-        if residual is None:
-            residual = hidden
-            hidden = flashinfer_rmsnorm(hidden, core.w[f"l{i}_in_norm"], core.rms_eps)
-        hidden, _ = self._attention(i, position_ids, hidden, step)
-        if _can_mc(hidden):
-            fused = _mc_allreduce_norm(core, hidden, None, residual, core.w[f"l{i}_post_norm"])
-            hidden, residual = (
-                fused
-                if fused is not None
-                else _native_allreduce_norm(core, hidden, residual, core.w[f"l{i}_post_norm"])
-            )
-        else:
-            hidden, residual = _native_allreduce_norm(
-                core, hidden, residual, core.w[f"l{i}_post_norm"]
-            )
-        if i in core.moe_layers:
-            out, routed, _, _ = self._moe(i, hidden, return_parts=_can_mc(hidden, folded=True))
-        else:
-            out, _ = self._swiglu_mlp(hidden, f"l{i}_mlp", True, dense=True)
-            routed = None
-        normed, updated = self._generic_boundary(out, routed, residual, _next_norm(core, i))
-        if spec_metadata is not None and spec_metadata.is_layer_capture(i):
-            capture(spec_metadata, i, updated, None)
-        return normed, updated
+        logits = m3_router_logits(h, core.w[f"l{i}_router"], PDL, core.router_tc_cluster16)
+        return _run_routed_chunks(core, i, h, logits)
 
-    def _attention(self, i: int, position_ids, hidden, step, push: Optional[tuple] = None):
+    def _routed_unfinalized(self, i: int, h: torch.Tensor):
+        """Router + routed experts without their finalize: [fc2 out, expert scales, expanded->permuted index]."""
+        core = self.core
+        logits = m3_router_logits(h, core.w[f"l{i}_router"], PDL, core.router_tc_cluster16)
+        return _routed_experts(core, i, h, None, logits, False)
+
+    # ------------------------------------------------------------------------------- attention
+
+    def _attention(self, i: int, position_ids, hidden, step, push: Optional[tuple]):
         """Attention of layer ``i`` up to its o_proj (no reduction). ``push`` is the attention boundary's exchange the
-        o_proj may write into. Returns (o_proj output, pushed)."""
+        o_proj GEMV writes its rows into (None: not pushed)."""
         core = self.core
-        if i not in core.sparse_layers:
-            # Dense layers 0-2: QKV, the fused norm + RoPE (FP8 q/k/v: an FP8 cache, or the FP8 pool the dense layers
-            # sit in within a hybrid NVFP4 cache on a decode step), the attention, o_proj. A covered (query rows,
-            # requests) shape attends on the full-context PrimTS decode (``FULLCTX_DECODE``), the norm/RoPE kernel then
-            # storing the new K / V rows itself (``DENSE_KV_INSERT_FUSED``); every other step the MSA backend.
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
-            out_fp8 = core.main_kv_is_fp8 or core.main_kv_is_nvfp4
-            plan = self._fullctx_plan(i, qkv.device, step)
-            kv_dest = None
-            if (
-                plan is not None
-                and out_fp8
-                and DENSE_KV_INSERT_FUSED
-                and DENSE_QKV_FP8_VIA_BF16
-                and qkv.dtype == torch.bfloat16
-                and core.head_dim == 128
-            ):
-                kv_dest = (
-                    step["kv_cache_manager"].get_buffers(i, kv_layout="HND"),
-                    step["msa_out_cache_loc"],
-                    plan[1],
-                    torch.empty(
-                        (qkv.shape[0], core.heads, core.head_dim),
-                        dtype=torch.float8_e4m3fn,
-                        device=qkv.device,
-                    ),
-                )
-            fused = _qk_norm_rope(core, i, qkv, position_ids, out_fp8, kv_dest)
-            if kv_dest is not None:
-                taken(DENSE_KV_INSERT_PATH, kv_dest[2])
-            q, k, v = fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
-            if kv_dest is not None:
-                q = kv_dest[3].view(q.shape[0], -1)
-            o = None
-            if plan is not None:
-                o = self._fullctx_decode(i, q, k, v, step, plan, kv_written=kv_dest is not None)
-            if o is None:
-                o = self._attention_core(i, q, k, v, None, step)
-            return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True, push)
-        if not core.fused_projection:
+        if i not in core.sparse_layers:  # model structure: the dense layers 0-2
+            return self._dense_attention(i, position_ids, hidden, step, push)
+        if not core.fused_projection:  # model structure: separate QKV and index projections
             return self._unfused_sparse_attention(i, position_ids, hidden, step, push)
-        packed, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
+        packed = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
         horizontal = _sparse_qkv_producer(
             core,
             i,
@@ -3571,110 +3056,100 @@ class DecodeTarget:
             step["msa_idx_k_cache"],
             step["msa_out_cache_loc"],
         )
-        if horizontal is None:
+        if horizontal is None:  # a guard: the deployment admits only caches a producer takes
             raise RuntimeError(
                 f"MiniMax-M3 sparse layer {i}: no horizontal producer takes this step's caches (an FP8 or NVFP4 HND "
                 "pool with an FP8 index-K cache)"
             )
         q, idx_q = horizontal
-        o = self._attention_core(i, q, None, None, idx_q, step)
-        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True, push)
-
-    def _fullctx_plan(self, i: int, device: torch.device, step):
-        """(the PrimTS split-KV decode plan, the step's query tokens) where dense layer ``i``'s decode attention runs on
-        ops/m3_fullctx_decode: a covered (query rows per request, requests) shape over the layer's FP8 pool. None
-        otherwise (the MSA backend runs)."""
-        path = FULLCTX_DECODE.path
-        if is_torch_compiling():
-            uncovered(path, "not a pure generation step on the MSA backend")
-            return None
-        span = step["msa_decode_span"]
-        if span is None or span.row_first != 0:
-            uncovered(path, "no decode span starting at row 0")
-            return None
-        nreq = int(step["num_seqs"])
-        qlen = int(span.query_len)
-        if not FULLCTX_DECODE.covers((qlen, nreq)):
-            uncovered(path, f"{qlen} query rows x {nreq} requests is not a covered shape")
-            return None
-        if int(step["max_seq_len"]) > FULLCTX_DECODE_MAX_KV_LEN:
-            uncovered(path, "the cache length bound is beyond the plans' K/V capacity")
-            return None
-        num_tokens = nreq * qlen
-        pool, _ = step["kv_cache_manager"].get_kv_subpage_pool(i, "HND")
-        if pool.dtype != torch.float8_e4m3fn:
-            missed(path, num_tokens, "the dense layer's KV pool is not FP8")
-            return None
-        own_reducer = FULLCTX_DECODE_OWN_REDUCER
-        if own_reducer and not _fullctx_decode_kernel.has_own_reducer():
-            missed(path, num_tokens, "the BF16 split-KV merge op is not built")
-            return None
-        # Compiled before warmup (``prebuild_kernels``); the forward never compiles one.
-        plan = _fullctx_decode_kernel.plan_for(device, qlen, nreq, own_reducer)
-        if plan is None:
-            missed(path, num_tokens, "the PrimTS decode plan is not prebuilt")
-            return None
-        return plan, num_tokens
-
-    def _fullctx_decode(
-        self, i: int, q, k, v, step, plan_tokens, *, kv_written: bool
-    ) -> torch.Tensor:
-        """Dense layer ``i``'s decode attention on the PrimTS plan of ``_fullctx_plan``: the step's new K / V go into
-        the paged cache as the MSA backend writes them (``write_msa_phase_kv``; already there when ``kv_written``),
-        then every query row attends its request's full causal context. The merge also emits the o_proj's MXFP8
-        input (``FULLCTX_DECODE_MXFP8``) when the plan supports it."""
-        core = self.core
-        backend = core.attn[i]
-        plan, num_tokens = plan_tokens
-        nreq = int(step["num_seqs"])
-        if not kv_written:
-            write_msa_phase_kv(
-                backend,
-                k[:num_tokens],
-                v[:num_tokens],
-                step["metadata"],
-                AttentionInputType.mixed,
-                token_offset=0,
-            )
-        pool, subpages = step["kv_cache_manager"].get_kv_subpage_pool(i, "HND")
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
-        k_pages, v_pages = _fullctx_decode_kernel.kv_page_views(pool, subpages)
-        mxfp8 = None
-        if (
-            FULLCTX_DECODE_MXFP8
-            and output.shape[0] == num_tokens
-            and _fullctx_decode_kernel.emits_mxfp8()
-            and MERGE_MXFP8_MIN_TOKENS <= num_tokens <= MERGE_MXFP8.MAX_ROWS
-        ):
-            mxfp8 = MERGE_MXFP8.buffers(output.shape[1], output.device)
-        _record("m3_fullctx_decode", num_tokens, kv_written, mxfp8 is not None)
-        emitted = plan.run(
-            fp8_e4m3_saturate(q[:num_tokens].reshape(num_tokens, core.heads, core.head_dim)),
-            k_pages,
-            v_pages,
+        live = int(step["num_tokens"])
+        span = step["msa_decode_span"]
+        # Step input: the generation rows start at row 0 (every pure generation step the metadata prepared): this
+        # target's selection and sparse decode over the caches the producer wrote; else the MSA backend.
+        if span is not None and span.row_first == 0:
+            self._sparse_decode(i, q[:live], idx_q[:live], step, output[:live])
+        else:
+            self._msa_attention(i, q, None, None, idx_q, step, output)
+        return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s", push)
+
+    def _dense_attention(self, i: int, position_ids, hidden, step, push):
+        """Dense layers 0-2: QKV, the fused norm + RoPE (FP8 q/k/v on an FP8 or hybrid NVFP4 cache), the attention core,
+        o_proj.
+
+        On a covered pure generation step (``_fullctx_shape``) the attention is this target's PrimTS split-KV decode
+        over the layer's full causal context (``m3_fullctx_decode``, whose merge also hands the o_proj its input in
+        MXFP8), and the norm/RoPE op also stores the step's new K/V rows into the layer's paged pool and the query
+        compact, as the decode reads it (the bytes ``write_msa_phase_kv`` stores). Otherwise the MSA backend.
+
+        At TP4 (16 query heads, 1 KV head per rank) the stock split is capped at 16 cluster CTAs per (request, KV
+        head); Rubin TP4, FP8 KV, 165k, chained us per call: (4, 1) 13.70 (stock 33.6), (1, 1) 11.52, (4, 2) 17.34,
+        (1, 2) 14.16 (``FULLCTX_DECODE_RECIPES``)."""
+        core = self.core
+        qkv = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
+        shape = self._fullctx_shape(step)
+        # Step input: a (query rows per request, requests) shape the full-context decode covers, its generation rows
+        # starting at row 0: the full-context decode; else the MSA backend (it writes the layer's cache).
+        if shape is None:
+            fused = _qk_norm_rope(core, i, qkv, position_ids, self._dense_fp8)
+            q, k, v = fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
+            output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
+            self._msa_attention(i, q, k, v, None, step, output)
+            return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s", push)
+        qlen, nreq = shape
+        num_tokens = qlen * nreq
+        manager = step["kv_cache_manager"]
+        q = torch.empty(
+            (qkv.shape[0], core.heads, core.head_dim), dtype=torch.float8_e4m3fn, device=qkv.device
+        )
+        kv_dest = (
+            manager.get_buffers(i, kv_layout="HND"),
+            step["msa_out_cache_loc"],
+            num_tokens,
+            q,
+        )
+        _qk_norm_rope(core, i, qkv, position_ids, True, kv_dest)
+        output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
+        m3_fullctx_decode(
+            q[:num_tokens],
+            manager,
+            i,
             step["msa_block_table"][:nreq],
             step["msa_seq_lens_cuda"][:nreq],
             core.sm_scale(i),
             output[:num_tokens],
-            mxfp8=mxfp8,
+            qlen,
+            FULLCTX_DECODE_RECIPES[shape],
+            FULLCTX_DECODE_MAX_KV_LEN,
+            FULLCTX_DECODE_OWN_REDUCER,
+            hand_off=output,
         )
-        if emitted:
-            m3_prequant.SLOT.publish(output, mxfp8[0][:num_tokens], mxfp8[1])
-            taken(FULLCTX_DECODE_MXFP8_PATH, num_tokens)
-        taken(FULLCTX_DECODE.path, num_tokens)
-        return output
+        return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s", push)
+
+    def _fullctx_shape(self, step) -> Optional[Tuple[int, int]]:
+        """(query rows per request, requests) of a pure generation step the dense layers' full-context decode takes
+        (``FULLCTX_DECODE``, on the FP8 pool the cache format gives them), or None (the MSA backend runs): its
+        generation rows start at row 0, the shape has a recipe, and the step's cache length bound is within the plans'
+        K/V capacity. Step input only."""
+        span = step["msa_decode_span"]
+        if span is None or span.row_first != 0:
+            return None
+        shape = (int(span.query_len), int(step["num_seqs"]))
+        if (
+            shape not in self._fullctx_shapes
+            or int(step["max_seq_len"]) > FULLCTX_DECODE_MAX_KV_LEN
+        ):
+            return None
+        return shape
 
     def _unfused_sparse_attention(self, i: int, position_ids, hidden, step, push):
         """A sparse layer without the five-way projection (``fuse_qkv_index_projection=False``): the QKV projection and
         its fused norm + RoPE (FP8 q/k/v into an FP8 cache) on the current stream, the BF16 index projection and the FP8
-        indexer kernel on the attention aux stream, then the MSA backend (it writes the main KV cache) and the o_proj. A
-        layer the NVFP4 producer covers is a miss first: the producer needs the five-way projection."""
+        indexer kernel on the attention aux stream, then the attention core and the o_proj."""
         core = self.core
-        if _producer_covered(core):
-            missed(PRODUCER.path, None, "fuse_qkv_index_projection is disabled")
 
         def _main():
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
+            qkv = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
             fused = _qk_norm_rope(core, i, qkv, position_ids, core.main_kv_is_fp8)
             return fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
 
@@ -3692,49 +3167,39 @@ class DecodeTarget:
             core.aux_stream_attn,
             disable_on_compile=True,
         )
-        o = self._attention_core(i, q, k, v, idx_q, step)
-        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True, push)
-
-    def _attention_core(self, i: int, q, k, v, idx_q, step) -> torch.Tensor:
-        """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): a sparse
-        layer whose caches the producer wrote runs this target's selection and sparse decode when the generation span
-        starts at row 0; everything else the MSA backend (``m3_msa_attention``: the KV write unless a producer wrote the
-        caches, the sparse layers' top-k block selection, the FMHA)."""
-        core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
+        self._msa_attention(i, q, k, v, idx_q, step, output)
+        return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s", push)
+
+    def _msa_attention(self, i: int, q, k, v, idx_q, step, output) -> None:
+        """The MSA backend over the step's live rows (``m3_msa_attention``: the KV write unless a producer wrote the
+        caches, the sparse layers' top-k block selection, the FMHA); a padded step's pad rows of ``output`` are left
+        as allocated."""
+        core = self.core
         live = int(step["num_tokens"])
-        q_live, out_live = q[:live], output[:live]
-        k_live = k[:live] if k is not None else None
-        v_live = v[:live] if v is not None else None
-        idx_q_live = idx_q[:live] if idx_q is not None else None
-        span = step["msa_decode_span"]
-        sparse = i in core.sparse_layers
-        if sparse and k_live is None and span is not None and span.row_first == 0:
-            self._decode_sparse_core(i, q_live, idx_q_live, step, out_live)
-            return output
-        nvfp4 = core.main_kv_is_nvfp4
-        _record("m3_msa_attention", sparse, k_live is not None)
+        inv_kv_scales, kv_scales = self._msa_scales[i]
         m3_msa_attention(
             core.attn[i],
-            q_live,
-            k_live,
-            v_live,
-            idx_q_live,
+            q[:live],
+            None if k is None else k[:live],
+            None if v is None else v[:live],
+            None if idx_q is None else idx_q[:live],
             step["metadata"],
-            out_live,
-            sparse,
-            core.inv_kv_scales[i] if nvfp4 else None,
-            core.kv_scales[i] if nvfp4 else None,
+            output[:live],
+            i in core.sparse_layers,
+            inv_kv_scales,
+            kv_scales,
         )
-        return output
 
-    def _decode_sparse_core(self, i: int, q, idx_q, step, output) -> None:
+    def _sparse_decode(self, i: int, q, idx_q, step, output) -> None:
         """Top-16 block selection and the block-sparse decode of one pure generation step of a sparse layer whose caches
         the producer already wrote.
 
-        The selection is the identity when the metadata staged it (every request within 16 blocks). Otherwise the CuTe
-        DSL scorer writes the per-index-head block maxima, reduced to the KV head, and the long-row selector takes the
-        top 16 (the built-in selector beyond its shapes).
+        The selection is the identity when the metadata staged it (every request within 16 blocks). Otherwise the
+        index scorer writes the per-index-head block maxima (one index head per KV head at TP4, checked at load) and
+        the top-16 selection reads them. The long-context decode (if it runs) prefetches this layer's o_proj weights
+        into L2 and the blocks the next sparse layer selected at the previous step (hints only); any other route leaves
+        the slots unused, and they are cleared after the call either way.
         """
         core = self.core
         backend = core.attn[i]
@@ -3745,134 +3210,36 @@ class DecodeTarget:
         block_table = step["msa_block_table"][:rows]
         seq_lens = step["msa_seq_lens_cuda"][:rows]
         num_kv_heads = int(backend.indexer.config.num_kv_heads)
+        # Step input: the metadata staged the identity selection (every request within 16 blocks).
         identity = step["msa_short_ok"] and step["msa_short_table"] is not None
         if identity:
             topk = step["msa_short_table"][: num_kv_heads * num_tokens * MSA_REQUIRED_TOPK].view(
                 num_kv_heads, num_tokens, MSA_REQUIRED_TOPK
             )
         else:
-            idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
             idx_k_cache = step["msa_idx_k_cache"](i)
             max_score = step["msa_proxy_max_score_view"](
                 config.num_index_heads, step["msa_worst_case_max_k_tiles"], num_tokens
             )
-            if INDEX_SCORE_T2SC_PATH.covers(rows):
-                # T2SC: this target's copy of the TP2 / TP8 scorer at the request count's split and prestage.
-                split_k, early = index_score_t2sc_schedule(rows)
-                key = (
-                    idx_q_view.dtype,
-                    int(config.num_index_heads),
-                    int(qlen),
-                    int(idx_q_view.shape[-1]),
-                    int(split_k),
-                    bool(early),
-                )
-                if key not in _index_score_t2sc_kernel.IndexScoreRunner.kernel_cache:
-                    missed(
-                        INDEX_SCORE_T2SC_PATH.path,
-                        num_tokens,
-                        f"the T2SC index scorer {key} was not compiled before warmup",
-                    )
-                _record("m3_index_score_t2sc", key)
-                m3_index_score_t2sc(
-                    idx_q_view,
-                    idx_k_cache.squeeze(1),
-                    block_table,
-                    seq_lens,
-                    max_score.transpose(1, 2),
-                    qlen,
-                    split_k,
-                    early,
-                )
-                taken(INDEX_SCORE_T2SC_PATH.path, rows)
-            else:
-                early = rows <= INDEX_SCORE_EARLY_MAX_REQUESTS
-                key = (
-                    idx_q_view.dtype,
-                    int(config.num_index_heads),
-                    int(qlen),
-                    int(idx_q_view.shape[-1]),
-                    int(INDEX_SCORE_SPLIT_K),
-                    bool(early),
-                )
-                if key not in _index_score_kernel.IndexScoreRunner.kernel_cache:
-                    # Outside require mode the op below compiles it (the only scorer this step has).
-                    missed(
-                        INDEX_SCORE.path,
-                        num_tokens,
-                        f"the index scorer {key} was not compiled before warmup",
-                    )
-                _record("m3_index_score", key)
-                m3_index_score(
-                    idx_q_view,
-                    idx_k_cache.squeeze(1),
-                    block_table,
-                    seq_lens,
-                    max_score.transpose(1, 2),
-                    qlen,
-                    INDEX_SCORE_SPLIT_K,
-                    early,
-                    runner=_index_score_kernel.IndexScoreRunner,
-                )
-                taken(INDEX_SCORE.path, rows)
-            n_valid_blocks = step["msa_n_valid_blocks"][:num_tokens]
-            group = config.num_index_heads // config.num_kv_heads
-            max_score_kv = (
-                max_score.view(
-                    config.num_kv_heads, group, max_score.shape[1], max_score.shape[2]
-                ).amax(dim=1)
-                if group > 1
-                else max_score
+            m3_decode_index_score(
+                idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim),
+                idx_k_cache.squeeze(1),
+                block_table,
+                seq_lens,
+                max_score.transpose(1, 2),
+                qlen,
             )
-            early_trigger = num_tokens <= SELECT_EARLY_MAX_ROWS
-            trigger_phase = (
-                SELECT_LONG_TRIGGER_PHASE if num_tokens <= SELECT_LONG_TRIGGER_MAX_ROWS else 0
-            )
-            dsl = False
-            if LONG_SELECT_DSL.keys and 128 < max_score_kv.shape[1]:
-                # Compiled before warmup (prebuild_kernels); a missing kernel falls back to the 1024-thread one.
-                key = _select_long_dsl_kernel.kernel_key(
-                    get_env_enable_pdl(), early_trigger, trigger_phase
-                )
-                dsl = key in _select_long_dsl_kernel.kernel_cache
-                if not dsl:
-                    missed(
-                        LONG_SELECT_DSL.path,
-                        num_tokens,
-                        f"the 384-thread select {key} was not compiled before warmup",
-                    )
-            table = long_select_blocks(
-                max_score_kv,
-                n_valid_blocks=n_valid_blocks,
-                init_blocks=config.init_blocks,
-                local_blocks=config.local_blocks,
-                use_pdl=get_env_enable_pdl(),
-                early_trigger=early_trigger,
-                trigger_phase=trigger_phase,
-                fast_tail=SELECT_LONG_SL3,
-                dsl=dsl,
-            )
-            if table is not None:
-                taken((LONG_SELECT_DSL if dsl else LONG_SELECT).path, num_tokens)
-            else:
-                uncovered(
-                    LONG_SELECT.path,
-                    f"{max_score_kv.shape[1]} KV blocks, outside {LONG_SELECT_MIN_BLOCKS}..{LONG_SELECT_MAX_BLOCKS}: "
-                    "the built-in selector",
-                )
-                table = m3_select_blocks(
-                    max_score_kv,
-                    MSA_REQUIRED_TOPK,
-                    n_valid_blocks,
-                    config.init_blocks,
-                    config.local_blocks,
-                    True,
-                )
-            topk = table.permute(1, 0, 2)
+            topk = m3_select_top16(
+                max_score,
+                step["msa_n_valid_blocks"][:num_tokens],
+                config.init_blocks,
+                config.local_blocks,
+                PDL,
+            ).permute(1, 0, 2)
         manager = step["kv_cache_manager"]
         k_paged, v_paged = msa_paged_kv(manager, i)
         nvfp4 = {}
-        if manager.is_nvfp4_layer(i):
+        if manager.is_nvfp4_layer(i):  # model structure: the layer's cache format
             k_scale, v_scale = _aligned_nvfp4_dequant_scales(backend, core.kv_scales[i])
             scales = manager.get_block_scale_buffers(i, "HND")
             nvfp4 = dict(
@@ -3881,13 +3248,9 @@ class DecodeTarget:
                 k_global_scale=k_scale,
                 v_global_scale=v_scale,
             )
-        _record("m3_sparse_decode", num_tokens, qlen, identity)
-        # The long-context decode (if it runs) prefetches this layer's o_proj weights into L2 and the blocks the next
-        # sparse layer selected at the previous step; any other route leaves the slots unused, and they are cleared
-        # after the call either way.
-        if SPARSE_DECODE_LC_MERGE_ONCE and SPARSE_DECODE_LC_PREFETCH_OPROJ:
-            m3_attn_lc.PREFETCH.tensors = (core.w[f"l{i}_o_w"], core.w[f"l{i}_o_s"])
-        if SPARSE_DECODE_LC_MERGE_ONCE and i in core.n1_ids and num_tokens <= N1_MAX_ROWS:
+        m3_attn_lc.PREFETCH.tensors = (core.w[f"l{i}_o_w"], core.w[f"l{i}_o_s"])
+        # Step input: the next-layer KV prefetch's id buffers hold up to N1_MAX_ROWS query rows.
+        if num_tokens <= N1_MAX_ROWS:
             m3_attn_lc.NEXT_KV.tensors = self._next_kv_prefetch(i, manager)
         try:
             m3_sparse_decode(
@@ -3910,7 +3273,7 @@ class DecodeTarget:
     def _next_kv_prefetch(self, i: int, manager):
         """(layer ``i``'s selected-block id buffer, the next sparse layer's, that layer's K / V pools and block scales)
         for the long-context decode's next-layer prefetch; the last sparse layer's next is the first one (next step).
-        None when the next layer's cache is not NVFP4."""
+        None when the next layer's cache is not NVFP4 (model structure)."""
         ids = self.core.n1_ids
         order = sorted(ids)
         nxt = next((j for j in order if j > i), order[0])
@@ -4177,9 +3540,16 @@ class M3Eagle3Draft(nn.Module):
     vocab-parallel BF16 head and logits processor, the drafter layer's TRTLLM attention backend (layer index = the
     target's layer count, FP8 KV) and its TP all-reduce.
 
-    What the worker reads: ``model`` (the layer forward), ``apply_eagle3_fc`` (the per-layer fc_norms + fc over the
-    captured target hidden states), ``lm_head`` and ``logits_processor``; the fused draft loop reads the layer's parts
-    (``draft_input_weights``, ``attention``, ``mlp``, ``ar_norm``). The drafter embeds with the target's table.
+    Two forms of the layer, one per kind of draft step, each a straight sequence of ops:
+
+    * the in-tree loop's (``model`` -> ``forward_layer``, with ``attention`` / ``mlp``): every projection all-reduced
+      by the built-in all-reduce and normed by FlashInfer's fused add + RMSNorm, the plain SwiGLU on the Triton op;
+    * the fused draft loop's (``fused_attention`` / ``fused_mlp``, the worker's ``_fused_draft_loop``): the o_proj and
+      down projection hand their rows to the drafter boundary op (``m3_draft_boundary_allreduce_norm``, which may take
+      them pushed), the SwiGLU on this target's C++ op (bit for bit the Triton op, one launch).
+
+    Every projection (fc, qkv, o_proj, gate_up, down) is ``m3_draft_linear`` over ``linears``, the low-M table
+    ``prebuild_linears`` builds at load. The drafter embeds with the target's table.
     """
 
     def __init__(
@@ -4207,25 +3577,6 @@ class M3Eagle3Draft(nn.Module):
         self.return_hidden_post_norm = bool(
             eagle.get("return_hidden_post_norm", False) or getattr(cfg, "norm_output", False)
         )
-        if (
-            int(cfg.num_hidden_layers) != 1
-            or eagle.get("eh_proj_before_attn", False)
-            or eagle.get("norm_before_fc", False)
-            or not getattr(cfg, "fc_norm", False)
-            or getattr(cfg, "kv_lora_rank", None)
-            or self.capture_layers <= 1
-            or self.hidden_size_in != self.hidden
-            or cfg.draft_vocab_size != cfg.vocab_size
-            or getattr(cfg, "attention_bias", False)
-            or getattr(cfg, "mlp_bias", False)
-            or getattr(cfg, "bias", False)
-            or getattr(cfg, "tie_word_embeddings", False)
-        ):
-            raise ValueError(
-                "this MiniMax-M3 target drafts with a one-layer Llama-style Eagle3 drafter with per-layer "
-                "fc_norms over "
-                "several captured layers, the target's hidden size and vocabulary and no biases"
-            )
         tp = mapping.tp_size
         self.heads = cfg.num_attention_heads // tp
         self.kv_heads = (cfg.num_key_value_heads + tp - 1) // tp
@@ -4266,37 +3617,30 @@ class M3Eagle3Draft(nn.Module):
             attention_chunk_size=None,
             sparse_params=None,
         )
-        if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
-            raise ValueError(
-                f"the drafter's attention backend {type(self.attn).__name__} must fuse RoPE and QKV"
-            )
         self.attn.update_quant_config(quant_config)
         # The drafter embeds with the target's table, read off the core on every call (the engine materializes the
         # core's weights after construction).
         self._core = [core]
         self.model = _DraftForward(self)
-        # The projections (weight keys) on the fixed-tactic low-M kernels (``DRAFT_LOWM``), set by
-        # ``prebuild_linears``.
-        self._lowm_keys: frozenset = frozenset()
+        # The projections' low-M table (``m3_draft_linear``), built by ``prebuild_linears`` once the weights are real.
+        self.linears: Optional[DraftLinearTable] = None
 
     def prebuild_linears(self) -> int:
-        """Put the drafter's BF16 projections ``DRAFT_LOWM`` covers on the fixed-tactic low-M kernels and compile
-        every covered call. Once the weights are real, before the executor's warmup, on every rank. Returns the
-        number of low-M calls compiled."""
+        """Compile every low-M call ``DRAFT_LOWM`` covers of the drafter's BF16 projections (fc, qkv, o_proj, gate_up,
+        down), and fix the table ``m3_draft_linear`` takes them by. Once the weights are real, before the executor's
+        warmup, on every rank. Returns the number of low-M calls compiled."""
         keys = ("fc", "qkv", "o", "gu", "dn")
         built = _draft_lowm_kernel.prebuild([self.w[k] for k in keys], DRAFT_LOWM.keys)
-        self._lowm_keys = frozenset(k for k in keys if _draft_lowm_kernel.installed(self.w[k]))
+        shapes = {tuple(self.w[k].shape) for k in keys if _draft_lowm_kernel.installed(self.w[k])}
+        self.linears = DraftLinearTable(
+            lowm=m3_draft_lowm,
+            tactic_for=draft_lowm_tactic_for,
+            keys=frozenset(key for key in DRAFT_LOWM.keys if key[0] in shapes),
+            # This target's push epilogue is the split-K kernel's (kernels/gemm/m3_lowm_splitk).
+            pushes=lambda kind, tactic: kind == "s",
+            pdl=PDL,
+        )
         return built
-
-    def _linear(self, x: torch.Tensor, key: str) -> torch.Tensor:
-        """``x @ w[key]^T``: the low-M kernel at the rows ``DRAFT_LOWM`` covers (``prebuild_linears``), else the plain
-        GEMM."""
-        w = self.w[key]
-        if key in self._lowm_keys:
-            out = _draft_lowm_kernel.draft_linear(w, x, None)
-            if out is not None:
-                return out
-        return m3_bf16_linear(x, w)
 
     @property
     def embed_table(self) -> torch.Tensor:
@@ -4308,7 +3652,7 @@ class M3Eagle3Draft(nn.Module):
     # ------------------------------------------------------------------------------------------------- the layer
 
     def fc(self, hs: torch.Tensor) -> torch.Tensor:
-        return self._linear(hs, "fc")
+        return m3_draft_linear(hs, self.w["fc"], self.linears)[0]
 
     def apply_eagle3_fc(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The captured target hidden states [T, layers x H] to the drafter's input width: each layer's fc_norm,
@@ -4326,39 +3670,37 @@ class M3Eagle3Draft(nn.Module):
             hidden_states = self.fc(hidden_states)
         return hidden_states
 
-    def attention(self, x: torch.Tensor, md, reduce: bool) -> torch.Tensor:
-        """QKV, the backend's fused RoPE + KV append + causal attention, o_proj (all-reduced unless ``reduce`` is
-        False, where the caller fuses the reduction)."""
-        qkv = self._linear(x, "qkv")
+    def attention(self, x: torch.Tensor, md) -> torch.Tensor:
+        """The in-tree loop's attention: QKV, the backend's fused RoPE + KV append + causal attention, o_proj, the
+        built-in all-reduce."""
+        qkv = m3_draft_linear(x, self.w["qkv"], self.linears)[0]
         _record("m3_draft_attention", int(md.num_tokens))
         o = m3_draft_attention(self.attn, qkv, md)
-        out = self._linear(o, "o")
-        return m3_allreduce(out, self.allreduce, None) if reduce else out
+        out = m3_draft_linear(o, self.w["o"], self.linears)[0]
+        return m3_allreduce(out, self.allreduce, None)
 
-    def mlp(self, h: torch.Tensor, reduce: bool, silu_cpp: bool = False) -> torch.Tensor:
-        """gate_up, the plain SwiGLU (with ``silu_cpp``, ``DRAFT_SILU_CPP``: this target's C++ op, bit for bit the
-        Triton one, in one launch), down."""
-        gu = self._linear(h, "gu")
-        act = None
-        if silu_cpp and DRAFT_SILU_CPP:
-            act = m3_draft_silu(gu)
-            if act is None:
-                uncovered(
-                    DRAFT_SILU_PATH, "the drafter SwiGLU input layout (the Triton op runs it)"
-                )
-            else:
-                taken(DRAFT_SILU_PATH, int(gu.shape[0]), "drafter MLP SwiGLU, one C++ launch")
-        if act is None:
-            act = m3_silu_and_mul(gu, None, None, None)
-        out = self._linear(act, "dn")
-        return m3_allreduce(out, self.allreduce, None) if reduce else out
+    def mlp(self, h: torch.Tensor) -> torch.Tensor:
+        """The in-tree loop's MLP: gate_up, the plain SwiGLU (Triton), down, the built-in all-reduce."""
+        gu = m3_draft_linear(h, self.w["gu"], self.linears)[0]
+        act = m3_silu_and_mul(gu, None, None, None)
+        out = m3_draft_linear(act, self.w["dn"], self.linears)[0]
+        return m3_allreduce(out, self.allreduce, None)
 
-    def ar_norm(self, x: torch.Tensor, residual: torch.Tensor, norm_key: str):
-        """One draft-layer boundary in the in-tree structure: the projection's plain all-reduce (BF16 out), then the
-        fused residual add + RMSNorm (FP32 add, norm of the FP32 sum). Returns (normed, residual sum)."""
-        return flashinfer_fused_add_rmsnorm(
-            m3_allreduce(x, self.allreduce, None), residual, self.w[norm_key], self.rms_eps
-        )
+    def fused_attention(self, x: torch.Tensor, md, boundary: DraftBoundaryPlan):
+        """The fused loop's attention: QKV, the backend's fused RoPE + KV append + causal attention, o_proj (pushing
+        its rows into ``boundary``'s exchange where the plan's multicast form takes them). Returns (o_proj rows,
+        whether they were pushed); the caller's boundary reduces them."""
+        qkv = m3_draft_linear(x, self.w["qkv"], self.linears)[0]
+        _record("m3_draft_attention", int(md.num_tokens))
+        o = m3_draft_attention(self.attn, qkv, md)
+        return m3_draft_linear(o, self.w["o"], self.linears, boundary)
+
+    def fused_mlp(self, h: torch.Tensor, boundary: DraftBoundaryPlan):
+        """The fused loop's MLP: gate_up, the plain SwiGLU on this target's C++ op (bit for bit the Triton op), down
+        (pushing as ``fused_attention``'s o_proj). Returns (down rows, whether they were pushed)."""
+        gu = m3_draft_linear(h, self.w["gu"], self.linears)[0]
+        act = m3_draft_silu(gu)
+        return m3_draft_linear(act, self.w["dn"], self.linears, boundary)
 
     def forward_layer(
         self,
@@ -4371,29 +3713,19 @@ class M3Eagle3Draft(nn.Module):
     ):
         """The drafter layer (the in-tree ``Eagle3DraftModel.forward`` for one layer): the embedded tokens and the
         fc'd hidden states normed and concatenated, attention, the post-attention norm with the residual, the MLP and
-        the final norm. Returns (normed output, the hidden state the next pass carries)."""
-        previous = attn_metadata.all_rank_num_tokens
-        if all_rank_num_tokens is not None:
-            attn_metadata.all_rank_num_tokens = all_rank_num_tokens
-        try:
-            embeds = m3_embedding(input_ids, self.embed_table).to(self.dtype)
-            residual = hidden_states
-            h = flashinfer_rmsnorm(hidden_states, self.w["hidden_norm"], self.rms_eps)
-            e = flashinfer_rmsnorm(embeds, self.w["in_norm"], self.rms_eps)
-            h = torch.cat([e, h], dim=-1)
-            h = self.attention(h, attn_metadata, reduce=True)
-            h, residual = flashinfer_fused_add_rmsnorm(
-                h, residual, self.w["post_norm"], self.rms_eps
-            )
-            h = self.mlp(h, reduce=True)
-            spec_metadata.maybe_capture_hidden_states(self.layer_idx, h, residual)
-            h, to_save = flashinfer_fused_add_rmsnorm(
-                h, residual, self.w["final_norm"], self.rms_eps
-            )
-            return (h, h) if self.return_hidden_post_norm else (h, to_save)
-        finally:
-            if all_rank_num_tokens is not None:
-                attn_metadata.all_rank_num_tokens = previous
+        the final norm. Returns (normed output, the hidden state the next pass carries). ``all_rank_num_tokens`` is
+        always None here: it is set only under attention DP, which routing declines for this ModelCore."""
+        embeds = m3_embedding(input_ids, self.embed_table).to(self.dtype)
+        residual = hidden_states
+        h = flashinfer_rmsnorm(hidden_states, self.w["hidden_norm"], self.rms_eps)
+        e = flashinfer_rmsnorm(embeds, self.w["in_norm"], self.rms_eps)
+        h = torch.cat([e, h], dim=-1)
+        h = self.attention(h, attn_metadata)
+        h, residual = flashinfer_fused_add_rmsnorm(h, residual, self.w["post_norm"], self.rms_eps)
+        h = self.mlp(h)
+        spec_metadata.maybe_capture_hidden_states(self.layer_idx, h, residual)
+        h, to_save = flashinfer_fused_add_rmsnorm(h, residual, self.w["final_norm"], self.rms_eps)
+        return (h, h) if self.return_hidden_post_norm else (h, to_save)
 
 
 def _eagle3_capture(spec_metadata, layer_id: int, hidden_states, residual, capture_norm) -> None:
@@ -4414,66 +3746,61 @@ def _sharded_head(lm_head: nn.Module) -> bool:
     return _modeling_support._sharded_head(_SUPPORT_TARGET, lm_head)
 
 
-class M3Eagle3Worker(Eagle3OneModelWorker):
-    """``Eagle3OneModelWorker`` with the MiniMax-M3 fused verify and fused draft loop, at the in-tree numerics.
+@dataclass(frozen=True)
+class DraftHandles:
+    """Every per-step resource of the drafter's fused paths, built once at load on every rank in the same order
+    (``M3Eagle3Worker.build_handles``, from the shell's ``cache_derived_state``, after the drafter's low-M prebuild);
+    a step only reads them.
 
-    * Verify: on decode-only batches whose verify rows the fused kernels cover (``tail_eligible``), the target's BF16
-      lm_head computes this rank's vocabulary shard of the logits (the in-tree head's own local GEMM; at most
-      ``TARGET_HEAD_MAX_ROWS`` verify rows stream a lossless 12-bit coding of the same BF16 weight) and one kernel
-      replaces the logits all-gather, the argmax (or the temperature + top-p draw) and the strict acceptance.
-    * Draft: the drafter's first pass may take the per-layer fc_norms in one launch (or folded into the hidden-state
-      capture) and run its fc beside the target head GEMM (forked right after the last captured target layer at most
-      ``FC_EARLY_MAX_ROWS`` verify rows). On a decode-only step ``DRAFT_STEP`` covers, the draft loop is fused: each
-      pass's draft input in one launch, the drafter layer's attention and MLP with their all-reduces fused with the
-      residual add and the next RMSNorm, and one kernel for the BF16 head, the cross-rank argmax and the pass's
-      bookkeeping.
-
-    Every other batch takes the in-tree paths. Methods whose docstring says "Mirrors" copy the named in-tree method
-    with the fused branches inserted.
+    ``fc_norm``: the drafter's per-layer fc_norm weights stacked [layers, H] (the capture norm and the chunk norm read
+    them) and their eps; ``target_head``: the shell's vocab-sharded BF16 lm_head, whose local GEMM the fused verify
+    runs; ``head``: the streamed copy of the drafter's BF16 head shard the draft step reads; ``boundary``: the fused
+    loop's boundary collective plan (its multicast workspace, push target and built-in all-reduce); ``shard_ws`` /
+    ``sampled_ws``: the fused verify's exchange workspaces; ``num_sms``: the shard acceptance's grid; ``aux``: the
+    stream the first pass's fc runs on beside the target head.
     """
 
-    def __init__(self, spec_config, mapping, use_separate_draft_kv_cache: bool = False) -> None:
-        super().__init__(
-            spec_config, mapping=mapping, use_separate_draft_kv_cache=use_separate_draft_kv_cache
-        )
-        # Per-step state, reset at the top of every _forward_impl: the first draft pass's gather rows when this step
-        # takes the fused first drafter inputs, and the fc output a fork computed beside the target head.
-        self._m3_first_gather_ids: Optional[torch.Tensor] = None
-        self._m3_fc_hidden: Optional[torch.Tensor] = None
-        self._m3_target_lm_head: Optional[nn.Module] = None
-        # (fc_norm0 weight, stacked fc_norm weights [layers, H]), built eagerly on the first fused first pass.
-        self._m3_fc_norm_w: Optional[tuple] = None
-        # Armed per step by arm_capture_norm: (stacked fc_norm weights, eps) or None.
-        self._m3_capture_norm: Optional[tuple] = None
-        # Per step: the captured layers written with the capture norm (set by capture_hidden_states).
-        self._m3_capture_normed: set = set()
-        self._m3_aux_stream: Optional[torch.cuda.Stream] = None
-        # Armed per step by arm_capture_norm: the drafter whose first fc is forked at the last captured target layer,
-        # and the fork that did it, joined by _m3_target_accept.
-        self._m3_fc_early_drafter: Optional[M3Eagle3Draft] = None
-        self._m3_fc_early_stream: Optional[torch.cuda.Stream] = None
-        # The 12-bit coded copy of the target head shard the fused verify streams, built before the warmup.
-        self._m3_target_head = None
-        self._m3_force_vec_warm = False
-        # The streamed copy of the drafter's BF16 head shard the fused draft loop reads, built before the warmup.
-        self._m3_draft_head = None
-        # Per step: the next step's input tokens [nreq, D + 1], column 0 written by the fused verify (or the seed) and
-        # columns 1.. by the fused draft passes; set as _m3_next_new_tokens once the fused draft loop filled it.
-        self._m3_next_new: Optional[torch.Tensor] = None
-        self._m3_next_new_tokens: Optional[torch.Tensor] = None
-        # Per step: the first draft inputs are the fused ones (accepted tokens as they lie, fc output of every row).
-        self._m3_fused_first_inputs = False
+    fc_norm: torch.Tensor
+    eps: float
+    target_head: nn.Module
+    head: Any
+    boundary: DraftBoundaryPlan
+    shard_ws: Any
+    sampled_ws: Any
+    num_sms: int
+    aux: torch.cuda.Stream
 
-    def capture_target(
-        self, spec_metadata, layer_id: int, num_tokens: int
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, float]]:
-        """Where this step's capture norm writes layer ``layer_id``'s capture, for a boundary all-reduce that writes it
-        itself (``CAPTURE_NORM_IN_BOUNDARY``): (the capture buffer's [num_tokens, H] column block, the layer's
-        fc_norm weight, eps), or None (no capture norm armed, not a captured layer, or more rows than the buffer).
-        The boundary writes every row it reduces; rows past num_capture_tokens are unread."""
-        capture_norm = self._m3_capture_norm
-        if capture_norm is None or spec_metadata.hidden_states is None:
-            return None
+
+@dataclass(frozen=True)
+class SpecStep:
+    """What one Eagle3 step computes, decided before the target forward from host state only (so every TP rank
+    decides alike, and a captured graph replays what its capture decided): ``M3Eagle3Worker.prepare_step``.
+
+    ``verify``: "shard" (greedy) or "sampled" (temperature + top-p) for the fused verify over this rank's logits shard,
+    None for the in-tree verify over the gathered logits; ``first_inputs``: the first draft pass's inputs are the fused
+    ones (the accepted tokens as they lie, the fc_norm in one kernel); ``fused_loop``: the draft passes run the fused
+    loop; ``capture_norm``: (stacked fc_norm weights, eps) when the target's Eagle3 captures apply the fc_norm
+    themselves (every fused-verify step), else None; ``fc_after_head``: the first pass's fc is forked after the target
+    head instead of beside it (a small sampled verify).
+    """
+
+    verify: Optional[str]
+    first_inputs: bool
+    fused_loop: bool
+    capture_norm: Optional[Tuple[torch.Tensor, float]]
+    fc_after_head: bool
+
+    def capture(self, spec_metadata, layer_id: int, hidden_states, residual=None, written=False):
+        """The Eagle3 capture of one target layer with this step's capture norm (``written``: the layer's boundary
+        all-reduce already wrote it, see ``capture_target``)."""
+        if not written:
+            _eagle3_capture(spec_metadata, layer_id, hidden_states, residual, self.capture_norm)
+
+    def capture_target(self, spec_metadata, layer_id: int, num_tokens: int):
+        """Where this step's capture norm writes layer ``layer_id``'s capture, for a boundary all-reduce that writes
+        it itself: (the capture buffer's [num_tokens, H] column block, the layer's fc_norm weight, eps), or None (not
+        a captured layer, or more rows than the buffer). The shell passes it only on capture-norm steps. The boundary
+        writes every row it reduces; rows past num_capture_tokens are unread."""
         if num_tokens > spec_metadata.hidden_states.shape[0]:
             return None
         hidden_size = spec_metadata.hidden_size
@@ -4482,46 +3809,176 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
                 out = spec_metadata.hidden_states[
                     :num_tokens, i * hidden_size : (i + 1) * hidden_size
                 ]
-                return out, capture_norm[0][i], capture_norm[1]
+                return out, self.capture_norm[0][i], self.capture_norm[1]
         return None
 
-    def capture_hidden_states(
-        self, spec_metadata, layer_id: int, hidden_states, residual=None, written: bool = False
-    ) -> None:
-        """The Eagle3 capture with this step's capture norm (``written``: the layer's boundary all-reduce already
-        wrote it, see ``capture_target``); on a step armed for the early fc fork (``arm_capture_norm``), the last
-        captured layer then forks the drafter's first fc onto the aux stream, where it overlaps the remaining target
-        layers and the head (joined by ``_m3_target_accept``)."""
-        if not written:
-            _eagle3_capture(spec_metadata, layer_id, hidden_states, residual, self._m3_capture_norm)
-        if self._m3_capture_norm is not None:
-            # Written with this step's capture norm: by the boundary all-reduce (written) or just above.
-            self._m3_capture_normed.add(layer_id)
-        drafter = self._m3_fc_early_drafter
-        layers = spec_metadata.layers_to_capture
-        if drafter is not None and layers and layer_id == layers[-1]:
-            self._m3_fc_early_drafter = None
-            self._m3_fc_early_stream = self._m3_fc_fork(
-                spec_metadata, spec_metadata.num_capture_tokens, drafter
-            )
 
-    def prebuild(self, lm_head: nn.Module, draft: Optional[M3Eagle3Draft]) -> None:
-        """The fused verify's coded target head and the fused draft loop's head copy, from the loaded weights,
-        before the executor's warmup, on every rank."""
+def _join_fc_fork(fork: torch.cuda.Stream, hidden: torch.Tensor) -> None:
+    """Join the fc fork onto the current stream and keep its output's memory alive for that stream.
+
+    ``hidden`` is allocated in fork (aux) stream order and read on the current stream. Without the record, dropping
+    it returns its block to the aux stream's pool, where later aux work can take it while the current stream's reads
+    are still queued (eager warm-up / mixed steps). Nothing is recorded under graph capture, as in
+    maybe_execute_in_parallel: a captured graph relies on the next fork's aux.wait_stream(main) to order the reuse."""
+    main = torch.cuda.current_stream()
+    main.wait_stream(fork)
+    # The execution mode (eager vs captured), not a kernel choice: the caching allocator's stream record.
+    if not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+        hidden.record_stream(main)
+
+
+class M3Eagle3Worker(Eagle3OneModelWorker):
+    """``Eagle3OneModelWorker`` with the MiniMax-M3 fused verify and fused draft loop, at the in-tree numerics.
+
+    Every step, before the target forward, ``prepare_step`` decides from host state what the step computes
+    (``SpecStep``); the shell passes the plan to the target's capture and to ``forward``. Then ``_forward_impl`` runs:
+
+    * Verify: on decode-only batches the fused kernels cover (``SpecStep.verify``), the target's BF16 lm_head computes
+      this rank's vocabulary shard of the logits (the in-tree head's own local GEMM) and one kernel replaces the logits
+      all-gather, the argmax (or the temperature + top-p draw) and the strict acceptance; the drafter's first fc runs
+      beside the head GEMM on the aux stream (after it on a small sampled verify: ``FC_AFTER_HEAD_MAX_ROWS``). Other
+      steps verify in-tree.
+    * Draft: the first pass's inputs are the fused ones on a decode-only step of up to
+      ``FIRST_DRAFTER_INPUTS_MAX_REQUESTS`` requests (the fc_norm folded into the capture on a fused-verify step, else
+      in one launch); on a step ``DRAFT_STEP`` covers the draft loop is fused: each pass's draft input in one launch,
+      the drafter layer's attention and MLP with their all-reduces fused with the residual add and the next RMSNorm,
+      and one kernel for the BF16 head, the cross-rank argmax and the pass's bookkeeping. Other steps draft in-tree.
+
+    Every resource the fused paths read is built at load (``DraftHandles``). Methods whose docstring says "Mirrors" copy
+    the named in-tree method with the fused branches inserted.
+    """
+
+    def __init__(self, spec_config, mapping, use_separate_draft_kv_cache: bool = False) -> None:
+        super().__init__(
+            spec_config, mapping=mapping, use_separate_draft_kv_cache=use_separate_draft_kv_cache
+        )
+        # Built at load (build_handles); None until the weights are real.
+        self.handles: Optional[DraftHandles] = None
+        # The fused verify's load-time preconditions: the deploy-time sampling contract of the sampled verify
+        # (advanced_sampling_mode no_topk: no row uses top-k or min-p, which that op applies neither of) and a target
+        # head the fused kernels read the local shard of (set by build_handles).
+        mode = getattr(spec_config, "advanced_sampling_mode", None)
+        self._sampled_verify_ok = mode is not None and mode.skips_top_k and not mode.skips_top_p
+        self._fused_verify_ok = False
+
+    # ----------------------------------------------------------------------------------------------- at load
+
+    def build_handles(self, lm_head: nn.Module, draft: M3Eagle3Draft) -> None:
+        """``DraftHandles`` from the loaded weights, before the executor's warmup, on every rank (the workspaces are
+        created collectively over the TP group). The drafter must be one the fused draft step serves (a bias-free
+        vocab-sharded BF16 head whose shard the kernel can own); a forced acceptance
+        (``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``, read by the base worker) also gets its draw pool and its
+        compiled draw kernels here."""
         start = time.perf_counter()
-        if self.prebuild_target_head(lm_head):
-            torch.cuda.synchronize()
-            logger.info(
-                "[M3 prebuild] coded target head built before warmup: %.1f s"
-                % (time.perf_counter() - start)
+        if not (
+            _sharded_head(draft.lm_head) and m3_draft_step_kernel.head_supported(draft.lm_head)
+        ):
+            raise ValueError(
+                f"the Eagle3 drafter head {tuple(draft.lm_head.weight.shape)} is not one the fused draft step serves "
+                "(a bias-free vocab-sharded BF16 head with whole 16-row tiles)"
             )
-        start = time.perf_counter()
-        if self.prebuild_draft_head(draft):
-            torch.cuda.synchronize()
-            logger.info(
-                "[M3 prebuild] fused draft head built before warmup: %.1f s"
-                % (time.perf_counter() - start)
-            )
+        device = draft.lm_head.weight.device
+        self._fused_verify_ok = _sharded_head(lm_head) and getattr(lm_head, "bias", None) is None
+        # A repeated build (new weight values) rebuilds what the weights derive; the collective workspaces, the
+        # boundary plan and the stream are created once.
+        prev = self.handles
+        self.handles = DraftHandles(
+            fc_norm=torch.stack(
+                [draft.w[f"fc_norm{i}"].detach() for i in range(draft.capture_layers)]
+            ).contiguous(),
+            eps=draft.rms_eps,
+            target_head=lm_head,
+            head=m3_draft_step_kernel.prepare_head(draft.lm_head, self.mapping.tp_rank),
+            boundary=prev.boundary
+            if prev is not None
+            else m3_draft_boundary_allreduce_norm.build(
+                mc_rows=DRAFT_MC_AR_MAX_ROWS,
+                workspace=m3_mc_allreduce.get_workspace(self.mapping, draft.hidden),
+                multicast=m3_mc_allreduce.m3_mc_allreduce_norm,
+                allreduce=draft.allreduce,
+                eps=draft.rms_eps,
+                pdl=PDL,
+            ),
+            shard_ws=prev.shard_ws
+            if prev is not None
+            else m3_shard_accept_kernel.create_workspace(
+                self.mapping, device, m3_shard_accept_kernel.SHARD_ROWS
+            ),
+            sampled_ws=prev.sampled_ws
+            if prev is not None
+            else m3_sampled_accept_kernel.SampledAcceptWorkspace.create(
+                self.mapping, device, one_round_k=0
+            ),
+            num_sms=torch.cuda.get_device_properties(device).multi_processor_count,
+            aux=prev.aux if prev is not None else torch.cuda.Stream(),
+        )
+        # The draft step's exchange workspace (its op keeps it; created collectively here, before any capture).
+        m3_draft_step_kernel.workspace(self.mapping, device)
+        if self.force_num_accepted_tokens != 0.0:
+            # The draw pool is built by an H2D copy and the draw kernel JIT-compiles per block width: both before
+            # the first captured step.
+            self._ensure_force_accept_rng_state(device)
+            dummy = torch.empty(64, dtype=torch.int32, device=device)
+            for block in (16, 32, 64):
+                m3_force_vec_req(
+                    self._force_accept_rng_pool,
+                    dummy,
+                    dummy,
+                    block,
+                    1,
+                    2,
+                    0.5,
+                    _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
+                    _FORCE_ACCEPT_RNG_POOL_SIZE - 1,
+                    block,
+                )
+        torch.cuda.synchronize()
+        logger.info(
+            "[M3 prebuild] Eagle3 drafter handles (fused draft head, workspaces) built before warmup: %.1f s"
+            % (time.perf_counter() - start)
+        )
+
+    # ------------------------------------------------------------------------------------------ before forward
+
+    def prepare_step(self, attn_metadata, spec_metadata) -> SpecStep:
+        """This step's plan (``SpecStep``), from host state only, before the target forward.
+
+        The fused paths take a decode-only step of 1 .. DECODE_MAX_TOKENS verify rows without guided decoding, a
+        suffix-automaton enhancer or advanced (rejection) draft sampling. The fused verify: greedy at a (draft length,
+        requests) ``SHARD_ACCEPT`` covers, or sampled under the no-top-k contract at most SAMPLED_VERIFY_MAX_REQUESTS
+        requests, without occurrence penalties. The fused first drafter inputs: every fused-verify step, and an
+        in-tree-verified one of at most FIRST_DRAFTER_INPUTS_MAX_REQUESTS requests. The fused loop: fused first inputs
+        at a (draft length, requests) ``DRAFT_STEP`` covers."""
+        requests = attn_metadata.num_seqs
+        draft_len = spec_metadata.runtime_draft_len
+        rows = requests * (draft_len + 1)
+        plain = (
+            self.sa_enhancer is None
+            and self.guided_decoder is None
+            and attn_metadata.num_contexts == 0
+            and requests > 0
+            and draft_len > 0
+            and rows <= DECODE_MAX_TOKENS
+            and not spec_metadata.wants_advanced_draft_sampling
+        )
+        verify = None
+        if plain and self._fused_verify_ok and not getattr(spec_metadata, "enable_penalty", False):
+            if spec_metadata.is_all_greedy_sample:
+                verify = "shard" if SHARD_ACCEPT.covers((draft_len, requests)) else None
+            elif self._sampled_verify_ok and requests <= SAMPLED_VERIFY_MAX_REQUESTS:
+                verify = "sampled"
+        first_inputs = verify is not None or (
+            plain and requests <= FIRST_DRAFTER_INPUTS_MAX_REQUESTS
+        )
+        return SpecStep(
+            verify=verify,
+            first_inputs=first_inputs,
+            fused_loop=first_inputs and DRAFT_STEP.covers((draft_len, requests)),
+            capture_norm=None if verify is None else (self.handles.fc_norm, self.handles.eps),
+            fc_after_head=verify == "sampled" and rows <= FC_AFTER_HEAD_MAX_ROWS,
+        )
+
+    # --------------------------------------------------------------------------------------------- the step
 
     def _forward_impl(
         self,
@@ -4533,8 +3990,10 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         spec_metadata,
         draft_model,
         resource_manager=None,
+        step: Optional[SpecStep] = None,
     ):
-        """Mirrors Eagle3OneModelWorker._forward_impl, with the fused verify branch."""
+        """Mirrors Eagle3OneModelWorker._forward_impl: verify, then draft, as ``step`` (the shell's
+        ``prepare_step``) says. ``logits`` is None on a fused-verify step (the shell skips the gathered logits)."""
         runtime_draft_len = spec_metadata.runtime_draft_len
         # skip the draft forward if the runtime draft length is 0
         if runtime_draft_len == 0:
@@ -4553,21 +4012,19 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         num_gens = batch_size - num_contexts
 
         raw_logits = logits
-
-        self._m3_first_gather_ids = None
-        self._m3_next_new = None
-        self._m3_next_new_tokens = None
-        self._m3_fused_first_inputs = False
-        if logits is None:
-            # tail_eligible() skipped the gathered target logits: verify from this rank's logits shard.
-            accepted_tokens, num_accepted_tokens, self._m3_first_gather_ids = (
-                self._m3_target_accept(
+        fc_hidden = None
+        next_new = None
+        gather_ids = None
+        if step.verify is not None:
+            accepted_tokens, num_accepted_tokens, gather_ids, next_new, fc_hidden = (
+                self._fused_verify(
                     hidden_states,
                     spec_metadata,
+                    step,
+                    draft_model,
                     batch_size,
                     runtime_draft_len,
-                    draft_model,
-                    kv_lens=getattr(attn_metadata, "kv_lens_cuda", None),
+                    attn_metadata.kv_lens_cuda,
                 )
             )
         else:
@@ -4578,20 +4035,13 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
             accepted_tokens, num_accepted_tokens = self.sample_and_accept_draft_tokens(
                 input_ids, logits, attn_metadata, spec_metadata
             )
-            if self.draft_only_eligible(attn_metadata, spec_metadata, draft_model):
-                self._m3_seed_first_pass(num_accepted_tokens, spec_metadata, batch_size)
-
-        # Mamba hybrid models need state updates after token acceptance (a no-op on this target's cache manager).
-        if self._is_mamba_hybrid_cache is None:
-            self._is_mamba_hybrid_cache = isinstance(
-                attn_metadata.kv_cache_manager, MambaHybridCacheManager
-            )
-        if num_gens > 0 and self._is_mamba_hybrid_cache:
-            attn_metadata.kv_cache_manager.update_mamba_states(
-                attn_metadata=attn_metadata,
-                num_accepted_tokens=num_accepted_tokens,
-                state_indices=attn_metadata.mamba_metadata.state_indices,
-            )
+            if step.first_inputs:
+                # The first draft pass's gather rows (the last accepted row of each request) from the in-tree
+                # acceptance, as the fused verify leaves them.
+                k1 = runtime_draft_len + 1
+                n = num_accepted_tokens[:batch_size].to(torch.int64)
+                rows = spec_metadata.batch_indices_cuda[:batch_size].to(torch.int64)
+                gather_ids = rows * k1 + n - 1
 
         sa_manager = getattr(spec_metadata.spec_resource_manager, "sa_manager", None)
         if self.sa_enhancer is not None and sa_manager is not None:
@@ -4605,28 +4055,27 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
                 max_draft_len=runtime_draft_len,
             )
 
-        next_new_tokens = None
-        if self._uses_external_shared_target_kv:
-            next_draft_tokens = self._forward_external_shared_target_kv_draft_loop(
-                position_ids=position_ids,
-                hidden_states=hidden_states,
-                attn_metadata=attn_metadata,
-                spec_metadata=spec_metadata,
-                draft_model=draft_model,
-                accepted_tokens=accepted_tokens,
-                num_accepted_tokens=num_accepted_tokens,
-                num_contexts=num_contexts,
-                batch_size=batch_size,
+        # Retain the pre-draft tensor before metadata is replaced, as in the parent worker. (No external shared-KV
+        # draft loop: only one-model MTP on Gemma4 targets sets it; no attention DP, so all_rank_num_tokens is None.)
+        pre_draft_seq_lens = attn_metadata._seq_lens_cuda
+        # Save the old attn_metadata and spec_metadata
+        self._prepare_attn_metadata_for_spec_dec(attn_metadata)
+        position_ids = position_ids.squeeze(0)
+        # Get the draft KV cache manager if using separate layouts
+        draft_kv_cache_manager = self.get_draft_kv_cache_manager(resource_manager)
+
+        if step.first_inputs:
+            inputs = self._first_drafter_inputs(
+                position_ids,
+                accepted_tokens,
+                input_ids.shape[0],
+                spec_metadata,
+                draft_model,
+                fc_hidden,
+                attn_metadata,
             )
         else:
-            # Retain the pre-draft tensor before metadata is replaced, as in the parent worker.
-            pre_draft_seq_lens = attn_metadata._seq_lens_cuda
-            # Save the old attn_metadata and spec_metadata
-            self._prepare_attn_metadata_for_spec_dec(attn_metadata)
-
-            # Prepare inputs for the 1st draft model forward
-            position_ids = position_ids.squeeze(0)
-            inputs = self.prepare_1st_drafter_inputs(
+            inputs = super().prepare_1st_drafter_inputs(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 hidden_states=hidden_states,
@@ -4635,15 +4084,20 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
                 spec_metadata=spec_metadata,
                 draft_model=draft_model,
             )
-
-            # Predict draft tokens. ``original_all_rank_num_tokens`` is saved here so the post-loop restore (below)
-            # can put attn_metadata back into a state the target model expects.
-            original_all_rank_num_tokens = attn_metadata.all_rank_num_tokens
-
-            # Get the draft KV cache manager if using separate layouts
-            draft_kv_cache_manager = self.get_draft_kv_cache_manager(resource_manager)
-
-            next_draft_tokens, next_new_tokens = self._forward_draft_loop(
+        if step.fused_loop:
+            next_draft_tokens, next_new_tokens = self._fused_draft_loop(
+                inputs,
+                attn_metadata,
+                spec_metadata,
+                draft_model,
+                draft_kv_cache_manager,
+                batch_size,
+                num_accepted_tokens,
+                gather_ids,
+                next_new,
+            )
+        else:
+            next_draft_tokens, next_new_tokens = super()._forward_draft_loop(
                 inputs,
                 attn_metadata,
                 spec_metadata,
@@ -4653,22 +4107,17 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
                 num_gens,
                 batch_size,
                 num_accepted_tokens,
-                original_all_rank_num_tokens,
+                None,
                 resource_manager,
                 accepted_tokens,
                 pre_draft_seq_lens,
             )
-            # restore attn_metadata to support cuda graph
-            self._restore_attn_metadata_from_spec_dec(attn_metadata)
-            # restore all_rank_num_tokens for attention DP
-            if original_all_rank_num_tokens is not None:
-                attn_metadata.all_rank_num_tokens = original_all_rank_num_tokens
+        # restore attn_metadata to support cuda graph
+        self._restore_attn_metadata_from_spec_dec(attn_metadata)
 
-        # prepare next new tokens to support overlap scheduler
-        if self._m3_next_new_tokens is not None:
-            # Filled in place by the fused verify or the seed (column 0) and the fused draft passes (columns 1..).
-            next_new_tokens = self._m3_next_new_tokens
-        elif next_new_tokens is None:
+        # prepare next new tokens to support overlap scheduler (the fused loop filled its own buffer in place: column
+        # 0 by the fused verify or the seed, columns 1.. by the draft passes)
+        if next_new_tokens is None:
             next_new_tokens = self._prepare_next_new_tokens(
                 accepted_tokens,
                 next_draft_tokens,
@@ -4679,15 +4128,6 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
 
         attn_metadata.use_spec_decoding = True
 
-        # Commit model-owned target state only after draft preparation has succeeded; SpecWorkerBase aborts the
-        # still-pending snapshots on any exception above this point.
-        if self._auxiliary_state_handlers:
-            self.commit_auxiliary_speculative_states(
-                num_accepted_tokens,
-                attn_metadata.mamba_metadata.state_indices[:batch_size],
-                num_contexts,
-            )
-
         return {
             "logits": raw_logits,
             "new_tokens": accepted_tokens,
@@ -4696,703 +4136,206 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
             "next_new_tokens": next_new_tokens,
         }
 
-    def prepare_1st_drafter_inputs(
+    def _fused_verify(
         self,
-        input_ids,
-        position_ids,
         hidden_states,
-        accepted_tokens,
-        attn_metadata,
         spec_metadata,
-        draft_model,
+        step: SpecStep,
+        draft_model: M3Eagle3Draft,
+        batch_size: int,
+        draft_len: int,
+        kv_lens: torch.Tensor,
     ):
-        """The fused first draft inputs on a step that verified with the fused kernels (or was seeded for them),
-        else the in-tree ones."""
-        fused = self._m3_first_drafter_inputs(
-            position_ids,
-            accepted_tokens,
-            input_ids.shape[0],
-            attn_metadata.num_contexts,
-            spec_metadata,
-            draft_model,
-        )
-        self._m3_fused_first_inputs = fused is not None
-        if fused is not None:
-            taken("m3_first_drafter_inputs", attn_metadata.num_seqs)
-            fused.update(attn_metadata=attn_metadata, spec_metadata=spec_metadata)
-            return fused
-        return super().prepare_1st_drafter_inputs(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden_states,
-            accepted_tokens=accepted_tokens,
-            attn_metadata=attn_metadata,
-            spec_metadata=spec_metadata,
-            draft_model=draft_model,
-        )
-
-    def _m3_structural_ok(self, attn_metadata, spec_metadata) -> bool:
-        """The batch conditions shared by the fused verify and the fused first drafter inputs: a decode-only plain
-        Eagle3 step without attention DP, guided decoding, relaxed acceptance or a suffix-automaton enhancer, of at
-        most DECODE_MAX_TOKENS verify rows. Host state only, so the TP ranks agree."""
-        if self.is_mtp_eagle or self.use_dynamic_tree:
-            return False
-        if self._uses_external_shared_target_kv or self.sa_enhancer is not None:
-            return False
-        if (
-            self.guided_decoder is not None
-            or self.mapping is None
-            or self.mapping.enable_attention_dp
-        ):
-            return False
-        if getattr(self.spec_config, "use_relaxed_acceptance_for_thinking", False):
-            return False
-        if attn_metadata.num_contexts != 0 or attn_metadata.num_seqs == 0:
-            return False
-        draft_len = spec_metadata.runtime_draft_len
-        if draft_len == 0 or attn_metadata.num_seqs * (draft_len + 1) > DECODE_MAX_TOKENS:
-            return False
-        return not spec_metadata.wants_advanced_draft_sampling
-
-    def tail_eligible(self, attn_metadata, spec_metadata, lm_head: nn.Module) -> bool:
-        """Whether this step verifies with the fused kernels instead of the gathered target logits.
-
-        Decode-only Eagle3 batches (``_m3_structural_ok``) over an unpadded vocab-sharded bias-free target head, all
-        greedy at a request count ``SHARD_ACCEPT`` covers, or sampled under the temperature + top-p contract (see
-        _m3_sampled_verify_ok), with nothing else reading the target logits. Every input is host state shared by all
-        TP ranks, so the ranks agree.
-        """
-        if not self._m3_structural_ok(attn_metadata, spec_metadata):
-            return False
-        if getattr(spec_metadata, "enable_penalty", False):
-            return False
-        if not _sharded_head(lm_head) or getattr(lm_head, "bias", None) is not None:
-            return False
-        draft_len = spec_metadata.runtime_draft_len
-        if spec_metadata.is_all_greedy_sample:
-            key = (draft_len, attn_metadata.num_seqs)
-            if not SHARD_ACCEPT.covers(key):
-                uncovered(
-                    SHARD_ACCEPT.path,
-                    f"draft length {draft_len} at {attn_metadata.num_seqs} requests",
+        """The fused verification (``SpecStep.verify``), with the same outputs as the strict acceptance path, and the
+        first draft pass's fc on the aux stream beside it. ``kv_lens``: the requests' KV lengths at this verify (the
+        per-request forced-acceptance key). Returns (accepted tokens [nreq, D + 1], accepted counts [nreq], the first
+        pass's gather rows [nreq], the next step's input tokens [nreq, D + 1] with column 0 written, the fc output)."""
+        handles = self.handles
+        force_total = 0
+        force_vec = None
+        # The engine's synthetic forced acceptance (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, read once by the base
+        # worker), skipped on the CUDA-graph warmup steps as in the in-tree path.
+        if self.force_num_accepted_tokens != 0.0:
+            is_warmup = spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
+            if not is_warmup:
+                force_total = min(int(self.force_num_accepted_tokens) + 1, draft_len + 1)
+                force_vec = self._forced_counts(
+                    batch_size, force_total, draft_len + 1, hidden_states.device, kv_lens
                 )
-                return False
-        elif attn_metadata.num_seqs > SAMPLED_VERIFY_MAX_REQUESTS:
-            uncovered("m3_sampled_accept", f"sampled verify at {attn_metadata.num_seqs} requests")
-            return False
-        elif not self._m3_sampled_verify_ok(spec_metadata):
-            return False
-        self._m3_target_lm_head = lm_head
-        return True
-
-    def draft_only_eligible(self, attn_metadata, spec_metadata, draft_model) -> bool:
-        """Whether a step verified by the in-tree path can still take the fused first drafter inputs: the structural
-        conditions of tail_eligible, without the target-sampling ones, up to ``FIRST_DRAFTER_INPUTS_MAX_REQUESTS``
-        requests."""
-        if attn_metadata.num_seqs > FIRST_DRAFTER_INPUTS_MAX_REQUESTS:
-            uncovered(
-                "m3_first_drafter_inputs", f"in-tree verify at {attn_metadata.num_seqs} requests"
+        draft_tokens = spec_metadata.draft_tokens.view(batch_size, draft_len).to(torch.int32)
+        dev = hidden_states.device
+        # Column 0 receives the last accepted token, the next step's first input (the fused draft loop adds the rest).
+        next_new = torch.empty((batch_size, draft_len + 1), dtype=torch.int32, device=dev)
+        rows = hidden_states[: batch_size * (draft_len + 1)]
+        n_rows = rows.shape[0]
+        lm_head = handles.target_head
+        batch_idx = spec_metadata.batch_indices_cuda[:batch_size]
+        # The Eagle3 fc on the aux stream, beside the head; a small sampled verify forks it after the head instead
+        # (overlapping the sampled acceptance), where it does not delay the head's start (FC_AFTER_HEAD_MAX_ROWS).
+        fc_hidden = None
+        if not step.fc_after_head:
+            fc_hidden = self._fc_fork(spec_metadata, n_rows, draft_model, None)
+        # This rank's vocabulary shard of the target logits: the head's own local GEMM, whose all-gather the fused
+        # kernels replace (they exchange per-row records across ranks, not logits).
+        logits = lm_head.apply_linear(rows, None)
+        vocab_offset = self.mapping.tp_rank * lm_head.weight.shape[0]
+        if step.verify == "shard":
+            ws = handles.shard_ws
+            accepted = torch.empty((batch_size, draft_len + 1), dtype=torch.int32, device=dev)
+            num_accepted = torch.empty(batch_size, dtype=torch.int32, device=dev)
+            gather_ids = torch.empty(batch_size, dtype=torch.int64, device=dev)
+            m3_shard_accept(
+                logits,
+                vocab_offset,
+                ws.keys,
+                ws.counters,
+                ws.uc,
+                ws.mc_ptr,
+                ws.rank,
+                ws.world_size,
+                draft_tokens.contiguous(),
+                batch_idx,
+                accepted,
+                num_accepted,
+                gather_ids,
+                force_total,
+                next_new,
+                handles.num_sms,
+                force_vec,
             )
-            return False
-        return self._m3_structural_ok(attn_metadata, spec_metadata) and draft_model is not None
+        else:
+            head_done = None
+            if step.fc_after_head:
+                head_done = torch.cuda.Event()
+                head_done.record()
+            seeds, offsets = self._rng_state_per_token(spec_metadata, n_rows)
+            ws = handles.sampled_ws
+            accepted = torch.empty((batch_size, draft_len + 1), dtype=torch.int32, device=dev)
+            num_accepted = torch.empty(batch_size, dtype=torch.int32, device=dev)
+            gather_ids = torch.empty(batch_size, dtype=torch.int64, device=dev)
+            m3_sampled_accept(
+                logits,
+                int(vocab_offset),
+                spec_metadata.temperatures[:n_rows].float().contiguous(),
+                spec_metadata.top_ps[:n_rows].float().contiguous(),
+                seeds[:n_rows].long().contiguous(),
+                offsets[:n_rows].long().contiguous(),
+                ws.uc,
+                ws.mc_ptr,
+                ws.counters,
+                ws.tokens,
+                ws.rank,
+                ws.world,
+                draft_tokens.int().contiguous(),
+                batch_idx.int().contiguous(),
+                accepted,
+                num_accepted,
+                gather_ids,
+                int(force_total),
+                next_new,
+                force_vec,
+                ws.extra_attempts,
+                True,
+                prewait_params=True,
+                early_trigger=False,
+                one_round_k=0,
+                decided=ws.decided,
+                ilp_walk=False,
+            )
+            if step.fc_after_head:
+                # Enqueued after the sampled acceptance (which starts first) but waits on the head only.
+                fc_hidden = self._fc_fork(spec_metadata, n_rows, draft_model, head_done)
+        _join_fc_fork(handles.aux, fc_hidden)
+        return accepted, num_accepted, gather_ids, next_new, fc_hidden
 
-    def _m3_seed_first_pass(self, num_accepted_tokens, spec_metadata, batch_size: int) -> None:
-        """The first draft pass's gather rows (the last accepted row of each request) from the in-tree acceptance, as
-        _m3_target_accept leaves them."""
-        k1 = spec_metadata.runtime_draft_len + 1
-        n = num_accepted_tokens[:batch_size].to(torch.int64)
-        rows = spec_metadata.batch_indices_cuda[:batch_size].to(torch.int64)
-        self._m3_first_gather_ids = rows * k1 + n - 1
-
-    def _m3_first_drafter_inputs(
+    def _fc_fork(
         self,
-        position_ids,
-        accepted_tokens,
-        num_tokens: int,
-        num_contexts: int,
         spec_metadata,
-        draft_model: Optional[M3Eagle3Draft],
-    ):
-        """The in-tree first draft inputs of a decode-only step, with the per-layer fc_norm RMSNorms of
-        ``apply_eagle3_fc`` in one kernel (unless the capture already applied them) before the fc; the input ids are
-        the accepted tokens as they lie. None to use the in-tree path."""
-        if (
-            self._m3_first_gather_ids is None
-            or self.is_mtp_eagle
-            or num_contexts != 0
-            or draft_model is None
-        ):
-            return None
-        layers = len(spec_metadata.layers_to_capture)
-        if (
-            draft_model.hidden_size_in != spec_metadata.hidden_size
-            or layers != draft_model.capture_layers
-        ):
-            return None
-        cache = self._m3_fc_norm_w
-        if cache is None or cache[0] is not draft_model.w["fc_norm0"]:
-            if torch.cuda.is_current_stream_capturing():
-                capture_missed("spec_tail", None, "the stacked Eagle3 fc_norm weights")
-                return None
-            cache = (
-                draft_model.w["fc_norm0"],
-                torch.stack(
-                    [draft_model.w[f"fc_norm{i}"].detach() for i in range(layers)]
-                ).contiguous(),
-            )
-            self._m3_fc_norm_w = cache
-        hidden = self._m3_fc_hidden
-        self._m3_fc_hidden = None
-        if hidden is None or hidden.shape[0] != num_tokens:
-            hs = spec_metadata.hidden_states[:num_tokens, : spec_metadata.hidden_size * layers]
-            if self._m3_capture_norm is None:
-                hs = m3_spec_tail.chunk_norm(hs, cache[1], draft_model.rms_eps)
-            else:
-                hs = self._m3_renorm_raw_captures(hs, spec_metadata, draft_model)
-            hidden = draft_model.fc(hs)
-        input_ids = accepted_tokens[:, : spec_metadata.runtime_draft_len + 1].reshape(-1)
-        return {"input_ids": input_ids, "position_ids": position_ids, "hidden_states": hidden}
-
-    def _m3_renorm_raw_captures(
-        self, hs: torch.Tensor, spec_metadata, draft_model: M3Eagle3Draft
+        num_tokens: int,
+        draft_model: M3Eagle3Draft,
+        after: Optional[torch.cuda.Event],
     ) -> torch.Tensor:
-        """The captured rows ``hs`` [rows, layers * H] for a reader that skips the fc_norm (the capture norm is armed):
-        unchanged when every captured layer was written with this step's norm (capture_hidden_states records them),
-        else -- not expected on any path -- a copy with each layer captured raw normalized by its own fc_norm here,
-        logged as a miss, so a raw row never reaches the drafter's fc."""
-        missing = [
-            i
-            for i, layer_id in enumerate(spec_metadata.layers_to_capture)
-            if layer_id not in self._m3_capture_normed
-        ]
-        if not missing:
-            return hs
-        missed(
-            "m3_capture_norm",
-            int(hs.shape[0]),
-            f"captured layer(s) {[spec_metadata.layers_to_capture[i] for i in missing]} were written without the "
-            "capture norm; their fc_norm is applied before the drafter's fc",
-        )
-        hs = hs.clone()
-        hidden = spec_metadata.hidden_size
-        for i in missing:
-            block = hs[:, i * hidden : (i + 1) * hidden]
-            block.copy_(
-                flashinfer_rmsnorm(
-                    block.contiguous(), draft_model.w[f"fc_norm{i}"], draft_model.rms_eps
-                )
-            )
-        return hs
-
-    def _m3_fc_fork(
-        self,
-        spec_metadata,
-        num_tokens: int,
-        draft_model: Optional[M3Eagle3Draft],
-        after: Optional[torch.cuda.Event] = None,
-    ) -> Optional[torch.cuda.Stream]:
-        """Launch the first draft pass's fc_norm + fc on a forked stream beside the target head GEMM (after the event
-        ``after`` when given, else after everything queued on the current stream); the result is picked up by
-        _m3_first_drafter_inputs. Returns the stream to join, or None when the fc path does not apply (the first
-        drafter inputs then compute it)."""
-        self._m3_fc_hidden = None
-        if draft_model is None:
-            return None
-        layers = len(spec_metadata.layers_to_capture)
-        if (
-            draft_model.hidden_size_in != spec_metadata.hidden_size
-            or layers != draft_model.capture_layers
-            or self._m3_fc_norm_w is None
-        ):
-            return None
-        aux = self._m3_aux_stream
-        if aux is None:
-            aux = self._m3_aux_stream = torch.cuda.Stream()
+        """Launch the first draft pass's fc on the aux stream beside the target head GEMM (after the event ``after``
+        when given, else after everything queued on the current stream), over the captured rows the capture norm
+        already normalized (every fused-verify step arms it). Returns the fc output, allocated on the aux stream."""
+        aux = self.handles.aux
         if after is not None:
             aux.wait_event(after)
         else:
             aux.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(aux):
-            hs = spec_metadata.hidden_states[:num_tokens, : spec_metadata.hidden_size * layers]
-            if self._m3_capture_norm is None:
-                hs = m3_spec_tail.chunk_norm(
-                    hs, self._m3_fc_norm_w[1], draft_model.rms_eps, use_pdl=False
-                )
-            else:
-                hs = self._m3_renorm_raw_captures(hs, spec_metadata, draft_model)
-            self._m3_fc_hidden = draft_model.fc(hs)
-        return aux
+            hs = spec_metadata.hidden_states[
+                :num_tokens, : spec_metadata.hidden_size * draft_model.capture_layers
+            ]
+            return draft_model.fc(hs)
 
-    def _m3_fc_join(self, fork: torch.cuda.Stream) -> None:
-        """Join the fc fork onto the current stream and keep its output's memory alive for that stream.
-
-        _m3_fc_hidden is allocated in fork (aux) stream order and read on the current stream. Without the record,
-        dropping it returns its block to the aux stream's pool, where later aux work can take it while the current
-        stream's reads are still queued (eager warm-up / mixed steps). Nothing is recorded under graph capture, as in
-        maybe_execute_in_parallel: a captured graph relies on the next fork's aux.wait_stream(main) to order the
-        reuse."""
-        main = torch.cuda.current_stream()
-        main.wait_stream(fork)
-        hidden = self._m3_fc_hidden
-        if (
-            hidden is not None
-            and hidden.is_cuda
-            and not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing())
-        ):
-            hidden.record_stream(main)
-
-    def arm_capture_norm(
-        self, attn_metadata, spec_metadata, lm_head: nn.Module, draft_model: Optional[M3Eagle3Draft]
-    ) -> None:
-        """Before every target forward: whether this step's Eagle3 captures apply the drafter's fc_norm themselves.
-
-        On a fused-verify step whose fc_norm weights are already stacked (by an earlier fused first pass), the
-        capture writes rmsnorm(h + r) * fc_norm[i] (one kernel per captured layer instead of add + copy) and the fused
-        first drafter inputs read it without their own chunk_norm. A fused-verify step of at most
-        ``FC_EARLY_MAX_ROWS`` verify rows is also armed to fork the drafter's first fc at the last captured layer
-        (``capture_hidden_states``).
-        """
-        self._m3_capture_norm = None
-        self._m3_fc_early_drafter = None
-        self._m3_fc_early_stream = None
-        # The captured layers this step wrote with its capture norm (capture_hidden_states).
-        self._m3_capture_normed = set()
-        # A fork result no first draft pass consumed must not reach a later step's (same-size) first inputs.
-        self._m3_fc_hidden = None
-        if draft_model is None:
-            return
-        if not self.tail_eligible(attn_metadata, spec_metadata, lm_head):
-            return
-        # The fork reads every captured column at the last captured layer, so a final-state capture, which is written
-        # after the model returns, keeps the fc at its stock place.
-        if (
-            attn_metadata.num_seqs * (spec_metadata.runtime_draft_len + 1) <= FC_EARLY_MAX_ROWS
-            and FINAL_HIDDEN_LAYER_ID not in spec_metadata.layers_to_capture
-        ):
-            self._m3_fc_early_drafter = draft_model
-        fc_norm_w = self._m3_fc_norm_w
-        if (
-            fc_norm_w is not None
-            and fc_norm_w[0] is draft_model.w["fc_norm0"]
-            and len(spec_metadata.layers_to_capture) == fc_norm_w[1].shape[0]
-        ):
-            self._m3_capture_norm = (fc_norm_w[1], draft_model.rms_eps)
-
-    @staticmethod
-    def _m3_sampled_verify_ok(spec_metadata) -> bool:
-        """Whether sampled verify rows can use the fused sampled op: only under advanced_sampling_mode=no_topk, the
-        deploy-time guarantee that no row uses top-k or min-p (that op applies neither)."""
-        mode = getattr(spec_metadata, "advanced_sampling_mode", None)
-        return mode is not None and mode.skips_top_k and not mode.skips_top_p
-
-    def _m3_target_accept(
+    def _first_drafter_inputs(
         self,
-        hidden_states,
+        position_ids,
+        accepted_tokens,
+        num_tokens: int,
         spec_metadata,
-        batch_size: int,
-        draft_len: int,
-        draft_model: Optional[M3Eagle3Draft] = None,
-        kv_lens: Optional[torch.Tensor] = None,
+        draft_model: M3Eagle3Draft,
+        fc_hidden: Optional[torch.Tensor],
+        attn_metadata,
     ):
-        """Fused verification (see tail_eligible); same outputs as the strict acceptance path. ``kv_lens``: the
-        requests' KV lengths at this verify (the per-request forced-acceptance key, ``FORCE_AL_PER_REQUEST``)."""
-        force_total = 0
-        force_vec = None
-        if self.force_num_accepted_tokens != 0.0:
-            is_warmup = spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
-            if not torch.cuda.is_current_stream_capturing():
-                # The draw pool is built by an H2D copy and the draw kernel JIT-compiles per block width, so both
-                # happen here, before the first captured step (a scratch counter keeps the real draw sequence).
-                self._ensure_force_accept_rng_state(hidden_states.device)
-                if not self._m3_force_vec_warm:
-                    scratch = torch.zeros(1, dtype=torch.int64, device=hidden_states.device)
-                    dummy = torch.empty(64, dtype=torch.int32, device=hidden_states.device)
-                    for block in (16, 32, 64):
-                        m3_force_vec(
-                            self._force_accept_rng_pool,
-                            scratch,
-                            dummy,
-                            block,
-                            1,
-                            2,
-                            0.5,
-                            _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
-                            _FORCE_ACCEPT_RNG_SLOT_STRIDE,
-                            _FORCE_ACCEPT_RNG_POOL_SIZE - 1,
-                            block,
-                        )
-                        m3_force_vec_req(
-                            self._force_accept_rng_pool,
-                            dummy,
-                            dummy,
-                            block,
-                            1,
-                            2,
-                            0.5,
-                            _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
-                            _FORCE_ACCEPT_RNG_POOL_SIZE - 1,
-                            block,
-                        )
-                    self._m3_force_vec_warm = True
-            if not is_warmup:
-                force_total = min(int(self.force_num_accepted_tokens) + 1, draft_len + 1)
-                force_vec = self._m3_force_vec(
-                    batch_size, force_total, draft_len + 1, hidden_states.device, kv_lens
-                )
-        draft_tokens = spec_metadata.draft_tokens.view(batch_size, draft_len)
-        if draft_tokens.dtype != torch.int32:
-            draft_tokens = draft_tokens.to(torch.int32)
-        # Column 0 receives the last accepted token, the next step's first input (the fused draft loop adds the rest).
-        self._m3_next_new = torch.empty(
-            (batch_size, draft_len + 1), dtype=torch.int32, device=hidden_states.device
-        )
-        rows = hidden_states[: batch_size * (draft_len + 1)]
-        lm_head = self._m3_target_lm_head
-        batch_idx = spec_metadata.batch_indices_cuda[:batch_size]
-        head = self._m3_coded_head(lm_head, rows.shape[0])
-        # The Eagle3 fc on the aux stream: the fork made at the last captured layer, else one beside the head. A
-        # sampled verify's coded head holds every SM while it streams: its fc is forked after it instead (overlapping
-        # the sampled acceptance), where it does not delay the head's start.
-        fork = self._m3_fc_early_stream
-        self._m3_fc_early_stream = None
-        head_first = (
-            fork is None
-            and (head is not None or rows.shape[0] <= FC_AFTER_HEAD_MAX_ROWS)
-            and not spec_metadata.is_all_greedy_sample
-        )
-        if fork is None and not head_first:
-            fork = self._m3_fc_fork(spec_metadata, rows.shape[0], draft_model)
-        # This rank's vocabulary shard of the target logits: the head's own local GEMM (or its coded copy), whose
-        # all-gather the fused kernels replace (they exchange per-row records across ranks, not logits).
-        if head is not None:
-            taken(TARGET_HEAD.path, rows.shape[0])
-            logits = m3_target_head_kernel.logits(head, rows)
-        else:
-            logits = lm_head.apply_linear(rows, None)
-        head_done = None
-        if head_first:
-            head_done = torch.cuda.Event()
-            head_done.record()
-        vocab_offset = self.mapping.tp_rank * lm_head.weight.shape[0]
-        if spec_metadata.is_all_greedy_sample:
-            result = m3_shard_accept_kernel.shard_accept(
-                logits,
-                vocab_offset,
-                self.mapping,
-                draft_tokens,
-                batch_idx,
-                force_total,
-                self._m3_next_new,
-                force_vec=force_vec,
+        """The in-tree first draft inputs of a decode-only step, with the input ids the accepted tokens as they lie:
+        on a fused-verify step the fc output the verify forked (its captures were written with the fc_norm), else the
+        per-layer fc_norm RMSNorms of ``apply_eagle3_fc`` in one kernel (``m3_chunk_norm``) before the fc."""
+        if fc_hidden is None:
+            hs = spec_metadata.hidden_states[
+                :num_tokens, : spec_metadata.hidden_size * draft_model.capture_layers
+            ]
+            fc_norm = self.handles.fc_norm
+            normed = torch.empty(
+                (hs.shape[0], fc_norm.shape[0] * fc_norm.shape[1]), dtype=hs.dtype, device=hs.device
             )
-            path = SHARD_ACCEPT.path
-        else:
-            n_rows = rows.shape[0]
-            seeds, offsets = self._rng_state_per_token(spec_metadata, n_rows)
-            result = m3_sampled_accept_kernel.sampled_accept(
-                logits,
-                vocab_offset,
-                self.mapping,
-                draft_tokens,
-                batch_idx,
-                spec_metadata.temperatures[:n_rows],
-                spec_metadata.top_ks[:n_rows],
-                spec_metadata.top_ps[:n_rows],
-                None,
-                seeds,
-                offsets,
-                force_total,
-                self._m3_next_new,
-                force_vec=force_vec,
-                one_round_k=SAMPLED_ACCEPT_1R_K if SAMPLED_ACCEPT_SM107TP4 else 0,
-                prewait_params=SAMPLED_ACCEPT_PREWAIT_PARAMS,
-                early_trigger=SAMPLED_ACCEPT_EARLY_TRIGGER,
-                ilp_walk=SAMPLED_ACCEPT_ILP_WALK,
-            )
-            path = "spec_tail"
-            if head_done is not None:
-                # Enqueued after the sampled acceptance (which starts first) but waits on the head only.
-                fork = self._m3_fc_fork(spec_metadata, rows.shape[0], draft_model, after=head_done)
-        if fork is not None:
-            self._m3_fc_join(fork)
-        if result is None:
-            if torch.cuda.is_current_stream_capturing():
-                capture_missed(path, None, "the fused verify's exchange workspace")
-            raise RuntimeError(
-                "M3 fused verify unavailable after tail_eligible() accepted the step"
-            )
-        taken(
-            SHARD_ACCEPT.path if spec_metadata.is_all_greedy_sample else "m3_sampled_accept",
-            batch_size,
-            f"draft length {draft_len}"
-            + (
-                ""
-                if spec_metadata.is_all_greedy_sample
-                else f", SA-1R one_round_k {SAMPLED_ACCEPT_1R_K if SAMPLED_ACCEPT_SM107TP4 else 0}"
-            ),
-        )
-        return result
+            m3_chunk_norm(hs, fc_norm, draft_model.rms_eps, normed, True)
+            fc_hidden = draft_model.fc(normed)
+        input_ids = accepted_tokens[:, : spec_metadata.runtime_draft_len + 1].reshape(-1)
+        return {
+            "input_ids": input_ids,
+            "position_ids": position_ids,
+            "hidden_states": fc_hidden,
+            "attn_metadata": attn_metadata,
+            "spec_metadata": spec_metadata,
+        }
 
-    def prebuild_target_head(self, lm_head: nn.Module) -> bool:
-        """Build the 12-bit coded copy of the target head shard the fused verify streams at <= TARGET_HEAD_MAX_ROWS
-        rows (rebuilt from the current weight values on every call), on every rank. True when the coded copy decodes
-        to the BF16 weight bit for bit; otherwise (or for a head the fused verify does not read) nothing is kept and
-        the head's own GEMM runs."""
-        self._m3_target_head = None
-        if not _sharded_head(lm_head) or not m3_target_head_kernel.head_supported(lm_head):
-            return False
-        head = m3_target_head_kernel.prepare_head(lm_head)
-        self._m3_target_head = head
-        if not head.coded:
-            logger.warning(
-                f"[M3 target head] the coded shard {tuple(lm_head.weight.shape)} does not decode to the BF16 weight "
-                "bit for bit; the fused verify keeps the head's BF16 GEMM"
-            )
-        return head.coded
-
-    def _m3_coded_head(self, lm_head: nn.Module, rows: int):
-        """The coded target head for a fused verify of ``rows`` rows, or None for the head's own GEMM: above
-        ``TARGET_HEAD_MAX_ROWS`` rows (uncovered), on a shard whose coding failed its round trip (uncovered: the GEMM
-        is the exact path), and when the copy was not built for this weight (a miss)."""
-        path = TARGET_HEAD.path
-        if not TARGET_HEAD.covers(rows):
-            uncovered(path, f"{rows} verify rows (the head's own GEMM runs)")
-            return None
-        head = self._m3_target_head
-        if head is None or head.weight is not lm_head.weight:
-            missed(
-                path,
-                rows,
-                "the coded target head is not built for the head's current weight (prebuild)",
-            )
-            return None
-        if not head.coded:
-            uncovered(
-                path, "the coded shard failed its bitwise round trip (the head's own GEMM runs)"
-            )
-            return None
-        return head
-
-    def _m3_force_vec(
+    def _forced_counts(
         self,
         batch_size: int,
         base_total: int,
         max_total: int,
         device,
-        kv_lens: Optional[torch.Tensor] = None,
+        kv_lens: torch.Tensor,
     ) -> Optional[torch.Tensor]:
         """Per-request forced accepted counts for a fractional forced acceptance, else None.
 
-        ``FORCE_AL_PER_REQUEST`` (with ``kv_lens``): each request draws from the fixed-seed pool at its own key, its
-        KV length at this verify (its prompt plus what it has accepted so far), so its draws do not depend on the
-        server's history or on the other requests; every TP rank holds the same lengths, so the ranks agree. Without
-        lengths: exactly as _apply_force_accepted_tokens draws for a decode-only batch (one shared counter bump per
-        step, the (counter, slot) hash), the generic path's sequence.
+        Each request draws from the fixed-seed pool at its own key, its KV length at this verify (its prompt plus what
+        it has accepted so far), so its draws do not depend on the server's history or on the other requests; every TP
+        rank holds the same lengths, so the ranks agree. (The step always has ``kv_lens_cuda``: the shared-counter
+        draw of the generic path never runs here.)
         """
         frac = self.force_num_accepted_tokens - int(self.force_num_accepted_tokens)
         if frac <= 0.0 or base_total >= max_total:
             return None
-        self._ensure_force_accept_rng_state(device)
         out = torch.empty(batch_size, dtype=torch.int32, device=device)
-        if FORCE_AL_PER_REQUEST and kv_lens is not None:
-            keys = kv_lens[:batch_size]
-            if keys.dtype != torch.int32:
-                keys = keys.to(torch.int32)
-            return m3_force_vec_req(
-                self._force_accept_rng_pool,
-                keys,
-                out,
-                batch_size,
-                base_total,
-                max_total,
-                float(frac),
-                _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
-                _FORCE_ACCEPT_RNG_POOL_SIZE - 1,
-                max(16, 1 << (batch_size - 1).bit_length()),
-            )
-        return m3_force_vec(
+        return m3_force_vec_req(
             self._force_accept_rng_pool,
-            self._force_accept_rng_counter,
+            kv_lens[:batch_size].to(torch.int32),
             out,
             batch_size,
             base_total,
             max_total,
             float(frac),
             _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
-            _FORCE_ACCEPT_RNG_SLOT_STRIDE,
             _FORCE_ACCEPT_RNG_POOL_SIZE - 1,
             max(16, 1 << (batch_size - 1).bit_length()),
         )
 
     # ---------------------------------------------------------------------------------------------- fused draft loop
 
-    def prebuild_draft_head(self, draft_model: Optional[M3Eagle3Draft]) -> bool:
-        """Build the streamed copy of the drafter's BF16 head shard that the fused draft loop reads (rebuilt from the
-        current weight values on every call), on every rank. False when the drafter is not one the loop serves."""
-        self._m3_draft_head = None
-        if draft_model is None or not self._m3_drafter_supported(draft_model):
-            return False
-        self._m3_draft_head = m3_draft_step_kernel.prepare_head(
-            draft_model.lm_head, self.mapping.tp_rank, DRAFT_HEAD_CODED
-        )
-        return True
-
-    def _m3_drafter_supported(self, draft_model: M3Eagle3Draft) -> bool:
-        """The drafter the fused draft loop runs (``M3Eagle3Draft`` validates its shape at construction) over this
-        worker's tensor-parallel group with a bias-free vocab-sharded BF16 head without padding."""
-        if self.mapping is None or self.mapping.tp_size <= 1 or self.mapping.enable_attention_dp:
-            return False
-        if self._d2t is not None:
-            return False
-        lm_head = draft_model.lm_head
-        return _sharded_head(lm_head) and m3_draft_step_kernel.head_supported(lm_head)
-
-    def _m3_draft_ar_norm(
-        self,
-        draft_model: M3Eagle3Draft,
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        norm_key: str,
-        pushed: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """One drafter boundary of the fused draft loop: the multicast all-reduce + residual + RMSNorm in its drafter
-        form (``DRAFT_MC_AR``; bitwise the stock boundary), else the built-in path (``M3Eagle3Draft.ar_norm``). The
-        choice depends on shapes and a collectively created workspace only, so the TP ranks agree. ``pushed``: the
-        projection already pushed its rows into the all-reduce (``DRAFT_AR_PUSH``)."""
-        rows = x.shape[0]
-        path = DRAFT_MC_AR.path
-        if DRAFT_MC_AR.covers(rows):
-            workspace = m3_mc_allreduce.get_workspace(self.mapping, x.shape[-1])
-            out = None
-            if workspace is not None:
-                out = m3_mc_allreduce.m3_mc_allreduce_norm(
-                    x.contiguous(),
-                    residual.contiguous(),
-                    draft_model.w[norm_key],
-                    draft_model.rms_eps,
-                    workspace,
-                    use_pdl=get_env_enable_pdl(),
-                    drafter_norm=True,
-                    carveout=DRAFT_MC_AR_CARVEOUT,
-                    prepushed=2 if pushed else 0,
-                    drafter_cluster=DRAFT_MC_AR_CLUSTER,
-                )
-            if out is not None:
-                taken(
-                    path,
-                    rows,
-                    "drafter boundary (cluster kernel)"
-                    if DRAFT_MC_AR_CLUSTER
-                    else "drafter boundary (row kernel)",
-                )
-                if pushed:
-                    taken(DRAFT_AR_PUSH_PATH, rows, "the projection pushed its rows (prepushed 2)")
-                elif DRAFT_AR_PUSH:
-                    uncovered(
-                        DRAFT_AR_PUSH_PATH,
-                        "the boundary's projection did not push (the AR pushes x)",
-                    )
-                return out
-            if pushed:
-                raise RuntimeError(
-                    "the drafter's rows were pushed into a boundary all-reduce that did not run"
-                )
-            missed(path, rows, "the multicast all-reduce workspace or operand layout")
-        return draft_model.ar_norm(x, residual, norm_key)
-
-    def _m3_arm_draft_push(self, weight: torch.Tensor, rows: int) -> None:
-        """``DRAFT_AR_PUSH``: let the projection ``weight``'s next low-M split-K call push its rows into the boundary
-        all-reduce that ``_m3_draft_ar_norm`` then runs (the multicast path only; shapes and a collectively created
-        workspace decide it, so the TP ranks agree)."""
-        if not (DRAFT_AR_PUSH and DRAFT_MC_AR.covers(rows)):
-            return
-        workspace = m3_mc_allreduce.get_workspace(self.mapping, weight.shape[0])
-        if workspace is not None:
-            _draft_lowm_kernel.arm_push(weight, workspace, rows)
-
-    def _m3_fused_loop_ok(
-        self, attn_metadata, spec_metadata, batch_size: int, draft_model: Optional[M3Eagle3Draft]
-    ) -> bool:
-        """Whether this step drafts with the fused loop: a decode-only step the fused verify or the seed prepared
-        (``_m3_first_gather_ids``) with the fused first draft inputs, a supported drafter, a (draft length, requests)
-        ``DRAFT_STEP`` covers, the prebuilt head and the exchange workspace. Host state only, so the TP ranks
-        agree."""
-        if (
-            self._m3_first_gather_ids is None
-            or not self._m3_fused_first_inputs
-            or draft_model is None
-        ):
-            return False
-        path = DRAFT_STEP.path
-        if not self._m3_drafter_supported(draft_model) or not hasattr(
-            attn_metadata, "kv_lens_cuda"
-        ):
-            uncovered(
-                path, "the drafter or its attention metadata is not one the fused loop serves"
-            )
-            return False
-        draft_len = spec_metadata.runtime_draft_len
-        if not DRAFT_STEP.covers((draft_len, batch_size)):
-            uncovered(path, f"draft length {draft_len} at {batch_size} requests")
-            return False
-        head = self._m3_draft_head
-        if head is None or head.weight is not draft_model.lm_head.weight:
-            missed(
-                path,
-                batch_size,
-                "the drafter head's streamed copy is not built for its current weight (prebuild)",
-            )
-            return False
-        if m3_draft_step_kernel.workspace(self.mapping, head.wf.device) is None:
-            capture_missed(path, None, "the draft-step exchange workspace")
-            return False
-        return True
-
-    def _forward_draft_loop(
-        self,
-        inputs,
-        attn_metadata,
-        spec_metadata,
-        draft_model,
-        draft_kv_cache_manager,
-        num_contexts,
-        num_gens,
-        batch_size,
-        num_accepted_tokens,
-        original_all_rank_num_tokens,
-        resource_manager,
-        accepted_tokens,
-        pre_draft_seq_lens,
-    ):
-        """The fused draft loop on a step it covers (``_m3_fused_loop_ok``), else the in-tree loop."""
-        if self._m3_fused_loop_ok(attn_metadata, spec_metadata, batch_size, draft_model):
-            next_draft_tokens = self._m3_fused_draft_loop(
-                inputs,
-                attn_metadata,
-                spec_metadata,
-                draft_model,
-                draft_kv_cache_manager,
-                batch_size,
-                num_accepted_tokens,
-            )
-            return next_draft_tokens, None
-        return super()._forward_draft_loop(
-            inputs,
-            attn_metadata,
-            spec_metadata,
-            draft_model,
-            draft_kv_cache_manager,
-            num_contexts,
-            num_gens,
-            batch_size,
-            num_accepted_tokens,
-            original_all_rank_num_tokens,
-            resource_manager,
-            accepted_tokens,
-            pre_draft_seq_lens,
-        )
-
-    def _m3_fused_draft_loop(
+    def _fused_draft_loop(
         self,
         inputs,
         attn_metadata,
@@ -5401,37 +4344,34 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         draft_kv_cache_manager,
         batch_size: int,
         num_accepted_tokens,
+        gather_ids: torch.Tensor,
+        next_new: Optional[torch.Tensor],
     ):
         """Mirrors Eagle3OneModelWorker._forward_linear_draft_loop for a decode-only Eagle3 step, with each pass's
-        glue fused (see ``_m3_fused_loop_ok``):
+        glue fused (``SpecStep.fused_loop``):
 
         * the draft input -- the embedding lookup, the layer's input norm and hidden norm and their concat -- in one
-          launch (``m3_spec_tail.draft_input``; the second pass gathers the last accepted rows there);
-        * the drafter layer's attention and MLP, each followed by the all-reduce with the residual add and the next
-          RMSNorm (the post-attention norm, then the drafter's final norm);
+          launch (``m3_draft_input``; the second pass gathers the last accepted rows there);
+        * the drafter layer's attention and MLP (``fused_attention`` / ``fused_mlp``), each followed by the drafter
+          boundary op: the all-reduce with the residual add and the next RMSNorm (the post-attention norm, then the
+          drafter's final norm), fed by the projection's push where its multicast form runs;
         * one kernel for the BF16 head over the head rows (pass 0: the last accepted row of each request), the
           cross-rank argmax and the bookkeeping the in-tree loop does between passes: the draft token, the next pass's
           input id and position, the draft KV lengths (and pass 0's sequence lengths) (``m3_draft_step``).
 
-        The host metadata transitions are the in-tree loop's. The drafts land in columns 1.. of the step's next-input
-        tokens (column 0 is the last accepted token), which ``_forward_impl`` returns as they lie.
-        """
+        ``gather_ids``: the first pass's head rows; ``next_new``: the next step's input tokens with column 0 written by
+        the fused verify, or None after an in-tree verify (column 0 is then the first-pass input at the gather row).
+        The host metadata transitions are the in-tree loop's. Returns (the drafts: columns 1.. of the next step's
+        input tokens, those tokens)."""
         draft_len = spec_metadata.runtime_draft_len
         table = draft_model.embed_table
         dev = table.device
-        head = self._m3_draft_head
-        gather_ids = self._m3_first_gather_ids
-        ids = inputs["input_ids"]
+        handles = self.handles
+        boundary = handles.boundary
+        ids = inputs["input_ids"].to(torch.int32)
         hidden = inputs["hidden_states"]
-        pos = inputs["position_ids"]
-        if ids.dtype != torch.int32:
-            ids = ids.to(torch.int32)
-        if pos.dtype != torch.int32:
-            pos = pos.to(torch.int32)
-        num_acc = num_accepted_tokens[:batch_size]
-        if num_acc.dtype != torch.int32:
-            num_acc = num_acc.to(torch.int32)
-        next_new = self._m3_next_new
+        pos = inputs["position_ids"].to(torch.int32)
+        num_acc = num_accepted_tokens[:batch_size].to(torch.int32)
         if next_new is None:
             # Seeded from the in-tree acceptance: the last accepted token is the first-pass input at the gather row.
             next_new = torch.empty((batch_size, draft_len + 1), dtype=torch.int32, device=dev)
@@ -5439,45 +4379,42 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         draft_tokens = next_new[:, 1:]
         w = draft_model.w
         eps = draft_model.rms_eps
+        h_width = table.shape[1]
 
         with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager) as md:
             for i in range(draft_len):
-                x, residual = m3_spec_tail.draft_input(
+                m = ids.shape[0]
+                x = torch.empty((m, 2 * h_width), dtype=table.dtype, device=dev)
+                residual = torch.empty((m, h_width), dtype=table.dtype, device=dev)
+                # Draft step index: the second pass reads the first pass's head rows.
+                x, residual = m3_draft_input(
                     ids,
                     table,
                     hidden,
                     gather_ids if i == 1 else None,
                     w["in_norm"],
-                    eps,
                     w["hidden_norm"],
                     eps,
-                )
-                taken(DRAFT_INPUT.path, x.shape[0])
-                rows = x.shape[0]
-                self._m3_arm_draft_push(w["o"], rows)
-                h = draft_model.attention(x, md, reduce=False)
-                h, residual = self._m3_draft_ar_norm(
-                    draft_model,
-                    h,
+                    eps,
+                    x,
                     residual,
-                    "post_norm",
-                    pushed=_draft_lowm_kernel.take_pushed(h),
+                    True,
                 )
-                self._m3_arm_draft_push(w["dn"], rows)
-                h = draft_model.mlp(h, reduce=False, silu_cpp=True)
-                h, to_save = self._m3_draft_ar_norm(
-                    draft_model,
-                    h,
-                    residual,
-                    "final_norm",
-                    pushed=_draft_lowm_kernel.take_pushed(h),
+                h, pushed = draft_model.fused_attention(x, md, boundary)
+                h, residual = m3_draft_boundary_allreduce_norm(
+                    h, residual, w["post_norm"], boundary, pushed
+                )
+                h, pushed = draft_model.fused_mlp(h, boundary)
+                h, to_save = m3_draft_boundary_allreduce_norm(
+                    h, residual, w["final_norm"], boundary, pushed
                 )
                 if draft_model.return_hidden_post_norm:
                     to_save = h
                 ids_next = torch.empty(batch_size, dtype=torch.int32, device=dev)
                 pos_next = torch.empty(batch_size, dtype=torch.int32, device=dev)
-                if not m3_draft_step_kernel.draft_step(
-                    head,
+                # Draft step index: pass 0 reads the gather rows, rolls the KV lengths back and sets the lengths.
+                m3_draft_step_kernel.draft_step(
+                    handles.head,
                     h,
                     batch_size,
                     gather_ids if i == 0 else None,
@@ -5491,28 +4428,20 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
                     num_acc if i == 0 else None,
                     md._seq_lens_cuda if i == 0 else None,
                     draft_len,
-                ):
-                    raise RuntimeError(
-                        "M3 fused draft step unavailable after _m3_fused_loop_ok() accepted the step"
-                    )
-                taken(DRAFT_STEP.path, batch_size, f"draft length {draft_len}")
+                )
                 ids, pos, hidden = ids_next, pos_next, to_save
                 if i == 0:
                     # The draft step set the device sequence lengths to 1 and rolled the KV lengths back.
                     md._seq_lens[:batch_size].fill_(1)
                     md.on_update()
-                    has_kv_cache = md.kv_cache_manager is not None
-                    if has_kv_cache and hasattr(md, "host_request_types"):
-                        md.host_request_types[: md.num_contexts].fill_(1)
-                    if has_kv_cache:
-                        md.num_contexts = 0
-                        self._prepare_flash_mla_generation_layout(md, 0, batch_size)
+                    md.host_request_types[: md.num_contexts].fill_(1)
+                    md.num_contexts = 0
+                    self._prepare_flash_mla_generation_layout(md, 0, batch_size)
                     md.update_for_spec_dec()
                     md.use_spec_decoding = False
                 else:
                     md.update_for_spec_dec()
-        self._m3_next_new_tokens = next_new
-        return draft_tokens
+        return draft_tokens, next_new
 
 
 def _build_speculation(shell, model_config: ModelConfig):
@@ -5556,11 +4485,11 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
         pack_in_graph=STEP_PACK_IN_GRAPH,
         pack_early_copy=STEP_PACK_EARLY_COPY,
         pack_step_epoch=STEP_PACK_EPOCH,
-        pack_prologue_op=m3_step_prologue if STEP_PACK_CPP_PROLOGUE else None,
+        pack_prologue_op=m3_step_prologue,
         skip_unchanged_h2d=STEP_SKIP_UNCHANGED_H2D,
-        h2d_changed_span=STEP_H2D_CHANGED_SPAN,
-        kv_lens_update_once=STEP_KV_LENS_UPDATE_ONCE,
-        spec_offsets_op=m3_spec_offsets if STEP_SPEC_OFFSETS_ONE_LAUNCH else None,
+        h2d_changed_span=True,
+        kv_lens_update_once=True,
+        spec_offsets_op=m3_spec_offsets,
         loop_on_execution_stream=STEP_LOOP_ON_EXECUTION_STREAM,
         merge_tuned_tactics_across_ranks=STEP_MERGE_TUNED_TACTICS,
         skip_greedy_rng_upload=STEP_SKIP_GREEDY_RNG_UPLOAD,
@@ -5597,12 +4526,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
-        )
         # The fused all-reduces run the family library's fixed copies: an installation without the library
-        # refuses here (NoTarget), and modeling_v2='auto' keeps the built-in model.
+        # raises NoTarget here, after routing chose this target.
         family_ops()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
@@ -5637,7 +4562,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
                 spec_fold = M3SpecStepFold(
                     in_forward=STEP_SPEC_FOLD_IN_FORWARD,
                     store_copy_wait=STEP_SPEC_STORE_COPY_SIDE,
-                    cpp_tail=STEP_FOLD_TAIL_CPP,
+                    cpp_tail=True,
                 )
         self._spec_fold = spec_fold
         self.runtime_hooks = _runtime_hooks(spec_fold)
@@ -5658,20 +4583,20 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
 
     def cache_derived_state(self) -> None:
         """Build the targets and every decode kernel once the weights are real, before the executor's warmup; with
-        speculation also the drafter layer's full-context decode attention (``DRAFTER_FULLCTX``), the fused verify's
-        coded target head, the fused draft loop's head copy and the drafter's low-M GEMMs (``DRAFT_LOWM``)."""
+        speculation also the drafter layer's full-context decode attention (``DRAFTER_FULLCTX``), the fused draft
+        loop's head copy and the drafter's low-M GEMMs (``DRAFT_LOWM``)."""
         super().cache_derived_state()
         self.model.post_load_weights()
         draft = self.draft_model
-        if draft is not None and DRAFTER_FULLCTX.keys:
+        if draft is not None:
             path = DRAFTER_FULLCTX.path
             installed = _drafter_attn_kernel.install(
                 draft,
                 {k: FULLCTX_DECODE_RECIPES[k] for k in DRAFTER_FULLCTX.keys},
                 FULLCTX_DECODE_MAX_KV_LEN,
                 FULLCTX_DECODE_OWN_REDUCER and _fullctx_decode_kernel.has_own_reducer(),
-                get_env_enable_pdl(),
-                fused_rope_mode=(DRAFTER_ROPE_MODE if DRAFTER_ROPE_FUSED else None),
+                PDL,
+                fused_rope_mode=DRAFTER_ROPE_MODE,
                 on_rope_taken=lambda rows, what: taken(DRAFTER_ROPE_PATH, rows, what),
                 on_taken=lambda rows: taken(path, rows),
                 on_uncovered=lambda reason: uncovered(path, reason),
@@ -5679,16 +4604,15 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
             )
             logger.info(f"[M3 prebuild] {path} installed on {installed} drafter attention layer(s)")
         if self.spec_worker is not None:
-            self.spec_worker.prebuild(self.lm_head, draft)
-            if draft is not None:
-                # The drafter linears' low-M kernels, before the warmup.
-                start = time.perf_counter()
-                built = draft.prebuild_linears()
-                torch.cuda.synchronize()
-                logger.info(
-                    "[M3 prebuild] drafter low-M GEMMs built before warmup: %d calls, %.1f s"
-                    % (built, time.perf_counter() - start)
-                )
+            # The drafter linears' low-M kernels, then every resource of the worker's fused paths, before the warmup.
+            start = time.perf_counter()
+            built = draft.prebuild_linears()
+            torch.cuda.synchronize()
+            logger.info(
+                "[M3 prebuild] drafter low-M GEMMs built before warmup: %d calls, %.1f s"
+                % (built, time.perf_counter() - start)
+            )
+            self.spec_worker.build_handles(self.lm_head, draft)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
@@ -5715,22 +4639,17 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
         has_context = attn_metadata.num_contexts != 0
         worker = self.spec_worker
         capture = _plain_capture
-        if worker is not None:
-            capture = worker.capture_hidden_states
-            if spec_metadata is not None:
-                worker.arm_capture_norm(
-                    attn_metadata, spec_metadata, self.lm_head, self.draft_model
-                )
+        capture_target = None
+        step = None
+        if worker is not None and spec_metadata is not None:
+            # This Eagle3 step's plan, from host state, before the target forward (its captures follow it).
+            step = worker.prepare_step(attn_metadata, spec_metadata)
+            capture = step.capture
+            if step.capture_norm is not None:
+                capture_target = step.capture_target
         capture_for_core = capture
-        if (
-            worker is not None
-            and spec_metadata is not None
-            and has_context
-            and is_torch_compiling()
-        ):
-            assert worker._m3_capture_norm is None and worker._m3_fc_early_drafter is None, (
-                "compiled prefill requires plain Eagle3 capture"
-            )
+        if step is not None and has_context and is_torch_compiling():
+            # A step with context rows never arms the capture norm (it is not decode-only).
             capture_for_core = _modeling_support._prepare_prefill_eagle3_capture(spec_metadata)
         hidden_states = self.model(
             attn_metadata=attn_metadata,
@@ -5741,7 +4660,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
             inputs_embeds=inputs_embeds,
             spec_metadata=spec_metadata,
             capture=capture_for_core,
-            capture_target=worker.capture_target if worker is not None else None,
+            capture_target=capture_target,
             **kwargs,
         )
         if getattr(attn_metadata, "csa2_remote_tail_mode", None) == "source":
@@ -5757,7 +4676,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
                 hidden_states, self.lm_head, attn_metadata, return_context_logits
             )
         # The fused verify computes this rank's logits shard itself and needs no gathered logits.
-        if worker.tail_eligible(attn_metadata, spec_metadata, self.lm_head):
+        if step.verify is not None:
             logits = None
         else:
             logits = self.logits_processor.forward(
@@ -5779,6 +4698,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
             spec_metadata=spec_metadata,
             draft_model=self.draft_model,
             resource_manager=resource_manager,
+            step=step,
         )
         spec_fold = self._spec_fold
         if (

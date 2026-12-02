@@ -9,6 +9,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 
 def padded_rows(src: torch.Tensor, width: int) -> torch.Tensor:
@@ -45,7 +46,7 @@ class M3SlotScatter(OpWrapper):
     """
 
     def __call__(self, slots, sa, da, sb, db, sl, dl, sd, dd):
-        torch.ops.trtllm.minimax_m3_slot_scatter(slots, sa, da, sb, db, sl, dl, sd, dd)
+        family_ops().minimax_m3_slot_scatter(slots, sa, da, sb, db, sl, dl, sd, dd)
 
     def reference(self, slots, sa, da, sb, db, sl, dl, sd, dd):
         """The four destinations after the call, on copies."""

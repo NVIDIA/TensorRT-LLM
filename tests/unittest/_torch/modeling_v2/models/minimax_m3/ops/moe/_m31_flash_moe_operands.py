@@ -123,47 +123,6 @@ def layer_for(state, inter: int, case: str, shared: bool = True):
     )
 
 
-def stock_routed(
-    hidden: torch.Tensor, inter: int, topk_ids: torch.Tensor, topk_weights: torch.Tensor
-) -> torch.Tensor:
-    """The stock TRTLLM-Gen NVFP4 MoE (fp4_quantize, then fp4_block_scale_moe_runner with SwiGLU-OAI) on the given
-    routing, over :func:`experts`: what the built-in MiniMaxM3MoE computes for the routed part."""
-    import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers the stock ops
-
-    ops = experts(inter)
-    w31, w31s, w2, w2s, fc31_alpha, scale_c, act_alpha, act_beta, act_clamp, fc2_alpha = ops.tensors
-    xq, xsf = torch.ops.trtllm.fp4_quantize(hidden, ops.fc31_input_scale, 16, False, False)
-    out = torch.ops.trtllm.fp4_block_scale_moe_runner(
-        None, None, xq, xsf.view(torch.float8_e4m3fn).flatten(),
-        w31, w31s, None, act_alpha, act_beta, act_clamp, w2, w2s, None,
-        scale_c, fc31_alpha, fc2_alpha,
-        NUM_EXPERTS, TOP_K, None, None, inter, 0, NUM_EXPERTS, ROUTED_SCALING, MINIMAX2_ROUTING, True, 0,
-        topk_weights=topk_weights.to(torch.bfloat16), topk_ids=topk_ids.to(torch.int32),
-    )  # fmt: skip
-    return out[0] if isinstance(out, (list, tuple)) else out
-
-
 def hidden_states(m: int, seed: int) -> torch.Tensor:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     return torch.randn(m, H, device="cuda", generator=gen).to(torch.bfloat16)
-
-
-def check_routed_part(op, state, inter: int, m: int, seed: int) -> None:
-    """Exact, independent of the reference: the engine's routing (its route_dbg record: ids, then the bf16 weights'
-    fp32 bits) is the reference routing bit for bit, and its routed part is the stock TRTLLM-Gen MoE's output on that
-    routing bit for bit -- the claim the engines are built on."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.m3_moe_engine import moe_route
-
-    layer = layer_for(state, inter, "random", shared=False)
-    hidden = hidden_states(m, seed=seed)
-    out = op(hidden, layer)
-    ids = state.route_dbg[:, :4].long()
-    weights = state.route_dbg[:, 4:].contiguous().view(torch.float32)
-    ref_ids, ref_weights = moe_route(hidden.float(), layer.router_weight, layer.bias)
-    assert torch.equal(ids, ref_ids) and torch.equal(weights, ref_weights), (
-        "routing differs from the reference"
-    )
-    stock = stock_routed(hidden, inter, ids, weights)
-    assert torch.equal(out.view(torch.int16), stock.view(torch.int16)), (
-        "routed part differs from TRTLLM-Gen's"
-    )

@@ -15,6 +15,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops, target_ops
 
 from ....ops.attention.sparse_reference import _E2M1 as _E2M1
 from ....ops.attention.sparse_reference import dequant_nvfp4_pages as _dequant_nvfp4_pages
@@ -224,9 +225,9 @@ class M3SparseDecodeLc8(OpWrapper):
         # merge_once: this target's copy of the op (minimaxM3Sm107Tp8/sparseDecodeLc8m.cu), whose split-K merge forms
         # the 16 weights once per CTA (same values, same order: bitwise the image op's output).
         lc8 = (
-            torch.ops.trtllm.minimax_m3_sm107_tp8_sparse_decode_lc8
+            target_ops("minimax_m3_nvfp4__sm_107__tp8").minimax_m3_sm107_tp8_sparse_decode_lc8
             if merge_once
-            else torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8
+            else family_ops().minimax_m3_tp8_sparse_decode_lc8
         )
         # prefetch: up to two read-only tensors this target's op pulls into L2 (a hint; the image op takes none).
         # next_kv: (this layer's id buffer, the next sparse layer's, its K / V pools and block scales), target op only.

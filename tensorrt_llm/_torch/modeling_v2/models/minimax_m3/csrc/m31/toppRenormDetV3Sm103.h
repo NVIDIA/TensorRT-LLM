@@ -58,7 +58,7 @@ namespace minimaxM31
 //! threshold on those rows too, so every row is bitwise FlashInfer's deterministic output (which drops tail buckets on
 //! some top_p = 1 rows).
 //! chainPrefetch (TOPP_V6, default on): on sm_107 each chain loads its own values straight from global memory (the same
-//! adds in the same order); false (the TOPP_V6 kill switch) runs the staged loop on every device.
+//! adds in the same order); false runs the staged loop on every device.
 //! Workspace: toppRenormDetV3WorkspaceBytesPerRow() x rows bytes, ZERO-initialized once before the first launch,
 //! then reused as is (CUDA-graph safe) by any mix of the flags. Launches sharing one workspace must be stream-ordered.
 cudaError_t invokeToppRenormDetV3(float const* probs, float* out, float const* topP, int rows, int d, int ctasPerRow,

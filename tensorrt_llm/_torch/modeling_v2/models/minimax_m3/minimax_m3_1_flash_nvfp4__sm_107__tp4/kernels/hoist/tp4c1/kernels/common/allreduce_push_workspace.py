@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import torch
 
-from ...runtime.knobs import KNOBS as _K
-
 _st = {}
 
 
@@ -23,22 +21,9 @@ def _bucket(t):
 
 
 def push_workspace(t):
-    """(all-reduce ext, workspace) a pushing producer and its boundary share; H3_OWN_WS=1 gives the pair a private
-    workspace (same ext, exact mode, unicast) so no other producer/consumer pair interleaves on its bucket slots."""
-    gb = _g3()
-    ext, wss = gb._pr(1)
-    b = _bucket(t)
-    if _K.get("H3_OWN_WS", "0") != "1":
-        return ext, wss[b]
-    key = f"own{b}"
-    if key not in _st:
-        import torch.distributed as dist
-
-        hdl = torch.empty(64, dtype=torch.uint8)
-        w = ext.ws_create(dist.get_rank(), dist.get_world_size(), b, hdl, 1)
-        gb._gather_open(ext, w, hdl)
-        _st[key] = w
-    return ext, _st[key]
+    """(all-reduce ext, workspace) a pushing producer and its boundary share: the shared bucket of rows t."""
+    ext, wss = _g3()._pr(1)
+    return ext, wss[_bucket(t)]
 
 
 def push_spec(t):

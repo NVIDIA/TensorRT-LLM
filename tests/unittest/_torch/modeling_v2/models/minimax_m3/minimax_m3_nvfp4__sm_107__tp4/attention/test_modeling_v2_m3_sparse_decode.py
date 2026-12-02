@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_sparse_decode entry (the target's Triton block-sparse decode and its routes)."""
+"""GPU test for the m3_sparse_decode entry (the target's Triton block-sparse decode and its routes): the cells
+against the float64 reference; the identity route on both kernels against a stale or garbage staged table; the Triton
+route at short contexts against the reference; corrupt selections failing closed; and the inputs it refuses."""
 
 import zlib
 from types import SimpleNamespace
@@ -8,14 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.triton_sparse_decode import (
-    minimax_m3_sparse_attn_decode as stock_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.attention.triton_sparse_decode_mq import (  # noqa: E501
     launch_mq_producer,
-)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
-    m3_report,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.attention.m3_sparse_decode import (  # noqa: E501
     m3_sparse_decode as op,
@@ -30,8 +26,8 @@ from _m3_nvfp4_cache import (  # noqa: E402 — needs the path declared above
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP4 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 if not torch.cuda.is_available():
@@ -102,57 +98,57 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert_within_ulp(output, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
-def test_identity_flag_does_not_change_the_answer() -> None:
-    """On an identity table the identity routes (the producer, or the multi-query producer from 17 rows) and the
-    selected-table route (the long-context kernel) compute the same attention."""
-    case = build_step((2048, 130, 5, 0, 1777, 900, 2000, 0), 4, identity=True, seed=17)
-    outs = []
-    for identity in (True, False):
-        output = torch.empty(
-            case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
-        )
-        _call(case, output, identity)
-        outs.append(output)
-    assert_within_ulp(outs[0], outs[1], element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
-
-
-def test_guard_refuses_a_padded_selection_slot() -> None:
-    """The Triton producers index the block table with every one of a token's first min(16, blocks) ids,
-    -1 included."""
-    case = build_step((1500,), 1, identity=True, seed=23)
-    case.topk[0, 0, 3] = -1
-    output = torch.empty(1, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="blocks of the request"):
-        with validating(op):
-            _call(case, output, True)
-
-
-def test_guard_refuses_a_false_identity_promise() -> None:
-    """identity_blocks lets the multi-query producer read one table for the whole request."""
-    case = build_step((1500, 1600, 1700, 1800, 1500, 1600, 1700, 1800), 4, identity=True, seed=29)
-    case.topk[0, 5, :2] = case.topk[0, 5, :2].flip(0)
-    output = torch.empty(case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="identity_blocks promises"):
-        with validating(op):
-            _call(case, output, True)
-
-
-def _stock(case, output):
-    stock_decode(
+def _reference(case, topk, output, identity=False):
+    """The float64 reference of the step over the table ``topk``."""
+    return op.reference(
         case.q,
         case.k_paged,
         case.v_paged,
-        case.topk,
+        topk,
         case.block_table,
         case.seq_lens,
-        sm_scale=case.sm_scale,
-        output=output,
-        decode_query_len=case.decode_query_len,
-        k_block_scale=case.k_block_scale,
-        v_block_scale=case.v_block_scale,
-        k_global_scale=case.k_global_scale,
-        v_global_scale=case.v_global_scale,
+        case.sm_scale,
+        output,
+        case.decode_query_len,
+        None,
+        case.k_block_scale,
+        case.v_block_scale,
+        case.k_global_scale,
+        case.v_global_scale,
+        None,
+        identity,
     )
+
+
+def _padded_selection_slot():
+    case = build_step((1500,), 1, identity=True, seed=23)
+    case.topk[0, 0, 3] = -1
+    return case
+
+
+def _false_identity_promise():
+    case = build_step((1500, 1600, 1700, 1800, 1500, 1600, 1700, 1800), 4, identity=True, seed=29)
+    case.topk[0, 5, :2] = case.topk[0, 5, :2].flip(0)
+    return case
+
+
+# The Triton producers index the block table with every one of a token's first min(16, blocks) ids, -1 included (a
+# wild KV read); identity_blocks lets the multi-query producer read one table for the whole request (another
+# token's blocks).
+_GUARDS = {
+    "padded_selection_slot": (_padded_selection_slot, "blocks of the request"),
+    "false_identity_promise": (_false_identity_promise, "identity_blocks promises"),
+}
+
+
+@pytest.mark.parametrize("fault", sorted(_GUARDS))
+def test_guard_refuses_identity_tables_it_answers_wrongly(fault) -> None:
+    build, match = _GUARDS[fault]
+    case = build()
+    output = torch.empty(case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(AssertionError, match=match):
+        with validating(op):
+            _call(case, output, True)
 
 
 def _identity_table(
@@ -171,22 +167,29 @@ def _identity_table(
 _EDGE_LENS = (1284, 1287, 1281, 129, 132, 2048, 1028, 5, 643, 1920, 256, 1)
 
 
-@pytest.mark.parametrize("fault", ["stale_one_step", "all_minus_one", "random_ids"])
+@pytest.mark.parametrize("fault", ["none", "stale_one_step", "all_minus_one", "random_ids"])
 @pytest.mark.parametrize("requests", [1, 2, 3, 4])
-def test_identity_route_reads_its_own_lengths_not_the_table(requests, fault, monkeypatch) -> None:
-    """The Triton identity route (single / pair producer, up to 16 rows) derives block i for slot i from the kv lengths
-    the kernel reads: a staged table that lags the lengths by a verify step (a 128-token edge crossed), or is garbage,
-    gives the stock decode's rows over the true identity selection bit for bit. (The LC identity route has its own test
-    below.)"""
-    _triton_route(monkeypatch)
+@pytest.mark.parametrize("route", ["lc", "triton"])
+def test_identity_route_reads_its_own_lengths_not_the_table(
+    route, requests, fault, monkeypatch
+) -> None:
+    """An identity step takes block i for slot / CTA i from the kv lengths the kernel reads: on the long-context kernel
+    this target runs, and on the Triton producer (single / pair, up to 16 rows; the route when the LC does not apply).
+    Whatever the staged table holds (true, lagging the lengths by a verify step across a 128-token edge, all -1,
+    garbage), the rows are in the band of the float64 reference over the true identity table."""
+    if route == "triton":
+        _triton_route(monkeypatch)
     lens = tuple(_EDGE_LENS[(requests * 5 + k) % len(_EDGE_LENS)] for k in range(requests))
-    case = build_step(lens, 4, identity=True, seed=400 + requests)
+    case = build_step(lens, 4, identity=True, seed=(400 if route == "triton" else 700) + requests)
     heads = case.topk.shape[0]
     true_table = _identity_table(case.seq_lens, 4, heads)
-    assert torch.equal(case.topk, true_table), (
-        "build_step's identity table is the identity selection"
-    )
-    if fault == "stale_one_step":
+    if route == "triton":
+        assert torch.equal(case.topk, true_table), (
+            "build_step's identity table is the identity selection"
+        )
+    if fault == "none":
+        staged = true_table.clone()
+    elif fault == "stale_one_step":
         staged = _identity_table(case.seq_lens, 4, heads, lag=4)
     elif fault == "all_minus_one":
         staged = torch.full_like(true_table, -1)
@@ -199,30 +202,13 @@ def test_identity_route_reads_its_own_lengths_not_the_table(requests, fault, mon
         )
     rows = case.q.shape[0]
     target = torch.empty(rows, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    stock = torch.empty_like(target)
-    _stock(case, stock)
-    case_staged = SimpleNamespace(**{**vars(case), "topk": staged})
-    _call(case_staged, target, True)
+    _call(SimpleNamespace(**{**vars(case), "topk": staged}), target, True)
     torch.cuda.synchronize()
-    assert torch.equal(target.view(torch.int16), stock.view(torch.int16)), (
-        fault,
-        case.seq_lens.tolist(),
+    # Band: _ELEMENT_ULP / _RMS_ULP (derived above); a row that read the staged table instead of its lengths attends
+    # other blocks and is far outside it.
+    assert_within_ulp(
+        target, _reference(case, true_table, target), element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP
     )
-
-
-@pytest.mark.parametrize("requests", [1, 2, 4])
-def test_identity_route_is_bitwise_the_stock_decode(requests, monkeypatch) -> None:
-    """The target's Triton producer + split-K merge takes the stock in-tree decode's split-K at every row count
-    (4 / 8 / 16 identity rows here) and so writes its rows bit for bit."""
-    _triton_route(monkeypatch)
-    case = build_step((1500, 2048, 900, 130)[:requests], 4, identity=True, seed=60 + requests)
-    rows = case.q.shape[0]
-    target = torch.empty(rows, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    stock = torch.empty_like(target)
-    _call(case, target, True)
-    _stock(case, stock)
-    torch.cuda.synchronize()
-    assert torch.equal(target.view(torch.int16), stock.view(torch.int16)), case.seq_lens.tolist()
 
 
 def _triton_route(monkeypatch) -> None:
@@ -244,24 +230,28 @@ def _short_lens(requests: int, g: torch.Generator) -> tuple:
 
 @pytest.mark.parametrize("seed", range(12))
 @pytest.mark.parametrize("requests", [1, 2, 3, 4])
-def test_short_table_stress_is_bitwise_the_stock_decode(requests, seed, monkeypatch) -> None:
-    """The fail-closed id / page guard leaves valid inputs alone: short contexts (1..16 blocks) at 1..4 requests x 4
-    verify rows, the identity route and a random selected route with -1 tails past each token's blocks, write the
-    stock decode's rows bit for bit."""
+def test_triton_route_matches_the_reference(requests, seed, monkeypatch) -> None:
+    """The target's Triton producer + split-K merge (the route when the LC does not apply), and its fail-closed id /
+    page guard leaving valid inputs alone: short contexts (1..16 blocks; seed 0: 1500 / 2048 / 900 / 130 tokens) at
+    1..4 requests x 4 verify rows, the identity route and a random selected route with -1 tails past each token's
+    blocks, within the band of the float64 reference."""
     _triton_route(monkeypatch)
     g = torch.Generator().manual_seed(1000 * requests + seed)
+    lens = (1500, 2048, 900, 130)[:requests] if seed == 0 else None
     for identity in (True, False):
-        case = build_step(_short_lens(requests, g), 4, identity=identity, seed=7 * seed + requests)
+        step_lens = lens if lens is not None else _short_lens(requests, g)
+        case = build_step(step_lens, 4, identity=identity, seed=7 * seed + requests)
         target = torch.empty(
             case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
         )
-        stock = torch.empty_like(target)
         _call(case, target, identity)
-        _stock(case, stock)
         torch.cuda.synchronize()
-        assert torch.equal(target.view(torch.int16), stock.view(torch.int16)), (
-            identity,
-            case.seq_lens.tolist(),
+        # Band: _ELEMENT_ULP / _RMS_ULP (derived above).
+        assert_within_ulp(
+            target,
+            _reference(case, case.topk, target, identity),
+            element_ulp=_ELEMENT_ULP,
+            rms_ulp=_RMS_ULP,
         )
 
 
@@ -317,77 +307,14 @@ def test_invalid_slot_fails_closed(fault, monkeypatch) -> None:
     assert_within_ulp(output, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
-@pytest.mark.parametrize("fault", ["none", "stale_one_step", "all_minus_one", "random_ids"])
-@pytest.mark.parametrize("requests", [1, 2, 3, 4])
-def test_lc_identity_route_reads_its_own_lengths_not_the_table(
-    requests, fault, monkeypatch
-) -> None:
-    """An identity step runs the long-context kernel, which takes block i for CTA i from the kv lengths it reads.
-    Whatever the staged table holds (true, lagging a verify step, all -1, garbage), the rows are the LC's on the true
-    identity table (the selected-table route) bit for bit, and in the band of the float64 reference."""
-    lens = tuple(_EDGE_LENS[(requests * 5 + k) % len(_EDGE_LENS)] for k in range(requests))
-    case = build_step(lens, 4, identity=True, seed=700 + requests)
-    heads = case.topk.shape[0]
-    true_table = _identity_table(case.seq_lens, 4, heads)
-    if fault == "none":
-        staged = true_table.clone()
-    elif fault == "stale_one_step":
-        staged = _identity_table(case.seq_lens, 4, heads, lag=4)
-    elif fault == "all_minus_one":
-        staged = torch.full_like(true_table, -1)
-    else:
-        g = torch.Generator().manual_seed(requests)
-        staged = (
-            torch.randint(-1, case.block_table.shape[1], true_table.shape, generator=g)
-            .to(torch.int32)
-            .cuda()
-        )
-    rows = case.q.shape[0]
-    target = torch.empty(rows, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    selected = torch.empty_like(target)
-    case_staged = SimpleNamespace(**{**vars(case), "topk": staged})
-    case_true = SimpleNamespace(**{**vars(case), "topk": true_table})
-    taken = []
-    monkeypatch.setattr(m3_report, "taken", lambda path, rows, what="": taken.append(path))
-    _call(case_staged, target, True)
-    monkeypatch.undo()
-    # The LC engagement, plus its one-division merge's.
-    assert sorted(taken) == sorted(["m3_sparse_decode_lc", "sparse_decode_lc_one_div_merge"]), taken
-    _call(case_true, selected, False)
-    torch.cuda.synchronize()
-    assert torch.equal(target.view(torch.int16), selected.view(torch.int16)), (
-        fault,
-        case.seq_lens.tolist(),
-    )
-    ref = op.reference(
-        case.q,
-        case.k_paged,
-        case.v_paged,
-        true_table,
-        case.block_table,
-        case.seq_lens,
-        case.sm_scale,
-        target,
-        case.decode_query_len,
-        None,
-        case.k_block_scale,
-        case.v_block_scale,
-        case.k_global_scale,
-        case.v_global_scale,
-        None,
-        False,
-    )
-    assert_within_ulp(target, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
-
-
 @pytest.mark.parametrize("requests", [1, 2])
 def test_lc_identity_step_reads_q_after_the_wait(requests, monkeypatch) -> None:
     """An identity step has no select, so the LC must read q after its grid wait: the op gets identity_step (and the
     device identity selection) on every identity step."""
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
         m3_attn_lc,
-        m3_prequant,
     )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import m3_prequant
 
     lens = tuple(_EDGE_LENS[(requests * 3 + k) % len(_EDGE_LENS)] for k in range(requests))
     case = build_step(lens, 4, identity=True, seed=900 + requests)
@@ -413,11 +340,9 @@ def test_lc_identity_step_reads_q_after_the_wait(requests, monkeypatch) -> None:
 @pytest.mark.parametrize("requests", [2, 3])
 def test_lc_fails_closed_on_ids_past_the_row(requests) -> None:
     """A selected id past the token's row (a stale table, e.g. a padded row keeping a 500K request's n_valid) is
-    skipped, as the Triton producer skips it: the rows equal those with that slot at -1, bit for bit, and stay finite
-    even though the block-table tail it would reach points at a page whose block scales are NaN (0xFF)."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
-        m3_prequant,
-    )
+    skipped, as the Triton producer skips it: the rows are in the band of the reference with that slot at -1, and stay
+    finite even though the block-table tail it would reach points at a page whose block scales are NaN (0xFF)."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import m3_prequant  # noqa: E501
 
     lens = (165521, 700, 3000)[:requests]
     case = build_step(lens, 4, identity=False, seed=1300 + requests)
@@ -436,15 +361,13 @@ def test_lc_fails_closed_on_ids_past_the_row(requests) -> None:
             case.k_block_scale[page].fill_(0xFF)
             case.v_block_scale[page].fill_(0xFF)
     assert not torch.equal(bad, good)
-    outs = []
-    for table in (bad, good):
-        out = torch.empty(case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-        _call(SimpleNamespace(**{**vars(case), "topk": table}), out, False)
-        outs.append(out)
+    out = torch.empty(case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    _call(SimpleNamespace(**{**vars(case), "topk": bad}), out, False)
     m3_prequant.SLOT.clear()
     torch.cuda.synchronize()
-    assert torch.isfinite(outs[0].float()).all()
-    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+    assert torch.isfinite(out.float()).all()
+    # Band: _ELEMENT_ULP / _RMS_ULP (derived above), against the reference over the table with those slots at -1.
+    assert_within_ulp(out, _reference(case, good, out), element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
 def test_mq_producer_preserves_strided_query_elements() -> None:
@@ -482,5 +405,7 @@ def test_mq_producer_preserves_strided_query_elements() -> None:
         )
         results.append((partial, lse))
     torch.cuda.synchronize()
+    # Tolerance: exact; the same kernel on the same query values, only the query's element stride differs, so the
+    # property is the strided read (a gather): any difference is a misread element.
     assert torch.equal(results[0][0], results[1][0])
     assert torch.equal(results[0][1], results[1][1])

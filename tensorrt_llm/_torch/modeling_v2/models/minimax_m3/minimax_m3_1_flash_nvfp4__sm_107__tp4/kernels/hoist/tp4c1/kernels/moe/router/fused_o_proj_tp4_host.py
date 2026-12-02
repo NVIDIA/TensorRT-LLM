@@ -4,16 +4,12 @@
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import os
 from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-
-from ....runtime.knobs import KNOBS as _K
-from ..knobs import knob
 
 NR = 16  # router CTAs
 RE = 8  # experts per router CTA
@@ -24,45 +20,13 @@ HKP = 2048  # padded r-part columns
 NPART = 1
 H = 6144
 THR = 256
+# The router role's rx check (cfg slot 14): 1 traps on an o_proj call / post consume mismatch.
+RX_CHECK = 1
 _st = {}
-_TIMERS = []
-_DBG = []
 
 
 def _rank():
     return dist.get_rank() if dist.is_initialized() else 0
-
-
-def _dump():
-    if _DBG:
-        for li, d in _DBG:
-            v = d.cpu().tolist()
-            if v[0]:
-                print(
-                    f"H9_RA_R8 r{_rank()} L{li}: oep/rxc mismatch recorded (tag {v[1]}, rxc {v[2]})",
-                    flush=True,
-                )
-    if not _TIMERS:
-        return
-    import json
-
-    try:
-        rec = [
-            {
-                "layer": li,
-                "t": t,
-                "router": rs.view(NR, 8).cpu().tolist(),
-                "gemv": g.view(-1, 8).cpu().tolist(),
-            }
-            for li, t, rs, g in _TIMERS
-        ]
-        with open(os.path.join(_K.get("MINI_OUT", "."), f"ra_r{_rank()}.json"), "w") as f:
-            json.dump(rec, f)
-    except Exception as ex:  # noqa: BLE001
-        print(f"H9_RA timers dump failed: {ex!r}", flush=True)
-
-
-atexit.register(_dump)
 
 
 def blobs(router, post_norm, o_w_e4m3, o_sf_u8, rank: int, world: int = 4):
@@ -159,11 +123,6 @@ def selftest(seed: int = 0, t: int = 4) -> dict:
     return out
 
 
-def _ck():
-    hang = _K.get("H9_RH_HANG_DBG", "0") == "1"
-    return int(knob("router_rx_check", "2" if hang else "1"))
-
-
 def _blob_dev(blk, rank):
     from ..engine import router_hoist_weights as hw
 
@@ -208,14 +167,7 @@ def make_oproj_ra4(blk):
         0,
         1,
     )  # TP4: mxpfx at split 2 (K 2048: 8 tiles per CTA, ring 8 = 128 KB)
-    ck = _ck()
-    timed = knob("router_timed", "0") == "1"
-    cfg = (base[:11] + (1,) + base[12:] if timed else base) + (NR, ck)
-    from ...comm.allreduce_norm_quant import route_warp_tp4_host as prr4
-
-    ptrig = prr4.ptrig_on()
-    if ptrig:  # DEV: trigger_early survives the push mode (host._resolve); the post waits at its end (PW 1)
-        cfg = cfg[:10] + (1,) + cfg[11:]
+    cfg = base + (NR, RX_CHECK)
     arspec = k2c._prx_spec(t)
     assert arspec[5] == 4 and arspec[3] == 4, arspec
     rank = arspec[2]
@@ -228,9 +180,6 @@ def make_oproj_ra4(blk):
     lbh.register_counter(oep)
     dbg = torch.zeros(4, dtype=torch.int32, device=dev)
     rstamp = torch.zeros(NR * 8, dtype=torch.int64, device=dev)
-    gt = (
-        torch.zeros(lin.w.shape[0] // 128 * 4 * 8, dtype=torch.int64, device=dev) if timed else None
-    )
     res = blk.residual_mid
     assert res.dtype == torch.bfloat16 and res.shape[-1] == H and res.is_contiguous()
     xq, xsf = blk.h10_oq[:t], blk.h10_osf
@@ -251,10 +200,6 @@ def make_oproj_ra4(blk):
         dtype=torch.int64,
         device=dev,
     )
-    if timed:
-        _TIMERS.append((blk.layer_idx, t, rstamp, gt))
-    if ck == 2:
-        _DBG.append((blk.layer_idx, dbg))
     w = SimpleNamespace(
         blob=a,
         jobs=r,
@@ -277,11 +222,11 @@ def make_oproj_ra4(blk):
         rh_r=1,
         rh_neg=0,
         rh_ck=1,
-        rh_ckdbg=int(ck == 2),
+        rh_ckdbg=0,
         rxc=slot.rxc,
         l_cfg={"ra": NR},
         ra_tab=tab,
-        hold=(dbg, rstamp, gt),
+        hold=(dbg, rstamp),
     )
     # shape check without the push (the ra kernel compiles on fn's first eager call, as h12r_slot / lr)
     assert gemv.m3_mx_gemv(xq, xsf, lin.w, lin.s, cfg=base, use_pdl=True) is not None
@@ -293,12 +238,6 @@ def make_oproj_ra4(blk):
             f"TP4_RA4_OPROJ L{blk.layer_idx} t{t} cfg {list(cfg)} blob {sha} slot {slot.bases_host[0]:#x}",
             flush=True,
         )
-        if ptrig:
-            print(
-                f"M3LL_DEV_OPROJ_PTRIG=1: lr4 o_proj L{blk.layer_idx} ptrig 1 (dependents launch after the wait: "
-                f"GEMV warp 1 + router CTAs)",
-                flush=True,
-            )
 
     def fn():
         hoist._st["rh_building"] = False
@@ -320,7 +259,7 @@ def make_oproj_ra4(blk):
             cfg=cfg,
             use_pdl=True,
             ar=arspec,
-            timers=gt,
+            timers=None,
             ra_tab=tab.data_ptr(),
         )
 

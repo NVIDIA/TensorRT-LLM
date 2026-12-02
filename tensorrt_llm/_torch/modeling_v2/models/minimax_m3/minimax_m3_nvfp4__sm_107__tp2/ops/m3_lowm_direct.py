@@ -4,7 +4,7 @@
 """Register-prefetch BF16 GEMM for low-M, long-K decode shapes.
 
 This target's copy of the installed FlashInfer's ``flashinfer/gemm/kernels/dense_bf16_gemm_direct.py`` with one
-addition, the drafter-boundary push (``ar_push``, modeling's DRAFT_AR_PUSH_DIRECT): after its one store of each output,
+addition, the drafter-boundary push (``ar_push``, M3Eagle3Draft.arm_push): after its one store of each output,
 the owning thread also stores the CTA's column pairs as the boundary all-reduce's canonical exchange words (kernels/
 m3_mc_allreduce) at the call parity, before the kernel's (unchanged, last) release of its dependents. The plain
 kernel and its output are FlashInfer's; only the push variant is called here (``run_direct_dense_push``).

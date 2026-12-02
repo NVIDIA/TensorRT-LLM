@@ -59,7 +59,6 @@ from tensorrt_llm.logger import logger
 
 from ....kernels.m3_moe import M3_MOE_KERNEL_PATH
 from ....m31_moe_sfa_image import fc1_scale_image
-from ...m31_switches import m31_disabled
 
 HIDDEN = 6144  # capacity: fixed: the checkpoint's hidden size
 INTER = 768  # capacity: fixed: the routed experts' width per tp4 rank
@@ -101,12 +100,11 @@ EARLY0_BY_M: Tuple[int, ...] = (1, 1, 1, 1, 1, 1, 1, 0)
 # trailing FC2 after the last hand-off otherwise ends the kernel 3-7 us after the rest; they stream no FC1 instead
 # (1.7 / 0.9 us/call faster at 4 / 8 tokens in the TP4 sweep; bit-identical outputs).
 HEAVY_FC2_ONLY_BY_M: Tuple[int, ...] = (0, 0, 0, 1, 0, 0, 0, 1)
-# HANDOFF (scheduling only; bit-identical outputs; kill switch TRTLLM_M31_DISABLE_MOE_HANDOFF, read at import) by token
+# HANDOFF (scheduling only; bit-identical outputs) by token
 # count (see m3_moe_kernel.py): ``vpoll`` the FC2 B builders poll / assemble only the (slot, token) rows the routing
 # uses; ``epi_vskip`` the FC1 epilogue skips the requant and the split-unit partial exchange of unused pairs (tag-only
 # records); ``b2buf`` FC2 B buffers (0: 2; 3 lets the hand-off run a group further ahead); ``hvpf`` the CTAs with two
 # FC2 blocks (no FC1) L2-prefetch their FC2 weights after the routing; ``lag`` below.
-HANDOFF = not m31_disabled("MOE_HANDOFF")
 # Measured at 1 / 4 / 8 tokens only (SM107 microbench, chain of 8 calls, L2 flushed); on where it won.
 VPOLL_BY_M: Tuple[int, ...] = (0, 0, 0, 1, 0, 0, 0, 1)
 EPI_VSKIP_BY_M: Tuple[int, ...] = (0, 0, 0, 1, 0, 0, 0, 1)
@@ -150,9 +148,6 @@ def flat_applies(num_tokens: int) -> bool:
     return num_tokens <= FLAT_MAX_TOKENS
 
 
-# Byte-balanced FC1 ranges below one unit per CTA (:func:`_fine_ranges`) for groups too small to give every CTA a
-# whole unit; False gives such groups whole units on the CTAs with the least FC2 work.
-FINE_PLAN = True
 # m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag).
 M3_MOE_LAG = 2
 # Phase-lag guard. The kernel hands each group's FC1 completion to its FC2 B builder (warp 5) through fc1_done, a ring
@@ -404,15 +399,14 @@ def make_phase_plan(
     lag: int = 2,
     tail_w: float = 1.0,
     early0: bool = False,
-    fine: bool = FINE_PLAN,
     heavy_fc2_only: bool = False,
 ):
     """The work split of ``m3_moe`` for each distinct-expert count G (4 .. 4 m_max): FC2 32-row output blocks in
     contiguous per-CTA ranges (the same for every group), and per group p (slots 4 p ..) a range of its unit-major FC1
     stages per CTA, balancing the bytes each CTA streams in phase p (FC1 of group p plus FC2 of group p - lag, and the
     trailing FC2s with the last group). Ranges are empty or >= 6 stages (a unit is split over at most two CTAs); a
-    group too small for every CTA gets whole units on the CTAs with the least FC2 work, or (``fine``) byte-balanced
-    ranges of any length with at most one CTA boundary inside a unit (:func:`_fine_ranges`). Returns int32
+    group too small for every CTA gets byte-balanced ranges of any length with at most one CTA boundary inside a unit
+    (:func:`_fine_ranges`) rather than whole units on the CTAs with the least FC2 work. Returns int32
     [4 m_max + 1, num_ctas, m_max + 1] (per group i0 | i1 << 16, then b0 | nb << 16) and the largest block count."""
     gcap = TOP_K * m_max
     nb2 = HIDDEN // 32
@@ -469,7 +463,7 @@ def make_phase_plan(
                     )
                     items[c] -= 1
                     extra -= 1
-            elif fine:
+            else:
                 # water-fill: CTA c streams fc2[c] + w_c item bytes, equal where w_c > 0
                 lo_f, hi_f = 0.0, float(max(fc2) + total * _ITEM_BYTES)
                 for _ in range(100):
@@ -481,10 +475,6 @@ def make_phase_plan(
                 wts = [max(0.0, (hi_f - f) / _ITEM_BYTES) for f in fc2]
                 sw = sum(wts)
                 items = _fine_ranges([w * total / sw for w in wts], total)
-            else:
-                chosen = sorted(sorted(range(num_ctas), key=lambda c: (fc2[c], c))[: total // _S1])
-                for c in chosen:
-                    items[c] = _S1
             i0 = 0
             for c in range(num_ctas):
                 if items[c]:
@@ -494,7 +484,7 @@ def make_phase_plan(
     return plan, max(nbs)
 
 
-# MOE_TAIL_TRIGGER (default on; TRTLLM_M31_DISABLE_MOE_TAIL_TRIGGER restores the teardown release): on a call that
+# MOE_TAIL_TRIGGER (instead of the teardown release): on a call that
 # pushes into the boundary all-reduce, each routed CTA releases the PDL dependents when its weights producer is done
 # (the kernels' PROD_TRIGGER, epoch stored early). Scheduling only. Engine states that logged the taken line, and
 # pushing calls that release at the producer tail (counted at launch, so in eager mode only; a graph replays the
@@ -504,9 +494,7 @@ TAIL_TRIGGER_TAKEN = [0]
 
 
 def prod_trigger_config(config: dict, who: str, num_tokens: int) -> None:
-    """Turns the producer-tail release on in an engine config unless MOE_TAIL_TRIGGER is killed."""
-    if m31_disabled("MOE_TAIL_TRIGGER"):
-        return
+    """Turns the producer-tail release (MOE_TAIL_TRIGGER) on in an engine config."""
     config["prod_trigger"] = 1
     if (who, num_tokens) not in _PROD_TRIGGER_LOGGED:
         _PROD_TRIGGER_LOGGED.add((who, num_tokens))
@@ -535,13 +523,13 @@ class M3MoeState:
         handoff: Optional[bool] = None,
     ):
         """``inter``: the routed intermediate per rank; this engine is built for INTER (768) only. ``handoff``: whether
-        the MOE_HANDOFF tables apply (None: HANDOFF, the kill switch)."""
+        the MOE_HANDOFF tables apply (None: the default, on)."""
         if inter != INTER:
             raise ValueError(
                 f"m3_moe (TP4): routed intermediate {inter} per rank is not supported (only {INTER})"
             )
         self.inter = inter
-        self.handoff = handoff = HANDOFF if handoff is None else bool(handoff)
+        self.handoff = handoff = True if handoff is None else bool(handoff)
         if not 1 <= num_tokens <= 8:
             raise ValueError(f"m3_moe takes 1..8 tokens per call, not {num_tokens}")
         # the phase lag is checked here, at state build, before any allocation or compile
@@ -608,12 +596,10 @@ class M3MoeState:
         # SFA_BULK (with sfa_cp): a stage's FC1 scale atoms are one 2 KB bulk copy from the layer's pre-spliced FC1
         # scale image (m31_moe_sfa_image) instead of 32 lanes x 16 4-byte cp.async; K128: 2 x K128 MMAs per 16 KB stage
         # instead of 4 x K64 (FC1 and the full FC2 k-tiles). Ported from the low-latency reference fused engine;
-        # MOESK (TP4 m 8, R1): -0.479 us / call together (SFA_BULK -0.397, K128 -0.072), bitwise. Kill switches
-        # TRTLLM_M31_DISABLE_MOE_SFA_BULK / TRTLLM_M31_DISABLE_MOE_K128.
-        if self.config["sfa_cp"] and not m31_disabled("MOE_SFA_BULK"):
+        # MOESK (TP4 m 8, R1): -0.479 us / call together (SFA_BULK -0.397, K128 -0.072), bitwise.
+        if self.config["sfa_cp"]:
             self.config["sfa_bulk"] = 1
-        if not m31_disabled("MOE_K128"):
-            self.config["k128"] = 1
+        self.config["k128"] = 1
         if num_tokens not in _SFA_K128_LOGGED:
             _SFA_K128_LOGGED.add(num_tokens)
             logger.info(
@@ -625,18 +611,16 @@ class M3MoeState:
         # the finalize's all-reduce push with its call parities / descriptor preloaded, per token count
         self.config["ar_pre"] = AR_PRE_BY_M[num_tokens - 1]
         # MOE-FINALIZE-DEADSTORE (OUT_SKIP): a pushing call skips the bf16 ``out`` store the pushed
-        # all-reduce never reads (exact: the pushed words are unchanged). Default ON; kill switch
-        # TRTLLM_M31_DISABLE_MOE_OUT_SKIP=1.
-        if not m31_disabled("MOE_OUT_SKIP"):
-            self.config["out_skip"] = 1
-            if num_tokens not in _OUT_SKIP_LOGGED:
-                _OUT_SKIP_LOGGED.add(num_tokens)
-                from tensorrt_llm.logger import logger as _os_log
+        # all-reduce never reads (exact: the pushed words are unchanged).
+        self.config["out_skip"] = 1
+        if num_tokens not in _OUT_SKIP_LOGGED:
+            _OUT_SKIP_LOGGED.add(num_tokens)
+            from tensorrt_llm.logger import logger as _os_log
 
-                _os_log.info(
-                    f"MiniMax-M3.1 MoE engine OUT_SKIP: a pushing call skips the dead bf16 out store "
-                    f"(tokens={num_tokens})"
-                )
+            _os_log.info(
+                f"MiniMax-M3.1 MoE engine OUT_SKIP: a pushing call skips the dead bf16 out store "
+                f"(tokens={num_tokens})"
+            )
         if STAGES_BY_M[num_tokens - 1] > 0:
             self.config["stages"] = STAGES_BY_M[num_tokens - 1]
         if B2_POLL_NS_BY_M[num_tokens - 1] > 0:

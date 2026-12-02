@@ -19,6 +19,8 @@ assert torch.cuda.is_available(), "m3_mc_allreduce_norm requires CUDA devices"
 
 
 # Spawns 4 rank processes over the visible devices; under xdist workers would fight for them.
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the multicast all-reduce + RMSNorm
+# entries' cells, the target's bucket wrappers, guards and CUDA-graph replays over a 4-rank exchange
 @pytest.mark.no_xdist
 def test_m3_mc_allreduce_norm_op_matrix() -> None:
     _rank_job.run("m3_mc_allreduce_norm", directory=Path(__file__).resolve().parent)

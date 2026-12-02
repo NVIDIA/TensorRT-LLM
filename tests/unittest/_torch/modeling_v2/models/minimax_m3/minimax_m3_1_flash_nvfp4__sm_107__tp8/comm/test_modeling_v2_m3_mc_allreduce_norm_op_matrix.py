@@ -22,10 +22,13 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     finalize_partial,
 )
 
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
-    pytest.skip("the sm_107 TP8 target runs on SM107 only", allow_module_level=True)
+if not torch.cuda.is_available():
+    pytest.skip("requires a CUDA device", allow_module_level=True)
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op's: both multicast all-reduce + RMSNorm entries'
+# CELLS against their reference need one process per rank, and the exchange's parities must advance across eager calls
+# and graph replays on every rank at once (each comparison's tolerance is derived in the launcher)
 # Spawns one rank process per device of the world size; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world_size", _rank_job.WORLD_SIZES, ids=lambda w: f"world{w}")
@@ -42,6 +45,6 @@ def test_finalize_partial_rounds_the_routed_sum_before_the_shared_expert() -> No
     scales = torch.full((1, 4), 0.2509765625, dtype=torch.float32)
     shared = torch.full((1, 8), -1.0, dtype=torch.bfloat16)
     out = finalize_partial(fc2, perm, scales, shared)
-    routed = finalize_partial(fc2, perm, scales, None)
-    assert torch.equal(out, shared.clone().add_(routed))
-    assert torch.equal(out, torch.zeros(1, 8, dtype=torch.bfloat16))
+    # Tolerance: atol=2**-10, rtol=0: rounding the routed sum to BF16 first gives exactly 0; adding the shared expert
+    # before the rounding gives 2**-8, which the bound rejects.
+    torch.testing.assert_close(out, torch.zeros(1, 8, dtype=torch.bfloat16), atol=2**-10, rtol=0)

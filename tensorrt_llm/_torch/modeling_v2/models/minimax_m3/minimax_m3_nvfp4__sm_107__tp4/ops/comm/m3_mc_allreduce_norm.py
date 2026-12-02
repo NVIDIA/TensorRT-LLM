@@ -124,8 +124,9 @@ class M3McAllreduceNorm(McAllreduceNormReference):
             )
             for m in range(1, 9)
         ),
-        # The same boundaries on the 8-CTA cluster kernel (opts bit 128, modeling.DRAFT_MC_AR_CLUSTER, launched without
-        # the carveout: 23 | 128), alone and fed by the drafter projection's push (prepushed 2, DRAFT_AR_PUSH).
+        # The same boundaries on the kernel's 8-CTA cluster drafter form (opts bit 128, without the carveout: 23 | 128),
+        # alone and fed by the drafter projection's push (prepushed 2). The target does not launch this form (its
+        # drafter boundary runs the row kernel); the cells keep the kernel's option certified.
         *(
             Cell(
                 why=f"Eagle3 drafter boundary on the cluster kernel at {m} rows, prepushed {pre}",

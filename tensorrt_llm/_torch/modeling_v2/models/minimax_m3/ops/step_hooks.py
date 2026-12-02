@@ -53,10 +53,10 @@ OP_NAMES = {
 #: Where each hook's op lives: the family library carries its fixed copy of the MSA KV-length correction,
 #: TensorRT-LLM the other three.
 _LOOKUPS = {
-    "prologue": lambda: getattr(torch.ops.trtllm, "minimax_m3_sm107_tp8_step_prologue", None),
-    "offsets": lambda: getattr(torch.ops.trtllm, "minimax_m3_sm107_tp8_spec_offsets", None),
+    "prologue": lambda: getattr(family_ops(), "minimax_m3_sm107_tp8_step_prologue", None),
+    "offsets": lambda: getattr(family_ops(), "minimax_m3_sm107_tp8_spec_offsets", None),
     "kv_update": lambda: getattr(family_ops(), "minimax_m3_msa_kv_update", None),
-    "gather": lambda: getattr(torch.ops.trtllm, "minimax_m3_step_gather", None),
+    "gather": lambda: getattr(family_ops(), "minimax_m3_step_gather", None),
 }
 
 
@@ -75,7 +75,8 @@ def ops_available() -> bool:
 def step_prologue(window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int) -> None:
     """``window`` = the pack's device window (an int64 header [host copies, device copies], then one (dst, src, bytes)
     descriptor per copy, host copies first). Writes up to ``max_desc`` copies of each kind, host before device, then
-    zeroes the header; with ``epoch`` increments ``epoch[0]`` once (trtllm::minimax_m3_sm107_tp8_step_prologue)."""
+    zeroes the header; with ``epoch`` increments ``epoch[0]`` once
+    (mv2_minimax_m3::minimax_m3_sm107_tp8_step_prologue)."""
     _op("prologue")(window, epoch, max_desc)
     _engaged("prologue", "step-input prologue: one native launch (pack_prologue_op)")
 
@@ -84,7 +85,7 @@ def spec_offsets(
     pos: torch.Tensor, pos_off: torch.Tensor, kv: torch.Tensor, kv_off: torch.Tensor
 ) -> bool:
     """``pos += pos_off`` and ``kv += kv_off`` (int32 contiguous 1-D views, equal lengths per pair) in one launch
-    (trtllm::minimax_m3_sm107_tp8_spec_offsets): the same wrapping int32 adds the two ATen ops do."""
+    (mv2_minimax_m3::minimax_m3_sm107_tp8_spec_offsets): the same wrapping int32 adds the two ATen ops do."""
     ts = (pos, pos_off, kv, kv_off)
     if (
         any(t.dtype != torch.int32 or t.dim() != 1 or t.stride(0) != 1 or not t.is_cuda for t in ts)
@@ -170,7 +171,7 @@ def msa_kv_update(
 def step_gather(
     new_tok, next_draft, lens, slots, ppi, P, T, D, ids, ids0, draft, d0, pos_off, kv_off, b0
 ) -> bool:
-    """The engine's previous-batch gathers in one launch (trtllm::minimax_m3_step_gather; int32):
+    """The engine's previous-batch gathers in one launch (mv2_minimax_m3::minimax_m3_step_gather; int32):
     ids[ids0 + p*T + t] = new_tok[t, slot_p]; draft[d0 + p*D + d] = next_draft[slot_p, d]; pos_off[i] = lens[ppi[i -
     b0*T]] inside the previous rows' tokens, else 0; kv_off[i] = lens[slot_{i-b0}] - T inside the previous rows, else 0
     (every element of both offset buffers is written). False for other operands."""

@@ -10,6 +10,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: The MSA pool's page: one sparse block is one 128-token KV page.
 TOKENS_PER_BLOCK = 128
@@ -33,7 +34,7 @@ class MsaKvUpdate(OpWrapper):
     It returns None; the cells read the four buffers.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -89,7 +90,7 @@ class MsaKvUpdate(OpWrapper):
         out_cache_loc: torch.Tensor,
         n_valid_blocks: Optional[torch.Tensor],
     ) -> None:
-        torch.ops.trtllm.minimax_m3_msa_kv_update(
+        family_ops().minimax_m3_msa_kv_update(
             kv_lens,
             kv_lens_staged,
             seq_lens,

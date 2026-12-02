@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The decode graph's step-input prologue in one launch (this target's ``RuntimeHooks.pack_prologue_op``)."""
+"""The decode graph's step-input prologue in one launch (the sm_107 targets' ``RuntimeHooks.pack_prologue_op``)."""
 
 from __future__ import annotations
 
@@ -10,11 +10,16 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
+
+#: The op each tensor-parallel width registers. One template (thop/minimaxM3/minimaxM3Sm107StepPrologueOp.cpp)
+#: behind all three; the width only names the op and its error messages, so ``tp`` is the caller's label.
+_OP_NAMES = {tp: f"minimax_m3_sm107_tp{tp}_step_prologue" for tp in (2, 4, 8)}
 
 
 class M3StepPrologue(OpWrapper):
     """``StepInputPack``'s early-copy prologue as one single-CTA C++ launch
-    (trtllm::minimax_m3_sm107_tp4_step_prologue, minimaxM3Sm107Tp4/stepPrologue.cu).
+    (trtllm::minimax_m3_sm107_tp{2,4,8}_step_prologue, the registration of the caller's width ``tp``).
 
     ``window`` is the pack's device window (``gdev``): an int64 header ``[host copies, device copies]``, then one
     ``(dst, src, bytes)`` descriptor per copy, host copies first (a host copy's ``src`` is a byte offset into the
@@ -25,9 +30,9 @@ class M3StepPrologue(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_107})
 
-    # The TP4 decode step's packs: a few dozen host copies of 4 to a few hundred bytes (positions, KV lengths, slots,
-    # the spec sampler's uploads), a handful of device copies (the graph runner's static inputs), some reading what a
-    # host copy of the same window wrote.
+    # The TP2 / TP4 / TP8 decode steps' packs: a few dozen host copies of 4 to a few hundred bytes (positions, KV
+    # lengths, slots, the spec sampler's uploads), a handful of device copies (the graph runner's static inputs), some
+    # reading what a host copy of the same window wrote.
     CELLS: tuple[Cell, ...] = (
         Cell(why="an empty window (a replay with no new upload)", spec=dict(h2d=0, d2d=0)),
         Cell(why="host copies only, odd sizes and alignments", spec=dict(h2d=40, d2d=0)),
@@ -45,11 +50,15 @@ class M3StepPrologue(OpWrapper):
     Destinations are raw addresses; is_valid cannot check them.
     """
 
-    def __call__(self, window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int) -> None:
-        torch.ops.trtllm.minimax_m3_sm107_tp4_step_prologue(window, epoch, max_desc)
+    def __call__(
+        self, window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int, tp: int = 4
+    ) -> None:
+        getattr(family_ops(), _OP_NAMES[tp])(window, epoch, max_desc)
 
-    def reference(self, window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int) -> None:
-        """The default prologue on the same arguments: it writes the same destinations."""
+    def reference(
+        self, window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int, tp: int = 4
+    ) -> None:
+        """The default prologue on the same arguments: it writes the same destinations (``tp`` is only a name)."""
         from tensorrt_llm._torch.pyexecutor.step_inputs import _graph_scatter_kernel
 
         stage_i64 = window.view(torch.int64)
@@ -66,7 +75,9 @@ class M3StepPrologue(OpWrapper):
             )
         window[:16].zero_()
 
-    def is_valid(self, window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int) -> None:
+    def is_valid(
+        self, window: torch.Tensor, epoch: Optional[torch.Tensor], max_desc: int, tp: int = 4
+    ) -> None:
         assert window.dtype == torch.uint8 and window.is_contiguous(), "window: contiguous uint8"
         assert window.numel() >= 16 + 24 * max_desc, "window: header and max_desc descriptors"
         counts = window[:16].view(torch.int64).tolist()

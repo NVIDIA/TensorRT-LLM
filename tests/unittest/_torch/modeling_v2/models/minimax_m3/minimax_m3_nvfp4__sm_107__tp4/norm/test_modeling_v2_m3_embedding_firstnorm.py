@@ -12,10 +12,10 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.norm.m3_embedding_firstnorm import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.norm.m3_embedding_firstnorm_sm107 import (  # noqa: E501
     VOCAB,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.norm.m3_embedding_firstnorm import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.norm.m3_embedding_firstnorm_sm107 import (  # noqa: E501
     m3_embedding_firstnorm as op,
 )
 
@@ -23,8 +23,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP4 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 if not torch.cuda.is_available():
@@ -58,7 +58,7 @@ def test_certified_cells(cell) -> None:
         normed, residual = op(ids, table, weight, EPS, raw, out)
     assert normed.data_ptr() == out.data_ptr() and residual.data_ptr() == raw.data_ptr()
     ref_normed, ref_raw = op.reference(ids, table, weight, EPS, raw, out)
-    # The gather is a copy: exact.
+    # Tolerance: exact; the residual is the gathered table rows, a copy (no floating point arithmetic).
     assert torch.equal(raw.view(torch.int16), ref_raw.view(torch.int16))
     # The norm: the kernel's fp32 sum of squares (warp butterflies, then across 4 warps) and fast rsqrt against an
     # fp64 reference, then x * rstd * w rounded once to bf16. The fp32 side is ~1e-6 relative off, so the two roundings

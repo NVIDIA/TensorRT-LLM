@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the moe/m31_router_tc entry at the MiniMax-M3.1-Flash sm_107 tp2 target's cells (ROUTER48: 2..48
-tokens, logits only or with the NVFP4 activation). The tp4 target's cells are driven by that target's
-``moe/test_modeling_v2_m3_router_tc.py``."""
+"""GPU test for the moe/m31_router_tc entry at the MiniMax-M3.1-Flash sm_107 targets' cells: tp2 (ROUTER48: 2..48
+tokens, logits only or with the NVFP4 activation) and tp4 (the unfused MoE's 9..16-row generation steps, logits
+only); a shape two targets share runs once."""
 
 import zlib
 
@@ -25,7 +25,9 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7
 
 #: The experts' NVFP4 input scale the cells use: 448 * 6 / 8, block scales well inside E4M3.
 SF_SCALE = 336.0
-CELLS = op.CELLS_BY_TP[2]
+CELLS = []
+for _tp, _cells in op.CELLS_BY_TP.items():
+    CELLS += [(_tp, c) for c in _cells if all(c.spec != s.spec for _, s in CELLS)]
 
 
 def _codes(packed: torch.Tensor) -> torch.Tensor:
@@ -33,8 +35,8 @@ def _codes(packed: torch.Tensor) -> torch.Tensor:
     return torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(packed.shape[0], -1)
 
 
-@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:48] for c in CELLS])
-def test_certified_cells(cell) -> None:
+@pytest.mark.parametrize("tp,cell", CELLS, ids=[f"tp{tp}-{c.why[:44]}" for tp, c in CELLS])
+def test_certified_cells(tp, cell) -> None:
     """Logits within 64 fp32 ulps of each row's largest (8 in RMS) of the TF32 product; NVFP4 scales bit-exact and
     codes bit-exact except next to an e2m1 midpoint, where the kernel's approximate reciprocals choose the side
     (and then only by one code)."""

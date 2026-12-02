@@ -15,6 +15,7 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
+from ...kernels import m3_prequant, m3_report
 from ...kernels import triton_sparse_decode as _family
 from ...kernels.triton_sparse_decode import (
     DEVICE_IDENTITY_PATH,
@@ -29,7 +30,7 @@ from ...kernels.triton_sparse_decode import (
     _sm100f_nvfp4_use_linear_softmax,
     resolve_num_topk_chunks,
 )
-from . import m3_attn_lc, m3_prequant, m3_report
+from . import m3_attn_lc
 
 
 class MergeMxfp8:

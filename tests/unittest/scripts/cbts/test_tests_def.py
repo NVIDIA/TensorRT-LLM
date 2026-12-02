@@ -754,7 +754,6 @@ _COHORT_M3_MOE_FILES = {
         "ops/m3_moe/test_modeling_v2_m3_moe_flat_gate.py",
         "ops/m3_moe/test_modeling_v2_m3_moe_sh_take.py",
         "ops/moe/test_modeling_v2_m3_moe_triton_finalize.py",
-        "ops/moe/test_modeling_v2_m3_fp32_router_rows.py",
         "ops/moe/test_modeling_v2_m3_moe_finalize_rows.py",
     ),
     4: (
@@ -885,7 +884,6 @@ def test_modeling_v2_cohort_glm_keeps_stage_specific_gemm_scope(
         pytest.param("comm/test_modeling_v2_m3_allreduce.py", id="sibling-allreduce-test"),
         "ops/comm/_m3_mc_allreduce_norm_op_matrix.py",
         "ops/comm/test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py",
-        "ops/comm/test_modeling_v2_m3_mc_finalize_allreduce_norm.py",
     ],
 )
 def test_modeling_v2_cohort_sm103_collectives_keep_both_directories(

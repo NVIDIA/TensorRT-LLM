@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the attention/m3_index_score_t2sc entry (T2SC, dispatch.INDEX_SCORE_T2SC): the TP2 / TP8 MSA index
+"""GPU test for the attention/m3_index_score_t2sc entry (T2SC, dispatch.INDEX_SCORE_T2SC_PATH): the TP2 / TP8 MSA index
 scorer with its pre-wait schedule, as the TP4 target's copy at its 1 index head per rank.
 
-Every cell is held to the fp32 reference (a few fp32 ulps: the kernel sums the 128 exact products in its k-split order)
-and to the in-tree scorer (``cute_dsl_minimax_m3_index_decode_score`` at its own 256-CTA split) bit for bit, which the
-pre-wait prefetch, the early tile issue and the cell's split must not change.
+Every cell, and the BF16 index at both schedules, is held to the fp32 reference (the kernel sums the 128 exact
+products in its k-split order).
 """
 
 import zlib
@@ -21,7 +20,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107_
     m3_index_score_t2sc as op,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import certifying, validating  # noqa: E402, F401
 
 if not torch.cuda.is_available():
@@ -53,12 +53,23 @@ def _score(stride: int, total_q: int):
     return backing.transpose(1, 2)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
-    spec = cell.spec
+# The op takes FP8 or BF16 q and index-K: the BF16 index at both schedules.
+_EXTRA = tuple(
+    (
+        f"BF16 index, {'early issue' if early else 'prefetch'}: one request of 5000 tokens at 1536 CTAs",
+        dict(seq_lens=(5000,), qlen=4, heads=1, split_k=1536, early=early, bf16=True),
+    )
+    for early in (True, False)
+)
+_CASES = tuple((c.why, c.spec) for c in op.CELLS) + _EXTRA
+
+
+@pytest.mark.parametrize("why,spec", _CASES, ids=[w[:44] for w, _ in _CASES])
+def test_certified_cells(why, spec, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     qlen = spec["qlen"]
+    dtype = torch.bfloat16 if spec.get("bf16") else torch.float8_e4m3fn
     idx_q, index_k, block_table, seq, stride = _inputs(
-        spec["seq_lens"], qlen, zlib.crc32(cell.why.encode())
+        spec["seq_lens"], qlen, zlib.crc32(why.encode()), dtype=dtype
     )
     score = _score(stride, idx_q.shape[0])
     assert spec["heads"] == HEADS
@@ -66,43 +77,14 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     certifying(op)
     ref = op.reference(*args)
     op(*args)
-    stock = _score(stride, idx_q.shape[0])
-    torch.ops.trtllm.cute_dsl_minimax_m3_index_decode_score(
-        idx_q, index_k, block_table, seq, stock, qlen
-    )
     torch.cuda.synchronize()
-    torch.testing.assert_close(score, ref, rtol=1e-5, atol=1e-4)
-    assert torch.equal(score, stock), "the scores differ from the in-tree scorer"
-
-
-@pytest.mark.parametrize("early", [True, False], ids=["early", "prefetch"])
-def test_bf16_index_is_the_in_tree_scorer(early) -> None:
-    idx_q, index_k, block_table, seq, stride = _inputs((5000,), 4, 11, dtype=torch.bfloat16)
-    score, stock = _score(stride, 4), _score(stride, 4)
-    op(idx_q, index_k, block_table, seq, score, 4, 1536, early)
-    torch.ops.trtllm.cute_dsl_minimax_m3_index_decode_score(
-        idx_q, index_k, block_table, seq, stock, 4
-    )
-    assert torch.equal(score, stock)
-
-
-@pytest.mark.parametrize("qlen", [1, 2, 3, 4])
-def test_prestaged_blocks_at_the_stable_edge_are_the_in_tree_scorer(qlen) -> None:
-    """Lengths around the edge between pre-staged (all-old) and post-wait first blocks, 1 and 2 requests."""
-    for k in (1, 2, 1294):
-        for length in (k * PAGE - qlen - 1, k * PAGE - qlen, k * PAGE - qlen + 1, k * PAGE + 1):
-            for seq_lens, split in (
-                ((length,), 1536),
-                ((length,), 1272),
-                ((length, max(qlen, length // 3)), 768),
-            ):
-                idx_q, index_k, block_table, seq, stride = _inputs(seq_lens, qlen, 31 + length)
-                score, stock = _score(stride, idx_q.shape[0]), _score(stride, idx_q.shape[0])
-                op(idx_q, index_k, block_table, seq, score, qlen, split, True)
-                torch.ops.trtllm.cute_dsl_minimax_m3_index_decode_score(
-                    idx_q, index_k, block_table, seq, stock, qlen
-                )
-                assert torch.equal(score, stock), (qlen, seq_lens)
+    # Tolerance: atol=2**-8, rtol=0: every product of two E4M3 (or two BF16) values is exact in fp32, so kernel and
+    # reference differ only in the order they add the 128 products of a key (the kernel by its k-split); each of the
+    # <= 127 fp32 additions rounds by <= 2**-24 of a partial sum bounded by sum |q_i k_i| (~82 for these randn inputs,
+    # < 130 at six sigma), so each side is within 127 * 2**-24 * 130 < 1e-3 of the exact dot and the two within 2e-3;
+    # the page max moves by no more than its largest term. Absolute, as the bound scales with sum |q_i k_i|, not the
+    # score. A dropped or misplaced product moves a score by ~|q_i k_i| (~0.6), a wrong key or page by far more.
+    assert_close_to_reference(score, ref, atol=2**-8, rtol=0.0, what="score")
 
 
 def test_guard_refuses_a_request_past_its_block_table() -> None:

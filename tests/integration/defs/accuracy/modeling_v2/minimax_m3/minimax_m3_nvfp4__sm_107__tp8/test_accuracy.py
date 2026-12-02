@@ -27,6 +27,7 @@ class TestModelingV2MiniMaxM3Nvfp4Sm107Tp8(_MiniMaxM3Target):
     """MiniMax-M3 NVFP4 / sm_107 / tp8: eight Rubin GPUs over two trays (an 8-rank MPI world across the two nodes)."""
 
     TP = 8
+    ACCEPTANCE_KEY = "TestModelingV2MiniMaxM3Nvfp4Sm107Tp8::test_eagle3_gsm8k_and_acceptance"
 
     @skip_not_sm107
     @pytest.mark.skip_less_mpi_world_size(8)

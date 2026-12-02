@@ -53,8 +53,8 @@ struct NoAuxTcFp4QuantStage
 // stages' tails are reset in the same launch. A nonzero padMask[t] (padMask may be null; numTokens bytes otherwise)
 // gives token t's stage row the tail's ids and weights instead of its routing. Each other written value has the bits
 // trtllm::noaux_tc_op and trtllm::fp4_quantize produce. fp32Weight (NOAUX_TC_FP32, default on) computes the routing
-// weights in the FP32 form (the FP64 expression's values without FP64 instructions on the common path); false (its
-// kill switch) evaluates the FP64 expression for every weight.
+// weights in the FP32 form (the FP64 expression's values without FP64 instructions on the common path); false
+// evaluates the FP64 expression for every weight.
 void invokeNoAuxTcFp4QuantStage(float const* scores, float const* bias, __nv_bfloat16 const* hiddenStates,
     float const* globalScale, uint8_t const* padMask, NoAuxTcFp4QuantStage const& stage0,
     NoAuxTcFp4QuantStage const& stage1, int64_t numTokens, int64_t numExperts, int64_t topk, int64_t hiddenSize,

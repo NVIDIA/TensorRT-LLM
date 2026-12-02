@@ -37,11 +37,11 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm.mc_workspace imp
     McAllReduceWorkspace as McAllReduceWorkspace,
 )
 
+from ...kernels import m3_report
 from ..ops.comm.m3_mc_allreduce_norm import m3_mc_allreduce_norm as _allreduce_norm_op
 from ..ops.comm.m3_mc_finalize_allreduce_norm import (
     m3_mc_finalize_allreduce_norm as _finalize_allreduce_norm_op,
 )
-from . import m3_report
 
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
 BUCKETS = (8, 16, 48)  # token capacity of each workspace (grid = bucket * cluster CTAs)
@@ -131,7 +131,7 @@ def m3_mc_allreduce_norm(
     bucket only, x only, no MXFP8 copy. With ``quant`` the normed row is also published,
     MXFP8-quantized, to m3_prequant.SLOT for the next MXFP8 GEMM. ``capture`` = (out [>= M, H] view, fc_norm weight
     [H], eps): the boundary also writes the Eagle3 capture of the updated residual, bit for bit
-    m3_spec_tail.capture_norm (CAPTURE_NORM_IN_BOUNDARY; not with ``drafter_norm``).
+    m3_spec_tail.capture_norm (not with ``drafter_norm``).
 
     A None makes the caller take another collective, so it must be the same on every TP rank. It is: it depends only
     on the shapes, dtypes and layouts of the operands (the same code builds them on every rank) and on whether the
@@ -178,7 +178,7 @@ def m3_mc_allreduce_norm(
         own_op=own_op(),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...ops.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]
@@ -246,7 +246,7 @@ def m3_mc_finalize_allreduce_norm(
         own_op=own_op(),
     )
     if len(outs) == 4:
-        from .m3_prequant import SLOT
+        from ...ops.m3_prequant import SLOT
 
         SLOT.publish(outs[0], outs[2], outs[3])
     return outs[0], outs[1]
