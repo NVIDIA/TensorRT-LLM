@@ -40,14 +40,15 @@ _MM_OCCURRENCE_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
                          "multimodal_run_positions", "multimodal_run_lengths")
 
 
-def _mm_fields_conflict(bound,
-                        supplied,
-                        fields: Iterable[str] = _MM_OCCURRENCE_FIELDS) -> bool:
+def _conflicting_mm_field(
+        bound,
+        supplied,
+        fields: Iterable[str] = _MM_OCCURRENCE_FIELDS) -> str | None:
     for name in fields:
         actual, expected = getattr(bound, name), getattr(supplied, name)
         if actual is not None and expected is not None and actual != expected:
-            return True
-    return False
+            return name
+    return None
 
 
 def warn_unkeyed_multimodal_request(reason: str) -> None:
@@ -663,8 +664,9 @@ def _validate_multimodal_run_order(positions: list[int] | None,
         size = sizes[i] if sizes is not None else 1
         if size <= 0 or start < previous_end or start + size > prompt_len:
             raise ValueError(
-                "Multimodal token runs must follow prompt order within the prompt"
-            )
+                "Multimodal token runs must follow prompt order within the prompt: "
+                f"run {i} starts at {start} with length {size}, "
+                f"previous end {previous_end}, prompt length {prompt_len}")
         previous_end = start + size
     if positions is not None and offsets is not None and sizes is not None:
         if positions != [starts[i] for i in offsets[:-1]]:
@@ -1463,8 +1465,16 @@ def _encoded_media_bytes(item: str | bytes | Path, modality: str) -> bytes:
     raise ValueError(f"Unsupported media URL scheme: {parsed.scheme!r}")
 
 
-# Public helpers for integrations that consume item hashes and KV events.
-apply_mm_hashes = MultimodalHasher.apply_mm_hashes
+def apply_mm_hashes(mm_data: dict[str, Any],
+                    mm_uuids: dict[str, list[str | None]] | None = None,
+                    hash_lib=default_hasher) -> MMHashResult:
+    """Hash content values without processor settings. Strings are literal text."""
+    return MultimodalHasher.apply_mm_hashes(mm_data,
+                                            mm_uuids,
+                                            hash_lib,
+                                            _resolve_locators=False)
+
+
 hexdigest_to_int32 = MultimodalHasher.hexdigest_to_int32
 
 

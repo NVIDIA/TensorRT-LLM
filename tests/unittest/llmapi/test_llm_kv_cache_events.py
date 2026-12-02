@@ -560,6 +560,7 @@ def test_apply_mm_hashes_identical_inputs_match():
     assert h_v["video"][0] == h_v_copy["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_serialize_item_array_container_agnostic():
     # A torch.Tensor and an np.ndarray with identical dtype/shape/bytes are the
     # same multimodal content, so the container type is not part of the hash
@@ -575,6 +576,7 @@ def test_serialize_item_array_container_agnostic():
             np.arange(24, dtype=np.float64))
 
 
+@pytest.mark.cpu_only
 def test_serialize_item_sequence_container_agnostic():
     # A tuple and a list with identical elements are the same ordered sequence.
     assert MultimodalHasher.serialize_item(
@@ -711,6 +713,7 @@ def test_multimodal_input_from_components_with_uuids():
     assert mm_input_no_uuids.multimodal_uuids is None
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_exact_run_buffers():
     """Test optional exact run buffers on Python MultimodalInput."""
     item_run_cu_offsets, run_positions, run_lengths = [0, 2, 3], [1, 5,

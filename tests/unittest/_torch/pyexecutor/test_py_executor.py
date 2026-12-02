@@ -1011,6 +1011,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         )
         envelope = ExecutorRequest.adapt(native)
         envelope.inputs.disaggregated_params = params
+        envelope.inputs.multimodal_data = {}
         return executor_request_to_llm_request(request_id, envelope, [], False)
 
     def request(request_id, **options):
@@ -1036,6 +1037,7 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
     generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
     gen = decode(3, multimodal_positions=[1], multimodal_lengths=[2])
+    assert gen.py_multimodal_data is None
     wrong_runs = request(
         4,
         py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
@@ -1096,8 +1098,8 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     rejected = [wrong_runs, conflicting, keyed_conflict]
     assert admitted == [req for req in requests if req not in rejected], errors
     assert "embedding slots" in errors[wrong_runs.request_id]
-    assert "handoff" in errors[conflicting.request_id]
-    assert "handoff" in errors[keyed_conflict.request_id]
+    assert "multimodal_hashes" in errors[conflicting.request_id]
+    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
     private = [missing, gen, mrope, missing_runs, positions_only, mask_only]
     salts = {req.cache_salt for req in private}
     assert len(salts) == len(private) and None not in salts

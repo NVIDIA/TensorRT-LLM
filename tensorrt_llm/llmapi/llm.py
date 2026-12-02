@@ -35,7 +35,7 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import (_MM_OCCURRENCE_FIELDS,
                                             MultimodalInput, MultimodalParams,
-                                            _mm_fields_conflict,
+                                            _conflicting_mm_field,
                                             _validate_multimodal_run_order)
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
@@ -790,7 +790,8 @@ class BaseLLM:
                 Scheduling parameters. Defaults to None.
             conversation_params (tensorrt_llm.conversation_params.ConversationParams, List[tensorrt_llm.conversation_params.ConversationParams], optional):
                 Conversation parameters. Defaults to None.
-            cache_salt (str, Sequence[str], optional): If specified, KV cache will be salted with the provided string to limit the kv cache reuse to the requests with the same string. Defaults to None.
+            cache_salt (str, Sequence[str], optional): Limits shared KV block reuse to requests with the same salt. Defaults to None.
+                If any media item lacks a digest or exact prompt token runs, the submission uses a private salt even when a salt is supplied.
             priority (float, List[float]): The scheduling priority for the request(s), in the range [0, 1]. Higher values indicate higher priority. Defaults to 0.5.
             kv_hints (tensorrt_llm.kv_hints.protocol.KvHintsInput, List[Optional[tensorrt_llm.kv_hints.protocol.KvHintsInput]], optional): Prototype typed or raw JSON KV hint metadata. A scalar repeats the same envelope and message_id for every prompt; an aligned list supplies per-prompt hints. Unknown versions, oversized envelopes and malformed hints are ignored at admission. Transporting hints does not execute actions. Defaults to None.
 
@@ -892,7 +893,8 @@ class BaseLLM:
             trace_headers (Mapping[str, str], optional): Trace headers. Defaults to None.
             scheduling_params (tensorrt_llm.scheduling_params.SchedulingParams, optional): Scheduling parameters. Defaults to None.
             conversation_params (tensorrt_llm.conversation_params.ConversationParams, optional): Conversation parameters. Defaults to None.
-            cache_salt (str, optional): If specified, KV cache will be salted with the provided string to limit the kv cache reuse to the requests with the same string. Defaults to None.
+            cache_salt (str, optional): Limits shared KV block reuse to requests with the same salt. Defaults to None.
+                If any media item lacks a digest or exact prompt token runs, the submission uses a private salt even when a salt is supplied.
             priority (float): The scheduling priority for the request, in the range [0, 1]. Higher values indicate higher priority. Defaults to 0.5.
             kv_hints (tensorrt_llm.kv_hints.protocol.KvHintsInput, optional): Prototype typed or raw JSON KV hint metadata from a trusted caller. Unknown versions, oversized envelopes and malformed hints are ignored at admission. Payloads are transported without executing actions or selecting a source. Defaults to None.
 
@@ -1015,6 +1017,9 @@ class BaseLLM:
             if prepared.multimodal_params is not None:
                 self._validate_prepared_media(prepared.multimodal_params)
             inputs = prepared.prompt_token_ids
+            if not isinstance(inputs, list):
+                inputs = self._normalize_token_ids(inputs,
+                                                   "inputs.prompt_token_ids")
 
         if isinstance(inputs, dict):
             inputs = self._copy_prompt_inputs(inputs)
@@ -1058,17 +1063,28 @@ class BaseLLM:
         layout = disaggregated_params.multimodal_input_layout if disaggregated_params else None
         raw_media = inputs.get("multi_modal_data") is not None or inputs.get(
             "multi_modal_embeddings") is not None
+        decode_mrope_shape = None
+        if (is_gen_only and disaggregated_params is not None
+                and disaggregated_params.mrope_position_ids_handle is not None):
+            decode_mrope_shape = disaggregated_params.mrope_position_ids_handle.get(
+                "tensor_size")
+            if raw_media and layout is None and decode_mrope_shape is None:
+                raise ValueError(
+                    "Context mRoPE shape is required to verify the decode prompt"
+                )
         if is_gen_only and layout is not None and (
-                raw_media or "prompt_token_ids" not in inputs):
+                raw_media or inputs.get("prompt_token_ids") is None):
             inputs = TokensPrompt(prompt_token_ids=layout.prompt_token_ids)
-        elif (disaggregated_params is not None and is_gen_only and raw_media
-              and "prompt_token_ids" in inputs
-              and disaggregated_params.mrope_position_ids_handle is not None):
+        elif (raw_media and decode_mrope_shape is not None
+              and inputs.get("prompt_token_ids") is not None
+              and tuple(decode_mrope_shape)
+              == (3, 1, len(inputs["prompt_token_ids"]))):
             inputs = TokensPrompt(prompt_token_ids=inputs["prompt_token_ids"])
 
         multimodal_params = None
         prompt = None
         export_handles = False
+        restore_mrope = raw_media and layout is None and decode_mrope_shape is not None
 
         # This branch is applicable for Encode --> Prefill handoff scenario,
         # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
@@ -1076,7 +1092,7 @@ class BaseLLM:
                 not is_mm_disagg or
             (prepared.multimodal_params is not None and "multimodal_embedding"
              in prepared.multimodal_params.multimodal_data)):
-            prompt_token_ids = prepared.prompt_token_ids
+            prompt_token_ids = inputs["prompt_token_ids"]
             multimodal_params = prepared.multimodal_params
         elif disaggregated_params is not None and is_mm_disagg and not is_gen_only:
             if not getattr(self.input_processor, "support_mm_disagg", False):
@@ -1127,33 +1143,15 @@ class BaseLLM:
                 cast(BaseMultimodalInputProcessor, self.input_processor))
         # This condition is to ensure that this branch is not hit for models that expand
         # placeholder token IDs with MM data.
-        elif ("prompt_token_ids" in inputs
+        elif (inputs.get("prompt_token_ids") is not None
               and inputs.get("multi_modal_data") is None
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
-            multimodal_data = {}
-            # NOTE: when running in `generation_only` for disagg, this is the code path we expect to hit.
-            if disaggregated_params is not None and disaggregated_params.mrope_position_ids_handle is not None:
-                # ModelEngine assumes both are present when using mrope.
-                if disaggregated_params.mrope_position_deltas_handle is None:
-                    raise RuntimeError(
-                        "`mrope_position_ids_handle` and `mrope_position_deltas_handle` must both "
-                        "be provided, or both `None`.")
-                mrope_config = {}
-                mrope_config[
-                    "mrope_position_ids"] = disaggregated_params.mrope_position_ids_handle
-                mrope_config[
-                    "mrope_position_deltas"] = disaggregated_params.mrope_position_deltas_handle
-                multimodal_data["mrope_config"] = mrope_config
+            restore_mrope = True
             if prepared is not None:
                 multimodal_params = prepared.multimodal_params
             elif is_gen_only and raw_media:
                 multimodal_params = MultimodalParams()
-            if multimodal_data:
-                multimodal_params = replace(
-                    multimodal_params or MultimodalParams(),
-                    multimodal_data={**(multimodal_params.multimodal_data
-                                        if multimodal_params else {}), **multimodal_data})
         # This is the fast path for token IDs & MM data, as well as the slow path for text prompt and/or MM data,
         # for both encode or aggregated workers.
         elif "prompt" in inputs or ("prompt_token_ids" in inputs and
@@ -1198,6 +1196,34 @@ class BaseLLM:
                 f"The inputs must be type str or list of int, but got {type(inputs)}"
             )
 
+        if (decode_mrope_shape is not None
+                and tuple(decode_mrope_shape) != (3, 1, len(prompt_token_ids))):
+            raise ValueError(
+                f"Context mRoPE shape {decode_mrope_shape} does not match "
+                f"decode prompt length {len(prompt_token_ids)}")
+        if raw_media and layout is None and restore_mrope:
+            # The context handles already describe the transferred KV.
+            multimodal_params = None
+            export_handles = False
+        if (restore_mrope and disaggregated_params is not None
+                and disaggregated_params.mrope_position_ids_handle is not None):
+            if disaggregated_params.mrope_position_deltas_handle is None:
+                raise RuntimeError(
+                    "`mrope_position_ids_handle` and `mrope_position_deltas_handle` must both "
+                    "be provided, or both `None`.")
+            mrope_config = {
+                "mrope_position_ids":
+                disaggregated_params.mrope_position_ids_handle,
+                "mrope_position_deltas":
+                disaggregated_params.mrope_position_deltas_handle,
+            }
+            data = multimodal_params.multimodal_data if multimodal_params else {}
+            multimodal_params = replace(multimodal_params or MultimodalParams(),
+                                        multimodal_data={
+                                            **(data or {}), "mrope_config":
+                                            mrope_config
+                                        })
+
         if (is_gen_only and multimodal_params is not None
                 and not isinstance(prepared, _PreparedDecode) and
                 not _multimodal_params_have_encoder_features(multimodal_params)
@@ -1224,9 +1250,9 @@ class BaseLLM:
                     prompt_token_ids, multimodal_params)
             if (prompt_token_ids != layout.prompt_token_ids or
                 (typed_layout is not None
-                 and _mm_fields_conflict(typed_layout, layout, vars(layout)))
+                 and _conflicting_mm_field(typed_layout, layout, vars(layout)))
                     or (mm_input is not None
-                        and _mm_fields_conflict(mm_input, layout))):
+                        and _conflicting_mm_field(mm_input, layout))):
                 raise ValueError(
                     "Multimodal handoff differs from the processed prompt or item runs"
                 )

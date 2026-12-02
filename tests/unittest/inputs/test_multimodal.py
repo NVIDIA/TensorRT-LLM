@@ -4,6 +4,7 @@
 
 import asyncio
 from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from types import SimpleNamespace
 from typing import get_args
 
@@ -220,7 +221,10 @@ def test_prompt_builder_hashes_current_image(tmp_path, async_builder):
     Image.new("RGB", (3, 2), (11, 22, 33)).save(path)
     common = dict(tokenizer=None, model_type="llava_llama", media=[str(path)])
     if async_builder:
-        with ProcessPoolExecutor(max_workers=1) as pool, BaseMediaIO.use_executor(pool):
+        with (
+            ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool,
+            BaseMediaIO.use_executor(pool),
+        ):
             request = asyncio.run(
                 async_build_multimodal_prompt(**common, processor=None, prompt="describe")
             )
@@ -237,6 +241,23 @@ def test_prompt_builder_hashes_current_image(tmp_path, async_builder):
     assert (
         first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
     )
+
+
+def test_uuid_count_is_checked_before_processing():
+    process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
+    inputs = {
+        "prompt": "Describe the image.",
+        "multi_modal_data": {"image": [Image.new("RGB", (2, 2))]},
+        "multi_modal_uuids": {"image": ["first", "second"]},
+    }
+    with pytest.raises(ValueError, match="UUID list length.*doesn't match.*image"):
+        process(inputs, None)
+
+    inputs["multi_modal_uuids"] = {"image": ["first"]}
+    inputs["mm_processor_kwargs"] = {"custom_setting": object()}
+    ids, extra = process(inputs, None)
+    assert ids == [101, 102] and extra["multimodal_data"]
+    assert "multimodal_input" not in extra
 
 
 def test_whisper_request_returns_encoder_features_without_decoder_identity(mocker):
@@ -291,11 +312,11 @@ def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename
 
     process = create_input_processor_with_hash(Processor([2]))
 
-    def identity(item):
-        _, extra = process({"prompt": "", "multi_modal_data": {"image": [item]}}, None)
+    def identity(payload):
+        _, extra = process({"prompt": "", "multi_modal_data": {"image": payload}}, None)
         return extra["multimodal_input"].multimodal_hashes
 
-    assert identity(path) == identity(server_image)
+    assert identity(path) == identity((path,)) == identity([server_image])
 
 
 def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
@@ -652,7 +673,11 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
         wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
 
 
-def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
+def test_mixed_hashing_uses_processor_metadata_without_frontend_order(mocker) -> None:
+    from tensorrt_llm.inputs import registry
+
+    classify_tokens = mocker.spy(registry, "_compute_mm_masks")
+
     class Processor(_KwargsHashFakeProcessor):
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             return [10, 101, 102, 20, 101, 102, 30], {"multimodal_data": {"image": {}, "video": {}}}
@@ -676,6 +701,7 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     }
 
     _, extra = wrapped(inputs, None)
+    assert classify_tokens.call_count == 1
     mm_input = extra["multimodal_input"]
     assert mm_input.multimodal_positions == [1, 4]
     metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
@@ -903,7 +929,7 @@ def test_hashes_and_uuids_follow_common_item_refs(use_uuids: bool, frontend_orde
 
 
 def test_processor_settings_scope_item_identity(monkeypatch):
-    from tensorrt_llm.inputs.media_io import VideoMediaIO
+    from tensorrt_llm.inputs import media_io
 
     class Processor(_KwargsHashFakeProcessor):
         grid = (1, 32, 64)
@@ -957,7 +983,14 @@ def test_processor_settings_scope_item_identity(monkeypatch):
         name: VideoData(np.zeros((2, height, width, 3), dtype=np.uint8), {})
         for name, height, width in ((b"target", 3, 3), (b"peer", 64, 64), (b"wide", 40, 48))
     }
-    monkeypatch.setattr(VideoMediaIO, "load_bytes", lambda self, source: clips[source])
+
+    def decode_video(source, *args, raw_bytes_hash, **kwargs):
+        # The wrapper hashes the encoded clip as part of the item digest.
+        assert raw_bytes_hash is None
+        return clips[source]
+
+    monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: 1)
+    monkeypatch.setattr(media_io, "_load_video_by_cv2", decode_video)
     for target, *peers in (clips.values(), clips.keys()):
         request["multi_modal_data"] = {"video": [target]}
         solo = identity({})[0]

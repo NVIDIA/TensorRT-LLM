@@ -1800,14 +1800,14 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 merged.pop("num_frames", None)
         return merged
 
-    def load_bytes(self, data: bytes) -> VideoData:
+    def load_bytes(self, data: bytes, *, _hash_source: bool = True) -> VideoData:
         _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         # In-memory fast path when cv2 has a stream-buffered backend; spill
         # to a tempfile otherwise so cv2 can open it by path. The tempfile
         # is unlinked on context exit; the inode survives until cv2 closes
         # its own fd (Linux semantics), so the decode inside the `with`
         # block reads safely.
-        raw_bytes_hash = MultimodalHasher.source_digest(data).hex()
+        raw_bytes_hash = MultimodalHasher.source_digest(data).hex() if _hash_source else None
         cv2_backend = _select_cv2_stream_buffered_backend()
         if cv2_backend is not None:
             return _load_video_by_cv2(

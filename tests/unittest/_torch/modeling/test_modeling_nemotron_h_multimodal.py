@@ -446,6 +446,7 @@ def test_nemotron_nano_v2_vl_input_processor(data_dict_fixture, condition, modal
 @pytest.mark.cpu_only
 def test_tokenized_image_and_video_preserve_prompt_order():
     tokenizer = transformers.AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    assert tokenizer is not None
     process = create_input_processor_with_hash(
         create_input_processor(MODEL_PATH, tokenizer=tokenizer)
     )

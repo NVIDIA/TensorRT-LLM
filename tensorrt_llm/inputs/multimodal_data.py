@@ -42,6 +42,11 @@ _VIDEO_HASH_METADATA_FIELDS = (
 )
 
 
+def _mm_data_to_counts(mm_data: dict[str, Any]) -> dict[str, int]:
+    """Return each modality's item count, treating a bare payload as one item."""
+    return {m: len(items) if isinstance(items, list) else 1 for m, items in mm_data.items()}
+
+
 class ContentHasher(Protocol):
     """Hash object that accepts bytes."""
 
@@ -117,6 +122,7 @@ class MultimodalHasher:
 
     @staticmethod
     def source_digest(source: bytes) -> bytes:
+        """Return the BLAKE3 digest of the encoded source bytes sent to the decoder."""
         return blake3(source).digest()
 
     @classmethod
@@ -450,6 +456,12 @@ class MultimodalHasher:
         refs: Sequence[tuple[str, int]],
         settings: _ProcessorSettings | None = None,
     ) -> dict[tuple[str, int], bytes]:
+        """Return the processing-settings digest for each (modality, index) in refs.
+
+        input_processor and inputs supply processor configuration and request kwargs.
+        processed holds output geometry. settings records decoder results and rescaling
+        choices made during this call.
+        """
         settings_digest = cls._settings_digest(
             input_processor, inputs.get("mm_processor_kwargs") or {}
         )
@@ -517,6 +529,12 @@ class MultimodalHasher:
         multimodal_uuids: dict[str, list[str | None]] | None,
         processor_kwargs: dict[str, Any],
     ) -> MMHashResult:
+        """Key attached embeddings by their values, metadata and processing settings.
+
+        item_metadata maps embeddings in prompt order to modality-local entries in
+        attached_items and multimodal_uuids. processor and processor_kwargs identify
+        the processing configuration.
+        """
         from .multimodal import split_multimodal_embedding_items
 
         if isinstance(embeddings, torch.Tensor):
@@ -539,6 +557,20 @@ class MultimodalHasher:
         scope = cls._settings_digest(processor, processor_kwargs, b"<attached embeddings>")
         return cls.apply_mm_hashes(items_by_modality, multimodal_uuids, settings_digest=scope)
 
+    @staticmethod
+    def validate_mm_uuids(item_counts: dict[str, int], mm_uuids: dict) -> None:
+        """Check caller-supplied UUID counts before attempting cache identity."""
+        for modality, uuids in mm_uuids.items():
+            if modality not in item_counts:
+                continue
+            count = item_counts[modality]
+            supplied = len(uuids) if isinstance(uuids, list) else 1
+            if supplied != count:
+                raise ValueError(
+                    f"UUID list length ({supplied}) doesn't match "
+                    f"data items length ({count}) for modality '{modality}'"
+                )
+
     @classmethod
     def apply_mm_hashes(
         cls,
@@ -547,6 +579,7 @@ class MultimodalHasher:
         hash_lib=blake3,
         *,
         settings_digest: bytes | dict[tuple[str, int], bytes] | None = None,
+        _resolve_locators: bool = True,
     ) -> MMHashResult:
         """Hash each item in its processing context and retain original event UUIDs.
 
@@ -556,6 +589,8 @@ class MultimodalHasher:
         """
         mm_hashes: dict[str, list[str]] = {}
         mm_uuids_by_key: dict[str, list[str | None]] = {}
+        if mm_uuids:
+            cls.validate_mm_uuids(_mm_data_to_counts(mm_data), mm_uuids)
 
         for modality, items in mm_data.items():
             items = items if isinstance(items, list) else [items]
@@ -564,12 +599,6 @@ class MultimodalHasher:
                 modality_uuids = mm_uuids[modality]
                 if not isinstance(modality_uuids, list):
                     modality_uuids = [modality_uuids]
-                if len(modality_uuids) != len(items):
-                    raise ValueError(
-                        f"UUID list length ({len(modality_uuids)}) doesn't match "
-                        f"data items length ({len(items)}) for modality '{modality}'"
-                    )
-
             hashes: list[str] = []
             uuids: list[str | None] = []
             for i, item in enumerate(items):
@@ -579,7 +608,7 @@ class MultimodalHasher:
                     if isinstance(settings_digest, dict)
                     else settings_digest
                 )
-                if isinstance(item, (str, Path)):
+                if _resolve_locators and isinstance(item, (str, Path)):
                     from .multimodal import _encoded_media_bytes
 
                     item = _encoded_media_bytes(item, modality)

@@ -301,6 +301,58 @@ def test_context_result_preserves_multimodal_spans() -> None:
     assert restored is None
 
 
+@pytest.mark.parametrize("prompt", [{
+    "prompt": "<image>",
+    "prompt_token_ids": None
+}, {
+    "prompt_token_ids": [7]
+}])
+def test_decode_checks_expanded_prompt_against_context_mrope(prompt):
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = Mock()
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    ids = [7, 7, 7]
+    position_ids = {"tensor_size": [3, 1, len(ids)]}
+    deltas = {"tensor_size": [1, 1]}
+    context_mrope = {
+        "mrope_position_ids": position_ids,
+        "mrope_position_deltas": deltas
+    }
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  mrope_position_ids_handle=position_ids,
+                                  mrope_position_deltas_handle=deltas)
+    raw = {**prompt, "multi_modal_data": {"image": ["image.png"]}}
+    llm.input_processor = Mock(return_value=(ids, {
+        "multimodal_data": {
+            "image": {
+                "pixels": [1]
+            }
+        }
+    }))
+    with patch("tensorrt_llm.llmapi.llm.create_input_processor_with_hash",
+               return_value=llm.input_processor):
+        tokens, _, media, _ = llm._preprocess(raw, SamplingParams(), handoff)
+        assert tokens == ids
+        assert media is not None and media.multimodal_data == {
+            "mrope_config": context_mrope
+        }
+        llm.input_processor.assert_called_once()
+        llm.input_processor.reset_mock()
+        tokens, _, _, _ = llm._preprocess({
+            **raw, "prompt_token_ids": ids
+        }, SamplingParams(), handoff)
+        assert tokens == ids
+        llm.input_processor.assert_not_called()
+        assert llm._preprocess(ids, SamplingParams(), handoff)[0] == ids
+        with pytest.raises(ValueError, match="mRoPE.*prompt"):
+            llm._preprocess(ids[:-1], SamplingParams(), handoff)
+        position_ids["tensor_size"] = [3, 1, len(ids) + 1]
+        with pytest.raises(ValueError, match="mRoPE.*prompt"):
+            llm._preprocess(raw, SamplingParams(), handoff)
+
+
 def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
     from dataclasses import replace
 

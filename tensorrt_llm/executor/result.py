@@ -1310,7 +1310,7 @@ class GenerationResult(GenerationResultBase):
                 # Decode must use the occurrence bound by this context worker.
                 from ..inputs.multimodal import MultimodalInputLayout
 
-                lengths = mm_input.multimodal_lengths
+                lengths = list(mm_input.multimodal_lengths)
                 assert params is not None and params.multimodal_data is not None
                 specials = params.multimodal_data.get("special_token_offsets")
                 embedding_lengths = lengths
@@ -1322,17 +1322,23 @@ class GenerationResult(GenerationResultBase):
                 layout = MultimodalInputLayout(
                     prompt_token_ids=list(generation_request.prompt_token_ids),
                     multimodal_lengths=lengths,
-                    multimodal_positions=mm_input.multimodal_positions,
+                    multimodal_positions=list(mm_input.multimodal_positions),
                     multimodal_embedding_lengths=embedding_lengths,
-                    special_token_offsets=specials,
-                    **mm_input.run_metadata(),
+                    special_token_offsets=list(specials)
+                    if specials is not None else None,
+                    **{
+                        name: list(values)
+                        for name, values in mm_input.run_metadata().items()
+                    },
                 )
+            else:
+                layout = copy.deepcopy(layout)
             self._disaggregated_params = dataclasses.replace(
                 disaggregated_params,
                 multimodal_hashes=self._multimodal_hashes,
                 multimodal_positions=list(mm_input.multimodal_positions),
                 multimodal_lengths=list(mm_input.multimodal_lengths),
-                multimodal_input_layout=copy.deepcopy(layout),
+                multimodal_input_layout=layout,
             )
 
     @property

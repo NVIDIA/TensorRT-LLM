@@ -8734,12 +8734,9 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> Sequence[TokenIdExt]:
         """Augment token sequence with multimodal content digests for block reuse.
 
-        Multimodal placeholder tokens (e.g. image_token_id) share the same ID
-        regardless of the underlying content. This method replaces each
-        multimodal token region with TokenIdExt values produced by
-        gen_multimodal_cache_key_tokens(), embedding the content digest
-        (Blake3 hash) into the token sequence so that the radix tree can
-        distinguish blocks belonging to different images/videos.
+        Each exact multimodal run contributes its item's digest and token
+        offsets to the cache key. Requests with incomplete media identity
+        skip shared block reuse.
 
         When *start*/*end* are given, they define the chunk bounds; only
         `tokens[start:end]` is materialized and returned. This avoids

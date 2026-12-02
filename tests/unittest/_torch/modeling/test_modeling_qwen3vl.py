@@ -1971,6 +1971,9 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
     llm._tokenizer = llm._post_processor_hook = None
     llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
 
+    if fields is None:
+        llm._hf_model_config = None
+        prepared = llm.preprocess({"prompt_token_ids": np.array([11])})
     if error:
         with pytest.raises(ValueError, match=error):
             llm.generate_async(prepared)
@@ -1978,6 +1981,7 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
     else:
         llm.generate_async(prepared)
         llm._executor.generate_async.assert_called_once()
+        assert llm._executor.generate_async.call_args.args[0] == [11]
         assert llm._executor.generate_async.call_args.kwargs["multimodal_params"] is params
 
 
@@ -4138,6 +4142,7 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
         torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_qwen3vl_hash_failure_runs_without_reusing_blocks() -> None:
     root = llm_models_root()
     model = root / "Qwen3" / "Qwen3-VL-2B-Instruct"

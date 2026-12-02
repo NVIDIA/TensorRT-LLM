@@ -1214,9 +1214,9 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
 
         # The shared marker gets its modality from the request manifest. An
         # explicit video marker also identifies that occurrence in the text.
-        image_marker = "<|media_begin|><|media_pad|><|media_end|>"
+        image_pattern = r"<\|media_(?:begin|start)\|>(?:image<\|media_content\|>)?<\|media_pad\|><\|media_end\|>"
         video_marker = getattr(self._config, "video_placeholder", "<|kimi_k25_video_placeholder|>")
-        pattern = re.compile(f"{re.escape(image_marker)}|{re.escape(video_marker)}")
+        pattern = re.compile(f"{image_pattern}|{re.escape(video_marker)}")
         markers = pattern.findall(text_prompt) if videos else []
         manifest = inputs.get("mm_item_order")
         refs = tuple((entry["modality"], entry["index"]) for entry in manifest or ())
@@ -1230,19 +1230,21 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 counts[modality] += 1
             refs = tuple(ordered)
         refs = refs or tuple(item_media)
-        expected_markers = [
-            video_marker if typed and modality == "video" else image_marker for modality, _ in refs
-        ]
         if (
             len(refs) != len(item_media)
             or set(refs) != item_media.keys()
-            or (videos and markers != expected_markers)
+            or (videos and len(markers) != len(refs))
+            or any(
+                (marker == video_marker) != (modality == "video")
+                for marker, (modality, _) in zip(markers, refs)
+                if typed or "image" in marker
+            )
         ):
             raise ValueError("Kimi media order and placeholders must match the supplied items")
         if videos:
             pending = (
-                video_prompt_parts[index] if modality == "video" else image_marker
-                for modality, index in refs
+                video_prompt_parts[index] if modality == "video" else marker
+                for marker, (modality, index) in zip(markers, refs)
             )
             text_prompt = pattern.sub(lambda _: next(pending), text_prompt)
         medias = [part for ref in refs for part in item_media[ref]]

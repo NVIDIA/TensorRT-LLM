@@ -27,6 +27,10 @@ regardless of KV block reuse. For videos supplied as frame lists, the check
 uses each video's first frame. Individual models still determine which
 containers and channel layouts they accept.
 
+Gemma 3 and Gemma 4 use the image processor's rescaling setting for PIL
+and NumPy images. With the default setting, supply these images in the
+0–255 range. Supply normalized floating-point tensors in the 0–1 range.
+
 The Qwen-VL fast image processor chooses rescaling per image by default. Set
 `mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}` for a floating
 NumPy image whose values fit in `[0, 1]` but represent byte-scale pixels. For
@@ -53,11 +57,15 @@ Nemotron-H dynamic tiling divides the available token budget among the
 images. Adding an image can change another image's target size. The cache
 key includes the chosen size.
 
-The Python API decodes raw image locators with the server image loader. For
-RGB output it preserves the stored orientation and composites transparency
-onto white. Public loaders return editable media. Submitting a decoded video
+The Python API decodes image file paths, HTTP(S) URLs and base64 data URLs
+with the server image loader. For RGB output it preserves the stored
+orientation and composites transparency onto white. `load_image` and
+`load_video` return editable media. Submitting a decoded video
 reads its current frames on every submission, including when the object
 carries a digest of its original file.
+
+See [multimodal KV cache identity](kvcache.md#multimodal-uuid-support-for-cache-identification)
+for the cache behavior when item hashes or token runs are unavailable.
 
 ## Optimizations
 

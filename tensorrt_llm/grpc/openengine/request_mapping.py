@@ -15,10 +15,13 @@ from urllib.parse import urlparse
 import grpc
 
 from tensorrt_llm.conversation_params import ConversationParams
-from tensorrt_llm.inputs.media_io import MediaFetchError, _decoded_video_bytes
-from tensorrt_llm.inputs.media_io import _InputAudioMediaIO as AudioMediaIO
-from tensorrt_llm.inputs.media_io import _InputImageMediaIO as ImageMediaIO
-from tensorrt_llm.inputs.media_io import _InputVideoMediaIO as VideoMediaIO
+from tensorrt_llm.inputs.media_io import (
+    MediaFetchError,
+    _decoded_video_bytes,
+    _InputAudioMediaIO,
+    _InputImageMediaIO,
+    _InputVideoMediaIO,
+)
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import AudioData, _DecodedMedia
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
@@ -500,7 +503,7 @@ async def _load_media_item(
 
 
 def _image_loader_factory(llm: Any, _budget: _DecodedMediaBudget) -> _MediaLoader:
-    image_io = _media_io_for_model(llm, "image", ImageMediaIO)
+    image_io = _media_io_for_model(llm, "image", _InputImageMediaIO)
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, image_io, index, "image")
@@ -512,7 +515,7 @@ def _video_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader
     video_io = _media_io_for_model(
         llm,
         "video",
-        VideoMediaIO,
+        _InputVideoMediaIO,
         {"decoded_memory_reserver": budget.reserve},
     )
 
@@ -524,7 +527,7 @@ def _video_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader
 
 def _audio_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader:
     audio_io = _media_io_for_model(
-        llm, "audio", AudioMediaIO, {"decoded_memory_reserver": budget.reserve}
+        llm, "audio", _InputAudioMediaIO, {"decoded_memory_reserver": budget.reserve}
     )
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
