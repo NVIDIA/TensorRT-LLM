@@ -116,7 +116,7 @@ MTP is supported by DeepSeek models and other architectures that ship native MTP
 * `use_mtp_vanilla`: Force vanilla MTP instead of MTP-Eagle for a checkpoint with one MTP layer (default: `False`).
 * `use_relaxed_acceptance_for_thinking`: If true, use relaxed decoding for reasoning models in the thinking phase. In this mode, speculation requirements are relaxed for the thinking phase - a draft token may be accepted if it appears in a candidate set constructed with `relaxed_topk` and `relaxed_delta`.
 * `relaxed_topk`: The top K tokens are sampled from the target model's logits to create the initial candidate set for relaxed decoding.
-* `relaxed_delta`: Used to further filter the top K candidate set for relaxed decoding. We remove tokens `t` for which `log(P(top 1 token)) - log(P(t)) > relaxed_delta`.
+* `relaxed_delta`: Used to further filter the top K candidate set for relaxed decoding. We remove tokens `t` for which `P(t) < P(top 1 token) - relaxed_delta`.
 
 ```python
 from tensorrt_llm.llmapi import MTPDecodingConfig

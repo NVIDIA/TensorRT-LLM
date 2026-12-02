@@ -1427,9 +1427,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             attn_metadata.kv_block_ids_per_seq[:batch_size], non_blocking=True)
 
     @torch.compile(options={"max-autotune": True})
-    def _topk_kernel(self, gen_logprobs, num_gens, mtp_num_modules,
-                     spec_metadata):
-        topk_value, topk_indices = torch.topk(gen_logprobs,
+    def _topk_kernel(self, gen_probs, num_gens, mtp_num_modules, spec_metadata):
+        topk_value, topk_indices = torch.topk(gen_probs,
                                               k=self.spec_config.relaxed_topk,
                                               dim=-1)
         topk_indices = topk_indices.reshape(num_gens, mtp_num_modules + 1,
@@ -1443,8 +1442,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     @torch.compile(options={"max-autotune": True})
     def _process_generation_logits(self, logits, num_contexts):
         gen_logits = logits[num_contexts:]
-        gen_logprobs = torch.softmax(gen_logits, dim=-1)
-        return gen_logprobs
+        gen_probs = torch.softmax(gen_logits, dim=-1)
+        return gen_probs
 
     def sample_and_accept_draft_tokens(
         self,
@@ -1505,10 +1504,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             ctx_slot_ids = spec_metadata.slot_ids[:num_contexts]
             relaxed_delta_pool.index_copy_(0, ctx_slot_ids, ctx_delta)
 
-            # Generation phase: top-k logprobs + relaxed acceptance op
-            gen_logprobs = self._process_generation_logits(logits, num_contexts)
+            # Generation phase: top-k probs + relaxed acceptance op
+            gen_probs = self._process_generation_logits(logits, num_contexts)
             topk_value, topk_indices, draft_tokens = self._topk_kernel(
-                gen_logprobs, num_gens, runtime_draft_len, spec_metadata)
+                gen_probs, num_gens, runtime_draft_len, spec_metadata)
 
             accepted_tokens, num_accepted_tokens = torch.ops.trtllm.mtp_relaxed_acceptance_op(
                 spec_metadata.slot_ids, topk_value, topk_indices, draft_tokens,
