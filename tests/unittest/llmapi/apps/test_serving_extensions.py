@@ -685,6 +685,28 @@ class TestOpenAIChatIntegration:
         # A non-strict tool's parameters are free-form and may be left open.
         assert postproc.tool_parser_grammar_constrained is constrained
 
+    @pytest.mark.parametrize("backend", [None, "llguidance", "xgrammar"])
+    def test_strict_auto_grammar_needs_xgrammar(self, required_chat_client, backend):
+        client, server, rendered = required_chat_client
+        server.generator.args.guided_decoding_backend = backend
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        body = self.required_body()
+        body["tool_choice"] = "auto"
+        body["tools"] = [
+            {"type": "function", "function": {"name": "a", "parameters": params, "strict": True}}
+        ]
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        enforced = backend == "xgrammar"
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        # Only xgrammar compiles the structural tag; elsewhere the call stays
+        # unconstrained and the parser must keep its unclosed-parameter recovery.
+        assert (guided is not None) is enforced
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        assert postproc.tool_parser_grammar_constrained is enforced
+
     @pytest.mark.parametrize(
         ("additional_properties", "constrained"), [(False, True), (True, False)]
     )
