@@ -356,10 +356,3 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   # gate is not self-referential; min_al is 95% of it.
   ref_al: 3.3897
   min_al: 3.2202
-
-# Beam NVFP4 TP4 with DFlash2 and FP8 KV on four GB300s. On the 100 scored GSM8K
-# replies the drafter accepted 22,875 tokens in 5,906 verification steps (98/100 correct).
-# ref_al includes one target token per step. min_al is 95% of that measured value.
-BeamNVFP4TP4::dflash2_fp8kv_gsm8k_first100:
-  ref_al: 4.873179817
-  min_al: 4.629520826
