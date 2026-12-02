@@ -6381,9 +6381,8 @@ def _run_mxfp8_fused_fc12_moe_case(
     routed = ref_row_norm > 0
     row_norm_floor = 0.1 * ref_row_norm[routed].mean()
 
-    def check(out: torch.Tensor, label: str) -> None:
+    def failed_checks(out: torch.Tensor) -> tuple[list[str], str]:
         out_f32 = out.float()
-        assert not torch.isnan(out_f32).any(), f"{label}: NaN in the output"
         match = torch.isclose(out_f32, out_ref, rtol=1e-1, atol=1e-1).sum().item() / out_ref.numel()
         cos = torch.nn.functional.cosine_similarity(
             out_f32.flatten(), out_ref.flatten(), dim=0
@@ -6393,18 +6392,28 @@ def _run_mxfp8_fused_fc12_moe_case(
         row_rel = diff[routed].norm(dim=1) / torch.clamp(ref_row_norm[routed], min=row_norm_floor)
         worst_row = row_rel.max().item()
         unrouted_max = diff[~routed].abs().max().item() if (~routed).any() else 0.0
-        assert (
-            match >= 0.95
-            and cos >= 0.99
-            and rms_rel <= _MXFP8_FUSED_FC12_MAX_RMS_REL
-            and worst_row <= _MXFP8_FUSED_FC12_MAX_ROW_REL
-            and unrouted_max == 0.0
-        ), (
-            f"{label}: match={match:.4f} cosine={cos:.5f} rms_rel={rms_rel:.4f} "
+        failed = [
+            name
+            for name, ok in (
+                ("match", match >= 0.95),
+                ("cosine", cos >= 0.99),
+                ("rms_rel", rms_rel <= _MXFP8_FUSED_FC12_MAX_RMS_REL),
+                ("worst_row_rel", worst_row <= _MXFP8_FUSED_FC12_MAX_ROW_REL),
+                ("unrouted_max", unrouted_max == 0.0),
+            )
+            if not ok
+        ]
+        return failed, (
+            f"match={match:.4f} cosine={cos:.5f} rms_rel={rms_rel:.4f} "
             f"worst_row_rel={worst_row:.4f} (row {row_rel.argmax().item()} of the routed rows) "
             f"unrouted_max={unrouted_max} (tile_size={tile_size}, tokens={num_tokens}, "
             f"top_k={top_k}, ep={ep_size})"
         )
+
+    def check(out: torch.Tensor, label: str) -> None:
+        assert not torch.isnan(out.float()).any(), f"{label}: NaN in the output"
+        failed, metrics = failed_checks(out)
+        assert not failed, f"{label}: failed {failed}: {metrics}"
 
     # Negative control: the oracle with one M tile's routes dropped must fail.
     dropped_mn_limit = tile_idx_to_mn_limit.clone()
@@ -6429,8 +6438,13 @@ def _run_mxfp8_fused_fc12_moe_case(
         top_k,
         swiglu_limit,
     )
-    with pytest.raises(AssertionError, match="worst_row_rel"):
-        check(out_dropped.to(torch.bfloat16), f"oracle without tile {dropped_tile}")
+    # Require the row bound itself to trip: the RMS bound alone also catches
+    # this tile, so a message match would pass with the row bound removed.
+    failed, metrics = failed_checks(out_dropped.to(torch.bfloat16))
+    assert "worst_row_rel" in failed, (
+        f"oracle without tile {dropped_tile}: the worst-row bound did not fail "
+        f"(failed {failed}): {metrics}"
+    )
 
     # The FC1 intermediate and its scales are scratch the kernel must write
     # before FC2 reads them: start every launch from NaN (E4M3 0x7F, UE8M0
