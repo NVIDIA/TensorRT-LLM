@@ -431,6 +431,7 @@ class VisualGen:
         Raises:
             ValueError: ``inputs`` is empty or contains non-strings.
             EngineBusy: A streaming session holds this model instance.
+            RuntimeError: The engine has shut down or is shutting down.
             NotImplementedError: ``params`` is a list.
         """
         if isinstance(params, list):
@@ -438,6 +439,7 @@ class VisualGen:
                 "Per-item params (List[VisualGenParams]) are not supported in this "
                 "release; pass a single VisualGenParams shared across the batch."
             )
+        executor = self._live_executor()
 
         req_id = next(self._req_counter)
 
@@ -470,9 +472,9 @@ class VisualGen:
             # to deal with genuine runtime failures from ``pipeline.infer()``.
             validate_visual_gen_params(
                 resolved_params,
-                declared_defaults=self.executor.default_generation_params,
-                extra_param_specs=self.executor.extra_param_specs,
-                ref_slot_specs=self.executor.ref_slot_specs,
+                declared_defaults=executor.default_generation_params,
+                extra_param_specs=executor.extra_param_specs,
+                ref_slot_specs=executor.ref_slot_specs,
             )
         else:
             resolved_params = self.default_params
@@ -500,8 +502,19 @@ class VisualGen:
         # through the request pickle, which copies every reference byte to
         # cross one process boundary.
         request.refs_to_shm()
-        self.executor.enqueue_requests([request])
-        return VisualGenResult(req_id, self.executor, batch_size=batch_size)
+        executor.enqueue_requests([request])
+        return VisualGenResult(req_id, executor, batch_size=batch_size)
+
+    def _live_executor(self) -> DiffusionRemoteClient:
+        """Return the executor one call uses from start to end.
+
+        A ``shutdown()`` that runs meanwhile is then answered by that executor's
+        own refusal. Raises ``RuntimeError`` when the engine has shut down.
+        """
+        executor = self.executor
+        if executor is None:
+            raise RuntimeError("the engine shut down")
+        return executor
 
     def _session_request(self, prompt: str, params: Optional[VisualGenParams]) -> DiffusionRequest:
         if not isinstance(prompt, str):
@@ -540,13 +553,15 @@ class VisualGen:
         ``generate()`` it waits as any request does. From the moment it is called
         until the session has closed, the model instance takes no other work: a
         second ``open_session`` and ``generate()`` raise ``EngineBusy`` without
-        waiting. Raises ``ValueError`` when the pipeline does not support sessions,
-        or when it refuses the request and reports the request as the cause;
-        ``MemoryError`` when it lacks the capacity; ``RuntimeError`` for any other
-        failure to open.
+        waiting. Raises ``ValueError`` when the pipeline does not support sessions
+        (at once, and the model instance keeps taking other work), or when it
+        refuses the request and reports the request as the cause; ``MemoryError``
+        when it lacks the capacity; ``RuntimeError`` for any other failure to open.
         """
+        executor = self._live_executor()
+        executor.check_sessions_supported()
         request = self._session_request(prompt, params)
-        channel = self.executor.open_session(request)
+        channel = executor.open_session(request)
         try:
             channel.wait_open()
         except BaseException as e:
@@ -554,9 +569,9 @@ class VisualGen:
                 # Interrupted while waiting (``KeyboardInterrupt``): the open may
                 # still succeed with nobody holding the session, so it is closed
                 # as soon as the worker acknowledges it.
-                self.executor.session_close(channel)
+                executor.session_close(channel)
             raise
-        return VisualGenSession(self.executor, channel)
+        return VisualGenSession(executor, channel)
 
     @set_api_status("prototype")
     async def open_session_async(
@@ -569,6 +584,8 @@ class VisualGen:
         Cancelling the awaiting task relinquishes the session: an open that
         completes anyway is closed on the worker and its capacity released.
         """
+        executor = self._live_executor()
+        executor.check_sessions_supported()
         # Preparing the request validates the params and loads reference media
         # (network and file reads), so it runs off the caller's event loop.
         preparation = _SessionRequestPreparation(lambda: self._session_request(prompt, params))
@@ -577,8 +594,8 @@ class VisualGen:
         except asyncio.CancelledError:
             preparation.abandon()
             raise
-        channel = await self.executor.open_session_async(request)
-        return VisualGenSession(self.executor, channel)
+        channel = await executor.open_session_async(request)
+        return VisualGenSession(executor, channel)
 
     def __enter__(self):
         return self

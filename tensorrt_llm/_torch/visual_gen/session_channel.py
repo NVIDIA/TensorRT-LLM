@@ -95,12 +95,18 @@ class SessionChannel:
             raise RuntimeError(f"session {self.session_id} is not open")
         return slots
 
-    def return_event(self, slot_id: int) -> Optional[torch.cuda.Event]:
-        """The event to record behind the caller's device reads of slot
-        ``slot_id`` before returning it; ``None`` when the session has no
-        device-placed stream or is over."""
-        events = self._return_events
-        return None if events is None else events[slot_id]
+    def record_return(self, slot_id: int, stream: torch.cuda.Stream) -> None:
+        """Record slot ``slot_id``'s return event on ``stream``, behind the device
+        reads the caller queued there, so the worker's next write of the slot
+        waits for them. Does nothing when the session has no device-placed stream
+        or is over."""
+        # Under the lock the end of the session drops the events under: the
+        # worker hands the same events to its next session, and a record made
+        # after this session ended would replace that session's.
+        with self._lock:
+            events = self._return_events
+            if events is not None:
+                events[slot_id].record(stream)
 
     def wait_open(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Block until the worker answered the open; the capabilities, or the open

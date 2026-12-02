@@ -605,6 +605,7 @@ class DiffusionExecutor:
                         "default_generation_params": self.pipeline.default_generation_params,
                         "extra_param_specs": self.pipeline.extra_param_specs,
                         "supports_image_edit": self.pipeline.supports_image_edit,
+                        "supports_sessions": getattr(self.pipeline, "supports_sessions", False),
                         "ref_slot_specs": self.pipeline.ref_slot_specs,
                     },
                 )
@@ -1183,8 +1184,9 @@ class DiffusionRemoteClient:
             self.completed_responses: Dict[int, DiffusionResponse] = {}
             self._sessions: Dict[int, SessionChannel] = {}
             self._sessions_lock = threading.Lock()
-            # Why no session can be opened any more, once none can.
-            self._sessions_closed: Optional[str] = None
+            # Why the client takes no new request or session any more, once it
+            # takes none: set when shutdown begins or the open sessions are failed.
+            self._closed_reason: Optional[str] = None
             # Request ids the caller has given up on (e.g., aresult timed out).
             # _store_response drops late-arriving responses for these ids so a
             # full PipelineOutput tensor does not pin in completed_responses for
@@ -1221,6 +1223,7 @@ class DiffusionRemoteClient:
             self.default_generation_params: Dict = {}
             self.extra_param_specs: Dict = {}
             self.supports_image_edit: bool = False
+            self.supports_sessions: bool = False
             self.ref_slot_specs: Dict = {}
 
             # --- Launch workers ---
@@ -1321,18 +1324,22 @@ class DiffusionRemoteClient:
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
         """Enqueue requests and return their IDs.
 
-        Raises ``RuntimeError`` when the workers have failed and ``EngineBusy``
-        while a session is opening or open on this model instance; either way the
-        requests' shared-memory payloads are released."""
+        Raises ``RuntimeError`` when the workers have failed or the engine is
+        shutting down, and ``EngineBusy`` while a session is opening or open on
+        this model instance; either way the requests' shared-memory payloads are
+        released."""
         req_ids = []
         # Under the lock a session's retirement filters the queue under, so a
         # request never lands in the middle of that and jumps the ones before it.
         # The abort of the worker group records its failure and drains the queue
-        # under the same lock, so a request is either drained by it or refused here.
+        # under the same lock, and shutdown queues its signal under it, so a
+        # request is either ahead of those or refused here.
         with self._sessions_lock:
             refusal = None
             if self._worker_failure is not None:
                 refusal = RuntimeError(self._worker_failure)
+            elif self._closed_reason is not None:
+                refusal = RuntimeError(self._closed_reason)
             elif self._sessions:
                 refusal = EngineBusy(self._busy_message())
             if refusal is not None:
@@ -1713,6 +1720,11 @@ class DiffusionRemoteClient:
         """Names the session that holds this model instance; ``_sessions_lock`` held."""
         return f"session {next(iter(self._sessions))} is open on this model instance"
 
+    def check_sessions_supported(self) -> None:
+        """Raises ``ValueError`` when the loaded pipeline does not support sessions."""
+        if not self.supports_sessions:
+            raise ValueError("Session open failed: the pipeline does not support sessions")
+
     def open_session(self, request: DiffusionRequest) -> SessionChannel:
         """Send ``SessionOpen``; the caller waits through ``channel.wait_open`` (or
         its async form) until the worker has opened it.
@@ -1720,8 +1732,14 @@ class DiffusionRemoteClient:
         One session per model instance: while another session is opening or open
         (its entry stays in ``_sessions`` until its close is confirmed or its open
         failed), this raises ``EngineBusy`` at once, without a round trip to a
-        worker that may be busy, and releases the request's shared-memory
-        payload."""
+        worker that may be busy. Raises ``ValueError`` when the pipeline does not
+        support sessions and ``SessionEnded`` when the engine is shutting down.
+        Every refusal releases the request's shared-memory payload."""
+        try:
+            self.check_sessions_supported()
+        except ValueError:
+            self._discard_unsent_request(request)
+            raise
         channel = SessionChannel(request.request_id)
         # Failure check, reservation and enqueue under the one lock the abort path
         # takes to record the failure and snapshot the channels: an open either
@@ -1731,9 +1749,9 @@ class DiffusionRemoteClient:
             if self._worker_failure is not None:
                 self._discard_unsent_request(request)
                 raise RuntimeError(self._worker_failure)
-            if self._sessions_closed is not None:
+            if self._closed_reason is not None:
                 self._discard_unsent_request(request)
-                raise SessionEnded(self._sessions_closed)
+                raise SessionEnded(self._closed_reason)
             if self._sessions:
                 self._discard_unsent_request(request)
                 raise EngineBusy(self._busy_message())
@@ -2007,11 +2025,11 @@ class DiffusionRemoteClient:
         """No reply will be read any more (the engine shut down, or the worker
         group is gone): every session still registered ends with ``error``, which
         wakes its pending open, read, submit and close and expires its results.
-        A session opened from here on is refused with the same reason. The
-        registry is emptied under its lock and the sessions are failed outside
-        it, so a caller woken here can call back into the client."""
+        A session opened or a request enqueued from here on is refused with the
+        same reason. The registry is emptied under its lock and the sessions are
+        failed outside it, so a caller woken here can call back into the client."""
         with self._sessions_lock:
-            self._sessions_closed = str(error)
+            self._closed_reason = str(error)
             channels = list(self._sessions.values())
             self._sessions.clear()
         for channel in channels:
@@ -2170,9 +2188,12 @@ class DiffusionRemoteClient:
                     )
 
             # Under the lock a session's retirement refills the queue under, so the
-            # signal never lands ahead of the requests being put back.
+            # signal never lands ahead of the requests being put back. New work is
+            # refused from the same moment: nothing behind the signal is sent.
             sessions_lock = getattr(self, "_sessions_lock", None) or contextlib.nullcontext()
             with sessions_lock:
+                if getattr(self, "_closed_reason", None) is None:
+                    self._closed_reason = "the engine shut down"
                 self.pending_requests.put(None)
 
             if not self.background_thread.is_alive():
@@ -2255,6 +2276,7 @@ class DiffusionRemoteClient:
                         )
                         self.extra_param_specs = payload.get("extra_param_specs", {})
                         self.supports_image_edit = bool(payload.get("supports_image_edit", False))
+                        self.supports_sessions = bool(payload.get("supports_sessions", False))
                         self.ref_slot_specs = payload.get("ref_slot_specs", {})
                     if self._worker_failure is not None:
                         raise RuntimeError(self._worker_failure)

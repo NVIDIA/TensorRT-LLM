@@ -526,13 +526,12 @@ class VisualGenSession:
         hold.released = True
         if self._channel.lease_lost is not None:
             return None
-        event = self._channel.return_event(hold.slot_id)
-        if event is not None and hold.device is not None:
+        if hold.device is not None:
             stream = torch.cuda.current_stream(hold.device)
             for other in hold.copy_streams:
                 if other != stream:
                     stream.wait_stream(other)
-            event.record(stream)
+            self._channel.record_return(hold.slot_id, stream)
         return hold
 
     def _return_slot(self, hold: Optional[_SlotHold]) -> None:

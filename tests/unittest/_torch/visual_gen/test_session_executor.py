@@ -71,6 +71,7 @@ from tensorrt_llm._torch.visual_gen.session_protocol import (
 )
 from tensorrt_llm._torch.visual_gen.session_worker import SessionExit, SessionWorker
 from tensorrt_llm._torch.visual_gen.slot_pool import SlotPool
+from tensorrt_llm.visual_gen import session as session_module
 from tensorrt_llm.visual_gen.session import VisualGenSession
 from tensorrt_llm.visual_gen.session_errors import (
     EngineBusy,
@@ -253,7 +254,8 @@ def _make_client():
     client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
     client._sessions = {}
     client._sessions_lock = threading.Lock()
-    client._sessions_closed = None
+    client._closed_reason = None
+    client.supports_sessions = True
     client.pending_requests = queue.Queue()
     client._controls = OrderedDict()
     client._controls_lock = threading.Lock()
@@ -1240,6 +1242,156 @@ def test_generate_after_a_worker_failure_is_refused_and_releases_its_payload():
         client.enqueue_requests([req])
     assert req.ref_handles is None and ref.content == b"\x07" * 4096
     assert client.pending_requests.empty()
+
+
+def test_generate_after_the_sessions_were_failed_is_refused_and_releases_its_payload():
+    client = _make_client()
+    client._fail_open_sessions(SessionEnded("the engine shut down"))
+    req, ref = _request_with_payload(5)
+    with pytest.raises(RuntimeError, match="the engine shut down"):
+        client.enqueue_requests([req])
+    assert req.ref_handles is None and ref.content == b"\x07" * 4096
+    assert client.pending_requests.empty()
+
+
+def test_shutdown_refuses_new_work_from_the_moment_it_queues_its_signal():
+    """Nothing queued behind the shutdown signal is sent, so a generate and an
+    open issued once it is queued are refused and their payloads released."""
+    client = _make_client()
+    client.background_thread = SimpleNamespace(is_alive=lambda: False)
+    client.event_loop_ready = threading.Event()
+    client.event_loop_ready.set()
+    client.shutdown_event = threading.Event()
+    client.worker_processes = []
+    client._ext_worker_thread = None
+    client._shutdown_complete = threading.Event()
+    client._perform_shutdown()
+    assert client._shutdown_error is None
+    assert client.pending_requests.get_nowait() is None  # the signal, and nothing behind it
+    req, ref = _request_with_payload(5)
+    with pytest.raises(RuntimeError, match="the engine shut down"):
+        client.enqueue_requests([req])
+    open_req, open_ref = _request_with_payload(6)
+    with pytest.raises(SessionEnded, match="the engine shut down"):
+        client.open_session(open_req)
+    assert client.pending_requests.empty() and client._sessions == {}
+    for request, reference in ((req, ref), (open_req, open_ref)):
+        assert request.ref_handles is None and reference.content == b"\x07" * 4096
+
+
+def test_generate_on_a_shut_down_engine_is_refused_before_any_payload():
+    engine = VisualGen.__new__(VisualGen)
+    engine.executor = None
+    with pytest.raises(RuntimeError, match="the engine shut down"):
+        engine.generate_async("a prompt")
+
+
+def test_open_on_a_pipeline_without_sessions_is_refused_and_leaves_the_engine_free():
+    """The refusal is the client's, before anything is registered, so the model
+    instance keeps taking other callers' requests."""
+    client = _make_client()
+    client.supports_sessions = False
+    client._iter_stats = SimpleNamespace(record_enqueue=lambda depth: None)
+    req, ref = _request_with_payload(2)
+    with pytest.raises(ValueError, match="does not support sessions"):
+        client.open_session(req)
+    assert client._sessions == {} and client.pending_requests.empty()
+    assert req.ref_handles is None and ref.content == b"\x07" * 4096
+    assert client.enqueue_requests([_request(3)]) == [3]
+
+
+def test_open_on_a_pipeline_without_sessions_prepares_no_request(monkeypatch):
+    client = _make_client()
+    client.supports_sessions = False
+    engine = VisualGen.__new__(VisualGen)
+    engine.executor = client
+    prepared = []
+    try:
+        monkeypatch.setattr(engine, "_session_request", lambda *args: prepared.append(args))
+        with pytest.raises(ValueError, match="does not support sessions"):
+            engine.open_session("a prompt")
+        with pytest.raises(ValueError, match="does not support sessions"):
+            asyncio.run(engine.open_session_async("a prompt"))
+        assert prepared == [] and client._sessions == {}
+    finally:
+        engine.executor = None
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeypatch, supported):
+    pipeline = SimpleNamespace(
+        default_generation_params={},
+        extra_param_specs={},
+        supports_image_edit=False,
+        ref_slot_specs={},
+        supports_sessions=supported,
+    )
+
+    class Loader:
+        def __init__(self, args, device):
+            pass
+
+        def load(self, skip_warmup):
+            return pipeline
+
+    monkeypatch.setattr(executor_module, "PipelineLoader", Loader)
+    monkeypatch.setattr(executor_module.dist, "barrier", lambda: None)
+    ex = DiffusionExecutor.__new__(DiffusionExecutor)
+    ex.rank = 0
+    ex.device_id = 0
+    ex.memory_monitor = SimpleNamespace(
+        startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
+    )
+    ex.visual_gen_args = SimpleNamespace(compilation_config=SimpleNamespace(skip_warmup=True))
+    ex.response_queue = queue.Queue()
+    ex._load_pipeline()
+    ready = ex.response_queue.get_nowait()
+    assert ready.output["supports_sessions"] is supported
+
+    async def receive():
+        client = _make_client()
+        client.supports_sessions = not supported
+        client.lock = asyncio.Lock()
+        client.completed_responses = {-1: ready}
+        await client._wait_ready_async()
+        return client.supports_sessions
+
+    assert asyncio.run(receive()) is supported
+
+
+class RecordingEvent:
+    def __init__(self):
+        self.streams = []
+
+    def record(self, stream):
+        self.streams.append(stream)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_slot_return_records_its_event_only_while_the_session_has_it(monkeypatch, ended):
+    """The worker hands the same events to its next session, so a return that
+    finds the session over records nothing; one racing the client's own close
+    still records, because the worker has not confirmed that close yet."""
+    channel = SessionChannel(1)
+    event = RecordingEvent()
+    channel.open_succeeded(CountingPipeline().session_capabilities(None).public(), [], [event])
+    session = VisualGenSession(_make_client(), channel)
+    device = torch.device("cuda", 0)
+    session._hold = session_module._SlotHold(channel, 0, device=device)
+    stream = object()
+
+    def current_stream(on):
+        # The session ends, or begins to close, after the return checked its lease.
+        if ended:
+            channel.worker_closed()
+        else:
+            channel.request_close()
+        return stream
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    hold = session._expire_hold()
+    assert hold is not None and hold.released
+    assert event.streams == ([] if ended else [stream])
 
 
 def test_generation_requests_queue_under_the_session_lock():
@@ -3016,6 +3168,7 @@ def test_open_succeeds_again_after_close_idle_close_and_open_failure(harness):
         channel = s._channel
         _wait_until(lambda: _closed(channel), what="the idle close")
         assert h.client._sessions == {}
+        h.executor.session_config = SimpleNamespace(delivery_slots=2, idle_timeout=None)
         s = h.open()
         assert s.advance(1).advance_index == 0
         s.close()
