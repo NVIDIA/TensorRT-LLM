@@ -24,41 +24,7 @@ target_include_directories(
             ${PROJECT_SOURCE_DIR}/tensorrt_llm/cutlass_extensions/include)
 target_link_libraries(tllm_kernel_cutlass_headers INTERFACE tllm::common_cuda)
 
-function(add_tllm_kernel_library target)
-  set(multi_value_args SOURCES LINK_LIBRARIES PUBLIC_LINK_LIBRARIES
-                       INCLUDE_DIRECTORIES)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "${multi_value_args}")
-  if(ARG_UNPARSED_ARGUMENTS
-     OR ARG_KEYWORDS_MISSING_VALUES
-     OR NOT ARG_SOURCES)
-    message(FATAL_ERROR "${target}: explicit kernel sources are required")
-  endif()
-
-  set(sources)
-  foreach(source IN LISTS ARG_SOURCES)
-    list(APPEND sources "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/${source}")
-  endforeach()
-  add_library(${target} STATIC ${sources})
-  string(REGEX REPLACE "^tllm_" "tllm::" alias ${target})
-  add_library(${alias} ALIAS ${target})
-  target_link_libraries(
-    ${target}
-    PUBLIC tllm::common_cuda ${ARG_PUBLIC_LINK_LIBRARIES}
-    PRIVATE ${ARG_LINK_LIBRARIES})
-  target_include_directories(${target} PRIVATE ${ARG_INCLUDE_DIRECTORIES})
-  target_compile_features(${target} PUBLIC cxx_std_20)
-  target_compile_options(
-    ${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  set_target_properties(
-    ${target}
-    PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 20
-               CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-  add_cuda_architectures(${target} 89)
-
-  set(TLLM_KERNEL_COMPONENT_TARGETS
-      ${TLLM_KERNEL_COMPONENT_TARGETS} ${target}
-      PARENT_SCOPE)
-endfunction()
+include(kernelLinking.cmake)
 
 if(ENABLE_MULTI_DEVICE)
   add_tllm_kernel_library(
@@ -162,8 +128,8 @@ list(APPEND TLLM_KERNEL_COMPONENT_TARGETS
      trtllm_gen_fp8_block_scale_moe_routing)
 
 add_tllm_kernel_library(
-  tllm_kernel_moe_block_scale SOURCES moe/trtllmGen/DevKernel.cu LINK_LIBRARIES
-  tllm::kernel_cutlass_headers)
+  tllm_kernel_moe_block_scale SOURCES moe/trtllmGen/DevKernel.cu
+  PUBLIC_LINK_LIBRARIES tllm::kernel_cutlass_headers)
 
 set_property(TARGET tllm_kernel_moe_block_scale
              PROPERTY CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
@@ -224,3 +190,14 @@ target_link_libraries(
 if(NOT USING_OSS_CUTLASS_MOE_GEMM)
   add_library(tllm::kernel_moe ALIAS tllm_kernel_moe_internal)
 endif()
+
+set(low_latency_provider ${INTERNAL_CUTLASS_KERNELS_TARGET})
+set(fp4_provider ${INTERNAL_CUTLASS_KERNELS_TARGET})
+if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
+  set(low_latency_provider low_latency_gemm_src)
+endif()
+if(USING_OSS_CUTLASS_FP4_GEMM)
+  set(fp4_provider fp4_gemm_src)
+endif()
+tllm_add_kernel_provider(tllm::kernel_low_latency_gemm ${low_latency_provider})
+tllm_add_kernel_provider(tllm::kernel_fp4_gemm ${fp4_provider})

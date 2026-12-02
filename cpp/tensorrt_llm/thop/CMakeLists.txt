@@ -43,10 +43,8 @@ add_library(th_tensor_allocators STATIC userbuffersTensor.cpp)
 add_library(tllm::torch_tensor_allocators ALIAS th_tensor_allocators)
 set_property(TARGET th_tensor_allocators PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_compile_features(th_tensor_allocators PUBLIC cxx_std_20)
-target_link_libraries(
-  th_tensor_allocators
-  PUBLIC tllm::torch_utils
-  PRIVATE tllm::kernel_userbuffers)
+target_link_libraries(th_tensor_allocators PUBLIC tllm::torch_utils
+                                                  tllm::kernel_userbuffers)
 
 add_library(th_cublas STATIC cublasScaledMM.cpp)
 add_library(tllm::torch_cublas ALIAS th_cublas)

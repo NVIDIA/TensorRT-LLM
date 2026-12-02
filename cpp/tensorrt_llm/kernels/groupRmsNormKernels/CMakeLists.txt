@@ -23,3 +23,5 @@ set_property(TARGET groupRmsNormKernels_src PROPERTY POSITION_INDEPENDENT_CODE
                                                      ON)
 set_property(TARGET groupRmsNormKernels_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS
                                                      ON)
+
+target_link_libraries(groupRmsNormKernels_src PRIVATE tllm::common_environment)

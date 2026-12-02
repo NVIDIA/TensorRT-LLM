@@ -18,3 +18,5 @@ set_property(TARGET dsv3_min_latency_kernels PROPERTY POSITION_INDEPENDENT_CODE
                                                       ON)
 set_property(TARGET dsv3_min_latency_kernels
              PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+
+target_link_libraries(dsv3_min_latency_kernels PRIVATE tllm::common_environment)
