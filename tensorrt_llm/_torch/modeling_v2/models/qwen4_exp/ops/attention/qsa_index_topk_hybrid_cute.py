@@ -1250,10 +1250,11 @@ class _StreamFilterSelectExpandKernel:
     On rare overflow (`sCnt[0] > SMEM_CAND_CAP`), that CTA transparently runs the exact same
     4-pass radix + gather directly over `scores[row, :n_vis]` (zero host sync, zero extra HBM)."""
 
-    def __init__(self, cr=4, out_cols=2051, cand_cap=SMEM_CAND_CAP):
+    def __init__(self, cr=4, out_cols=2051, cand_cap=SMEM_CAND_CAP, sort_topk=False):
         self.cr = cr
         self.out_cols = out_cols
         self.cand_cap = cand_cap
+        self.sort_topk = bool(sort_topk)
 
     @cute.jit
     def __call__(
@@ -1624,7 +1625,9 @@ class _StreamFilterSelectExpandKernel:
                         kv = sCK[idx]
                         if (kv & Int32(pmask)) == prefix:
                             cute.arch.atomic_add(
-                                sH_ptr + ((kv >> Int32(shift)) & Int32(255)), Int32(1), scope="cta"
+                                sH_ptr + ((kv >> Int32(shift)) & Int32(255)),
+                                Int32(1),
+                                scope="cta",
                             )
                         idx = idx + Int32(256)
                     cute.arch.sync_threads()
@@ -1818,23 +1821,24 @@ class _StreamFilterSelectExpandKernel:
                                 cute.arch.sync_threads()
 
             cute.arch.sync_threads()
-            for stage in cutlass.range_constexpr(9):
-                k_len: cutlass.Constexpr = 1 << (stage + 1)
-                for sub in cutlass.range_constexpr(stage + 1):
-                    j_step: cutlass.Constexpr = 1 << (stage - sub)
-                    lo_i = ((tidx // j_step) * (2 * j_step)) + (tidx % j_step)
-                    hi_i = lo_i + j_step
-                    asc = (lo_i & k_len) == Int32(0)
-                    a = sSel[lo_i]
-                    b = sSel[hi_i]
-                    swap = (a > b) if asc else (a < b)
-                    if swap:
-                        sSel[lo_i] = b
-                        sSel[hi_i] = a
-                    if cutlass.const_expr(j_step >= 64 or (stage >= 5 and sub == stage)):
-                        cute.arch.sync_threads()
-                    else:
-                        cute.arch.sync_warp()
+            if cutlass.const_expr(self.sort_topk):
+                for stage in cutlass.range_constexpr(9):
+                    k_len: cutlass.Constexpr = 1 << (stage + 1)
+                    for sub in cutlass.range_constexpr(stage + 1):
+                        j_step: cutlass.Constexpr = 1 << (stage - sub)
+                        lo_i = ((tidx // j_step) * (2 * j_step)) + (tidx % j_step)
+                        hi_i = lo_i + j_step
+                        asc = (lo_i & k_len) == Int32(0)
+                        a = sSel[lo_i]
+                        b = sSel[hi_i]
+                        swap = (a > b) if asc else (a < b)
+                        if swap:
+                            sSel[lo_i] = b
+                            sSel[hi_i] = a
+                        if cutlass.const_expr(j_step >= 64 or (stage >= 5 and sub == stage)):
+                            cute.arch.sync_threads()
+                        else:
+                            cute.arch.sync_warp()
 
             for i in cutlass.range_constexpr(2):
                 c = tidx + 256 * i
@@ -1912,13 +1916,15 @@ def _compile_k2(chunk_tiles, lo_t):
     return fn
 
 
-def _compile_k3(cr, out_cols, pos_dtype, seq_dtype, topk_t, cand_cap=SMEM_CAND_CAP):
-    key = (cr, out_cols, pos_dtype, seq_dtype, cand_cap)
+def _compile_k3(cr, out_cols, pos_dtype, seq_dtype, topk_t, cand_cap=SMEM_CAND_CAP, sort_topk=False):
+    key = (cr, out_cols, pos_dtype, seq_dtype, cand_cap, bool(sort_topk))
     fn = _C_K3.get(key)
     if fn is None:
         gm = cute.AddressSpace.gmem
         fn = _C_K3[key] = cute.compile(
-            _StreamFilterSelectExpandKernel(cr=cr, out_cols=out_cols, cand_cap=cand_cap),
+            _StreamFilterSelectExpandKernel(
+                cr=cr, out_cols=out_cols, cand_cap=cand_cap, sort_topk=bool(sort_topk)
+            ),
             make_ptr(Float32, 16 * 1024, gm, assumed_align=16),
             make_ptr(Int32, 16 * 1024, gm, assumed_align=4),
             make_ptr(Int32, 16 * 1024, gm, assumed_align=4),
@@ -1982,6 +1988,7 @@ def qsa_index_topk_hybrid_cute(
     chunk_tiles: int = 16,
     load_warps: int = 4,
     cand_cap: int = SMEM_CAND_CAP,
+    sort_topk: bool = False,
 ) -> None:
     """Fused 1-sweep CuTe DSL context index scoring + top-512 selection + 4x token expansion."""
     rows = q.shape[0]
@@ -2037,7 +2044,13 @@ def qsa_index_topk_hybrid_cute(
     fn2(gmax.data_ptr(), vis_c.data_ptr(), lo, rows, gmax.stride(0))
     del gmax
     fn3 = _compile_k3(
-        compress_ratio, selected_tokens.shape[1], pos_c.dtype, seq_c.dtype, topk_indices, cand_cap
+        compress_ratio,
+        selected_tokens.shape[1],
+        pos_c.dtype,
+        seq_c.dtype,
+        topk_indices,
+        cand_cap,
+        sort_topk,
     )
     fn3(
         scores.data_ptr(),
