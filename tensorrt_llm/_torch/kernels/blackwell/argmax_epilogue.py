@@ -629,13 +629,34 @@ def _u32_to_uniform01(r: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Float3
 
 
 @dsl_user_op
-def _ex2_approx(x: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
+def _gumbel_weight(
+    val: cutlass.Float32,
+    inv_temp_log2: cutlass.Float32,
+    neg_m_b: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Float32:
+    """Branchless ``2**(val * inv_temp_log2 + neg_m_b)`` with exact ``T=+inf`` and ``-inf`` handling.
+
+    At ``inv_temp_log2 == 0.0`` (``T = +inf``, ``neg_m_b == 0.0``), IEEE-754 ``fma(finite, 0, 0)``
+    evaluates to ``0.0`` (weight ``1.0``) while the single ``-inf`` predicate overrides masked lanes
+    to ``-inf`` (weight ``0.0``), avoiding any branches inside the unrolled loop.
+    """
     return cutlass.Float32(
         _ptx(
             cutlass.Float32.mlir_type,
-            [cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
-            "ex2.approx.f32 $0, $1;",
-            "=f,f",
+            [
+                cutlass.Float32(val).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(inv_temp_log2).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(neg_m_b).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred pninf; .reg .f32 d; "
+            "fma.rn.f32 d, $1, $2, $3; "
+            "setp.eq.f32 pninf, $1, 0fFF800000; "
+            "selp.f32 d, 0fFF800000, d, pninf; "
+            "ex2.approx.f32 $0, d; }",
+            "=f,f,f,f",
             loc=loc,
             ip=ip,
         )
@@ -769,10 +790,8 @@ def argmax_fold_gumbel_row(
             idx = _pick_eq_or_nan(lo_v, max_z, cutlass.Int32(2 * i), idx)
         best[0] = _fold_f32_col_offset(max_z, col0 + idx, vocab_offset, best[0], n)
     elif max_z > cutlass.Float32(-float("inf")):
-        is_inf_temp = inv_temp_log2 == cutlass.Float32(0.0)
-        m_b = cutlass.Float32(0.0)
-        if not is_inf_temp:
-            m_b = max_z * inv_temp_log2
+        # max_z is finite here, so max_z * 0.0 is exact 0.0 when T = +inf (inv_temp_log2 == 0.0).
+        m_b = max_z * inv_temp_log2
         cur_f32 = _key_to_best_f32(best[0])
         if not (m_b + cutlass.Float32(ub_total) < cur_f32):
             # Key Philox by the unique global subtile start column (collision-free for any offset).
@@ -783,22 +802,12 @@ def argmax_fold_gumbel_row(
             if not (m_b + cutlass.Float32(blk_log2) + g_b < cur_f32):
                 weights = cute.make_rmem_tensor((width,), cutlass.Float32)
                 z_sum = cutlass.Float32(0.0)
-                neg_inf = cutlass.Float32(-float("inf"))
+                neg_m_b = -m_b
                 for i in cutlass.range_constexpr(half):
                     lo_v = _bf16x2_unpack_lo_f32(pairs[i])
                     hi_v = _bf16x2_unpack_hi_f32(pairs[i])
-                    w_lo = cutlass.Float32(0.0)
-                    if lo_v > neg_inf:
-                        if is_inf_temp:
-                            w_lo = cutlass.Float32(1.0)
-                        else:
-                            w_lo = _ex2_approx(lo_v * inv_temp_log2 - m_b)
-                    w_hi = cutlass.Float32(0.0)
-                    if hi_v > neg_inf:
-                        if is_inf_temp:
-                            w_hi = cutlass.Float32(1.0)
-                        else:
-                            w_hi = _ex2_approx(hi_v * inv_temp_log2 - m_b)
+                    w_lo = _gumbel_weight(lo_v, inv_temp_log2, neg_m_b)
+                    w_hi = _gumbel_weight(hi_v, inv_temp_log2, neg_m_b)
                     weights[2 * i] = w_lo
                     weights[2 * i + 1] = w_hi
                     z_sum = z_sum + w_lo + w_hi
