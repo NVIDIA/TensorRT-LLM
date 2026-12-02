@@ -237,3 +237,39 @@ def test_pdl_waits_for_a_delayed_producer():
     stale = run(copy_no_wait, lambda: torch.equal(snap, x_old))
     assert any(stale), "the delayed producer did not overlap a PDL dependent: the test is not valid"
     assert run(head, lambda: int(_keys_to_ids(keys)[0])) == [ref_new] * 5
+
+
+def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
+    """Rows above MAX_ROWS route through the fused MXFP8 persistent GEMM argmax epilogue."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    mod = _mod()
+    rows, vocab, hidden = 32, 4096, 1024
+    head_mod = LMHead(vocab, hidden, dtype=torch.bfloat16).cuda()
+    head_mod.weight.data.copy_(_weights(vocab, k=hidden, seed=31))
+    draft_head = mod.build_mxfp8_draft_head(head_mod, mapping=None)
+    assert draft_head is not None
+    assert draft_head.supports(rows)
+
+    x = _acts(rows, k=hidden, seed=32)
+    got = draft_head.sample(x)
+    torch.cuda.synchronize()
+    ref = _ref_logits(x, draft_head.values, draft_head.scales)
+    picked = ref.gather(1, got.long()[:, None]).squeeze(1)
+    assert torch.all(ref.max(1).values - picked <= 0.1 * ref.max(1).values.abs() + 0.1)
+    assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
+
+    # CUDA graph capture and replay re-arms the u64 scratch and updates tokens for new inputs.
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            graph_tokens = draft_head.sample(x)
+    x_new = _acts(rows, k=hidden, seed=33)
+    x.copy_(x_new)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_new = _ref_logits(x_new, draft_head.values, draft_head.scales)
+    picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
+    assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
+    assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)

@@ -2299,6 +2299,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         else:
             rows = hidden_states[gather_ids]
         worker = self.spec_worker
+        assert worker is not None
         vocab_sharded = worker.takes_vocab_sharded_target_logits(
             attn_metadata, spec_metadata)
         if not vocab_sharded and not worker.reads_lm_head_dtype_logits:
@@ -2311,10 +2312,18 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 spec_metadata,
                 self.draft_model,
             ), False
+        if vocab_sharded:
+            head = worker.vocab_sharded_head(self.lm_head, spec_metadata)
+        else:
+            takes_fused = getattr(worker, "takes_fused_target_head", None)
+            fused_head = getattr(worker, "fused_target_head", None)
+            head = (fused_head(self.lm_head, spec_metadata)
+                    if takes_fused is not None and fused_head is not None
+                    and takes_fused(self.lm_head, attn_metadata, spec_metadata)
+                    else self.lm_head)
         logits = self.logits_processor.forward(
             rows,
-            worker.vocab_sharded_head(self.lm_head, spec_metadata)
-            if vocab_sharded else self.lm_head,
+            head,
             attn_metadata,
             True,
             keep_lm_head_dtype=worker.reads_lm_head_dtype_logits,

@@ -200,3 +200,73 @@ def test_fp8_head_feeds_the_chain_its_mxfp8_logits():
             dequantized = values[rows].float().view(2048, hidden // 32, 32) * scale
             bound = torch.maximum(weight.abs() * 2.0**-4, scale * 2.0**-10)
             assert bool(((dequantized - weight).abs() <= bound).all())
+
+
+@pytest.mark.parametrize("use_fp8", [False, True], ids=["bf16_k1", "mxfp8_k1"])
+def test_single_step_fused_add_base_argmax_and_graph(monkeypatch, use_fp8):
+    """Single-step (K=1) full-vocab CompactTPArgmax fuses base + bias argmax in the GEMM epilogue."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Fused Blackwell persistent GEMM add-base argmax requires SM100/SM103")
+    if use_fp8:
+        from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
+            IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
+        )
+
+        if not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+            pytest.skip("MXFP8 draft head requires FlashInfer CuTe DSL")
+    device = torch.device("cuda", torch.cuda.current_device())
+    batch, vocab, block, hidden, markov_rank = 32, 8192, 1, 1024, 128
+    with torch.inference_mode():
+        head = LMHead(vocab, hidden, dtype=torch.bfloat16).to(device)
+        markov = VanillaMarkov(vocab_size=vocab, markov_rank=markov_rank).to(device)
+        gen = torch.Generator(device=device).manual_seed(9101 + int(use_fp8))
+        head.weight.copy_(
+            torch.randn(head.weight.shape, device=device, dtype=torch.bfloat16, generator=gen)
+            / math.sqrt(hidden)
+        )
+        for parameter in (markov.markov_w1.weight, markov.markov_w2.weight):
+            parameter.copy_(
+                torch.randn(parameter.shape, device=device, dtype=torch.bfloat16, generator=gen)
+                / 16
+            )
+        normalized = torch.randn(
+            (batch, block, hidden), device=device, dtype=torch.bfloat16, generator=gen
+        )
+        bonus = torch.arange(batch, device=device, dtype=torch.int64) % vocab
+        state = CompactTPArgmax()
+        state.prepare(head, markov)
+        if not use_fp8:
+            state._head_fp8 = None
+            monkeypatch.setattr(CompactTPArgmax, "_prepare_weights", lambda *args: None)
+
+        def run():
+            out = state.try_propose(
+                head,
+                markov,
+                normalized,
+                bonus,
+                block_size=block,
+                temperature=0.0,
+                return_logits=False,
+            )
+            assert out is not None
+            return out
+
+        def ref():
+            if use_fp8:
+                base = state._fp8_head_logits(head, normalized)
+                assert base is not None
+                base = base[:, 0]
+            else:
+                base = head.apply_linear(normalized.reshape(-1, hidden), None).to(torch.bfloat16)
+            bias = F.linear(markov_prev_embeddings(bonus, state._w1), state._w2)
+            return (base.float() + bias.float())[:, :vocab].argmax(dim=-1).unsqueeze(1)
+
+        assert torch.equal(run(), ref())
+        graph, graph_out = _capture(run)
+        normalized.copy_(
+            torch.randn(normalized.shape, device=device, dtype=torch.bfloat16, generator=gen)
+        )
+        bonus.copy_((torch.arange(batch, device=device) + 7) % vocab)
+        graph.replay()
+        assert torch.equal(graph_out, ref())
