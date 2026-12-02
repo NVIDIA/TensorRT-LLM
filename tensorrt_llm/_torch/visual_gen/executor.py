@@ -981,6 +981,16 @@ class DiffusionRemoteClient:
         ext = _detect_external_launch()
 
         try:
+            # Generate shared HMAC keys for IPC authentication and bind the
+            # on-demand report gatherer before drawing inference ports so
+            # find_free_port() cannot return the gatherer's bound port.
+            self.req_hmac_key = os.urandom(32)
+            self.resp_hmac_key = os.urandom(32)
+            self.report_hmac_key = os.urandom(32)
+            self._memory_report_gatherer: Optional[MemoryReportGatherer] = MemoryReportGatherer(
+                "tcp://0.0.0.0:*", self.report_hmac_key, self.n_workers
+            )
+
             if ext is None:
                 # Single-node: coordinator spawns all workers locally
                 # Setup distributed env
@@ -1016,17 +1026,7 @@ class DiffusionRemoteClient:
                 self.req_addr_connect = f"tcp://{master_addr}:{req_port}"
                 self.resp_addr_connect = f"tcp://{master_addr}:{resp_port}"
 
-            # Generate shared HMAC keys for IPC authentication
-            self.req_hmac_key = os.urandom(32)
-            self.resp_hmac_key = os.urandom(32)
-            self.report_hmac_key = os.urandom(32)
-
-            # On-demand GPU memory report gatherer (OS-assigned port avoids extra
-            # find_free_port() calls and binds immediately before workers start).
             report_host = self.host_ip if ext is None else self.master_addr
-            self._memory_report_gatherer: Optional[MemoryReportGatherer] = MemoryReportGatherer(
-                "tcp://0.0.0.0:*", self.report_hmac_key, self.n_workers
-            )
             self.report_addr_connect = f"tcp://{report_host}:{self._memory_report_gatherer.port}"
 
             # IPC setup
