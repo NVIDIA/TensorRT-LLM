@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import torch
@@ -32,6 +32,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
@@ -662,6 +663,16 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         return (*providers, self._replay_region)
 
     @override
+    def page_table_spec(self) -> PageTableSpec:
+        """The generation worker starts the replay history afresh."""
+        spec = super().page_table_spec()
+        if self._replay_region is None:
+            return spec
+        return replace(
+            spec, untransferred_roles=spec.untransferred_roles | self._replay_region.roles
+        )
+
+    @override
     def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
         """The generation worker starts the replay history afresh."""
         roles = super().get_disagg_ignored_roles()
@@ -707,6 +718,12 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         if region is None or region.group_id is None:
             return [self._request_id_to_state_index[rid] for rid in request_ids]
         return region.request_indices(request_ids)
+
+    @override
+    def _restore_memory_bindings(self) -> None:
+        super()._restore_memory_bindings()
+        if self._replay_region is not None and self.local_num_mamba_layers:
+            self._replay_region.restore_indices(self.kv_cache_map)
 
     @override
     def _setup_state_indices(self, requests, num_contexts: int = 0) -> None:

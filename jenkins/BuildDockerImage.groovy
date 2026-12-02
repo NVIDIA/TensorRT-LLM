@@ -156,7 +156,7 @@ def globalVars = [
 @Field
 def imageKeyToTag = [:]
 
-def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
+def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageName = null)
 {
     def targetCould = "kubernetes-cpu"
     def containerConfig = ""
@@ -166,8 +166,10 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
                   kubernetes.io/os: linux
                   kubernetes.io/arch: ${arch}"""
 
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     switch(type)
     {
@@ -265,7 +267,7 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false)
         """.stripIndent(),
     ]
 
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "BuildDockerImage", stage: stageName])
 }
 
 
@@ -921,7 +923,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
                 config[defaultKey] = defaultValue
             }
         }
-        config.podConfig = createKubernetesPodConfig("build", config.arch, config.build_wheel)
+        config.podConfig = createKubernetesPodConfig("build", config.arch, config.build_wheel, key)
     }
     echo "Build configs:"
     println buildConfigs

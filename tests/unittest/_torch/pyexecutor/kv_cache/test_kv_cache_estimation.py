@@ -10,8 +10,9 @@ produces tp_size duplicate requests, but the scheduler distributes them
 share, not all copies.
 """
 
+import gc
 import inspect
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -27,7 +28,10 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    make_multimodal_encoder_model_config,
+)
 from tensorrt_llm._torch.pyexecutor._util import (
     _NO_CTX_MLA_KV_LEN_CAP,
     CacheCost,
@@ -312,18 +316,25 @@ def _make_reserve_creator(
     )
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["unset", "active_disabled_flag"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
     monkeypatch,
+    explicit,
+    compiled,
 ):
-    scope = MagicMock()
+    active_inputs = []
+
+    @contextmanager
+    def discard(inputs):
+        active_inputs.extend(inputs)
+        yield
+        active_inputs.clear()
 
     class _InputProcessor:
-        def __init__(self):
-            self.calls = []
-
         def get_mm_max_tokens_per_item(self, max_num_encoder_tokens=None):
             del max_num_encoder_tokens
-            return {"image": 4096}
+            return {"image": 4096, "video": 10001}
 
         def get_dummy_mm_data(
             self,
@@ -332,37 +343,52 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
             mm_counts,
             dtype,
         ):
-            self.calls.append((max_num_encoder_tokens, mm_counts, dtype))
+            assert max_num_encoder_tokens == 10000
+            assert dtype == torch.float16
+            assert mm_counts == {"image": 2}
             item_count = mm_counts["image"]
             return {"image": {"item_count": item_count}}
 
-    class _Model(MultimodalModelMixin):
+    class _Model(MultimodalModelMixin, torch.nn.Module):
         dtype = torch.float16
         mm_encoder = object()
 
-        def __init__(self):
-            self.forwarded_item_counts = []
-            self.last_output = None
-
         def encode_multimodal_inputs(self, multimodal_params):
-            assert scope.__enter__.called
-            assert not scope.__exit__.called
+            assert active_inputs == multimodal_params
             count = multimodal_params[0].multimodal_data["image"]["item_count"]
-            self.forwarded_item_counts.append(count)
             self.last_output = torch.arange(count * 4).reshape(count, 4)
             return self.last_output
 
     input_processor = _InputProcessor()
     model = _Model()
-    model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace(vocab_size=128))
+    args = TorchLlmArgs(
+        model="dummy",
+        checkpoint_format="HF",
+        disable_mm_encoder=explicit,
+        tensor_parallel_size=2,
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=2 if explicit else None),
+    )
+    if explicit:
+        model.supports_mm_encoder_data_parallel = True
+        model.model_config = ModelConfig(
+            pretrained_config=SimpleNamespace(vocab_size=128),
+            mapping=Mapping(world_size=2, tp_size=2),
+            multimodal_config=args.multimodal_config,
+            disable_mm_encoder=True,
+        )
+        make_multimodal_encoder_model_config(model.model_config)
+    else:
+        model.model_config = SimpleNamespace(
+            pretrained_config=SimpleNamespace(vocab_size=128), extra_attrs={}
+        )
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(
-        model=model,
+        model=torch.compile(model, backend="eager") if compiled else model,
         input_processor=input_processor,
         encoder_batch_size=4,
-        encoder_max_num_tokens=8192,
+        encoder_max_num_tokens=10000,
     )
-    creator._llm_args = TorchLlmArgs(model="dummy", checkpoint_format="HF")
+    creator._llm_args = args
     creator._profiling_stage_data = {"enable_mm_reqs": True}
     creator._mapping = SimpleNamespace(enable_attention_dp=False)
     creator._max_num_tokens = 18
@@ -370,26 +396,60 @@ def test_encoder_profiling_uses_full_budget_independent_of_llm_limit(
 
     # The LLM dummy remains text-only and is not allowed to shrink the
     # independent encoder profiling budget.
-    requests = creator._create_dummy_context_requests(input_seq_len=18)
+    with patch.object(input_processor, "get_dummy_mm_data") as get_dummy_mm_data:
+        requests = creator._create_dummy_context_requests(input_seq_len=18)
+        get_dummy_mm_data.assert_not_called()
     assert sum(len(request.input_token_ids) for request in requests) == 18
-    assert input_processor.calls == []
     assert all(getattr(request, "py_multimodal_data", None) is None for request in requests)
 
-    creator._dummy_encoder_inputs = creator._create_dummy_encoder_inputs()
-    encoder_inputs = creator._dummy_encoder_inputs
-    assert input_processor.calls == [(8192, {"image": 2}, torch.float16)]
-
+    model._encoder_forward_context = Mock(side_effect=AssertionError("Unexpected profiling timer"))
     monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
     with patch(
         "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
-        return_value=scope,
-    ) as make_scope:
+        discard,
+    ):
         retained_output = creator._encode_dummy_inputs()
-    make_scope.assert_called_once_with(encoder_inputs)
-    scope.__exit__.assert_called_once_with(None, None, None)
-    assert model.forwarded_item_counts == [2]
+    model._encoder_forward_context.assert_not_called()
+    if compiled and not explicit:
+        assert retained_output is None
+        assert not model.model_config.extra_attrs
+        return
+    assert not active_inputs
+    assert model.model_config.extra_attrs["encoder_max_num_tokens"] == 8192
+    assert model.model_config.extra_attrs["encoder_batch_size"] == 4
+    assert retained_output.shape == (2, 4)
     assert retained_output.data_ptr() != model.last_output.data_ptr()
-    assert creator._dummy_encoder_inputs == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("collective", [False, True], ids=["local", "shared_encoder_tp"])
+def test_encoder_profiling_counts_gathered_inputs_of_shared_encoder_tp(collective, monkeypatch):
+    input_bytes = 4 << 20
+
+    class _Model(MultimodalModelMixin):
+        def encode_multimodal_inputs(self, multimodal_params):
+            self.allocated_in_forward = torch.cuda.memory_allocated()
+            return torch.zeros(4, 4, device="cuda")
+
+    model = _Model()
+    pixels = torch.zeros(input_bytes // 4, device="cuda")
+    creator = object.__new__(KvCacheCreator)
+    creator._model_engine = SimpleNamespace(model=model, mm_encoder_collective_required=collective)
+    inputs = [MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})]
+    monkeypatch.setattr(MultimodalParams, "to_device", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr(creator, "_create_dummy_encoder_inputs", lambda: (inputs, 4, 1))
+    # Free earlier tests' CUDA tensors now, so no collection runs inside the measured call.
+    gc.collect()
+    before = torch.cuda.memory_allocated()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util.discard_nccl_window_tensor_outputs",
+        return_value=nullcontext(),
+    ):
+        creator._encode_dummy_inputs()
+
+    # A shared encoder TP pass holds this rank's inputs and the gathered group
+    # inputs at once, so the profiled forward holds one more copy of the inputs.
+    assert model.allocated_in_forward - before == (input_bytes if collective else 0)
 
 
 def _make_creator(
@@ -592,7 +652,7 @@ def test_kv_cache_estimation_skips_multimodal_reserve_when_encoder_disabled():
     )
 
     assert model.model_config.multimodal_config.encoder_cache_max_bytes == 0
-    assert creator._create_dummy_encoder_inputs() == []
+    assert creator._create_dummy_encoder_inputs() is None
     assert creator._get_multimodal_encoder_memory_reserve() == 0
 
 
@@ -1703,7 +1763,7 @@ def _run_mla_workspace_estimation(
             "_get_token_num_for_estimation",
             return_value=estimation_max_tokens,
         ),
-        patch.object(creator, "_cal_max_memory", return_value=512),
+        patch.object(creator, "_cal_max_memory", return_value=(1024, 512)),
         patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
         patch.object(
             torch.cuda,
@@ -2866,7 +2926,7 @@ def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: 
 
     with (
         patch.object(creator, "_get_token_num_for_estimation", return_value=256),
-        patch.object(creator, "_cal_max_memory", return_value=512),
+        patch.object(creator, "_cal_max_memory", return_value=(1024, 512)),
         patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
         patch.object(
             torch.cuda,
@@ -2975,7 +3035,7 @@ def _configure_context_mla_capacity(
     with (
         patch("tensorrt_llm._torch.pyexecutor._util.get_sm_version", return_value=100),
         patch.object(creator, "_get_token_num_for_estimation", return_value=256),
-        patch.object(creator, "_cal_max_memory", return_value=kv_budget),
+        patch.object(creator, "_cal_max_memory", return_value=(1024, kv_budget)),
         patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
         patch.object(
             torch.cuda,

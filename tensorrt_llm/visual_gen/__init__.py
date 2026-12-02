@@ -40,11 +40,13 @@ if TYPE_CHECKING:
 
     from .args import (
         AttentionConfig,
+        BatchingConfig,
         CacheConfig,
         CacheDiTConfig,
         CompilationConfig,
         CpuOffloadConfig,
         CudaGraphConfig,
+        LinearQuantConfig,
         ParallelConfig,
         QuantAttentionConfig,
         RuntimeLoRAConfig,
@@ -69,6 +71,7 @@ _LAZY_ATTRS = {
     "ExtraParamSchema": "tensorrt_llm.visual_gen.visual_gen",
     "VisualGenArgs": "tensorrt_llm.visual_gen.args",
     "AttentionConfig": "tensorrt_llm.visual_gen.args",
+    "BatchingConfig": "tensorrt_llm.visual_gen.args",
     "CacheConfig": "tensorrt_llm.visual_gen.args",
     "CacheDiTConfig": "tensorrt_llm.visual_gen.args",
     "CompilationConfig": "tensorrt_llm.visual_gen.args",
@@ -76,6 +79,7 @@ _LAZY_ATTRS = {
     "CudaGraphConfig": "tensorrt_llm.visual_gen.args",
     "ParallelConfig": "tensorrt_llm.visual_gen.args",
     "QuantAttentionConfig": "tensorrt_llm.visual_gen.args",
+    "LinearQuantConfig": "tensorrt_llm.visual_gen.args",
     "RuntimeLoRAConfig": "tensorrt_llm.visual_gen.args",
     "SeaCacheConfig": "tensorrt_llm.visual_gen.args",
     "SkipSoftmaxAttentionConfig": "tensorrt_llm.visual_gen.args",
@@ -144,6 +148,7 @@ __all__ = [
     "VisualGenMetrics",
     "ExtraParamSchema",
     # Cross-cutting sub-configs
+    "BatchingConfig",
     "CompilationConfig",
     "CudaGraphConfig",
     "CpuOffloadConfig",
@@ -163,4 +168,5 @@ __all__ = [
     "SeaCacheConfig",
     # Re-exported for convenience
     "QuantConfig",
+    "LinearQuantConfig",
 ]

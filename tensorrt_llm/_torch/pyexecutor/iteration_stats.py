@@ -32,6 +32,12 @@ class IterationStatsRecord(NamedTuple):
     gpu_forward_time_ms: float | None = None
     mm_encoder_stats: dict[str, object] | None = None
     executor_loop: dict[str, object] | None = None
+    # The record was taken without a forward pass: it reports the queues, and
+    # its duration and per-loop timings are not measurements.
+    is_queue_snapshot: bool = False
+    # Cumulative per-step counters of the enabled FMHA libraries that keep them,
+    # by row field (e.g. ``sharedPrefixAttnStats``).
+    fmha_step_stats: dict[str, dict[str, int]] | None = None
 
     @classmethod
     def from_tuple(cls, stats: tuple) -> IterationStatsRecord:
@@ -86,4 +92,10 @@ class IterationStatsRecord(NamedTuple):
         for name, value in optional_fields:
             if value is not None:
                 stats[name] = value
+        # Measured records do not have the key.
+        if self.is_queue_snapshot:
+            stats["isQueueSnapshot"] = True
+        # A non-dict value is an unknown trailing field of a newer producer.
+        if isinstance(self.fmha_step_stats, dict):
+            stats.update(self.fmha_step_stats)
         return stats

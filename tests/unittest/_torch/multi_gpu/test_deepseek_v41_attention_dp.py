@@ -105,11 +105,15 @@ def _hash_provider(num_heads: int) -> EngramHashProvider:
     provider._moduli_ints = {
         0: [buckets[start : start + width] for start in range(0, num_heads, width)]
     }
+    provider._moduli_keys = {0: tuple(tuple(moduli) for moduli in provider._moduli_ints[0])}
     provider._modules = {0: [torch.tensor(sizes) for sizes in provider._moduli_ints[0]]}
     provider._device = None
     provider._cached_hashes = None
     provider._cached_hashes_store = {}
     provider._captured_shapes = set()
+    provider._cached_hash_stacks = {}
+    provider._multiplier_stack = None
+    provider._moduli_stack = (provider._moduli_keys[0],)
     provider._history = None
     provider._history_row_of = {}
     provider._history_free_rows = []
@@ -516,7 +520,9 @@ def _check_exchange(
 _REPLAY_HIDDEN_SIZE = 128
 _REPLAY_SWA_WINDOW = 4
 _REPLAY_WINDOW = 5
-_REPLAY_MAX_TOKENS = 256
+_ENCODER_REPLAY_WINDOW = 128
+# Both ADP ranks can recover a full cache block plus their uncached suffixes.
+_REPLAY_MAX_TOKENS = 512
 
 
 def _replay_attention(layout: CSA2Layout, mapping: Mapping, layer_idx: int = 0) -> torch.nn.Module:
@@ -850,7 +856,7 @@ def _check_dp_encoder_replay_case(
         )
         requests = []
         try:
-            assert manager._decoder_replay_window == _REPLAY_WINDOW
+            assert manager._decoder_replay_window == _ENCODER_REPLAY_WINDOW
             assert manager._encoder_optional_groups
             metadata = CSA2TrtllmMetadata(
                 max_num_requests=1,
@@ -911,6 +917,7 @@ def _check_dp_encoder_replay_case(
     with pytest.MonkeyPatch.context() as settings, ExitStack() as stack:
         settings.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
         settings.setenv("TRTLLM_V41_ENCODER_REPLAY", "1")
+        settings.setenv("TRTLLM_V41_BOUNDED_REPLAY_TOKENS", str(_ENCODER_REPLAY_WINDOW))
         actual_case = stack.enter_context(cache(mapping))
         reference_case = stack.enter_context(cache(Mapping()))
         with torch.device("cuda"):
@@ -919,6 +926,7 @@ def _check_dp_encoder_replay_case(
             for actual, expected in zip(attention, reference_attention):
                 expected.load_state_dict(actual.state_dict())
             model = _replay_boundary(attention[1])
+            model.decoder_replay_window = _ENCODER_REPLAY_WINDOW
             model.layers[0].layer_idx = 1
             model.layers = [None, model.layers[0]]
             model.decoder_replay_split = 1
@@ -974,7 +982,7 @@ def _check_dp_encoder_replay_case(
             state = HCState.resolved(
                 encoder[:, None, :], pre_mix=torch.ones(length, 1, 1, device="cuda")
             )
-            kept = min(length, _REPLAY_WINDOW)
+            kept = min(length, _ENCODER_REPLAY_WINDOW)
             decoder_start = start + length - kept
             reference_attention[1].prepare_global_cache(norm(encoder), reference_metadata)
             reference_metadata.seq_lens = torch.tensor([kept], dtype=torch.int32, device="cpu")
@@ -990,7 +998,7 @@ def _check_dp_encoder_replay_case(
             new_positions, new_ids, replay_state = model._enter_bounded_replay(
                 plan, metadata, positions, ids, state
             )
-            expected_counts = [min(count, _REPLAY_WINDOW) for count in counts]
+            expected_counts = [min(count, _ENCODER_REPLAY_WINDOW) for count in counts]
             assert metadata.all_rank_num_tokens == expected_counts
             assert MPI.COMM_WORLD.allgather(replay_state.residual.shape[0]) == expected_counts
             torch.testing.assert_close(new_positions, positions[-kept:], rtol=0, atol=0)
@@ -1038,8 +1046,11 @@ def _check_dp_encoder_replay_case(
         requests = [admit(case, 1742, tokens) for case in (actual_case, reference_case)]
         for request in requests:
             assert request.context_current_position == prefix
-            assert encoder_replay_tokens(request) == (_REPLAY_WINDOW if prefix else 0)
-        expected_counts = [_REPLAY_WINDOW + 5, _REPLAY_WINDOW + 1 if reused_peer else 3]
+            assert encoder_replay_tokens(request) == (_ENCODER_REPLAY_WINDOW if prefix else 0)
+        expected_counts = [
+            _ENCODER_REPLAY_WINDOW + 5,
+            _ENCODER_REPLAY_WINDOW + 1 if reused_peer else 3,
+        ]
         assert (
             MPI.COMM_WORLD.allgather(
                 requests[0].context_chunk_size + encoder_replay_tokens(requests[0])
@@ -1247,7 +1258,7 @@ def _run_decoder_pass_graph() -> None:
     # The shared V4.1 model helpers import their siblings as top-level modules.
     sys.path.append(str(Path(__file__).resolve().parents[1] / "modeling"))
     from _torch.modeling._deepseek_v41_test_utils import _init_random_weights
-    from test_modeling_deepseekv41 import _tiny_v41_model_config
+    from _torch.modeling.test_modeling_deepseekv41 import _tiny_v41_model_config
 
     from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausalLM
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
@@ -1359,7 +1370,7 @@ def test_attention_dp_decoder_pass_graph(parallel_moe_executor: MPIPoolExecutor 
 def _dep2_engram_config(mapping: Mapping):
     """An 18-layer V4.1 with Engram on the released layers 1 and 14 and small tables, whose
     bounded replay starts at layer 15; None without the release tokenizer Engram hashes with."""
-    from test_modeling_deepseekv41 import RELEASE_CHECKPOINT, V41_TINY_TEXT_CONFIG
+    from _torch.modeling.test_modeling_deepseekv41 import RELEASE_CHECKPOINT, V41_TINY_TEXT_CONFIG
 
     from tensorrt_llm._torch.configs.deepseek_v41 import DeepseekV41Config
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -1491,6 +1502,7 @@ def _run_encoder_pass_graph() -> None:
             0: [full, ([384], [0], [384], 1), third[0], full],
             1: [([512], [0], [512], 1), ([300], [0], [1000], 1), third[1], full],
         }
+        first = None
         for step, case in enumerate(cases[rank]):
             image = step == len(cases[rank]) - 1
             # Graphed first: the first forward's decoder pass captures while the encoder pass's

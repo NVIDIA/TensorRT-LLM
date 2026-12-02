@@ -86,6 +86,16 @@ Set environment variable `TLLM_NVTX_DEBUG=1`.
 Set environment variable `TLLM_PROFILE_RECORD_GC=1`.
 
 
+### Select custom PyTorch profiler regions
+
+Set `TLLM_PROFILE_CUSTOM_REGIONS` before process startup. Unset, empty or
+whitespace-only values select `workflow,mpi,nccl,nanobind`; `kv` and `moe` are
+opt-in. Set `none` to disable all custom scopes, or list categories separated by
+commas. Invalid nonempty selections warn and use the defaults. Selection is
+cached for the process lifetime. See the
+[shared profiler contract](profiler-metadata.md) for the capture prerequisites
+and execution-trace metadata format.
+
 ### Enable GIL information in NVTX markers
 
 Append “python-gil” to Nsys “-t” option.
@@ -148,19 +158,21 @@ Say we want to profile iterations 100 to 150 on a `trtllm-bench`/`trtllm-serve` 
 # Prepare dataset for the benchmark
 trtllm-bench --model ${MODEL_PATH} \
     prepare-dataset \
-    --output dataset.txt \
+    --output /tmp/dataset.txt \
     token-norm-dist \
     --num-requests=${NUM_SAMPLES} \
     --input-mean=1000 --output-mean=1000 --input-stdev=0 --output-stdev=0
 
 # Benchmark and profile
+# To profile a server, replace the entire trtllm-bench invocation below
+# (including its arguments) with your trtllm-serve command and server arguments.
 TLLM_PROFILE_START_STOP=100-150 nsys profile \
   -o trace -f true \
   -t 'cuda,nvtx,python-gil' -c cudaProfilerApi \
   --cuda-graph-trace node \
   -e TLLM_PROFILE_RECORD_GC=1,TLLM_LLMAPI_ENABLE_NVTX=1,TLLM_TORCH_PROFILE_TRACE=trace.json \
   --trace-fork-before-exec=true \
-  trtllm-bench \ # or trtllm-serve command
+  trtllm-bench \
     --model deepseek-ai/DeepSeek-V3 \
     --model_path ${MODEL_PATH} \
     throughput \
@@ -171,7 +183,8 @@ TLLM_PROFILE_START_STOP=100-150 nsys profile \
 
 The Nsight Systems reports will be saved to `trace.nsys-rep`. Use NVIDIA Nsight Systems application to open it.
 
-The PyTorch profiler results will be saved to `trace.json`. Use `chrome://tracing/` to inspect the saved profile.
+The PyTorch profiler results will be saved per rank as `trace-rank-<rank>.json`
+(for example, `trace-rank-0.json`). Use `chrome://tracing/` to inspect the saved profile.
 
 ## MoE Expert Load Balance Analysis (Perfect Router)
 
