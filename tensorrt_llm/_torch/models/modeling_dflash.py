@@ -27,10 +27,12 @@ except ImportError:
 from ..distributed import AllReduce
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
-    _is_sliding_attention_layer,
-    dspark_layer_window_size,
+    dflash_attention_mask_args,
+    dflash_fp8_window_refusal,
+    dflash_swa_windows,
     get_layer_attention_window,
 )
+from ..pyexecutor.config_utils import dspark_layer_window_size as dspark_layer_window_size
 from ..speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
     DFlashTrtllmGenOps,
@@ -891,18 +893,8 @@ class DFlashForCausalLM(nn.Module):
         # leave use_swa unset get all-(-1,-1) windows, i.e. a no-op.
         self._use_swa = bool(dflash_config.get("use_swa", False))
         self._swa_window = int(dflash_config.get("swa_window_size", 0) or 0)
-        if self._use_swa and self._swa_window < 1:
-            raise ValueError(
-                "DFlash drafter sets use_swa but swa_window_size="
-                f"{dflash_config.get('swa_window_size')} is invalid."
-            )
-        # Per-layer flash-attn window for the block decode, resolved once.
-        num_draft_layers = getattr(pretrained_config, "num_hidden_layers", 0)
         layer_types = getattr(pretrained_config, "layer_types", None)
-        self._layer_windows = [
-            dspark_layer_window_size(self._use_swa, self._swa_window, layer_types, i)
-            for i in range(num_draft_layers)
-        ]
+        self._layer_windows = dflash_swa_windows(pretrained_config, dflash_config)
         # A wrong resolution costs acceptance without raising, and the inputs
         # come from three config fields, so log what was resolved.
         logger.info(
@@ -1001,14 +993,9 @@ class DFlashForCausalLM(nn.Module):
         if self.dflash_attention_backend != "TRTLLM":
             return f"attention_backend {self.dflash_attention_backend!r} is not TRTLLM"
         num_layers = getattr(self.config, "num_hidden_layers", None) or len(self.model.layers)
-        for layer_idx in range(num_layers):
-            causal, (window_left, window_right) = self._resolve_block_attention(layer_idx)
-            if causal or window_left < 0 or window_left != window_right:
-                return (
-                    f"draft layer {layer_idx} is not a non-causal windowed layer (causal={causal}, "
-                    f"window={window_left},{window_right})"
-                )
-        return None
+        return dflash_fp8_window_refusal(
+            self._resolve_block_attention(i) for i in range(num_layers)
+        )
 
     def set_kv_cache_scales(self, scales: Iterable[float]) -> None:
         """Store the context cache in FP8 with one FP32 scale per draft layer, K and V alike.
@@ -1784,38 +1771,13 @@ class DFlashForCausalLM(nn.Module):
 
     def _get_attention_mask_args(self, layer_idx):
         """Return FlashAttention causal and local-window arguments for a layer."""
-        layer_types = getattr(self.config, "layer_types", None)
-        is_sliding_layer = False
-        if layer_types:
-            layer_type = layer_types[layer_idx % len(layer_types)]
-            is_sliding_layer = _is_sliding_attention_layer(layer_type)
-
-        sliding_window = get_layer_attention_window(self.config, layer_idx)
-        is_sliding_layer = is_sliding_layer or sliding_window is not None
-
-        # LiLiCorr uses non-causal block attention with symmetric sliding windows.
-        # DFlash 2 honors explicit is_causal metadata when present; otherwise,
-        # causality follows the layer-type default.
-        explicit_causal = getattr(self.config, "is_causal", None) if self._is_dflash2 else None
-        if self._uses_lilicorr:
-            causal = False
-        elif explicit_causal is not None:
-            causal = bool(explicit_causal)
-        elif not is_sliding_layer:
-            return False, (-1, -1)
-        else:
-            causal = self._sliding_layers_causal or sliding_window is not None
-
-        if sliding_window is None:
-            # Legacy drafters without an explicit window preserve their prior
-            # non-windowed behavior.
-            return causal, (-1, -1)
-        # FlashAttention's bounds are inclusive: W tokens are current + W-1 left.
-        # A non-causal sliding layer windows both sides, matching the HF flash
-        # path these drafters are trained under (see dspark_layer_window_size).
-        if not causal:
-            return False, (sliding_window - 1, sliding_window - 1)
-        return True, (sliding_window - 1, 0)
+        return dflash_attention_mask_args(
+            self.config,
+            layer_idx,
+            is_dflash2=self._is_dflash2,
+            uses_lilicorr=self._uses_lilicorr,
+            sliding_layers_causal=self._sliding_layers_causal,
+        )
 
     def _resolve_block_attention(self, layer_idx: int) -> tuple[bool, tuple[int, int]]:
         causal, window_size = self._get_attention_mask_args(layer_idx)

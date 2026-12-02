@@ -121,7 +121,9 @@ def engine_refusal(llm_args: Optional[Any], spec_config: Optional[Any] = None) -
     return "; ".join(reasons) or None
 
 
-def checkpoint_refusal(pretrained_config: Any, spec_config: Optional[Any]) -> Optional[str]:
+def checkpoint_refusal(
+    pretrained_config: Any, spec_config: Optional[Any], *, fp8: bool
+) -> Optional[str]:
     """Why the target's construction would refuse this checkpoint or its drafter, or None.
 
     Runs the target's own validators on the files its construction reads: the checkpoint's
@@ -129,6 +131,10 @@ def checkpoint_refusal(pretrained_config: Any, spec_config: Optional[Any]) -> Op
     drafter's ``config.json`` against them (``layout.check_drafter_config``). Pure file reads;
     nothing is allocated.
     """
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.config_utils import dflash_checkpoint_fp8_window_refusal
+
     from .full_model_nvfp4__sm_103__tp4 import layout
 
     try:
@@ -141,7 +147,9 @@ def checkpoint_refusal(pretrained_config: Any, spec_config: Optional[Any]) -> Op
             if layers is None:
                 layers = (drafter.get("dflash_config") or {}).get("target_layer_ids")
             layout.check_drafter_config(drafter, config, layers)
-    except ValueError as exc:
+            if fp8:
+                return dflash_checkpoint_fp8_window_refusal(SimpleNamespace(**drafter))
+    except (ValueError, NotImplementedError) as exc:
         return str(exc)
     return None
 
@@ -202,7 +210,11 @@ def route(
         engine = engine_refusal(llm_args, spec_config)
 
     if matches_deployment and speculation is None and engine is None:
-        from .full_model_nvfp4__sm_103__tp4.weights import BeamNvfp4CheckpointLoader
+        from .full_model_nvfp4__sm_103__tp4.weights import (
+            BeamNvfp4CheckpointLoader,
+            resolve_kv_cache_scales,
+            validate_scale_selection,
+        )
 
         loader = getattr(llm_args, "checkpoint_loader", None)
         registered_format = (
@@ -214,7 +226,17 @@ def route(
                 "checkpoint_loader=BeamNvfp4CheckpointLoader(); "
                 "the default HF checkpoint loader cannot populate its packed weights"
             )
-        refusal = checkpoint_refusal(pretrained_config, spec_config)
+        fp8 = kv_cache_quant_algo == QuantAlgo.FP8
+        try:
+            table = (
+                resolve_kv_cache_scales(getattr(llm_args, "beam_kv_cache_scale_file", None))
+                if registered_format
+                else loader.kv_cache_scales
+            )
+            validate_scale_selection(table, fp8=fp8, has_drafter=spec_config is not None)
+        except ValueError as exc:
+            raise NoTarget(str(exc)) from exc
+        refusal = checkpoint_refusal(pretrained_config, spec_config, fp8=fp8)
         if refusal is None:
             from .full_model_nvfp4__sm_103__tp4.modeling import ModelingV2BeamFullModelNvfp4Sm103Tp4
 

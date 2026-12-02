@@ -160,11 +160,19 @@ def test_supported_cache_and_dflash_routes_remain_available(monkeypatch, spec, c
         torch_compile_config=None,
         prefill_cuda_graph_backend="disabled",
     )
+    if cache == QuantAlgo.FP8:
+        from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+            BeamNvfp4CheckpointLoader,
+        )
+
+        args.checkpoint_loader = BeamNvfp4CheckpointLoader(
+            kv_cache_scales={"target": (1.0,) * 52, "draft": (2.0,) * 5}
+        )
     assert (
         _route(config.pretrained_config, config.mapping, (10, 3), spec, cache, llm_args=args)
         is target
     )
-    reads.assert_called_once_with(config.pretrained_config, spec)
+    reads.assert_called_once_with(config.pretrained_config, spec, fp8=cache == QuantAlgo.FP8)
 
 
 @pytest.mark.parametrize(
@@ -252,7 +260,7 @@ def test_loader_admission_precedes_checkpoint_access(monkeypatch):
     reads.assert_not_called()
     for loader, checkpoint_format in [
         (None, "beam_nvfp4"),
-        (object.__new__(BeamNvfp4CheckpointLoader), None),
+        (BeamNvfp4CheckpointLoader(), None),
     ]:
         args.checkpoint_loader, args.checkpoint_format = loader, checkpoint_format
         assert (

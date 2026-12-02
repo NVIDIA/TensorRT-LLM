@@ -100,6 +100,8 @@ def drafter_config(**dflash_overrides) -> dict:
     """The final DFlash 2 drafter's config.json fields the target's contract reads."""
     dflash = dict(
         target_layer_ids=[4, 16, 28, 40, 46],
+        use_swa=True,
+        swa_window_size=512,
         conv_kernel_size=2,
         conv_group_size=16,
         selector_rank=256,
@@ -107,7 +109,14 @@ def drafter_config(**dflash_overrides) -> dict:
         final_logit_softcapping=30,
     )
     dflash.update(dflash_overrides)
-    return dict(hidden_size=5120, vocab_size=151936, draft_vocab_size=151936, dflash_config=dflash)
+    return dict(
+        hidden_size=5120,
+        vocab_size=151936,
+        draft_vocab_size=151936,
+        num_hidden_layers=5,
+        is_causal=False,
+        dflash_config=dflash,
+    )
 
 
 def write_checkpoint(directory, config=None, quant=None) -> str:
@@ -154,14 +163,16 @@ def _mapping(**overrides):
     return SimpleNamespace(**fields)
 
 
-def test_route_claims_only_the_supported_deployment():
+def test_route_claims_only_the_supported_deployment(tmp_path, monkeypatch):
     from tensorrt_llm.quantization.mode import QuantAlgo
 
     route = _route
     target = route(_beam_config(), _mapping(), (10, 3), None, None)
     assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
+    monkeypatch.setenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", _scale_table(tmp_path / "scales.json"))
     assert route(_beam_config(), _mapping(), (10, 3), None, QuantAlgo.FP8) is target
     assert route(_beam_config(), _mapping(), (10, 3), _dflash(), QuantAlgo.FP8) is target
+    monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES")
     declined = [
         (_beam_config(), _mapping(), (10, 0), None, None),
         (_beam_config(num_hidden_layers=6), _mapping(), (10, 3), None, None),
@@ -210,12 +221,67 @@ def test_engine_resolver_honors_effective_kv_format(
         checkpoint_format="beam_nvfp4",
         kv_cache_config=SimpleNamespace(dtype=runtime_kv),
     )
+    if checkpoint_kv == "FP8" or runtime_kv == "fp8":
+        from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+            BeamNvfp4CheckpointLoader,
+        )
+
+        args.checkpoint_loader = BeamNvfp4CheckpointLoader(kv_cache_scales={"target": (1.0,) * 52})
     if supported:
         target = _router_index.modeling_v2_resolve(config, args)
         assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
     else:
         with pytest.raises(NoTarget if mode == "auto" else ValueError, match="KV cache"):
             _router_index.modeling_v2_resolve(config, args)
+
+
+@pytest.mark.parametrize(
+    "fp8,has_draft,table,reason",
+    [
+        (True, False, None, "needs the FP8"),
+        (True, True, {"target": (1.0,) * 52}, "no 'draft' section"),
+        (False, False, {"target": (1.0,) * 52}, "KV cache is BF16"),
+    ],
+)
+def test_route_rejects_scale_selection_before_checkpoint_reads(
+    monkeypatch, fp8, has_draft, table, reason
+):
+    from tensorrt_llm._torch.modeling_v2.models.beam import routing
+    from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+        BeamNvfp4CheckpointLoader,
+    )
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    monkeypatch.setattr(routing, "checkpoint_refusal", lambda *a, **kw: pytest.fail("late refusal"))
+    args = SimpleNamespace(checkpoint_loader=BeamNvfp4CheckpointLoader(kv_cache_scales=table))
+    with pytest.raises(NoTarget, match=reason):
+        _route(
+            _beam_config(),
+            _mapping(),
+            (10, 3),
+            _dflash() if has_draft else None,
+            QuantAlgo.FP8 if fp8 else None,
+            llm_args=args,
+        )
+
+
+def test_fp8_drafter_window_is_refused_during_routing(tmp_path):
+    from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+        BeamNvfp4CheckpointLoader,
+    )
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    config = drafter_config()
+    config["is_causal"] = True
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    spec = _dflash(speculative_model=str(tmp_path))
+    args = SimpleNamespace(
+        checkpoint_loader=BeamNvfp4CheckpointLoader(
+            kv_cache_scales={"target": (1.0,) * 52, "draft": (1.0,) * 5}
+        )
+    )
+    with pytest.raises(NoTarget, match="draft layer 0 is not a non-causal windowed layer"):
+        _route(_beam_config(), _mapping(), (10, 3), spec, QuantAlgo.FP8, llm_args=args)
 
 
 @pytest.mark.parametrize("max_num_tokens", [0, -1, 8193, 16384])
@@ -653,7 +719,7 @@ def test_target_kv_cache_mode_and_scale_table_requirements():
     target(QuantAlgo.FP8, object())._check_kv_cache_scales(table)
     target(None, object())._check_kv_cache_scales(None)
     target(QuantAlgo.FP8, None)._check_kv_cache_scales({"target": (1.0,) * 52, "draft": None})
-    with pytest.raises(ValueError, match="needs a scale table"):
+    with pytest.raises(ValueError, match="needs the FP8 KV-cache scale table"):
         target(QuantAlgo.FP8, object())._check_kv_cache_scales(None)
     with pytest.raises(ValueError, match="KV cache is BF16"):
         target(None, None)._check_kv_cache_scales(table)

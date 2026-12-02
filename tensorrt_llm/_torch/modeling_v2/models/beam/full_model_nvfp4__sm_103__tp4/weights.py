@@ -7,6 +7,8 @@ from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
     BeamNvfp4CheckpointLoader,
     kv_cache_scales_from_environment,
     read_kv_cache_scales,
+    resolve_kv_cache_scales,
+    validate_scale_selection,
 )
 
 __all__ = [
@@ -14,4 +16,6 @@ __all__ = [
     "BeamNvfp4CheckpointLoader",
     "kv_cache_scales_from_environment",
     "read_kv_cache_scales",
+    "resolve_kv_cache_scales",
+    "validate_scale_selection",
 ]

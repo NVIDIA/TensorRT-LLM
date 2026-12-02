@@ -443,23 +443,13 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         )
 
     def _check_kv_cache_scales(self, table: Optional[dict]) -> None:
-        if self.kv_cache_quant_algo != QuantAlgo.FP8:
-            if table is not None:
-                raise ValueError(
-                    "a KV-cache scale table was given, but the KV cache is BF16; select the FP8 "
-                    "KV cache (kv_cache_config.dtype='fp8') to use it"
-                )
-            return
-        if table is None:
-            raise ValueError(
-                "the FP8 KV cache needs a scale table for the target"
-                f"{' and the drafter' if self.draft_model is not None else ''}; the checkpoint "
-                "holds no KV-cache scales and none are assumed"
-            )
-        sections = ["target"] + (["draft"] if self.draft_model is not None else [])
-        missing = [s for s in sections if not table.get(s)]
-        if missing:
-            raise ValueError(f"the KV-cache scale table has no {missing} scales")
+        from .weights import validate_scale_selection
+
+        validate_scale_selection(
+            table,
+            fp8=self.kv_cache_quant_algo == QuantAlgo.FP8,
+            has_drafter=self.draft_model is not None,
+        )
 
     def _apply_kv_cache_scales(self, table: Optional[dict]) -> None:
         if self.kv_cache_quant_algo != QuantAlgo.FP8:

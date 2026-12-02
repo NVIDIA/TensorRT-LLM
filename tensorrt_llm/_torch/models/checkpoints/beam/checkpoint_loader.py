@@ -113,13 +113,39 @@ def resolve_kv_cache_scales(configured_path: Optional[str]) -> Optional[dict]:
         raise ValueError(f"{setting}={path!r}: {e}") from e
 
 
+def validate_scale_selection(table: Optional[dict], *, fp8: bool, has_drafter: bool) -> None:
+    """Validate deployment inputs before allocation and again after all ranks agree."""
+    if table is None:
+        if not fp8:
+            return
+        raise ValueError(
+            "kv_cache_config.dtype 'fp8' needs the FP8 KV-cache scale table of the target "
+            "and the drafter (the checkpoint holds none): configure beam_kv_cache_scale_file, set "
+            f"{KV_CACHE_SCALES_ENV}=<scale table JSON> for the server process, or pass "
+            "BeamNvfp4CheckpointLoader(kv_cache_scales=read_kv_cache_scales(path))"
+        )
+    if not fp8:
+        raise ValueError(
+            f"the KV-cache scale table {table.get('source')} was given, but the KV cache is "
+            f"BF16; select kv_cache_config.dtype 'fp8' or remove the table (unset "
+            f"{KV_CACHE_SCALES_ENV})"
+        )
+    if not table.get("target"):
+        raise ValueError("the FP8 KV-cache scale table has no 'target' section")
+    if has_drafter and not table.get("draft"):
+        raise ValueError(
+            f"{table.get('source')}: the KV-cache scale table has no 'draft' section for the "
+            "DFlash drafter's FP8 KV cache"
+        )
+
+
 def _table_identity(table: Optional[dict]) -> Optional[tuple]:
     if table is None:
         return None
     draft = table.get("draft")
     return (
         table.get("sha256"),
-        tuple(table["target"]),
+        tuple(table.get("target") or ()),
         None if draft is None else tuple(draft),
     )
 
@@ -202,26 +228,11 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
             raise ValueError(
                 f"the ranks hold different FP8 KV-cache scale tables (sha256 per rank: {digests})"
             )
-        table = self.kv_cache_scales
-        fp8 = model.kv_cache_quant_algo == QuantAlgo.FP8
-        if fp8 and table is None:
-            raise ValueError(
-                "kv_cache_config.dtype 'fp8' needs the FP8 KV-cache scale table of the target "
-                "and the drafter (the checkpoint holds none): configure beam_kv_cache_scale_file, set "
-                f"{KV_CACHE_SCALES_ENV}=<scale table JSON> for the server process, or pass "
-                "BeamNvfp4CheckpointLoader(kv_cache_scales=read_kv_cache_scales(path))"
-            )
-        if not fp8 and table is not None:
-            raise ValueError(
-                f"the KV-cache scale table {table.get('source')} was given, but the KV cache is "
-                f"BF16; select kv_cache_config.dtype 'fp8' or remove the table (unset "
-                f"{KV_CACHE_SCALES_ENV})"
-            )
-        if fp8 and getattr(model, "draft_model", None) is not None and table.get("draft") is None:
-            raise ValueError(
-                f"{table.get('source')}: the KV-cache scale table has no 'draft' section for the "
-                "DFlash drafter's FP8 KV cache"
-            )
+        validate_scale_selection(
+            self.kv_cache_scales,
+            fp8=model.kv_cache_quant_algo == QuantAlgo.FP8,
+            has_drafter=getattr(model, "draft_model", None) is not None,
+        )
 
     def _load_draft_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs: Any) -> dict:
         """The drafter checkpoint's tensors, read by the HF loader for the drafter's own load."""
