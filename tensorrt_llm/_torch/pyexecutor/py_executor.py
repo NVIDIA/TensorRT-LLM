@@ -13835,7 +13835,8 @@ class PyExecutor:
             if release is not None:
                 release(request.py_request_id)
             worker = getattr(model, "spec_worker", None)
-            if getattr(worker, "generic_disagg_handoff_enabled", False):
+            if worker is not None and getattr(
+                    worker, "generic_disagg_handoff_enabled", False):
                 worker.release_request_state(request.py_request_id)
             elif release is None:
                 release_tail = getattr(worker, "release_private_tail", None)
