@@ -45,6 +45,8 @@ with _mimalloc_arenas_off_thp():
     # ImportError: libc10.so: cannot open shared object file: No such file or directory
     import torch  # noqa
 
+# Initialize process-start custom region selection.
+from . import _profiler  # noqa: E402
 from ._transformers_serialization import _install_chat_template_guards
 from .logger import logger
 from .version import __version__
