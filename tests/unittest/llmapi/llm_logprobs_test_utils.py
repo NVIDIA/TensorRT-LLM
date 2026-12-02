@@ -106,6 +106,7 @@ def check_llm_return_logprobs(
             prompt_tokens = output.prompt_token_ids[1:] + token_ids[:1]
             assert len(prompt_logprobs_result) == len(prompt_tokens)
             for token, step_logprobs in zip(prompt_tokens, prompt_logprobs_result):
+                assert isinstance(step_logprobs, dict)  # top-k entries, not simple floats
                 assert len(step_logprobs) in {prompt_logprobs, prompt_logprobs + 1}
                 assert token in step_logprobs
                 top_ranks = sorted(value.rank for value in step_logprobs.values())[:prompt_logprobs]
@@ -115,6 +116,7 @@ def check_llm_return_logprobs(
             assert logprobs_result
             assert len(logprobs_result) == len(token_ids)
             for token, step_logprobs in zip(token_ids, logprobs_result):
+                assert isinstance(step_logprobs, dict)  # top-k entries, not simple floats
                 assert len(step_logprobs) in {logprobs, logprobs + 1}
                 assert token in step_logprobs
                 logprob_items = [(value.logprob, value.rank) for value in step_logprobs.values()]

@@ -613,6 +613,7 @@ def _stand_in_worker_pool(workers: _StandInWorkers, shutdown_mode: str) -> type:
             if shutdown_mode == "blocks":
                 self.worker.wait()
             elif shutdown_mode == "graceful":
+                assert self.worker.stdin is not None
                 self.worker.stdin.close()
             elif shutdown_mode == "joins_world" and not self.exit_joins_released:
                 workers.unjoin.wait()
