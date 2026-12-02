@@ -3755,6 +3755,10 @@ class Fp4QuantTactic(enum.IntEnum):
     FLASHINFER_CUTE_DSL = 2
 
 
+# Saved tactic IDs are only valid for these ordered definitions.
+_FP4_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp4QuantTactic)
+
+
 def _fp4_quantize_dispatch(input: torch.Tensor, input_scale: torch.Tensor,
                            scaling_vector_size: int, sf_use_ue8m0: bool,
                            is_sf_swizzled_layout: bool,
@@ -3825,8 +3829,9 @@ class Fp4QuantKernelRunner(TunableRunner):
         self.is_sf_swizzled_layout = is_sf_swizzled_layout
 
     def unique_id(self):
+        # Saved tactic IDs are only valid for this tactic set.
         return (self.scaling_vector_size, self.sf_use_ue8m0,
-                self.is_sf_swizzled_layout)
+                self.is_sf_swizzled_layout, _FP4_QUANT_TACTIC_SET)
 
     def get_valid_tactics(
         self,
@@ -3943,6 +3948,10 @@ class Fp8PerTokenQuantTactic(enum.IntEnum):
     WARP_PDL = 2
 
 
+# Saved tactic IDs are only valid for these ordered definitions.
+_FP8_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp8PerTokenQuantTactic)
+
+
 class Fp8PerTokenQuantRunner(TunableRunner):
     """Profiles the TRTLLM, VECTORIZED and WARP_PDL FP8 per-token quantization kernels."""
 
@@ -3952,7 +3961,8 @@ class Fp8PerTokenQuantRunner(TunableRunner):
     )
 
     def unique_id(self):
-        return (1, )
+        # Saved tactic IDs are only valid for this tactic set.
+        return (_FP8_QUANT_TACTIC_SET, )
 
     def get_valid_tactics(
         self,
