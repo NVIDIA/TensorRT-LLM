@@ -12,19 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU coverage for the VisualGen ffmpeg install helper.
+"""Public pinned GSM8K evaluation over an OpenAI-compatible chat endpoint.
 
-This runs the real apt install (no mock) so it verifies the deps install
-actually works end-to-end — the bounded/retried command really makes the
-``ffmpeg`` CLI available. It needs network + apt but no GPU or model.
+``protocol`` defines the pinned dataset items, prompt, request and scorer; ``records`` the
+durable per-question results, summary and verdict; ``server`` the lifecycle of a managed
+``trtllm-serve`` process; ``runner`` drives one run against an existing endpoint or a managed
+server. ``manifest.json`` is the frozen public first-100 item manifest. The command line is
+``examples/llm-api/eval_gsm8k.py``. Nothing here imports TensorRT-LLM, CUDA or pytest.
 """
-
-import shutil
-
-from defs.examples.visual_gen.conftest import install_ffmpeg_via_apt
-
-
-def test_install_ffmpeg_via_apt_installs_ffmpeg():
-    """Running the helper leaves the ffmpeg CLI available on PATH."""
-    install_ffmpeg_via_apt()
-    assert shutil.which("ffmpeg") is not None
