@@ -156,12 +156,16 @@ def test_ready_timeout_dumps_log_tail(tmp_path, dead_url: str):
 
 
 @pytest.mark.parametrize(
-    ("timeout", "minimum_polls"),
-    [(0.02, 1), (2.5, 2)],
-    ids=["short-budget", "multiple-polls"],
+    ("timeout", "expected_timeouts"),
+    [
+        (0.02, [0.02]),
+        (2.5, [2.5, 1.5, 0.5]),
+        (6.5, [5, 5, 4.5, 3.5, 2.5, 1.5, 0.5]),
+    ],
+    ids=["short-budget", "multiple-polls", "capped-probes"],
 )
 def test_endpoint_down_wait_retries_a_read_timeout(
-    monkeypatch: pytest.MonkeyPatch, timeout: float, minimum_polls: int
+    monkeypatch: pytest.MonkeyPatch, timeout: float, expected_timeouts: list[float]
 ) -> None:
     calls = []
     clock = SimpleNamespace(now=0.0)
@@ -184,9 +188,8 @@ def test_endpoint_down_wait_retries_a_read_timeout(
     with pytest.raises(RuntimeError, match="did not refuse"):
         wait_for_endpoint_down("http://127.0.0.1:8000/health", timeout=timeout, required_failures=1)
 
-    assert len(calls) >= minimum_polls
+    assert calls == expected_timeouts
     assert clock.now == timeout
-    assert all(0 < poll_timeout <= timeout for poll_timeout in calls)
 
 
 def test_endpoint_down_wait_makes_one_request_per_poll(monkeypatch: pytest.MonkeyPatch) -> None:
