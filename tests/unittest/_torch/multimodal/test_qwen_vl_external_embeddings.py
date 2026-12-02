@@ -377,11 +377,21 @@ def test_qwen2_5_video_with_the_worker_default_limit_is_capped_not_rejected() ->
     assert request.max_new_tokens == request.py_max_new_tokens == 24
 
 
-@pytest.mark.parametrize("timestamps", [[0.0, 1e308], [-1.0, 0.0]])
-def test_qwen3_out_of_range_timestamps_are_rejected(timestamps: list[float]) -> None:
+def test_qwen3_negative_timestamps_are_rejected() -> None:
     processor = _make_processor(Qwen3VLInputProcessorBase)
-    with pytest.raises(ValueError, match=r"\[0, 1e6\] seconds"):
-        _attach_framed_video(processor, _video(2, 4, 2, timestamps=timestamps))
+    with pytest.raises(ValueError, match="non-negative"):
+        _attach_framed_video(processor, _video(2, 4, 2, timestamps=[-1.0, 0.0]))
+
+
+def test_qwen3_timestamps_past_a_million_seconds_are_printed() -> None:
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+
+    processor = _make_processor(Qwen3VLInputProcessorBase)
+    indices = [0, 1, 1_000_001, 1_000_001]
+    tokens, _ = _attach_framed_video(processor, _video(2, 4, 2, fps=1.0, frames_indices=indices))
+    hf = Qwen3VLProcessor._calculate_timestamps(None, indices, 1.0, 2)
+    assert hf[1] == 1_000_001.0
+    assert tokens.count(_FakeTokenizer.piece_id("<1000001.0 seconds>")) == 1
 
 
 def test_qwen2_5_bare_video_placeholder_is_rejected() -> None:

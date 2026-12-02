@@ -1065,14 +1065,25 @@ def _video_inputs(llm: LLM, videos: list[VideoData]) -> dict:
 
 def _external_video_inputs(llm: LLM, encoder: MultimodalEncoder,
                            inputs: dict) -> dict:
-    """The same request with the encoder's video embeddings and metadata."""
+    """The same request with the encoder's video embeddings and metadata.
+
+    Opens every handle the encoder exports once, and checks the attached
+    request's MRoPE positions against the encoder's.
+    """
     videos = inputs["multi_modal_data"]["video"]
-    handles = encoder.generate_async(copy.deepcopy(
-        inputs)).result().disaggregated_params.multimodal_embedding_handles
+    params = encoder.generate_async(
+        copy.deepcopy(inputs)).result().disaggregated_params
     embeddings = [
         SharedTensorContainer.from_dict(handle).get_local_view().clone()
-        for handle in handles
+        for handle in params.multimodal_embedding_handles
     ]
+    encoder_mrope = {
+        name: SharedTensorContainer.from_dict(handle).get_local_view().cpu()
+        for name, handle in (("mrope_position_ids",
+                              params.mrope_position_ids_handle),
+                             ("mrope_position_deltas",
+                              params.mrope_position_deltas_handle))
+    }
     video_grid_thw, second_per_grid_ts = _raw_video_grids(llm, inputs)
     assert len(embeddings) == len(videos) == video_grid_thw.shape[0]
     is_qwen3 = isinstance(llm.input_processor, Qwen3VLInputProcessorBase)
@@ -1088,12 +1099,20 @@ def _external_video_inputs(llm: LLM, encoder: MultimodalEncoder,
         elif second_per_grid_ts is not None:
             item["second_per_grid_ts"] = float(second_per_grid_ts[index])
         items.append(item)
-    return {
+    external = {
         "prompt": inputs["prompt"],
         "multi_modal_embeddings": {
             "video": items
         }
     }
+    processor: Any = llm.input_processor
+    request = copy.deepcopy(external)
+    _, extra = processor.attach_multimodal_embeddings(
+        request, request["multi_modal_embeddings"], SamplingParams())
+    attached_mrope = extra["multimodal_data"]["mrope_config"]
+    for name, encoded in encoder_mrope.items():
+        assert encoded.tolist() == attached_mrope[name].tolist(), name
+    return external
 
 
 def _raw_video_grids(llm: LLM, inputs: dict) -> tuple[torch.Tensor, object]:
