@@ -328,13 +328,19 @@ def test_no_stale_allowances(edges):
 def test_imports_without_library_init(module, tmp_path):
     """Engine-side leaf and frontend entry points import cleanly when library init is skipped.
 
-    Test-list collection sets TRT_LLM_NO_LIB_INIT=1, which skips the init that loads
-    tensorrt_llm._torch first; each entry point must load without an import cycle on its own.
+    Test-list collection sets ``TRT_LLM_NO_LIB_INIT=1`` (alongside ``MPI4PY_RC_INITIALIZE=0`` and
+    ``TLLM_DISABLE_MPI=1`` to avoid starting the MPI runtime), skipping the init that loads
+    ``tensorrt_llm._torch`` first; each entry point must load without an import cycle on its own.
     """
     result = subprocess.run(
         [sys.executable, "-c", f"import {module}"],
         cwd=tmp_path,
-        env={**os.environ, "TRT_LLM_NO_LIB_INIT": "1"},
+        env={
+            **os.environ,
+            "MPI4PY_RC_INITIALIZE": "0",
+            "TRT_LLM_NO_LIB_INIT": "1",
+            "TLLM_DISABLE_MPI": "1",
+        },
         capture_output=True,
         text=True,
         timeout=600,
