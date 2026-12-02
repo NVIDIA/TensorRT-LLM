@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import dataclasses
 import functools
 import os
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
 import torch
 from torch.utils._pytree import tree_flatten
@@ -76,6 +77,7 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
 from ..speculative.spec_sampler_base import SpecSampler
+from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            extract_mamba_kv_cache_params,
@@ -233,9 +235,7 @@ def _non_hybrid_kv_cache_manager_cls(model_config: ModelConfig,
 
 
 def kv_cache_manager_v2_incompatible_features(
-        max_beam_width: Optional[int],
-        *,
-        enable_sleep: bool = False) -> List[str]:
+        max_beam_width: Optional[int]) -> List[str]:
     """Runtime features a V2 manager cannot serve.
 
     ``KvCacheCreator._validate_or_fallback_kv_cache_manager_v2`` demotes a plain
@@ -251,26 +251,11 @@ def kv_cache_manager_v2_incompatible_features(
     """
     # The C++ backend supports beam search. Model-specific restrictions are
     # validated by KvCacheCreator before constructing the manager.
-    # V2's native allocations are not tracked by release_with_tag.
-    return ["SleepConfig"] if enable_sleep else []
-
-
-def _sparse_attn_has_v1_kv_cache_manager(
-        sparse_attn_config: SparseAttentionConfig) -> bool:
-    """Whether a sparse algorithm also has a V1 KV cache manager to select."""
-    try:
-        manager_cls = get_sparse_attn_kv_cache_manager(
-            sparse_attn_config, use_kv_cache_manager_v2=False)
-    except ValueError:
-        # The algorithm has no manager for V1.
-        return False
-    return not issubclass(manager_cls, KVCacheManagerV2)
+    return []
 
 
 def resolved_kv_cache_manager_is_v2(kv_cache_config: KvCacheConfig,
-                                    max_beam_width: Optional[int],
-                                    *,
-                                    enable_sleep: bool = False) -> bool:
+                                    max_beam_width: Optional[int]) -> bool:
     """Whether the executor will actually hold a V2 manager.
 
     ``use_kv_cache_manager_v2`` is a request, not the outcome: model loading has
@@ -279,8 +264,7 @@ def resolved_kv_cache_manager_is_v2(kv_cache_config: KvCacheConfig,
     a pool from the request would leave V2 geometry on a V1 executor.
     """
     return (kv_cache_config.use_kv_cache_manager_v2 is True
-            and not kv_cache_manager_v2_incompatible_features(
-                max_beam_width, enable_sleep=enable_sleep))
+            and not kv_cache_manager_v2_incompatible_features(max_beam_width))
 
 
 def _resolve_disagg_transceiver_route(
@@ -1498,8 +1482,7 @@ class KvCacheCreator:
                        and quant_config.quant_mode.has_fp4_kv_cache())
             is_hybrid = declares_recurrent_state(config)
             incompat = kv_cache_manager_v2_incompatible_features(
-                self._max_beam_width,
-                enable_sleep=self._llm_args.sleep_config is not None)
+                self._max_beam_width)
             # Sparse attention with its own KV cache manager: ModelEngine only
             # forwards cache_indirection when the metadata type is exactly
             # TrtllmAttentionMetadata, and these algorithms' backends use a
@@ -1521,22 +1504,12 @@ class KvCacheCreator:
                 # that support both managers, fallback would ignore the user's
                 # explicit manager selection.
                 if uses_sparse_kv_cache_manager:
-                    # Sleep mode is the one feature here that the V1 managers
-                    # serve, so name V1 for the algorithms that have one.
-                    v1_hint = ""
-                    if (incompat == ["SleepConfig"]
-                            and _sparse_attn_has_v1_kv_cache_manager(
-                                sparse_attn_config)):
-                        v1_hint = (
-                            ", or set "
-                            "kv_cache_config.use_kv_cache_manager_v2=False to "
-                            "use this algorithm's V1 KV cache manager")
                     raise NotImplementedError(
                         f"KVCacheManagerV2 for sparse-attention models "
                         f"(algorithm={sparse_attn_config.algorithm!r}) is not "
                         f"supported with "
                         f"{incompat_str}. Disable the incompatible features to "
-                        f"run sparse-attention models{v1_hint}.")
+                        f"run sparse-attention models.")
                 if _has_variable_kv_cache_geometry(model_config):
                     raise NotImplementedError(
                         f"Variable per-layer KV geometry requires KVCacheManagerV2, "
@@ -4859,6 +4832,14 @@ def _create_kv_cache_manager(
             "Cold-page quantization requires the resolved KV cache manager "
             f"to be KVCacheManagerV2; selected {kv_cache_manager_cls.__name__}")
 
+    def construct_manager(*args: Any,
+                          **kwargs: Any) -> KVCacheManager | KVCacheManagerV2:
+        """Preserve auxiliary allocations only for the selected native V2 manager."""
+        with (preserve_contents()
+              if issubclass(kv_cache_manager_cls, KVCacheManagerV2) else
+              contextlib.nullcontext()):
+            return kv_cache_manager_cls(*args, **kwargs)
+
     if (estimating_kv_cache
             and issubclass(kv_cache_manager_cls, KVCacheManagerV2)
             and kv_cache_config.pool_ratio is None
@@ -5064,7 +5045,7 @@ def _create_kv_cache_manager(
         # and sparse_attention_config; V1 hybrid managers resolve them in
         # legacy.py.
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            kv_cache_manager = kv_cache_manager_cls(
+            kv_cache_manager = construct_manager(
                 mamba_params=mamba_params,
                 mamba_layer_mask=mamba_layer_mask,
                 kv_cache_config=kv_cache_config,
@@ -5103,7 +5084,7 @@ def _create_kv_cache_manager(
             num_mamba_layers = (0 if is_draft
                                 and mamba_params.num_draft_layers > 0 else
                                 mamba_params.num_mamba_layers)
-            kv_cache_manager = kv_cache_manager_cls(
+            kv_cache_manager = construct_manager(
                 # recurrent-state parameters
                 mamba_d_state=mamba_params.state_size,
                 mamba_d_conv=mamba_params.conv_kernel,
@@ -5144,7 +5125,7 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
             num_layers=num_hidden_layers,
@@ -5189,7 +5170,7 @@ def _create_kv_cache_manager(
         effective_head_dim = (
             max(head_dim) if isinstance(head_dim, list)
             and kv_cache_manager_cls.__name__ == "KVCacheManager" else head_dim)
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             kv_cache_config,
             kv_cache_type,
             num_layers=num_hidden_layers,
@@ -5239,6 +5220,11 @@ def validate_kv_cache_compression_compatibility(
             raise UnsupportedError(
                 "NVFP4 cold-page quantization requires an SM100-family device "
                 "(SM100, SM103 or SM107).")
+        if config.quant == "turboquant" and get_sm_version() < 80:
+            raise UnsupportedError(
+                "TurboQuant cold-page quantization requires a device with "
+                "compute capability 8.0 or newer: its Triton kernels use "
+                "tensor-core tl.dot.")
     elif config.algorithm == "triattention" and not is_sm_100f():
         raise UnsupportedError(
             "TriAttention requires an SM100-family device (SM100 or SM103).")
@@ -5285,12 +5271,39 @@ def create_kv_cache_compression_manager(
             "KV-cache compression does not support HELIX context parallelism.")
 
     if config.algorithm == "quantization_for_cold_page":
-        if config.quant != "nvfp4":
+        if config.quant not in ("nvfp4", "turboquant"):
             raise NotImplementedError(
                 f"Unsupported cold-page quantization format {config.quant!r}")
         quant_config = model_engine.model.model_config.quant_config
-        if (quant_config is not None and getattr(
-                quant_config, "kv_cache_quant_algo", None) == QuantAlgo.NVFP4):
+        active_kv_is_nvfp4 = (quant_config is not None and getattr(
+            quant_config, "kv_cache_quant_algo", None) == QuantAlgo.NVFP4)
+        if config.quant == "turboquant":
+            if active_kv_is_nvfp4:
+                raise ValueError(
+                    "TurboQuant cold pages decode to an FP16, BF16, or FP8 "
+                    "active KV cache, but the active KV cache uses NVFP4. Use "
+                    "an FP16, BF16, or FP8 KV cache, or remove "
+                    "kv_cache_compression_config.")
+            validate_kv_cache_compression_compatibility(
+                config, kv_cache_config, model_engine.spec_config)
+            active_kv_is_fp8 = getattr(
+                kv_cache_config, "dtype",
+                "auto") == "fp8" or (quant_config is not None and getattr(
+                    quant_config, "kv_cache_quant_algo", None) == QuantAlgo.FP8)
+            if active_kv_is_fp8 and get_sm_version() < 89:
+                # Triton's FP8 (e4m3) loads and stores need SM89.
+                raise UnsupportedError(
+                    "TurboQuant cold pages of an FP8 KV cache require a device "
+                    "with compute capability 8.9 or newer; use an FP16 or BF16 "
+                    "KV cache on this device.")
+            # The TurboQuant codec imports Triton; keep executor startup lazy.
+            from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import \
+                TurboQuantColdPageQuantizationCompression
+
+            model_config = model_engine.model.model_config
+            return TurboQuantColdPageQuantizationCompression(
+                config, pretrained_config=model_config.pretrained_config)
+        if active_kv_is_nvfp4:
             logger.info(
                 "Skipping cold-page NVFP4 quantization because the active KV "
                 "cache already uses NVFP4; KVCM will migrate it losslessly.")

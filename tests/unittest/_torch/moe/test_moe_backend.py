@@ -54,6 +54,7 @@ from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, autotune
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _select_explicit_fallback_tactic
 from tensorrt_llm._torch.cute_dsl_utils import (
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
@@ -3531,6 +3532,7 @@ def test_rebalance_discard_plan_orders_release_and_allows_next_reuse():
     group._scheduled_generation = 1
     group._route_wait_generation = 0
     group._pending_release = None
+    group.is_capturing_parent_graph = False
     group.plan_calls = 0
     group._execution_stream_handle = 23
     group.copy_stream = copy_stream
@@ -4996,7 +4998,7 @@ def test_megamoe_cutedsl_tactic_autotune_defaults_off(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 13)]
+    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 14)]
 )
 def test_enumerate_megamoe_candidate_tactics_curated_space(
     sm_version: int, decode_count: int, prefill_count: int
@@ -9158,9 +9160,10 @@ def _mxfp8_fp32_oracle(
     ],
     ids=["e60_k4_h2048_i1408", "e128_k10_h4096_i1024", "e128_k10_h4096_i1024_decode"],
 )
-# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so quantize_input
-# hands the op raw BF16 that it quantizes in its workspace reset; the
-# "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so on SM107
+# quantize_input hands the op raw BF16 that it quantizes in its workspace reset;
+# the "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# SM100/SM103 always quantize in quantize_input, so only "prequantized" runs.
 @pytest.mark.parametrize("fused_input_quant", [True, False], ids=["raw_input", "prequantized"])
 def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     num_experts: int,
@@ -9184,13 +9187,20 @@ def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     cosine >= 0.9996. The statistics are logged so drifts are visible in the test report.
     """
     backend_type = MoeBackendType.CUTEDSL
-    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused
-    # FC1+FC2 kernel needs Rubin and a CuTe DSL build with the fused FC12
-    # submodules.
-    if get_sm_version() != 107:
-        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 (Rubin), got SM{get_sm_version()}")
-    if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
-        pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
+    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused FC1+FC2
+    # kernel needs Rubin with a CuTe DSL build that has the fused FC12
+    # submodules, or SM100/SM103 with the Blackwell port's helpers.
+    sm = get_sm_version()
+    if sm == 107:
+        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
+            pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
+    elif sm in (100, 103):
+        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+            pytest.skip("MXFP8 on SM100/SM103 requires a CuTe DSL build with the Blackwell helpers")
+        if fused_input_quant:
+            pytest.skip("Only SM107 fuses the input quantization into the op")
+    else:
+        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 or SM100/SM103, got SM{sm}")
     dtype = torch.bfloat16
     skip_if_insufficient_gpu_memory(num_experts, hidden_size, intermediate_size, dtype)
 
