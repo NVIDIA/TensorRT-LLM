@@ -335,10 +335,34 @@ def make_worker(
     fake_store.workers.append(worker)
     if layout is not None:
         worker.register_kv_cache_layout(layout)
+        worker.bind_page_index_lookup(IdentityLookup(layout))
     try:
         yield worker
     finally:
         worker.shutdown()
+
+
+class IdentityLookup:
+    """Stands in for the KV cache manager's page index lookup.
+
+    Every request's block ordinal `b` lives in page slot `b` of every layer
+    group, unless `pages` says otherwise for that request.
+    """
+
+    def __init__(self, layout):
+        self._num_groups = len(layout.groups)
+        self._num_slots = layout.groups[0].regions[0].num_slots
+        self.pages = {}
+
+    def __call__(self, request_id):
+        if request_id in self.pages:
+            return [list(indices) for indices in self.pages[request_id]]
+        return [list(range(self._num_slots)) for _ in range(self._num_groups)]
+
+
+def resolved_save(worker, transfers):
+    """What `wait_for_save` resolves on the executor thread, for `_put`."""
+    return worker._resolve(transfers, for_load=False)
 
 
 def make_request(
@@ -806,7 +830,9 @@ def test_worker_registers_one_buffer_per_allocation(store_config, fake_store, ma
 def test_worker_page_buffers_stay_inside_one_allocation(store_config, fake_store, mapped_pool):
     lookup = mapped_pool()
     with make_worker(fake_store, layout=make_pool_layout()) as worker:
-        worker._put([RequestTransfers(1, [PageTransfer(b"\x01" * 16, 0, 0)])])
+        worker._put(
+            resolved_save(worker, [RequestTransfers(1, [PageTransfer(b"\x01" * 16, 0, 0)])])
+        )
     _, addresses, sizes = fake_store.put_calls[0]
     assert sum(sizes[0]) == REGION_SIZE
     for address, size in zip(addresses[0], sizes[0]):
@@ -1008,7 +1034,8 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
         worker._save_queue.put(
             (
                 SimpleNamespace(synchronize=lambda: None),
-                [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])],
+                [42],
+                resolved_save(worker, [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])]),
             )
         )
 
@@ -1017,6 +1044,120 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
             time.sleep(0.01)
 
         assert worker.get_finished([42], []) == ([42], [])
+
+
+# ---- per-rank page resolution ----
+
+
+def test_worker_resolves_blocks_through_this_ranks_lookup(store_config, fake_store):
+    """The leader names a block; where it lives is this rank's answer, read when used.
+
+    A KV pool rebalance moves pages and rewrites their indices between
+    iterations, and rank 0's indices need not match this rank's.
+    """
+    layout = make_layout()
+    with make_worker(fake_store, layout=layout) as worker:
+        lookup = IdentityLookup(layout)
+        worker.bind_page_index_lookup(lookup)
+        transfers = [RequestTransfers(9, [PageTransfer(b"\x01" * 16, 0, 1)])]
+
+        lookup.pages[9] = [[5, 6]]
+        before = resolved_save(worker, transfers)
+        lookup.pages[9] = [[5, 2]]
+        after = resolved_save(worker, transfers)
+
+    addressing = PageAddressing(layout)
+    assert before.addresses == [addressing.buffers(0, 6)[0]]
+    assert after.addresses == [addressing.buffers(0, 2)[0]]
+
+
+def test_worker_moves_a_block_whole_or_not_at_all(store_config, fake_store):
+    """A save leaves out a block missing a page in any group; a load cannot."""
+    layout = make_layout(num_groups=2)
+    with make_worker(fake_store, layout=layout) as worker:
+        lookup = IdentityLookup(layout)
+        lookup.pages[9] = [[3, 4], [5, BAD_PAGE_INDEX]]
+        worker.bind_page_index_lookup(lookup)
+        pages = [
+            PageTransfer(b"\x01" * 16, 0, 0),
+            PageTransfer(b"\x01" * 16, 1, 0),
+            PageTransfer(b"\x02" * 16, 0, 1),
+            PageTransfer(b"\x02" * 16, 1, 1),
+        ]
+        transfers = [RequestTransfers(9, pages)]
+
+        saved = resolved_save(worker, transfers)
+        assert saved.keys == [
+            worker._namespaces[0].key(b"\x01" * 16),
+            worker._namespaces[1].key(b"\x01" * 16),
+        ]
+        addressing = PageAddressing(layout)
+        assert saved.addresses == [addressing.buffers(0, 3)[0], addressing.buffers(1, 5)[0]]
+
+        with pytest.raises(RuntimeError, match="no page for block 1"):
+            worker._resolve(transfers, for_load=True)
+
+
+def test_worker_refuses_to_guess_without_a_lookup(store_config, fake_store):
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        worker.bind_page_index_lookup(None)
+        with pytest.raises(RuntimeError, match="no page index lookup"):
+            resolved_save(worker, [RequestTransfers(1, [PageTransfer(b"\x01" * 16, 0, 0)])])
+
+
+class FakeEvent:
+    """A CUDA event the test releases by hand, standing in for the pass retiring."""
+
+    def __init__(self):
+        self.retired = threading.Event()
+
+    def record(self, _stream):
+        pass
+
+    def synchronize(self):
+        assert self.retired.wait(30.0), "the test never retired the pass"
+
+
+def test_a_save_reads_the_pages_where_they_were_when_it_was_queued(
+    store_config, fake_store, monkeypatch
+):
+    """The save thread runs after the pass; it must not resolve pages then.
+
+    Until it is done, `has_inflight_transfers` keeps a KV pool rebalance from
+    moving them.
+    """
+    events = []
+
+    def make_event():
+        events.append(FakeEvent())
+        return events[-1]
+
+    monkeypatch.setattr(torch.cuda, "Event", make_event)
+    layout = make_layout()
+    with make_worker(fake_store, layout=layout) as worker:
+        lookup = IdentityLookup(layout)
+        lookup.pages[9] = [[0, 6]]
+        worker.bind_page_index_lookup(lookup)
+        assert not worker.has_inflight_transfers()
+
+        block_hash = b"\x08" * 16
+        worker.bind_connector_meta(
+            SimpleNamespace(loads=[], saves=[RequestTransfers(9, [PageTransfer(block_hash, 0, 1)])])
+        )
+        worker.wait_for_save(None)
+        assert worker.has_inflight_transfers()
+
+        # Moved after the handoff, before the save thread ran.
+        lookup.pages[9] = [[0, 2]]
+        events[0].retired.set()
+        deadline = time.monotonic() + 5.0
+        while worker.has_inflight_transfers() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not worker.has_inflight_transfers()
+
+    (keys, addresses, _sizes) = fake_store.put_calls[0]
+    assert keys == [worker._namespaces[0].key(block_hash)]
+    assert addresses == [PageAddressing(layout).buffers(0, 6)[0]]
 
 
 # ---- host staging ----
@@ -1093,7 +1234,7 @@ def test_staging_put_hands_the_store_one_host_buffer_per_page(
     layout = make_layout(regions_per_group=3)
     with make_staged_worker(fake_store, store_config, layout=layout) as worker:
         block_hash = b"\x07" * 16
-        worker._put([RequestTransfers(1, [PageTransfer(block_hash, 0, 2)])])
+        worker._put(resolved_save(worker, [RequestTransfers(1, [PageTransfer(block_hash, 0, 2)])]))
 
         device_addresses, device_sizes = PageAddressing(layout).buffers(0, 2)
         slot = worker._save_staging.slot_address(0)
@@ -1240,7 +1381,8 @@ def test_shutdown_leaves_the_store_open_under_a_save_still_reading(
         worker._save_queue.put(
             (
                 SimpleNamespace(synchronize=lambda: None),
-                [RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 0)])],
+                [1],
+                resolved_save(worker, [RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 0)])]),
             )
         )
         assert reading.wait(30.0), "the save thread never reached the store"
@@ -1271,12 +1413,18 @@ def test_staging_narrows_the_batch_to_the_budget(store_config, fake_store, stage
 
         hashes = [bytes([index]) * 16 for index in range(5)]
         worker._put(
-            [
-                RequestTransfers(
-                    1,
-                    [PageTransfer(block_hash, 0, index) for index, block_hash in enumerate(hashes)],
-                )
-            ]
+            resolved_save(
+                worker,
+                [
+                    RequestTransfers(
+                        1,
+                        [
+                            PageTransfer(block_hash, 0, index)
+                            for index, block_hash in enumerate(hashes)
+                        ],
+                    )
+                ],
+            )
         )
         # Five pages through two slots, and no call wider than the slot count.
         assert [len(keys) for keys, _a, _s in fake_store.put_calls] == [2, 2, 1]
@@ -1350,9 +1498,9 @@ def test_scheduler_builds_loads_for_the_offered_blocks(store_config):
     output = SchedulerOutput(new_requests=[request_data(1, tokens, [10, 11, 12, 13, 14])])
     metadata = scheduler.build_connector_meta(output)
 
-    assert [page.page_index for page in metadata.loads[0].pages] == [10, 11]
+    assert [page.block for page in metadata.loads[0].pages] == [0, 1]
     # Blocks 0 and 1 came from the store, so only blocks 2..4 are written back.
-    assert [page.page_index for page in metadata.saves[0].pages] == [12, 13, 14]
+    assert [page.block for page in metadata.saves[0].pages] == [2, 3, 4]
 
 
 def test_scheduler_does_not_resave_blocks_across_iterations(store_config):
@@ -1364,14 +1512,14 @@ def test_scheduler_does_not_resave_blocks_across_iterations(store_config):
     first = scheduler.build_connector_meta(
         SchedulerOutput(new_requests=[request_data(1, tokens, [4, 5])])
     )
-    assert [page.page_index for page in first.saves[0].pages] == [4, 5]
+    assert [page.block for page in first.saves[0].pages] == [0, 1]
 
     # A generation step completes one more block; only that block is saved.
     more_tokens = list(range(2 * TOKENS_PER_BLOCK, 3 * TOKENS_PER_BLOCK))
     second = scheduler.build_connector_meta(
         SchedulerOutput(cached_requests=[request_data(1, more_tokens, [6])])
     )
-    assert [page.page_index for page in second.saves[0].pages] == [6]
+    assert [page.block for page in second.saves[0].pages] == [2]
 
 
 def test_scheduler_waits_for_a_block_to_fill_before_saving(store_config):
@@ -1383,8 +1531,8 @@ def test_scheduler_waits_for_a_block_to_fill_before_saving(store_config):
     metadata = scheduler.build_connector_meta(
         SchedulerOutput(new_requests=[request_data(1, tokens, [4, 5])])
     )
-    # Page 5 holds a single token, so only the full block is offered up.
-    assert [page.page_index for page in metadata.saves[0].pages] == [4]
+    # Block 1 (page 5) holds a single token, so only the full block is offered up.
+    assert [page.block for page in metadata.saves[0].pages] == [0]
 
 
 def test_scheduler_skips_blocks_without_a_page_in_every_group(store_config):
@@ -1399,9 +1547,9 @@ def test_scheduler_skips_blocks_without_a_page_in_every_group(store_config):
 
     # Block 1 has no page in group 1, so neither of its halves is stored; block 0
     # contributes one page per group.
-    assert [(page.layer_group_id, page.page_index) for page in metadata.saves[0].pages] == [
-        (0, 4),
-        (1, 7),
+    assert [(page.layer_group_id, page.block) for page in metadata.saves[0].pages] == [
+        (0, 0),
+        (1, 0),
     ]
 
 
@@ -1423,9 +1571,11 @@ def test_scheduler_request_finished_is_false_without_saves(store_config):
     assert scheduler.request_finished(request, []) is False
 
 
-def test_scheduler_saves_a_replayed_request_from_its_new_pages(store_config):
-    """Rollback frees the pages the first attempt recorded, and another request
-    may own them by the time the replay saves.
+def test_scheduler_saves_a_replayed_request_again(store_config):
+    """Rollback frees the first attempt's pages, so the replay's blocks are saved anew.
+
+    Another request may own the old pages by then; the leader names blocks, and
+    the worker resolves them to the replay's pages.
     """
     scheduler = make_scheduler(store_config, hit_blocks=0)
     tokens = list(range(2 * TOKENS_PER_BLOCK))
@@ -1435,16 +1585,17 @@ def test_scheduler_saves_a_replayed_request_from_its_new_pages(store_config):
     first = scheduler.build_connector_meta(
         SchedulerOutput(new_requests=[request_data(1, tokens, [4, 5])])
     )
-    assert [page.page_index for page in first.saves[0].pages] == [4, 5]
+    assert [page.block for page in first.saves[0].pages] == [0, 1]
 
     scheduler.request_reset(request)
 
-    # The replay is admitted to different pages and must save from those.
+    # The replay is admitted to different pages and must save every block
+    # again; the worker resolves the blocks to the new pages.
     scheduler.get_num_new_matched_tokens(request, 0)
     replay = scheduler.build_connector_meta(
         SchedulerOutput(new_requests=[request_data(1, tokens, [9, 10])])
     )
-    assert [page.page_index for page in replay.saves[0].pages] == [9, 10]
+    assert [page.block for page in replay.saves[0].pages] == [0, 1]
 
 
 def test_scheduler_isolates_requests_by_cache_salt(store_config):

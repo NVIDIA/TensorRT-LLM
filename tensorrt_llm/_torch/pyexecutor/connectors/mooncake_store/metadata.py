@@ -15,9 +15,12 @@
 """The per-iteration work list the scheduler hands the workers.
 
 Instances are broadcast from rank 0 to every worker, so these carry only plain
-data: a page's identity (its block hash) and where that page currently lives on
-this rank (a layer group and a page slot index). Deliberately no store keys:
-each worker prefixes its own rank namespace, so one broadcast serves all shards.
+data: a page's identity (its block hash) and its position in its request (a
+layer group and a block ordinal). Deliberately no store keys: each worker
+prefixes its own rank namespace, so one broadcast serves all shards. And
+deliberately no page slot index: each worker looks up where the block lives on
+its own rank when it moves it, since that can differ between ranks and change
+between iterations (a KV pool rebalance moves pages).
 """
 
 from dataclasses import dataclass, field
@@ -33,9 +36,9 @@ class PageTransfer:
     #: Content identity from `BlockHashChain`; names the key, not the location.
     block_hash: bytes
     layer_group_id: int
-    #: Page slot index within `layer_group_id`, as reported by
-    #: `RequestData.new_block_ids_by_layer_group`.
-    page_index: int
+    #: Block ordinal within the request. The worker resolves it to a page slot
+    #: index of `layer_group_id` through `get_page_index_lookup`.
+    block: int
 
 
 @dataclass
