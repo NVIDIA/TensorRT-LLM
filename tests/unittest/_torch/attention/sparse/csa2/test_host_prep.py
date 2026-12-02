@@ -8,8 +8,16 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import host_prep
+from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
+    BAD_PAGE_INDEX,
+    CSA2CacheRole,
+)
+from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.metadata import KVCacheParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -688,3 +696,98 @@ def test_intervals_mapped_parity_and_boundaries() -> None:
     assert not host_prep.intervals_mapped(
         host[::-1], host_pools, scratch_pools, batch_rows, [0], [0], [1], 8, BAD_PAGE, None
     )
+
+
+def test_trtllm_metadata_native_host_lengths_wiring() -> None:
+    _require_native()
+    n = 4
+    meta = object.__new__(TrtllmAttentionMetadata)
+    meta.kv_cache_manager = SimpleNamespace(max_seq_len=8192)
+    meta.kv_cache_params = KVCacheParams(
+        use_cache=True, num_cached_tokens_per_seq=[64, 0, 512, 1024], num_extra_kv_tokens=2
+    )
+    meta.enable_flash_mla = False
+    meta.enable_helix = False
+    meta.fp4_mla_state = None
+    meta._num_contexts = 2
+    meta._num_generations = 2
+    meta._seq_lens = torch.tensor([64, 256, 5, 5], dtype=torch.int32)
+    meta._seq_lens_kv = None
+    meta.prompt_lens = [128, 256, 1, 1]
+    meta.prompt_lens_cpu = torch.empty(n + 2, dtype=torch.int32)
+    meta.kv_lens = torch.empty(n + 2, dtype=torch.int32)
+    meta.host_total_kv_lens = torch.empty(2, dtype=torch.int32)
+    meta.host_request_types = torch.empty(n + 2, dtype=torch.int32)
+
+    result = meta._try_native_host_lengths()
+    assert result is not None
+    max_kv_len, kv_lens = result
+    expected_kv = torch.tensor([128, 256, 517, 1029], dtype=torch.int32)
+    assert max_kv_len == 1031
+    assert torch.equal(kv_lens, expected_kv)
+    assert torch.equal(meta.prompt_lens_cpu[:n], torch.tensor([128, 256, 1, 1], dtype=torch.int32))
+    assert torch.equal(meta.kv_lens[:n], expected_kv + 2)
+    assert meta.host_total_kv_lens.tolist() == [384, 1546]
+    assert meta.host_request_types[:n].tolist() == [0, 0, 1, 1]
+
+    # When helix or flash_mla is enabled, native fast path must decline cleanly.
+    meta.enable_helix = True
+    assert meta._try_native_host_lengths() is None
+
+
+def test_csa2_metadata_native_page_wiring() -> None:
+    _require_native()
+    block = 128
+    page_count = 8
+    host = torch.arange(4 * 4 * 1 * page_count, dtype=torch.int32).reshape(4, 4, 1, page_count)
+    spec_to_pool = {
+        (0, CSA2CacheRole.SWA): 0,
+        (0, CSA2CacheRole.GLOBAL): 1,
+        (0, CSA2CacheRole.COMPRESSOR_KV): 2,
+        (0, CSA2CacheRole.COMPRESSOR_SCORE): 3,
+    }
+
+    class _StubManager:
+        def __init__(self) -> None:
+            self.tokens_per_block = block
+            self.host_kv_cache_block_offsets = host
+            self._batch_rows = np.array([2, 0], dtype=np.int64)
+            self._scratch_pools = np.arange(4, dtype=np.int64)
+            self._batch_scratch = None
+            self.layout = SimpleNamespace(compress_ratios=(2,), kv_source_layer_ids=(0,))
+            self.fallback_calls = 0
+
+        def _batch_pools(self, specs):
+            pools = np.unique(np.array([spec_to_pool[s] for s in specs], dtype=np.int64))
+            return pools, np.arange(len(specs), dtype=np.int64)
+
+        def batch_pages_allocated(self, specs, rows, columns, width: int) -> np.ndarray:
+            self.fallback_calls += 1
+            return np.zeros((len(specs), len(rows)), dtype=bool)
+
+    manager = _StubManager()
+    meta = object.__new__(CSA2TrtllmMetadata)
+    meta.kv_cache_manager = manager
+    meta._csa2_swa_specs = [(0, CSA2CacheRole.SWA)]
+
+    starts = np.array([0, 128], dtype=np.int64)
+    lengths = np.array([128, 64], dtype=np.int64)
+    floors = np.array([0, 0], dtype=np.int64)
+    allocated = np.array([256, 256], dtype=np.int64)
+
+    # All mapped -> native intervals_mapped & page_check bypass NumPy fallback completely.
+    meta._check_swa_write_pages(starts, lengths, floors, allocated, page_count)
+    meta._check_owner_pages((0,), starts, starts + lengths, allocated, page_count)
+    assert meta._try_native_page_check(
+        manager, starts, lengths, floors, allocated, starts, starts + lengths, (0,), page_count
+    )
+    assert manager.fallback_calls == 0
+
+    # Unmapping a GLOBAL page makes page_check decline and _check_owner_pages raise via fallback.
+    host[1, 0, 0, 1] = BAD_PAGE_INDEX
+    assert not meta._try_native_page_check(
+        manager, starts, lengths, floors, allocated, starts, starts + lengths, (0,), page_count
+    )
+    with pytest.raises(ValueError, match="GLOBAL"):
+        meta._check_owner_pages((0,), starts, starts + lengths, allocated, page_count)
+    assert manager.fallback_calls == 1
