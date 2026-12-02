@@ -517,6 +517,16 @@ def _build_forced_tool_call_markup_decoding(tools, tool_parser_name,
         by_alias=True, exclude_none=True))
 
 
+def _markup_grammar_closes_parameters(tools, tool_parser_name) -> bool:
+    """Whether the parser's call grammar closes every parameter of ``tools``.
+
+    Only then may the post-processor read the calls as grammar-constrained.
+    """
+    parser = ToolParserFactory.parsers[tool_parser_name.lower()]()
+    closes = getattr(parser, "grammar_closes_parameters", None)
+    return closes is not None and closes(tools)
+
+
 def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
@@ -2648,7 +2658,11 @@ class OpenAIServer(_VideoRoutesMixin):
                                     err_type="BadRequestError",
                                     status_code=HTTPStatus.BAD_REQUEST)
                             sampling_params.guided_decoding = forced_guided
-                            forced_tool_grammar = True
+                            forced_tool_grammar = (
+                                _markup_grammar_closes_parameters([
+                                    tool for tool in request.tools
+                                    if tool.function.name == forced_tool_name
+                                ], self.tool_parser))
                     elif forced_tool_name is not None:
                         # Forced-call path: build the begin-prefix + JSON-schema
                         # guided decoding. The prefix is injected into the
@@ -2674,10 +2688,12 @@ class OpenAIServer(_VideoRoutesMixin):
                             sampling_params.guided_decoding = strict_guided
                             # Only strict tools with parameters get a schema
                             # grammar; any other tool's call stays free-form.
-                            strict_tool_grammar = all(
-                                tool.function.strict
-                                and tool.function.parameters
-                                for tool in all_tools)
+                            strict_tool_grammar = (
+                                all(tool.function.strict
+                                    and tool.function.parameters
+                                    for tool in all_tools)
+                                and _markup_grammar_closes_parameters(
+                                    all_tools, self.tool_parser))
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
                 return self.create_error_response(

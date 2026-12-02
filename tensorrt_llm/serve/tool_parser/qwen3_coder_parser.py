@@ -333,17 +333,36 @@ class Qwen3CoderToolParser(BaseToolParser):
         free-form, with a warning, instead of failing the request.
         """
         if constrain:
-            # XGrammar leaves a ``strict: false`` tool's parameters free, but
-            # here the caller has chosen to constrain them, so drop the flag.
-            function = tool.function.model_copy(update={"strict": None})
             try:
-                return self._schema_calls([tool.model_copy(update={"function": function})]).tags[0]
+                return self._schema_call_tag(tool)
             except ValueError as exc:
                 logger.warning(
                     f"Tool '{tool.function.name}': {exc} Its parameters are not "
                     "constrained by a grammar."
                 )
         return self._free_call_tag(tool.function.name)
+
+    def _schema_call_tag(self, tool: Tool) -> structural_tag.TagFormat:
+        """``tool``'s schema-constrained call tag; ValueError if there is none."""
+        # XGrammar leaves a ``strict: false`` tool's parameters free, but the
+        # caller has chosen to constrain them, so drop the flag.
+        function = tool.function.model_copy(update={"strict": None})
+        return self._schema_calls([tool.model_copy(update={"function": function})]).tags[0]
+
+    def grammar_closes_parameters(self, tools: list[Tool]) -> bool:
+        """Whether a constrained call tag holds every tool to its schema.
+
+        Only that grammar closes every parameter. A schema the XML grammar
+        cannot express falls back to free-form parameters, where the model may
+        leave the last one open, so extraction must not treat those calls as
+        grammar-constrained.
+        """
+        try:
+            for tool in tools:
+                self._schema_call_tag(tool)
+        except ValueError:
+            return False
+        return True
 
     def build_strict_structural_tag_format(self, tools: list[Tool]) -> dict[str, Any] | None:
         """Constrain ``strict`` tools' XML parameters to their schemas.
