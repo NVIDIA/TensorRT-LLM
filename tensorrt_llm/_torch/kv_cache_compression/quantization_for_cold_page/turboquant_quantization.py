@@ -47,6 +47,11 @@ _HIGH_GROUP_DIVISOR = 4
 # encoded rows, those of the first encode call that brings values of the head (see
 # _tq_split_kernel). The provider passes the split kernel what is left of them until none is.
 _SPLIT_VOTE_ROWS = 1024
+#: Version of the encoded page layout this codec writes, its `cold_page_format_version`. Bump it
+#: with any change that makes a page encoded before it decode differently (the bit planes, the
+#: norms, the fractional-bit split-mask layout, or the rotation/codebooks derived from the seed),
+#: so a store that outlives a server never mixes the two.
+_COLD_PAGE_FORMAT_VERSION = 1
 # A 64-bit stand-in for the KVCM addresses when kernels are compiled ahead of use.
 _ADDRESS = 1 << 40
 
@@ -430,6 +435,9 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
     _FORMAT_NAME = "TurboQuant"
     _RANGE_ALIGNMENT = 16
     _RANGE_ALIGNMENT_UNIT = "TurboQuant rotation pieces"
+    # The rotation is drawn on the CPU from `turboquant_seed` and the codebooks follow from the
+    # bits, so the config names the encoding with no runtime state to add.
+    cold_page_format_version = _COLD_PAGE_FORMAT_VERSION
 
     def __init__(
         self,

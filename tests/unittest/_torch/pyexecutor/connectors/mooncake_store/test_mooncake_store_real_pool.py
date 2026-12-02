@@ -578,8 +578,8 @@ def test_a_real_v2_cache_registers_per_allocation_and_round_trips_over_rdma(rdma
 
 
 @contextlib.contextmanager
-def _compressed_cache(dtype) -> Iterator[KVCacheManagerV2]:
-    """A cache whose cold pages are NVFP4, as a connector deployment runs it: no cold tier."""
+def _compressed_cache(dtype, quant="nvfp4", **options) -> Iterator[KVCacheManagerV2]:
+    """A cache whose cold pages are `quant`, as a connector deployment runs it: no cold tier."""
     from types import SimpleNamespace as _Engine
 
     from tensorrt_llm._torch.pyexecutor._util import create_kv_cache_compression_manager
@@ -598,7 +598,7 @@ def _compressed_cache(dtype) -> Iterator[KVCacheManagerV2]:
         ),
     )
     provider = create_kv_cache_compression_manager(
-        ColdPageQuantizationCompressionConfig(),
+        ColdPageQuantizationCompressionConfig(quant=quant, **options),
         model_engine=engine,
         kv_cache_config=kv_cache_config,
     )
@@ -634,23 +634,27 @@ def _fill_runtime_values(layout: KvCacheLayout, page_index: int, dtype) -> None:
             page.copy_(values.view(torch.uint8))
 
 
+@pytest.mark.parametrize("quant", ["nvfp4", "turboquant"])
 @pytest.mark.parametrize(
     "dtype",
     [tensorrt_llm.bindings.DataType.BF16, tensorrt_llm.bindings.DataType.FP8],
     ids=["bf16", "fp8"],
 )
-def test_an_encoded_page_written_by_one_cache_decodes_in_another(mooncake_pool, dtype):
+def test_an_encoded_page_written_by_one_cache_decodes_in_another(mooncake_pool, dtype, quant):
     """Through a live pool, a compressed page replays exactly as the cache's codec decodes it.
 
     The reference is the writer cache's own codec round trip into a spare page,
-    so the comparison is bit for bit even though NVFP4 is lossy.
+    so the comparison is bit for bit even though both formats are lossy.
     """
     from tensorrt_llm._utils import is_sm_100f
 
-    if not is_sm_100f():
+    if quant == "nvfp4" and not is_sm_100f():
         pytest.skip("NVFP4 cold-page kernels need an SM100-family GPU")
     writer_page, reference_page, reader_page = 2, 6, 5
-    with _compressed_cache(dtype) as writer_cache, _compressed_cache(dtype) as reader_cache:
+    with (
+        _compressed_cache(dtype, quant) as writer_cache,
+        _compressed_cache(dtype, quant) as reader_cache,
+    ):
         writer_layout = build_kv_cache_layout_v2(writer_cache)
         reader_layout = build_kv_cache_layout_v2(reader_cache)
         assert writer_layout.page_codec is not None
@@ -668,12 +672,12 @@ def test_an_encoded_page_written_by_one_cache_decodes_in_another(mooncake_pool, 
         torch.cuda.synchronize()
 
         with open_worker(
-            mooncake_pool, layout=writer_layout, stage_through_host=False, model_key="v2-nvfp4"
+            mooncake_pool, layout=writer_layout, stage_through_host=False, model_key=f"v2-{quant}"
         ) as writer:
             assert not writer._registered_ranges, "encoded pages never touch the KV pools"
             save_page(writer, request_id=1, page_index=writer_page, group_ids=group_ids)
         with open_worker(
-            mooncake_pool, layout=reader_layout, stage_through_host=False, model_key="v2-nvfp4"
+            mooncake_pool, layout=reader_layout, stage_through_host=False, model_key=f"v2-{quant}"
         ) as reader:
             assert reader.count_prefix_hit([BLOCK_HASH]) == 1
             load_page(reader, request_id=2, page_index=reader_page, group_ids=group_ids)
@@ -710,3 +714,33 @@ def test_raw_and_encoded_pages_never_share_a_key(mooncake_pool):
             mooncake_pool, layout=raw_layout, stage_through_host=True, model_key="v2-mixed"
         ) as reader:
             assert reader.count_prefix_hit([BLOCK_HASH]) == 0
+
+
+def test_pages_of_different_encodings_never_share_a_key(mooncake_pool):
+    """A server whose codec would decode a page differently does not find it.
+
+    TurboQuant at 3 and at 4 bits writes pages of different layouts for the same block, so the
+    reader at 4 bits must miss what the writer at 3 bits stored, and a reader at 3 bits must hit.
+    """
+    bf16 = tensorrt_llm.bindings.DataType.BF16
+    with (
+        _compressed_cache(bf16, "turboquant", turboquant_bits=3) as writer_cache,
+        _compressed_cache(bf16, "turboquant", turboquant_bits=4) as other_cache,
+    ):
+        layout = build_kv_cache_layout_v2(writer_cache)
+        other_layout = build_kv_cache_layout_v2(other_cache)
+        assert layout.page_codec.identity != other_layout.page_codec.identity
+        group_ids = tuple(group.layer_group_id for group in layout.groups)
+        _fill_runtime_values(layout, 1, bf16)
+        with open_worker(
+            mooncake_pool, layout=layout, stage_through_host=False, model_key="v2-tq"
+        ) as writer:
+            save_page(writer, request_id=1, page_index=1, group_ids=group_ids)
+        with open_worker(
+            mooncake_pool, layout=layout, stage_through_host=False, model_key="v2-tq"
+        ) as same_reader:
+            assert same_reader.count_prefix_hit([BLOCK_HASH]) == 1
+        with open_worker(
+            mooncake_pool, layout=other_layout, stage_through_host=False, model_key="v2-tq"
+        ) as other_reader:
+            assert other_reader.count_prefix_hit([BLOCK_HASH]) == 0

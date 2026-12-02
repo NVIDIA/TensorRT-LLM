@@ -754,3 +754,64 @@ class TestColdPageCodecIdentity:
         assert identity(default) != identity(
             ColdPageQuantizationCompressionConfig(mixed_precision_first_n=4)
         )
+
+    @staticmethod
+    def _turboquant_identity(model_type: str = "qwen3_5", **fields) -> str:
+        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
+            TurboQuantColdPageQuantizationCompression,
+        )
+
+        return TurboQuantColdPageQuantizationCompression(
+            ColdPageQuantizationCompressionConfig(quant="turboquant", **fields),
+            pretrained_config=SimpleNamespace(model_type=model_type),
+        ).cold_page_codec_identity()
+
+    def test_turboquant_pages_are_named_apart_from_nvfp4_pages(self):
+        turboquant = self._turboquant_identity()
+        assert turboquant.startswith("quantization_for_cold_page-")
+        assert turboquant == self._turboquant_identity()
+        assert turboquant != self._identity()
+
+    @pytest.mark.parametrize(
+        "model_type, fields",
+        [
+            ("qwen3_5", {"turboquant_bits": 3}),
+            ("qwen3_5", {"turboquant_seed": 1}),
+            ("qwen3_5", {"skip_rope_quantization": True}),
+            ("qwen3_5", {"mixed_precision_last_n": 64}),
+        ],
+    )
+    def test_any_turboquant_setting_that_changes_the_encoding_changes_the_identity(
+        self, model_type, fields
+    ):
+        assert self._turboquant_identity(model_type, **fields) != self._turboquant_identity(
+            model_type
+        )
+
+    def test_turboquant_settings_the_model_ignores_leave_the_identity(self):
+        assert self._turboquant_identity(
+            "llama", skip_rope_quantization=True
+        ) == self._turboquant_identity("llama")
+
+    def test_a_codec_that_cannot_name_its_pages_leaves_them_unencoded(self):
+        """The manager reports no identity, so a store outside the cache keeps raw pages."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        def identity(provider):
+            manager = SimpleNamespace(
+                _cold_page_codec_provider=provider, is_estimating_kv_cache=False
+            )
+            return KVCacheManagerV2.cold_page_codec_identity.fget(manager)
+
+        unversioned = SimpleNamespace(
+            config=ColdPageQuantizationCompressionConfig(), cold_page_format_version=None
+        )
+        unversioned.cold_page_codec_settings = lambda: {}
+        unversioned.cold_page_codec_identity = (
+            lambda: KVCacheCompressionManager.cold_page_codec_identity(unversioned)
+        )
+        assert identity(unversioned) is None
+        # A provider outside the compression framework, with no naming method at all.
+        assert identity(SimpleNamespace(provides_cold_page_codec=True)) is None
+        named = SimpleNamespace(cold_page_codec_identity=lambda: "quantization_for_cold_page-ab")
+        assert identity(named) == "quantization_for_cold_page-ab"

@@ -681,8 +681,9 @@ When `kv_cache_compression_config` selects a method that encodes cold pages, suc
 [`quantization_for_cold_page`](kv-cache-compression.md#cold-page-quantization), the pool holds pages
 in that encoding, as the KV cache manager's own host and disk tiers would. A role that transfers KV
 encodes each page with the manager's codec before writing it and decodes it after reading it back.
-NVFP4 makes an FP8 page about 1.8x smaller and a BF16 page about 3.5x smaller, so the same segment
-memory holds that much more prefix.
+NVFP4 makes an FP8 page about 1.8x smaller and a BF16 page about 3.5x smaller, and TurboQuant about
+1.9x and 3.9x at its default 4 bits (2.5x and 5x at 3 bits), so the same segment memory holds that
+much more prefix.
 
 ```yaml
 kv_cache_config:

@@ -205,7 +205,9 @@ new method therefore needs no connector change. Set `cold_page_format_version`,
 and extend `cold_page_codec_settings()` when the encoding depends on anything
 besides the config fields (calibration loaded at startup, flags adjusted for the
 model), keeping the result the same on every rank, so that servers with
-different encodings never share a stored page.
+different encodings never share a stored page. A codec without
+`cold_page_format_version` cannot be named, so the connector stores raw pages for
+it and logs a warning.
 
 ## Ownership and failure boundaries
 

@@ -10819,11 +10819,26 @@ class KVCacheManagerV2(BaseResourceManager):
         None when the manager keeps the lossless default codec, or when it is the estimation build,
         which builds no codec. A KV connector that stores pages outside the manager encodes them
         through `impl.encode_cold_pages` when this is set, and keys them by it.
+
+        Also None, with a warning, for a codec that cannot name its encoding (no
+        `cold_page_format_version`): such a store then holds raw pages, which every server reads
+        the same way, rather than encoded pages a later release might decode differently.
         """
         provider = getattr(self, "_cold_page_codec_provider", None)
         if provider is None or self.is_estimating_kv_cache:
             return None
-        return provider.cold_page_codec_identity()
+        identify = getattr(provider, "cold_page_codec_identity", None)
+        reason = f"{type(provider).__name__} provides no cold_page_codec_identity"
+        if identify is not None:
+            try:
+                return identify()
+            except NotImplementedError as exc:
+                reason = str(exc)
+        logger.warning_once(
+            f"Pages a KV connector stores outside the cache stay unencoded: {reason}",
+            key=f"cold-page-codec-unnamed-{type(provider).__name__}",
+        )
+        return None
 
     def shutdown(self):
         try:
