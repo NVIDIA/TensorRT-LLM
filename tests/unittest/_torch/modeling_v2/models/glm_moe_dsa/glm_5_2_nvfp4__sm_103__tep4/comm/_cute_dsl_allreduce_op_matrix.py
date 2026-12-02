@@ -31,7 +31,6 @@ module scope: `_rank_job` executes it to read `DEADLINE_S`.
 
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -1035,7 +1034,10 @@ def _run_one_rank() -> int:
 def _spawn_ranks() -> None:
     """Start one worker process per claimed device; no external launcher.
 
-    The workers find each other through the address and port exported here.
+    The launcher hosts the rendezvous store and exports its address and port;
+    every rank, rank 0 included, joins it as a client. The port stays bound
+    from the moment it is chosen until the ranks are reaped, so no other
+    process on the node can take it before the ranks connect.
     Each child gets its own session; on the first nonzero exit or on the
     deadline, every session is killed, which is what keeps one wedged
     collective from outliving the run.
@@ -1049,15 +1051,19 @@ def _spawn_ranks() -> None:
     assert world_size == WORLD_SIZE, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); these entries need {WORLD_SIZE}"
     )
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # Port 0: the store takes a free port and listens on it from here on. It
+    # lives until this function returns, which is after every rank is reaped.
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        # torch.distributed's switch for "the launcher hosts the store" (what
+        # torchrun sets): without it rank 0 starts its own store on this port.
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     # Drop a launching srun step's PMIx/PMI/OMPI namespace from the children:
     # inherited, it registers them as participants of that step, and the first
