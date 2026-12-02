@@ -2389,12 +2389,16 @@ def _attention_layer(
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
     layer = torch.nn.Linear(2, 2)
-    layer.attn = object.__new__(TrtllmAttention) if trtllm_backend else object()
     if trtllm_backend:
         fmha = object.__new__(TrtllmGenFmha)
         fmha.can_prewarm = Mock(return_value=True)
-        layer.attn._fmha_manager = object.__new__(FmhaManager)
-        layer.attn._fmha_manager.fmha_libs = [fmha] if uses_prewarm_fmha else []
+        manager = object.__new__(FmhaManager)
+        manager.fmha_libs = [fmha] if uses_prewarm_fmha else []
+        attn = object.__new__(TrtllmAttention)
+        attn._fmha_manager = manager
+        layer.attn = attn
+    else:
+        layer.attn = object()
     if other_pp_stage:
         remove_weights(layer)
     return layer

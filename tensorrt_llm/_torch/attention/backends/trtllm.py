@@ -63,6 +63,7 @@ from .fmha.fallback import FallbackFmha
 from .fmha.fmha_v2 import FmhaV2Fmha
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
+from .fmha.phased import PhasedFmha
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
 from .fmha.trtllm_gen import TrtllmGenFmha
 from .fmha.xqa import XqaFmha
@@ -158,6 +159,23 @@ class _ContextPlan:
                  "num_contexts", "num_ctx_tokens", "block_offsets", "workspace",
                  "kv_cache_manager", "pool_pointers", "sig", "fmha_cls",
                  "counter_rows", "total_num_blocks", "max_q_len", "max_kv_len")
+
+    kv_lens: torch.Tensor
+    prompt_lens: torch.Tensor
+    kv_lens_cuda: torch.Tensor
+    prompt_lens_cuda: torch.Tensor
+    num_contexts: int
+    num_ctx_tokens: int
+    block_offsets: Optional[torch.Tensor]
+    workspace: Optional[torch.Tensor]
+    kv_cache_manager: Any
+    pool_pointers: Optional[torch.Tensor]
+    sig: tuple
+    fmha_cls: Optional[type]
+    counter_rows: int
+    total_num_blocks: int
+    max_q_len: int
+    max_kv_len: int
 
 
 @functools.cache
@@ -5040,7 +5058,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 or metadata.helix_position_offsets is not None
                 or metadata.enable_flash_mla):
             return plan
-        from .fmha.trtllm_gen import TrtllmGenFmha
         fmha = self._fmha_manager.select(self, q, None, None, metadata, fwd)
         if not isinstance(fmha, TrtllmGenFmha):
             return plan
@@ -5062,8 +5079,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     def _context_plan_num_blocks(fmha: "Fmha",
                                  metadata: TrtllmAttentionMetadata) -> int:
         """The KV-pool block extent PhasedFmha.forward hands the library."""
-        return fmha._get_total_num_blocks(
-            metadata) if fmha.NEEDS_BLOCK_EXTENT else 0
+        if isinstance(fmha, PhasedFmha) and fmha.NEEDS_BLOCK_EXTENT:
+            return fmha._get_total_num_blocks(metadata)
+        return 0
 
     def _context_plan_fmha_for(self, plan: _ContextPlan) -> Optional["Fmha"]:
         """This layer's library instance of plan.fmha_cls, prepared for the plan's counter rows."""

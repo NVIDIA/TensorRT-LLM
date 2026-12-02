@@ -3709,12 +3709,14 @@ def test_minimax_m3_dense_backend_library_order(
     construct = create_autospec(TrtllmAttention, return_value=native)
     monkeypatch.setattr(modeling_minimaxm3, "TrtllmAttention", construct)
 
-    @mock_target("tensorrt_llm._torch.models.modeling_minimaxm3:TrtllmGenFmha.is_available")
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.fmha.trtllm_gen:TrtllmGenFmha._is_available"
+    )
     @classmethod
-    def is_available(cls, attn: TrtllmAttention) -> bool:
+    def _is_available(cls, attn: TrtllmAttention) -> bool:
         return available
 
-    monkeypatch.setattr(modeling_minimaxm3.TrtllmGenFmha, "is_available", is_available)
+    monkeypatch.setattr(modeling_minimaxm3.TrtllmGenFmha, "_is_available", _is_available)
     monkeypatch.setattr(
         modeling_minimaxm3,
         "get_sm_version",

@@ -287,7 +287,9 @@ def _native_context_forward(q_lens, last_rows_only, head_dim_per_stage_kv):
         with torch.no_grad():
             out, _ = attn.forward(qkv, None, None, metadata)
         torch.cuda.synchronize()
-        cache = manager.get_buffers(0, kv_layout="HND").clone()
+        buffers = manager.get_buffers(0, kv_layout="HND")
+        assert buffers is not None
+        cache = buffers.clone()
     finally:
         manager.shutdown()
     return out.view(sum(q_lens), -1), cache

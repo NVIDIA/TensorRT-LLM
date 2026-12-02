@@ -322,7 +322,12 @@ class GqaDecodeFmha(TrtllmGenFmha):
         plan = params.fwd.kv_append
         if plan is not None and plan.fold is not None:
             self._run_fold_prologue(params, plan)
-        if plan is not None and self._plan_matches(params, plan):
+        if (
+            plan is not None
+            and plan.q_fp8 is not None
+            and plan.scales is not None
+            and self._plan_matches(params, plan)
+        ):
             bmm1_scale = plan.scales.narrow(0, 0, 2)
             bmm2_scale = plan.scales.narrow(0, 4, 1)
             if not self._run_dedicated(
@@ -463,9 +468,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
         fwd = params.fwd
         cyclic_window = params.cyclic_attention_window_size
         return (
-            plan.q_fp8 is not None
-            and plan.scales is not None
-            and plan.layer_idx == params.attn.local_layer_idx
+            plan.layer_idx == params.attn.local_layer_idx
             and plan.num_tokens == params.num_tokens
             and plan.num_requests == params.batch_size
             and plan.q_len == params.input_seq_length

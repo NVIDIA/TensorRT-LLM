@@ -24,7 +24,7 @@ from __future__ import annotations
 import copy
 import functools
 import math
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
@@ -256,7 +256,9 @@ def minimax_m3_trtllm_gen_dense_decode(
         decode_query_len,
     )
 
-    kv_pool, subpages_per_slot = metadata.kv_cache_manager.get_kv_subpage_pool(layer_idx, "HND")
+    # Any manager with M3's sub-page pool (see dense_decode_unsupported_reason).
+    kv_cache_manager: Any = metadata.kv_cache_manager
+    kv_pool, subpages_per_slot = kv_cache_manager.get_kv_subpage_pool(layer_idx, "HND")
     num_tokens, num_heads, head_dim = (int(x) for x in q.shape)
     num_kv_heads, tokens_per_block = int(kv_pool.shape[1]), int(kv_pool.shape[2])
     batch = int(seq_lens.shape[0])
