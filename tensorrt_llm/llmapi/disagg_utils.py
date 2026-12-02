@@ -300,6 +300,10 @@ class DisaggServerConfig():
     ctx_frontend_affinity: Optional[Tuple[int, int]] = None
     # Generation priority from the predicted output length; None: off.
     output_length_prediction: Optional[OutputLengthPredictionConfig] = None
+    # Relocate generation frontends and PostprocWorkers onto the disaggregated
+    # coordinator node and push decode responses directly from each ADP rank to
+    # those PostprocWorkers over TCP, bypassing Rank-0 tp_gather.
+    offload_generation_frontend: bool = False
 
 
 class MetadataServerConfig(StrictBaseModel):
@@ -439,6 +443,7 @@ def extract_disagg_cfg(
         conversation_affinity_header_for_subagents: Optional[str] = None,
         subagent_affinity_scope: Literal['context', 'both'] = 'context',
         output_length_prediction: Optional[OutputLengthPredictionConfig] = None,
+        offload_generation_frontend: bool = False,
         **kwargs: Any) -> DisaggServerConfig:
     context_servers = context_servers or {}
     generation_servers = generation_servers or {}
@@ -549,11 +554,14 @@ def extract_disagg_cfg(
             f"{subagent_affinity_scope!r}")
     config.subagent_affinity_scope = subagent_affinity_scope
     config.ctx_frontend_affinity = ctx_frontend_affinity
+    config.output_length_prediction = None
     if output_length_prediction is not None:
         config.output_length_prediction = (
             OutputLengthPredictionConfig.model_validate(
                 output_length_prediction))
         check_output_length_prediction_schedule(config)
+    config.offload_generation_frontend = validate_config_bool(
+        offload_generation_frontend, "offload_generation_frontend")
     _warn_if_subagent_affinity_inactive(config)
     return config
 

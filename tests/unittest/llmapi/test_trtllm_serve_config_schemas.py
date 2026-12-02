@@ -149,6 +149,8 @@ _COLD_PAGE_FORMAT_CASES = [
             {"multimodal_config": {"vision_gpu_normalize": False}},
             True,
         ),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": True}, True),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": "yes"}, False),
         (
             generator.SERVE_SCHEMA,
             {"multimodal_config": {"vision_gpu_normalize": "invalid"}},

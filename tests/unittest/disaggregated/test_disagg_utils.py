@@ -478,6 +478,27 @@ def test_get_global_disagg_request_id_range_validation():
     assert get_global_disagg_request_id(0, 0) >= MIN_GLOBAL_ID
 
 
+def test_offload_generation_frontend_config_and_url_rewrite():
+    from tensorrt_llm.commands.serve import _maybe_rewrite_offloaded_gen_urls
+
+    cfg = extract_disagg_cfg(**get_yaml_config())
+    assert cfg.offload_generation_frontend is False
+
+    cfg_on = extract_disagg_cfg(**get_yaml_config(),
+                                offload_generation_frontend=True)
+    assert cfg_on.offload_generation_frontend is True
+    _maybe_rewrite_offloaded_gen_urls(cfg_on, local_port=19677)
+    gen_cfgs = [sc for sc in cfg_on.server_configs if sc.type != "ctx"]
+    ctx_cfgs = [sc for sc in cfg_on.server_configs if sc.type == "ctx"]
+    assert all(sc.hostname == "127.0.0.1" and sc.port == 19677
+               for sc in gen_cfgs)
+    assert all(sc.hostname != "127.0.0.1" for sc in ctx_cfgs)
+
+    with pytest.raises(ValueError):
+        extract_disagg_cfg(**get_yaml_config(),
+                           offload_generation_frontend="yes")
+
+
 def test_worker_local_process_id_range_validation(monkeypatch):
     process_id_space = disagg_process_id_space()
     monkeypatch.setenv("TRTLLM_DISAGG_WORKER_PROCESS_ID",

@@ -286,6 +286,12 @@ class WorkerCommIpcAddrs(NamedTuple):
     # these lanes; result_queue_addr then aliases lane 0 (the launcher).
     frontend_result_queue_addrs: Optional[list[tuple[str,
                                                      Optional[bytes]]]] = None
+    # Offloaded generation frontend: path where Rank 0 writes its bound TCP
+    # endpoints (request/rpc/ppw) instead of spawning local PostprocWorkers.
+    offload_endpoints_path: Optional[str] = None
+    # Direct per-ADP-rank PostprocWorker push: shared JSON file listing the
+    # offloaded PostprocWorkers' TCP PULL endpoints.
+    direct_ppw_endpoints_file: Optional[str] = None
     # Worker -> proxy ack channel for synchronous control requests
     # (currently: StartProfileRequest, StopProfileRequest). Lets the
     # HTTP /start_profile and /stop_profile handlers wait for the worker

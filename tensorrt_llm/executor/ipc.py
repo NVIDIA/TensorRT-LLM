@@ -213,8 +213,8 @@ class ZeroMqQueue:
                 data = self._prepare_data(obj)
                 self._send_data(data, routing_id=routing_id)
             else:
-                # Standard socket without encryption - use pyobj directly
-                self.socket.send_pyobj(obj)
+                # Standard socket without encryption - use highest pickle protocol
+                self.socket.send_pyobj(obj, protocol=pickle.HIGHEST_PROTOCOL)
 
     def put_nowait(self, obj: Any, routing_id: Optional[bytes] = None):
         """Send an object without waiting for a writable peer.
@@ -229,7 +229,9 @@ class ZeroMqQueue:
                 data = self._prepare_data(obj)
                 self._send_data(data, flags=zmq.NOBLOCK, routing_id=routing_id)
             else:
-                self.socket.send_pyobj(obj, flags=zmq.NOBLOCK)
+                self.socket.send_pyobj(obj,
+                                       flags=zmq.NOBLOCK,
+                                       protocol=pickle.HIGHEST_PROTOCOL)
 
     def put_noblock(self,
                     obj: Any,
@@ -435,7 +437,7 @@ class ZeroMqQueue:
 
     def _prepare_data(self, obj: Any) -> bytes:
         """Serialize object and optionally add HMAC signature."""
-        data = pickle.dumps(obj)  # nosec B301
+        data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)  # nosec B301
         if self.use_hmac_encryption:
             return self._sign_data(data)
         return data
