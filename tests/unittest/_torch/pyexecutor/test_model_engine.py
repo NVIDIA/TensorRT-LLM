@@ -852,6 +852,21 @@ class ModelEngineTestCase(unittest.TestCase):
         self.assertTrue(is_multimodal(engine.model, engine.input_processor))
         engine._validate_breakable_cuda_graph_compatibility()
 
+    def test_breakable_with_local_image_encoder_requires_wrapper_opt_in(self) -> None:
+        engine = object.__new__(ModelEngine)
+        engine.model = torch.nn.Module()
+        engine.model.llm = Mock(spec=DecoderModelForCausalLM)
+        engine.model.mm_encoder = torch.nn.Identity()
+        engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+        engine.llm_args = SimpleNamespace(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=False
+        )
+
+        with self.assertRaisesRegex(ValueError, "multimodal models"):
+            engine._validate_breakable_cuda_graph_compatibility()
+        engine.model.supports_prefill_cuda_graph = True
+        engine._validate_breakable_cuda_graph_compatibility()
+
     def test_restore_after_refit_never_touches_the_kv_cache(self) -> None:
         """The re-wrap hook must not run the warm-up KV-cache cleanup.
 
@@ -1204,7 +1219,9 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
     )
     monkeypatch.setattr(
-        model_engine_module, "is_hybrid_linear", lambda config: model_kind in ("gdn", "mamba")
+        model_engine_module,
+        "declares_recurrent_state",
+        lambda config: model_kind in ("gdn", "mamba"),
     )
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)
@@ -1571,6 +1588,7 @@ def test_layerwise_nvtx_flag_controls_real_forward_markers(
     engine.enable_in_graph_sampling = False
     engine.max_beam_width = 1
     engine.batch_size = 4
+    engine.encoder_batch_size = engine.batch_size
     engine.is_spec_decode = False
     engine.input_processor = None
     engine.encoder_max_num_tokens = 16

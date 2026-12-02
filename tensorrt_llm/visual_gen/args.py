@@ -48,6 +48,29 @@ CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 # =============================================================================
 
 
+DenoiseStep = Annotated[int, Field(ge=0, strict=True)]
+
+
+class LinearQuantConfig(QuantConfig):
+    """Linear quantization configuration with per-step quantization exclusions."""
+
+    ignore_steps: List[DenoiseStep] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Denoising step numbers at which Linear layers run without quantization; "
+            "0 is the first step. Requires a BF16/FP16 checkpoint and load-time weight "
+            "quantization. Cannot be combined with layer exclusions."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_step_quant_algo(self) -> "LinearQuantConfig":
+        if self.ignore_steps and self.quant_algo is None:
+            raise ValueError("ignore_steps requires an explicit quant_algo")
+        return self
+
+
 class QuantAttentionConfig(StrictBaseModel):
     """Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).
 
@@ -109,8 +132,8 @@ class QuantAttentionConfig(StrictBaseModel):
         status="prototype",
         description=(
             "Subtract the per-channel V mean before quantizing V and add it back to the output. "
-            "SageAttention only; applied where the attention runs on the PrimTS kernels, while "
-            "the trtllm-gen kernels quantize V without it."
+            "SageAttention only; requires the PrimTS kernels, and attention calls they cannot "
+            "serve raise an error."
         ),
     )
     vc_attention: bool = Field(
@@ -141,6 +164,25 @@ class QuantAttentionConfig(StrictBaseModel):
             "Hadamard-rotated and carry compensation channels for the first-order "
             "quantization error of the scores; V is smoothed over blocks of keys and quantized "
             "to fp8, or to nvfp4 on SM120. Self-attention with head dimension 128."
+        ),
+    )
+    ignore: List[str] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Attention module paths excluded from attention quantization at every step. "
+            "Uses the same glob and re: patterns as Linear exclude_modules; paths may be "
+            "relative to a transformer or qualified by its component name. Cannot be combined "
+            "with nonempty Linear or attention ignore_steps lists."
+        ),
+    )
+    ignore_steps: List[DenoiseStep] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Denoising step numbers at which attention runs without quantization, using the "
+            "selected backend's BF16/FP16 path; 0 is the first step. Linear and attention "
+            "can specify different steps. Cannot be combined with layer exclusions."
         ),
     )
 
@@ -225,6 +267,12 @@ class AttentionConfig(StrictBaseModel):
                 ("fp8", "fp8"),
             },
         }
+        # trtllm-gen dense FP8 context attention serves the per-tensor FP8 recipe on Rubin.
+        DENSE_FP8_RECIPES = {
+            107: {
+                ("fp8", "fp8", (0, 0, 0)),
+            },
+        }
         # Other recipes verify the hardware at corresponding backend implementations.
         CUDNN_RECIPES = {
             ("fp8", "fp8", (0, 0, 0)),
@@ -278,10 +326,12 @@ class AttentionConfig(StrictBaseModel):
                 recipes = VC_ATTENTION_RECIPES.get(sm_version, set())
                 family = "VC-Attention"
             else:
-                recipes = SAGE_RECIPES.get(sm_version, set()) | PRIMSTS_RECIPES.get(
-                    sm_version, set()
+                recipes = (
+                    SAGE_RECIPES.get(sm_version, set())
+                    | PRIMSTS_RECIPES.get(sm_version, set())
+                    | DENSE_FP8_RECIPES.get(sm_version, set())
                 )
-                family = "SAGE and PrimTS"
+                family = "SAGE, PrimTS and dense FP8"
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
@@ -990,7 +1040,7 @@ class VisualGenArgs(StrictBaseModel):
         description="HuggingFace Hub revision (branch, tag, or commit SHA) to download.",
     )
 
-    quant_config: Union[QuantConfig, Dict[str, Any]] = Field(
+    quant_config: Union[QuantConfig, LinearQuantConfig, Dict[str, Any]] = Field(
         default_factory=QuantConfig,
         status="prototype",
         description=(
@@ -1059,6 +1109,45 @@ class VisualGenArgs(StrictBaseModel):
         ),
     )
 
+    @field_validator("quant_config", mode="before")
+    @classmethod
+    def _validate_quant_ignore_steps(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "ignore_steps" in value:
+            LinearQuantConfig(
+                quant_algo=value.get("quant_algo"), ignore_steps=value["ignore_steps"]
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_quant_ignore_combinations(self) -> "VisualGenArgs":
+        linear_quant_ignore_steps = (
+            self.quant_config.get("ignore_steps", [])
+            if isinstance(self.quant_config, dict)
+            else getattr(self.quant_config, "ignore_steps", [])
+        )
+        recipe = self.attention_config.quant_attention_config
+        attention_quant_ignore_steps = recipe.ignore_steps if recipe is not None else []
+        linear_ignore = (
+            self.quant_config.get("ignore") or self.quant_config.get("exclude_modules")
+            if isinstance(self.quant_config, dict)
+            else getattr(self.quant_config, "exclude_modules", None)
+        )
+        attention_ignore = recipe.ignore if recipe is not None else []
+        if (linear_ignore or attention_ignore) and (
+            linear_quant_ignore_steps or attention_quant_ignore_steps
+        ):
+            raise ValueError(
+                "ignore and ignore_steps are mutually exclusive across Linear and attention "
+                "quantization; choose either layer or step quantization exclusions."
+            )
+        if (
+            linear_quant_ignore_steps or attention_quant_ignore_steps
+        ) and self.cache_config is not None:
+            raise ValueError("ignore_steps cannot be combined with diffusion step caching")
+        if linear_quant_ignore_steps and self.runtime_lora_config is not None:
+            raise ValueError("Linear ignore_steps cannot be combined with runtime LoRA fusion")
+        return self
+
     @model_validator(mode="before")
     @classmethod
     def _normalize_quant_config(cls, data: Any) -> Any:
@@ -1123,6 +1212,7 @@ class VisualGenArgs(StrictBaseModel):
 
 
 __all__ = [
+    "LinearQuantConfig",
     "QuantAttentionConfig",
     "SparseAttentionConfig",
     "SkipSoftmaxAttentionConfig",

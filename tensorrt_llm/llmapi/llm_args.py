@@ -16,6 +16,7 @@
 import functools
 import json
 import math
+import numbers
 import os
 import re
 import types
@@ -33,7 +34,8 @@ import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
-                      PrivateAttr, StrictInt, TypeAdapter, field_validator,
+                      PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
+                      TypeAdapter, field_validator, model_serializer,
                       model_validator)
 from strenum import StrEnum
 from transformers import PreTrainedTokenizerBase
@@ -102,6 +104,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.sparse.qsa import (
         QSASparseMetadataParams, QSASparseParams)
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import MoEImplRequest
     from tensorrt_llm._torch.virtual_memory import \
         RestoreMode as _VirtualMemoryRestoreMode
@@ -897,6 +900,18 @@ class MultimodalConfig(StrictBaseModel):
         telemetry=False,
     )
 
+    encoder_data_parallel_size: PositiveInt | None = Field(
+        default=None,
+        description=
+        ("Number of multimodal encoder replicas within the LLM tensor-parallel "
+         "group. None preserves the model's existing encoder parallelism. An "
+         "explicit value divides the group into this many replicas, each using "
+         "tensor parallelism over tensor_parallel_size / encoder_data_parallel_size "
+         "ranks, independently of LLM attention DP. Requires pipeline- and "
+         "context-parallel sizes of 1."),
+        status="prototype",
+    )
+
     encoder_cuda_graph: dict[str, MultimodalEncoderCudaGraphConfig] | None = Field(
         default=None,
         description=
@@ -1021,6 +1036,11 @@ class GuidedDecodingConfig(StrictBaseModel):
     tokenizer_str: Optional[str] = Field(
         default=None,
         description="The tokenizer string for guided decoding config.")
+    vocab_type: Optional[Literal["raw", "byte_fallback", "byte_level"]] = Field(
+        default=None,
+        description=
+        "How encoded_vocab spells tokens (xgrammar VocabType) when no "
+        "tokenizer_str is given to detect it from. Defaults to raw.")
     stop_token_ids: Optional[List[int]] = Field(
         default=None,
         description="The stop token ids for guided decoding config.")
@@ -2397,9 +2417,9 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
         status="prototype")
     helper_slot_mode: Literal["per_layer_resident", "shared_banks"] = Field(
-        default="per_layer_resident",
+        default="shared_banks",
         description=
-        "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank.",
         status="prototype")
 
     def validate_expert_capacity(self, num_experts: int) -> None:
@@ -4385,6 +4405,26 @@ def dspark_context_attention_window(model_dir: str,
     return dflash_context_attention_window(config)
 
 
+def _draft_checkpoint_config(speculative_model) -> Optional[dict]:
+    """The drafter checkpoint's ``config.json`` in TRT-LLM's form.
+
+    None when it is not a readable local file.
+    """
+    if speculative_model is None:
+        return None
+    draft_config_path = os.path.join(str(speculative_model), "config.json")
+    if not os.path.exists(draft_config_path):
+        return None
+    with open(draft_config_path) as f:
+        return translate_speculators_dspark_config(json.load(f))
+
+
+def _is_mla_dflash_drafter(draft_config: Optional[dict]) -> bool:
+    """Whether a drafter ``config.json`` declares an MLA DFlash drafter."""
+    return draft_config is not None and (draft_config.get("dflash_config")
+                                         or {}).get("attention_mode") == "mla"
+
+
 def is_lilicorr_checkpoint(architectures: Optional[List[str]],
                            dflash_config: dict) -> bool:
     """Whether a DFlash drafter checkpoint requires the LiLiCorr candidate scorer."""
@@ -4950,8 +4990,8 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         DSpark ships in two shapes, and they need different runtime plumbing:
 
         - embedded: the draft is the ``mtp.*`` namespace of the *target*
-          checkpoint, built from full target decoder blocks, and served by
-          ``DSv4DSparkWorker`` with its own rolling captured-context window.
+          checkpoint. The V4 worker uses a rolling captured-context window,
+          and the V4.1 worker uses draft pages in the target's CSA2 KV manager.
         - standalone: the draft is its own checkpoint with a registry-resolved
           backbone, served by ``DFlashWorker`` and its paged draft KV cache.
 
@@ -5260,7 +5300,7 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees and records nothing else; 'full' also "
+        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
         "records startup, reports when it completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
@@ -5916,22 +5956,31 @@ class KvCacheCompressionConfig(StrictBaseModel):
         return False
 
 
+_TURBOQUANT_BITS = (2, 3, 4)
+_NVFP4_COLD_PAGE_OPTIONS = frozenset(
+    {"nvfp4_residual_dim", "scale_checkpoint_path"})
+_TURBOQUANT_COLD_PAGE_OPTIONS = frozenset(
+    {"turboquant_bits", "turboquant_seed"})
+
+
 class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
     """Quantize Host and Disk KV pages without changing the active GPU cache."""
 
     algorithm: Literal["quantization_for_cold_page"] = Field(
         default="quantization_for_cold_page")
-    quant: Literal["nvfp4"] = Field(
+    quant: Literal["nvfp4", "turboquant"] = Field(
         default="nvfp4",
-        description="Quantization format stored in the compressed cache tier.")
+        description=
+        "Quantization format stored in the compressed cache tier: nvfp4, or "
+        "turboquant (prototype) for 2 to 4 bits per value.")
     skip_rope_quantization: bool = Field(
         default=False,
         status="prototype",
         description=
         "True: preserve the position-encoded (RoPE) part of each K vector in "
-        "its original active-cache precision and quantize the rest to NVFP4. "
+        "its original active-cache precision and quantize the rest. "
         "False (default): quantize both parts, using residual RoPE quantization "
-        "for DeepSeek-V4 when nvfp4_residual_dim is 64. "
+        "for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. "
         "An option to explore; measure its accuracy effect on your model.")
     nvfp4_residual_dim: Literal[0, 64] = Field(
         default=64,
@@ -5966,6 +6015,23 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "sliding-window layer keeps the same tokens (its window is this value plus "
         "one, with the same sink pages): the high layers would share that layer's "
         "page group, which the cold-page codec cannot split.")
+    turboquant_bits: float = Field(
+        default=4.0,
+        status="prototype",
+        json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
+        description="TurboQuant bits per quantized value (codebook indices), "
+        "excluding per-vector scales: one of 2, 3, or 4. TurboQuant "
+        "minimizes the reconstruction error (the paper's TurboQuant-mse).")
+    turboquant_seed: NonNegativeInt = Field(
+        default=5,
+        status="prototype",
+        telemetry=False,
+        description=
+        "TurboQuant seed of the random rotation matrices; equal seeds give "
+        "equal matrices in every process. Every seed has the "
+        "same expected distortion; the default is one under which the "
+        "all-equal vector, a common structured input, also gets a typical "
+        "distortion.")
 
     @property
     def mixed_precision_high_window(self) -> Optional[tuple[int, int]]:
@@ -5973,6 +6039,46 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         if self.mixed_precision_first_n or self.mixed_precision_last_n:
             return (self.mixed_precision_first_n, self.mixed_precision_last_n)
         return None
+
+    @field_validator("turboquant_bits", mode="before")
+    @classmethod
+    def _validate_turboquant_bits(cls, value: object) -> float:
+        # bool is an int subclass: reject it rather than read True as 1 bit.
+        if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+                or value not in _TURBOQUANT_BITS):
+            raise ValueError("turboquant_bits must be one of 2, 3, or 4, "
+                             f"got {value!r}")
+        return float(value)
+
+    @model_validator(mode="after")
+    def _validate_format_options(
+            self) -> "ColdPageQuantizationCompressionConfig":
+        """Reject the options of the format not selected."""
+        if self.quant == "turboquant":
+            owner, unused = "nvfp4", _NVFP4_COLD_PAGE_OPTIONS
+        else:
+            owner, unused = "turboquant", _TURBOQUANT_COLD_PAGE_OPTIONS
+        misplaced = sorted(self.model_fields_set & unused)
+        if misplaced:
+            verb = "applies" if len(misplaced) == 1 else "apply"
+            raise ValueError(f"{', '.join(misplaced)} {verb} only to "
+                             f"quant={owner!r}, not quant={self.quant!r}")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_selected_format(
+            self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Leave out the options of the format not selected.
+
+        They always hold their defaults, and leaving them out keeps a dump
+        valid input for this class.
+        """
+        data = handler(self)
+        unused = (_NVFP4_COLD_PAGE_OPTIONS if self.quant == "turboquant" else
+                  _TURBOQUANT_COLD_PAGE_OPTIONS)
+        for name in unused:
+            data.pop(name, None)
+        return data
 
     def supports_block_reuse(self) -> bool:
         """Block reuse is unchanged because token identity is preserved."""
@@ -8484,6 +8590,7 @@ class PrefillCudaGraphBackend(StrEnum):
 
 _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
                                        ] + [i for i in range(256, 3073, 256)]
+_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
 class TorchCompileConfig(StrictBaseModel):
@@ -9512,8 +9619,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 f"{feature} is not supported together with a KV connector.")
         if self.sleep_config is not None:
             raise ValueError(
-                f"{feature} requires KVCacheManagerV2, which does not support "
-                "sleep_config.")
+                f"{feature} with sleep_config is not supported; "
+                "pool restoration for this configuration has not been qualified."
+            )
         sparse = self.sparse_attention_config
         if sparse is not None and sparse.algorithm not in ("dsa",
                                                            "deepseek_v4"):
@@ -9582,6 +9690,35 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def _validate_encoder_data_parallel(self) -> 'TorchLlmArgs':
+        mm_config = self.multimodal_config
+        size = mm_config.encoder_data_parallel_size
+        if size is None:
+            return self
+        if self.pipeline_parallel_size != 1 or self.context_parallel_size != 1:
+            raise ValueError(
+                "Explicit multimodal encoder parallelism requires "
+                "pipeline_parallel_size == 1 and context_parallel_size == 1.")
+        if self.tensor_parallel_size % size:
+            raise ValueError(
+                "multimodal_config.encoder_data_parallel_size must divide "
+                f"tensor_parallel_size ({self.tensor_parallel_size}), got {size}."
+            )
+        if self.orchestrator_type == "ray" and 1 < size < self.tensor_parallel_size:
+            raise ValueError(
+                "With orchestrator_type='ray', encoder_data_parallel_size must "
+                f"be 1 or tensor_parallel_size ({self.tensor_parallel_size}), got {size}."
+            )
+        shared_tp = self.enable_attention_dp and size < self.tensor_parallel_size
+        if self.mm_encoder_only and (shared_tp or
+                                     (size > 1
+                                      and not self.enable_attention_dp)):
+            raise ValueError(
+                "Multimodal encoder parallelism across ranks does not support "
+                "mm_encoder_only yet.")
+        return self
+
+    @model_validator(mode="after")
     def validate_encode_only_torch_compile_config(self) -> 'TorchLlmArgs':
         if (self.encode_only and self.torch_compile_config is not None
                 and self.torch_compile_config.enable_piecewise_cuda_graph):
@@ -9599,11 +9736,6 @@ class TorchLlmArgs(BaseLlmArgs):
         ragged path at all or takes it with a kernel that mis-attributes rows.
         A hard error at construction is the only signal that survives.
         """
-        if not self.speculative_config.draft_is_embedded_in_target:
-            raise ValueError(
-                "DSpark confidence scheduling supports only the embedded "
-                "DeepSeek-V4 draft. Standalone DSpark retains native "
-                "verification; disable confidence scheduling for that path.")
         speculative_config = self.speculative_config
         if (getattr(speculative_config, "acceptance_rate_window_size", None)
                 and getattr(speculative_config, "acceptance_rate_threshold",
@@ -9644,6 +9776,14 @@ class TorchLlmArgs(BaseLlmArgs):
                 "with one uniform speculative stride, which cannot represent "
                 "packed per-request verify windows. Disable LoRA or disable "
                 "confidence scheduling.")
+        if self.enable_locality_domains:
+            raise ValueError(
+                "speculative_config.enable_confidence_scheduling=True does not yet "
+                "support locality domains. Fork-join attention splits the "
+                "generation rows between the domains by request, which "
+                "cannot represent packed per-request verify windows. Set "
+                "enable_locality_domains=False or disable confidence "
+                "scheduling.")
         # `fit_ragged_verify_lens` plans against the padded row count and
         # reserves tokens for the CUDA-graph padding rows, so it presumes those
         # rows exist. With padding off, `_get_padded_batch` adds none: the batch
@@ -9798,9 +9938,55 @@ class TorchLlmArgs(BaseLlmArgs):
                 return False
         return True
 
-    def _validate_dflash_ctx_budget(self,
-                                    memory_budget_bytes: Optional[int] = None
-                                    ) -> None:
+    def _dflash_helix_sampling_layout(self) -> bool:
+        return (self.context_parallel_size > 1 and self.cp_config is not None
+                and self.cp_config.cp_type == CpType.HELIX
+                and self.tensor_parallel_size == 1
+                and not self.enable_attention_dp)
+
+    def _validate_dflash_target(self, config: "ModelConfig") -> None:
+        """Check sampling and the drafter's context budget after the target is resolved."""
+        spec = config.spec_config
+        if not isinstance(spec, DFlashDecodingConfig):
+            return
+
+        from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
+            runtime_hooks_of
+
+        mla = _is_mla_dflash_drafter(
+            _draft_checkpoint_config(spec.speculative_model))
+        standalone_mla = mla and not spec._use_shared_kv_cache
+        dflash_policy = runtime_hooks_of(
+            config.modeling_v2_target).dflash_policy
+
+        if (self.context_parallel_size > 1 and spec.use_rejection_sampling and
+                not (standalone_mla and self._dflash_helix_sampling_layout()
+                     and dflash_policy.supports_helix_rejection_sampling)):
+            if "use_rejection_sampling" in spec.model_fields_set:
+                raise ValueError(
+                    "use_rejection_sampling=True is not supported for this configuration: "
+                    "context parallelism is active and the target does not support sampled DFlash."
+                )
+            spec.use_rejection_sampling = False
+
+        if mla:
+            from tensorrt_llm._torch.pyexecutor._util import is_disagg_enabled
+
+            uses_pages = dflash_policy.uses_paged_context
+            paged = (standalone_mla
+                     and self.kv_cache_config.use_kv_cache_manager_v2 is True
+                     and uses_pages is not None and uses_pages(
+                         config.mapping,
+                         is_disagg_enabled(self.cache_transceiver_config)))
+            self._validate_dflash_ctx_budget(uses_paged_context=paged,
+                                             spec_config=spec)
+
+    def _validate_dflash_ctx_budget(
+            self,
+            memory_budget_bytes: Optional[int] = None,
+            *,
+            uses_paged_context: Optional[bool] = None,
+            spec_config: Optional[DFlashDecodingConfig] = None) -> None:
         """Fail at config time on DFlash setups that would die late.
 
         Delegates to ``validate_dflash_ctx_buffer_budget``: the token-budget
@@ -9830,7 +10016,7 @@ class TorchLlmArgs(BaseLlmArgs):
             derive_dflash_ctx_memory_budget_bytes,
             estimate_checkpoint_weight_bytes, validate_dflash_ctx_buffer_budget)
 
-        spec_cfg = self.speculative_config
+        spec_cfg = spec_config if spec_config is not None else self.speculative_config
 
         # Token budget: max_batch_size * (1 + max_draft_len) must fit
         # max_num_tokens or the config corrupts memory at engine init. Under
@@ -9858,19 +10044,14 @@ class TorchLlmArgs(BaseLlmArgs):
                 # max_batch_size so the validator below raises with the
                 # actionable token-budget message.
 
-        draft_config = None
-        if spec_cfg.speculative_model is not None:
-            draft_config_path = os.path.join(str(spec_cfg.speculative_model),
-                                             "config.json")
-            if os.path.exists(draft_config_path):
-                with open(draft_config_path) as f:
-                    draft_config = translate_speculators_dspark_config(
-                        json.load(f))
+        draft_config = _draft_checkpoint_config(spec_cfg.speculative_model)
 
         arena_before_pool = self._kv_cache_estimation_runs()
-        if spec_cfg.skip_ctx_buffer_budget_check:
-            # Opt out of the pooled-context buffer-fit check (the estimate is
-            # conservative); the token-budget check above still applies.
+        # The target decides where MLA context lives. Until routing, only check
+        # the token budget for an MLA drafter. A pooled target checks both here.
+        if (spec_cfg.skip_ctx_buffer_budget_check or uses_paged_context
+                or (uses_paged_context is None
+                    and _is_mla_dflash_drafter(draft_config))):
             memory_budget_bytes = None
         elif memory_budget_bytes is None:
             kv_fraction = self.kv_cache_config.free_gpu_memory_fraction
@@ -9987,7 +10168,16 @@ class TorchLlmArgs(BaseLlmArgs):
                 # group-synchronized so the LM-head-TP group's collectives stay
                 # uniform -- see SpecMetadata.group_all_greedy_sample). Only
                 # context parallelism remains gated.
-                rs_parallel_active = self.context_parallel_size > 1
+                # For DFlash on Helix, the resolved target decides whether its
+                # worker can sample over the full vocabulary. A hub checkpoint
+                # may still be unresolved here.
+                defer_helix = False
+                if spec_mode.is_dflash() and self._dflash_helix_sampling_layout(
+                ):
+                    draft = _draft_checkpoint_config(
+                        self.speculative_config.speculative_model)
+                    defer_helix = draft is None or _is_mla_dflash_drafter(draft)
+                rs_parallel_active = self.context_parallel_size > 1 and not defer_helix
                 rs_guided_active = self.guided_decoding_backend is not None
                 rs_sa_active = getattr(self.speculative_config, "sa_config",
                                        None) is not None
@@ -10370,16 +10560,26 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_per_layer_dynamic_eplb_cuda_graph(self) -> 'TorchLlmArgs':
-        """Per-layer dynamic EPLB plans cannot be captured in CUDA graphs."""
-        if getattr(self.moe_config.load_balancer, "mode",
-                   None) != "per_layer_dynamic":
+        """Validate the supported prefill capture domain for dynamic EPLB."""
+        load_balancer = self.moe_config.load_balancer
+        if not isinstance(load_balancer, MoePerLayerDynamicLoadBalancerConfig):
             return self
-        if self.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED:
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.PIECEWISE:
             raise ValueError(
-                "per-layer dynamic EPLB does not support prefill CUDA graphs")
+                "per-layer dynamic EPLB does not support piecewise prefill CUDA graphs"
+            )
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+            bucket = _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+            if (self.prefill_capture_num_tokens != [bucket]
+                    or not self.enable_attention_dp):
+                raise ValueError(
+                    "per-layer dynamic EPLB with breakable prefill requires "
+                    f"prefill_capture_num_tokens=[{bucket}] and enable_attention_dp=True"
+                )
         if self.cuda_graph_config is not None:
-            logger.warning("per-layer dynamic EPLB does not support CUDA "
-                           "graphs; setting cuda_graph_config to None.")
+            logger.warning(
+                "per-layer dynamic EPLB does not support decode CUDA "
+                "graphs; setting cuda_graph_config to None.")
             self.cuda_graph_config = None
         return self
 

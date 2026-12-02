@@ -3,7 +3,7 @@
 
 # Modeling V2
 
-Modeling V2 is an experimental way to write models in TensorRT-LLM, where each
+Modeling V2 is now the recommended way to write models in TensorRT-LLM, where each
 model family and each deployment-specific ModelCore owns its own code. With coding agents,
 writing specialized model code and kernels is cheap. Reviewing and maintaining
 changes to code that every model shares is the expensive part. Modeling V2
@@ -562,6 +562,8 @@ for these associations and shared-helper selection.
 A ModelCore is a directory under `models/<family>/` whose class the family's
 `route` returns. Give each ModelCore a mirrored unit test directory and an
 accuracy test directory, `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`.
+A ModelCore whose layout no CI stage or QA launcher can start has no accuracy test
+directory; list it with the reason in `_WAIVED_ACCURACY_TARGETS` instead.
 Make sure a test list under `tests/integration/test_lists/test-db/` reaches
 every new test, either by file or by directory. CI does not run unlisted tests.
 A ModelCore's accuracy tests may instead be listed under
