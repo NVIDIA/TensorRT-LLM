@@ -831,6 +831,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._active_launch_output_dtype: Optional[torch.dtype] = None
         # (routes view, bucket route staging) the one-launch staging handed out to the next run_moe.
         self._handed_out_route_staging: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # Active single-chunk deferred BF16 top-k reduce capture slot, set by
+        # ``defer_bf16_topk_reduce()``.
+        self._pending_unreduced_slot: Optional[List[Any]] = None
         # (bucket ids buffer, ids, weights, x, x_sf) written by the last fused route+quant launch.
         self._prestaged: Optional[Tuple[torch.Tensor, ...]] = None
         # Expert -> slot table of a static placement (built in create_weights), with copies a
@@ -1102,6 +1105,35 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             output_dtype=key.output_dtype,
             launch_max_T=bucket,
         )
+
+    def supports_deferred_bf16_topk_reduce(self, num_tokens: int) -> bool:
+        """Whether a single-chunk launch of ``num_tokens`` rows can expose its unreduced BF16
+        combine plane for a downstream mHC split boundary to fold."""
+        if (
+            self.combine_format != "bf16"
+            or num_tokens <= 0
+            or num_tokens > self.max_num_tokens
+            or torch.compiler.is_compiling()
+            or AutoTuner.get().is_tuning_mode
+        ):
+            return False
+        try:
+            launch_max_T = self._select_launch_max_tokens(num_tokens)
+        except RuntimeError:
+            return False
+        return not self._use_in_kernel_fc2_reduce(launch_max_T)
+
+    @contextmanager
+    def defer_bf16_topk_reduce(self) -> Iterator[List[Any]]:
+        """Scope one single-chunk BF16 MegaMoE forward to skip standalone top-k reduce and return
+        the borrowed :class:`MegaMoEUnreducedBF16` view in the yielded one-element list."""
+        slot: List[Any] = [None]
+        prev = self._pending_unreduced_slot
+        self._pending_unreduced_slot = slot
+        try:
+            yield slot
+        finally:
+            self._pending_unreduced_slot = prev
 
     def _supports_load_balancer(self) -> bool:
         # Both static and dynamic EPLB are supported: the four MegaMoE-
@@ -2366,6 +2398,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # a later same-process call for a different shape never sees a stale
         # scratch (ownership: see ``_profiling_scratch_provider_ref``).
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            capture_megamoe_unreduced_bf16,
             run_cute_dsl_megamoe_nvfp4_blackwell,
             set_active_megamoe_cute_buffer_cache,
             set_active_megamoe_cute_weight_cache,
@@ -2472,12 +2505,24 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             if torch.compiler.is_compiling()
             else run_cute_dsl_megamoe_nvfp4_blackwell
         )
+        defer_slot = self._pending_unreduced_slot
+        if defer_slot is not None and defer_slot[0] is not None:
+            # Multi-chunk guard: a second chunk inside the same scope invalidates deferred capture.
+            defer_slot[0] = None
+            defer_slot = None
+        can_capture_unreduced = (
+            defer_slot is not None
+            and not torch.compiler.is_compiling()
+            and num_tokens > 0
+            and self.combine_format == "bf16"
+            and not in_kernel_fc2_reduce
+        )
         set_active_megamoe_cute_weight_cache(self._cute_weight_cache)
         # The provider owns its symmetric regions, so it owns their cute views.
         provider = self._symm_providers.get(launch_max_T) if staged_inputs else None
         set_active_megamoe_cute_buffer_cache(provider.cute_views if provider is not None else None)
         try:
-            megamoe_op(
+            op_kwargs = dict(
                 activation=_as_nvfp4(activation),
                 activation_sf=_as_fp8_sf(activation_sf),
                 topk_idx=topk_idx,
@@ -2525,6 +2570,13 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 ugpu_weight_layout=self._ugpu_weight_layout,
                 hot_expert_weight_ready_generation_tensor=generation_tensor,
             )
+            if can_capture_unreduced:
+                with capture_megamoe_unreduced_bf16() as captured:
+                    megamoe_op(**op_kwargs)
+                if defer_slot is not None:
+                    defer_slot[0] = captured[0]
+            else:
+                megamoe_op(**op_kwargs)
         finally:
             # Always clear: a raising op call must not leave the factory
             # global alive (its closure strongly references this module).
