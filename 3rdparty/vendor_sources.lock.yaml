@@ -10,8 +10,8 @@ vendors:
     - kda_chunked_bt16.py
     - kda_chunked_bt16_small_bh.py
     patch: 3rdparty/vendor_patches/flashinfer-kda-bt16.patch
-    patch_digest: sha256:386c26e5f2a64bded9dbe8bba75f38b436ae705d7c99e0d86363eed967db42ff
-    digest: sha256-tree-v1:7c3b36458b74c2fcca109f31ab26d106a88fb0e17bc1ba3729383e98fea05fd2
+    patch_digest: sha256:86287f83b203680146bc1615715356e6a493ebf2de952d0f7f810cedc8d719d5
+    digest: sha256-tree-v1:f9929759e37be72b72efec5cd179bc12065170833c65e1b6756fdac0eee4ed1e
   flashinfer-prims-ts:
     url: https://github.com/bastianhagedorn/flashinfer.git
     branch: trtllm-prims-ts-decode-corr-cluster-acquire-20261124b

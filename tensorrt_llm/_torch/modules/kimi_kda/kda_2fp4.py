@@ -190,7 +190,8 @@ def _materialize_kernel(pool, slots, initial, dense, slot_stride, H: tl.constexp
     state = tl.full((128, 128), 0, tl.float32)
     if tl.load(initial + batch):
         state = _load_checkpoint(pool + slot * slot_stride + head * _STATE_BYTES, row, 128, True)
-    tl.store(dense + (batch * H + head) * 16384 + row[:, None] * 128 + col[None, :], state)
+    row_base = (batch.to(tl.int64) * H + head) * 16384
+    tl.store(dense + row_base + row[:, None] * 128 + col[None, :], state)
 
 
 @triton.jit
@@ -199,7 +200,8 @@ def _pack_kernel(pool, slots, dense, slot_stride, H: tl.constexpr):
     slot = tl.load(slots + batch).to(tl.int64)
     row = tl.arange(0, 128)
     col = tl.arange(0, 128)
-    state = tl.load(dense + (batch * H + head) * 16384 + row[:, None] * 128 + col[None, :])
+    row_base = (batch.to(tl.int64) * H + head) * 16384
+    state = tl.load(dense + row_base + row[:, None] * 128 + col[None, :])
     _store_checkpoint(pool + slot * slot_stride + head * _STATE_BYTES, state)
 
 

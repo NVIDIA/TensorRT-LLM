@@ -228,6 +228,12 @@ def _tp4_refused(model_config: ModelConfig, llm_args: TorchLlmArgs, spec_config:
             f"max_num_tokens {llm_args.max_num_tokens} (it splits a step's rows over its 4 "
             "ranks: a multiple of 4)"
         )
+    # Its KDA layers keep BF16 Conv and FP32 recurrent states, not packed 2FP4 checkpoints.
+    if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        refused.append(
+            "KDA 2FP4 replay (it keeps FP32 KDA states: "
+            "kv_cache_config.mamba_state_config.kda_2fp4_replay False)"
+        )
     # The checkpoint's MTP module run in the forward as the one-model MTP-Eagle loop at three
     # drafts, or no speculation.
     if spec_config is None:
@@ -551,6 +557,9 @@ def _fp8_refused(
         ),
         f"allreduce_strategy={llm_args.allreduce_strategy} (only AUTO or ONESHOT)": (
             llm_args.allreduce_strategy not in _FP8_ALLREDUCE
+        ),
+        "KDA 2FP4 replay (only FP32 KDA states)": (
+            llm_args.kv_cache_config.mamba_state_config.kda_2fp4_replay
         ),
     }
     return fp8_model_refused(model_config, compute_capability) + [

@@ -289,21 +289,34 @@ class KDA2Fp4LiveHistory:
     table and the per-batch buffers are reserved from the device budget before
     the pools are sized.
 
+    A context-only request of disaggregated serving never decodes, yet it keeps
+    its KV cache, and so its place in the batch indices, through the KV transfer
+    after its prefill. Such requests share one scratch row past the live rows:
+    prefill only resets it, so they never hold a live row.
+
     Args:
         state: The selected 2FP4 replay state.
         context: Rank-local recurrent geometry, before pool allocation.
         capacity: Rows for every resident request and reserved dummy slot.
+        scratch_row: Add the shared row for context-only requests.
     """
 
     group_id: int | None = None
     has_own_slots = True
     roles: frozenset[DataRole] = frozenset()
 
-    def __init__(self, state: KDA2Fp4ReplayState, context: MambaStateLayout, capacity: int) -> None:
+    def __init__(
+        self,
+        state: KDA2Fp4ReplayState,
+        context: MambaStateLayout,
+        capacity: int,
+        scratch_row: bool = False,
+    ) -> None:
         self.state = state
         self.context = context
         self.capacity = capacity
-        state.live_capacity = capacity
+        self._scratch_row = capacity if scratch_row else None
+        state.live_capacity = capacity + int(scratch_row)
         self._indices: DeviceCopyBuffer | None = None
         self._host_indices: torch.Tensor | None = None
         self._rows: dict[int, int] = {}
@@ -358,6 +371,9 @@ class KDA2Fp4LiveHistory:
         fresh = []
         for position, request in enumerate(requests):
             row = self._rows.get(request.py_request_id)
+            if row is None and self._scratch_row is not None and request.is_context_only_request:
+                row = self._scratch_row
+                self._rows[request.py_request_id] = row
             if row is None:
                 if not self._free_rows:
                     raise RuntimeError(
@@ -404,14 +420,14 @@ class KDA2Fp4LiveHistory:
         row = self._rows.get(request_id)
         if row is None:
             return
-        if state_slot >= 0:
+        if state_slot >= 0 and row != self._scratch_row:
             with self.state.on_cache_stream(stream):
                 self.state.flush([state_slot], [row])
         self.release(request_id)
 
     def release(self, request_id: int) -> None:
         row = self._rows.pop(request_id, None)
-        if row is not None:
+        if row is not None and row != self._scratch_row:
             self._free_rows.append(row)
         self._last_index_key = None
 

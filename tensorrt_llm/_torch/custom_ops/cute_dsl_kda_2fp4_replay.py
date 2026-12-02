@@ -1760,6 +1760,12 @@ def _decode_kernel(
                             _addr(lengths, cute.crd2idx((replay_slot,), lengths.layout)),
                             next_length,
                         )
+            if length == 0:
+                # Warp 4 issues the U-history copy before the length is known. A row without
+                # history never reads it, but the copy must land before the CTA exits.
+                if tidx == 128:
+                    while not prims.mbarrier_try_wait_parity(u_mbar, cutlass.Int32(0)):
+                        pass
             if length == N - 1:
                 # ---- commit, phase 1 (overlaps the decode tail): panels, decayed seed, BF16 MMA ----
                 v = cw * 32 + lane

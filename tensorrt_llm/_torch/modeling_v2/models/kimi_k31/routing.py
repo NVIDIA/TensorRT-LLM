@@ -1188,6 +1188,11 @@ def route(
 
     if llm_args.enable_return_routed_experts:
         raise NoTarget("Kimi K3.1 does not support enable_return_routed_experts")
+    if llm_args.kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        raise NoTarget(
+            "Kimi K3.1 keeps FP32 KDA states and does not support "
+            "kv_cache_config.mamba_state_config.kda_2fp4_replay"
+        )
     overrides = llm_args.env_overrides or {}
     for name, required in (("TRTLLM_ENABLE_PDL", "1"), ("TRTLLM_DISABLE_FUSED_DSA_METADATA", "0")):
         value = str(overrides.get(name, os.environ.get(name, required)))

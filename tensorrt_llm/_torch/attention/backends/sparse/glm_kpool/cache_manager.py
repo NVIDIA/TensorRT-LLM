@@ -157,6 +157,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             raise ValueError("GLM KDA does not support Mamba2 replay")
         self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
         self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._kda_is_disagg = bool(kwargs.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
@@ -261,6 +262,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
                 self._kda_replay,
                 self._state_layout,
                 self._max_resident_sequences() + self._num_reserved_dummy_slots,
+                scratch_row=self._kda_is_disagg,
             )
             return providers
         self._kda_replay_region = KDAReplayRegion(

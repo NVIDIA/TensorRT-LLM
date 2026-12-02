@@ -5040,7 +5040,16 @@ def tcgen05_store_final_state_2fp4_dv2(
             cutlass.Int32(1) - dv_half,
             gmax,
         )
-    state_input_ready_wait(xchg_mbar, cutlass.Int32(0))
+    # The peer's st.async completes this barrier with a release at cluster scope, so the
+    # wait acquires at cluster scope before the slot is read.
+    while not prims.mbarrier_wait_parity(
+        xchg_mbar,
+        cutlass.Int32(0),
+        prims.MBarrierWait.TRY,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.ACQUIRE,
+    ):
+        pass
     gmax = _f_max(gmax, _ld_shared_f32(smem_addr_i32(xchg_slot)))
     outer = _f_div(gmax, cutlass.Float32(2688.0))
     t6 = _f_mul(

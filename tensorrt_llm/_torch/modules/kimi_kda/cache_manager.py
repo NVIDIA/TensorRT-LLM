@@ -1476,7 +1476,8 @@ class KDA2Fp4ReplayState(KDAReplayState):
     ) -> int:
         """Estimated ``reserved_gpu_bytes`` of a 2FP4 manager not yet built.
 
-        The table holds a row for every resident request and reserved dummy slot.
+        The table holds a row for every resident request and reserved dummy slot,
+        plus, in disaggregated serving, the context-only requests' scratch row.
         A disaggregated context worker keeps no history.
         """
         if _is_disagg_context_server(kwargs.get("is_disagg", False)):
@@ -1504,6 +1505,7 @@ class KDA2Fp4ReplayState(KDAReplayState):
             + int(kwargs.get("gen_preemption_headroom", 0))
             + _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size)
             + int(mapping.enable_attention_dp)
+            + int(bool(kwargs.get("is_disagg", False)))
         )
         return rows * local_layers * row_bytes + KDA2Fp4ReplayState._batch_buffer_bytes(
             local_layers, max_batch_size, tokens_per_gen_step, 3 * heads * params.head_dim
@@ -2027,6 +2029,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         self._draft_layer_specs = tuple(layer_specs or ())
         self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
         self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._kda_is_disagg = bool(kwargs.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
@@ -2336,6 +2339,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
                 self._kda_replay,
                 self._state_layout,
                 self._max_resident_sequences() + self._num_reserved_dummy_slots,
+                scratch_row=self._kda_is_disagg,
             )
             return providers
         self._kda_replay_region = KDAReplayRegion(

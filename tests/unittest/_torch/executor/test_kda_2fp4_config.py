@@ -143,6 +143,11 @@ def test_2fp4_live_history_budget(monkeypatch: pytest.MonkeyPatch, dspark: bool)
             manager_cls._estimate_reserved_device_bytes(model, Mapping(), **kwargs)
             == rows * row_bytes + batch_bytes
         )
+        # Disaggregated serving adds the context-only requests' scratch row.
+        assert (
+            manager_cls._estimate_reserved_device_bytes(model, Mapping(), is_disagg=True, **kwargs)
+            == (rows + 1) * row_bytes + batch_bytes
+        )
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     assert (
         KimiK3HybridCacheManager._estimate_reserved_device_bytes(
@@ -150,6 +155,48 @@ def test_2fp4_live_history_budget(monkeypatch: pytest.MonkeyPatch, dspark: bool)
         )
         == 0
     )
+
+
+def test_2fp4_rejects_kv_cache_sleep() -> None:
+    """The 2FP4 histories live beside the KV cache pools, which a KV_CACHE sleep releases."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+        KDA2Fp4ReplayState,
+        validate_kda_replay_sleep,
+    )
+
+    with pytest.raises(ValueError, match="KDA 2FP4 replay"):
+        validate_kda_replay_sleep(object.__new__(KDA2Fp4ReplayState))
+
+
+def test_2fp4_context_only_requests_share_the_scratch_row() -> None:
+    """A context-only request keeps its batch indices through the KV transfer after its prefill.
+
+    Those requests share one scratch row, so however many wait for their transfers, the
+    requests prepared next still find live rows, and releasing them frees no live row.
+    """
+    from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDA2Fp4LiveHistory
+
+    state = SimpleNamespace(live_capacity=None, reset_replay_slots=lambda slots: None)
+    live = KDA2Fp4LiveHistory(state, None, capacity=2, scratch_row=True)
+    assert state.live_capacity == 3
+    live.bind(None, {}, (), batch_capacity=8, device=torch.device("cpu"))
+    indices = torch.zeros(8, dtype=torch.int32)
+
+    def prepare(requests):
+        live.prepare(requests, {}, indices, indices, len(requests), skip_unchanged=False)
+
+    def request(request_id, context_only):
+        return SimpleNamespace(py_request_id=request_id, is_context_only_request=context_only)
+
+    in_transfer = [request(i, True) for i in range(6)]
+    prepare(in_transfer)
+    assert live.request_indices(list(range(6))) == [2] * 6
+    prepare([request(10, False), request(11, False)])
+    assert sorted(live.request_indices([10, 11])) == [0, 1]
+    for transferred in in_transfer:
+        live.release(transferred.py_request_id)
+    with pytest.raises(RuntimeError, match="rows exhausted"):
+        prepare([request(12, False)])
 
 
 @pytest.mark.parametrize("mtp", [False, True, "dspark"])
