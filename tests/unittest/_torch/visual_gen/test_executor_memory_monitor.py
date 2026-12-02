@@ -18,6 +18,8 @@ reports the out-of-memory errors it catches, and unregisters when it stops."""
 import contextlib
 import os
 import queue
+import select
+import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -168,6 +170,8 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
 @pytest.mark.cpu_only
 def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch):
     """Loading registers the worker, arming follows the load and serves on-demand reports, and release undoes both."""
+    from tensorrt_llm._torch.visual_gen import memory_monitor as mm_mod
+
     startup_windows = []
     real_window = triggers.startup_snapshot_window
 
@@ -181,11 +185,13 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
     key = os.urandom(32)
     gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=2)
     endpoint = f"tcp://127.0.0.1:{gatherer.port}"
-    monkeypatch.setattr(
-        triggers,
-        "report_now",
-        lambda tag, rank=None, **kw: {"tag": tag, "rank": rank, "status": "ok", "groups": {}},
-    )
+    report_kwargs = []
+
+    def _fake_report_now(tag, rank=None, **kw):
+        report_kwargs.append((tag, rank, dict(kw)))
+        return {"tag": tag, "rank": rank, "status": "ok", "groups": {}}
+
+    monkeypatch.setattr(triggers, "report_now", _fake_report_now)
     monitor = WorkerMemoryMonitor(
         device_id=None, rank=0, world_size=2, report_addr=endpoint, report_hmac_key=key
     )
@@ -203,6 +209,8 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         assert reports[0]["status"] == "ok" and reports[0]["tag"] == "on_demand"
         assert reports[1]["status"] == "unavailable"
         assert "not registered" in reports[1]["reason"]
+        assert report_kwargs and report_kwargs[-1][2]["force"] is True
+        assert report_kwargs[-1][2]["save"] is False
 
         # Concurrent gather respects its own timeout budget even while the lock is held.
         lock_held = threading.Event()
@@ -222,7 +230,9 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
             assert time.monotonic() - t0 < 1.0
             assert [r["rank"] for r in bounded] == [0, 1]
             assert all(
-                r["status"] == "unavailable" and "no report within" in r["reason"] for r in bounded
+                r["status"] == "unavailable"
+                and "another report request is in progress" in r["reason"]
+                for r in bounded
             )
         finally:
             release_lock.set()
@@ -256,10 +266,9 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         failed = vg.get_memory_report()
         assert [r["reason"] for r in failed] == ["worker exited", "worker exited"]
 
-        with pytest.raises(ValueError, match="timeout"):
-            vg.get_memory_report(timeout=-1.0)
-        with pytest.raises(ValueError, match="timeout"):
-            vg.get_memory_report(timeout=float("nan"))
+        for bad_timeout in (-1.0, float("nan"), 1e10):
+            with pytest.raises(ValueError, match="timeout"):
+                vg.get_memory_report(timeout=bad_timeout)
 
         vg.executor = None
         stopped = vg.get_memory_report()
@@ -282,11 +291,7 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
             m.setattr(executor_module.dist, "get_world_size", lambda: 2)
             m.setattr(executor_module.dist, "broadcast_object_list", _fake_broadcast)
             m.setattr(executor_module, "ZeroMqQueue", lambda *a, **k: SimpleNamespace())
-            m.setattr(
-                executor_module.threading,
-                "Thread",
-                lambda *a, **k: SimpleNamespace(start=lambda: None),
-            )
+            m.setattr(executor_module.DiffusionExecutor, "_sender_loop", lambda self: None)
             m.setattr(executor_module.DiffusionExecutor, "_load_pipeline", lambda self: None)
             m.setattr(executor_module.dist, "get_rank", lambda: 0)
             exec0 = executor_module.DiffusionExecutor(
@@ -299,6 +304,8 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                 report_addr=endpoint,
                 report_hmac_key=key,
             )
+            if exec0.sender_thread is not None:
+                exec0.sender_thread.join(timeout=2.0)
             m.setattr(executor_module.dist, "get_rank", lambda: 1)
             exec1 = executor_module.DiffusionExecutor(
                 request_queue_addr=None,
@@ -324,13 +331,14 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                 recv_count[0] += 1
                 if recv_count[0] > 64:
                     raise AssertionError("unbounded registration drain")
-                return ("hello", 0), b"peer-0"
+                return ("hello", 0, recv_count[0]), b"peer-0"
 
         fake_gatherer = object.__new__(MemoryReportGatherer)
         fake_gatherer._world_size = 2
         fake_gatherer._queue = _AlwaysReadableQueue()
         fake_gatherer._stop = threading.Event()
         fake_gatherer._peers = {}
+        fake_gatherer._peer_stamps = {}
         fake_gatherer._drain_registrations(time.monotonic() + 10.0)
         assert recv_count[0] == 16 and fake_gatherer._peers == {0: b"peer-0"}
 
@@ -341,6 +349,137 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         fake_gatherer._stop.set()
         fake_gatherer._drain_registrations(time.monotonic() + 10.0)
         assert recv_count[0] == 0, "stop event must stop registration drain"
+
+        # Worker DEALER reconnects via a local TCP proxy: dropping after a gather,
+        # dropping before any gather, and blackholing both legs (recovered by ZMTP heartbeat).
+        class _TcpProxy:
+            def __init__(self, target_port: int):
+                self._target_port = target_port
+                self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self._srv.bind(("127.0.0.1", 0))
+                self._srv.listen(8)
+                self._srv.setblocking(False)
+                self.port = self._srv.getsockname()[1]
+                self._stop = threading.Event()
+                self._lock = threading.Lock()
+                self._pairs: list[tuple[socket.socket, socket.socket]] = []
+                self._blackhole = False
+                self._connected = threading.Event()
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+            def _run(self):
+                while not self._stop.is_set():
+                    with self._lock:
+                        conns = [s for pair in self._pairs for s in pair]
+                    rlist = [self._srv] + ([] if self._blackhole else conns)
+                    try:
+                        readable, _, _ = select.select(rlist, [], [], 0.02)
+                    except OSError:
+                        continue
+                    for sock in readable:
+                        if sock is self._srv:
+                            try:
+                                c, _ = self._srv.accept()
+                                u = socket.create_connection(("127.0.0.1", self._target_port), 1.0)
+                                c.setblocking(False)
+                                u.setblocking(False)
+                            except OSError:
+                                continue
+                            with self._lock:
+                                self._pairs.append((c, u))
+                                self._connected.set()
+                        else:
+                            peer = None
+                            pair = None
+                            with self._lock:
+                                for p in self._pairs:
+                                    if sock is p[0]:
+                                        pair, peer = p, p[1]
+                                        break
+                                    if sock is p[1]:
+                                        pair, peer = p, p[0]
+                                        break
+                            if pair is None or peer is None:
+                                continue
+                            try:
+                                data = sock.recv(65536)
+                            except OSError:
+                                data = b""
+                            if not data:
+                                self._close_pair(pair)
+                                continue
+                            try:
+                                peer.sendall(data)
+                            except OSError:
+                                self._close_pair(pair)
+
+            def _close_pair(self, pair):
+                with self._lock:
+                    if pair in self._pairs:
+                        self._pairs.remove(pair)
+                for s in pair:
+                    with contextlib.suppress(OSError):
+                        s.close()
+
+            def drop_connections(self):
+                with self._lock:
+                    pairs, self._pairs = list(self._pairs), []
+                for p in pairs:
+                    for s in p:
+                        with contextlib.suppress(OSError):
+                            s.close()
+
+            def set_blackhole(self, enabled: bool):
+                with self._lock:
+                    self._blackhole = enabled
+
+            def close(self):
+                self._stop.set()
+                self.drop_connections()
+                with contextlib.suppress(OSError):
+                    self._srv.close()
+                self._thread.join(timeout=2.0)
+
+        # (a) Drop proxied connection after a first gather, (b) before any gather,
+        # and (c) blackhole both legs with lowered ZMTP heartbeat.
+        with monkeypatch.context() as m:
+            m.setattr(mm_mod, "_HEARTBEAT_IVL_MS", 200)
+            m.setattr(mm_mod, "_HEARTBEAT_TIMEOUT_MS", 600)
+            for scenario in ("after_first_gather", "before_any_gather", "heartbeat_blackhole"):
+                pk = os.urandom(32)
+                pg = MemoryReportGatherer("tcp://127.0.0.1:*", pk, world_size=1)
+                proxy = _TcpProxy(pg.port)
+                pm = WorkerMemoryMonitor(
+                    device_id=None,
+                    rank=0,
+                    world_size=1,
+                    report_addr=f"tcp://127.0.0.1:{proxy.port}",
+                    report_hmac_key=pk,
+                )
+                pm._token = SimpleNamespace(monitored=True)
+                try:
+                    pm._start_report_listener()
+                    assert proxy._connected.wait(2.0), scenario
+                    if scenario == "after_first_gather":
+                        assert pg.gather(timeout=2.0)[0]["status"] == "ok"
+                        proxy.drop_connections()
+                    elif scenario == "before_any_gather":
+                        time.sleep(0.05)
+                        proxy.drop_connections()
+                    else:
+                        assert pg.gather(timeout=2.0)[0]["status"] == "ok"
+                        proxy.set_blackhole(True)
+                        # Let heartbeat detect dead peer and reconnect after we un-blackhole.
+                        time.sleep(0.9)
+                        proxy.drop_connections()
+                        proxy.set_blackhole(False)
+                    assert pg.gather(timeout=4.0)[0]["status"] == "ok", scenario
+                finally:
+                    pm._stop_report_listener()
+                    proxy.close()
+                    pg.close()
 
         # _stop_report_listener retains the live thread reference if a report is still in flight,
         # then clears it and stops cleanly once the report finishes.

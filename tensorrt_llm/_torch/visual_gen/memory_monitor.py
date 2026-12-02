@@ -33,12 +33,13 @@ from typing import Any, Iterator
 
 import torch
 import zmq
+from zmq.utils.monitor import recv_monitor_message
 
 from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.logger import logger
 
 from ..memory import monitor
-from ..memory.monitor import pools, providers, tagging, triggers
+from ..memory.monitor import pools, providers, settings, tagging, triggers
 from ..memory.monitor.claims import claim_module_memory
 from ..memory.monitor.names import WEIGHTS
 
@@ -49,15 +50,38 @@ _LOAD_STEP = "model"
 _POLL_S = 0.2
 _DEFAULT_TIMEOUT_S = 30.0
 _SHUTTING_DOWN = "not gathered; shutting down"
+_BUSY_REASON = "not gathered; another report request is in progress"
+_BUILD_FAILED_REASON = "the report could not be built; see this rank's log"
+#: Per-peer ZMQ message HWM on the report ROUTER socket (caps queued control
+#: messages per peer rather than byte volume).
+_PEER_HWM = 64
+#: ZMTP heartbeat settings for worker DEALER sockets so a silently dropped
+#: multi-node TCP connection reconnects and re-registers promptly.
+_HEARTBEAT_IVL_MS = 5000
+_HEARTBEAT_TIMEOUT_MS = 15000
+#: Monotonic registration stamp shared across listeners in this process so the
+#: router ignores stale hellos while accepting re-registrations on reconnect.
+_HELLO_STAMPS = itertools.count(1)
+
+
+def _unavailable_all(world_size: int, reason: str) -> list[dict]:
+    return [triggers.unavailable_report(rank, reason) for rank in range(world_size)]
 
 
 class MemoryReportGatherer:
     """Coordinator-side ZMQ ROUTER that gathers on-demand reports from VisualGen workers.
 
     Each worker rank connects a DEALER socket using the shared HMAC key and
-    registers with its rank on arming. On :meth:`gather`, the coordinator fans
-    out one sequenced request to every connected rank and collects replies up
-    to ``timeout``, returning one JSON-compatible dict per rank in rank order.
+    registers with its rank on every connection handshake. On :meth:`gather`,
+    the coordinator fans out one sequenced request to every connected rank and
+    collects replies up to ``timeout``, returning one JSON-compatible dict per
+    rank in rank order.
+
+    Args:
+        bind_addr: ZeroMQ bind address for the ROUTER socket (for example
+            ``"tcp://0.0.0.0:*"``).
+        hmac_key: 32-byte shared HMAC secret authenticating worker messages.
+        world_size: Total number of worker ranks (``0..world_size - 1``).
     """
 
     SHUTTING_DOWN = _SHUTTING_DOWN
@@ -76,15 +100,11 @@ class MemoryReportGatherer:
             name="visualgen-memory-report-router",
             use_hmac_encryption=True,
         )
-        # Bound queued incoming/outgoing control messages per peer (override
-        # ZeroMqQueue's unlimited default) so a burst cannot grow coordinator
-        # host memory without bound.
         if self._queue.socket is not None:
-            self._queue.socket.set_hwm(max(64, 4 * max(1, world_size)))
-        # ``ZeroMqQueue`` binds immediately on ``__init__``; ``bind_endpoint``
-        # records the OS-assigned port when ``bind_addr`` uses ``:*``.
-        self.bind_endpoint: str = self._queue.address_endpoint
-        self.port: int = int(self.bind_endpoint.rsplit(":", 1)[1])
+            self._queue.socket.set_hwm(_PEER_HWM)
+        # ``ZeroMqQueue`` binds immediately on ``__init__`` and records the
+        # OS-assigned port when ``bind_addr`` uses ``:*``.
+        self.port: int = int(self._queue.address_endpoint.rsplit(":", 1)[1])
         # Allow callers from any thread to invoke gather()/close() under
         # ``self._lock`` without tripping ZeroMqQueue's single-thread guard.
         self._queue._zmq_debug_enabled = False
@@ -94,30 +114,55 @@ class MemoryReportGatherer:
         self._stop_reason = _SHUTTING_DOWN
         self._sequence = itertools.count(1)
         self._peers: dict[int, bytes] = {}
+        self._peer_stamps: dict[int, int] = {}
 
     @staticmethod
     def validate_timeout(timeout: float) -> float:
-        """Validate gather timeout and return it as a finite non-negative float."""
+        """Validate gather timeout and return it as a finite float within ``MAX_SECONDS``."""
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout)
             or timeout < 0
+            or timeout > settings.MAX_SECONDS
         ):
-            raise ValueError(f"timeout must be a non-negative finite number, got {timeout!r}")
+            raise ValueError(
+                f"timeout must be a finite number between 0 and {settings.MAX_SECONDS:g}, "
+                f"got {timeout!r}"
+            )
         return float(timeout)
 
-    def _is_valid_rank(self, rank: Any) -> bool:
+    def _is_valid_rank(self, rank: object) -> bool:
         return isinstance(rank, int) and not isinstance(rank, bool) and 0 <= rank < self._world_size
 
-    def _drain_registrations(self, deadline: float) -> None:
+    def _register_hello(self, msg: tuple[Any, ...], identity: bytes | None) -> int | None:
+        """Record a worker hello if its stamp is newer than the last seen one.
+
+        Returns the registered rank if ``self._peers[rank]`` was updated, else ``None``.
+        """
+        if identity is None or msg[0] != "hello" or len(msg) not in (2, 3):
+            return None
+        rank = msg[1]
+        if not self._is_valid_rank(rank):
+            return None
+        stamp = msg[2] if len(msg) == 3 else 0
+        if not isinstance(stamp, int) or isinstance(stamp, bool):
+            return None
+        prev_stamp = self._peer_stamps.get(rank)
+        if prev_stamp is not None and stamp <= prev_stamp:
+            return None
+        self._peer_stamps[rank] = stamp
+        self._peers[rank] = identity
+        return rank
+
+    def _drain_registrations(self, deadline: float | None = None) -> None:
         """Consume pending worker hello messages up to ``deadline`` or stop."""
         if self._queue is None:
             return
         self._queue.setup_lazily()
         max_drain = max(16, 4 * max(1, self._world_size))
         for _ in range(max_drain):
-            if self._stop.is_set() or time.monotonic() >= deadline:
+            if self._stop.is_set() or (deadline is not None and time.monotonic() >= deadline):
                 break
             if self._queue.socket is None or not self._queue.socket.poll(timeout=0):
                 break
@@ -126,10 +171,8 @@ class MemoryReportGatherer:
             except Exception as exc:
                 logger.warning(f"memory monitor: VisualGen report router recv failed ({exc})")
                 break
-            if isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "hello":
-                rank = msg[1]
-                if self._is_valid_rank(rank) and identity is not None:
-                    self._peers[rank] = identity
+            if isinstance(msg, tuple) and msg:
+                self._register_hello(msg, identity)
 
     def gather(self, timeout: float = _DEFAULT_TIMEOUT_S) -> list[dict]:
         """Request an on-demand memory report from every worker rank.
@@ -141,15 +184,12 @@ class MemoryReportGatherer:
         timeout = self.validate_timeout(timeout)
         deadline = time.monotonic() + timeout
         if not self._lock.acquire(timeout=timeout):
-            reason = self._stop_reason if self._stop.is_set() else f"no report within {timeout:g} s"
-            return [triggers.unavailable_report(rank, reason) for rank in range(self._world_size)]
+            reason = self._stop_reason if self._stop.is_set() else _BUSY_REASON
+            return _unavailable_all(self._world_size, reason)
         try:
             if self._stop.is_set() or self._queue is None:
-                return [
-                    triggers.unavailable_report(rank, self._stop_reason)
-                    for rank in range(self._world_size)
-                ]
-            self._drain_registrations(deadline)
+                return _unavailable_all(self._world_size, self._stop_reason)
+            self._drain_registrations(None if timeout == 0 else deadline)
             sequence = next(self._sequence)
             replies: dict[int, dict] = {}
             pending: set[int] = set()
@@ -184,35 +224,34 @@ class MemoryReportGatherer:
                 if not isinstance(msg, tuple) or len(msg) < 2:
                     continue
                 kind = msg[0]
-                if kind == "hello" and len(msg) == 2:
-                    rank = msg[1]
-                    if self._is_valid_rank(rank) and identity is not None:
-                        prev_identity = self._peers.get(rank)
-                        self._peers[rank] = identity
-                        if rank in pending and (rank not in requested or identity != prev_identity):
-                            try:
-                                self._queue.put(("report", sequence), routing_id=identity)
-                                requested.add(rank)
-                            except Exception as exc:
-                                replies[rank] = triggers.unavailable_report(
-                                    rank, f"could not request report ({type(exc).__name__}: {exc})"
-                                )
-                                pending.discard(rank)
+                if kind == "hello":
+                    prev_identity = self._peers.get(msg[1]) if self._is_valid_rank(msg[1]) else None
+                    rank = self._register_hello(msg, identity)
+                    if (
+                        rank is not None
+                        and rank in pending
+                        and (rank not in requested or identity != prev_identity)
+                    ):
+                        try:
+                            self._queue.put(("report", sequence), routing_id=identity)
+                            requested.add(rank)
+                        except Exception as exc:
+                            replies[rank] = triggers.unavailable_report(
+                                rank, f"could not request report ({type(exc).__name__}: {exc})"
+                            )
+                            pending.discard(rank)
                 elif kind == "reply" and len(msg) == 4:
                     _, reply_seq, rank, report = msg
                     if (
                         reply_seq != sequence
                         or not self._is_valid_rank(rank)
                         or rank not in pending
-                        or identity != self._peers.get(rank)
                     ):
                         continue
                     replies[rank] = (
                         report
                         if isinstance(report, dict)
-                        else triggers.unavailable_report(
-                            rank, "the report could not be built; see this rank's log"
-                        )
+                        else triggers.unavailable_report(rank, _BUILD_FAILED_REASON)
                     )
                     pending.discard(rank)
 
@@ -238,12 +277,13 @@ class MemoryReportGatherer:
         with self._lock:
             report_queue, self._queue = self._queue, None
             self._peers.clear()
+            self._peer_stamps.clear()
             if report_queue is not None:
                 try:
                     if report_queue.socket is not None:
                         report_queue.socket.setsockopt(zmq.LINGER, 0)
                     report_queue.close()
-                except Exception as exc:
+                except zmq.ZMQError as exc:
                     logger.debug(f"memory monitor: closing VisualGen report router failed ({exc})")
 
 
@@ -325,9 +365,7 @@ class WorkerMemoryMonitor:
             device_index=self._device_id,
             save=False,
         )
-        return report or triggers.unavailable_report(
-            self._rank, "the report could not be built; see this rank's log"
-        )
+        return report or triggers.unavailable_report(self._rank, _BUILD_FAILED_REASON)
 
     def _start_report_listener(self) -> None:
         if (
@@ -371,6 +409,7 @@ class WorkerMemoryMonitor:
             except RuntimeError as exc:
                 logger.debug(f"memory monitor: rank {self._rank} could not set device ({exc})")
         report_queue: ZeroMqQueue | None = None
+        monitor_sock: zmq.Socket | None = None
         try:
             report_queue = ZeroMqQueue(
                 (self._report_addr, self._report_hmac_key),
@@ -379,26 +418,51 @@ class WorkerMemoryMonitor:
                 name=f"visualgen-memory-report-rank{self._rank}",
                 use_hmac_encryption=True,
             )
-            report_queue.put(("hello", self._rank))
+            sock = report_queue.socket
+            assert sock is not None
+            # Configure ZMTP heartbeats and monitor handshake events BEFORE
+            # setup_lazily() connects, so options apply and every initial or
+            # post-reset connection triggers a fresh stamped hello.
+            sock.setsockopt(zmq.HEARTBEAT_IVL, _HEARTBEAT_IVL_MS)
+            sock.setsockopt(zmq.HEARTBEAT_TIMEOUT, _HEARTBEAT_TIMEOUT_MS)
+            monitor_sock = sock.get_monitor_socket(zmq.EVENT_HANDSHAKE_SUCCEEDED)
+            report_queue.setup_lazily()
+            poller = zmq.Poller()
+            poller.register(sock, zmq.POLLIN)
+            poller.register(monitor_sock, zmq.POLLIN)
+            poll_ms = max(1, int(_POLL_S * 1000))
             while not self._report_stop.is_set():
                 try:
-                    msg = report_queue.get(timeout=_POLL_S)
+                    events = dict(poller.poll(poll_ms))
+                    if monitor_sock in events:
+                        while monitor_sock.poll(timeout=0):
+                            evt = recv_monitor_message(monitor_sock)
+                            if evt.get("event") == zmq.EVENT_HANDSHAKE_SUCCEEDED:
+                                report_queue.put(("hello", self._rank, next(_HELLO_STAMPS)))
+                    if sock in events:
+                        msg = report_queue.get(timeout=0.0)
+                        if isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "report":
+                            sequence = msg[1]
+                            try:
+                                report = self.build_on_demand_report()
+                            except Exception as exc:
+                                logger.warning(
+                                    f"memory monitor: VisualGen rank {self._rank} report failed "
+                                    f"({type(exc).__name__}: {exc})"
+                                )
+                                report = triggers.unavailable_report(
+                                    self._rank, _BUILD_FAILED_REASON
+                                )
+                            report_queue.put(("reply", sequence, self._rank, report))
                 except queue.Empty:
                     continue
-                if isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "report":
-                    sequence = msg[1]
-                    try:
-                        report = self.build_on_demand_report()
-                    except Exception as exc:
+                except Exception as exc:  # A diagnostic listener must survive transient errors.
+                    if not self._report_stop.is_set():
                         logger.warning(
-                            f"memory monitor: VisualGen rank {self._rank} report failed "
+                            f"memory monitor: VisualGen rank {self._rank} report listener error "
                             f"({type(exc).__name__}: {exc})"
                         )
-                        report = triggers.unavailable_report(
-                            self._rank,
-                            "the report could not be built; see this rank's log",
-                        )
-                    report_queue.put(("reply", sequence, self._rank, report))
+                        self._report_stop.wait(_POLL_S)
         except Exception as exc:  # A diagnostic listener must never kill the worker.
             if not self._report_stop.is_set():
                 logger.warning(
@@ -406,13 +470,30 @@ class WorkerMemoryMonitor:
                     f"({type(exc).__name__}: {exc})"
                 )
         finally:
+            if report_queue is not None and report_queue.socket is not None:
+                try:
+                    report_queue.socket.disable_monitor()
+                except zmq.ZMQError as exc:
+                    logger.debug(
+                        f"memory monitor: rank {self._rank} disable_monitor failed ({exc})"
+                    )
+            if monitor_sock is not None:
+                try:
+                    monitor_sock.setsockopt(zmq.LINGER, 0)
+                    monitor_sock.close()
+                except zmq.ZMQError as exc:
+                    logger.debug(
+                        f"memory monitor: rank {self._rank} closing monitor socket failed ({exc})"
+                    )
             if report_queue is not None:
                 try:
                     if report_queue.socket is not None:
                         report_queue.socket.setsockopt(zmq.LINGER, 0)
                     report_queue.close()
-                except Exception:
-                    pass
+                except zmq.ZMQError as exc:
+                    logger.debug(
+                        f"memory monitor: rank {self._rank} closing report queue failed ({exc})"
+                    )
 
     def arm(self) -> None:
         """Arm out-of-memory reporting and on-demand report serving for the loaded worker."""
@@ -435,7 +516,11 @@ class WorkerMemoryMonitor:
         triggers.notify_error(error=exc, owner=self._token)
 
     def release(self) -> None:
-        """Unregister the worker; later calls do nothing."""
+        """Stop the on-demand report listener and unregister the worker.
+
+        Safe to call more than once; if an earlier listener join timed out while
+        a report was still running, a later call retries joining it.
+        """
         self._stop_report_listener()
         token, self._token = self._token, None
         if token is not None:

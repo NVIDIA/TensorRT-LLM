@@ -848,6 +848,11 @@ def run_diffusion_worker(
 
     ``use_client_store``: Connect to a coordinator-owned TCPStore at
     ``master_addr:master_port`` that stays alive until this worker exits.
+
+    ``report_addr`` / ``report_hmac_key``: Coordinator ZMQ ROUTER endpoint and
+    32-byte HMAC key for on-demand GPU memory reports. Rank 0 receives them from
+    ``DiffusionRemoteClient`` and broadcasts them to non-zero ranks when
+    ``world_size > 1``.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the

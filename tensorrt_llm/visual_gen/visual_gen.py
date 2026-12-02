@@ -483,8 +483,8 @@ class VisualGen:
         JSON-compatible dictionary per worker rank, rank 0 first, splitting
         each worker's GPU memory by purpose (weights, runtime buffers, CUDA
         graphs, communication buffers, library overhead). In the monitor's full
-        mode (``TLLM_MEM_MONITOR=1``), reports also include the startup step
-        breakdown and compare against the post-warmup baseline.
+        mode (``TLLM_MEM_MONITOR=1``), each record also carries
+        ``baseline_bytes``, the sizes after load and warmup.
 
         Args:
             timeout: Maximum seconds to wait for every worker rank to reply.
