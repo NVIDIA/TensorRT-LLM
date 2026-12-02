@@ -708,8 +708,10 @@ class GenerationExecutor(ABC):
         # While this requires users to protect their entrypoint to
         # `if __name__ == "__main__":`.
         # mpi4py is unavailable on Windows and in builds without multi-device
-        # support, so those spawn the worker with a ProcessPoolExecutorSession.
-        if ENABLE_MULTI_DEVICE and platform.system() != 'Windows':
+        # support, so those spawn the worker with a ProcessPoolExecutorSession,
+        # unless the caller supplied a session of its own.
+        if platform.system() != 'Windows' and (ENABLE_MULTI_DEVICE
+                                               or mpi_session is not None):
             if orchestrator_is_rpc:
                 return GenerationExecutor._create_rpc_executor(
                     worker_kwargs,

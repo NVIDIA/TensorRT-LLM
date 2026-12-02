@@ -82,6 +82,23 @@ def test_multi_device_build_keeps_the_mpi_pool_path(monkeypatch, created):
     assert calls == [("ipc", None, False)]
 
 
+@pytest.mark.parametrize("orchestrator, kind", [(None, "ipc"), ("rpc", "rpc")])
+def test_single_device_build_forwards_a_supplied_session(monkeypatch, created, orchestrator, kind):
+    """A caller's own session is used as is, with the requested orchestrator."""
+    calls, _ = created
+    monkeypatch.setattr(executor_module, "ENABLE_MULTI_DEVICE", False)
+    supplied = object()
+    llm_args = SimpleNamespace(orchestrator_type=orchestrator) if orchestrator else None
+
+    GenerationExecutor.create(
+        model_world_size=1, world_size=1, mpi_session=supplied, llm_args=llm_args
+    )
+
+    [(called, mpi_session, _)] = calls
+    assert called == kind
+    assert mpi_session is supplied
+
+
 def test_process_pool_session_runs_and_shuts_down():
     """The session create() falls back to must be constructible (#20647)."""
     session = ProcessPoolExecutorSession(
