@@ -1083,13 +1083,18 @@ class DecoderRunner(ScheduledModelRunner):
             if self.forward_pass_callable is not None:
                 self.forward_pass_callable()
 
-            # A step with encoder replay rows holds extra rows ahead of some
-            # requests' prompt rows. The plan recorded how many, so it stores
-            # and shortens that step's logits below.
-            has_replay_rows = output_plan is not None and bool(output_plan.replay_rows)
+            # The plan stores and shortens every-token logits itself, below,
+            # when it did not project in the forward (the model returns every
+            # prompt row) or the step holds encoder replay rows, which sit ahead
+            # of some requests' prompt rows.
+            plan_stores_full_rows = (
+                output_plan is not None
+                and not output_plan.handled
+                and (not output_plan.project_in_forward or bool(output_plan.replay_rows))
+            )
             if (
                 gather_context_logits
-                and not has_replay_rows
+                and not plan_stores_full_rows
                 # Earlier pipeline stages hold placeholder logits; the last
                 # stage's context logits reach them as a result diff.
                 and self._mapping.is_last_pp_rank()
@@ -1115,11 +1120,7 @@ class DecoderRunner(ScheduledModelRunner):
                 }
             if isinstance(outputs, dict) and outputs.get(GREEDY_TOKENS_KEY) is not None:
                 outputs = self._logits_for_greedy_tokens(semantic_requests, outputs)
-            if (
-                output_plan is not None
-                and not output_plan.handled
-                and (not output_plan.project_in_forward or output_plan.replay_rows)
-            ):
+            if plan_stores_full_rows:
                 # A custom LM head can return all physical rows. Normalize them
                 # before post-processors, HandleLogits and sampling share the result.
                 logits = outputs.get("logits") if isinstance(outputs, dict) else None
