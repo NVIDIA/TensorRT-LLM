@@ -116,7 +116,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | Unset for aggregated serving, `1` for the qualified disaggregated launch | Setting this to `1` skips the startup profiling pass used to estimate KV capacity. |
+| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | Leave unset for aggregated and disaggregated serving | Setting this to `1` skips the startup profiling pass used to estimate KV capacity. |
 | `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | `<KV_SCALES>` (optional) | Overrides the recipe file for this process. The worker validates the selected table during argument processing and checks that all ranks agree at model load. |
 | `TLLM_LOG_LEVEL` | `info` (optional) | Shows the rank logs used in [Verify the deployment](#verify-the-deployment). |
 
@@ -132,7 +132,7 @@ All three recipes use the same limits:
 | KV-cache sizing limit (`kv_cache_config.max_tokens`) | 4,456,448 | The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool. |
 
 - `kv_cache_config.max_tokens` caps the shared cache across requests. Setting it leaves the
-  startup profiling pass enabled unless the skip flag is set. The published disaggregated and GSM8K qualification runs used
+  startup profiling pass enabled unless the skip flag is set. To reproduce the original GSM8K qualification, use
   `TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`.
 - `max_seq_len` bounds the prompt plus all generated tokens, including reasoning tokens. A
   configured capacity is not a claim of evaluated accuracy at that length.
@@ -140,7 +140,9 @@ All three recipes use the same limits:
 - In two aggregated launches on the same four GB300s, the server reached readiness in
   178 s with profiling enabled and 166 s with profiling skipped. Both launches allocated
   the same three pools on each rank, totaling 23,420,387,328 bytes per rank at 32 tokens
-  per block. Each pool serves a different set of layers and has its own capacity.
+  per block. Disaggregated TP4 context and TP4 generation workers allocated the same pools
+  with profiling enabled or skipped and completed the same routed chat in both runs.
+  With profiling enabled, the pass took 8.43 s on context and 8.22 s on generation.
 
   | Attention pool | Layers | Blocks per rank | Token positions |
   |---|---:|---:|---:|
@@ -353,7 +355,6 @@ On the context node, use the prepared context config:
 
 ```bash
 export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
-export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config private/beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml \
@@ -367,7 +368,6 @@ On the generation node, with the disaggregated generation recipe:
 
 ```bash
 export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
-export TRTLLM_SKIP_KV_CACHE_ESTIMATION=1
 
 trtllm-serve <TARGET_CHECKPOINT> \
   --config private/beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml \
