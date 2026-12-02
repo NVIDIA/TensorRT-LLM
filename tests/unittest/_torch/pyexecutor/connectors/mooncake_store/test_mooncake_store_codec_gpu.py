@@ -58,6 +58,11 @@ needs_nvfp4 = pytest.mark.skipif(
     reason="NVFP4 cold-page kernels need an SM100-family GPU",
 )
 
+#: Every cold-page format, each where its kernels run. TurboQuant's are Triton kernels.
+QUANTS = [pytest.param("nvfp4", marks=needs_nvfp4), "turboquant"]
+#: Least cosine similarity a decoded random page keeps: NVFP4, and TurboQuant at its default 3 bits.
+MIN_COSINE = {"nvfp4": 0.98, "turboquant": 0.97}
+
 TOKENS_PER_BLOCK = 32
 NUM_LAYERS = 3
 
@@ -177,8 +182,8 @@ def model_engine():
 
 
 @contextlib.contextmanager
-def make_cache(dtype: DataType, *, compression=True, windows=None):
-    """A V2 cache as the connector runs it: GPU tier only, with or without NVFP4.
+def make_cache(dtype: DataType, *, compression=True, windows=None, quant="nvfp4"):
+    """A V2 cache as the connector runs it: GPU tier only, with or without cold-page `quant`.
 
     `windows` gives layers sliding windows, which puts them in layer groups of
     their own.
@@ -193,7 +198,7 @@ def make_cache(dtype: DataType, *, compression=True, windows=None):
     provider = None
     if compression:
         provider = create_kv_cache_compression_manager(
-            ColdPageQuantizationCompressionConfig(),
+            ColdPageQuantizationCompressionConfig(quant=quant),
             model_engine=model_engine(),
             kv_cache_config=kv_cache_config,
         )
@@ -294,15 +299,15 @@ def make_worker(store, layout):
         worker.shutdown()
 
 
-@needs_nvfp4
+@pytest.mark.parametrize("quant", QUANTS)
 @pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP8], ids=["bf16", "fp8"])
-def test_pages_through_the_pool_match_the_caches_own_codec(memory_store, dtype):
+def test_pages_through_the_pool_match_the_caches_own_codec(memory_store, dtype, quant):
     # Hot pages that are not their arena slots, so a slot and a page mixed up shows.
     sources, targets, references = [3, 1, 2], [5, 6, 7], [9, 10, 11]
     hashes = [bytes([index]) * 16 for index in range(len(sources))]
-    with make_cache(dtype) as manager:
+    with make_cache(dtype, quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
-        assert layout.page_codec is not None, "NVFP4 gives the cache a cold-page codec"
+        assert layout.page_codec is not None, f"{quant} gives the cache a cold-page codec"
         fill_pages(layout, sources, dtype)
         reference_round_trip(manager, layout, sources, references)
 
@@ -351,11 +356,11 @@ def test_pages_through_the_pool_match_the_caches_own_codec(memory_store, dtype):
         }
 
 
-@needs_nvfp4
-def test_decoded_pages_stay_close_to_the_originals():
-    """NVFP4 is lossy; this bounds the loss so a mangled layout cannot pass."""
+@pytest.mark.parametrize("quant", QUANTS)
+def test_decoded_pages_stay_close_to_the_originals(quant):
+    """The formats are lossy; this bounds the loss so a mangled layout cannot pass."""
     sources, targets = [0, 1], [4, 5]
-    with make_cache(DataType.BF16) as manager:
+    with make_cache(DataType.BF16, quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
         fill_pages(layout, sources, DataType.BF16, seed=7)
         codec_round_trip(layout, sources, targets)
@@ -364,11 +369,11 @@ def test_decoded_pages_stay_close_to_the_originals():
                 original = page_bytes(layout, group, source).view(torch.bfloat16).float()
                 decoded = page_bytes(layout, group, target).view(torch.bfloat16).float()
                 cosine = torch.nn.functional.cosine_similarity(original, decoded, dim=0)
-                assert cosine > 0.98, f"cosine {cosine.item():.4f}"
+                assert cosine > MIN_COSINE[quant], f"cosine {cosine.item():.4f}"
 
 
-@needs_nvfp4
-def test_every_layer_group_of_a_windowed_cache_round_trips():
+@pytest.mark.parametrize("quant", QUANTS)
+def test_every_layer_group_of_a_windowed_cache_round_trips(quant):
     """The page codec covers each layer group a cache has, at its own encoded size.
 
     `mooncake-store` refuses sliding windows, but the codec handle is the
@@ -376,7 +381,7 @@ def test_every_layer_group_of_a_windowed_cache_round_trips():
     through it directly.
     """
     sources, targets = [0, 1], [4, 5]
-    with make_cache(DataType.BF16, windows=[64, 1024]) as manager:
+    with make_cache(DataType.BF16, windows=[64, 1024], quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
         assert len(layout.groups) > 1, "sliding windows give the cache several layer groups"
         assert layout.page_codec.layer_group_ids == tuple(
@@ -390,14 +395,14 @@ def test_every_layer_group_of_a_windowed_cache_round_trips():
                 original = page_bytes(layout, group, source).view(torch.bfloat16).float()
                 decoded = page_bytes(layout, group, target).view(torch.bfloat16).float()
                 cosine = torch.nn.functional.cosine_similarity(original, decoded, dim=0)
-                assert cosine > 0.98, (
+                assert cosine > MIN_COSINE[quant], (
                     f"layer group {group.layer_group_id}: cosine {cosine.item():.4f}"
                 )
 
 
-@needs_nvfp4
-def test_the_codec_identity_reaches_the_keys(memory_store):
-    with make_cache(DataType.BF16) as manager:
+@pytest.mark.parametrize("quant", QUANTS)
+def test_the_codec_identity_reaches_the_keys(memory_store, quant):
+    with make_cache(DataType.BF16, quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
         identity = manager.cold_page_codec_identity
         assert identity.startswith("quantization_for_cold_page-")
@@ -406,8 +411,8 @@ def test_the_codec_identity_reaches_the_keys(memory_store):
         assert f"/e{identity}.BF16.r{layout.groups[0].bytes_per_page}/" in key
 
 
-@needs_nvfp4
-def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store):
+@pytest.mark.parametrize("quant", QUANTS)
+def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store, quant):
     """Decodes run on the worker's load stream; the pass reading the pages waits for them there.
 
     The load stream is held back past the point where the host returns, so a
@@ -416,7 +421,7 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store):
     """
     sources, targets, references = [3, 1], [5, 6], [9, 10]
     hashes = [bytes([index + 40]) * 16 for index in range(len(sources))]
-    with make_cache(DataType.BF16) as manager:
+    with make_cache(DataType.BF16, quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
         fill_pages(layout, sources, DataType.BF16, seed=5)
         reference_round_trip(manager, layout, sources, references)
@@ -480,8 +485,10 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store):
                 ), "the forward stream read a page before its decode finished"
 
 
-@needs_nvfp4
-def test_one_page_batches_alternate_the_arena_halves_in_both_directions(memory_store, monkeypatch):
+@pytest.mark.parametrize("quant", QUANTS)
+def test_one_page_batches_alternate_the_arena_halves_in_both_directions(
+    memory_store, monkeypatch, quant
+):
     """Every page is its own batch, so the arena halves take turns on save and on load.
 
     Each encode and decode is held back on its stream. A put that read a half
@@ -512,7 +519,7 @@ def test_one_page_batches_alternate_the_arena_halves_in_both_directions(memory_s
 
     sources, targets, references = [3, 1, 2, 7], [20, 21, 22, 23], [40, 41, 42, 43]
     hashes = [bytes([index + 80]) * 16 for index in range(len(sources))]
-    with make_cache(DataType.BF16) as manager:
+    with make_cache(DataType.BF16, quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
         fill_pages(layout, sources, DataType.BF16, seed=13)
         reference_round_trip(manager, layout, sources, references)

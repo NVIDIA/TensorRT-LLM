@@ -191,12 +191,9 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         """
         settings = super().cold_page_codec_settings()
         settings.pop("scale_checkpoint_path", None)
-        model_type = getattr(self.pretrained_config, "model_type", None)
-        if model_type != "deepseek_v4":
+        if settings["model_type"] != "deepseek_v4":
             settings.pop("nvfp4_residual_dim", None)
         settings.update(
-            skip_rope_quantization=self._skip_rope_quantization,
-            model_type=model_type,
             kv_scales=[
                 [layer_id, role, list(pair)]
                 for layer_id, layer_scales in sorted(self._model_scales.items())

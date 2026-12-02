@@ -387,22 +387,26 @@ def test_mooncake_e2e_cross_engine_prefix_reuse_through_the_page_codec(
     )
 
 
-@skip_no_nvfp4_cold_pages
+@pytest.mark.parametrize(
+    "quant", [pytest.param("nvfp4", marks=skip_no_nvfp4_cold_pages), "turboquant"]
+)
 @pytest.mark.threadleak(enabled=False)
-def test_mooncake_e2e_cross_engine_prefix_reuse_with_nvfp4_cold_pages(
-    single_process_worker, mooncake_pool, matched_token_counts, codec_calls
+def test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages(
+    single_process_worker, mooncake_pool, matched_token_counts, codec_calls, quant
 ):
-    """With NVFP4 cold-page compression, the pool holds NVFP4 pages and they replay.
+    """With cold-page compression, the pool holds the encoded pages and they replay.
 
     The first engine must encode what it publishes and the second must decode
-    what it reads, or compression never reached the pool. NVFP4 is lossy, so a
-    replay is not held to the uncompressed run's tokens; the lossless test
-    above covers the connector's correctness. Two engines replaying the same
-    stored pages must agree with each other, since they decode the same bytes.
+    what it reads, or compression never reached the pool. Both formats are
+    lossy, so a replay is not held to the uncompressed run's tokens; the
+    lossless test above covers the connector's correctness. Two engines
+    replaying the same stored pages must agree with each other, since they
+    decode the same bytes.
     """
     sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
     kwargs = llm_kwargs(
-        mooncake_pool, kv_cache_compression_config=ColdPageQuantizationCompressionConfig()
+        mooncake_pool,
+        kv_cache_compression_config=ColdPageQuantizationCompressionConfig(quant=quant),
     )
 
     cold = LLM(**kwargs)
@@ -432,7 +436,7 @@ def test_mooncake_e2e_cross_engine_prefix_reuse_with_nvfp4_cold_pages(
         )
 
     assert replays[0] == replays[1], (
-        "Two engines decoding the same stored NVFP4 pages generated different tokens: "
+        f"Two engines decoding the same stored {quant} pages generated different tokens: "
         f"{replays[0]} against {replays[1]}."
     )
 

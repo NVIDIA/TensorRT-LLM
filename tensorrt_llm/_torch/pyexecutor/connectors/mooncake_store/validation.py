@@ -74,24 +74,6 @@ def validate_llm_args(llm_args: TorchLlmArgs) -> None:
             "index-V. This is the same restriction disaggregated serving applies."
         )
 
-    # Without a Host or Disk tier the pool is the cache's cold tier, so it stores pages in the
-    # cache's cold-page encoding, which only NVFP4 names for a store outside the cache.
-    compression = getattr(llm_args, "kv_cache_compression_config", None)
-    kv_cache_config = llm_args.kv_cache_config
-    has_cold_tier = any(
-        (getattr(kv_cache_config, budget, None) or 0) > 0
-        for budget in ("host_cache_size", "disk_cache_size")
-    )
-    if getattr(compression, "quant", None) == "turboquant" and not has_cold_tier:
-        raise NotImplementedError(
-            "The mooncake-store connector cannot store TurboQuant cold pages yet: "
-            "without a Host or Disk tier its pool holds the cache's cold pages, and "
-            "only NVFP4 cold-page quantization can encode pages for it. Use "
-            "quant='nvfp4', or give the KV cache a Host or Disk tier "
-            "(host_cache_size or disk_cache_size), which then runs TurboQuant while "
-            "the pool stores pages unencoded."
-        )
-
 
 def _available_host_memory() -> Optional[int]:
     """Host memory the kernel says is available, or `None` if unknowable.
