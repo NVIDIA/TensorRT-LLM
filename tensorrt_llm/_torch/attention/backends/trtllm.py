@@ -1968,11 +1968,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         outputs untouched when any precondition fails so the PyTorch path runs.
         """
         num_seqs = self.num_seqs
-        if (self.kv_cache_manager is None or not self.kv_cache_params.use_cache
-                or self.enable_flash_mla or self.enable_helix
+        kv_cache_params = self.kv_cache_params
+        seq_lens_kv = self.seq_lens_kv
+        if (self.kv_cache_manager is None or kv_cache_params is None
+                or not kv_cache_params.use_cache or self.enable_flash_mla
+                or self.enable_helix
                 or getattr(self, "fp4_mla_state", None) is not None
-                or num_seqs == 0 or self.seq_lens_kv.device.type != "cpu"
-                or self.seq_lens_kv.dtype != torch.int32
+                or num_seqs == 0 or seq_lens_kv is None
+                or seq_lens_kv.device.type != "cpu"
+                or seq_lens_kv.dtype != torch.int32
                 or self.prompt_lens_cpu.device.type != "cpu"
                 or self.kv_lens.device.type != "cpu"
                 or self.host_total_kv_lens.device.type != "cpu"
@@ -1980,7 +1984,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 or not host_prep.available()):
             return None
         prompt_lens = self.prompt_lens
-        cached = self.kv_cache_params.num_cached_tokens_per_seq
+        cached = kv_cache_params.num_cached_tokens_per_seq
         if isinstance(prompt_lens, torch.Tensor):
             if (prompt_lens.device.type != "cpu" or prompt_lens.ndim != 1
                     or prompt_lens.dtype not in (torch.int32, torch.int64)):
@@ -1999,9 +2003,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         max_kv_len = host_prep.host_lengths(
             prompt_lens,
             cached,
-            self.seq_lens_kv.numpy(),
+            seq_lens_kv.numpy(),
             self.num_contexts,
-            self.kv_cache_params.num_extra_kv_tokens,
+            kv_cache_params.num_extra_kv_tokens,
             self.prompt_lens_cpu.numpy(),
             kv,
             self.kv_lens.numpy(),

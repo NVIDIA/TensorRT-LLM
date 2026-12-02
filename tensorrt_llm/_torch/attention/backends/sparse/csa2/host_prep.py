@@ -406,7 +406,7 @@ def pack_page_table_writes(
             mirror, tables, tasks, uploads, data, bad, out=lambda count: packed[:count]
         )
     if not ok:
-        raise RuntimeError("Native CSA2 launch packing rejected its inputs")
+        return kernel.pack_page_table_writes(mirror, tables, tasks, uploads, data, bad, out=out)
     grid = (max(task_count, upload_count), lane_count + (mirror.shape[0] if upload_count else 0))
     return packed, grid
 

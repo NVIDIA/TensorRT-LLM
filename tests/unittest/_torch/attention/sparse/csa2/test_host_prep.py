@@ -295,14 +295,17 @@ def test_row_changes_tasks_parity_and_boundaries() -> None:
         host_prep.row_changes_tasks(owner, "k", records, 0, empty, empty, empty, empty, empty)
         is None
     )
-    # Value overflowing int32 must decline.
-    big_live = np.array([4, 1 << 40, 3], dtype=np.int64)
+    # Late int32 overflow on row 2 (after valid change on row 1) must leave buffer untouched.
+    task_buf = host_prep.scratch(owner).task_buffer("k", records.live.size)
+    task_buf.fill(777)
+    big_live = np.array([4, 9, 1 << 40], dtype=np.int64)
     assert (
         host_prep.row_changes_tasks(
             owner, "k", records, 3, epochs, versions, big_live, mirror_rows, upload_rows
         )
         is None
     )
+    assert np.all(task_buf == 777)
 
 
 def test_pack_launch_parity_and_bounds() -> None:
@@ -415,11 +418,17 @@ def test_pack_launch_parity_and_bounds() -> None:
     )
     assert np.all(sentinel == 777)
 
-    # Exercise host_prep.pack_page_table_writes wrapper end-to-end.
+    # Exercise host_prep.pack_page_table_writes wrapper end-to-end (header, payload, and 0 fallback).
+    fallback_calls: list[object] = []
+
+    def _fallback_pack(*args, out=None):
+        fallback_calls.append(out)
+        return np.array([99], dtype=np.int32), (1, 1)
+
     stub_kernel = SimpleNamespace(
         FUSED_HEADER_WORDS=16,
         _fused_lanes=lambda _tables: (order, lanes),
-        pack_page_table_writes=lambda *a, **kw: ("fallback",),
+        pack_page_table_writes=_fallback_pack,
     )
     stub_mirror = SimpleNamespace(
         shape=(2, 4),
@@ -432,7 +441,39 @@ def test_pack_launch_parity_and_bounds() -> None:
     assert wrapped is not None
     packed_buf, grid = wrapped
     assert grid == (1, lanes.shape[0] + stub_mirror.shape[0])
+    expected_header = np.array(
+        (
+            0x1000,
+            8,
+            2,
+            tasks.shape[0],
+            tables.shape[0],
+            uploads.shape[0],
+            tasks_at * 4,
+            tables_at * 4,
+            uploads_at * 4,
+            data_at * 4,
+            BAD_PAGE,
+            stub_mirror.shape[0],
+            lanes_at * 4,
+            lanes.shape[0],
+            0,
+            0,
+        ),
+        dtype=np.int64,
+    )
+    assert np.array_equal(packed_buf[:tables_at].view(np.int64), expected_header)
     assert np.array_equal(packed_buf[tables_at:], expected[tables_at:])
+
+    # When out returns a short buffer, native pack_launch returns 0 and wrapper delegates with out.
+    def _short_out(_words: int) -> np.ndarray:
+        return np.empty(1, dtype=np.int32)
+
+    fb = host_prep.pack_page_table_writes(
+        stub_kernel, stub_mirror, tables, tasks, uploads, data, BAD_PAGE, out=_short_out
+    )
+    assert fb is not None and np.array_equal(fb[0], np.array([99], dtype=np.int32))
+    assert fallback_calls == [_short_out]
 
 
 def test_host_lengths_parity_and_boundaries() -> None:
@@ -488,6 +529,33 @@ def test_host_lengths_parity_and_boundaries() -> None:
     )
     assert max_rev == int(host_kv_ref.max())
     assert np.array_equal(out_prompt[:n], np.asarray(prompt_lens[::-1], dtype=np.int32))
+
+    # Reentrant __index__ mutating the source list must stay memory-safe via immutable snapshot.
+    mutating_prompt: list[object] = []
+
+    class _ClearOnIndex:
+        def __init__(self, value: int) -> None:
+            self._value = value
+
+        def __index__(self) -> int:
+            mutating_prompt.clear()
+            return self._value
+
+    mutating_prompt.extend([128, _ClearOnIndex(512), 1, 1, 1])
+    max_mut = host_prep.host_lengths(
+        mutating_prompt,
+        cached,
+        seq_kv,
+        num_contexts,
+        extra,
+        out_prompt,
+        out_kv,
+        out_host_kv,
+        out_totals,
+        out_types,
+    )
+    assert max_mut == int(host_kv_ref.max())
+    assert np.array_equal(out_prompt[:n], np.asarray(prompt_lens, dtype=np.int32))
 
     # Reject empty batch, bytes input, and int32 total overflow atomically (outputs untouched).
     guard = np.full(n, -5, dtype=np.int32)
@@ -698,41 +766,104 @@ def test_intervals_mapped_parity_and_boundaries() -> None:
     )
 
 
-def test_trtllm_metadata_native_host_lengths_wiring() -> None:
+def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
     _require_native()
-    n = 4
-    meta = object.__new__(TrtllmAttentionMetadata)
-    meta.kv_cache_manager = SimpleNamespace(max_seq_len=8192)
-    meta.kv_cache_params = KVCacheParams(
-        use_cache=True, num_cached_tokens_per_seq=[64, 0, 512, 1024], num_extra_kv_tokens=2
-    )
-    meta.enable_flash_mla = False
-    meta.enable_helix = False
-    meta.fp4_mla_state = None
-    meta._num_contexts = 2
-    meta._num_generations = 2
-    meta._seq_lens = torch.tensor([64, 256, 5, 5], dtype=torch.int32)
-    meta._seq_lens_kv = None
-    meta.prompt_lens = [128, 256, 1, 1]
-    meta.prompt_lens_cpu = torch.empty(n + 2, dtype=torch.int32)
-    meta.kv_lens = torch.empty(n + 2, dtype=torch.int32)
-    meta.host_total_kv_lens = torch.empty(2, dtype=torch.int32)
-    meta.host_request_types = torch.empty(n + 2, dtype=torch.int32)
+    n = 3
 
-    result = meta._try_native_host_lengths()
-    assert result is not None
-    max_kv_len, kv_lens = result
-    expected_kv = torch.tensor([128, 256, 517, 1029], dtype=torch.int32)
-    assert max_kv_len == 1031
-    assert torch.equal(kv_lens, expected_kv)
-    assert torch.equal(meta.prompt_lens_cpu[:n], torch.tensor([128, 256, 1, 1], dtype=torch.int32))
-    assert torch.equal(meta.kv_lens[:n], expected_kv + 2)
-    assert meta.host_total_kv_lens.tolist() == [384, 1546]
-    assert meta.host_request_types[:n].tolist() == [0, 0, 1, 1]
+    def _run_prepare(disable_native: bool) -> SimpleNamespace:
+        uploads: dict[str, torch.Tensor] = {}
+        recorded_max_blocks: list[int | None] = []
 
-    # When helix or flash_mla is enabled, native fast path must decline cleanly.
-    meta.enable_helix = True
-    assert meta._try_native_host_lengths() is None
+        class _Recorder:
+            def upload(self, key: str, value: torch.Tensor, _dest: torch.Tensor) -> None:
+                uploads[key] = value.clone()
+
+        class _StubKvManager:
+            max_seq_len = 8192
+            tokens_per_block = 64
+
+            def copy_batch_block_offsets(
+                self, _offsets, _req_ids, _beam_width, _num_ctx, _num_seqs, max_blocks=None
+            ) -> None:
+                recorded_max_blocks.append(max_blocks)
+
+        meta = object.__new__(TrtllmAttentionMetadata)
+        meta.kv_cache_manager = _StubKvManager()
+        meta.draft_kv_cache_manager = None
+        meta.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[33, 10, 64], num_extra_kv_tokens=0
+        )
+        meta.host_uploader = _Recorder()
+        meta.enable_flash_mla = False
+        meta.enable_helix = False
+        meta.enable_context_mla_with_cached_kv = False
+        meta.fp4_mla_state = None
+        meta.is_spec_decoding_enabled = False
+        meta.runtime_features = None
+        meta.locality_domain_enabled = False
+        meta.is_cuda_graph = False
+        meta.beam_width = 1
+        meta.beam_shared_prefix_enabled = False
+        meta.mamba_metadata = False
+        meta.locality_domain_cute_dsl_mla_split_plans = None
+        meta.mixed_precision_high_block_table = None
+        meta.mixed_precision_low_block_offsets = None
+        meta.draft_mixed_precision_high_block_table = None
+        meta.draft_mixed_precision_low_block_offsets = None
+        meta.draft_kv_cache_block_offsets = None
+        meta.ragged_verify_lens = None
+        meta.request_ids = [10, 11, 12]
+        meta.kv_cache_block_offsets = None
+        meta.helix_context_local_slots = torch.tensor([1], dtype=torch.int32)
+        meta._num_contexts = 1
+        meta._num_generations = 2
+        meta._seq_lens = torch.tensor([32, 1, 1], dtype=torch.int32)
+        meta._seq_lens_kv = None
+        meta.prompt_lens = [32, 10, 64]
+        meta.prompt_lens_cpu = torch.empty(n + 1, dtype=torch.int32)
+        meta.prompt_lens_cuda = torch.empty(n + 1, dtype=torch.int32)
+        meta.kv_lens = torch.empty(n + 1, dtype=torch.int32)
+        meta.kv_lens_cuda = torch.empty(n + 1, dtype=torch.int32)
+        meta.host_total_kv_lens = torch.empty(2, dtype=torch.int32)
+        meta.host_request_types = torch.empty(n + 1, dtype=torch.int32)
+
+        with monkeypatch.context() as mp:
+            if disable_native:
+                mp.setattr(host_prep, "host_lengths", lambda *a, **kw: None)
+            meta.prepare()
+
+        return SimpleNamespace(
+            uploads=uploads,
+            max_blocks=recorded_max_blocks,
+            prompt_lens_cpu=meta.prompt_lens_cpu[:n].clone(),
+            kv_lens=meta.kv_lens[:n].clone(),
+            host_total_kv_lens=meta.host_total_kv_lens.clone(),
+            host_request_types=meta.host_request_types[:n].clone(),
+            kv_lens_runtime=meta.kv_lens_runtime.clone(),
+            prompt_lens_cpu_runtime=meta.prompt_lens_cpu_runtime.clone(),
+            helix_context_local_slots=meta.helix_context_local_slots,
+            meta=meta,
+        )
+
+    native_out = _run_prepare(disable_native=False)
+    fallback_out = _run_prepare(disable_native=True)
+
+    # 65-token KV extent across 64-token page boundary requires max_blocks == 2 in both paths.
+    expected_kv = torch.tensor([65, 11, 65], dtype=torch.int32)
+    expected_prompt = torch.tensor([32, 10, 64], dtype=torch.int32)
+    for out in (native_out, fallback_out):
+        assert out.max_blocks == [2]
+        assert torch.equal(out.uploads["prompt_lens"], expected_prompt)
+        assert torch.equal(out.uploads["kv_lens"], expected_kv)
+        assert torch.equal(out.kv_lens_runtime, expected_kv)
+        assert torch.equal(out.prompt_lens_cpu_runtime, expected_prompt)
+        assert out.host_total_kv_lens.tolist() == [65, 76]
+        assert out.host_request_types.tolist() == [0, 1, 1]
+        assert out.helix_context_local_slots is None
+
+    # When helix is enabled, native fast path must decline cleanly.
+    native_out.meta.enable_helix = True
+    assert native_out.meta._try_native_host_lengths() is None
 
 
 def test_csa2_metadata_native_page_wiring() -> None:
@@ -746,13 +877,15 @@ def test_csa2_metadata_native_page_wiring() -> None:
         (0, CSA2CacheRole.COMPRESSOR_KV): 2,
         (0, CSA2CacheRole.COMPRESSOR_SCORE): 3,
     }
+    # Non-identity compact->host pool mapping: compact 0 (SWA)->host 2, compact 1 (GLOBAL)->host 3.
+    compact_to_host = np.array([2, 3, 0, 1], dtype=np.int64)
 
     class _StubManager:
         def __init__(self) -> None:
             self.tokens_per_block = block
             self.host_kv_cache_block_offsets = host
             self._batch_rows = np.array([2, 0], dtype=np.int64)
-            self._scratch_pools = np.arange(4, dtype=np.int64)
+            self._scratch_pools = compact_to_host
             self._batch_scratch = None
             self.layout = SimpleNamespace(compress_ratios=(2,), kv_source_layer_ids=(0,))
             self.fallback_calls = 0
@@ -783,11 +916,29 @@ def test_csa2_metadata_native_page_wiring() -> None:
     )
     assert manager.fallback_calls == 0
 
-    # Unmapping a GLOBAL page makes page_check decline and _check_owner_pages raise via fallback.
-    host[1, 0, 0, 1] = BAD_PAGE_INDEX
+    # Unmapping SWA in mapped host pool 2 (while host pool 0 stays mapped) must reject;
+    # covering that hole via scratch on compact pool 0 must accept again.
+    host[2, 2, 0, 0] = BAD_PAGE_INDEX
+    assert not meta._try_native_page_check(
+        manager, starts, lengths, floors, allocated, starts, starts + lengths, (0,), page_count
+    )
+    with pytest.raises(ValueError, match="writable SWA pages"):
+        meta._check_swa_write_pages(starts, lengths, floors, allocated, page_count)
+    assert manager.fallback_calls == 1
+
+    scratch = np.zeros((4, 2, 2), dtype=np.int32)
+    scratch[0, 0] = [0, 1]
+    manager._batch_scratch = scratch
+    meta._check_swa_write_pages(starts, lengths, floors, allocated, page_count)
+    assert manager.fallback_calls == 1
+
+    # Restore SWA host pool 2 and unmap GLOBAL in mapped host pool 3 (not compact pool 1).
+    host[2, 2, 0, 0] = 0
+    manager._batch_scratch = None
+    host[3, 0, 0, 1] = BAD_PAGE_INDEX
     assert not meta._try_native_page_check(
         manager, starts, lengths, floors, allocated, starts, starts + lengths, (0,), page_count
     )
     with pytest.raises(ValueError, match="GLOBAL"):
         meta._check_owner_pages((0,), starts, starts + lengths, allocated, page_count)
-    assert manager.fallback_calls == 1
+    assert manager.fallback_calls == 2
