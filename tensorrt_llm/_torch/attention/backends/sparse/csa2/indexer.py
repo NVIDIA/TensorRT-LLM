@@ -34,6 +34,10 @@ try:
 except ImportError:
     _fp8_fp4_mqa_logits = None
 
+# Elements per row chunk of the short-sequence select-all path (rows x candidates): bounds each
+# int64 temporary of the slot mapping and the selection to 32 MiB.
+_SHORT_SELECT_MAX_ELEMS = 1 << 22
+
 # Query rows per CTA of DeepGEMM's sm120_fp4_mqa_logits (BLOCK_Q): a CTA scans the
 # union of its rows' key ranges, so each key split gets a whole query block.
 _SPLIT_DECODE_BLOCK_Q = 4
@@ -544,6 +548,30 @@ class CSA2Indexer(Indexer):
         selected = torch.where(selected == sentinel, -1, selected).to(torch.int32)
         selected = selected[:, : self.index_topk]
         output.copy_(F.pad(selected, (0, self.index_topk - selected.shape[1]), value=-1))
+        return output
+
+    def _select_short_rows(self, metadata, positions: torch.Tensor, visible: torch.Tensor,
+                           output: torch.Tensor) -> torch.Tensor:
+        """Short-sequence path: every visible, mapped candidate of each query row, in row chunks.
+
+        The slot mapping and the selection build several [rows, width] int64 temporaries. A prefill step
+        of many short requests (rows up to max_num_tokens) made them GiB-sized, a peak the memory profile
+        (one long request) never sees. Rows are independent, so row chunks give the same output with each
+        temporary bounded by _SHORT_SELECT_MAX_ELEMS elements.
+        """
+        count = positions.shape[0]
+        step = max(1, _SHORT_SELECT_MAX_ELEMS // max(int(positions.shape[1]), 1))
+        for r0 in range(0, count, step):
+            r1 = min(count, r0 + step)
+            tile = positions[r0:r1]
+            slots = metadata.global_slot_tile(self.layer_idx, r0, r1, tile)
+            tile = torch.where(slots >= 0, tile, -1)
+            self._select_all_visible(
+                tile,
+                visible[r0:r1],
+                torch.full((r1 - r0,), tile.shape[1], dtype=torch.int32, device=tile.device),
+                output[r0:r1],
+            )
         return output
 
     def forward_prepared(
@@ -1586,14 +1614,7 @@ class CSA2Indexer(Indexer):
                 if candidates is not None
                 else torch.arange(short_bound, device=q_fp8.device).expand(count, -1)
             )
-            slots = metadata.global_slot_tile(self.layer_idx, 0, count, positions)
-            positions = torch.where(slots >= 0, positions, -1)
-            self._select_all_visible(
-                positions,
-                visible,
-                torch.full((count,), positions.shape[1], dtype=torch.int32, device=q_fp8.device),
-                logical,
-            )
+            self._select_short_rows(metadata, positions, visible, logical)
             if prior is not None:
                 metadata.publish_indexer_prior(self.layer_idx, logical)
             return logical

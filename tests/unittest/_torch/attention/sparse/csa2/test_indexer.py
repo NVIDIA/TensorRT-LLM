@@ -419,6 +419,36 @@ def test_short_sequence_skip_preserves_candidate_scores(monkeypatch, has_hook):
     )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("max_elems", [1, 7, 1 << 22])
+def test_short_rows_select_is_row_chunk_invariant(monkeypatch, max_elems):
+    """The short-sequence select-all path in row chunks equals the one-shot selection."""
+    import tensorrt_llm._torch.attention.backends.sparse.csa2.indexer as indexer_mod
+
+    layout = CSA2Layout((1,), (0,), (0,), index_topk=8)
+    indexer = CSA2Indexer(layout, 0, 8, 128)
+    g = torch.Generator().manual_seed(0)
+    rows, width = 37, 6
+    positions = torch.randint(-1, 9, (rows, width), generator=g)
+    visible = torch.randint(0, 9, (rows,), generator=g, dtype=torch.int32)
+
+    class _Metadata:
+        """Row-dependent slot map: row r drops candidate (r % width); the rest map to themselves."""
+
+        @staticmethod
+        def global_slot_tile(layer_idx, start, end, logical):
+            r = torch.arange(start, end)[:, None]
+            col = torch.arange(logical.shape[1])[None, :]
+            return torch.where(col == r % logical.shape[1], -1, logical.long())
+
+    expected = torch.empty(rows, 8, dtype=torch.int32)
+    tile = torch.where(_Metadata.global_slot_tile(0, 0, rows, positions) >= 0, positions, -1)
+    indexer._select_all_visible(tile, visible, torch.full((rows,), width, dtype=torch.int32), expected)
+    monkeypatch.setattr(indexer_mod, "_SHORT_SELECT_MAX_ELEMS", max_elems)
+    actual = indexer._select_short_rows(_Metadata(), positions, visible, torch.empty(rows, 8, dtype=torch.int32))
+    assert torch.equal(actual, expected)
+
+
 @skip_pre_blackwell
 @pytest.mark.parametrize("implementation", ["dsl", "self_sampling"])
 @pytest.mark.parametrize("is_prefill", [False, True])
