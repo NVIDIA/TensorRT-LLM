@@ -27,14 +27,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from tensorrt_llm import DisaggregatedParams
-from tensorrt_llm._torch.disaggregation.base import (
+from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
+from tensorrt_llm._torch.disaggregation.base.transfer import WaitResult
+from tensorrt_llm._torch.disaggregation.native.extent import (
     CacheExtent,
-    CacheKind,
     Cancelled,
     Chunk,
     Delivered,
     Failed,
-    TokenRange,
 )
 from tensorrt_llm._torch.disaggregation.native.fetch import PeerFetch
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
@@ -43,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     KVRecvTask,
     KVSendTask,
     MessageType,
+    PeerIncompatibleError,
     Receiver,
     RxSession,
     Sender,
@@ -50,8 +51,18 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TaskStatus,
     TxSession,
 )
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
+
+
+_KV_RESULT_REPORT_TOKEN = b"report-token-123"
+
+
+def _publish_report_tokens(session, ranks=range(16)):
+    """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
+    for task in getattr(session, "_kv_tasks", []):
+        task._kv_result_report_tokens = {int(r): _KV_RESULT_REPORT_TOKEN for r in ranks}
 
 
 def _owes_a_report(outcome) -> bool:
@@ -79,22 +90,27 @@ def _stub_receiver():
     """Only what a receive session calls on its receiver; dispatch is what the peers would do."""
     receiver = MagicMock()
     receiver._enforce_physical_ownership = False
-    receiver._bounce.is_bounced.return_value = False
+    receiver._ownership_poisoned = None
     return receiver
 
 
-def _receiving_from(writers: int, rid: int = 7) -> tuple[RxSession, TaskHandle]:
+def _receiving_from(
+    writers: int, rid: int = 7, *, owns_transfers: bool = False
+) -> tuple[RxSession, TaskHandle]:
     """One piece published to ``writers`` peers, and the handle the caller polls it through."""
+    receiver = _stub_receiver()
+    receiver._enforce_physical_ownership = owns_transfers
     session = RxSession(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid),
-        receiver=_stub_receiver(),
+        receiver=receiver,
         prompt_len=TOKENS,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
     task.expected_transfers = writers
-    session.mark_transferring(task.slice_id)
+    cohort = set(range(writers)) if owns_transfers else None
+    session.mark_transferring(task.slice_id, cohort)
     return session, TaskHandle(session, task, TOKENS)
 
 
@@ -105,12 +121,14 @@ def _report(
     is_last_slice: bool = True,
     transfer_size: int = 0,
 ):
+    _publish_report_tokens(session)
     session.process_kv_agent_result(
         peer_rank=peer_rank,
         receiver_slice_id=0,
         is_last_slice=is_last_slice,
         status=status,
         transfer_size=transfer_size,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
 
 
@@ -191,8 +209,8 @@ def test_a_repeat_is_refused_rather_than_answered_again():
 def test_a_repeated_terminal_frame_is_counted_once():
     """A terminal word is acted on once.
 
-    Byte accounting, scatter and completion run on the report that settled the piece, not on
-    every copy of it.
+    Byte accounting and completion run on the report that settled the piece, not on every copy
+    of it.
     """
     session, _ = _receiving_from(1)
 
@@ -255,20 +273,16 @@ def test_closing_leaves_the_tasks_where_they_were():
     assert handle.poll() is None
 
 
-def test_a_task_that_counts_nothing_falls_back_to_its_own_state():
-    """With no count to read, the handle reads the state it does have."""
-    session = SimpleNamespace(
-        status=SessionStatus.ERROR,
-        exception=RuntimeError("peer died"),
-        cancelled_by_peer=False,
-    )
-    task = SimpleNamespace(status=TaskStatus.TRANSFERRING, _exception=None)
-    handle = TaskHandle(session, task, TOKENS)
+def test_report_progress_remains_separate_from_a_committed_failure():
+    session, handle = _receiving_from(1)
+    task = session._kv_tasks[0]
+    task.fail(RuntimeError("peer died"))
 
     assert handle.poll().reports_pending is True
 
-    task.status = TaskStatus.ERROR
+    _report(session, 0, AgentResult.SUCCESS)
     assert handle.poll().reports_pending is False
+    assert isinstance(handle.poll(), Failed)
 
 
 def test_a_send_task_owes_until_every_peer_write_is_done():
@@ -334,11 +348,11 @@ def test_an_owned_task_answers_from_the_cohort_it_sealed():
     )
     handle = TaskHandle(session, task, TOKENS)
 
-    task.record_writer_result(0, False, wait_for_local_completion=False)
+    task.record_writer_result(0, False)
     task.fail(RuntimeError("first writer failed"))
     assert handle.poll().reports_pending is True
 
-    task.record_writer_result(1, True, wait_for_local_completion=False)
+    task.record_writer_result(1, True)
     assert _owes_a_report(handle.poll()) is False
 
 
@@ -351,7 +365,7 @@ def test_a_siblings_failure_does_not_reopen_a_delivered_piece():
     """Pieces share a session, so its verdict moves after one of them has already ended."""
     task = KVRecvTask(9, _sole_piece(), 0, DisaggregatedParams(disagg_request_id=9), aux_slot=None)
     task.expected_transfers = 1
-    task.status = TaskStatus.TRANSFERRED
+    task.complete()
     task.note_writer_report(0, True)
     session = SimpleNamespace(
         status=SessionStatus.TRANSFERRED,
@@ -366,6 +380,23 @@ def test_a_siblings_failure_does_not_reopen_a_delivered_piece():
     session.status = SessionStatus.ERROR
     session.exception = RuntimeError("another piece failed")
     assert isinstance(handle.poll(), Delivered)
+
+
+@pytest.mark.parametrize("owns_transfers", [False, True])
+def test_a_failure_stands_when_completion_arrives_after_it(owns_transfers):
+    """A complete() after fail() leaves the task failed, with or without transfer ownership."""
+    task = KVRecvTask(
+        11, _sole_piece(), 0, DisaggregatedParams(disagg_request_id=11), aux_slot=None
+    )
+    task.expected_transfers = 1
+    if owns_transfers:
+        task.begin_publication()
+    task.status = TaskStatus.TRANSFERRING
+
+    task.fail(RuntimeError("the writer failed"))
+    task.complete()
+
+    assert task.status == TaskStatus.ERROR
 
 
 def test_a_latched_ending_still_tracks_whether_a_report_is_owed():
@@ -479,7 +510,7 @@ def test_a_piece_that_landed_is_delivered_even_if_the_request_was_cancelled():
     )
     task.expected_transfers = 1
     task.note_writer_report(0, True)
-    task.status = TaskStatus.TRANSFERRED
+    task.complete()
     session = SimpleNamespace(
         status=SessionStatus.CANCELLED,
         exception=None,
@@ -507,7 +538,6 @@ def _wired_receiver(owns_transfers: bool = False) -> Receiver:
     receiver._shutdown = False
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
-    receiver._bounce = MagicMock()
     receiver._dealers = {}
     receiver._messenger = MagicMock()
     receiver.dispatch_task = MagicMock()
@@ -526,6 +556,7 @@ def _wired_sender() -> Sender:
     sender._sessions = {}
     sender._sessions_lock = threading.Lock()
     sender._pre_cancelled_rids = {}
+    sender._retired_rids = {}
     sender._shutdown = True
     sender._shutdown_requested = False
     sender._peer_requests = {}
@@ -626,6 +657,58 @@ def test_a_fetch_the_cancel_beat_reports_the_peers_cancel_rather_than_a_failure(
     assert _owes_a_report(outcome) is False
 
 
+def _receiver_with_an_incompatible_context_peer(owns_transfers: bool) -> Receiver:
+    """A receiver that dispatches for real, against a context peer whose layout it rejects."""
+    receiver = _wired_receiver(owns_transfers)
+    del receiver.dispatch_task
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
+    )
+    receiver._get_sender_info = MagicMock(
+        side_effect=PeerIncompatibleError("synthetic layout mismatch")
+    )
+    return receiver
+
+
+@pytest.mark.parametrize("owns_transfers", [False, True])
+def test_an_incompatible_peer_fails_the_task_under_the_session_lock(
+    owns_transfers: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """KVRecvTask.fail() relies on its session's lock, also on the path that never publishes."""
+    receiver = _receiver_with_an_incompatible_context_peer(owns_transfers)
+    session = _receiving_over(receiver, 21)
+    lock_held_on_fail = []
+    fail = KVRecvTask.fail
+
+    def fail_recording_the_lock(task: KVRecvTask, exc: Exception) -> None:
+        lock_held_on_fail.append(session.lock.locked())
+        fail(task, exc)
+
+    monkeypatch.setattr(KVRecvTask, "fail", fail_recording_the_lock)
+
+    session.receive(_sole_piece())
+
+    assert lock_held_on_fail == [True]
+    assert session.has_failed()
+    if owns_transfers:
+        # No writer was published, so the owner closed without waiting for one.
+        assert session._kv_tasks[0].resources_drained
+
+
+@pytest.mark.parametrize("owns_transfers", [False, True])
+def test_an_incompatible_peer_fails_the_task_of_an_unregistered_session(
+    owns_transfers: bool,
+) -> None:
+    """Once the session is unregistered nothing else can reach the task, so no lock is needed."""
+    receiver = _receiver_with_an_incompatible_context_peer(owns_transfers)
+    session = _receiving_over(receiver, 22)
+    receiver._sessions.pop(22)
+
+    session.receive(_sole_piece())
+
+    assert session._kv_tasks[0].status is TaskStatus.ERROR
+
+
 def test_a_send_session_reads_a_parked_cancel_as_the_peers_too():
     """The other direction parks cancels the same way, and loses the same thing."""
     sender = _wired_sender()
@@ -636,7 +719,246 @@ def test_a_send_session_reads_a_parked_cancel_as_the_peers_too():
     )
 
     assert session.status is SessionStatus.CANCELLED
-    task = SimpleNamespace(status=TaskStatus.TRANSFERRING, _exception=None)
+    sender.dispatch_task = MagicMock()
+    session.send(_sole_piece())
+    task = session.kv_tasks[0]
     outcome = TaskHandle(session, task, TOKENS).poll()
     assert isinstance(outcome, Cancelled)
     assert outcome.by_peer is True
+    assert session.close() is True
+    assert sender._sessions == {}
+
+
+# ---------------------------------------------------------------------------
+# Logical decisions belong to the transition, not the first observer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("poll_before_completion", [False, True])
+@pytest.mark.parametrize("ending", ["failure", "local_cancel", "peer_cancel"])
+def test_receive_outcome_does_not_depend_on_polling_before_late_completion(
+    ending: str, poll_before_completion: bool
+) -> None:
+    session, handle = _receiving_from(1)
+    if ending == "failure":
+        session.fail_admission(RuntimeError("another publication failed"))
+    else:
+        session.cancel_local(by_peer=ending == "peer_cancel")
+    if poll_before_completion:
+        assert handle.poll() is not None
+
+    # The writer finishes after the logical decision. Its report still drains the transfer.
+    _report(session, 0, AgentResult.SUCCESS)
+
+    for observer in (handle, TaskHandle(session, session._kv_tasks[0], TOKENS)):
+        outcome = observer.poll()
+        if ending == "failure":
+            assert isinstance(outcome, Failed)
+            assert "another publication failed" in outcome.reason
+        else:
+            assert isinstance(outcome, Cancelled)
+            assert outcome.by_peer is (ending == "peer_cancel")
+        assert outcome.reports_pending is False
+
+
+@pytest.mark.parametrize("by_peer", [False, True])
+def test_receive_cancel_keeps_its_outcome_when_a_writer_later_fails(by_peer: bool) -> None:
+    session, _ = _receiving_from(1)
+    session.cancel_local(by_peer=by_peer)
+
+    _report(session, 0, AgentResult.FAILED)
+
+    outcome = TaskHandle(session, session._kv_tasks[0], TOKENS).poll()
+    assert isinstance(outcome, Cancelled)
+    assert outcome.by_peer is by_peer
+    assert outcome.reports_pending is False
+
+
+def test_receive_session_failure_precedes_later_cancel_without_an_observer() -> None:
+    session, handle = _receiving_from(1)
+    session.fail_admission(RuntimeError("first publication failure"))
+
+    assert session.cancel_local() is True
+
+    outcome = handle.poll()
+    assert isinstance(outcome, Failed)
+    assert "first publication failure" in outcome.reason
+    assert outcome.reports_pending is True
+
+
+def test_receive_aux_failure_precedes_late_kv_success() -> None:
+    session = RxSession(
+        request_id=31,
+        params=DisaggregatedParams(
+            disagg_request_id=31, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=_stub_receiver(),
+        prompt_len=TOKENS,
+    )
+    session.receive(_sole_piece())
+    task = session._kv_tasks[0]
+    task.expected_transfers = 1
+    session.mark_transferring(task.slice_id)
+    handle = TaskHandle(session, task, TOKENS)
+
+    session.process_aux_agent_result(0, AgentResult.FAILED)
+    outcome = handle.poll()
+    assert isinstance(outcome, Failed)
+    assert "aux transfer failed" in outcome.reason
+    assert outcome.reports_pending is True
+
+    _report(session, 0, AgentResult.SUCCESS)
+
+    assert task.status is TaskStatus.TRANSFERRED
+    for observer in (handle, TaskHandle(session, task, TOKENS)):
+        outcome = observer.poll()
+        assert isinstance(outcome, Failed)
+        assert "aux transfer failed" in outcome.reason
+        assert outcome.reports_pending is False
+
+
+def _sending_pieces(count: int = 1) -> tuple[Sender, TxSession]:
+    sender = _wired_sender()
+    sender.dispatch_task = MagicMock()
+    sender._get_result_dealer = MagicMock()
+    sender._instance_rank = 0
+    session = TxSession(
+        request_id=30, params=DisaggregatedParams(disagg_request_id=30), sender=sender
+    )
+    for _ in range(count):
+        session.send(_sole_piece())
+    return sender, session
+
+
+@pytest.mark.parametrize("by_peer", [False, True])
+@pytest.mark.parametrize("queued_status", [TaskStatus.INIT, TaskStatus.TRANSFERRING])
+def test_queued_sender_abort_preserves_the_committed_cancellation(
+    by_peer: bool, queued_status: TaskStatus
+) -> None:
+    sender, session = _sending_pieces()
+    task = session.kv_tasks[0]
+    task.status = queued_status
+    session.cancel_local(by_peer=by_peer)
+    # Execute the real worker's pre-submission abort branch after cancellation won.
+    empty = SimpleNamespace(size=0)
+    write_meta = SimpleNamespace(
+        src_ptrs=empty,
+        dst_ptrs=empty,
+        sizes=empty,
+        unique_rid=30,
+        slice_id=0,
+        receiver_slice_id=0,
+        peer_rank=0,
+        peer_endpoint="tcp://receiver:1234",
+        task=task,
+        kv_result_report_token=b"",
+    )
+
+    sender._deliver_kv_to_agent(write_meta)
+
+    outcome = TaskHandle(session, task, TOKENS).poll()
+    assert isinstance(outcome, Cancelled)
+    assert outcome.by_peer is by_peer
+    sender._get_result_dealer.return_value.send.assert_called_once()
+
+
+@pytest.mark.parametrize("poll_before_completion", [False, True])
+def test_sender_sibling_failure_is_stable_across_late_completion(
+    poll_before_completion: bool,
+) -> None:
+    _, session = _sending_pieces(2)
+    failed, pending = session.kv_tasks
+    pending.status = TaskStatus.TRANSFERRING
+    handle = TaskHandle(session, pending, TOKENS)
+
+    failed.fail(RuntimeError("first sibling failed"))
+    if poll_before_completion:
+        assert isinstance(handle.poll(), Failed)
+    pending.complete()
+
+    for observer in (handle, TaskHandle(session, pending, TOKENS)):
+        outcome = observer.poll()
+        assert isinstance(outcome, Failed)
+        assert "first sibling failed" in outcome.reason
+
+
+@pytest.mark.parametrize("by_peer", [False, True])
+def test_sender_cancel_survives_late_kv_and_aux_exceptions(by_peer: bool) -> None:
+    sender, session = _sending_pieces()
+    tasks = [session.kv_tasks[0], session.send_aux()]
+    for task in tasks:
+        task.status = TaskStatus.TRANSFERRING
+
+    assert session.cancel(by_peer=by_peer) is True
+    session.set_exception("late KV worker failure")
+    first_error = session.exception
+    session.set_exception("late auxiliary worker failure")
+
+    assert session.status is SessionStatus.CANCELLED
+    assert session.cancelled_by_peer is by_peer
+    assert session.exception is first_error
+    assert first_error is not None
+    assert "late KV worker failure" in str(first_error)
+    assert session.wait_complete(blocking=False) is WaitResult.FAILED
+    assert session.cancel(by_peer=not by_peer) is False
+    sender.send_cancel_to_receivers.assert_called_once_with(session.disagg_request_id)
+    for task in tasks:
+        assert task.status is TaskStatus.ERROR
+        assert task._exception is first_error
+        assert task.logical_outcome.status is SessionStatus.CANCELLED
+        assert task.logical_outcome.by_peer is by_peer
+    outcome = TaskHandle(session, session.kv_tasks[0], TOKENS).poll()
+    assert isinstance(outcome, Cancelled)
+    assert outcome.by_peer is by_peer
+
+
+def test_sender_session_keeps_first_failure_before_later_cancel() -> None:
+    sender, session = _sending_pieces()
+    session.set_exception("first session failure")
+    first_error = session.exception
+    session.set_exception("later cleanup failure")
+
+    assert session.status is SessionStatus.ERROR
+    assert session.exception is first_error
+    assert session.cancel() is True
+    assert session.wait_complete(blocking=False) is WaitResult.FAILED
+    sender.send_cancel_to_receivers.assert_called_once_with(session.disagg_request_id)
+    outcome = TaskHandle(session, session.kv_tasks[0], TOKENS).poll()
+    assert isinstance(outcome, Failed)
+    assert outcome.reason == str(first_error)
+    assert "first session failure" in outcome.reason
+
+
+def test_terminal_failure_cause_is_stable_without_polling() -> None:
+    session, handle = _receiving_from(1)
+    task = session._kv_tasks[0]
+    task.fail(RuntimeError("original failure"))
+    task.fail(RuntimeError("cleanup failure"))
+
+    outcome = handle.poll()
+    assert isinstance(outcome, Failed)
+    assert outcome.reason == "original failure"
+
+
+@pytest.mark.parametrize("ending", ["failure", "local_cancel", "peer_cancel"])
+def test_delivered_outcome_precedes_later_session_terminal_events(ending: str) -> None:
+    session, handle = _receiving_from(1)
+    _report(session, 0, AgentResult.SUCCESS)
+    if ending == "failure":
+        session.fail_admission(RuntimeError("later failure"))
+    else:
+        session.cancel_local(by_peer=ending == "peer_cancel")
+
+    assert isinstance(handle.poll(), Delivered)
+    assert handle.poll().token_end == TOKENS
+
+
+def test_delivered_sender_piece_survives_a_direct_sibling_failure_without_polling() -> None:
+    _, session = _sending_pieces(2)
+    delivered, failed = session.kv_tasks
+    delivered.complete()
+
+    failed.fail(RuntimeError("sibling failed later"))
+
+    assert isinstance(TaskHandle(session, delivered, TOKENS).poll(), Delivered)
+    assert isinstance(TaskHandle(session, failed, TOKENS).poll(), Failed)

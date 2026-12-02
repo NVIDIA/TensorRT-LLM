@@ -50,7 +50,7 @@ including mixed batches.
 
 | Parameter | Support |
 |---|---|
-| GPU architecture | SM90, SM100, SM103, SM120, and SM121 |
+| GPU architecture | SM90, SM100, SM103, SM107, SM120, and SM121 |
 | Compute phase | Packed prefill and generation, including mixed batches |
 | Attention type | MLA |
 | Head counts | Checkpoint-defined |
@@ -69,7 +69,7 @@ KV-cache entry and any internal FP8 staging do not indicate raw FP8 model-input
 support.
 
 See
-[`test_sparse_mla_forward.py`](../../../tests/unittest/_torch/attention/sparse/test_sparse_mla_forward.py)
+[`test_sparse_mla_forward.py`](source:tests/unittest/_torch/attention/sparse/test_sparse_mla_forward.py)
 for executable sparse MLA examples.
 
 ### Sparse MQA/GQA
@@ -114,7 +114,7 @@ contract of that dedicated backend. Raw E4M3 fused QKV is not a token-sparse
 MQA/GQA input contract.
 
 Backend developers can use
-[`test_sparse_mqa_gqa.py`](../../../tests/unittest/_torch/attention/sparse/test_sparse_mqa_gqa.py)
+[`test_sparse_mqa_gqa.py`](source:tests/unittest/_torch/attention/sparse/test_sparse_mqa_gqa.py)
 as an executable integration example.
 
 ### Sparse MHA
@@ -145,7 +145,7 @@ QKV input remains BF16 or FP16; raw E4M3 fused QKV is not supported by the
 page-sparse MHA path.
 
 Backend developers can use
-[`test_sparse_mha.py`](../../../tests/unittest/_torch/attention/sparse/test_sparse_mha.py)
+[`test_sparse_mha.py`](source:tests/unittest/_torch/attention/sparse/test_sparse_mha.py)
 as an executable integration example.
 
 <a id="block-sparse-mha-mqa-gqa"></a>
@@ -162,6 +162,11 @@ library declares `supports_block_sparse_inputs`, so a request that carries
 routes is never served by a dense kernel. Both the contiguous prefill path,
 used by diffusion models that keep no KV cache, and the paged generation path
 are provided by the vendored PrimTS kernels.
+
+Both `k_summary` and `v_summary` are arithmetic means over the tokens present
+in each KV block. A partial final block excludes padding from its mean. The
+kernel weights each proxy by its represented token count; do not pass V sums
+or pre-weight the summaries.
 
 This is an attention capability, not a standalone public
 `SparseAttentionConfig` algorithm. A user-facing algorithm must also provide
@@ -190,7 +195,7 @@ request needs a page that holds at least one 64-token route fragment, which is
 why page sizes below `64` are rejected.
 
 Backend developers can use
-[`test_prims_ts_block_sparse.py`](../../../tests/unittest/_torch/attention/sparse/test_prims_ts_block_sparse.py)
+[`test_prims_ts_block_sparse.py`](source:tests/unittest/_torch/attention/sparse/test_prims_ts_block_sparse.py)
 as an executable integration example; it covers MHA, GQA, and MQA head
 topologies, both model dtypes, KV block sizes `64` and `128`, page sizes `64`
 and `128`, proxy routes, token-validity masks, and CUDA Graph replay.
@@ -207,22 +212,23 @@ selector, runtime metadata, cache management, and attention implementation.
 | `rocket` | `RocketSparseAttentionConfig` | Prompt KV eviction, then page-level Top-K selection during decode | TRTLLM or Vanilla | Training-free sparsity for MHA/MQA/GQA models |
 | `dsa` | `DeepSeekSparseAttentionConfig` | Learned token-level indexer followed by sparse MLA | TRTLLM | DeepSeek-V3.2 and compatible model-native DSA architectures |
 | `deepseek_v4` | `DeepSeekV4SparseAttentionConfig` | Sliding-window attention plus compressed sparse or compressed dense history | TRTLLM | DeepSeek-V4 hybrid attention |
+| `csa2` | `CSA2SparseAttentionConfig` | Sliding-window attention plus compressed history with shared KV/index sources | TRTLLM, with hardware-selected Flash helpers | DeepSeek-V4.1 |
 | `minimax_m3` | `MiniMaxM3SparseAttentionConfig` | Learned block selection followed by sparse GQA | Dedicated Triton or packaged block-sparse implementation | MiniMax-M3 sparse layers |
 | `skip_softmax` | `SkipSoftmaxAttentionConfig` | Dynamically skips eligible softmax work inside the FMHA kernel | TRTLLM | Existing full-attention models with calibrated or direct thresholds |
 
-All five configs are supported only by the PyTorch execution backend. The
+These configs are supported only by the PyTorch execution backend. The
 "attention implementation" column refers to the attention kernel/backend used
 inside that execution backend.
 
 ### Capability Comparison
 
-| Capability | RocketKV | DSA | DeepSeek-V4 | MiniMax-M3 | Skip Softmax |
-|---|---:|---:|---:|---:|---:|
-| Sparse prefill computation | No | Yes | Yes | Yes | Yes |
-| Sparse decode computation | Yes | Yes | Yes | Yes | Yes |
-| Reduces retained main KV history | Yes | No | Yes, through model-native compression | No | No |
-| Requires a model-trained selector | No | Yes | Yes | Yes | No |
-| Selection granularity | Token eviction and pages | Tokens | Compressed entries | Blocks | Kernel tiles |
+| Capability | RocketKV | DSA | DeepSeek-V4 | CSA2 | MiniMax-M3 | Skip Softmax |
+|---|---:|---:|---:|---:|---:|---:|
+| Sparse prefill computation | No | Yes | Yes | Yes | Yes | Yes |
+| Sparse decode computation | Yes | Yes | Yes | Yes | Yes | Yes |
+| Reduces retained main KV history | Yes | No | Yes, through model-native compression | Yes, through model-native compression | No | No |
+| Requires a model-trained selector | No | Yes | Yes | Yes | Yes | No |
+| Selection granularity | Token eviction and pages | Tokens | Compressed entries | Compressed entries | Blocks | Kernel tiles |
 
 "No" for RocketKV prefill means that prompt attention is still computed
 densely. RocketKV selects which prompt KV entries to retain, so it reduces cache
@@ -239,8 +245,8 @@ During decode, it scores retained pages and attends to the selected Top-K
 pages.
 
 RocketKV currently requires CUDA compute capability 10.0 or newer. KV-cache
-block reuse and chunked prefill must be disabled, and disaggregated serving is
-not supported.
+block reuse and chunked prefill must be disabled. Speculative decoding,
+disaggregated serving, KV-cache compression, and beam search are not supported.
 
 ```python
 from tensorrt_llm import LLM, SamplingParams
@@ -274,6 +280,16 @@ enable_chunked_prefill: false
 The TRTLLM and Vanilla attention implementations support RocketKV. The
 Vanilla implementation requires a BF16 KT cache.
 
+RocketKV follows `kv_cache_config.use_kv_cache_manager_v2`. With the V2 KV
+cache manager (the default), each KV cache block also stores the KT rows of its
+request, so the KV cache memory budget covers the KT cache. Setting
+`sleep_config` does not switch RocketKV to V1. The [V2 sleep/wake restrictions](sleep-wakeup.md)
+apply. RocketKV also has these restrictions with V2:
+
+- `kv_cache_config.enable_swa_scratch_reuse` must be disabled.
+- Every attention layer must have the same number of KV heads and the same head
+  size on each rank, and all layers must share one attention window.
+
 #### DeepSeek Sparse Attention
 
 DeepSeek Sparse Attention (DSA) is a model-native mechanism introduced by
@@ -292,11 +308,15 @@ llm = LLM(
 )
 ```
 
-On supported Blackwell configurations, Guess-Verify-Refine (GVR) can replace
-the regular decode Top-K dispatcher. The current implementation accepts
-`index_topk` values `512`, `1024`, and `2048`, and indexer compression ratios
-`1` and `4`. Unsupported combinations fall back to the production
-insertion/radix Top-K path.
+On supported Blackwell and Rubin configurations, Guess-Verify-Refine (GVR) can replace the regular decode Top-K dispatcher. The current implementation accepts `index_topk` values `512`, `1024`, and `2048`, and indexer compression ratios `1` and `4`. Unsupported combinations fall back to the production insertion/radix Top-K path.
+
+On Rubin (SM107), the self-sampling decode entry applies shape-based tuning for FP32, FP16, and BF16 logits. FP16/BF16 use the native Rubin router and decode wave with tuned register, sampling and launch options. Ordinary allocations use this global path without probing locality ownership or creating domain resources.
+
+The model `TopK` module uses global GVR. To opt into domain execution, construct `PreparedRowTopK` from `tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_locality` with `co_local=True`. The default skips ownership queries. The logits producer, such as QK GEMM, must write complete padded rows into allocations owned by the corresponding domains. The prepared call verifies ownership, shape and resources before applying the full-batch plan to each domain's rows. Unknown ownership falls back to tuned global GVR. Inspect `mode` to see which path ran.
+
+For multi-token decode, pass `next_n` to `PreparedRowTopK` (default 1). Each request has one uncompressed `kv_lens` entry and occupies `next_n` consecutive rows in both logits and output. If a domain boundary falls inside a request, the prepared call uses global GVR so every row retains its token position.
+
+Use CUDA Graph replay for domain performance. Prepare and warm outside capture, retain the allocations and executor until graph destruction, then call `close()`. Automatic SM partitioning attempts BACKFILL when the remaining SMs can increase aligned budgets in the original proportions. Explicit SM budgets are honored. Callers own any executor they supply. If construction fails and the exception cause is `LocalityCleanupError`, call its `executor.close()` to retry outstanding releases. A failed synchronization during prepared-call cleanup can be retried with `close()`.
 
 ```yaml
 sparse_attention_config:
@@ -338,6 +358,62 @@ See the
 [DeepSeek-V4 example](source:examples/models/core/deepseek_v4/README.md) for
 checkpoint-derived configuration and deployment constraints.
 
+#### DeepSeek-V4.1 CSA2
+
+DeepSeek-V4.1 selects `CSA2SparseAttentionConfig` from its checkpoint. Keep
+checkpoint compression ratios, KV/index source ownership, window and Top-K
+geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA models.
+
+```yaml
+sparse_attention_config:
+  algorithm: csa2
+```
+
+| Constraint | CSA2 support |
+|---|---|
+| Hardware | SM100 family: native trtllm-gen. SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers |
+| Attention shape | One KV head, 512-dimensional queries/values, 448 non-RoPE and 64 RoPE channels; checkpoint-defined Q heads |
+| Compression | Ratios `0` (SWA only), `1`, `2`; checkpoint-defined shared KV/index sources |
+| KV-cache block size | `128` or `256` tokens |
+| Persistent cache | Fixed E4M3 SWA, NVFP4 main/index records; `dtype` selects compute staging |
+| Staging | BF16; FP8 on native trtllm-gen without packed attention via `dtype: fp8` or `fp8_ds_mla` |
+| Parallelism | TP/EP and attention DP; PP/CP and disabled-layer masks unsupported |
+| Runtime | Chunked prefill, prefix reuse, overlap and CUDA graphs; embedded DSpark linear verification; tree verification and `kv_cache_config.enable_kv_pool_rebalance` unsupported |
+
+Candidate-consumer layers (index-source layers after the checkpoint's
+`candidate_source_layer_id`; the released checkpoint has them) score their
+candidates with DeepGEMM sparse MQA logits. A checkpoint with such layers needs
+an SM100-family GPU, a DeepGEMM build with those kernels, 32 index heads of 128
+dimensions and a `candidate_block_size` that is a multiple of 8; otherwise model
+construction fails with an error that names the missing requirement.
+
+Decoder bounded replay is an **approximation enabled by default** for eligible
+CED layouts. It computes a trailing Decoder window while the Encoder produces
+the complete GLOBAL history. Set `TRTLLM_V41_DECODER_BOUNDED_REPLAY=0` before
+starting workers to use full Decoder prefill. The replay window is 140 tokens,
+or one more than the required SWA window (including an embedded DSpark capture
+window) when that is larger; `TRTLLM_V41_BOUNDED_REPLAY_TOKENS` overrides it and
+must exceed the required window. Encoder replay is also enabled by default when
+Decoder bounded replay runs with CED precompute, as on the released checkpoint:
+prefix reuse can then evict OPTIONAL Encoder SWA state and recover it by
+approximate bounded replay over the same window. Set
+`TRTLLM_V41_ENCODER_REPLAY=0` to keep REQUIRED Encoder state instead. Without
+CED precompute, or when `max_num_tokens` does not exceed the replay window,
+Encoder state stays REQUIRED; an explicit `TRTLLM_V41_ENCODER_REPLAY=1` then
+fails model construction in the first case and is ignored with a warning in the
+second. When Encoder replay and prefix block reuse are enabled, its window must also be at least
+`kv_cache_config.tokens_per_block`; smaller combinations are rejected during
+cache initialization and sizing. With 256-token blocks, set
+`TRTLLM_V41_BOUNDED_REPLAY_TOKENS` to at least 256. Set these consistently for
+all workers. Replay eligibility and output
+requirements can retain full prefill, as described in the [CSA2 implementation guide](../../../tensorrt_llm/_torch/attention/backends/sparse/csa2/README.md).
+
+Validate task accuracy against full prefill on the intended checkpoint before
+deploying bounded replay or optional packed/approximate selector paths. Include
+fresh prompts, reused prefixes, chunk boundaries and speculative verification;
+component tests of cache bytes and graph replay do not establish whole-model
+accuracy or end-to-end disaggregated-serving support.
+
 #### MiniMax-M3 Block-Sparse GQA
 
 MiniMax-M3 uses model-native block-sparse GQA in its sparse layers. An index
@@ -353,8 +429,10 @@ sparse_attention_config:
 
 Two implementations are available:
 
-- `triton` is the default reference implementation.
-- `msa` uses `fmha_sm100` kernels and requires an SM100-family GPU (SM100 or
+- `triton` is the legacy reference implementation and remains the configuration
+  default. Selecting it logs a recommendation to use `msa`. It does not support
+  NVFP4 KV cache.
+- `msa` is the recommended implementation and requires an SM100-family GPU (SM100 or
   SM103), the `fmha_sm100` package, and `sparse_block_size=128`.
 
 ```yaml
@@ -363,8 +441,89 @@ sparse_attention_config:
   implementation: msa
 ```
 
-The sparse path currently has no dense fallback and does not support KV-cache
-reuse or MTP. See the
+For NVFP4 KV cache, select MSA explicitly:
+
+```yaml
+kv_cache_config:
+  dtype: nvfp4
+  enable_block_reuse: false
+sparse_attention_config:
+  algorithm: minimax_m3
+  implementation: msa
+  indexer_kv_dtype: fp8
+```
+
+With NVFP4 KV cache, sparse target layers use packed E2M1 data and FP8 block
+scales. Dense target layers and the shared Eagle3 draft layer keep FP8 caches.
+Prefill uses MSA kernels; decode uses TensorRT LLM's Triton sparse kernels
+within the MSA backend. This does not select `implementation: triton`.
+The optional `fuse_qkv_index_projection: true` supports FP8 and NVFP4 main
+caches with an FP8 indexer, with or without `enable_kv_cache_offload: true`.
+The MiniMax-M3.1-Flash targets of the Modeling V2 `minimax_m3`
+family also accept a standalone DSpark drafter; see the deployment guide.
+
+On a disaggregated generation worker, `enable_kv_cache_offload: true` keeps
+sparse main K/V history and its NVFP4 block scales in host memory. Decode
+fetches the union of the blocks selected by the local KV heads into a bounded
+GPU cache; each head still attends to its original selection. Dense attention
+layers and index keys remain resident. The growing 128-token block is restored
+before appending a token and written back after the step, including when a
+transferred prompt ends inside a block.
+
+```yaml
+# Generation worker of a disaggregated deployment.
+cache_transceiver_config:
+  backend: NIXL
+kv_cache_config:
+  dtype: nvfp4  # fp8 is also supported
+  tokens_per_block: 128
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true  # text-only deployments; see below
+sparse_attention_config:
+  algorithm: minimax_m3
+  implementation: msa
+  indexer_kv_dtype: fp8
+  enable_kv_cache_offload: true
+  kv_cache_offload_config:
+    gpu_cache_factor: 6.0
+```
+
+Enable offload only on the generation worker and use matching KV precision
+on the context worker. An offloading worker serves only generation requests, so
+it requires a `cache_transceiver_config`. Offload requires single-token,
+single-beam generation, pipeline parallel size 1, and no speculative decoding.
+`gpu_cache_factor` multiplies the maximum union size (`sparse_topk_blocks`, which
+MSA fixes at 16, times local KV heads), with one additional block reserved for
+writing. A larger factor
+holds more of each request's recently selected blocks on the GPU, so fewer
+decode steps wait for host fetches, at the cost of GPU memory per request. In a
+32K-input decode benchmark on two GB300 GPUs, a factor of 6 reached a 95.5%
+sparse cache hit rate and decoded faster than the default 2.0, which reached
+86.4%. `host_history_size` optionally bounds the host history budget in bytes;
+when unset, sizing follows the shared sparse offload memory planner. CUDA graphs
+reuse the same arena and page-table allocations across batch changes.
+
+KV cache manager V2 supports reuse of received prompt blocks on MSA generation
+workers, including with offload enabled, for text-only deployments. The
+`trtllm-serve` handoff from the context worker to the generation worker does not
+carry the hashes of image and video inputs, so a generation worker cannot
+distinguish prompts whose token IDs match but whose images or videos differ.
+When the deployment serves image or video inputs, keep `enable_block_reuse: false`
+on the generation worker. Repeated prompts reuse sparse K/V and
+NVFP4 scales from host pages together with the resident dense K/V and index
+keys. The KV transfer skips reused full blocks and transfers the remaining
+suffix, including any partial block. Offloaded generation history is not
+published to the reuse tree. A resident generation worker publishes its
+generated blocks too unless `block_reuse_config.policy` is `per_request`, which
+gives it the same limit, for example to compare the two modes. The validated
+configuration keeps `enable_block_reuse: false` on the context worker.
+`FORCE_DETERMINISTIC=1` disables block reuse; leave it unset or set it to `0`
+when enabling reuse.
+
+The sparse path has no dense fallback.
+Eagle3 supports one shared draft layer and linear drafting; other MTP/tree
+configurations are unsupported. NVFP4 KV with piecewise CUDA graphs is not
+qualified by the existing FP8-KV PCG tests. See the
 [MiniMax-M3 deployment guide](../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.md)
 for supported checkpoints and parallel deployment settings.
 

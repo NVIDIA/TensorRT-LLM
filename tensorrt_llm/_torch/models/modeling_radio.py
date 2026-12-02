@@ -49,6 +49,22 @@ def calc_seq_lens(sizes: List[Tuple[int, int]], patch_size: int) -> List[int]:
     return [calc_seq_len(size, patch_size) for size in sizes]
 
 
+def _register_token_count(num_tokens, num_registers, register_multiple):
+    if num_registers or not register_multiple:
+        return num_registers or 0
+    return register_multiple - num_tokens % register_multiple
+
+
+def radio_prefix_token_counts(args) -> tuple[int, int]:
+    """Return the CLS and register token counts prepended to RADIO image patches."""
+    cls_tokens = (len({t['name']
+                       for t in args.teachers})
+                  if args.cls_token_per_teacher else 1)
+    return cls_tokens, _register_token_count(
+        cls_tokens, getattr(args, 'cpe_num_registers', None),
+        getattr(args, 'register_multiple', None))
+
+
 class VITTIMMConfig(NamedTuple):
     embed_dim: int
     depth: int
@@ -87,11 +103,9 @@ class ClsToken(nn.Module):
         self.num_registers = 0
         self.num_tokens = num_tokens
         if enabled:
-            if num_registers:
-                self.num_registers = num_registers
-            elif register_multiple:
-                self.num_registers = register_multiple - (num_tokens %
-                                                          register_multiple)
+            self.num_registers = _register_token_count(num_tokens,
+                                                       num_registers,
+                                                       register_multiple)
             scale = ndim**-0.5
             self.token = nn.Parameter(
                 torch.randn(num_tokens + self.num_registers, ndim) * scale)
@@ -166,7 +180,6 @@ class ViTPatchGenerator(nn.Module):
                 bias=patch_bias,
                 temporal_patch_size=temporal_patch_size,
             )
-        self._video_embedder_loaded = False
 
         self.pos_embed = None
         if abs_pos:
@@ -221,11 +234,6 @@ class ViTPatchGenerator(nn.Module):
             Embedded patches with temporal compression applied,
             shape [num_tubelets, seq_per_tubelet, embed_dim].
         """
-        if not self._video_embedder_loaded:
-            raise ValueError(
-                "Temporal compression (video_temporal_patch_size > 1) requires "
-                "video_embedder weights, but they were never loaded. "
-                "Ensure the checkpoint was trained with temporal compression.")
         T = self.temporal_patch_size
         input_size = x.shape[2:]
 
@@ -499,6 +507,11 @@ class Block(nn.Module):
             config=self.model_config,
             q_scaling=1.0,
             attention_chunk_size=None,
+            # Vision attention runs from the multimodal wrapper with tower-local
+            # metadata. Unregistered, it never takes the custom-op path
+            # (torch.compile or breakable CUDA graph), which reads the decoder's
+            # metadata (same as Qwen2_5_VLVisionAttention).
+            register_to_config=False,
         )
         if init_values:
             raise NotImplementedError(
@@ -564,6 +577,8 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
 
     Modified from https://github.com/huggingface/pytorch-image-models/blob/main/timm/models/vision_transformer.py.
     """
+
+    encoder_cuda_graph_modality = "vision"
 
     def __init__(
         self,
@@ -702,7 +717,6 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         self.head = nn.Linear(
             self.embed_dim, num_classes) if num_classes > 0 else nn.Identity()
 
-        uq_teachers = set(t['name'] for t in special_args.teachers)
         patch_size = patch_size
         embed_dim = self.embed_dim
         input_dims = img_size
@@ -711,10 +725,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         max_img_size = int(
             round(special_args.cpe_max_size / patch_size) * patch_size)
         pos_dropout = 0.1
-        num_cls_tokens = len(
-            uq_teachers) if special_args.cls_token_per_teacher else 1
-        register_multiple = getattr(special_args, 'register_multiple', None)
-        num_registers = getattr(special_args, 'cpe_num_registers', None)
+        num_cls_tokens, num_registers = radio_prefix_token_counts(special_args)
 
         # Temporal compression config (for video).
         self.temporal_patch_size = getattr(self.config,
@@ -731,7 +742,6 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
             max_input_dims=max_img_size,
             pos_dropout=pos_dropout,
             num_cls_tokens=num_cls_tokens,
-            register_multiple=register_multiple,
             num_registers=num_registers,
             temporal_patch_size=self.temporal_patch_size,
             separate_video_embedder=separate_video_embedder,
@@ -769,7 +779,11 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         # order.
         self._blocks_graph_runner: Optional[MultimodalEncoderGraphRunner] = None
 
-    def setup_attn_metadata(self, max_num_tokens: int) -> None:
+    def setup_attn_metadata(
+        self,
+        max_num_tokens: int,
+        attention_metadata_capacity: Optional[Dict[str, int]] = None,
+    ) -> None:
         # Override the default to add `kv_layout="NHD"` for FlashInfer.
         # FlashInfer's original default is "NHD"; TRT-LLM switched the default
         # to "HND" for paged KV cache paths (see PR #6917). Ragged prefill
@@ -777,8 +791,10 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         # always in NHD format ([tokens, heads, dim]).
         # Floor the request capacity at the same legacy fallback as the mixin
         # default while allowing one attention segment per encoder token.
-        capacities = self.get_encoder_attention_metadata_capacity(
-            max_num_tokens)
+        capacities = (
+            attention_metadata_capacity
+            if attention_metadata_capacity is not None else
+            self.get_encoder_attention_metadata_capacity(max_num_tokens))
         metadata_kwargs = dict(
             max_num_requests=capacities["attention"],
             max_num_tokens=max_num_tokens,
@@ -787,27 +803,6 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         if self._attn_backend == "FLASHINFER":
             metadata_kwargs["kv_layout"] = "NHD"
         self.attn_metadata = self.metadata_cls(**metadata_kwargs)
-
-    def enable_blocks_cuda_graph(
-        self,
-        config: "MultimodalEncoderCudaGraphConfig",
-        *,
-        device: Optional[torch.device] = None,
-    ) -> None:
-        """Build the block-stack runner from `config` and capture startup graphs.
-
-        The caller must ensure the model parameters already live on `device`
-        (or on a CUDA device discoverable from `self.parameters()`); captures
-        are recorded immediately.
-        """
-        if self._blocks_graph_runner is not None:
-            return
-
-        graph_runner = self._build_blocks_graph_runner(config)
-        if device is None:
-            device = next(self.parameters()).device
-        graph_runner.capture_all(device)
-        self._blocks_graph_runner = graph_runner
 
     def prepare_attn_metadata(
             self, batch_size: int, seq_lengths: List[int],
@@ -938,7 +933,8 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         return x
 
 
-class _VisionEncoderMetadataProvider(EncoderMetadataProvider):
+class _VisionEncoderMetadataProvider(EncoderMetadataProvider[AttentionMetadata]
+                                     ):
     """Bridges the multimodal encoder graph runner to the model's eager metadata path.
 
     `build` returns a fresh `AttentionMetadata` with `is_cuda_graph=True`; that flag flips
@@ -1298,6 +1294,7 @@ class RADIOVisionModel(PreTrainedModel):
             inter_feature_normalizer=inter_feature_normalizer,
             model_config=self.model_config,
         )
+        self.radio_model.model.encoder_cuda_graph_config = encoder_cuda_graph_config
 
     def load_weights(self, weights):
         # Load radio_model weights for pytorch modules.
@@ -1315,6 +1312,12 @@ class RADIOVisionModel(PreTrainedModel):
             unexpected_keys.remove("input_conditioner.norm_std")
         # Partial model.blocks weights will loaded in the following step.
         for m in missing_keys:
+            if m.startswith('model.patch_generator.video_embedder.'):
+                raise ValueError(
+                    f"Missing key: {m}. Temporal compression "
+                    "(video_temporal_patch_size > 1) requires video_embedder "
+                    "weights. Ensure the checkpoint was trained with temporal "
+                    "compression.")
             if not m.startswith('model.blocks.'):
                 raise ValueError(f"Missing key: {m}")
         for u in unexpected_keys:
@@ -1327,14 +1330,6 @@ class RADIOVisionModel(PreTrainedModel):
                     'model.patch_generator.video_embedder',
             )):
                 raise ValueError(f"Unexpected key: {u}")
-
-        # Mark video_embedder as loaded only when the submodule exists and its weights were actually
-        # present in the checkpoint (i.e. not reported as unexpected).
-        patch_gen = self.radio_model.model.patch_generator
-        if (getattr(patch_gen, 'video_embedder', None) is not None
-                and 'model.patch_generator.video_embedder.weight'
-                not in unexpected_keys):
-            patch_gen._video_embedder_loaded = True
 
         # Load weights for vision transformer module.
         model_weights = {

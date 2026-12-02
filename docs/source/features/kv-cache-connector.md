@@ -16,7 +16,7 @@ The KV Cache Connector is designed to support a variety of advanced serving scen
 
 The connector architecture is split into two main components:
 
-* **Scheduler (Leader)**: Responsible for orchestration. It decides *what* needs to be loaded or saved and builds metadata instructions. It runs only on the leader rank (rank 0).
+* **Scheduler (Leader)**: Responsible for orchestration. It decides *what* needs to be loaded or saved and builds metadata instructions. Without attention DP, it runs only on the leader rank (rank 0). With attention DP, each owner rank runs its own scheduler; see [Attention data parallelism](#attention-data-parallelism).
 * **Worker**: Responsible for execution. It receives metadata from the scheduler and performs the actual data transfers (loading/saving) on the KV cache tensors. It runs on all ranks.
 
 ### API Reference
@@ -25,16 +25,26 @@ To implement a custom connector, you must subclass `KvCacheConnectorScheduler` a
 
 #### 1. Scheduler (Leader) Interface (`KvCacheConnectorScheduler`)
 
-These methods run on the leader process and drive the connector's behavior.
+These methods drive the connector's behavior. Without attention DP, they run
+on the leader process; with attention DP, they run on each owning rank.
 
 * **`build_connector_meta(self, scheduler_output: SchedulerOutput) -> object`**
   * **Description**: The core orchestration method. Called during the scheduling phase. It examines the current requests and decides which blocks need to be loaded from or saved to the external store.
-  * **Arguments**: `scheduler_output` contains information about new requests, blocks allocated, current request states, and the cumulative `RequestData.block_hashes` chain. `block_hashes` is read directly from each KV cache block's stored hash, which the KV cache manager commits as soon as a block becomes full -- the value matches the hash that KV cache events will subsequently emit for the same block. The chain only covers beam 0; the executor rejects `kv_connector_config` at startup when `max_beam_width > 1`, so connectors may assume beam-width-1 inputs.
-  * **Returns**: An arbitrary metadata object (picklable) that describes the tasks for the workers. This object is broadcasted to all workers.
+  * **Arguments**: `scheduler_output` contains information about new requests, blocks allocated, current request states, and the cumulative `RequestData.block_hashes` chain. `block_hashes` is read directly from each KV cache block's stored hash, which the KV cache manager commits as soon as a block becomes full so the value matches the hash that KV cache events will subsequently emit for the same block. The chain only covers beam 0; the executor rejects `kv_connector_config` at startup when `max_beam_width > 1`, so connectors may assume beam-width-1 inputs.
+  * **Returns**: An arbitrary metadata object (picklable) that describes the tasks for the workers. Without attention DP, this object is broadcast to all workers. With attention DP, metadata stays local to the owning rank.
 
 * **`get_num_new_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> tuple[int, bool]`**
-  * **Description**: Called when a new request arrives. It checks to see if any KV cache can be loaded from an external KV store.
+  * **Description**: Queries external KV after the compute batch is selected on the legacy path. Connectors that implement the complete reservation protocol use `reserve_prefix` during admission when prefix-aware scheduling and KV cache manager V2 are enabled.
   * **Returns**: A tuple `(num_tokens, is_async)`. `num_tokens` is the number of tokens found in the external cache. `is_async` indicates if the loading will happen asynchronously (background) or requires blocking.
+
+* **`reserve_prefix(self, request: LlmRequest, num_computed_tokens: int, reservation_id: int) -> tuple[int, bool]`**
+  * **Description**: Reserves an additional contiguous prefix beginning at `num_computed_tokens` during batch construction. A positive answer protects that source range against mutation and eviction. The query must start no KV transmission or destination writes.
+  * **Returns**: `(additional_tokens, is_async)`. The runtime may accept a shorter, block-aligned range and keeps at least the final prompt token for local computation. `is_async=True` parks an accepted request until all workers finish its load.
+  * **Identity**: The runtime assigns a fresh `reservation_id` to each attempt. Keep reservation state by this identity, including when the same request is retried.
+
+* **`release_prefix_reservation(self, request: LlmRequest, reservation_id: int, start: int, end: int) -> None`**
+  * **Description**: Releases the named reservation's protection for the absolute half-open token interval `[start, end)`. The runtime releases rejected or clipped portions before transmission and the accepted portion after all workers report completion. Overlapping reservations must keep their own protection.
+  * **Lifetime**: This callback never asks the connector to interrupt an active transfer. Client cancellation after dispatch drains the load before releasing its source and destination resources.
 
 * **`request_finished(self, request: LlmRequest, cache_block_ids: list[int]) -> bool`**
   * **Description**: Called when a request completes generation.
@@ -55,6 +65,10 @@ These methods run on the leader process and drive the connector's behavior.
 
     Both example connectors walk `new_requests` only, so neither one demonstrates this.
 
+* **`request_reset(self, request: LlmRequest)`**
+  * **Description**: Optional, with a no-op default. The request's allocation has been released and it will run again from the start, unlike `request_finished`, which ends it. Any per-request state held in page indices now describes pages another request may own, so it must be dropped or rebuilt here.
+  * **When it fires**: on `KVCacheManagerV2`, from `free_resources`, which is the path a rollback or a failed admission takes. Direct preemption calls `request_finished` instead, so a connector keying state by request id sees exactly one of the two.
+
 * **`update_state_after_alloc_by_layer_group(self, request: LlmRequest, block_ids_by_layer_group: list[list[int]])`**
 * **`request_finished_by_layer_group(self, request: LlmRequest, cache_block_ids_by_layer_group: list[list[int]]) -> bool`**
   * **Description**: the per-layer-group forms of the two callbacks above, indexed by layer group id. Entry `[g][i]` is the page slot of block ordinal `i` in layer group `g`.
@@ -63,12 +77,16 @@ These methods run on the leader process and drive the connector's behavior.
 
     | Set | Models it covers |
     |---|---|
-    | per-layer-group | every model, VSWA included |
+    | per-layer-group | single-layer-group models and VSWA with KVCacheManagerV2 |
     | flat | non-VSWA, non-hybrid only |
 
-    A set is complete when both of its methods are defined. Mixing the two — one method from each — is rejected during executor bring-up, naming the method that is missing. An existing flat connector needs no change on the models it already covers: with a single layer group the base per-layer-group implementation folds back to the flat call. Hybrid / linear-attention models are not enabled for the connector yet; the per-layer-group set is the shape their cache will need. See [Running under VSWA](#running-under-vswa).
+    A set is complete when both of its methods are defined. An existing flat connector needs no change on the models it already covers: with a single layer group the base per-layer-group implementation folds back to the flat call. Hybrid / linear-attention models are not enabled for the connector yet; the per-layer-group set is the shape their cache will need. See [Running under VSWA](#running-under-vswa).
 
 ##### Running under VSWA
+
+KVCacheManagerV2 supports multiple layer groups with a connector implementing the grouped APIs below. KVCacheManagerV1 registers a single primary pool and cannot describe VSWA to a connector. Single-window SWA remains allowed with either manager.
+
+With V2, a connector that transfers KV rejects requests carrying `KvCacheRetentionConfig` when the cache has multiple layer groups: `RequestData.priorities` is a single list and cannot describe priorities per group. This is a request validation error; the service can start and process requests without an explicit retention config. Capacity-only connectors are exempt from this restriction because they do not transfer KV or emit this priority metadata. Native V2 retention without a connector remains supported across layer groups.
 
 Under variable sliding-window attention the KV cache allocates one pool per attention window size, and a page index only means something inside its own layer group. A single tensor and a single flat block list cannot describe that, so three methods have to be implemented together:
 
@@ -80,7 +98,7 @@ Under variable sliding-window attention the KV cache allocates one pool per atte
 
 Implementing the per-layer-group form of a pair is enough — the flat method it replaces does not also have to be defined.
 
-All three are checked during executor bring-up, before any request is admitted. `register_kv_cache_layout` refuses there, naming the group and region counts it could not describe, and the two scheduler methods are checked alongside it. Nothing is deferred to the first request, so a partial implementation costs a start-up failure rather than one after the model is loaded.
+The executor checks that both per-layer-group scheduler callbacks are implemented during bring-up for a multi-group cache. The worker then receives the layout through `register_kv_cache_layout`; its default implementation rejects multiple groups if only flat registration is implemented.
 
 `examples/llm-api/llm_kv_cache_connector_vswa.py` is a worked connector for this case. A VSWA connector has to do five things:
 
@@ -175,13 +193,13 @@ KV pool; the scheduler's exhaustion error says so directly when a connector is a
 
 The connector holds page indices across iterations, and `RequestData` reports only the pages appended
 since the last call. Anything that hands a slot the connector already knows about to a different
-request therefore goes unreported and corrupts the next transfer against it. Three configurations do
-that, and each is rejected at bring-up.
+request therefore requires resetting the connector state before replay. The runtime applies the
+following configuration limits at bring-up.
 
 | Configuration | Mechanism |
 |---|---|
 | Speculative decoding | Rejected draft tokens shrink a request's page list, and the freed slot goes to whichever request allocates next. The connector is never told the tail block moved. |
-| A capacity scheduler policy other than `GUARANTEED_NO_EVICT` | A destroyed-and-replayed request comes back on different pages, and the connector's per-request block delta is then measured against pages that were freed with it. |
+| A capacity scheduler policy other than `GUARANTEED_NO_EVICT` with KV cache manager V1 | V1 does not reset the connector block delta when a request is destroyed and replayed. V2 resets that state and permits replay; an active connector load retains its allocation until completion. |
 | A host or disk cache tier | Tier eviction reassigns the GPU slot. See [KV cache tiers are GPU-only under a connector](#kv-cache-tiers-are-gpu-only-under-a-connector). |
 
 The exact set the runtime refuses depends on your cache configuration; the bring-up error is
@@ -195,9 +213,9 @@ Two `RequestData` fields can be reported empty depending on the cache configurat
 | Field | When empty | Consequence |
 |---|---|---|
 | `block_hashes` | `[]` | No block-hash accessor exists on this path. Nothing in the runtime reads the field, and neither example connector uses it — both hash the token sequence themselves. A connector that keys its external store on `block_hashes` gets no key and therefore no hits and no saves; it does not mis-address a transfer. |
-| `priorities` | `None` | `KvCacheRetentionConfig` is not honoured, so every page carries the default priority. A warning is logged the first time a request carrying a retention config is reported. The gap is wider than the connector: the retention config has no effect either way in that configuration. |
+| `priorities` | `None` when the request has no explicit `KvCacheRetentionConfig` | Priority metadata is omitted; this does not imply that reused pages have default priority. For a single-group V2 cache, requests with an explicit retention config report native page priorities aligned with `new_block_ids`. Multi-group retention requests are rejected as described above. |
 
-Both are gaps to be closed rather than intended behaviour.
+The missing V2 block hashes remain a gap. Omitting priority metadata for requests without an explicit retention config is intentional.
 
 ##### Blocks with no page
 
@@ -238,16 +256,60 @@ Variable sliding-window attention is the case where that stops working, because 
 
 A model whose layers all share one sliding window stays a single layer group, so the flat callbacks still apply and such a connector is not refused. What differs is that the callbacks cover the **live window only**. Blocks the window has passed report `-1` (`BAD_PAGE_INDEX`) in place — the list stays aligned to block ordinals, so entry `i` still describes tokens `[i * tokens_per_block, (i+1) * tokens_per_block)`, but the up-front blocks carry no page and are not available to load into or save from. Filter with `valid_page_slots`, described in [Blocks with no page](#blocks-with-no-page); without it a `-1` resolves to the last page slot of the pool. A warning naming the window size is logged at start-up when a flat-only connector is attached to such a model.
 
-`get_num_new_matched_tokens` is asked once the batch for the upcoming forward pass is final. A request that is asked is therefore a request that runs, and the connector can take ownership of remote blocks in the query and release it in `request_finished`.
+##### Reserving a prefix during admission
 
-Two things are worth knowing when tuning a deployment.
+For connector implementers, scheduler participation requires three optional methods together:
+`reserve_prefix` and `release_prefix_reservation` on the scheduler, and
+`get_finished_prefix_loads` on the worker. Bring-up rejects a partial implementation. KV cache
+manager V2 enables this protocol when `SchedulerConfig.enable_prefix_aware_scheduling=True`.
+Connectors using the existing methods retain the final-batch query path.
 
-* **The runtime may honour less than you offer.** With chunked prefill the cache is allocated per context chunk, which is what bounds its memory, so an offer reaching past the current chunk requires the runtime to grow the allocation and that can fail under pressure. The runtime then serves the part it can cover and computes the rest locally. The amount actually served is what `RequestData.computed_position` reflects; the unserved remainder needs no action from the connector beyond its usual `request_finished` cleanup.
-* **The query is not part of the scheduler's budget.** The scheduler sizes a request's chunk as if the connector will serve nothing, so a served prefix reduces the work in the forward pass but does not free budget for another request in the same iteration.
+The scheduler charges compute tokens after the local and reserved external prefix. The complete
+prefix still needs destination KV pages, so a token-budget hit can remain limited by KV capacity.
+After the final admission checks, `SchedulerOutput.prefix_loads` authorizes the exact loads:
 
-Specify `enable_block_reuse=True` alongside the connector for any of this to run; see [Block reuse alongside the connector](#block-reuse-alongside-the-connector).
+| `PrefixLoad` field | Meaning |
+|---|---|
+| `reservation_id` | The identity supplied to `reserve_prefix`, also returned on completion. |
+| `request_id` | The request owning the allocation. |
+| `start`, `end` | Absolute half-open token interval to load. |
+| `is_async` | Whether the request waits outside the compute batch. |
+| `block_ids_by_layer_group` | Complete destination page lists, indexed by group and block ordinal. Filter entries through `valid_page_slots`. |
+| `tokens`, `cache_salt` | Request tokens and cache-key isolation salt. |
 
-`get_num_new_matched_tokens` is called **at most once per KV allocation**. This is the precise form of the "once per request" rule: if a request's KV cache is destroyed and the request is replayed -- which `MAX_UTILIZATION` does under memory pressure -- the replay asks again, because the pages the first answer described are gone.
+Build transfers from this collection. A confirmed async load appears here even when it is absent
+from `new_requests` and `cached_requests`, and even when the compute batch is empty. Those two
+lists continue to describe computation and its token/block deltas. The reservation itself supplies
+no permission to write destination memory.
+
+| Event | Connector and runtime behavior |
+|---|---|
+| Candidate queried | Connector protects the promised source; no transmission starts. |
+| Candidate rejected or offer shortened | Runtime releases the unused source interval. A later attempt gets a new reservation identity. |
+| Accepted load dispatched | Connector starts only the confirmed interval; runtime retains its destination allocation. |
+| Client cancels during transmission | Runtime keeps the allocation while the connector completes the load. |
+| Every worker completes | Runtime releases the source reservation, resumes a live request, or finalizes a cancelled request and frees its allocation. |
+
+Each worker reports completion after its destination writes and source reads finish. Reports are
+sent to the leader without a collective. Once every worker has reported, an ordered control item
+retires the load on all ranks before scheduling. This releases the source reservation and allows
+an async request to rejoin the compute batch, or a cancelled request to release its allocation.
+The runtime continues polling when no forward pass is scheduled. A transfer that never completes
+retains its resources; elapsed time alone cannot make pages safe to reuse.
+
+For a load admitted with computation, `wait_for_layer_load` establishes the dependency on that
+worker's transfer stream. Inference does not wait for the retirement control item.
+
+##### Legacy final-batch queries
+
+`get_num_new_matched_tokens` is called at most once per KV allocation after batch selection.
+Its offer can reduce computation for that request, but does not free token budget for another
+request in the same iteration. With chunked prefill, allocation growth can limit the served prefix;
+`RequestData.computed_position` reflects the load interval that the runtime honors.
+
+Destroying an allocation clears its connector state, so replay queries again. Specify
+`enable_block_reuse=True` alongside the connector; see
+[Block reuse alongside the connector](#block-reuse-alongside-the-connector).
 
 **Deployment note.** Under a connector, a workload that was token-bound becomes KV-bound: the connector removes forward-pass tokens but its prefix still occupies GPU pages. Lowering `max_num_tokens` to hand memory back to the KV pool is usually the right adjustment, the opposite of the guidance for a connector-free deployment.
 
@@ -280,6 +342,140 @@ These methods run on all workers (GPU processes) and interact with the actual GP
   * **Description**: Polled by the runtime to check the status of asynchronous operations.
   * **Returns**: Two lists of request IDs: those that have finished saving, and those that have finished loading.
 
+* **`get_finished_prefix_loads(self) -> list[int]`**
+  * **Description**: Reports locally completed reservation identities for loads dispatched through `SchedulerOutput.prefix_loads`, including synchronous loads. Completion means this worker has finished all reads and writes and established the required CUDA stream visibility. This method must not wait for other workers. The runtime collects reports asynchronously and distributes retirement decisions before scheduling; parked async requests resume and shared resources are released only after every worker has reported.
+  * **Compatibility**: Legacy request-ID load and save completions continue through `get_finished`.
+## Attention data parallelism
+
+Set `enable_attention_dp=True` and
+`kv_cache_config.use_kv_cache_manager_v2=True` with a connector whose **scheduler and worker
+classes both declare `supports_attention_dp = True`**. Existing connectors that
+have not opted in are rejected before construction. No extra scheduler adapter
+configuration is required: the executor creates a scheduler and worker on each
+ADP rank, including rank 0.
+
+Each adapter owns its request lookup, allocation feedback and worker metadata.
+Connector callbacks and completion polling do not perform collectives between
+ADP owners. The current ADP mapping has one attention worker per owner (model TP
+ranks still cooperate for the non-attention computation). TP without ADP keeps
+the rank-0 scheduler and waits for all attention shards to finish a transfer.
+
+Adapters can use **one shared logical storage pool**. They must use distinct
+worker endpoints and owner-scoped request/transfer IDs, while using common,
+representation-compatible content keys for reusable KV. A local block ID is a
+page slot scoped to the registered local layer group, not a global address.
+Do not partition the content namespace by ADP rank: distinguish model revision,
+KV layout/dtype, block size, complete preceding prefix and cache salt instead.
+Pool capacity and placement remain the backend's responsibility; enabling ADP
+does not turn unused peer HBM into directly usable local attention memory.
+
+The capability flag commits an implementation to these requirements:
+
+* Scheduler constructors and callbacks work on nonzero ranks and never require
+  all ADP owners to issue the same requests or call sequence.
+* Workers consume only local metadata. Dummy requests do not appear in storage
+  lookup, allocation feedback, metadata or request-finished callbacks. Empty
+  metadata is valid, including during a dummy-only forward.
+* Recovery can bind metadata and call `start_load_kv` multiple times in one
+  iteration. Each call starts only newly bound work; prior transfers keep their
+  identity and must not be launched again.
+* Completion polling (`get_finished` and `get_finished_prefix_loads`) must be
+  cheap and nonblocking: every owner is polled in recovery, as often as every
+  millisecond, including owners with a ready compute batch.
+* `get_finished` reports only IDs previously provided to that worker and only
+  after all transfers touching the corresponding local blocks have completed.
+  Cancellation is deferred until those DMA users drain; the generic API does
+  not provide a transport abort operation.
+* Prefix reservations and their completion IDs are owner-local. The runtime
+  applies `get_finished_prefix_loads` locally, without a rank-zero broadcast,
+  and includes accepted loads in cancellation, deadline and idle accounting.
+* Independently arriving writers/readers share content safely, with complete
+  publication, compatible representations and backend pinning during reads.
+
+Async loading may remove every real request from an owner's scheduled batch.
+The executor attempts to add a compute dummy so other owners can advance while
+the transfer proceeds. If the owner has no dummy capacity or sequence slot,
+it polls local transfer completion until at least one request is ready, then
+runs the already-prepared batch. Owners exchange readiness and failure status
+at an executor gate during this fallback; their V2 allocations and connector
+plans are preserved. Each outstanding asynchronous load or save has a persistent
+deadline (`kv_connector_config.transfer_timeout_sec`, default 600 seconds),
+checked during normal iterations as well as this recovery
+loop. Dummy or unrelated compute does not reset that deadline. Shutdown or
+cancellation shortens the remaining wait to at most
+`kv_connector_config.control_grace_sec` (default 60 seconds), allowing a
+healthy transfer to drain normally. These checks run at the next polling gate;
+they cannot interrupt a running forward pass or blocking callback. Both settings
+must be positive and finite, apply only to ADP, and can be increased for slower
+backends. Control grace never extends an existing transfer deadline.
+
+Shutdown continues polling outstanding saves after the last compute request
+finishes. All ADP owners participate until transfers drain, then the executor
+joins its worker and performs normal resource teardown. Cancellation likewise
+waits for transfer completion before releasing a request's KV memory. If the
+transfer exceeds the control grace, even a single canceled request can require
+an executor restart; configure the grace for the backend's expected drain time.
+
+Pending transfers keep fleet-wide polling active even after the last response,
+without requiring new traffic or a shutdown request. When no owner has pending
+work, the existing routing exchange avoids an additional transfer-status vote.
+
+A timeout or polling exception fails all owners through a rank-synchronized
+gate. Exceptions inside forward/layer hooks fail through the executor's crash
+supervisor (`start_rank_crash_kill_watchdog` / `hard_kill_on_rank_crash`),
+which propagates MPI abort or process kills to unblock peers in collectives. Ordinary error
+cleanup cannot release a request with pending connector transfers. Pending
+transfer memory has a process-wide strong owner, surviving worker shutdown and
+garbage collection. Thread/listener cleanup still runs; unsafe device/resource
+teardown is skipped. Restarting the process is required because the generic connector API cannot abort DMA safely. Request-only
+recovery would retain an unbounded number of KV pages and sequence slots after
+repeated stalls, and a backend error does not establish which transfers remain
+reliable. The conservative policy therefore stops the fleet at a bounded
+deadline instead of admitting further requests into a potentially damaged
+worker. The larger defaults allow slow storage and cancellation drains; tune
+them for the backend. Non-ADP behavior has no new transfer deadline. Workers
+must keep asynchronous start/poll callbacks nonblocking; a callback that itself
+hangs remains subject to the executor's hang detector.
+
+ADP requires `KVCacheManagerV2`; an explicit V1 selection is rejected before
+connector construction, and an automatic selection that resolves to V1 is
+rejected after the manager is built. V1 connector behavior remains unchanged.
+PP=1, CP=1 and beam width 1 are required. V2 layer-group layout and callbacks
+are used directly. A backend must implement both grouped callbacks for multiple
+layer groups; the existing layout validation remains in place. Internal host
+or disk tiers, speculative decoding and Mamba/hybrid state remain unsupported.
+This change adds no Mooncake backend, deployment configuration or capacity tuning.
+
+Select a connector through `connector_module`, `connector_scheduler_class`,
+and `connector_worker_class` as usual. Both classes must opt in; enabling ADP
+does not make an existing third-party connector owner-local automatically.
+`examples/llm-api/llm_kv_cache_connector_adp.py` provides an opted-in filesystem
+example, with stable SHA-256 keys covering the complete prefix and cache salt,
+and atomic publication of completed files. It inherits the existing example
+without changing it. Point every owner at the same `CONNECTOR_CACHE_FOLDER`,
+using a dedicated directory per model revision and KV representation.
+
+```yaml
+enable_attention_dp: true
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+kv_connector_config:
+  connector_module: llm_kv_cache_connector_adp
+  connector_scheduler_class: PersistentKvCacheConnectorLeader
+  connector_worker_class: PersistentKvCacheConnectorWorker
+```
+
+Add `examples/llm-api` to `PYTHONPATH`. The example supports one full-attention
+layer group and no chunked prefill; it demonstrates shared storage, not
+production transfer performance.
+
+* **`shutdown(self)`**
+  * **Description**: Optional, with a no-op default. Releases whatever the worker holds — store handles, registered buffers, background threads. Called once, after the executor's worker thread has joined, so no transfer can start afterwards; implementations must be idempotent. Without it a worker's resources live as long as the process, so engines built back to back in one session accumulate them.
+
+* **`capacity_only(self) -> bool`** (property)
+  * **Description**: Optional, `False` by default. Declares a worker that contributes resources to an external store but transfers no KV of its own — for example a rank that lends host memory to a shared pool other engines read and write. Must be the same on every rank; the runtime gathers it at startup and rejects a deployment whose ranks disagree. Such a worker is never asked for a lookup, a save, a prefix reservation, or a completion, and the runtime keeps its own connector bookkeeping — page-index gathers, scheduler output, the per-layer hooks — off the forward path entirely.
+
 ## Example Implementation
 
 The file `examples/llm-api/llm_kv_cache_connector.py` provides a reference implementation of a **Persistent KV Cache**.
@@ -287,17 +483,19 @@ The file `examples/llm-api/llm_kv_cache_connector.py` provides a reference imple
 ### Overview
 
 This example implements a file-system based KV cache.
-1. **Save**: When a request finishes or needs to be swapped out, its KV blocks are saved to disk as `.pt` files.
+1. **Save**: After prefill, complete computed KV blocks are saved to disk as immutable `.pt` files.
 2. **Load**: When a new request arrives with the same prompt prefix, the connector identifies the cached files and loads them back into GPU memory, skipping re-computation.
 
 ### Implementation Details
 
-* **Metadata**: The example defines a `PersistentKvCacheConnectorMetadata` dataclass containing lists of `(file_path, block_id)` tuples for both loading and saving. This simple structure allows the Scheduler to tell the Worker exactly which file corresponds to which GPU block index.
+* **Metadata**: `PersistentKvCacheConnectorMetadata` carries `(file_path, block_id)` load/save targets and accepted reservation identities. The worker returns those identities after the copies finish.
 
-* **Hashing Strategy**: The `PersistentKvCacheConnectorLeader` hashes the token sequence of a block to generate a unique filename (e.g., `hash_value.pt`). This acts as the lookup key.
+* **Source protection**: Saves publish complete files atomically and never overwrite an existing inode. `reserve_prefix` creates private hard links to these immutable files without reading KV data. Releasing a range removes only its reservation links, so another reservation keeps its source available. External cache management must preserve this immutability: remove or replace a path rather than writing into a published file.
+
+* **Hashing Strategy**: `PersistentKvCacheConnectorLeader` hashes the entire token prefix through each block, together with `cache_salt`, using SHA-256. This distinguishes identical blocks reached through different preceding tokens and remains stable across Python processes. Use separate cache directories for different models and KV layouts.
 
 * **Worker Logic**:
-  * `start_load_kv`: Iterates through the load list provided in the metadata, loads the `.pt` file to CPU, and copies it to the specific `block_id` in the GPU tensor.
+  * `start_load_kv`: Reads only accepted load targets, copies their `.pt` data to GPU with blocking copies, and records their reservation identities for `get_finished_prefix_loads`.
   * `wait_for_save`: Performs the reverse. It copies data from the GPU `block_id` to CPU and saves it to disk using `torch.save`.
 
 ### Limitations & Patterns
@@ -305,7 +503,7 @@ This example implements a file-system based KV cache.
 This example illustrates the API mechanics but has several limitations that make it unsuitable for high-performance production use without modification:
 
 1. **Blocking I/O**: The example uses `torch.load` and `torch.save` synchronously. In a real implementation, these should be offloaded to a background thread or asynchronous I/O handler to avoid stalling the GPU.
-2. **Simplified Block Matching**: The `get_num_new_matched_tokens` implementation in the example only matches full blocks. It does not handle partial cache hits.
+2. **Simplified Block Matching**: The example matches and loads complete blocks, requires one layer group, and saves only the first context chunk. It does not demonstrate chunked-prefill persistence.
 3. **FileSystem Latency**: Storing one file per block can create high filesystem overhead.
 
 ### Usage
@@ -323,3 +521,150 @@ The script demonstrates:
 3. Creating a new LLM instance with the same connector config.
 4. Generating text for the same prompt (Second run).
 5. Asserting that the outputs match, proving the state was correctly restored from the disk cache.
+
+## Mooncake store
+
+`connector: mooncake-store` is a connector shipped with TensorRT-LLM. It backs the KV cache with a
+[Mooncake](https://github.com/kvcache-ai/Mooncake) store: a pool of host memory, lent by the
+participating ranks and addressed by content, that every server joining it can read and write. A
+prefix computed by one engine is therefore replayable by another, which block reuse alone cannot do
+because it never leaves the instance that computed it.
+
+The Python bindings it needs come from `mooncake-transfer-engine-cuda13`, pinned in
+`requirements.txt` and installed with TensorRT-LLM.
+
+### Starting the pool
+
+The pool's own settings — its master's address, the transport, the key namespace — are properties of
+the pool rather than of any engine in it, so a master publishes them once as a manifest and each
+server names that file:
+
+```bash
+# Once per deployment, before any server starts.
+trtllm-serve mooncake_master --pool_file /shared/pool.json --run_dir /shared/run
+
+# Afterwards, on any node: capacity the pool actually had, and where blocks landed.
+trtllm-serve mooncake_pool_report --run_dir /shared/run
+```
+
+Each server then renders its own Mooncake client config from the manifest and exports
+`MOONCAKE_CONFIG_PATH` for the ranks it spawns. A deployment that provisions the pool itself sets
+that variable instead, and an inherited value wins over the `mooncake_store` block.
+
+### Configuring a server
+
+```yaml
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+
+kv_connector_config:
+  connector: mooncake-store
+  mooncake_store:
+    pool: file:///shared/pool.json   # the manifest, or a master's host:port
+    role: both
+    segment_size: 32GiB              # host memory each rank lends
+    model_key: qwen2-1.5b-instruct   # what the pool keys this checkpoint by
+```
+
+`examples/llm-api/configs/trtllm_mooncake_store_connector_extra.yaml` is this file ready to pass to
+`trtllm-serve --extra_llm_api_options`. `KvCacheConnectorConfig.mooncake_store` documents every
+field; two are worth calling out. `model_key` has no default, because two engines that disagree
+about it read each other's pages as their own and a model path is a poor identity — `org-a/model`
+and `org-b/model` share a directory name while meaning different weights. `segment_size` is per
+rank against a per-node memory limit, so a node's demand is `ranks_on_node × segment_size` and is
+checked against available memory at startup.
+
+### Roles
+
+Capacity and traffic are separate: every role lends the memory its config asks for, and the role
+says only what the engine then does with the pool.
+
+| `role` | Reads the pool | Writes the pool | Typical use |
+|---|---|---|---|
+| `both` | yes | yes | An aggregated server, or a context server in a disaggregated deployment |
+| `producer` | no | yes | A server that fills the pool for others |
+| `consumer` | yes | no | A server that only replays what others stored |
+| `capacity` | no | no | A generation server: it lends memory and needs no GPUDirect RDMA |
+
+`capacity` is the right role for a disaggregated generation server. Generated tokens are rarely a
+reused prefix, and prompt KV reaches decode over the cache transceiver rather than through the
+pool, so decode-side traffic would cost bandwidth for no hits. Because such a rank registers no
+page addresses with the pool, it is also exempt from everything that exists to protect them: it
+keeps its own host and disk cache tiers, including the host tier
+[`MAX_UTILIZATION` suspends pages into](#kv-cache-tiers-are-gpu-only-under-a-connector), and pays
+no per-request or per-layer connector cost.
+
+### Settings this connector overrides
+
+For a role that transfers KV, the pool *is* the deployment's offload tier, so the server's own
+tiers would claim a second share of the same node's DRAM and their page migrations would invalidate
+the addresses registered with the pool. Two settings are therefore overridden, with a log line
+naming each, rather than rejected:
+
+| Setting | Effective value | Why |
+|---|---|---|
+| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. |
+| `kv_cache_config.enable_partial_reuse` | `False` | The connector addresses whole blocks, so a partial match leaves the matched length off a block boundary and the lookup is declined — trading part of one block for every stored block of the remaining prefix. |
+
+Both are settled in the `LLM` constructor, before the ranks are spawned and before the usage report
+reads the arguments, so `trtllm-serve`, `trtllm-bench` and a direct `LLM(...)` all see the same
+settings. A `capacity` server keeps both as configured.
+
+### Restrictions
+
+Checked at startup, before any request is admitted, because each one's failure mode is KV replayed
+without all of the state it was computed with — a wrong answer rather than a slow one.
+
+Beyond beam search, attention data parallelism, speculative decoding and Mamba/hybrid models, which
+are rejected for [every connector](#a-page-slot-must-not-be-reassigned-underneath-the-connector),
+this one also rejects KV cache manager V1, context parallelism, pipeline parallelism,
+sliding-window attention, and `sparse_attention_config` with an index-V cache unless
+`sparse_disable_index_value=True`; it bypasses individual requests that carry a LoRA adapter or
+multimodal content without hashes, leaving the rest of the deployment served.
+
+### GPUDirect RDMA
+
+By default the connector registers the KV pools with Mooncake so the NIC reads and writes pages in
+GPU memory directly. A KV cache manager V2 pool is many `cuMemCreate` allocations mapped back to back,
+and no registration may cross two of them, so the connector registers one allocation at a time.
+Which registration path Mooncake then takes is decided by `WITH_NVIDIA_PEERMEM`, and each path has
+its own preconditions:
+
+| `WITH_NVIDIA_PEERMEM` | Mooncake calls | Requires | Typical failure |
+|---|---|---|---|
+| unset or nonzero (default) | `ibv_reg_mr` | the `nvidia_peermem` kernel module, and KV pools allocated with `gpuDirectRDMACapable=1` | `EFAULT` ("Bad address") |
+| `0` | `ibv_reg_dmabuf_mr` | dma-buf support in the driver and NIC stack | `EINVAL` |
+
+Under `ibv_reg_mr`, a missing module and memory without `gpuDirectRDMACapable` both fail with the
+same `EFAULT` as a range crossing two allocations, so the error code alone does not say which. The
+cache manager asks for `gpuDirectRDMACapable` and logs a warning when the platform refuses it and it
+falls back to memory without it; `nvidia_peermem` cannot register such memory, while dma-buf can.
+
+Hosts with the open kernel modules and no `nvidia_peermem`, common on GB200 and GB300, need the
+dma-buf path. When the protocol is `rdma`, `WITH_NVIDIA_PEERMEM` is unset, neither `nvidia_peermem`
+nor the legacy `nv_peer_mem` module is loaded, and every visible device reports dma-buf support, the
+connector sets `WITH_NVIDIA_PEERMEM=0` itself and logs a warning saying so. A value the deployment
+sets is never overridden.
+
+Mooncake reads `WITH_NVIDIA_PEERMEM` once per process, when the first Mooncake client starts, so the
+connector only chooses for that first client. A later client that registers the KV pools over RDMA
+fails at startup when the path Mooncake already read is not the one it needs, for example after a
+TCP client started first on a host without `nvidia_peermem`. In a process that starts more than one
+Mooncake client, export the variable before the first one.
+
+A failed registration fails startup with a report of what the driver says about each range. At
+debug log level (`TLLM_LOG_LEVEL=debug`) the same report is logged before registering.
+
+The pools are registered once, at startup, and stay registered until shutdown. That is only valid
+while the memory behind them stays mapped, which is why `enable_kv_pool_rebalance` is
+[ignored under a connector](#kv-cache-tiers-are-gpu-only-under-a-connector): a rebalance remaps
+pool memory, and every range would have to be unregistered before it is unmapped and registered
+again afterwards.
+
+### Without GPUDirect RDMA
+
+A host without `nvidia_peermem` usually needs only `WITH_NVIDIA_PEERMEM=0`, which the connector
+selects on its own where it can. When neither path is available, set `stage_through_host: true` to
+copy pages through a pinned host buffer instead, at the cost of a copy each way. A `capacity` server
+needs neither, since it registers no pages.

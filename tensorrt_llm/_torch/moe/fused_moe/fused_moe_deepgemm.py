@@ -735,7 +735,7 @@ def deepgemm_fp8_group_blockwise_gemm(
 
     # Transform SFA and SFB into compute-required layout
 
-    deep_gemm.fp8_m_grouped_gemm_nt_masked((a, sfa), (b, sfb),
+    deep_gemm.m_grouped_fp8_gemm_nt_masked((a, sfa), (b, sfb),
                                            d,
                                            masked_m,
                                            expected_m,
@@ -756,14 +756,7 @@ def set_strides(workspace: torch.Tensor, g: int, m: int, k: int):
 class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
     """``deepgemm.cuda.grouped_gemm.fp8_block_scales``.
 
-    DeepGEMM masked grouped GEMM over FP8 block scales, SM100/SM103/SM107. One
-    class carries the identity and the whole contract: construction, the
-    pooled memory buffers, workspace sizing, eligibility, quantization, and
-    ``run_moe``. That is the shape ``MOE_DEVELOPER_GUIDE.md`` asks for while
-    a backend supports a single quantization format -- an abstract parent
-    would carry no identity, implement nothing, and have one subclass.
-
-    ``DeepGemmFusedMoE`` below is an alias onto this class.
+    DeepGEMM masked grouped GEMM over FP8 block scales, SM100/SM103/SM107.
 
     Args:
         num_experts (int): Number of experts in the MoE layer.
@@ -1005,7 +998,6 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         For DeepGemm with has_deepseek_fp8_block_scales:
         - Quantization is deferred to run_moe (after permutation)
         - WAR: FP8 block scales doesn't support permutation of quantized inputs
-        - Similar to CuteDslFusedMoE (see fused_moe_cute_dsl.py:242-253)
         """
         x_sf = None
         if self.has_deepseek_fp8_block_scales:
@@ -1039,8 +1031,6 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
 
         Returns:
             final_hidden_states tensor.
-
-        Note: Similar to CuteDslFusedMoE.run_moe_fp8_block_scales (fused_moe_cute_dsl.py:360-434)
         """
         x = ctx.x
         token_selected_experts = ctx.token_selected_experts

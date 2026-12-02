@@ -7,8 +7,9 @@ from __future__ import annotations
 import functools
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Tuple
 
+import numpy as np
 import torch
 
 import tensorrt_llm
@@ -20,18 +21,27 @@ from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.logger import logger
 
+from ..offload import (
+    SparseOffloadState,
+    allocate_sparse_offload_state,
+    get_sparse_offload_metadata_layers,
+    validate_sparse_offload_batch,
+)
+from ..params import use_self_sampling_gvr
 from .cache_manager import is_dsa_cache_manager
 from .indexer import (
     _DG_SCHEDULE_BLOCK_KV,
     Indexer,
     IndexerPrefillChunkMetadata,
+    _atom_ctx_offsets,
     _compute_slot_mappings,
     _effective_compress_ratio_divisor,
-    _pick_dsl_expand,
+    _pick_dsl_split,
     _select_indexer_compress_ratio,
+    use_cute_dsl_paged_mqa_logits,
 )
 from .kernels import fused_dsa_decode_metadata
-from .params import DSAMetadataParams, use_self_sampling_gvr
+from .params import DSAMetadataParams
 
 ModelConfig = tensorrt_llm.bindings.ModelConfig
 
@@ -71,12 +81,24 @@ def build_req_idx_per_token(seq_lens: torch.Tensor, num_tokens: int) -> torch.Te
 class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     """Attention metadata for DSA (Dense Sparse Attention) with indexer state."""
 
+    # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
+    mixed_precision_block_offsets_redirect: ClassVar[bool] = False
+    # The ragged rows are sized with the expanded indexer buffers, built from
+    # the device-window KV bound and refreshed between the indexer updates.
+    uses_base_ragged_row_hooks: ClassVar[bool] = False
+    # The DSA target validated for ragged verification is DeepSeek-V4, whose KV
+    # compressor metadata helpers the engine compiles at warmup and requires.
+    needs_ragged_compressor_warmup: ClassVar[bool] = True
     sparse_metadata_params: Optional[DSAMetadataParams] = None
     use_fp8_ds_mla: bool = field(default=False, init=False)
     # Store reference to indexer for preparation stage
     indexer: Optional["Indexer"] = None
     # Chunked prefill metadata for indexer (prefill-only, no CUDA graph needed)
     indexer_prefill_chunks: Optional[List[IndexerPrefillChunkMetadata]] = None
+    # (local q_begin, local q_end, per-rank sizes) when indexer_prefill_chunks
+    # cover only this TP rank's share of the context query tokens; the top-k
+    # results are then all-gathered once after the chunks.
+    indexer_prefill_q_split: Optional[Tuple[int, int, List[int]]] = None
     # Max chunk size for two-level chunking:
     # 1. Request-level: Pack multiple small requests into one chunk (up to indexer_max_chunk_size)
     # 2. Intra-request: Split large requests into Q-blocks when seq_len > max_chunk_size
@@ -91,14 +113,21 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     max_draft_tokens: int = 0
     # Indexer head dimension
     indexer_head_dim: int = 128
-    # Indexer quant block size
+    # Elements per four-byte scale word, matching Indexer.prepare().
     indexer_quant_block_size: int = 128
     # Enable indexer skip for short sequences
     enable_indexer_skip: bool = False
+    # Build the skip-indexer dense top-k table on the device instead of the host. A model
+    # sets this on the metadata it is given; the default keeps the host build.
+    dense_topk_on_device: bool = False
     shared_topk_indices: Optional[torch.Tensor] = None
     indexer_skip_topk: bool = False
     in_mtp_draft_loop: bool = False
     mtp_num_accepted: Optional[torch.Tensor] = None
+    # Set by on_update_kv_lens(skip_indexer_schedule=True): the DeepGEMM MQA-logits schedule, the
+    # 2D/expanded indexer KV lengths and the GVR row order were left untouched. Legal only if no
+    # MQA-logits + TopK pass runs before the next full rebuild; the indexer asserts via this marker.
+    indexer_schedule_stale: bool = False
     # Whether skip the indexer for context requests
     skip_indexer_for_ctx_reqs: bool = False
     # Whether skip the indexer for generation requests
@@ -118,16 +147,72 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # (otherwise the populated buffers would mismatch the kernel reshape).
     dsl_expand_factor: int = 1
     dsl_atom: int = 1
+    # In-kernel uneven split (``_pick_dsl_split``): atom count, the window it
+    # was picked for, and the per-atom causal stagger on device. Its schedule
+    # reuses ``kv_lens_expanded_cuda`` / ``scheduler_metadata_buffer_expanded``.
+    dsl_kernel_atoms: int = 1
+    dsl_kernel_next_n: int = 0
+    dsl_atom_ctx_offsets: Optional[torch.Tensor] = None
+    dsl_atom_ctx_offsets_key: Tuple[int, int] = (0, 0)
     # Compression ratio for KV tokens
     compress_ratios: List[int] = field(default_factory=lambda: [1])
     # Number of compressed KV tokens for context requests
     num_ctx_kv_tokens: int = 0
     gen_indexer_kv_lens_cuda_runtime: Optional[torch.Tensor] = None
+    # Rebound by on_update_kv_lens(); the decode graph recomputes it.
+    graph_temporary_attrs: ClassVar[FrozenSet[str]] = frozenset(
+        {"gen_indexer_kv_lens_cuda_runtime"}
+    )
     # Temporal-GVR prior state: allocated only when the two-level dispatch
     # selects the temporal engine (the self-sampling engine keeps no
     # cross-step state).
     needs_gvr_prior: bool = field(default=False, init=False)
     gvr_prior_indices: Optional[torch.Tensor] = field(default=None, init=False)
+    # Query tokens per generation request for a uniform runtime tier. Zero
+    # falls back to the static draft-token ceiling.
+    runtime_tokens_per_gen_step: int = 0
+
+    @property
+    def has_mixed_precision_high_rows(self) -> bool:
+        """Whether this batch reads and writes the selected rows of a mixed-precision high layer
+        through the high page table (the sparse backends' way; dense attention redirects block
+        offsets instead)."""
+        return self.mixed_precision_high_block_table is not None
+
+    @property
+    def gen_token_stride(self) -> int:
+        stride = int(self.runtime_tokens_per_gen_step)
+        return stride if stride > 0 else 1 + self.max_draft_tokens
+
+    def update_indexer_kv_lens_2d(self, gen_kv_lens: torch.Tensor) -> torch.Tensor:
+        """Fill and return the active query-width view of persistent storage."""
+        width = min(self.gen_token_stride, self.kv_lens_cuda_2d.shape[1])
+        context_lens = self.kv_lens_cuda_2d[: self.num_generations, :width]
+        context_lens.copy_(gen_kv_lens.unsqueeze(-1).expand(-1, width))
+        return context_lens
+
+    def gen_token_repeat_list(self) -> List[int]:
+        if not self.is_ragged_verify:
+            return [self.gen_token_stride] * self.num_generations
+        return list(self.ragged_verify_lens)
+
+    def gen_token_repeats(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        return torch.tensor(self.gen_token_repeat_list(), dtype=torch.long, device=device)
+
+    def expand_per_gen_token(self, values: torch.Tensor, dim: int = 0) -> Tuple[torch.Tensor, int]:
+        """Repeat request values once per generation query token."""
+        repeats = self.gen_token_repeat_list()
+        num_tokens = sum(repeats)
+        if not self.is_ragged_verify:
+            return values.repeat_interleave(self.gen_token_stride, dim=dim), num_tokens
+        if values.device == self.gen_token_repeats_cuda.device:
+            repeats_dev = self.gen_token_repeats_cuda[: self.num_generations]
+        else:
+            repeats_dev = torch.tensor(repeats, dtype=torch.long, device=values.device)
+        return (
+            values.repeat_interleave(repeats_dev, dim=dim, output_size=num_tokens),
+            num_tokens,
+        )
 
     def __init__(self, *args, **kwargs):
         """Initialize DSA metadata with SM count and indexer chunk size."""
@@ -160,6 +245,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._group_remap_struct = None
         self._group_remap_struct_kv_id = 0
         self._group_remap_batched = {}
+        self._skipped_topk_groups: dict[int, int] = {}  # leader -> exclusive end layer
         self.num_ctx_mla_kv_tokens = 0
         self.nvfp4_mla_context_fp8_scratch = None
         self._radix_rows_per_sequence = 1
@@ -168,6 +254,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if not isinstance(sparse_metadata_params, DSAMetadataParams):
             raise ValueError("DSA sparse attention metadata params are not set")
         self.indexer_max_chunk_size = sparse_metadata_params.indexer_max_chunk_size
+
+    @property
+    def use_cute_dsl_paged_mqa_logits(self) -> bool:
+        """The Indexer's decision: the config flag gated on SM100 and cutlass-dsl."""
+        return use_cute_dsl_paged_mqa_logits(
+            self.sparse_metadata_params.use_cute_dsl_paged_mqa_logits
+        )
 
     def __post_init__(self):
         """Allocate indexer K-cache buffers and heuristic TopK metadata."""
@@ -233,8 +326,94 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.create_buffers_for_mla_rope_append(capture_graph=capture_graph)
         self.create_buffers_for_indexer(capture_graph=capture_graph)
         self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
+        self._init_dsa_sparse_offload_state()
+
+    def _offloads_dsa_latent(self) -> bool:
+        """Whether attention reads a DSA cache manager's MLA latent through the offload arena."""
+        return self.sparse_metadata_params.enable_kv_cache_offload and is_dsa_cache_manager(
+            self.kv_cache_manager
+        )
+
+    def _init_dsa_sparse_offload_state(self) -> None:
+        """Validate the fixed offload configuration and allocate its persistent state.
+
+        Besides the shared offload state, the MLA latent writer gets a one-token
+        page table [1, B, 2, 1] and per-token write slots [B]: the writer stores
+        each request's new latent row at its arena write row through them. An
+        NVFP4 latent is dequantized for attention into the state's FP8 scratch.
+        """
+        self.sparse_offload_state: Optional[SparseOffloadState] = None
+        self.sparse_latent_block_offsets: Optional[torch.Tensor] = None
+        self.sparse_latent_write_slots: Optional[torch.Tensor] = None
+        self.sparse_offload_attn_indices: Optional[torch.Tensor] = None
+        self.sparse_offload_stream: Optional[torch.cuda.Stream] = None
+        self.sparse_offload_write_pending: Optional[int] = None
+        self.sparse_offload_fetch_pending: Optional[int] = None
+        self.sparse_offload_next_shared_layer: dict[int, int] = {}
+        if not self._offloads_dsa_latent():
+            return
+        self.sparse_offload_stream = torch.cuda.Stream()
+        self.sparse_offload_start_event = torch.cuda.Event()
+        self.sparse_offload_write_event = torch.cuda.Event()
+        self.sparse_offload_fetch_event = torch.cuda.Event()
+        manager = self.kv_cache_manager
+        layers = get_sparse_offload_metadata_layers(self)
+        local_layers = manager.pp_layers
+        indexer_mask = manager.indexer_k_cache_local_layer_mask
+        self.sparse_offload_next_shared_layer = {
+            previous: following
+            for previous, following, has_indexer in zip(
+                local_layers, local_layers[1:], indexer_mask[1:]
+            )
+            if not has_indexer and previous in layers and following in layers
+        }
+        batch = manager.max_batch_size
+
+        def allocate(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            return self.get_empty(
+                self.cuda_graph_buffers,
+                shape,
+                dtype=dtype,
+                cache_name=f"dsa_sparse_offload_{name}",
+                capture_graph=self.is_cuda_graph,
+            )
+
+        # Native fetch always processes every Batch row, including for smaller
+        # graph profiles. Its selection width is fixed by the layer's sparse_cache.
+        self.sparse_offload_state = allocate_sparse_offload_state(
+            allocate,
+            layers,
+            max_batch_size=batch,
+            topk=self.sparse_mla_topk,
+            nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
+        )
+        self.sparse_latent_block_offsets = allocate(
+            "latent_block_offsets", (1, batch, 2, 1), torch.int32
+        )
+        self.sparse_latent_block_offsets.fill_(-1)
+        self.sparse_latent_write_slots = allocate("latent_write_slots", (batch,), torch.int32)
+        self.sparse_latent_write_slots.fill_(-1)
+        self.sparse_offload_attn_indices = allocate(
+            "attn_indices", (batch, self.sparse_mla_topk), torch.int32
+        )
+
+    def _validate_dsa_sparse_offload_batch(self) -> None:
+        """Reject batches offload cannot run, on the host before any model writes.
+
+        An offloading worker only decodes, one query token per request.
+        """
+        self.sparse_offload_state.prepared = False
+        validate_sparse_offload_batch(self.num_contexts, self.seq_lens, self.seq_lens_kv)
+
+    def _has_mixed_precision_staging(self) -> bool:
+        # No staging: attention reads the gather's FP8 scratch.
+        return False
 
     def prepare(self):
+        self._validate_ragged_verification()
+        if self.sparse_offload_state is not None:
+            self._validate_dsa_sparse_offload_batch()
+            self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._invalidate_pool_view_cache()
 
@@ -255,6 +434,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         else:
             kv_lens = cached_token_lens + self.seq_lens_kv
 
+        kv_lens = self._prepare_device_window_kv_lens(kv_lens)
+
         # For mla_rope_append_paged_kv_assign_q
         self.prepare_for_mla_rope_append(cached_token_lens, kv_lens)
 
@@ -272,6 +453,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
         # Prepare metadata for indexer
         Indexer.prepare(metadata=self)
+
+        if self.sparse_offload_state is not None:
+            self.kv_cache_manager.prepare_sparse_offload(
+                self.sparse_offload_state, self.request_ids, beam_width=self.beam_width
+            )
+
+    @property
+    def _max_verify_window(self) -> int:
+        """The anchor and every draft of the current draft length, which a runtime
+        tier may keep below the sizing cap."""
+        return 1 + self.max_draft_tokens
 
     def prepare_for_draft_forward(self) -> dict | None:
         """Select native DSA indexer metadata for a draft forward."""
@@ -308,15 +500,22 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # CUDA graph capture, so the target and draft segments of the graph
         # bake distinct addresses (like draft_kv_cache_block_offsets) and no
         # graph-recorded copy from a transient host buffer is needed.
-        self.host_indexer_k_cache_block_offsets = self.host_draft_indexer_k_cache_block_offsets
-        self.indexer_k_cache_block_offsets = self.draft_indexer_k_cache_block_offsets
-        self.host_slot_mapping_fp8 = self.host_draft_slot_mapping_fp8
-        self.slot_mapping_fp8 = self.draft_slot_mapping_fp8
-        self.host_slot_mapping_scale = self.host_draft_slot_mapping_scale
-        self.slot_mapping_scale = self.draft_slot_mapping_scale
-        self.block_table = self.draft_block_table
-        self.block_table_expanded = self.draft_block_table_expanded
-        self.host_block_table_expanded = self.host_draft_block_table_expanded
+        self.swap_for_draft(
+            "host_indexer_k_cache_block_offsets", self.host_draft_indexer_k_cache_block_offsets
+        )
+        self.swap_for_draft(
+            "indexer_k_cache_block_offsets", self.draft_indexer_k_cache_block_offsets
+        )
+        self.swap_for_draft("host_slot_mapping_fp8", self.host_draft_slot_mapping_fp8)
+        self.swap_for_draft("slot_mapping_fp8", self.draft_slot_mapping_fp8)
+        self.swap_for_draft("host_slot_mapping_scale", self.host_draft_slot_mapping_scale)
+        self.swap_for_draft("slot_mapping_scale", self.draft_slot_mapping_scale)
+        self.swap_for_draft("block_table", self.draft_block_table)
+        self.swap_for_draft("block_table_expanded", self.draft_block_table_expanded)
+        self.swap_for_draft("host_block_table_expanded", self.host_draft_block_table_expanded)
+        # recompute_context_kv_gather_mappings() rebinds the aliases below.
+        self.record_draft_swap("slot_mapping_fp8_fullkv")
+        self.record_draft_swap("slot_mapping_scale_fullkv")
         self._invalidate_pool_view_cache()
 
         # Recording a capture executes no kernels, so the draft mappings only
@@ -338,22 +537,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if saved_state is None:
             return
 
-        self.host_indexer_k_cache_block_offsets = saved_state["host_indexer_k_cache_block_offsets"]
-        self.indexer_k_cache_block_offsets = saved_state["indexer_k_cache_block_offsets"]
-        self.host_slot_mapping_fp8 = saved_state["host_slot_mapping_fp8"]
-        self.host_slot_mapping_scale = saved_state["host_slot_mapping_scale"]
-        self.slot_mapping_fp8 = saved_state["slot_mapping_fp8"]
-        self.slot_mapping_scale = saved_state["slot_mapping_scale"]
-        self.block_table = saved_state["block_table"]
-        self.block_table_expanded = saved_state["block_table_expanded"]
-        self.host_block_table_expanded = saved_state["host_block_table_expanded"]
+        # restore_draft_swaps() has already rebound the swapped fields.
         self._invalidate_pool_view_cache()
-        if "slot_mapping_fp8_fullkv" in saved_state:
-            self.slot_mapping_fp8_fullkv = saved_state["slot_mapping_fp8_fullkv"]
-            self.slot_mapping_scale_fullkv = saved_state["slot_mapping_scale_fullkv"]
-        else:
-            # The draft recomputation rebound the aliases to the draft tensors;
-            # point them back at the restored target tensors.
+        if "slot_mapping_fp8_fullkv" not in saved_state:
+            # Without cached-KV context MLA the aliases track the target mappings.
             self.slot_mapping_fp8_fullkv = self.slot_mapping_fp8
             self.slot_mapping_scale_fullkv = self.slot_mapping_scale
 
@@ -427,7 +614,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if cr not in (1, 4):
             return
         try:
-            from tensorrt_llm._torch.cute_dsl_kernels.blackwell.top_k import (
+            from tensorrt_llm._torch.kernels.blackwell.top_k import (
                 gvr_topk_decode_self_sampling_host as _ss_host,
             )
         except ImportError:
@@ -443,14 +630,20 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         msl_c = int(self.get_indexer_max_seq_len())
         # Prefill leg first: the decode-stride guard below may return early for
         # an odd msl_c, but the DeepGEMM prefill stride is always 256-aligned.
+        # forwarded only when enabled (keeps the default warmup calls unchanged)
+        det_kw = (
+            {"deterministic": True}
+            if getattr(self.sparse_metadata_params, "gvr_deterministic_topk", False)
+            else {}
+        )
         try:
-            _ss_host.warmup_prefill(int(top_k), max(msl_c, 32768))
+            _ss_host.warmup_prefill(int(top_k), max(msl_c, 32768), **det_kw)
         except torch.cuda.OutOfMemoryError:
             logger.warning(
                 "self-sampling GVR prefill warmup ran out of memory; prefill "
                 "engines will JIT-compile lazily on first touch instead."
             )
-        if self.sparse_metadata_params.use_cute_dsl_paged_mqa_logits:
+        if self.use_cute_dsl_paged_mqa_logits:
             # mirror the DSL paged-MQA arena stride (rows round up to 256
             # elements). A drift here only degrades warmup to unused keys —
             # dispatch still lazy-JITs the true key outside capture.
@@ -472,6 +665,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 next_n=int(next_n),
                 num_rows_list=tuple(sorted(rows)),
                 row_stride=row_stride,
+                **det_kw,
             )
         except torch.cuda.OutOfMemoryError:
             # warmup is best-effort: the dispatch works without it (engines
@@ -481,19 +675,23 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 "will JIT-compile lazily on first touch instead."
             )
 
-    def on_update_kv_lens(self) -> None:
+    def on_update_kv_lens(self, skip_indexer_schedule: bool = False) -> None:
         # After changing the kv_lens/kv_lens_cuda, we may need to update other metadatas.
-        # Especially for the changes in the _preprocess_inputs() of model_engine.py.
+        # Especially for the changes in DecoderInputPreparer.preprocess_inputs().
         #
         # NOTE:
         # In overlap scheduler + speculative decoding, kv_lens_cuda can be corrected at runtime
-        # (inside _preprocess_inputs) to account for variable accepted tokens. The indexer
+        # (inside preprocess_inputs) to account for variable accepted tokens. The indexer
         # slot_mapping_* buffers also depend on these effective cached lengths. If we do not
         # refresh slot mappings here, indexer K-cache updates can be written with stale offsets.
+        #
+        # skip_indexer_schedule leaves the indexer's MQA-logits schedule as is; see
+        # indexer_schedule_stale for what that covers and when it is legal.
+        self.indexer_schedule_stale = skip_indexer_schedule
 
         super().on_update_kv_lens()
 
-        # _preprocess_inputs() also uses this as a general hook to "invalidate per-forward-pass
+        # preprocess_inputs() also uses this as a general hook to "invalidate per-forward-pass
         # caches so they are recomputed (and captured) on every _forward_step". Invalidate the
         # pool_view cache here so it is recomputed on the next
         # transform_local_topk_and_prepare_pool_view() call.
@@ -525,6 +723,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self.seq_lens_cuda[: self.num_seqs], self.num_tokens
             ).to(self.req_idx_per_token.dtype)
 
+        # The overlap correction may have changed request KV lengths after
+        # prepare(); rebuild each ragged row's causal extent on device.
+        if self.enable_ragged_verification:
+            self.refresh_ragged_row_kv_lens()
+            self.refresh_token_major_gen_rows()
+
+        # Uncached DSA prefill aliases these scatter maps as gather maps.
         if self.kv_cache_manager is not None and self.num_tokens > 0 and not fused_eligible:
             seq_lens = self.seq_lens_cuda[: self.num_seqs]
             # Runtime cached lengths after overlap/spec-dec correction.
@@ -551,7 +756,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 req_indices,
                 index_head_dim,
                 self._tokens_per_block,
-                self.kv_cache_manager.quant_block_size,
+                self.indexer_quant_block_size,
                 data_bytes_per_token=data_bytes_per_token,
             )
             self.slot_mapping_fp8[: self.num_tokens] = fp8_indices
@@ -576,54 +781,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                     dtype=torch.int64,
                     out=self.gen_cached_token_indptr[1 : self.num_generations + 1],
                 )
-            gen_kv_lens = self.kv_lens_cuda[self.num_contexts : self.num_seqs]
-            gen_indexer_kv_lens = self.get_indexer_kv_lens(gen_kv_lens)
-            self.gen_indexer_kv_lens_cuda_runtime = gen_indexer_kv_lens
-            next_n_cap = self.kv_lens_cuda_2d.shape[1]
-            self.kv_lens_cuda_2d[: self.num_generations, :next_n_cap].copy_(
-                gen_indexer_kv_lens.unsqueeze(-1).expand(-1, next_n_cap)
-            )
-            scheduler_metadata_buffer = get_paged_mqa_logits_metadata(
-                gen_indexer_kv_lens.view(-1, 1), _DG_SCHEDULE_BLOCK_KV, self.num_sms
-            )
-            self.scheduler_metadata_buffer.copy_(scheduler_metadata_buffer, non_blocking=True)
-            if self.max_draft_tokens > 0 and not self.use_expanded_buffers_for_mtp:
-                scheduler_metadata_buffer_full_next_n = get_paged_mqa_logits_metadata(
-                    self.kv_lens_cuda_2d[: self.num_generations, :next_n_cap],
-                    _DG_SCHEDULE_BLOCK_KV,
-                    self.num_sms,
-                )
-                self.scheduler_metadata_buffer_full_next_n.copy_(
-                    scheduler_metadata_buffer_full_next_n, non_blocking=True
-                )
-            if self.use_expanded_buffers_for_mtp:
-                num_draft_tokens = 1 + self.max_draft_tokens
-                num_tokens = self.num_generations * num_draft_tokens
-                kv_lens_expanded = torch.stack([gen_indexer_kv_lens] * num_draft_tokens, dim=0)
-                self.kv_lens_expanded_cuda[:num_tokens] = (
-                    kv_lens_expanded.transpose(0, 1).contiguous().flatten()
-                )
-                scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
-                    self.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
-                    _DG_SCHEDULE_BLOCK_KV,
-                    self.num_sms,
-                )
-                self.scheduler_metadata_buffer_expanded.copy_(
-                    scheduler_metadata_buffer_expanded, non_blocking=True
-                )
-            if self.expand_for_dsl and self.dsl_expand_factor > 1:
-                expand_factor = self.dsl_expand_factor
-                num_tokens = self.num_generations * expand_factor
-                gen_kv_lens_expanded = gen_indexer_kv_lens.repeat_interleave(expand_factor)
-                self.kv_lens_expanded_cuda[:num_tokens].copy_(gen_kv_lens_expanded)
-                scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
-                    self.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
-                    _DG_SCHEDULE_BLOCK_KV,
-                    self.num_sms,
-                )
-                self.scheduler_metadata_buffer_expanded.copy_(
-                    scheduler_metadata_buffer_expanded, non_blocking=True
-                )
+        if self.num_generations > 0 and not skip_indexer_schedule:
+            self._rebuild_indexer_schedule()
 
         if fused_eligible:
             if not getattr(self, "_fused_dsa_meta_armed", False):
@@ -635,8 +794,70 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self._fused_dsa_meta_armed = True
             self._run_fused_dsa_decode_metadata()
 
-        self._compute_kv_lens_row_reorder()
+        if not skip_indexer_schedule:
+            self._compute_kv_lens_row_reorder()
         self.prepare_dense_topk_indices(self.kv_lens_cuda, device=True)
+
+    def _rebuild_indexer_schedule(self) -> None:
+        """Rebuild what the indexer's MQA-logits + TopK pass reads from the gen KV lengths:
+        the DeepGEMM schedule(s), the 2D/expanded indexer KV lengths and their runtime copy."""
+        gen_kv_lens = self.kv_lens_cuda[self.num_contexts : self.num_seqs]
+        gen_indexer_kv_lens = self.get_indexer_kv_lens(gen_kv_lens)
+        self.gen_indexer_kv_lens_cuda_runtime = gen_indexer_kv_lens
+        scheduler_context_lens = self.update_indexer_kv_lens_2d(gen_indexer_kv_lens)
+        scheduler_metadata_buffer = get_paged_mqa_logits_metadata(
+            gen_indexer_kv_lens.view(-1, 1), _DG_SCHEDULE_BLOCK_KV, self.num_sms
+        )
+        self.scheduler_metadata_buffer.copy_(scheduler_metadata_buffer, non_blocking=True)
+        if (
+            self.max_draft_tokens > 0
+            and not self.use_expanded_buffers_for_mtp
+            and not self.use_cute_dsl_paged_mqa_logits
+        ):
+            scheduler_metadata_buffer_full_next_n = get_paged_mqa_logits_metadata(
+                scheduler_context_lens.contiguous(),
+                _DG_SCHEDULE_BLOCK_KV,
+                self.num_sms,
+            )
+            self.scheduler_metadata_buffer_full_next_n.copy_(
+                scheduler_metadata_buffer_full_next_n, non_blocking=True
+            )
+        if self.use_expanded_buffers_for_mtp:
+            kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_indexer_kv_lens)
+            self.kv_lens_expanded_cuda[:num_tokens].copy_(kv_lens_expanded)
+            scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
+                self.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
+                _DG_SCHEDULE_BLOCK_KV,
+                self.num_sms,
+            )
+            self.scheduler_metadata_buffer_expanded.copy_(
+                scheduler_metadata_buffer_expanded, non_blocking=True
+            )
+        if self.expand_for_dsl and self.dsl_kernel_atoms > 1:
+            num_rows = self.num_generations * self.dsl_kernel_atoms
+            atom_lens = gen_indexer_kv_lens.unsqueeze(1) - self.dsl_atom_ctx_offsets
+            self.kv_lens_expanded_cuda[:num_rows].copy_(atom_lens.reshape(-1))
+            scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
+                self.kv_lens_expanded_cuda[:num_rows].view(-1, 1),
+                _DG_SCHEDULE_BLOCK_KV,
+                self.num_sms,
+            )
+            self.scheduler_metadata_buffer_expanded.copy_(
+                scheduler_metadata_buffer_expanded, non_blocking=True
+            )
+        if self.expand_for_dsl and self.dsl_expand_factor > 1:
+            expand_factor = self.dsl_expand_factor
+            num_tokens = self.num_generations * expand_factor
+            gen_kv_lens_expanded = gen_indexer_kv_lens.repeat_interleave(expand_factor)
+            self.kv_lens_expanded_cuda[:num_tokens].copy_(gen_kv_lens_expanded)
+            scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
+                self.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
+                _DG_SCHEDULE_BLOCK_KV,
+                self.num_sms,
+            )
+            self.scheduler_metadata_buffer_expanded.copy_(
+                scheduler_metadata_buffer_expanded, non_blocking=True
+            )
 
     def _run_fused_dsa_decode_metadata(self):
         """Fill req_idx_per_token + slot mappings + gen indptrs via one Triton
@@ -670,13 +891,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             max_query_len=1 + self.max_draft_tokens,
             tokens_per_block=self._tokens_per_block,
             index_head_dim=index_head_dim,
-            quant_block_size=self.kv_cache_manager.quant_block_size,
+            quant_block_size=self.indexer_quant_block_size,
             data_bytes_per_token=data_bytes_per_token,
         )
 
     def _compute_kv_lens_row_reorder(self) -> None:
         """Prepare the longest-job-first GVR row order once per forward step."""
-        next_n = 1 + self.max_draft_tokens
+        next_n = self.gen_token_stride
         if self.needs_gvr_prior and self.num_generations * next_n >= 2 * self.num_sms:
             gen_kv_lens = self.kv_lens_cuda[self.num_contexts : self.num_seqs]
             order = torch.argsort(gen_kv_lens, descending=True).to(torch.int32)
@@ -692,8 +913,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.num_ctx_cached_tokens = 0
         self.max_gen_seq_len = 1
 
-        # device
-        self.on_update_kv_lens()
+        # device. Inside an index-sharing draft loop every call here prepares either a
+        # TopK-reuse draft step or the post-loop target forward, which rebuilds in
+        # _preprocess_inputs: the indexer schedule is never read before its next full rebuild.
+        skip_indexer_schedule = (
+            self.in_mtp_draft_loop and self.sparse_metadata_params.mtp_index_share
+        )
+        self.on_update_kv_lens(skip_indexer_schedule=skip_indexer_schedule)
 
     # Create buffers for mla_rope_append_paged_kv_assign_q
     def create_buffers_for_mla_rope_append(self, capture_graph=False):
@@ -756,7 +982,35 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.nvfp4_mla_compact_indices = None
         if getattr(self.kv_cache_manager, "dtype", None) != tensorrt_llm.bindings.DataType.NVFP4:
             return
+        if self._offloads_dsa_latent():
+            # Offloaded rows are dequantized into the offload state's scratch instead.
+            return
+        from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
 
+        if prims_ts_reads_nvfp4_mla_records(self):
+            # PrimTS reads the records in place, so generation gathers no FP8 rows. A layer
+            # that gathers nevertheless calls ensure_nvfp4_mla_generation_buffers().
+            return
+        self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
+
+    def ensure_nvfp4_mla_generation_buffers(self) -> None:
+        """Allocate the gather outputs for a layer that gathers after creation left them out.
+
+        Creation decides without the attention layers. A layer whose FMHA list lacks the PrimTS
+        record reader (skip-correction, an unsupported head count) gathers although the metadata
+        expected the records to be read in place. The first such step allocates the rows, in
+        eager execution: CUDA graph capture needs their addresses fixed beforehand.
+        """
+        if self.nvfp4_mla_fp8_scratch is not None and self.nvfp4_mla_compact_indices is not None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "NVFP4 MLA gather buffers must be allocated during eager warmup, not under "
+                "CUDA graph capture"
+            )
+        self._allocate_nvfp4_mla_generation_buffers(capture_graph=self.is_cuda_graph)
+
+    def _allocate_nvfp4_mla_generation_buffers(self, capture_graph=False):
         # MTP verifies the current token and max_draft_tokens draft tokens for
         # every generation request. Each query row has its own TopK selection,
         # so the dequantized FP8 rows and compact offsets must cover the full
@@ -834,6 +1088,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.indexer_skip_topk = False
         self.in_mtp_draft_loop = False
         self.mtp_num_accepted = None
+        self.indexer_schedule_stale = False
 
         # Indexer metadata
         # Separate slot mappings for non-interleaved layout (flat byte indices)
@@ -1029,16 +1284,21 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # Create expanded buffers for MTP support
         self.create_expanded_buffers(capture_graph=capture_graph)
 
+    @property
+    def _draft_sizing_cap(self) -> int:
+        """Process-wide draft ceiling used only for persistent buffer sizing."""
+        return max(self._draft_alloc_cap, self.max_draft_tokens)
+
     def _create_kv_lens_2d_buffer(self, capture_graph=False):
         """Pre-allocated buffer for the DeepGEMM 2D context_lens API.
 
-        Avoids per-forward .expand().contiguous() allocations that break CUDA
-        graphs. The buffer is written in-place via .copy_() inside
-        on_update_kv_lens so its address stays stable across replays.
+        Preparation and on_update_kv_lens fill the persistent backing storage
+        in place. Scheduling receives a contiguous view at the active runtime
+        query width, which may be smaller than the allocation ceiling.
         """
         self.kv_lens_cuda_2d = self.get_empty(
             self.cuda_graph_buffers,
-            (self.max_num_sequences, 1 + self.max_draft_tokens),
+            (self.max_num_sequences, 1 + self._draft_sizing_cap),
             cache_name="kv_lens_cuda_2d",
             dtype=torch.int32,
             capture_graph=capture_graph,
@@ -1049,7 +1309,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         """Create expanded KV-length and block-table buffers for speculative decoding."""
         self.kv_lens_expanded_cuda = self.get_empty(
             self.cuda_graph_buffers,
-            (self.max_num_sequences * (1 + self.max_draft_tokens),),
+            (self.max_num_sequences * (1 + self._draft_sizing_cap),),
             cache_name="kv_lens_expanded_cuda",
             dtype=torch.int32,
             capture_graph=capture_graph,
@@ -1059,10 +1319,15 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             device="cpu",
             pin_memory=prefer_pinned(),
         )
+        self.gen_token_repeats_cuda = None
+        self.host_gen_token_repeats = None
+        self._reset_ragged_verification_buffers()
+        if self.enable_ragged_verification:
+            self._create_ragged_verification_buffers(self.cuda_graph_buffers, capture_graph)
         self.block_table_expanded = self.get_empty(
             self.cuda_graph_buffers,
             [
-                self.max_num_sequences * (1 + self.max_draft_tokens),
+                self.max_num_sequences * (1 + self._draft_sizing_cap),
                 self.kv_cache_manager.max_blocks_per_seq,
             ],
             cache_name="block_table_expanded",
@@ -1078,7 +1343,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.draft_block_table_expanded = self.get_empty(
                 self.cuda_graph_buffers,
                 [
-                    self.max_num_sequences * (1 + self.max_draft_tokens),
+                    self.max_num_sequences * (1 + self._draft_sizing_cap),
                     self.draft_kv_cache_manager.max_blocks_per_seq,
                 ],
                 cache_name="draft_block_table_expanded",
@@ -1097,6 +1362,23 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
+
+    def _create_ragged_verification_buffers(self, buffers, capture_graph: bool) -> None:
+        """Allocate persistent row layouts required only by ragged verification."""
+        # Stable-address repeat vector used by in-graph ragged expansions.
+        self.gen_token_repeats_cuda = self.get_empty(
+            buffers,
+            (self.max_num_sequences,),
+            cache_name="gen_token_repeats_cuda",
+            dtype=torch.int64,
+            capture_graph=capture_graph,
+        )
+        self.host_gen_token_repeats = torch.empty_like(
+            self.gen_token_repeats_cuda,
+            device="cpu",
+            pin_memory=prefer_pinned(),
+        )
+        super()._create_ragged_verification_buffers(buffers, capture_graph)
 
     # This function is only used to create the expanded buffers when the max_draft_tokens is changed.
     # TODO: remove this function once fp8_paged_mqa_logits supports an arbitrary number of MTP draft tokens.
@@ -1130,17 +1412,20 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             rows_per_sequence = max(rows_per_sequence, spec_tree_manager._internal_buf_dim)
         resize_radix_workspace = rows_per_sequence != self._radix_rows_per_sequence
         self._radix_rows_per_sequence = rows_per_sequence
+        self._draft_alloc_cap = max(int(max_total_draft_tokens), self._draft_alloc_cap)
         capture_graph = self.is_cuda_graph
         max_gen_tokens = self.max_num_sequences * (1 + self.max_draft_tokens)
         if (
             self.nvfp4_mla_fp8_scratch is not None
             and self.nvfp4_mla_fp8_scratch.shape[0] != max_gen_tokens
         ):
-            self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
-        if self.kv_lens_cuda_2d.shape[1] != 1 + self.max_draft_tokens:
+            # Resize what exists, whether creation or a gathering layer allocated it.
+            self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
+        previous_cap = int(getattr(self, "_expanded_alloc_draft_cap", -1))
+        allocation_cap = max(self._draft_sizing_cap, previous_cap)
+        if allocation_cap > previous_cap:
+            self._expanded_alloc_draft_cap = allocation_cap
             self._create_kv_lens_2d_buffer(capture_graph=capture_graph)
-        init_shape = self.kv_lens_expanded_host.shape[0]
-        if self.max_num_sequences * (1 + self.max_draft_tokens) != init_shape:
             self.create_expanded_buffers(capture_graph=capture_graph)
         if resize_radix_workspace:
             self._create_radix_aux_buffers(capture_graph)
@@ -1189,6 +1474,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # retained across idle steps. Python-only -> safe under graph replay
         # (replay does not re-run this).
         self._group_remap_batched.clear()
+        self._skipped_topk_groups = {}
         self.nvfp4_mla_context_fp8_scratch = None
 
     def _ensure_pool_view_cached(self):
@@ -1228,6 +1514,52 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         self._cached_kv_mgr_id = id(kv_cache_manager)
         self._pool_cache_valid = True
+
+    def skip_shared_topk_copy(
+        self, local_layer_idx: int, topk_shape: tuple[int, ...], *, group_remap: bool
+    ) -> bool:
+        """Record whether this leader skips publishing generation TopK for its followers.
+
+        Offload and mixed-precision readers still need the local TopK values.
+        Keep the copy until the current cache manager's group layout is built.
+        """
+        self._skipped_topk_groups.pop(local_layer_idx, None)
+        if not group_remap:
+            return False
+        struct = self._group_remap_struct
+        shared_topk_indices = self.shared_topk_indices
+        if (
+            self.in_mtp_draft_loop
+            or self.sparse_metadata_params.enable_kv_cache_offload
+            or self.has_mixed_precision_high_rows
+            or struct is None
+            or self._group_remap_struct_kv_id != id(self.kv_cache_manager)
+            or shared_topk_indices is None
+        ):
+            return False
+        leader_of = struct.get("leader_of")
+        if (
+            leader_of is None
+            or not 0 <= local_layer_idx < len(leader_of)
+            or leader_of[local_layer_idx] != local_layer_idx
+        ):
+            return False
+        if struct["group_active"].get(local_layer_idx, False) and topk_shape == (
+            self.num_tokens - self.num_ctx_tokens,
+            shared_topk_indices.shape[1],
+        ):
+            self._skipped_topk_groups[local_layer_idx] = (
+                local_layer_idx + struct["group_size"][local_layer_idx]
+            )
+            return True
+        return False
+
+    def check_shared_topk_fallback(self, local_layer_idx: int) -> None:
+        for leader, end in self._skipped_topk_groups.items():
+            if leader < local_layer_idx < end:
+                raise RuntimeError(
+                    f"DSA layer {local_layer_idx} needs local TopK, but leader {leader} skipped the copy"
+                )
 
     def _ensure_group_remap_struct(self):
         """Build (once) the static full+shared indexer group layout used by the
@@ -1389,32 +1721,63 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # TODO:
         # - Drop this sm90 branch (and the expanded buffers) once
         #   fp8_paged_mqa_logits supports an arbitrary next_n on sm90 too.
-        use_dsl = self.sparse_metadata_params.use_cute_dsl_paged_mqa_logits
-        self.use_expanded_buffers_for_mtp = (
-            not use_dsl and self.max_draft_tokens > 1 and get_sm_version() == 90
+        use_dsl = self.use_cute_dsl_paged_mqa_logits
+        if not self.is_ragged_verify:
+            self._ragged_num_rows = 0
+            self._attn_num_rows = 0
+        else:
+            # The DSL paged-MQA path reconstructs rows from one scalar window
+            # and cannot express a per-request split.
+            use_dsl = False
+            assert not self.is_spec_decoding_enabled, (
+                "ragged verification requires dense spec-decoding metadata to be disabled"
+            )
+
+        self.use_expanded_buffers_for_mtp = not use_dsl and (
+            self.is_ragged_verify or (self.max_draft_tokens > 1 and get_sm_version() == 90)
         )
         if self.use_expanded_buffers_for_mtp:
-            # Expand kv_lens_cuda (only generation)
-            num_tokens = self.num_generations * (1 + self.max_draft_tokens)
+            if self.is_ragged_verify:
+                n_gen = self.num_generations
+                self.host_gen_token_repeats[:n_gen].copy_(
+                    torch.tensor(self.gen_token_repeat_list(), dtype=torch.int64)
+                )
+                self.gen_token_repeats_cuda[:n_gen].copy_(
+                    self.host_gen_token_repeats[:n_gen], non_blocking=True
+                )
+
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
-            gen_kv_lens_expanded = torch.stack([gen_kv_lens] * (1 + self.max_draft_tokens), dim=0)
-            gen_kv_lens_expanded = gen_kv_lens_expanded.transpose(0, 1).contiguous().flatten()
+            gen_kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_kv_lens)
             self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
             self.kv_lens_expanded_cuda[:num_tokens].copy_(
                 self.kv_lens_expanded_host[:num_tokens], non_blocking=True
             )
 
-            self._refresh_expanded_block_table(1 + self.max_draft_tokens)
+            if self.kv_cache_manager is not None and self.num_generations > 0:
+                max_len = self.host_indexer_k_cache_block_offsets.shape[1]
+                gen_blocks = self.host_indexer_k_cache_block_offsets[
+                    self.num_contexts : self.num_seqs, :max_len
+                ]
+                expanded_blocks, _ = self.expand_per_gen_token(gen_blocks, dim=0)
+                self.host_block_table_expanded[:num_tokens, :max_len].copy_(expanded_blocks)
+                self.block_table_expanded[:num_tokens].copy_(
+                    self.host_block_table_expanded[:num_tokens], non_blocking=True
+                )
+                self.block_table_expanded.clamp_(min=0)
+
+            if self.is_ragged_verify:
+                self._prepare_ragged_row_kv_lens(kv_lens)
+                self._prepare_token_major_gen_rows(kv_lens)
 
         self.expand_for_dsl = (
             use_dsl and self.kv_cache_manager is not None and self.max_draft_tokens >= 1
         )
         if self.expand_for_dsl and self.num_generations > 0:
-            next_n = 1 + self.max_draft_tokens
+            next_n = self.gen_token_stride
             kernel_atoms = (1, 2, 3) if self.kv_cache_manager.use_fp4 else (1, 2, 3, 4)
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             max_ctx = int(gen_kv_lens.max().item()) if gen_kv_lens.numel() else 0
-            expand_factor, atom = _pick_dsl_expand(
+            expand_factor, atom, kernel_split_atoms = _pick_dsl_split(
                 next_n,
                 batch_size=self.num_generations,
                 max_ctx=max_ctx,
@@ -1423,6 +1786,25 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             )
             self.dsl_expand_factor = expand_factor
             self.dsl_atom = atom
+            self.dsl_kernel_atoms = kernel_split_atoms
+            self.dsl_kernel_next_n = next_n
+            if kernel_split_atoms > 1:
+                offsets = _atom_ctx_offsets(next_n, kernel_split_atoms)
+                if self.dsl_atom_ctx_offsets_key != (next_n, kernel_split_atoms):
+                    # Built outside graph capture; on_update_kv_lens only subtracts.
+                    self.dsl_atom_ctx_offsets = torch.tensor(
+                        offsets, dtype=torch.int32, device="cuda"
+                    )
+                    self.dsl_atom_ctx_offsets_key = (next_n, kernel_split_atoms)
+                num_rows = self.num_generations * kernel_split_atoms
+                atom_lens = gen_kv_lens.unsqueeze(1) - torch.tensor(
+                    offsets, dtype=gen_kv_lens.dtype, device=gen_kv_lens.device
+                )
+                atom_lens = atom_lens.reshape(-1)
+                self.kv_lens_expanded_host[:num_rows].copy_(atom_lens)
+                self.kv_lens_expanded_cuda[:num_rows].copy_(
+                    self.kv_lens_expanded_host[:num_rows], non_blocking=True
+                )
             if expand_factor > 1:
                 num_tokens = self.num_generations * expand_factor
                 gen_kv_lens_expanded = gen_kv_lens.repeat_interleave(expand_factor)
@@ -1433,26 +1815,57 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self._refresh_expanded_block_table(expand_factor)
         else:
             self.dsl_expand_factor = 1
-            self.dsl_atom = 1 + self.max_draft_tokens
+            self.dsl_atom = self.gen_token_stride
+            self.dsl_kernel_atoms = 1
+
+    def apply_device_ragged_layout(
+        self,
+        verify_lens: torch.Tensor,
+        req_idx: torch.Tensor,
+        kv_correction: torch.Tensor,
+    ) -> None:
+        """Install device-selected windows, including the indexer's row maps."""
+        super().apply_device_ragged_layout(verify_lens, req_idx, kv_correction)
+        num_contexts = self.num_contexts
+        num_rows = self._ragged_num_rows
+        self.gen_token_repeats_cuda[: self.num_generations] = verify_lens.to(torch.int64)
+        token_start = self.num_ctx_tokens
+        token_end = token_start + num_rows
+        self.req_idx_per_token[token_start:token_end] = (req_idx + num_contexts).to(
+            self.req_idx_per_token.dtype
+        )
+        width = min(
+            self.indexer_k_cache_block_offsets.shape[-1],
+            self.block_table_expanded.shape[-1],
+        )
+        self.block_table_expanded[:num_rows, :width] = (
+            self.indexer_k_cache_block_offsets[num_contexts : self.num_seqs, :width]
+            .index_select(0, req_idx)
+            .clamp_(min=0)
+        )
 
     def _refresh_expanded_block_table(self, repeat_factor: Optional[int] = None):
         """Refresh the active cache's expanded INDEX_KEY page table."""
         if self.kv_cache_manager is None or self.num_generations == 0:
             return
+        use_runtime_layout = False
         if repeat_factor is None:
             if self.use_expanded_buffers_for_mtp:
-                repeat_factor = 1 + self.max_draft_tokens
+                use_runtime_layout = True
             elif self.expand_for_dsl and self.dsl_expand_factor > 1:
                 repeat_factor = self.dsl_expand_factor
             else:
                 return
 
-        num_tokens = self.num_generations * repeat_factor
         max_len = self.host_indexer_k_cache_block_offsets.shape[1]
         gen_block_tensor = self.host_indexer_k_cache_block_offsets[
             self.num_contexts : self.num_seqs, :max_len
         ]
-        expanded_blocks = gen_block_tensor.repeat_interleave(repeat_factor, dim=0)
+        if use_runtime_layout:
+            expanded_blocks, num_tokens = self.expand_per_gen_token(gen_block_tensor, dim=0)
+        else:
+            num_tokens = self.num_generations * repeat_factor
+            expanded_blocks = gen_block_tensor.repeat_interleave(repeat_factor, dim=0)
         self.host_block_table_expanded[:num_tokens, :max_len].copy_(
             expanded_blocks, non_blocking=True
         )
@@ -1521,7 +1934,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             )
         else:
             self.skip_indexer_for_gen_reqs = False
-        self.prepare_dense_topk_indices(kv_lens)
+        if self.dense_topk_on_device:
+            self.prepare_dense_topk_indices(
+                kv_lens.to(self.seq_lens_cuda.device, non_blocking=True), device=True
+            )
+        else:
+            self.prepare_dense_topk_indices(kv_lens)
 
     def prepare_for_mla_rope_append(self, cached_token_lens: torch.Tensor, kv_lens: torch.Tensor):
         if self.num_contexts > 0:
@@ -1583,10 +2001,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def prepare_for_indices_conversion(self):
         # Build req_idx_per_token for topk_indices conversion
         # Use pinned staging buffer to avoid pageable H2D memcpy
-        self.host_req_idx_per_token[: self.num_tokens] = torch.repeat_interleave(
-            torch.arange(self.num_seqs, dtype=torch.int32),
-            self.seq_lens,
-            dim=0,
+        self.host_req_idx_per_token.numpy()[: self.num_tokens] = np.repeat(
+            np.arange(self.num_seqs, dtype=np.int32), self.seq_lens.numpy()
         )
         self.req_idx_per_token[: self.num_tokens].copy_(
             self.host_req_idx_per_token[: self.num_tokens],

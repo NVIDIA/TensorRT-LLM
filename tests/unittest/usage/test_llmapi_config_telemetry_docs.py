@@ -63,7 +63,7 @@ def _load_manifest_generator() -> ModuleType:
 def _sample_manifest() -> dict[str, list[dict[str, object]]]:
     # Keep both mapping levels unsorted so the test exercises recursive key sorting.
     return {
-        "TrtLlmArgs": [],
+        "ZArgs": [],
         "TorchLlmArgs": [
             {
                 "path": "flag",
@@ -182,10 +182,10 @@ def test_manifest_generator_subprocess_resolves_local_source_without_pythonpath(
     (usage_package.parent / "__init__.py").write_text("")
     (usage_package / "__init__.py").write_text("")
     (usage_package / "llmapi_config.py").write_text(
-        "def golden_manifest():\n    return {'TorchLlmArgs': [], 'TrtLlmArgs': []}\n"
+        "def golden_manifest():\n    return {'TorchLlmArgs': [], 'ZArgs': []}\n"
     )
     manifest_path = usage_package / "llm_args_golden_manifest.json"
-    committed = json.dumps({"TorchLlmArgs": [], "TrtLlmArgs": []}, indent=2, sort_keys=True) + "\n"
+    committed = json.dumps({"TorchLlmArgs": [], "ZArgs": []}, indent=2, sort_keys=True) + "\n"
     manifest_path.write_text(committed)
 
     environment = os.environ.copy()
@@ -366,6 +366,61 @@ def test_kv_cache_compression_discriminator_captures_both_algorithms() -> None:
             assert private_path not in config_json
             assert private_path not in metadata_json
         assert metadata["capture_succeeded"] is True
+
+
+@pytest.mark.parametrize("residual_dim", (0, 64))
+def test_cold_page_rope_residual_dim_captures_only_supported_values(residual_dim) -> None:
+    from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig, TorchLlmArgs
+    from tensorrt_llm.usage.llmapi_config import (
+        build_capture_manifest,
+        collect_llm_api_config_payloads,
+    )
+
+    field_path = "kv_cache_compression_config.nvfp4_residual_dim"
+    entry = next(item for item in build_capture_manifest(TorchLlmArgs) if item.path == field_path)
+    assert entry.capture_types == ("literal",)
+    args = TorchLlmArgs(
+        model="/model",
+        kv_cache_compression_config=ColdPageQuantizationCompressionConfig(
+            nvfp4_residual_dim=residual_dim,
+        ),
+    )
+    config_json, metadata_json = collect_llm_api_config_payloads(args)
+    assert json.loads(config_json)[field_path] == residual_dim
+    assert json.loads(metadata_json)["capture_succeeded"] is True
+
+
+@pytest.mark.parametrize("bits", [2, 3])
+def test_turboquant_cold_page_captures_format_options_but_not_the_seed(bits) -> None:
+    from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig, TorchLlmArgs
+    from tensorrt_llm.usage.llmapi_config import (
+        build_capture_manifest,
+        collect_llm_api_config_payloads,
+    )
+
+    prefix = "kv_cache_compression_config."
+    entries = {item.path: item for item in build_capture_manifest(TorchLlmArgs)}
+    assert set(entries[prefix + "quant"].allowed_values) == {"nvfp4", "turboquant"}
+    assert entries[prefix + "turboquant_bits"].capture_types == ("float",)
+    # The seed is an arbitrary high-cardinality integer, so it is not captured.
+    assert prefix + "turboquant_seed" not in entries
+
+    seed = 918273645
+    args = TorchLlmArgs(
+        model="/model",
+        kv_cache_compression_config=ColdPageQuantizationCompressionConfig(
+            quant="turboquant",
+            turboquant_bits=bits,
+            turboquant_seed=seed,
+        ),
+    )
+    config_json, metadata_json = collect_llm_api_config_payloads(args)
+    captured = json.loads(config_json)
+    assert captured[prefix + "quant"] == "turboquant"
+    assert captured[prefix + "turboquant_bits"] == bits
+    assert str(seed) not in config_json
+    assert str(seed) not in metadata_json
+    assert json.loads(metadata_json)["capture_succeeded"] is True
 
 
 def _small_models():
