@@ -83,11 +83,11 @@ public:
     {
     }
 
-    /// Self-attention writes this call's K/V into the cache. A paged prefill on a page size only
-    /// the trtllm-gen kernels outside this op read is left to those kernels.
+    /// Self-attention updates K/V unless a Q-only context reads existing paged K/V.
+    /// A paged prefill on a page size only the external trtllm-gen kernels read is left to them.
     [[nodiscard]] static bool checkParams(FmhaParams const& p, bool isGen)
     {
-        if (!p.fwd.update_kv_cache && !p.is_cross)
+        if (!p.fwd.update_kv_cache && !p.is_cross && !p.isReadOnlyQOnlyContext(isGen))
         {
             return false;
         }
