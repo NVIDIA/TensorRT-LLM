@@ -2089,6 +2089,11 @@ class PyExecutor:
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and not connector.capacity_only
 
+    @property
+    def _can_finish_disagg_on_first_token(self) -> bool:
+        return (self.kv_cache_transceiver is not None
+                and not self._kv_connector_moves_kv)
+
     @staticmethod
     def _validate_dwdp_managers(dwdp_manager: Optional[DwdpManager],
                                 dense_dwdp_manager: Optional[DenseDwdpManager],
@@ -10133,8 +10138,7 @@ class PyExecutor:
                         table_size,
                         self.model_engine.original_max_total_draft_tokens,
                         can_finish_disagg_on_first_token=(
-                            self.kv_cache_transceiver is not None
-                            and not self._kv_connector_moves_kv),
+                            self._can_finish_disagg_on_first_token),
                     )
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
@@ -12957,7 +12961,7 @@ class PyExecutor:
         must decide the same way, or one would schedule a request another
         closed out.
         """
-        if self.kv_cache_transceiver is None or self._kv_connector_moves_kv:
+        if not self._can_finish_disagg_on_first_token:
             # Without a transceiver no request receives KV. A connector that
             # moves KV is handed a finished request's blocks only on the batch
             # path (_save_kv_to_connector_async).
