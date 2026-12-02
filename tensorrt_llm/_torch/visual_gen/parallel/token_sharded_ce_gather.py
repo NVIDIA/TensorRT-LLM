@@ -402,8 +402,9 @@ class CeAllGather(CeWorkspace):
         """Push this rank's rows into every peer's slot ``slot`` and raise the ready flags.
 
         ``x_fp8`` is ``[m, K]`` float8_e4m3fn, ``x_sf`` its ``(m, P)`` int32 packed scales in any
-        stride layout (re-strided with one small copy when not MN-major). Enqueues only. The
-        host checks come first, so a refusal leaves the slot idle; the boundary is open (the
+        stride layout (re-strided with one small copy when not MN-major). Eager calls agree on
+        workspace state before enqueueing; capture only enqueues. The host checks come first,
+        so a refusal leaves the slot idle; the boundary is open (the
         ready flags owed, a capture noted) before the first copy is enqueued.
         """
         self._check_slot(slot)

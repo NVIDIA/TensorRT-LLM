@@ -85,7 +85,7 @@ class _Transport:
         else:
             self.events.append("completion fence")
 
-    def ready(self):
+    def ready(self, *, control_group=None):
         self.events.append("recover")
         return self.recoverable
 
@@ -99,6 +99,7 @@ def _symmetric_close(monkeypatch: pytest.MonkeyPatch) -> None:
         states[:] = [state] * len(states)
 
     monkeypatch.setattr(ws.dist, "all_gather_object", gather)
+    monkeypatch.setattr(ws.dist, "get_backend", lambda group: "gloo")
 
 
 def _workspace():
@@ -199,6 +200,58 @@ def test_workspace_boundary_preserves_interrupt_when_reset_fails(
     assert caught.value is interruption
     assert not any(workspace._in_flight)
     assert workspace._boundary is None and workspace._needs_recovery
+
+
+def test_workspace_owns_cpu_control_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    ce = _Transport()
+    ce.pool.timeout_ms = 1000
+    ce.pool.group = object()
+    control = object()
+    created, destroyed, used = [], [], []
+
+    def create(**kwargs: object) -> object:
+        created.append(kwargs)
+        return control
+
+    def gather(states: list, state: tuple, group: object) -> None:
+        used.append(group)
+        states[:] = [state] * len(states)
+
+    monkeypatch.setattr(ws.dist, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(ws.dist, "get_process_group_ranks", lambda group: [2, 3])
+    monkeypatch.setattr(ws.dist, "new_group", create)
+    monkeypatch.setattr(ws.dist, "destroy_process_group", destroyed.append)
+    monkeypatch.setattr(ws.dist, "all_gather_object", gather)
+    workspace = ws.CeWorkspace(ce, 2, 0, torch.device("cpu"), slots=2)
+    workspace.drain()
+    workspace.close()
+    workspace.close()
+    assert created == [
+        dict(
+            ranks=[2, 3],
+            backend="gloo",
+            timeout=timedelta(seconds=1),
+            use_local_synchronization=True,
+        )
+    ]
+    assert used == [control, control] and destroyed == [control]
+
+
+def test_workspace_capture_has_no_host_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace, ce = _workspace()
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("capture must not enter host agreement or recovery")
+
+    monkeypatch.setattr(ws, "_is_capturing", lambda: True)
+    monkeypatch.setattr(ws.dist, "all_gather_object", unexpected)
+    monkeypatch.setattr(ce, "ready", unexpected)
+    with workspace.boundary(0):
+        workspace.open(0, [])
+    assert workspace._captured
+    workspace._needs_recovery = True
+    with pytest.raises(RuntimeError, match="Recover CE eagerly"):
+        workspace.drain()
 
 
 def test_workspace_capture_blocks_growth_and_recovery(monkeypatch):
@@ -338,11 +391,87 @@ class _CollectivePool(_Pool):
 
 
 class _CollectiveTransport(_Transport):
-    def ready(self) -> bool:
+    def ready(self, *, control_group=None) -> bool:
         self.events.append("recover")
         verdicts = [False] * self.pool.world_size
-        ws.dist.all_gather_object(verdicts, self.recoverable, group=self.pool.group)
+        ws.dist.all_gather_object(verdicts, self.recoverable, group=control_group)
         return all(verdicts)
+
+
+def _exercise_collective_drain(rank: int, control_group: ws.dist.ProcessGroup) -> None:
+    for outcome in (
+        "idle",
+        "completed",
+        "recover",
+        "refuse",
+        "mixed",
+        "active",
+        "capture",
+        "close",
+    ):
+        ce = _CollectiveTransport()
+        ce.recoverable = outcome != "refuse" or rank == 0
+        workspace = ws.CeWorkspace(ce, 2, rank, torch.device("cpu"), slots=2)
+        workspace._control_group = control_group
+        if outcome != "idle":
+            with patch.object(ws, "_is_capturing", return_value=outcome == "capture"):
+                workspace.open(0, [(1 - rank, 0)])
+                if outcome == "completed" or (outcome == "mixed" and rank == 1):
+                    workspace.done(0)
+                elif outcome != "active" or rank == 0:
+                    workspace.reset()
+        with torch.inference_mode():
+            if outcome == "active":
+                with pytest.raises(RuntimeError, match="in flight"):
+                    workspace.drain()
+            elif outcome == "close":
+                with pytest.raises(RuntimeError, match="different lifecycle operations"):
+                    if rank == 0:
+                        workspace.drain()
+                    else:
+                        workspace.close()
+            elif outcome in ("mixed", "capture"):
+                with pytest.raises(RuntimeError, match="restart the process group") as caught:
+                    workspace.drain()
+                assert not isinstance(caught.value, ws.CeUnavailableError)
+            elif outcome == "refuse":
+                with pytest.raises(ws.CeUnavailableError, match="could not recover"):
+                    workspace.drain()
+            else:
+                workspace.drain()
+        assert ("recover" in ce.events) == (outcome in ("recover", "refuse"))
+        if outcome in ("idle", "completed", "recover"):
+            assert not workspace._needs_recovery
+            with workspace.boundary(1):
+                workspace.open(1, [(1 - rank, 1)])
+            workspace.close()
+            assert ce.pool.released
+
+
+def _exercise_transport_recovery(rank: int, control_group: ws.dist.ProcessGroup) -> None:
+    # Run the transport's host preflight with simulated GPU work and real Gloo agreement.
+    for outcome in ("recover", "disabled", "epoch", "launch", "unmatched"):
+        transport = ws.CeTransport.__new__(ws.CeTransport)
+        transport.pool = SimpleNamespace(world_size=2, rank=rank, group=object())
+        transport._expected = None
+        transport._enabled = outcome != "disabled" or rank == 0
+        transport._completed = int(outcome == "epoch" and rank == 1)
+        transport._unfinished = True
+        transport._can_drain = True
+        transport._launch_pending = outcome == "launch" and rank == 1
+        transport._sent = set()
+        transport._received = {(1, 0)} if outcome == "unmatched" and rank == 0 else set()
+        finished = []
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(transport, "_finish", lambda: finished.append(True)),
+        ):
+            if outcome == "unmatched":
+                with pytest.raises(RuntimeError, match="lacks a matching signal"):
+                    transport.ready(control_group=control_group)
+            else:
+                assert transport.ready(control_group=control_group) == (outcome == "recover")
+        assert bool(finished) == (outcome == "recover")
 
 
 def _collective_shutdown_worker(rank: int, rendezvous: str) -> None:
@@ -354,6 +483,12 @@ def _collective_shutdown_worker(rank: int, rendezvous: str) -> None:
         timeout=timedelta(seconds=20),
     )
     try:
+        control_group = ws.dist.new_group(backend="gloo", timeout=timedelta(seconds=20))
+        try:
+            _exercise_collective_drain(rank, control_group)
+            _exercise_transport_recovery(rank, control_group)
+        finally:
+            ws.dist.destroy_process_group(control_group)
         for peer_state in (
             "interrupted_capture",
             "completed_capture",
@@ -366,15 +501,13 @@ def _collective_shutdown_worker(rank: int, rendezvous: str) -> None:
             ce.pool = _CollectivePool()
             ce.recoverable = peer_state == "both_eager"
             workspace = ws.CeWorkspace(ce, 2, rank, torch.device("cpu"), slots=2)
-            with patch.object(
-                ws,
-                "_is_capturing",
-                return_value=not (
-                    peer_state == "both_eager" or (rank == 1 and peer_state == "eager")
-                ),
-            ):
+            # Seed uneven prior capture/eager states without entering eager agreement.
+            with patch.object(ws, "_is_capturing", return_value=True):
                 if rank == 0 or peer_state != "idle":
                     workspace.open(0, [(1 - rank, 0)])
+                    workspace._capturing = not (
+                        peer_state == "both_eager" or (rank == 1 and peer_state == "eager")
+                    )
                     if rank == 1 and peer_state == "completed_capture":
                         workspace.done(0)
                     elif rank == 0 or peer_state != "active":

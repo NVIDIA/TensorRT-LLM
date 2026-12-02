@@ -16,6 +16,7 @@
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from datetime import timedelta
 from typing import NamedTuple, TypeVar, cast
 
 import torch
@@ -37,7 +38,8 @@ class CeUnavailableError(RuntimeError):
     """Collective transport recovery refused further use of the CE path."""
 
 
-class _WorkspaceCloseState(NamedTuple):
+class _WorkspaceState(NamedTuple):
+    phase: str
     in_flight: bool
     needs_recovery: bool
     interrupted_capture: bool
@@ -49,6 +51,9 @@ class CeWorkspace:
 
     Slots select payload storage; boundaries are serialized on the compute stream. The
     transport owns copy streams, ready flags, completion fencing and interrupted recovery.
+    Construction and eager drain points are collective on the TP ranks. A Gloo control
+    group keeps host agreement independent of pending CUDA waits; capture uses no host
+    collectives. All ranks must enter eager drain points in the same order.
     """
 
     def __init__(
@@ -76,6 +81,16 @@ class CeWorkspace:
         self._interrupted_capture = False
         self._closed = False
         self._boundary: AbstractContextManager[None] | None = None
+        self._owns_control_group = dist.get_backend(self.pool.group) != "gloo"
+        self._control_group = self.pool.group
+        if self._owns_control_group:
+            with torch.inference_mode(False):
+                self._control_group = dist.new_group(
+                    ranks=dist.get_process_group_ranks(self.pool.group),
+                    backend="gloo",
+                    timeout=timedelta(milliseconds=self.pool.timeout_ms or DEFAULT_TIMEOUT_MS),
+                    use_local_synchronization=True,
+                )
 
     def _covers(self, slot_nbytes: int, slots: int) -> bool:
         """Whether the pool's current allocation holds ``slots`` slots of ``slot_nbytes`` bytes
@@ -207,14 +222,53 @@ class CeWorkspace:
         finally:
             self._in_flight = [False] * self.slots
 
+    def _local_state(self, phase: str) -> _WorkspaceState:
+        return _WorkspaceState(
+            phase,
+            any(self._in_flight),
+            self._needs_recovery,
+            self._interrupted_capture,
+            self._capturing,
+        )
+
+    def _agree_state(self, phase: str) -> list[_WorkspaceState]:
+        local = self._local_state(phase)
+        states = [local] * self.world_size
+        dist.all_gather_object(states, local, group=self._control_group)
+        if any(state.phase != phase for state in states):
+            raise RuntimeError(
+                "CE workspace ranks entered different lifecycle operations; "
+                "restart the process group."
+            )
+        return states
+
+    @torch.inference_mode(False)
     def drain(self) -> None:
-        """Finish interrupted work before preparing, reallocating or releasing its storage."""
-        if any(self._in_flight):
-            raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
-        if self._needs_recovery:
-            if _is_capturing():
+        """Collectively agree before eager reuse or recovery; perform local checks in capture.
+
+        Every rank participates even when its own previous boundary completed. Mixed
+        completion and interrupted captures are refused before entering transport recovery.
+        A lost peer still requires restarting the group at its control-group deadline.
+        """
+        if _is_capturing():
+            if any(self._in_flight):
+                raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
+            if self._needs_recovery:
                 raise RuntimeError("Recover CE eagerly before capturing another boundary.")
-            if not self.ce.ready():
+            return
+        states = self._agree_state("drain")
+        if any(state.in_flight for state in states):
+            raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
+        interrupted = [state for state in states if state.needs_recovery]
+        if interrupted:
+            if len(interrupted) != self.world_size or any(
+                state.interrupted_capture for state in interrupted
+            ):
+                raise RuntimeError(
+                    "CE workspace has inconsistent or captured interrupted boundaries; "
+                    "restart the process group."
+                )
+            if not self.ce.ready(control_group=self._control_group):
                 raise CeUnavailableError("shared CE transport could not recover the boundary")
             self._needs_recovery = False
             self._interrupted_capture = False
@@ -231,14 +285,7 @@ class CeWorkspace:
             return
         if _is_capturing():
             raise RuntimeError("Close CE eagerly after retiring all CUDA graphs.")
-        local = _WorkspaceCloseState(
-            any(self._in_flight),
-            self._needs_recovery,
-            self._interrupted_capture,
-            self._capturing,
-        )
-        states = [local] * self.world_size
-        dist.all_gather_object(states, local, group=self.pool.group)
+        states = self._agree_state("close")
         if any(state.in_flight for state in states):
             raise RuntimeError(
                 "CE workspace has a boundary in flight; call done() or reset() first."
@@ -262,6 +309,8 @@ class CeWorkspace:
         self._needs_recovery = False
         self._interrupted_capture = False
         self._closed = True
+        if self._owns_control_group:
+            dist.destroy_process_group(self._control_group)
 
 
 class CeState:
