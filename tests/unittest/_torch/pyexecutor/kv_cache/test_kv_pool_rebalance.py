@@ -34,6 +34,7 @@ isolation -- it is spread across three points inside
 ``test_py_executor.py`` does for the PP scheduling path.
 """
 
+import contextlib
 from contextlib import nullcontext
 from types import MethodType
 from unittest.mock import MagicMock, call
@@ -41,6 +42,7 @@ from unittest.mock import MagicMock, call
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -143,6 +145,19 @@ def _make_executor(
     exe._drain_disagg_transfers_for_rebalance = (
         lambda: PyExecutor._drain_disagg_transfers_for_rebalance(exe)
     )
+    # KV connector drain (a no-op without a connector that moves KV).
+    exe._kv_connector_moves_kv = kv_connector_manager is not None and not getattr(
+        kv_connector_manager, "capacity_only", False
+    )
+    exe._note_disagg_drain_outcome = lambda skipped: PyExecutor._note_disagg_drain_outcome(
+        exe, skipped
+    )
+    exe._drain_connector_transfers_for_rebalance = (
+        lambda: PyExecutor._drain_connector_transfers_for_rebalance(exe)
+    )
+    exe._drain_transfers_for_rebalance = lambda: PyExecutor._drain_transfers_for_rebalance(exe)
+    exe.async_transfer_manager = MagicMock()
+    exe.async_transfer_manager.has_any_inflight_requests.return_value = False
 
     # KV cache manager (resource-manager wrapper).
     exe.kv_cache_manager = MagicMock()
@@ -292,8 +307,13 @@ class TestCanPauseForRebalance:
         """A rebalance reassigns ``slot_id``, and a connector holds addresses
         derived from it across iterations (``update_state_after_alloc``), so
         every connector run is exposed -- synchronous ones included."""
-        exe = _make_executor(kv_connector_manager=MagicMock())
+        exe = _make_executor(kv_connector_manager=MagicMock(supports_kv_pool_rebalance=False))
         assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+    def test_connector_that_supports_rebalance_returns_true(self):
+        """A connector that resolves pages when it uses them opts in."""
+        exe = _make_executor(kv_connector_manager=MagicMock(supports_kv_pool_rebalance=True))
+        assert PyExecutor._can_pause_for_rebalance(exe) is True
 
     def test_warmup_returns_false(self):
         exe = _make_executor(is_warmup=True)
@@ -456,6 +476,94 @@ class TestMaybeRebalanceKvPools:
 # --------------------------------------------------------------------------- #
 # CUDA-graph padding dummies
 # --------------------------------------------------------------------------- #
+
+
+class _RebalancingConnector:
+    """A KV connector that supports rebalancing, recording its bracket.
+
+    ``has_inflight_transfers`` reports busy for ``busy_passes`` drain passes;
+    each ``_kv_connector_terminate_requests`` the executor runs retires one.
+    """
+
+    capacity_only = False
+    supports_kv_pool_rebalance = True
+
+    def __init__(self, events, busy_passes=0):
+        self.events = events
+        self.busy_passes = busy_passes
+
+    def has_inflight_transfers(self):
+        return self.busy_passes > 0
+
+    @contextlib.contextmanager
+    def kv_pool_resize(self):
+        self.events.append("enter")
+        try:
+            yield
+        finally:
+            self.events.append("exit")
+
+
+def _connector_executor(events, *, busy_passes=0, **kwargs):
+    connector = _RebalancingConnector(events, busy_passes)
+    exe = _make_executor(kv_connector_manager=connector, **kwargs)
+    exe.dist.allgather.side_effect = lambda value: [value]
+    exe._consume_previous_batch_for_rebalance = MagicMock()
+
+    def terminate():
+        events.append("terminate")
+        connector.busy_passes -= 1
+
+    exe._kv_connector_terminate_requests = MagicMock(side_effect=terminate)
+    exe.kv_cache_manager.impl.adjust.side_effect = lambda: events.append("adjust")
+    return exe
+
+
+class TestKvConnectorRebalance:
+    """A connector that supports rebalancing: drained first, then bracketed."""
+
+    @pytest.mark.parametrize("in_place_relocation", [False, True])
+    def test_drains_then_adjusts_inside_the_bracket(self, monkeypatch, in_place_relocation):
+        events = []
+        exe = _connector_executor(
+            events,
+            busy_passes=2,
+            active_requests=[_make_request(1)],
+            in_place_relocation=in_place_relocation,
+        )
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        monkeypatch.setattr(py_executor_module.time, "sleep", lambda _s: None)
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        # Finished saves are released until nothing is in flight, and only
+        # then do pages move, inside the connector's bracket.
+        assert events == ["terminate", "terminate", "enter", "adjust", "exit"]
+
+    def test_drain_that_outlasts_its_deadline_skips_with_backoff(self, monkeypatch):
+        events = []
+        exe = _connector_executor(events, busy_passes=10**6, active_requests=[_make_request(1)])
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        monkeypatch.setattr(py_executor_module, "KV_POOL_REBALANCE_DISAGG_DRAIN_S", 0.0)
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        assert events == []
+        exe.kv_cache_manager.suspend_request.assert_not_called()
+        assert exe._disagg_rebalance_skips == 1
+        assert PyExecutor._in_disagg_rebalance_backoff(exe)
+
+    def test_capacity_only_connector_is_neither_drained_nor_bracketed(self, monkeypatch):
+        connector = MagicMock(capacity_only=True, supports_kv_pool_rebalance=True)
+        exe = _make_executor(kv_connector_manager=connector, active_requests=[_make_request(1)])
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        exe.kv_cache_manager.impl.adjust.assert_called_once()
+        connector.has_inflight_transfers.assert_not_called()
+        connector.kv_pool_resize.assert_not_called()
 
 
 class TestPaddingDummies:

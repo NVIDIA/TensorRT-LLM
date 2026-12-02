@@ -36,8 +36,20 @@ To implement a custom KV connector, you need to implement both the scheduler and
 
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 import torch
 
@@ -261,6 +273,31 @@ class KvCacheConnectorWorker(ABC):
         assumed busy.
         """
         return True
+
+    @property
+    def supports_kv_pool_rebalance(self) -> bool:
+        """Whether KV pool rebalancing may run while this worker is attached.
+
+        A rebalance moves pages between slots and can change the pools' slot
+        counts; with copy-based rebalancing the memory itself stays where it is.
+        A worker that says True resolves page indices when it uses them (see
+        `get_page_index_lookup`), keeps no transfer running across iterations
+        that `has_inflight_transfers` does not report, and handles any change to
+        its registrations in `kv_pool_resize`.
+
+        Must depend on configuration only, so that every rank answers the same:
+        the executor uses it in a rank-uniform gate. The default is False.
+        """
+        return False
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Bracket a KV pool rebalance's ``adjust()``.
+
+        Entered only after the executor's drain found no transfer in flight on
+        any rank; the body moves pages. The default does nothing.
+        """
+        yield
 
     def register_forward_pass_callable(self) -> Callable:
         """
@@ -1494,6 +1531,36 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self.scheduler_output_manager.reset_request(req.request_id)
 
         return saving_async
+
+    @property
+    def supports_kv_pool_rebalance(self) -> bool:
+        """See `KvCacheConnectorWorker.supports_kv_pool_rebalance`."""
+        return self.worker.supports_kv_pool_rebalance
+
+    def has_inflight_transfers(self) -> bool:
+        """Whether this rank still has a connector transfer that touches the KV pools.
+
+        Per rank: the worker's own answer, or any load or save this manager has
+        accepted and not yet seen finish everywhere. A request saving
+        asynchronously keeps its pages until `get_finished` returns it, outside
+        the executor's active requests.
+        """
+        return (
+            self.worker.has_inflight_transfers()
+            or self.has_pending_loads()
+            or any(
+                requests.saving
+                for requests in (
+                    self.new_async_requests,
+                    self.pending_async_requests,
+                    self.local_finished_async_requests,
+                )
+            )
+        )
+
+    def kv_pool_resize(self):
+        """See `KvCacheConnectorWorker.kv_pool_resize`."""
+        return self.worker.kv_pool_resize()
 
     def has_outstanding_save(self, request_id: int) -> bool:
         """Whether a save this manager accepted for `request_id` is still open.

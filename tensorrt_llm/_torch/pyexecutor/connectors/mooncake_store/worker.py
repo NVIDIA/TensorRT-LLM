@@ -42,10 +42,11 @@ pool without an HCA that can pin GPU pages.
 import threading
 import traceback
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
 from queue import Queue
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -643,6 +644,48 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             for request_id in request_ids:
                 self._outstanding_saves[request_id] += 1
         self._save_queue.put((event, request_ids, resolved))
+
+    @property
+    def supports_kv_pool_rebalance(self) -> bool:
+        """Under copy-based rebalancing, or for a capacity-only worker.
+
+        Copy-based rebalancing moves pages between slots of an arena that is
+        mapped and registered once and never moves, and the layout describes
+        each arena region over the whole arena, so neither the registration nor
+        the addressing changes. Pages are resolved when they move (see
+        `_resolve`), and the executor waits for `has_inflight_transfers` before
+        moving them. A VMM rebalance remaps the pools, which would need the
+        registration redone; that is not supported yet. A capacity-only worker
+        addresses nothing.
+        """
+        if self.capacity_only:
+            return True
+        kv_cache_config = self._llm_args.kv_cache_config
+        return bool(
+            kv_cache_config.enable_kv_pool_rebalance
+            and kv_cache_config.kv_pool_rebalance_config.copy_based_rebalancing
+        )
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Check that nothing is in flight; afterwards, order later loads behind the move.
+
+        A zero-copy load waits only for its own request's allocation fence,
+        while the rebalance copies pages on the execution stream; a slot one of
+        those copies still reads could be handed to a connector-served request
+        allocated on the side stream. One device synchronize after the rare
+        rebalance closes that.
+        """
+        if self.has_inflight_transfers():
+            raise RuntimeError(
+                f"mooncake-store rank {self._rank}: a KV pool rebalance started while a "
+                "save was still in flight; the executor must drain the connector first"
+            )
+        try:
+            yield
+        finally:
+            if self._addressing is not None and torch.cuda.is_available():
+                torch.cuda.synchronize()
 
     def has_inflight_transfers(self) -> bool:
         """Whether a save is queued or being written from the KV pools.

@@ -805,6 +805,18 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+def _kv_connector_pool_resize(executor):
+    """The KV connector's bracket around a rebalance's ``adjust()``, or a no-op.
+
+    A function rather than a method, and read through ``getattr``, because the
+    rebalance body also runs on the minimal executors unit tests assemble.
+    """
+    connector = getattr(executor, "kv_connector_manager", None)
+    if connector is None or connector.capacity_only:
+        return nullcontext()
+    return connector.kv_pool_resize()
+
+
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -1142,6 +1154,12 @@ class PyExecutor:
                 logger.warning(
                     "kv_cache_config.enable_kv_pool_rebalance is set but has no "
                     f"effect on this disaggregated instance: {reason}.")
+        if (enable_kv_pool_rebalance and kv_connector_manager is not None
+                and not kv_connector_manager.supports_kv_pool_rebalance):
+            logger.warning(
+                "kv_cache_config.enable_kv_pool_rebalance is set but has no "
+                "effect: the attached KV connector does not support KV pool "
+                "rebalancing.")
         # Countdown of drain iterations remaining before a pipeline-parallel
         # rebalance can run; None when no rebalance is pending.  Only
         # _executor_loop_pp uses it -- see _start_pp_rebalance_drain.
@@ -8366,13 +8384,18 @@ class PyExecutor:
             if (self.kv_cache_transceiver.kv_pool_rebalance_unsupported_reason(
             ) is not None):
                 return False
-        if self.kv_connector_manager is not None:
+        if (self.kv_connector_manager is not None
+                and not self.kv_connector_manager.supports_kv_pool_rebalance):
             # Rebalance suspends every active request and runs a defragmenting
             # migration, which reassigns slot_id -- the same field a tier
             # eviction reassigns, and the reason tiers below GPU are rejected
             # at bring-up. The addresses a connector holds come from
             # update_state_after_alloc and outlive the iteration, so every
-            # connector run is exposed, synchronous included.
+            # connector run is exposed, synchronous included -- unless the
+            # connector resolves pages when it uses them and says so
+            # (supports_kv_pool_rebalance, configuration only, so every rank
+            # agrees). Its transfers are then drained first; see
+            # _drain_connector_transfers_for_rebalance.
             return False
         if self.is_warmup:
             return False
@@ -8595,9 +8618,65 @@ class PyExecutor:
 
         torch.cuda.current_stream().synchronize()
         self._consume_previous_batch_for_rebalance()
-        if not self._drain_disagg_transfers_for_rebalance():
+        if not self._drain_transfers_for_rebalance():
             return
         self._rebalance_kv_pools_now()
+
+    def _drain_transfers_for_rebalance(self) -> bool:
+        """Wait out disagg and KV connector transfers; True when a rebalance may run.
+
+        Both drains run on every rank in the same order, and each decides on
+        gathered values only, so their collectives stay matched.
+        """
+        return (self._drain_disagg_transfers_for_rebalance()
+                and self._drain_connector_transfers_for_rebalance())
+
+    def _drain_connector_transfers_for_rebalance(self) -> bool:
+        """Wait out in-flight KV connector transfers; True when a rebalance may run.
+
+        No-op (True) without a connector that moves KV. Otherwise this runs
+        after the ranks have agreed to rebalance and after the previous batch
+        has been consumed, so no forward is in flight and no new save can
+        start: saves are handed off after a forward pass
+        (``_kv_connector_wait_for_save``). The set of transfers can therefore
+        only shrink. Each pass releases the requests whose saves have finished
+        on every rank: a request saving asynchronously keeps its pages, with its
+        cache active, outside ``active_requests`` until then, which ``adjust()``
+        must not meet.
+
+        Every input that differs between ranks is exchanged in one allgather
+        per pass, and every exit is a pure function of the gathered values, so
+        all ranks make the same number of passes --
+        ``_kv_connector_terminate_requests`` contains collectives of its own
+        (the connector manager's ``get_finished``, and under attention DP the
+        status vote) and must stay matched.
+
+        Transfers still in flight after ``KV_POOL_REBALANCE_DISAGG_DRAIN_S`` on
+        any rank skip the rebalance; the next attempt waits out the same
+        back-off as a skipped disagg drain (``_note_disagg_drain_outcome``).
+        """
+        if not self._kv_connector_moves_kv:
+            return True
+        connector = self.kv_connector_manager
+        deadline = time.monotonic() + KV_POOL_REBALANCE_DISAGG_DRAIN_S
+        while True:
+            busy = (connector.has_inflight_transfers()
+                    or self.async_transfer_manager.has_any_inflight_requests())
+            expired = time.monotonic() >= deadline
+            states = self.dist.allgather((busy, expired))
+            if not any(s[0] for s in states):
+                return True
+            if any(s[1] for s in states):
+                backoff = self._note_disagg_drain_outcome(skipped=True)
+                logger.warning(
+                    "KV pool rebalance skipped: KV connector transfers still in "
+                    f"flight after {KV_POOL_REBALANCE_DISAGG_DRAIN_S}s. "
+                    f"Retrying in {backoff:g}s.")
+                return False
+            self._kv_connector_terminate_requests()
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(KV_POOL_REBALANCE_DISAGG_POLL_S, remaining))
 
     def _drain_disagg_transfers_for_rebalance(self) -> bool:
         """Wait out in-flight disagg sends; True when a rebalance may run.
@@ -8765,7 +8844,8 @@ class PyExecutor:
             # Either way nothing is suspended. Quiescence is still required: no forward may be in
             # flight.
             try:
-                mgr.impl.adjust()
+                with _kv_connector_pool_resize(self):
+                    mgr.impl.adjust()
             except OutOfPagesError as e:
                 logger.warning(f"KV pool adjust() failed: {e!r}")
             if getattr(self, "_enable_remote_tail_adp", False):
@@ -8792,10 +8872,10 @@ class PyExecutor:
 
         transceiver = self.kv_cache_transceiver
         try:
-            # begin/end_kv_pool_resize around adjust(); end runs whatever
-            # adjust() does.
-            with (transceiver.kv_pool_resize()
-                  if transceiver is not None else nullcontext()):
+            # The transceiver's and the KV connector's brackets around
+            # adjust(); their ends run whatever adjust() does.
+            with (transceiver.kv_pool_resize() if transceiver is not None else
+                  nullcontext()), _kv_connector_pool_resize(self):
                 mgr.impl.adjust()
         except OutOfPagesError as e:
             # adjust() stamps the attempt on every exit, a throw included, so a
@@ -8891,7 +8971,7 @@ class PyExecutor:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
             self.sample_stream.synchronize()
-        if self._drain_disagg_transfers_for_rebalance():
+        if self._drain_transfers_for_rebalance():
             self._rebalance_kv_pools_now()
         self._pp_rebalance_drain_iters = None
 

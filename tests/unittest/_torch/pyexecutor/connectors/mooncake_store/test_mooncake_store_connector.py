@@ -25,6 +25,7 @@ plain integers, which is all the addressing arithmetic needs.
 """
 
 import contextlib
+import dataclasses
 import json
 import os
 import threading
@@ -289,7 +290,11 @@ def set_pool_setting(store_config, **settings):
 def make_llm_args(*, run_dir: str | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         model="/models/test-model",
-        kv_cache_config=SimpleNamespace(tokens_per_block=TOKENS_PER_BLOCK),
+        kv_cache_config=SimpleNamespace(
+            tokens_per_block=TOKENS_PER_BLOCK,
+            enable_kv_pool_rebalance=False,
+            kv_pool_rebalance_config=SimpleNamespace(copy_based_rebalancing=False),
+        ),
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         context_parallel_size=1,
@@ -1158,6 +1163,52 @@ def test_a_save_reads_the_pages_where_they_were_when_it_was_queued(
     (keys, addresses, _sizes) = fake_store.put_calls[0]
     assert keys == [worker._namespaces[0].key(block_hash)]
     assert addresses == [PageAddressing(layout).buffers(0, 6)[0]]
+
+
+# ---- KV pool rebalancing ----
+
+
+@pytest.mark.parametrize(
+    "enabled,copy_based,supported",
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, True)],
+)
+def test_worker_supports_only_copy_based_rebalancing(
+    store_config, fake_store, enabled, copy_based, supported
+):
+    """A copy-based rebalance moves pages inside an arena that never moves.
+
+    A VMM rebalance remaps the pools, which would need the registration redone.
+    """
+    with make_worker(fake_store) as worker:
+        kv_cache_config = worker._llm_args.kv_cache_config
+        kv_cache_config.enable_kv_pool_rebalance = enabled
+        kv_cache_config.kv_pool_rebalance_config.copy_based_rebalancing = copy_based
+        assert worker.supports_kv_pool_rebalance is supported
+
+
+def test_worker_refuses_a_rebalance_while_a_save_is_in_flight(store_config, fake_store):
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        with worker._save_lock:
+            worker._outstanding_saves[3] += 1
+        with pytest.raises(RuntimeError, match="still in flight"):
+            with worker.kv_pool_resize():
+                pytest.fail("the rebalance must not start")
+
+        worker._outstanding_saves.pop(3)
+        moved = []
+        with worker.kv_pool_resize():
+            moved.append(True)
+        assert moved == [True]
+
+
+def test_worker_refuses_an_arena_with_bound_pools(store_config, fake_store):
+    """A bound pool's slot ids are its own, which a page index does not address."""
+    layout = dataclasses.replace(make_layout(), has_bound_pools=True)
+    worker = MooncakeStoreConnectorWorker(make_llm_args())
+    fake_store.workers.append(worker)
+    with pytest.raises(NotImplementedError, match="several pools"):
+        worker.register_kv_cache_layout(layout)
+    worker.shutdown()
 
 
 # ---- host staging ----
