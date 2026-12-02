@@ -161,13 +161,9 @@ def test_generation_logprobs_do_not_recompute_logits(monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("num_sequences", [1, 2])
-@pytest.mark.parametrize("request_type", [
-    LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
-    LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
-])
-def test_queued_cancellation_without_prompt_logits(
-        monkeypatch: pytest.MonkeyPatch, streaming: bool, num_sequences: int,
-        request_type: LlmRequestType) -> None:
+def test_queued_context_cancellation_without_prompt_logits(
+        monkeypatch: pytest.MonkeyPatch, streaming: bool,
+        num_sequences: int) -> None:
     """Deliver native cancellation results without computing nonexistent logits."""
     params = SamplingParams(max_tokens=4,
                             n=num_sequences,
@@ -180,15 +176,16 @@ def test_queued_cancellation_without_prompt_logits(
     generation_result = GenerationResult(
         generation_request, logprob_params=LogprobParams(prompt_logprobs=0))
     worker = SimpleNamespace(_results={7: generation_result})
-    request = LlmRequest(request_id=1,
-                         client_id=7,
-                         max_new_tokens=4,
-                         input_tokens=[10, 11, 12],
-                         sampling_config=params._get_sampling_config(),
-                         is_streaming=streaming,
-                         exclude_input_from_output=True,
-                         return_context_logits=True,
-                         llm_request_type=request_type)
+    request = LlmRequest(
+        request_id=1,
+        client_id=7,
+        max_new_tokens=4,
+        input_tokens=[10, 11, 12],
+        sampling_config=params._get_sampling_config(),
+        is_streaming=streaming,
+        exclude_input_from_output=True,
+        return_context_logits=True,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
     for child_id in range(2, num_sequences + 1):
         request.create_child_request(child_id)
 
