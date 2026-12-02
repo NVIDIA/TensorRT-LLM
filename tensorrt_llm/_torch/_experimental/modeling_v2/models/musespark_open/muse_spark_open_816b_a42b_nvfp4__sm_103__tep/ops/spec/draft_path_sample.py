@@ -52,6 +52,8 @@ class DraftPathSample(OpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_103})
+    #: The torch library of the launch (``head_sampler.load_library``).
+    LIBRARY = "musespark_open_head_sampler"
 
     note = """
     Metadata consumed: none. One launch: grid B x 1024 threads (512 above 128
@@ -84,7 +86,7 @@ class DraftPathSample(OpWrapper):
         draft_probs: Optional[torch.Tensor] = None,
         slots: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        tokens, probs = torch.ops.musespark_open_head_sampler.draft_path_sample(
+        tokens, probs = getattr(torch.ops, self.LIBRARY).draft_path_sample(
             edges,
             unary,
             candidate_ids,

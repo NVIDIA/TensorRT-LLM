@@ -90,10 +90,11 @@ from tensorrt_llm._torch.distributed import allgather
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative.draft_probs_zero import zero_draft_probs
 from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN, SpecWorkerBase
 from tensorrt_llm.logger import logger
 
-from ...ops.spec import head_sampler
+from ...ops.spec import draft_path_sample_warp, head_sampler
 from ...ops.spec.draft_path_sample import DraftPathSample
 from ...ops.spec.draft_path_walk import DraftPathWalk
 from ...ops.spec.draft_shard_topk import CHUNK, FINITE_KEYS, NUM_WARPS, DraftShardTopK
@@ -111,6 +112,8 @@ TOKENS_ATTR = "_draft_head_tokens"
 
 #: Worker attribute: sampled drafts take ``draft_path_sample`` (fast path ``draft_head_sampled``).
 SAMPLED_ATTR = "_draft_head_sampled"
+#: Worker attribute: the walk that stands in for ``draft_path_sample`` (``draft_path_sample_warp``).
+WALK_ATTR = "_draft_head_walk"
 #: Worker attribute holding the drafter's ``DraftLogitTransform`` (absent without a transform).
 TRANSFORM_ATTR = "_draft_head_transform"
 #: Worker attribute: this step's logits were kept untransformed for the sharded selector.
@@ -663,10 +666,10 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
         slots = None
         if draft_probs is not None:
             slots = spec_metadata.batch_slot_ids[gen]
-            # The built-in zeroing of the rows the walk writes, as the built-in method runs it.
-            draft_probs[slots, : unary.shape[1], :full_vocab] = draft_probs.new_zeros(())
+            zero_draft_probs(draft_probs, slots, unary.shape[1], full_vocab)
             spec_metadata.draft_probs_last_dim = full_vocab
-        tokens, proposal = draft_path_sample(
+        walk = self.__dict__.get(WALK_ATTR, draft_path_sample)
+        tokens, proposal = walk(
             edges,
             unary,
             ids,
@@ -794,6 +797,9 @@ def install_sampled(llm: nn.Module, load=head_sampler.load_library_agreed) -> bo
         "[musespark_open] draft_head_sampled: sampled DFlash 2 drafts walked in one launch on the "
         f"draft head's lattice (top_k {llm.draft_model.candidate_selector.top_k}; library {path})"
     )
+    if draft_path_sample_warp.enabled():
+        draft_path_sample_warp.load_library_agreed(worker.mapping)
+        worker.__dict__[WALK_ATTR] = draft_path_sample_warp.draft_path_sample_warp
     return True
 
 

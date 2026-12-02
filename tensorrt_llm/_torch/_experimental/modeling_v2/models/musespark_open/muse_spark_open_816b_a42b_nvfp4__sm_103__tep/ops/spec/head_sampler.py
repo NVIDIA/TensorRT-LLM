@@ -57,7 +57,7 @@ import functools
 import hashlib
 import threading
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -83,6 +83,9 @@ NVCC_FLAGS = (
 )
 #: Prefix of the torch extension the library is built and loaded as (``library_name``).
 LIBRARY_NAME = "musespark_open_head_sampler"
+#: The one-warp draft walk (``draft_path_sample_warp``): its own library, built from the shipped
+#: sources and this file on first use.
+WARP_SOURCE = "draft_path_sample_warp.cu"
 
 #: Threads of the shipped single-CTA block at up to 128 rows; one virtual thread each.
 VIRTUAL_THREADS = 1024
@@ -119,7 +122,7 @@ POLL_TIMEOUT_S = 600
 WALK_VECTORS = 64
 
 _LOCK = threading.Lock()
-_LOADED: Optional[str] = None
+_LOADED: Dict[str, str] = {}
 
 
 def arch_target() -> str:
@@ -133,30 +136,32 @@ def arch_target() -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def source_digest() -> str:
-    """12 hex digits of SHA-256 over the library's sources (``SOURCES``) and ``NVCC_FLAGS``."""
+def source_digest(source: str = SOURCES[0]) -> str:
+    """12 hex digits of SHA-256 over the library's sources (``SOURCES``, and ``source`` if it is
+    not one of them) and ``NVCC_FLAGS``."""
     digest = hashlib.sha256()
-    for name in SOURCES:
+    for name in SOURCES + (() if source in SOURCES else (source,)):
         digest.update(name.encode() + b"\0")
         digest.update((SOURCE_DIR / name).read_bytes())
     digest.update("\0".join(NVCC_FLAGS).encode())
     return digest.hexdigest()[:12]
 
 
-def library_name(target: str) -> str:
+def library_name(target: str, source: str = SOURCES[0]) -> str:
     """The torch extension name of the library built for ``target`` (``arch_target``) from these sources."""
-    return f"{LIBRARY_NAME}_sm{target}_{source_digest()}"
+    prefix = LIBRARY_NAME if source == SOURCES[0] else f"{LIBRARY_NAME}_{Path(source).stem}"
+    return f"{prefix}_sm{target}_{source_digest(source)}"
 
 
-def build(verbose: bool = False) -> str:
+def build(verbose: bool = False, source: str = SOURCES[0]) -> str:
     """Compile (if needed) and load the library under torch's extension build root; its path."""
     from torch.utils.cpp_extension import load
 
     target = arch_target()
-    name = library_name(target)
+    name = library_name(target, source)
     path = load(
         name=name,
-        sources=[str(SOURCE_DIR / SOURCES[0])],
+        sources=[str(SOURCE_DIR / source)],
         extra_cuda_cflags=list(NVCC_FLAGS) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
         extra_include_paths=[str(SOURCE_DIR)],
         is_python_module=False,
@@ -165,16 +170,15 @@ def build(verbose: bool = False) -> str:
     return str(path) if path else name
 
 
-def load_library() -> str:
+def load_library(source: str = SOURCES[0]) -> str:
     """Build and load the library once per process; returns its path."""
-    global _LOADED
     with _LOCK:
-        if _LOADED is None:
-            _LOADED = build()
-        return _LOADED
+        if source not in _LOADED:
+            _LOADED[source] = build(source=source)
+        return _LOADED[source]
 
 
-def load_library_agreed(mapping: Mapping) -> str:
+def load_library_agreed(mapping: Mapping, source: str = SOURCES[0]) -> str:
     """``load_library`` on every rank of ``mapping``'s TP group, then an agreement (collective).
 
     Succeeds on every rank or raises on every rank, so a rank whose load fails
@@ -189,7 +193,7 @@ def load_library_agreed(mapping: Mapping) -> str:
     error: Optional[BaseException] = None
     path = ""
     try:
-        path = load_library()
+        path = load_library(source)
     except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
         error = exc
     if not _mnnvl_workspace_all_succeeded(comm, error is None):

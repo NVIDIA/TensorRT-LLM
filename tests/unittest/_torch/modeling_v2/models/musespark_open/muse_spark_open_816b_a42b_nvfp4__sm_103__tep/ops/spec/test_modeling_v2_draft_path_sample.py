@@ -10,11 +10,16 @@ Philox offset for the position's window slot, the shipped
 bit for bit.
 """
 
+import sys
+
 import pytest
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.ops.spec import (  # noqa: E501
     draft_path_sample as dps_mod,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.ops.spec import (  # noqa: E501
+    draft_path_sample_warp as warp_mod,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.ops.spec import (  # noqa: E501
     head_sampler,
@@ -37,9 +42,16 @@ SPARE = 3
 draft_path_sample = dps_mod.DraftPathSample()
 
 
-@pytest.fixture(scope="module", autouse=True)
-def library():
-    head_sampler.load_library()
+@pytest.fixture(params=["shipped", "warp"], autouse=True)
+def walk(request, monkeypatch):
+    """Every test runs the shipped walk and the one-warp walk against the same reference."""
+    if request.param == "warp":
+        head_sampler.load_library(head_sampler.WARP_SOURCE)
+        op = warp_mod.draft_path_sample_warp
+    else:
+        head_sampler.load_library()
+        op = dps_mod.DraftPathSample()
+    monkeypatch.setattr(sys.modules[__name__], "draft_path_sample", op)
 
 
 def _sampling(kind: str, requests: int, g: torch.Generator):

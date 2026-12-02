@@ -52,6 +52,7 @@ from .dflash_kv_storage import (
     kv_compute_dtype,
     to_kv_storage,
 )
+from .draft_probs_zero import zero_draft_probs
 from .interface import SpecMetadata, SpecWorkerBase
 
 # Backends that keep the draft's private context K/V in a paged HND pool.
@@ -2519,8 +2520,7 @@ class DFlashWorker(SpecWorkerBase):
             draft_probs = spec_metadata.draft_probs
             slots = spec_metadata.batch_slot_ids[gen]
             num_steps = tokens.shape[1]
-            # A device-side zero: CUDA graph capture rejects copying a Python scalar.
-            draft_probs[slots, :num_steps, :full_vocab] = draft_probs.new_zeros(())
+            zero_draft_probs(draft_probs, slots, num_steps, full_vocab)
             steps = torch.arange(num_steps, device=tokens.device)
             draft_probs[slots[:, None, None], steps[:, None], candidate_ids] = proposal
             spec_metadata.draft_probs_last_dim = full_vocab
