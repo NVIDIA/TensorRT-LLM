@@ -213,6 +213,68 @@ def _bare_model(worker=None):
     return model
 
 
+def test_loaded_workers_compute_the_same_identity_and_detect_changed_scales(tmp_path):
+    for name in (
+        "config.json",
+        "hf_quant_config.json",
+        "model.safetensors.index.json",
+        "tokenizer.json",
+    ):
+        (tmp_path / name).write_text("{}")
+    drafter = tmp_path / "drafter"
+    drafter.mkdir()
+    (drafter / "config.json").write_text("{}")
+    (drafter / "model.safetensors.index.json").write_text('{"weight_map": {}}')
+
+    def worker_identity(draft_scale):
+        model = _bare_model(_StubWorker())
+        model._disagg_identity = None
+        model.checkpoint_dir = str(tmp_path)
+        model.load_record = {}
+        model.kv_cache_record = {
+            "dtype": "fp8",
+            "target_scales": [1.0],
+            "draft_scales": [draft_scale],
+        }
+        model.model_config = types.SimpleNamespace(mapping=types.SimpleNamespace(world_size=4))
+        model.model = types.SimpleNamespace(
+            local_kv_heads=2,
+            head_dim=128,
+            window=512,
+            schedule=types.SimpleNamespace(is_sliding=lambda i: i % 2 == 0),
+        )
+        model.draft_config = types.SimpleNamespace(
+            pretrained_config=types.SimpleNamespace(num_hidden_layers=1)
+        )
+        model.spec_config = types.SimpleNamespace(
+            speculative_model=str(drafter),
+            max_draft_len=7,
+            tokens_per_gen_step=8,
+            target_layer_ids=[0],
+        )
+        return model.disagg_cache_identity()
+
+    sender = worker_identity(2.0)
+    assert sender["version"] == DISAGG_HANDOFF_VERSION
+    assert set(sender["parts"]) == {
+        "target_manifest",
+        "tokenizer",
+        "layout",
+        "kv_cache_scales",
+        "handoff",
+        "speculation",
+        "drafter_manifest",
+        "drafter_weights",
+    }
+    PeerRegistrar.validate_cache_identity_compatible(
+        _rank_info(sender), _rank_info(worker_identity(2.0))
+    )
+    with pytest.raises(ValueError, match=r"\['kv_cache_scales'\]"):
+        PeerRegistrar.validate_cache_identity_compatible(
+            _rank_info(sender), _rank_info(worker_identity(4.0))
+        )
+
+
 def _generation_request(record):
     decoded = None if record is None else decode_handoff_record(encode_handoff_record(record))
     return types.SimpleNamespace(

@@ -8169,30 +8169,31 @@ def _beam_env(window: Optional[int], kv_scale: Optional[float] = None) -> _Paged
 
 
 def _beam_qkv(env: _PagedAttnEnv, start: int, rows: int) -> torch.Tensor:
-    """The one-hot read-out for positions ``start .. start + rows - 1`` (``_std_onehot_qkv``
-    at t0 = 0): K = 0, so the softmax is uniform over exactly the attended keys, and V[t] = e_t
-    for t < 128 and 0 after, so output column d of a query row is the weight it gives key d."""
-    return _std_onehot_qkv(env, rows, list(range(start, start + rows)), 0)
+    """Keep early keys individually visible; cycle later one-hot values over the other lanes."""
+    half = BEAM_D // 2
+    lanes = [p if p < half else half + p % half for p in range(start, start + rows)]
+    return _std_onehot_qkv(env, rows, lanes, 0)
 
 
 def _assert_beam_row_weights(out, row: int, pos: int, window: int, label: str) -> None:
-    """Row ``row`` is the query at absolute position ``pos``: key d < 128 carries exactly
-    1 / n inside ``[pos - window + 1, pos]`` (n = keys in that range) and exactly 0 outside."""
-    w = out.view(-1, BEAM_HQ, BEAM_D)[row].float()
-    lo, n = max(0, pos - window + 1), min(pos + 1, window)
-    inside = [d for d in range(BEAM_D) if lo <= d <= pos]
-    outside = [d for d in range(BEAM_D) if not lo <= d <= pos]
-    if outside:
-        assert bool((w[:, outside] == 0).all()), f"{label}: a key outside [{lo}, {pos}] is attended"
-    expect = torch.full((BEAM_HQ,), 1.0 / n, dtype=torch.float32, device="cuda")
-    for d in inside:
-        torch.testing.assert_close(
-            w[:, d],
-            expect,
-            rtol=SWA_WEIGHT_RTOL,
-            atol=0.0,
-            msg=lambda m, d=d: f"{label}: key {d} weight off\n{m}",
-        )
+    """With zero keys, each value lane receives its count of visible keys divided by their total."""
+    weights = out.view(-1, BEAM_HQ, BEAM_D)[row].float()
+    lo = max(0, pos - window + 1)
+    half = BEAM_D // 2
+    counts = [int(lo <= lane <= pos) for lane in range(half)]
+    for lane in range(half, BEAM_D):
+        # Later positions in this lane are lane, lane + half, lane + 2 * half, ...
+        last = len(range(lane, pos + 1, half))
+        before_window = len(range(lane, lo, half))
+        counts.append(last - before_window)
+    expected = weights.new_tensor(counts) / (pos - lo + 1)
+    torch.testing.assert_close(
+        weights,
+        expected.expand_as(weights),
+        rtol=SWA_WEIGHT_RTOL,
+        atol=0.0,
+        msg=lambda m: f"{label}: weight off\n{m}",
+    )
 
 
 def _beam_overrides(env: _PagedAttnEnv, rows: int, read_factor: Optional[float] = None):
