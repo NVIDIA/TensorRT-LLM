@@ -6111,8 +6111,16 @@ def should_skip_locality_domain_param(
     """Return a static skip reason for locality domain MoE backend params."""
     if backend_type != MoeBackendType.CUTEDSL:
         return "locality domain MoE backend test only supports CuteDSL"
-    if quant_algo not in (QuantAlgo.NVFP4, None):
-        return "locality domain MoE backend test only supports NVFP4 or BF16"
+    if quant_algo not in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
+        return "locality domain MoE backend test only supports NVFP4, MXFP8 or BF16"
+    if (
+        quant_algo == QuantAlgo.MXFP8
+        and model_config is not None
+        and model_config.intermediate_size % 256 != 0
+    ):
+        return (
+            "MXFP8 locality domain MoE splits the intermediate size into two 128-channel multiples"
+        )
     # plan_moe only enables the unquantized path for bfloat16 activations.
     if quant_algo is None and dtype != torch.bfloat16:
         return "unquantized locality domain MoE requires bfloat16"
@@ -6228,7 +6236,7 @@ def generate_test_params() -> List:
         )
         params.append(create_test_param(param_values, test_id))
 
-        if quant_algo in (QuantAlgo.NVFP4, None):
+        if quant_algo in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
             swiglu_gptoss_style = (
                 swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
             )
@@ -6504,6 +6512,9 @@ def test_moe_backend(
     locality_domain_runtime_skip = should_skip_locality_domain_runtime(enable_locality_domains)
     if locality_domain_runtime_skip:
         pytest.skip(locality_domain_runtime_skip)
+    if enable_locality_domains and quant_algo == QuantAlgo.MXFP8:
+        # The MXFP8 split is opt-in; the default policy keeps the full-GPU op.
+        monkeypatch.setenv("TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE", "1")
     locality_domain_policy = LocalityDomainPolicy(enabled=enable_locality_domains)
 
     ci_skip = should_skip_to_accelerate_ci(
@@ -6673,15 +6684,25 @@ def test_moe_backend(
         with torch.inference_mode(), autotune(cache_path=cache_path):
             _ = run_moe()
         if enable_locality_domains:
-            quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
-            expected_tuning_ops = (
-                f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
-                f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
-                f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
-                "_rubin::locality_domain_concurrent",
-                f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
-                "inplace_rubin::locality_domain_concurrent",
-            )
+            if quant_algo == QuantAlgo.MXFP8:
+                # A split layer always runs the locality-domain op, so only its
+                # outer key and the concurrent shard tuning are profiled, under
+                # one key each whatever the input dtype.
+                expected_tuning_ops = (
+                    "CuteDslFusedMoE::run_moe_mxfp8::locality_domain",
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
+                    "::locality_domain::locality_domain_concurrent",
+                )
+            else:
+                quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
+                expected_tuning_ops = (
+                    f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
+                    f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
+                    f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
+                    "_rubin::locality_domain_concurrent",
+                    f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
+                    "inplace_rubin::locality_domain_concurrent",
+                )
             for op_name in expected_tuning_ops:
                 assert autotuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0
                 assert not autotuner.stats.failed_profiling_count.get(op_name, set())

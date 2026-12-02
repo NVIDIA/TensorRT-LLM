@@ -3119,14 +3119,17 @@ def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
         py_client_id=105,
         py_disaggregated_params=None,
         is_context_only_request=True,
+        is_generation_only_request=False,
         state=LlmRequestState.CONTEXT_INIT,
         context_remaining_length=4,
         context_current_position=4,
+        py_kv_transfer_timed_out=False,
         py_kv_send_session_retired=False,
     )
     session = PartialSendSession()
 
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._send_sessions = {5: session}
     transceiver._send_reqs = {5: request}
     transceiver._recv_sessions = {}
@@ -3141,6 +3144,7 @@ def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
 
     coordinator = object.__new__(DisaggTransferCoordinator)
     coordinator._transceiver = transceiver
+    coordinator._deferred_gen_receives = []
     coordinator._unpublished_gen_receives = {}
     # The partial send is not in the transfer manager; only the reaper retires it.
     coordinator._dist = dist

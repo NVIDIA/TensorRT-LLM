@@ -389,7 +389,7 @@ changes:
 | Communication strategies | `test_moe_comm.py` |
 | Routing | `test_moe_routing.py` |
 | Load balancer | `test_moe_load_balancer.py` |
-| CuteDSL MoE ops, including the MXFP8 fused FC12 op (Rubin, and the Blackwell port) against an fp32 reference | `kernels/parallel/test_cute_dsl_moe.py` |
+| CuteDSL MoE ops, including the MXFP8 fused FC12 op (Rubin full-GPU and locality-domain, and the Blackwell port) against an fp32 reference | `kernels/parallel/test_cute_dsl_moe.py` |
 | The MXFP8 fused FC12 workspace reset: in-launch input quantization against `mxfp8_quantize`, output zeroing, CUDA-graph replay ordering | `kernels/parallel/test_mxfp8_input_quant.py` |
 | Multi-GPU EP and all-to-all | `multi_gpu/` |
 
@@ -677,7 +677,9 @@ finalize (scatter-add) into one persistent kernel, driven through
   fused input-quantization scratch are allocated per call (uninitialized; the
   same launch clears the counters): the caching allocator is stream-ordered,
   so calls in flight on different streams, such as overlapped chunks, never
-  share them.
+  share them. The two locality-domain shards of one call each get their own
+  counters, but both read the one input-quantization scratch the parent reset
+  writes before the fork.
 - Tactic = `(mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
   stream_weights)` with
   `mma_tiler_m == routing tile_size in {128, 256}`, `mma_n in {128, 256}`,
@@ -693,6 +695,37 @@ finalize (scatter-add) into one persistent kernel, driven through
   power-of-two buckets anchored to `moe_tune_max_num_tokens` (so a small
   warmup still profiles the larger buckets, up to that cap), and the comb
   checker pins the inner `mma_tiler_m` to it.
+- **Locality domains** (`enable_locality_domains`, `plan_moe` op
+  `mxfp8_moe`, opt-in with `TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE=1`):
+  `trtllm::cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin`
+  runs the fused kernel on two compute partitions, each holding half of every
+  expert's inner channels (FC1 weights/scales sliced along N as whole gate/up
+  pairs and 128-row scale atoms, FC2 weights/scales along K; together one copy
+  of the weights). One parent reset launch on the caller's stream clears both
+  partitions' synchronization workspaces, the shared output (`zero_output`,
+  dense case) and quantizes raw BF16/FP16 input once before the fork, so the
+  split pays the same single reset as the full-GPU op and the shards launch
+  GEMM-only. Both shards scatter-add into the shared output, so the split is
+  not bitwise equal to the full-GPU kernel. Unlike the NVFP4 and BF16 paths,
+  `mxfp8_moe` is not in the default `allowed_ops`: with the opt-in set the
+  split is a static planner decision and every shape of the layer runs it.
+  The planner declines it under the balanced split
+  (`TLLM_LOCALITY_DOMAIN_STREAM_CREATE_METHOD=balanced`), and the leaf vetoes
+  it when a partition cannot hold whole 2-CTA clusters, because the fused
+  kernel needs its whole persistent grid resident. `transform_weights`
+  shards the weights and releases the full parameters and block scales
+  (`_locality_domain_full_scale_params`), so the shards are the only copy. A
+  refit (RLHF) re-creates the full parameters from the shards in
+  `pre_reload_weights`, so a partial refit keeps the untouched experts and
+  projections, and the next `transform_weights` refreshes the shard tensors
+  in place, so captured CUDA graphs stay valid. Between `begin_weight_update`
+  and the finalize, the layer therefore holds the re-created full weights next
+  to the shards, about one extra copy of its expert weights; that copy is what
+  lets a partial refit keep the untouched experts. The split helps decode and
+  hurts prefill: TEP8 gains from 16-32 tokens and DEP from 2-4 tokens/rank,
+  it is 7-15% slower at TEP8 4-8 tokens and 10% slower at DEP4 1 token/rank,
+  and about 20% slower at prefill-sized rows (16K rows/rank). Enable it on
+  decode (generation) engines.
 - **DSL build requirement.** The kernel needs a newer CuTe DSL build (the
   `nvidia-cutlass-dsl` version pinned in `requirements.txt`, 4.8.0) than the
   bare `rubin_helpers` probe guarantees. `cute_dsl_utils.py` exposes
