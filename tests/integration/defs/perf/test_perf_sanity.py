@@ -1929,9 +1929,8 @@ def _cache_footprint(cold_dir: str) -> Dict[str, int]:
 SERVER_STOP_TIMEOUT = 300
 
 
-def _terminate_descendants(skip_pids: set, timeout: float = 30) -> None:
-    """Terminate this process's descendants except ``skip_pids``, then kill stragglers."""
-    procs = [p for p in psutil.Process().children(recursive=True) if p.pid not in skip_pids]
+def _stop_procs(procs: List[psutil.Process], timeout: float = 30) -> None:
+    """Terminate ``procs``, then kill the ones still alive after ``timeout`` seconds."""
     for proc in procs:
         try:
             proc.terminate()
@@ -1944,6 +1943,35 @@ def _terminate_descendants(skip_pids: set, timeout: float = 30) -> None:
         except psutil.NoSuchProcess:
             pass
     psutil.wait_procs(alive, timeout=timeout)
+
+
+def _terminate_descendants(skip_pids: set, timeout: float = 30) -> None:
+    """Terminate this process's descendants except ``skip_pids``, then kill stragglers."""
+    _stop_procs(
+        [p for p in psutil.Process().children(recursive=True) if p.pid not in skip_pids],
+        timeout,
+    )
+
+
+def _join_threads(threads: List[threading.Thread], timeout: float) -> None:
+    """Join ``threads`` within one shared ``timeout`` budget."""
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def stop_server_tree(server_proc: subprocess.Popen, server_name: str) -> None:
+    """Stop a server like ``stop_server``, then stop every descendant it started.
+
+    The descendants are collected before the server is signaled, so the ones
+    reparented after the server exits are still stopped.
+    """
+    try:
+        descendants = psutil.Process(server_proc.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        descendants = []
+    stop_server(server_proc, server_name)
+    _stop_procs(descendants)
 
 
 def stop_server(server_proc: subprocess.Popen, server_name: str) -> None:
@@ -4369,8 +4397,7 @@ class DisaggTestCmds(NamedTuple):
                         )
             finally:
                 print_info(f"Server {self.disagg_serving_type} stopped")
-                server_proc.terminate()
-                server_proc.wait()
+                stop_server_tree(server_proc, f"Server {self.disagg_serving_type}")
 
         elif self.disagg_serving_type == "DISAGG_SERVER":
             try:
@@ -4405,8 +4432,7 @@ class DisaggTestCmds(NamedTuple):
                     )
             finally:
                 print_info(f"Disagg server {self.disagg_serving_type} stopped")
-                disagg_server_proc.terminate()
-                disagg_server_proc.wait()
+                stop_server_tree(disagg_server_proc, f"Disagg server {self.disagg_serving_type}")
 
         elif self.disagg_serving_type == "BENCHMARK":
             # Perf-benchmark clients whose gen-worker device step time must be
@@ -4759,14 +4785,14 @@ class DisaggTestCmds(NamedTuple):
             # After a failure, roles still waiting for a dead peer's address
             # start no process and never see the status file; leave those
             # daemon threads once the roles that did start processes stop.
-            join_timeout = 120 if errors or benchmark_errors else None
-            for thread in threads:
-                thread.join(timeout=join_timeout)
-            if benchmark_thread.is_alive():
-                # A role failed mid-run: the benchmark client and any server
-                # descendants left behind would keep running past the test.
+            # Each started role stops its server within SERVER_STOP_TIMEOUT.
+            join_timeout = 120 if errors or benchmark_errors else SERVER_STOP_TIMEOUT + 60
+            _join_threads(threads, join_timeout)
+            if benchmark_thread.is_alive() or any(t.is_alive() for t in threads):
+                # The benchmark client, a server that ignored termination, or
+                # its descendants would otherwise keep running past the test.
                 _terminate_descendants(preexisting_pids)
-                benchmark_thread.join(timeout=join_timeout)
+                _join_threads([*threads, benchmark_thread], 120)
         if errors:
             raise errors[0]
         if benchmark_errors:
