@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""GenerationExecutor.create picks a worker launcher mpi4py can serve.
+
+Builds with ENABLE_MULTI_DEVICE=OFF have no mpi4py, so the default single-GPU
+path must not reach MpiPoolSession (NameError: MPIPoolExecutor, #20647).
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+import tensorrt_llm.executor.executor as executor_module
+from tensorrt_llm.executor.executor import GenerationExecutor
+
+
+@pytest.fixture
+def created(monkeypatch: pytest.MonkeyPatch):
+    """Record which launcher create() picks, without starting any worker."""
+    calls = []
+
+    def fake_ipc(worker_kwargs, *, mpi_session, use_worker, **kwargs):
+        calls.append(("ipc", mpi_session, use_worker))
+        return SimpleNamespace(_owns_mpi_session=False)
+
+    def fake_rpc(worker_kwargs, *, mpi_session, **kwargs):
+        calls.append(("rpc", mpi_session, None))
+        return SimpleNamespace(_owns_mpi_session=False)
+
+    class FakePoolSession:
+        def __init__(self, n_workers, mp_context):
+            self.n_workers = n_workers
+
+    monkeypatch.setattr(GenerationExecutor, "_create_ipc_executor", staticmethod(fake_ipc))
+    monkeypatch.setattr(GenerationExecutor, "_create_rpc_executor", staticmethod(fake_rpc))
+    monkeypatch.setattr(executor_module, "ProcessPoolExecutorSession", FakePoolSession)
+    monkeypatch.setattr(
+        executor_module, "external_mpi_comm_available", lambda model_world_size: False
+    )
+    monkeypatch.setattr(executor_module, "need_spawn_mpi_workers", lambda model_world_size: False)
+    monkeypatch.setattr(executor_module.platform, "system", lambda: "Linux")
+    monkeypatch.delenv("TLLM_WORKER_USE_SINGLE_PROCESS", raising=False)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    return calls, FakePoolSession
+
+
+def test_single_device_build_does_not_spawn_an_mpi_pool(monkeypatch, created):
+    calls, fake_pool_session = created
+    monkeypatch.setattr(executor_module, "ENABLE_MULTI_DEVICE", False)
+
+    executor = GenerationExecutor.create(model_world_size=1, world_size=1)
+
+    [(kind, mpi_session, use_worker)] = calls
+    assert kind == "ipc" and use_worker is False
+    assert isinstance(mpi_session, fake_pool_session)
+    assert mpi_session.n_workers == 1
+    assert executor._owns_mpi_session
+
+
+def test_multi_device_build_keeps_the_mpi_pool_path(monkeypatch, created):
+    calls, _ = created
+    monkeypatch.setattr(executor_module, "ENABLE_MULTI_DEVICE", True)
+
+    GenerationExecutor.create(model_world_size=1, world_size=1)
+
+    # mpi_session=None makes the proxy create its own MpiPoolSession.
+    assert calls == [("ipc", None, False)]
