@@ -817,18 +817,26 @@ def test_cutedsl_blackwell_archs_are_supported() -> None:
     """Blackwell architectures dispatch to their vendored kernels."""
 
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.sol_attn import interface
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.sol_attention import (
+        SolAttention,
+    )
 
+    expected = {(10, 0): "cute_sm100", (10, 3): "cute_sm100", (12, 0): "cute_sm120"}
+    assert interface._CUTE_BACKENDS == expected
     # Resolve, don't just look up: a malformed value would satisfy a key check
     # and then fail at dispatch.
-    for arch in ((10, 0), (10, 3), (12, 0)):
-        kernel = interface._backend_for_arch(arch, cute_available=True)
-        assert kernel in interface._CUTE_BACKENDS.values()
-        assert isinstance(kernel, str) and kernel
-    assert interface._backend_for_arch((12, 0), cute_available=True) == "cute_sm120"
+    for arch, kernel in expected.items():
+        assert interface._backend_for_arch(arch, cute_available=True) == kernel
     # Every kernel name has its own compiler, so an architecture added to the
     # map compiles the kernel it names rather than a default.
-    assert set(interface._COMPILERS) == set(interface._CUTE_BACKENDS.values())
-    assert interface._COMPILERS["cute_sm120"] is interface._compile_sm120
+    assert interface._COMPILERS == {
+        "cute_sm100": interface._compile_sm100,
+        "cute_sm120": interface._compile_sm120,
+    }
+    # The catalog op (also MiniMax-H3 V2's runtime gate) may only claim
+    # architectures the kernel map serves.
+    served = {f"sm_{major}{minor}" for major, minor in interface._CUTE_BACKENDS}
+    assert {arch.value for arch in SolAttention.ARCHS} <= served
 
 
 @_CPU_ONLY
@@ -1295,20 +1303,3 @@ def test_cutedsl_sol_dense_prefix_survives_cuda_graph_capture(make_runner) -> No
     wrapped(q, k, v, timestep=t_dense)
     wrapped(q, k, v, timestep=t_sparse)
     torch.cuda.synchronize()
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
-    reason="SM120 only",
-)
-def test_cutedsl_sm120_all_exact_partial_block_matches_dense() -> None:
-    wrapper = _kernel_wrapper()
-    torch.manual_seed(1234)
-    q, k, v = (torch.randn(1, 129, 4, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3))
-    before = wrapper.get_sol_attn_stats()["kernel_calls"]
-    output = wrapper._run_sol_attn_bthd(q, k, v, thresh_type="exact", sink_tokens=129)
-    reference = torch.nn.functional.scaled_dot_product_attention(
-        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    ).transpose(1, 2)
-    assert wrapper.get_sol_attn_stats()["kernel_calls"] == before + 1
-    torch.testing.assert_close(output, reference, atol=0.01, rtol=0.01)

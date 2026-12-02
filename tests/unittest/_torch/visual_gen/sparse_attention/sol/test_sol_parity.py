@@ -412,10 +412,30 @@ def test_trtllm_sol_mixed_proxy_routes_match_reference_under_cuda_graph(seq_len:
 
 
 # --------------------------------------------------------------------------- CuTeDSL kernel
-@_REQUIRES_SM100
-def test_cutedsl_sol_kernel_matches_dense_on_a_single_block() -> None:
-    """With ``tokens <= BLOCK`` there is exactly one KV block, so nothing can be routed
-    away whatever ``tau`` says and the kernel must reproduce dense attention.
+# Every architecture with a Sol-Attn CuTe kernel runs these; the tests skip
+# through ``sol_attn_supported`` elsewhere.
+_REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="SOL requires CUDA")
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize(
+    "tokens, call_kwargs",
+    [
+        pytest.param(_BLOCK, dict(tau=2.0, thresh_type="diag"), id="single_block"),
+        # Two full blocks and a one-token tail, all held exact by the sink range.
+        pytest.param(
+            2 * _BLOCK + 1,
+            dict(thresh_type="exact", sink_tokens=2 * _BLOCK + 1),
+            id="all_exact_partial_tail",
+        ),
+    ],
+)
+def test_cutedsl_sol_kernel_matches_dense_on_a_single_block(tokens, call_kwargs) -> None:
+    """When no block can be approximated the kernel must reproduce dense attention.
+
+    With ``tokens <= BLOCK`` there is exactly one KV block, so nothing can be
+    routed away whatever ``tau`` says. With a sink range covering every token,
+    every block is exact, which also covers a partial final tile.
 
     ``kernel_calls`` is asserted to have advanced: without that, a fallback to
     dense would make this pass by comparing dense against itself.
@@ -427,14 +447,14 @@ def test_cutedsl_sol_kernel_matches_dense_on_a_single_block() -> None:
         pytest.skip("no SOL CuTeDSL kernel for this device")
 
     torch.manual_seed(0)
-    shape = (1, _BLOCK, 4, _HEAD_DIM)
+    shape = (1, tokens, 4, _HEAD_DIM)
     q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
     reference = torch.nn.functional.scaled_dot_product_attention(
         q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float()
     ).transpose(1, 2)
 
     before = sol_attn_backend._SOL_STATS["kernel_calls"]
-    out = sol_attn_backend._run_sol_attn_bthd(q, k, v, tau=2.0, thresh_type="diag", kv_splits=1)
+    out = sol_attn_backend._run_sol_attn_bthd(q, k, v, kv_splits=1, **call_kwargs)
     torch.cuda.synchronize()
     assert sol_attn_backend._SOL_STATS["kernel_calls"] == before + 1, (
         "the kernel did not run; this comparison would be dense against dense"
@@ -443,7 +463,7 @@ def test_cutedsl_sol_kernel_matches_dense_on_a_single_block() -> None:
     torch.testing.assert_close(out.float(), reference, rtol=2e-2, atol=2e-2)
 
 
-@_REQUIRES_SM100
+@_REQUIRES_CUDA
 def test_cutedsl_sol_kernel_matches_reference_with_approximated_blocks() -> None:
     """The kernel agrees with the fp32 reference where blocks are approximated.
 
