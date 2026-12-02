@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""HY4-Flash routing on CPU, with the target class stubbed in ``sys.modules``."""
+"""HY4-Flash routing on CPU, with the target's modeling module stubbed in ``sys.modules``."""
 
 import sys
 from types import ModuleType
@@ -36,9 +36,8 @@ _MEMBERS = {
 
 @pytest.fixture(autouse=True)
 def _on_sm103_with_a_stubbed_target(monkeypatch):
-    package = ModuleType(_TARGET_PACKAGE)
-    package.__path__ = []
-    monkeypatch.setitem(sys.modules, _TARGET_PACKAGE, package)
+    # Routing reads the target's config requirements from its `dims` module, which imports no
+    # device code; only the modeling module is stubbed.
     module = ModuleType(_TARGET_MODULE)
     module.ModelingV2Hy4FlashFp8Sm103Default = type(
         "ModelingV2Hy4FlashFp8Sm103Default", (), {"__module__": _TARGET_MODULE}
@@ -48,10 +47,14 @@ def _on_sm103_with_a_stubbed_target(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: _SM103)
 
 
-def _model_config(spec_config=None, hidden_size=None, **mapping_kwargs) -> ModelConfig:
+def _model_config(
+    spec_config=None, hidden_size=None, vision_act=None, **mapping_kwargs
+) -> ModelConfig:
     checkpoint = config_dict()
     if hidden_size is not None:
         checkpoint["text_config"]["hidden_size"] = hidden_size
+    if vision_act is not None:
+        checkpoint["vision_config"]["hidden_act"] = vision_act
     return ModelConfig(
         pretrained_config=HYV4FlashConfig.from_dict(checkpoint),
         mapping=Mapping(**mapping_kwargs),
@@ -83,8 +86,9 @@ def test_admitted_layouts_route_to_the_target(member, dfly2) -> None:
             _SM103,
             "separate draft checkpoint",
         ),
+        (dict(vision_act="gelu_pytorch_tanh", **_MEMBERS["tp4"]), _SM103, "vision GELU"),
     ],
-    ids=["other-shape", "tp2-moe-tp2", "sm107", "separate-draft"],
+    ids=["other-shape", "tp2-moe-tp2", "sm107", "separate-draft", "vision-act"],
 )
 def test_rejected_configs_raise_no_target(config_kwargs, capability, missed) -> None:
     config = _model_config(**config_kwargs)

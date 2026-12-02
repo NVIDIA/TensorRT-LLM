@@ -161,6 +161,11 @@ def route(
             f"speculative decoding {', '.join(refused)}; the target runs the checkpoint's DFly2 "
             "drafting (five drafts) or no speculative decoding"
         )
+    from .hy4_flash_fp8__sm_103__default.dims import config_problems
+
+    problems = config_problems(pretrained_config, mapping, spec)
+    if problems:
+        raise NoTarget(f"the hyv4_flash target needs: {'; '.join(problems)}")
     from .hy4_flash_fp8__sm_103__default.modeling import ModelingV2Hy4FlashFp8Sm103Default
 
     return ModelingV2Hy4FlashFp8Sm103Default

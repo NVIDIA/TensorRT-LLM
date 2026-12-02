@@ -20,6 +20,27 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 THETA_SPARSE = 10_000_000.0
 THETA_SWA = 10_000.0
 
+#: The vision tower's norm epsilon, which its kernels are verified at.
+VISION_NORM_EPS = 1e-5
+
+#: The `vision_config` fields the tower reads.
+_VISION_FIELDS = (
+    "hidden_size",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "patch_size",
+    "spatial_merge_size",
+    "num_channels",
+    "hidden_act",
+    "interpolate_mode",
+    "temporal_patch_size",
+    "max_image_size",
+    "num_hidden_layers",
+    "intermediate_size",
+    "out_hidden_size",
+    "rms_norm_eps",
+)
+
 
 class LayerGeom(NamedTuple):
     """What changes from one decoder layer to the next."""
@@ -53,38 +74,22 @@ def _dfly_layers(cfg, text, name: str) -> tuple[int, ...]:
 def _vision_v(cfg) -> SimpleNamespace | None:
     """The vision tower's geometry (replicated on every rank), or None without `vision_config`.
 
-    The non-shape asserts pin the checkpoint to the entries the tower calls.
+    `config_problems` has checked the fields it reads.
     """
     v = getattr(cfg, "vision_config", None)
     if v is None:
         return None
 
     def field(name):
-        value = getattr(v, name, None)
-        assert value is not None, f"vision_config publishes no {name}"
-        return value
+        return getattr(v, name)
 
     hidden = int(field("hidden_size"))
     heads = int(field("num_attention_heads"))
     patch = int(field("patch_size"))
     merge = int(field("spatial_merge_size"))
     channels = int(field("num_channels"))
-    assert hidden % heads == 0, (hidden, heads)
-    assert int(field("num_key_value_heads")) == heads, "the tower's attention is MHA"
-    assert str(field("hidden_act")) == "gelu", (
-        f"the tower's GELU entry is the erf form; vision_config says {field('hidden_act')!r}"
-    )
-    assert str(field("interpolate_mode")) == "bilinear", (
-        f"the position table resamples bilinearly; vision_config says {field('interpolate_mode')!r}"
-    )
-    assert int(field("temporal_patch_size")) == 1, "a pixel row is (channels, patch, patch)"
     # `(max_image_size / patch)**2` patch rows plus the cls row the reference skips.
     position_edge = int(field("max_image_size")) // patch
-    declared = int(getattr(v, "max_vit_seq_len", position_edge**2))
-    assert declared == position_edge**2, (
-        f"vision_config's max_vit_seq_len {declared} is not the position grid "
-        f"{position_edge}x{position_edge}"
-    )
     return SimpleNamespace(
         depth=int(field("num_hidden_layers")),
         hidden=hidden,
@@ -103,12 +108,144 @@ def _vision_v(cfg) -> SimpleNamespace | None:
     )
 
 
+def _vision_problems(v) -> list[str]:
+    """What the tower's kernels require of `vision_config`, as sentences."""
+    missing = [name for name in _VISION_FIELDS if getattr(v, name, None) is None]
+    if missing:
+        return [f"vision_config publishes no {', '.join(missing)}"]
+    problems = []
+    hidden, heads = int(v.hidden_size), int(v.num_attention_heads)
+    if hidden % heads:
+        problems.append(f"the vision hidden size {hidden} does not split into {heads} heads")
+    if int(v.num_key_value_heads) != heads:
+        problems.append("the vision tower's attention is MHA")
+    if str(v.hidden_act) != "gelu":
+        problems.append(f"the vision GELU is the erf form; vision_config says {v.hidden_act!r}")
+    if str(v.interpolate_mode) != "bilinear":
+        problems.append(
+            f"the position table resamples bilinearly; vision_config says {v.interpolate_mode!r}"
+        )
+    if int(v.temporal_patch_size) != 1:
+        problems.append("a pixel row is (channels, patch, patch): temporal_patch_size must be 1")
+    position_edge = int(v.max_image_size) // int(v.patch_size)
+    declared = int(getattr(v, "max_vit_seq_len", position_edge**2))
+    if declared != position_edge**2:
+        problems.append(
+            f"vision_config's max_vit_seq_len {declared} is not the position grid "
+            f"{position_edge}x{position_edge}"
+        )
+    if abs(float(v.rms_norm_eps) - VISION_NORM_EPS) >= 1e-12:
+        problems.append(
+            f"the vision norms are verified at eps {VISION_NORM_EPS}; config says {v.rms_norm_eps}"
+        )
+    return problems
+
+
+def _draft_problems(cfg, text, sparse_layers: tuple[int, ...]) -> list[str]:
+    """What the DFly2 drafter requires of the config, as sentences."""
+    kv_layers = tuple(int(i) for i in _dfly(text, cfg, "dfly_target_kv_layers", ()))
+    index_layers = tuple(int(i) for i in _dfly(text, cfg, "dfly_target_index_layer", kv_layers))
+    problems = []
+    if not kv_layers or kv_layers != index_layers:
+        problems.append(
+            f"DFly2 kv layers {list(kv_layers)} must be set and equal the index layers "
+            f"{list(index_layers)}"
+        )
+    num_layers = int(_dfly(text, cfg, "dfly_num_hidden_layers", 0))
+    if num_layers != len(kv_layers):
+        problems.append(f"{num_layers} DFly2 draft layers for {len(kv_layers)} target layers")
+    not_sparse = [layer for layer in kv_layers if layer not in sparse_layers]
+    if not_sparse:
+        problems.append(f"DFly2 drafts over layers {not_sparse}, which have no indexer")
+    topk = _dfly(text, cfg, "dfly_target_index_topk", None)
+    if int(topk or 0) != int(text.index_topk):
+        problems.append(
+            f"the picks state holds index_topk={int(text.index_topk)} ids; the checkpoint asks "
+            f"the draft layers for dfly_target_index_topk={topk}"
+        )
+    return problems
+
+
+def config_problems(cfg, mapping, spec_config=None) -> list[str]:
+    """Every requirement this ModelCore puts on the config that `cfg` and `mapping` fail.
+
+    Routing declines the deployment with these sentences before any weight is read; `dims`
+    and `draft_dims` raise with them if they are built without routing.
+    """
+    text = unwrap_hyv4_flash_text_config(cfg)
+    attn_tp = 1 if mapping.enable_attention_dp else mapping.tp_size
+    problems = []
+    for name in ("num_attention_heads", "swa_num_attention_heads"):
+        heads = int(getattr(text, name))
+        if heads % attn_tp:
+            problems.append(f"{name}={heads} does not split over attention TP {attn_tp}")
+    sparse_mask, _ = get_hyv4_flash_layer_masks(cfg)
+    if len(sparse_mask) != int(text.num_hidden_layers):
+        problems.append(
+            f"the config types {len(sparse_mask)} layers of {int(text.num_hidden_layers)}"
+        )
+    sparse_layers = tuple(i for i, is_sparse in enumerate(sparse_mask) if is_sparse)
+    for swa_name, name in (
+        ("swa_qk_nope_head_dim", "qk_nope_head_dim"),
+        ("swa_v_head_dim", "v_head_dim"),
+        ("swa_kv_lora_rank", "kv_lora_rank"),
+    ):
+        full = int(getattr(text, name))
+        if int(getattr(text, swa_name, full)) != full:
+            problems.append(f"the windowed layers' {swa_name} differs from {name}={full}")
+    for name in ("intermediate_size", "moe_intermediate_size"):
+        full = int(getattr(text, name))
+        if full % attn_tp:
+            problems.append(f"{name}={full} does not split over attention TP {attn_tp}")
+    num_experts = int(text.n_routed_experts)
+    if num_experts % mapping.moe_ep_size:
+        problems.append(f"{num_experts} experts do not split over MoE EP {mapping.moe_ep_size}")
+    moe_inter = int(text.moe_intermediate_size)
+    if moe_inter % mapping.moe_tp_size:
+        problems.append(
+            f"moe_intermediate_size={moe_inter} does not split over MoE TP {mapping.moe_tp_size}"
+        )
+    per_layer = (int(text.engram_max_ngram_size) - 1) * int(text.engram_n_head_per_ngram)
+    for i in text.engram_layer_ids or ():
+        sizes = [size for order in text.engram_layer_head_vocab_sizes[str(i)] for size in order]
+        if len(sizes) != per_layer:
+            problems.append(f"engram layer {i} publishes {len(sizes)} head vocabularies")
+    source = tuple(int(i) for i in (_dfly(cfg, text, "dfly_target_kv_layers", None) or ()))
+    index = tuple(int(i) for i in (_dfly(cfg, text, "dfly_target_index_layer", None) or ()))
+    if source and index and source != index:
+        problems.append(
+            f"dfly_target_kv_layers={list(source)} and dfly_target_index_layer={list(index)} differ"
+        )
+    if source:
+        not_sparse = [layer for layer in source if layer not in sparse_layers]
+        if not_sparse:
+            problems.append(f"DFly2 drafts over layers {not_sparse}, which have no indexer")
+        topk = _dfly(cfg, text, "dfly_target_index_topk", None)
+        if int(topk or 0) != int(text.index_topk):
+            problems.append(
+                f"the picks state holds index_topk={int(text.index_topk)} ids; the checkpoint "
+                f"asks the draft layers for dfly_target_index_topk={topk}"
+            )
+    vision = getattr(cfg, "vision_config", None)
+    if vision is not None:
+        problems.extend(_vision_problems(vision))
+    if spec_config is not None:
+        problems.extend(_draft_problems(cfg, text, sparse_layers))
+    return list(dict.fromkeys(problems))
+
+
+def _raise_problems(problems: list[str]) -> None:
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
 def dims(core) -> SimpleNamespace:
     """Every per-rank width, from the config and the engine's Mapping."""
     model_config = core.model_config
     cfg = model_config.pretrained_config
     text = unwrap_hyv4_flash_text_config(cfg)
     m = model_config.mapping
+    _raise_problems(config_problems(cfg, m))
 
     attention_dp = bool(m.enable_attention_dp)
     attn_tp = 1 if attention_dp else m.tp_size
@@ -116,13 +253,10 @@ def dims(core) -> SimpleNamespace:
 
     heads_sparse = int(text.num_attention_heads)
     heads_swa = int(text.swa_num_attention_heads)
-    assert heads_sparse % attn_tp == 0, (heads_sparse, attn_tp)
-    assert heads_swa % attn_tp == 0, (heads_swa, attn_tp)
 
     sparse_mask, _ = get_hyv4_flash_layer_masks(cfg)
     sparse_layers = tuple(i for i, is_sparse in enumerate(sparse_mask) if is_sparse)
     num_layers = int(text.num_hidden_layers)
-    assert len(sparse_mask) == num_layers, (len(sparse_mask), num_layers)
     sparse_set = set(sparse_layers)
 
     nope = int(text.qk_nope_head_dim)
@@ -130,11 +264,6 @@ def dims(core) -> SimpleNamespace:
     v_dim = int(text.v_head_dim)
     kv_lora = int(text.kv_lora_rank)
     q_lora = int(text.q_lora_rank)
-    assert int(getattr(text, "swa_qk_nope_head_dim", nope)) == nope, (
-        "the windowed layers' no-PE width differs from the sparse layers'"
-    )
-    assert int(getattr(text, "swa_v_head_dim", v_dim)) == v_dim
-    assert int(getattr(text, "swa_kv_lora_rank", kv_lora)) == kv_lora
 
     window = int(text.sliding_window)
     theta_sparse = _theta(text, "deepseek_sparse_attention", THETA_SPARSE)
@@ -154,14 +283,10 @@ def dims(core) -> SimpleNamespace:
     mlp_tp, mlp_tp_rank = attn_tp, attn_tp_rank
     dense_inter = int(text.intermediate_size)
     shared_inter = int(text.moe_intermediate_size)
-    for name, full in (("dense", dense_inter), ("shared", shared_inter)):
-        assert full % mlp_tp == 0, f"{name} intermediate {full} does not split {mlp_tp} ways"
 
     num_experts = int(text.n_routed_experts)
-    assert num_experts % m.moe_ep_size == 0, (num_experts, m.moe_ep_size)
     local_experts = num_experts // m.moe_ep_size
     moe_inter = int(text.moe_intermediate_size)
-    assert moe_inter % m.moe_tp_size == 0, (moe_inter, m.moe_tp_size)
 
     # The config's Engram ids are one-based decoder layers.
     engram_ids = tuple(int(i) for i in (text.engram_layer_ids or ()))
@@ -172,32 +297,12 @@ def dims(core) -> SimpleNamespace:
     }
     n_head_per_ngram = int(text.engram_n_head_per_ngram)
     n_embed_per_ngram = int(text.engram_n_embed_per_ngram)
-    for i, sizes in head_vocab_sizes.items():
-        assert len(sizes) == (int(text.engram_max_ngram_size) - 1) * n_head_per_ngram, (
-            f"engram layer {i} publishes {len(sizes)} head vocabularies"
-        )
 
     index_n_heads = int(text.index_n_heads)
     index_head_dim = int(text.index_head_dim)
 
     # DFly2 draft layers reuse a sparse layer's KV and its picks, at the indexer's own top-k.
     draft_source_layers = _dfly_layers(cfg, text, "dfly_target_kv_layers")
-    draft_index_layers = _dfly_layers(cfg, text, "dfly_target_index_layer")
-    if draft_source_layers and draft_index_layers:
-        assert draft_source_layers == draft_index_layers, (
-            f"dfly_target_kv_layers={list(draft_source_layers)} and "
-            f"dfly_target_index_layer={list(draft_index_layers)} differ"
-        )
-    for i in draft_source_layers:
-        assert i in sparse_set, f"DFly2 drafts over layer {i}, which has no indexer"
-    draft_topk = getattr(cfg, "dfly_target_index_topk", None)
-    if draft_topk is None:
-        draft_topk = getattr(text, "dfly_target_index_topk", None)
-    if draft_source_layers and int(draft_topk or 0) != int(text.index_topk):
-        raise ValueError(
-            f"the picks state holds index_topk={int(text.index_topk)} ids; the checkpoint asks "
-            f"the draft layers for dfly_target_index_topk={draft_topk}"
-        )
 
     return SimpleNamespace(
         num_layers=num_layers,
@@ -321,20 +426,10 @@ def draft_dims(core) -> SimpleNamespace:
     cfg = core.model_config.pretrained_config
     text = unwrap_hyv4_flash_text_config(cfg)
 
-    kv_layers = tuple(int(i) for i in _dfly(text, cfg, "dfly_target_kv_layers", ()))
-    index_layers = tuple(int(i) for i in _dfly(text, cfg, "dfly_target_index_layer", kv_layers))
-    assert kv_layers and kv_layers == index_layers, (
-        f"DFly2 kv layers {kv_layers} must equal index layers {index_layers}"
-    )
-    num_layers = int(_dfly(text, cfg, "dfly_num_hidden_layers", 0))
-    assert num_layers == len(kv_layers), (
-        f"{num_layers} draft layers for {len(kv_layers)} target layers"
-    )
-    for layer in kv_layers:
-        assert 0 <= layer < d.num_layers, (layer, d.num_layers)
-        assert d.layers[layer].sparse, f"target layer {layer} is not a sparse layer"
-
     spec_config = getattr(core.model_config, "spec_config", None)
+    _raise_problems(_draft_problems(cfg, text, d.sparse_layers))
+    kv_layers = tuple(int(i) for i in _dfly(text, cfg, "dfly_target_kv_layers", ()))
+    num_layers = int(_dfly(text, cfg, "dfly_num_hidden_layers", 0))
     max_draft_len = getattr(spec_config, "max_draft_len", None)
     block_width = int(max_draft_len + 1) if max_draft_len is not None else DEFAULT_BLOCK_WIDTH
 
