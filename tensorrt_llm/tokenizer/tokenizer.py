@@ -406,6 +406,16 @@ class TransformersTokenizer(TokenizerBase):
     def is_fast(self) -> bool:
         return self.tokenizer.is_fast
 
+    def get_vocab(self) -> Dict[str, int]:
+        return self.tokenizer.get_vocab()
+
+    @property
+    def vocab_size(self) -> int:
+        return self.tokenizer.vocab_size
+
+    def __len__(self) -> int:
+        return len(self.tokenizer)
+
     def get_added_vocab(self) -> Dict[str, int]:
         # Assumed to be O(1) complexity
         return self.tokenizer.get_added_vocab()
