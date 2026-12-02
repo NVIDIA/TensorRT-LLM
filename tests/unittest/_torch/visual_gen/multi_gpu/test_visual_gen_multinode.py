@@ -237,17 +237,21 @@ class TestSingleNodeSpawnLocalRank:
             patch.object(DiffusionRemoteClient, "_wait_ready"),
         ):
             mock_thread_cls.return_value = MagicMock()  # thread.start() is a no-op
-            DiffusionRemoteClient(args=args)
-
-        assert len(captured_kwargs) == n_workers, (
-            f"Expected {n_workers} spawned processes, got {len(captured_kwargs)}"
-        )
-        for i, kwargs in enumerate(captured_kwargs):
-            assert "local_rank" in kwargs, (
-                f"Worker {i}: 'local_rank' missing from spawn kwargs. "
-                "Workers would inherit LOCAL_RANK from the parent process env."
+            client = DiffusionRemoteClient(args=args)
+        try:
+            assert len(captured_kwargs) == n_workers, (
+                f"Expected {n_workers} spawned processes, got {len(captured_kwargs)}"
             )
-            assert kwargs["local_rank"] == i, (
-                f"Worker {i}: expected local_rank={i}, got {kwargs['local_rank']}. "
-                f"With LOCAL_RANK=0 in env, all workers would get device_id=0."
-            )
+            for i, kwargs in enumerate(captured_kwargs):
+                assert "local_rank" in kwargs, (
+                    f"Worker {i}: 'local_rank' missing from spawn kwargs. "
+                    "Workers would inherit LOCAL_RANK from the parent process env."
+                )
+                assert kwargs["local_rank"] == i, (
+                    f"Worker {i}: expected local_rank={i}, got {kwargs['local_rank']}. "
+                    f"With LOCAL_RANK=0 in env, all workers would get device_id=0."
+                )
+                assert kwargs["report_addr"] == client.report_addr_connect
+                assert kwargs["report_hmac_key"] == client.report_hmac_key
+        finally:
+            client._close_memory_report_gatherer()
