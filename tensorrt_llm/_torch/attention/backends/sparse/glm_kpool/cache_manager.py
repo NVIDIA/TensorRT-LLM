@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -67,6 +68,9 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
 from .params import glm_kpool_cache_row_dim
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
 
 def glm_kpool_index_state_dim(model_config: ModelConfig) -> int:
@@ -212,6 +216,13 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
     @property
     def use_kda_2fp4_replay(self) -> bool:
         return self._kda_2fp4
+
+    @property
+    @override
+    def promotes_final_contexts(self) -> bool:
+        # 2FP4 decode reads the packed checkpoint that the prefill writes and the
+        # history row that the prefill resets.
+        return not self._kda_2fp4
 
     @property
     @override
@@ -528,7 +539,9 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
 
     @classmethod
     @override
-    def _states_bytes_per_layer(cls, params, mapping: Mapping, *, kv_cache_config) -> int:
+    def _states_bytes_per_layer(
+        cls, params: MambaKVCacheParams, mapping: Mapping, *, kv_cache_config: KvCacheConfig
+    ) -> int:
         if kv_cache_config.mamba_state_config.kda_2fp4_replay:
             return kda_2fp4_states_bytes_per_layer(params, mapping)
         return super()._states_bytes_per_layer(params, mapping, kv_cache_config=kv_cache_config)

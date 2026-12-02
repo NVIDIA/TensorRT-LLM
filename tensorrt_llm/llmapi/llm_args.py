@@ -6194,10 +6194,11 @@ class MambaStateConfig(StrictBaseModel):
         telemetry=True,
         description="Enable native NVFP4 KDA replay for one-token decode "
         "or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 "
-        "values with E4M3 block scales. Prefill uses a temporary dequantized "
-        "FP32 state; decode uses native NVFP4 checkpoint projections and "
+        "values with E4M3 block scales. Prefill reads and writes the packed "
+        "checkpoint; decode uses native NVFP4 checkpoint projections and "
         "BF16 K/U plus FP32 cumulative-G history of length 16. Requires "
-        "Kimi KDA, SM100/SM103, and KV cache manager V2. Disabled by default.")
+        "Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), "
+        "SM100/SM103, and KV cache manager V2. Disabled by default.")
 
     periodic_snapshot_interval: NonNegativeInt = Field(
         default=0,
@@ -7307,15 +7308,19 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         return self
 
     @model_validator(mode='after')
-    def validate_mamba_snapshot_offsets(self) -> 'KvCacheConfig':
-        state_config = self.mamba_state_config
-        if state_config.kda_2fp4_replay:
+    def validate_kda_2fp4_replay(self) -> 'KvCacheConfig':
+        if self.mamba_state_config.kda_2fp4_replay:
             if self.use_kv_cache_manager_v2 is False:
                 raise ValueError(
                     "KDA 2FP4 replay requires KV cache manager V2.")
             if self.enable_kv_pool_rebalance:
                 raise ValueError(
                     "KDA 2FP4 replay requires enable_kv_pool_rebalance=False.")
+        return self
+
+    @model_validator(mode='after')
+    def validate_mamba_snapshot_offsets(self) -> 'KvCacheConfig':
+        state_config = self.mamba_state_config
         has_additional_snapshots = bool(
             state_config.additional_snapshot_offsets_from_start
             or state_config.additional_snapshot_offsets_from_end)
@@ -9498,6 +9503,25 @@ class TorchLlmArgs(BaseLlmArgs):
                 "kv_cache_config.defer_generation_only_release is used only "
                 "by the overlap scheduler loop, which needs "
                 "disable_overlap_scheduler=False and pipeline_parallel_size=1.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_kda_2fp4_speculation(self) -> 'TorchLlmArgs':
+        """KDA 2FP4 replay verifies a linear DSpark chain of one width per step."""
+        spec = self.speculative_config
+        if not self.kv_cache_config.mamba_state_config.kda_2fp4_replay or spec is None:
+            return self
+        if not isinstance(spec, DSparkDecodingConfig):
+            raise ValueError(
+                "KDA 2FP4 speculative decoding currently supports DSpark only")
+        if not 2 <= spec.tokens_per_gen_step <= 8:
+            raise ValueError("KDA 2FP4 DSpark requires 1..7 draft tokens")
+        if spec.enable_confidence_scheduling:
+            raise ValueError(
+                "KDA 2FP4 DSpark does not support "
+                "speculative_config.enable_confidence_scheduling: its "
+                "verification needs one draft width for every request of a step"
+            )
         return self
 
     @model_validator(mode="after")

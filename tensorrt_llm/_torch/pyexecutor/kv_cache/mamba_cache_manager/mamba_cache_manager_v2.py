@@ -94,6 +94,7 @@ from .common import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -589,7 +590,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return 0
 
     @classmethod
-    def _states_bytes_per_layer(cls, params, mapping: Mapping, *, kv_cache_config) -> int:
+    def _states_bytes_per_layer(
+        cls, params: MambaKVCacheParams, mapping: Mapping, *, kv_cache_config: KvCacheConfig
+    ) -> int:
         """One recurrent layer's state bytes on this rank, as this manager stores them."""
         return params.get_states_bytes_per_layer(mapping)
 

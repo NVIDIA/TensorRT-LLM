@@ -57,6 +57,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 from .replay_region import REPLAY_STATE_REGION, KDA2Fp4LiveHistory, KDAReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     from .kda_2fp4 import ReplayHistory
 
 _MAMBA_SSM_SEED_MASK = (1 << 62) - 1
@@ -1303,7 +1306,6 @@ class KDAMtpReplayState(KDAReplayState):
         self._conv_descriptors = None
 
 
-_KDA_2FP4_HISTORY_ROLES = ("kda_2fp4_k", "kda_2fp4_u", "kda_2fp4_g")
 _KDA_2FP4_LENGTH_ROLE = "kda_2fp4_len"
 
 
@@ -1472,7 +1474,7 @@ class KDA2Fp4ReplayState(KDAReplayState):
 
     @staticmethod
     def estimate_reserved_bytes(
-        model_config, mapping: Mapping, max_batch_size: int, **kwargs
+        model_config: ModelConfig, mapping: Mapping, max_batch_size: int, **kwargs
     ) -> int:
         """Estimated ``reserved_gpu_bytes`` of a 2FP4 manager not yet built.
 
@@ -1649,6 +1651,10 @@ class KDA2Fp4ReplayState(KDAReplayState):
         """
         if not self.histories or replay_slots.numel() == 0:
             return
+        if self._stacked_history is not None:
+            # Every layer's lengths are one [L, R] plane: one launch resets them all.
+            self._stacked_history[_KDA_2FP4_LENGTH_ROLE][..., 0].index_fill_(1, replay_slots, 0)
+            return
         for history in self.histories:
             history.length.index_fill_(0, replay_slots, 0)
 
@@ -1819,7 +1825,7 @@ def validate_kda_replay_sleep(state: KDAReplayState | None) -> None:
         )
 
 
-def kda_2fp4_states_bytes_per_layer(params, mapping: Mapping) -> int:
+def kda_2fp4_states_bytes_per_layer(params: MambaKVCacheParams, mapping: Mapping) -> int:
     """One KDA layer's Conv state and packed 2FP4 checkpoints on this rank."""
     from .kda_2fp4 import STATE_BYTES_PER_HEAD
 
@@ -2274,6 +2280,13 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
 
     @property
     @override
+    def promotes_final_contexts(self) -> bool:
+        # 2FP4 decode reads the packed checkpoint that the prefill writes and the
+        # history row that the prefill resets.
+        return not self._kda_2fp4
+
+    @property
+    @override
     def commits_every_generation_step(self) -> bool:
         """Whether every generation step, drafts or not, needs ``update_mamba_states``.
 
@@ -2694,7 +2707,9 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
 
     @classmethod
     @override
-    def _states_bytes_per_layer(cls, params, mapping: Mapping, *, kv_cache_config) -> int:
+    def _states_bytes_per_layer(
+        cls, params: MambaKVCacheParams, mapping: Mapping, *, kv_cache_config: KvCacheConfig
+    ) -> int:
         if kv_cache_config.mamba_state_config.kda_2fp4_replay:
             return kda_2fp4_states_bytes_per_layer(params, mapping)
         return super()._states_bytes_per_layer(params, mapping, kv_cache_config=kv_cache_config)

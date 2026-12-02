@@ -1644,12 +1644,6 @@ def _decode_kernel(
             if tidx == 128:
                 s_meta[0] = length_c
                 s_meta[1] = outer_c
-                # Arrival as soon as this CTA's only length read is done (the row's last arriver
-                # advances the length after B3), off the decode chain of the Q group.
-                # (small grids only: with three CTAs per SM the Q-group arrival after B3 is faster)
-                if cutlass.const_expr(fast_silu):
-                    is_wc = cutlass.Int32(1)
-                    arr_c = _atom_add_if(is_wc, _addr(arrivals, batch), cutlass.Int32(1))
                 if length_c == N - 1:
                     # Commit: residual values and scales (read only by the commit).
                     prims.mbarrier_arrive_expect_tx(res_mbar, 9216)
@@ -1667,6 +1661,16 @@ def _decode_kernel(
                         res_mbar,
                         1024,
                     )
+                # Arrival as soon as this CTA's only length read is done (the row's last arriver
+                # advances the length after B3), off the decode chain of the Q group.
+                # (small grids only: with three CTAs per SM the Q-group arrival after B3 is faster)
+                # Every layer counts on the same arrivals, so a replay counts only once the
+                # kernels before it, and with them any earlier replay, have completed.
+                if cutlass.const_expr(fast_silu):
+                    if cutlass.const_expr(pdl):
+                        prims.griddepcontrol("wait")
+                    is_wc = cutlass.Int32(1)
+                    arr_c = _atom_add_if(is_wc, _addr(arrivals, batch), cutlass.Int32(1))
             cute.arch.barrier()  # B1
             if cutlass.const_expr(htma):
                 while not prims.mbarrier_try_wait_parity(conv_mbar, cutlass.Int32(0)):
@@ -3932,32 +3936,10 @@ def _ck_quantize(
         _st_outer_pad(head_base + OUTER_SCALE, outer_new)
 
 
-_DQ8_ASM = """
-{
- .reg .b8 pb<4>, rb<4>;
- .reg .b32 ph<4>, rh<4>;
- .reg .f16 pq<8>, rq<8>, sp, sr;
- .reg .f32 t<8>;
- mov.b32 {pb0,pb1,pb2,pb3}, $8;
- mov.b32 {rb0,rb1,rb2,rb3}, $9;
- mov.b16 sp, $10;
- mov.b16 sr, $11;
-"""
-for _i in range(4):
-    _DQ8_ASM += f" cvt.rn.f16x2.e2m1x2 ph{_i}, pb{_i};\n cvt.rn.f16x2.e2m1x2 rh{_i}, rb{_i};\n"
-    _DQ8_ASM += f" mov.b32 {{pq{2 * _i},pq{2 * _i + 1}}}, ph{_i};\n mov.b32 {{rq{2 * _i},rq{2 * _i + 1}}}, rh{_i};\n"
-for _i in range(8):
-    _DQ8_ASM += f" fma.rn.f32.f16 t{_i}, rq{_i}, sr, 0f00000000;\n"
-for _i in range(8):
-    _DQ8_ASM += f" fma.rn.f32.f16 ${_i}, pq{_i}, sp, t{_i};\n"
-_DQ8_ASM += "}\n"
-
-
 @cute.jit
 def _ck_issue(stage_ptr, mbar, pool, hk, hu, hg, slot, rs, head, mbar_h=None):
     """The full 16-entry history (first: the panels need it) and the state image of one (row, head)
-    into a stage; with mbar_h the history completes on its own barrier. state_first: the image is
-    copied first (its dequantization overlaps the history's arrival)."""
+    into a stage; with mbar_h the history completes on its own barrier."""
     mh = mbar
     if cutlass.const_expr(mbar_h is not None):
         mh = mbar_h
@@ -4009,8 +3991,7 @@ def _commit_kernel(
     early_refill: cutlass.Constexpr,
     halves: cutlass.Constexpr,
 ):
-    """Persistent: CTA c folds commit items c, c+G, ... of the list (committed row, head).
-    wide: 16 warps (one CTA per SM), each thread seeds / quantizes 32 keys of one row instead of 64."""
+    """Persistent: CTA c folds commit items c, c+G, ... of the list (committed row, head)."""
     NW = 8
     NT = 32 * NW
     tidx, _, _ = cute.arch.thread_idx()
@@ -4087,8 +4068,7 @@ def _commit_kernel(
         cute.arch.barrier()
     n_items = n_rows * heads
 
-    # Item rank of this CTA: with _CK_SPREAD, even CTAs take the first items (two CTAs per SM, so
-    # a short item list puts one item per SM wherever the CTAs landed).
+    # Item rank of this CTA.
     crank = cta
     v = tidx % K
     hh = tidx // K
@@ -4573,17 +4553,17 @@ def fused_replay(
 
 
 def _persistent_replay(
-    tensors,
-    workspace,
-    batch,
-    heads,
-    bounded,
-    lower_bound,
-    norm_eps,
-    pdl,
-    history_strides,
-    sms,
-    stream,
+    tensors: tuple[torch.Tensor, ...],
+    workspace: torch.Tensor,
+    batch: int,
+    heads: int,
+    bounded: bool,
+    lower_bound: float,
+    norm_eps: float,
+    pdl: bool,
+    history_strides: tuple[int, int, int, int],
+    sms: int,
+    stream: cuda.CUstream,
 ) -> None:
     """Large grids: a persistent decode over (row, head) items, then (up to CK_MAX_ROWS rows) the window commits
     of the rows that reached a full window in a separate persistent kernel."""

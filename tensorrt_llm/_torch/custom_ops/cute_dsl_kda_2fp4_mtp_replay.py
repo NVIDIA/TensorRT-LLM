@@ -19,7 +19,7 @@ from cutlass.experimental import primitives as prims
 
 from ..flashinfer_utils import get_env_enable_pdl
 from . import cute_dsl_kda_2fp4_mtp_replay_packed as _packed
-from .cute_dsl_kda_2fp4_commit import STATE_BYTES
+from .cute_dsl_kda_2fp4_commit import OUTER_SCALE, PRIMARY_SCALE, STATE_BYTES
 from .cute_dsl_kda_2fp4_mtp_replay_packed import _check_histories, _ld_keep_s32, _ld_keep_u8
 
 KD = 128  # K = V = 128
@@ -627,11 +627,11 @@ def _replay_kernel(
                     )
                 for j in cutlass.range_constexpr(4):
                     m = lane + 32 * j
-                    v = cutlass.inttoptr(pool_row + 16384 + m * 8, GMEM, Uint32).load(
+                    v = cutlass.inttoptr(pool_row + PRIMARY_SCALE + m * 8, GMEM, Uint32).load(
                         alignment=8, count=2
                     )
                     sfa.append(v)
-                outer_s = cutlass.inttoptr(pool_row + 18432, GMEM, Float32).load()
+                outer_s = cutlass.inttoptr(pool_row + OUTER_SCALE, GMEM, Float32).load()
             else:
                 for k in cutlass.range_constexpr(4):
                     q = tid + NT * k
@@ -642,9 +642,9 @@ def _replay_kernel(
                     (sA.data_ptr() + dst).store(bv, alignment=16)
                 for j in cutlass.range_constexpr(4):
                     m = lane + 32 * j
-                    bv = (pool_u8 + (16384 + m * 8)).load(alignment=1, count=8)
+                    bv = (pool_u8 + (PRIMARY_SCALE + m * 8)).load(alignment=1, count=8)
                     sfa.append(bv.bitcast(Uint32))
-                outer_s = (pool_u8 + 18432).load(alignment=1, count=4).bitcast(Float32)[0]
+                outer_s = (pool_u8 + OUTER_SCALE).load(alignment=1, count=4).bitcast(Float32)[0]
             prims.cp_async_commit_group()
             conv_ptr = cutlass.inttoptr(p_conv, GMEM, BFloat16)
             cs = []
@@ -1498,11 +1498,11 @@ def _replay_kernel_shadow(
                     )
                 for j in cutlass.range_constexpr(4):
                     m = lane + 32 * j
-                    v = cutlass.inttoptr(pool_row + 16384 + m * 8, GMEM, Uint32).load(
+                    v = cutlass.inttoptr(pool_row + PRIMARY_SCALE + m * 8, GMEM, Uint32).load(
                         alignment=8, count=2
                     )
                     sfa.append(v)
-                outer_s = cutlass.inttoptr(pool_row + 18432, GMEM, Float32).load()
+                outer_s = cutlass.inttoptr(pool_row + OUTER_SCALE, GMEM, Float32).load()
             else:
                 for k in cutlass.range_constexpr(4):
                     q = tid + NT * k
@@ -1513,9 +1513,9 @@ def _replay_kernel_shadow(
                     (sA.data_ptr() + dst).store(bv, alignment=16)
                 for j in cutlass.range_constexpr(4):
                     m = lane + 32 * j
-                    bv = (pool_u8 + (16384 + m * 8)).load(alignment=1, count=8)
+                    bv = (pool_u8 + (PRIMARY_SCALE + m * 8)).load(alignment=1, count=8)
                     sfa.append(bv.bitcast(Uint32))
-                outer_s = (pool_u8 + 18432).load(alignment=1, count=4).bitcast(Float32)[0]
+                outer_s = (pool_u8 + OUTER_SCALE).load(alignment=1, count=4).bitcast(Float32)[0]
             prims.cp_async_commit_group()
             conv_ptr = cutlass.inttoptr(p_conv, GMEM, BFloat16)
             cs = []

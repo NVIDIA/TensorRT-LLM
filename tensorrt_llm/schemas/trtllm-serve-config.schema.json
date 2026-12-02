@@ -5099,7 +5099,7 @@
         },
         "kda_2fp4_replay": {
           "default": false,
-          "description": "Enable native NVFP4 KDA replay for one-token decode or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 values with E4M3 block scales. Prefill uses a temporary dequantized FP32 state; decode uses native NVFP4 checkpoint projections and BF16 K/U plus FP32 cumulative-G history of length 16. Requires Kimi KDA, SM100/SM103, and KV cache manager V2. Disabled by default.",
+          "description": "Enable native NVFP4 KDA replay for one-token decode or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 values with E4M3 block scales. Prefill reads and writes the packed checkpoint; decode uses native NVFP4 checkpoint projections and BF16 K/U plus FP32 cumulative-G history of length 16. Requires Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), SM100/SM103, and KV cache manager V2. Disabled by default.",
           "status": "prototype",
           "telemetry": {},
           "title": "Kda 2Fp4 Replay",

@@ -244,8 +244,9 @@ def _verification_descriptors(
 
 @pytest.mark.parametrize(
     ("heads", "tokens", "scheduling_sms"),
-    # One head and one token; the widest step; Kimi's 96 heads on a one-SM schedule.
-    [(1, 1, None), (3, 8, None), (96, 7, 1)],
+    # One head and one token; the widest step; the shadow-prologue kernel (T > 5, H >= 6);
+    # Kimi's 96 heads on a one-SM schedule.
+    [(1, 1, None), (3, 8, None), (12, 6, None), (12, 7, None), (96, 7, 1)],
 )
 def test_dspark_native_verify_acceptance_and_rollover(
     heads: int,
@@ -433,10 +434,27 @@ def test_dspark_native_verify_acceptance_and_rollover(
     torch.testing.assert_close(fused["conv_state"], scalar_conv, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("layout", ["affine", "indirect"])
-def test_dspark_commit_layer_descriptors_and_reduced_token_width(layout: str) -> None:
-    """Address independent layers and keep the configured stride when T shrinks."""
-    batch, heads, layers, max_tokens, tokens = 4, 3, 3, 8, 4
+@pytest.mark.parametrize(
+    ("layout", "persistent"),
+    [("affine", False), ("indirect", False), ("affine", True)],
+    ids=["affine", "indirect", "persistent"],
+)
+def test_dspark_commit_layer_descriptors_and_reduced_token_width(
+    layout: str, persistent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Address independent layers and keep the configured stride when T shrinks.
+
+    ``persistent`` commits through the persistent all-layer kernel, which production
+    takes from 400 items on, on eight CTAs, so that each folds several (layer, row,
+    head) items in turn.
+    """
+    batch, heads, max_tokens, tokens = 4, 3, 8, 4
+    layers = 5 if persistent else 3
+    if persistent:
+        from tensorrt_llm._torch.custom_ops import cute_dsl_kda_2fp4_mtp_commit as commit_ops
+
+        monkeypatch.setattr(commit_ops, "SMALL_MAX_ITEMS", 0)
+        monkeypatch.setattr(commit_ops, "_persistent_ctas", lambda device: 8)
     capacity = ops.HISTORY_SIZE + max_tokens
     width = heads * 128
     if layout == "affine":
@@ -469,7 +487,7 @@ def test_dspark_commit_layer_descriptors_and_reduced_token_width(layout: str) ->
         history.u.normal_(std=0.03)
         history.g.copy_(-torch.rand_like(history.g).cumsum(2) * 0.02)
         live = replay.long()
-        old = torch.tensor([12 + layer, 7, 5, 3], device="cuda", dtype=torch.int32)
+        old = torch.tensor([12 + layer % 4, 7, 5, 3], device="cuda", dtype=torch.int32)
         history.length[live] = old
         raw = torch.randn(batch * tokens, 4 * width, device="cuda").bfloat16()[:, : 3 * width]
         fused = _fused_inputs(batch * tokens, heads)
@@ -954,6 +972,9 @@ def test_paged_and_dense_histories_match(dspark: bool) -> None:
                 tokens,
             )
         else:
+            # A replay reads its layer's history length before its PDL wait, so it must not
+            # directly follow a replay of the same layer; production runs other kernels between.
+            torch.cuda.synchronize()
             outputs.append(ops.replay(x, **fused, **kwargs))
         torch.cuda.synchronize()
         results.append(
@@ -973,6 +994,18 @@ _LAUNCH_VARIANTS = {
         "_COMMIT_MANY_ITEMS": 0,
     },
     "persistent_fused_commit": {"_PERSISTENT_MIN_ITEMS": 0, "_SEPARATE_COMMIT_MAX_ROWS": 0},
+    # One SM's worth of CTAs: each persistent CTA takes several items and refills its ring.
+    "persistent_one_sm": {
+        "_PERSISTENT_MIN_ITEMS": 0,
+        "_L2_PREFETCH_MAX_ITEMS": 0,
+        "_sm_count": lambda device: 1,
+    },
+    "persistent_dynamic_tail_one_sm": {
+        "_PERSISTENT_MIN_ITEMS": 0,
+        "_DYNAMIC_TAIL_ITEMS": 0,
+        "_COMMIT_MANY_ITEMS": 0,
+        "_sm_count": lambda device: 1,
+    },
 }
 
 
@@ -992,7 +1025,7 @@ def test_launch_variants_match_small_grid_kernel(
 
     batch, heads = 4, 3
 
-    def run(patches: dict[str, int]) -> list[torch.Tensor]:
+    def run(patches: dict[str, object]) -> list[torch.Tensor]:
         with monkeypatch.context() as patch:
             for name, value in patches.items():
                 patch.setattr(replay_ops, name, value)
@@ -1035,7 +1068,12 @@ def test_launch_variants_match_small_grid_kernel(
     actual, actual_pool, actual_state = run(_LAUNCH_VARIANTS[variant])
     for got, want in zip(actual, expected, strict=True):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
-    if variant in ("persistent", "persistent_dynamic_tail"):
+    if variant in (
+        "persistent",
+        "persistent_dynamic_tail",
+        "persistent_one_sm",
+        "persistent_dynamic_tail_one_sm",
+    ):
         torch.testing.assert_close(actual_state, expected_state, atol=0, rtol=1e-5)
     else:
         assert torch.equal(actual_pool, expected_pool)

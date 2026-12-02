@@ -12,7 +12,7 @@ Cache ownership
 The module reads and updates three short-convolution states in the combined
 ``[slots, 3D, W - 1]`` bf16 pool and one delta-rule recurrent state in the
 ``[slots, H, V, K]`` FP32/BF16 pool, or a V2-owned packed 2FP4 checkpoint
-for non-speculative replay. It owns the ``AttentionMetadata`` split,
+for decode and DSpark verification replay. It owns the ``AttentionMetadata`` split,
 cache-slot indexing, and speculative-verification state handling directly.
 """
 
@@ -47,6 +47,7 @@ from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv
 
 if TYPE_CHECKING:
     from ..mamba.mamba2_metadata import Mamba2Metadata
+    from .cache_manager import Kda2Fp4LayerCache
 
 _KDA_INDEXED_STATE_POOL_ENABLED = os.environ.get("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1") == "1"
 # Heuristic ported from SGLang's Blackwell cutoff:
@@ -1274,7 +1275,7 @@ class KimiKDALinearAttention(nn.Module):
         slot_indices: torch.Tensor,
         replay_indices: torch.Tensor,
         dummy_mask: torch.Tensor,
-        layer_cache,
+        layer_cache: Kda2Fp4LayerCache,
         output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Fused Conv4, native checkpoint replay, and gated output norm.

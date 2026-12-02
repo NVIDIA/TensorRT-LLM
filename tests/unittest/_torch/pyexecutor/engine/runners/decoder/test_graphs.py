@@ -90,6 +90,28 @@ def test_context_promotion_follows_qwen4_exp_ple(model_kind: str, has_ple: bool)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("promotes", [True, False])
+def test_context_promotion_follows_the_cache_capability(promotes: bool) -> None:
+    """A cache whose decode needs state that its prefill sets up keeps final contexts as contexts."""
+    graphs = decoder_graphs(decoder_config(), model=torch.nn.Identity())
+    graphs.cuda_graph_runner.enabled = True
+    context = _make_request_stub(10, prompt_len=1)
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [context]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None, promotes_final_contexts=promotes),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == (frozenset({10}) if promotes else frozenset())
+    assert (graph_batch is batch) is not promotes
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("runner_type", "graphs_path"),
     [

@@ -24,8 +24,9 @@ The checkpoint contains a primary NVFP4 tensor, an NVFP4 residual, their
 E4M3 block-16 scales, and a shared FP32 outer scale per head. Rounding is
 round-to-nearest-even. The complete payload is owned by V2, including
 snapshots, suspension, and head-wise disaggregated transfer. A 128x128
-head uses 18,448 bytes, including alignment, versus 32,768 bytes for BF16.
-There is no persistent dense state mirror. `mamba_ssm_cache_dtype` selects
+head uses 18,448 bytes, including alignment, versus 32,768 bytes for BF16
+and 65,536 bytes for FP32, Kimi's default state dtype. There is no persistent
+dense state mirror. `mamba_ssm_cache_dtype` selects
 the ordinary recurrent path's dtype; it does not change this packed format.
 
 Each scheduled prefill call reads and writes the V2-owned 2FP4 checkpoint
@@ -36,7 +37,10 @@ start from zero without reading their checkpoint. This also applies to
 chunked-prefill continuations and prefix-cache hits. Temporary internal
 KDA chunk states stay dense and are not separately quantized. The FLA
 fallback reconstructs temporary FP32 rows instead and packs them after the
-call, with the same quantization points.
+call, with the same quantization points. Every prefill call repacks the
+checkpoint, so a prompt split into N chunks is requantized N times, and a
+suspended request's history fold requantizes it once more; each repack adds
+its own rounding error.
 
 Decode leaves the checkpoint unchanged between commits. It dynamically
 quantizes the decayed K/Q checkpoint operands to NVFP4 and uses native
@@ -60,9 +64,11 @@ For up to 1,024 rows, a second persistent kernel then repacks the
 checkpoints of the rows whose window filled; above that, the decode kernel
 commits inline. Their work counters and per-row commit flags live in a small
 workspace (`replay_workspace()`) that the cache manager allocates once; every
-launch returns it to zero. All launch variants produce the same outputs and
-histories; the separate commit kernel can round the repacked checkpoint's
-outer scale differently in the last bit. Batch size, slot-pool capacity, and
+launch returns it to zero. The launch variants compute the same values but
+not with identical instructions: the mid-grid variant forms the SiLU
+reciprocal differently, and the persistent commit decays the K panel in one
+exponential rather than two. They agree bit for bit on the unit tests'
+outputs and histories and to a relative 1e-5 on the repacked checkpoints. Batch size, slot-pool capacity, and
 cache/projection row strides are runtime parameters. With PDL, checkpoint
 and history loads overlap the preceding kernel.
 
@@ -111,8 +117,12 @@ allowed. On a generation worker, the history table holds one row per resident
 request, independently of the number of V2 prefix-cache snapshot slots. New and
 transferred requests begin with empty histories.
 
-Speculative backends other than DSpark, beam search, non-BF16 activations, non-128 head
-dimensions, legacy cache managers, and KV-pool rebalancing are not supported
-by this initial path. The native checkpoint projection is quantized and is
+Speculative backends other than DSpark, DSpark confidence scheduling, a KDA
+gate lower bound other than -5 with DSpark, beam search, non-BF16 activations,
+non-128 head dimensions, stochastic state rounding, legacy cache managers,
+KV-pool rebalancing, and the modeling_v2 targets of Kimi K3, Kimi K3.1 and
+GLM-5.3-Flash (`modeling_v2: auto` falls back to the built-in model, or to a
+default target that keeps the stock KDA layer) are not supported by this
+initial path. The native checkpoint projection is quantized and is
 not numerically equivalent to the default recurrent BF16/FP32 path; validate
 model accuracy for the intended workload before deployment.

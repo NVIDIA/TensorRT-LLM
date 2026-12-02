@@ -3175,16 +3175,25 @@ class KVCacheManagerV2(BaseResourceManager):
         # before the pools are sized; max_tokens sizes the pools alone.
         model_reserved_bytes = self._get_reserved_device_bytes()
         self._model_reserved_bytes = model_reserved_bytes
+        model_reserved_error: Optional[ValueError] = None
         if model_reserved_bytes > 0 and quota < sys.maxsize:
             if model_reserved_bytes >= quota:
-                raise ValueError(
+                model_reserved_error = ValueError(
                     f"{model_reserved_bytes / (1 << 30):.2f}GiB of buffers beside the KV cache "
                     f"pools exceed the {quota / (1 << 30):.2f}GiB device KV budget."
                 )
-            quota -= model_reserved_bytes
-            logger.info(
-                f"Reserved {model_reserved_bytes / (1 << 30):.2f}GiB beside the KV cache pools. "
-                f"New quota is {quota / (1 << 30)}GiB"
+            else:
+                quota -= model_reserved_bytes
+                logger.info(
+                    f"Reserved {model_reserved_bytes / (1 << 30):.2f}GiB beside the KV cache "
+                    f"pools. New quota is {quota / (1 << 30)}GiB"
+                )
+        # Each rank checks its own budget, so the check can fail on some ranks only. Every
+        # rank of a manager class that reserves such buffers raises together; the class is
+        # the same on every rank.
+        if type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes:
+            _raise_on_every_rank(
+                model_reserved_error, mapping, "Reserving the buffers beside the KV cache pools"
             )
         if kv_cache_config.max_tokens is not None:
             quota_from_max_tokens = self._gpu_quota_for_max_tokens(

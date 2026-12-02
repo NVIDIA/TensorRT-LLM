@@ -5090,6 +5090,20 @@ def _create_kv_cache_manager(
                 raise ValueError("KDA 2FP4 replay requires BF16 activations.")
             if mamba_params.conv_kernel != 4:
                 raise ValueError("KDA 2FP4 replay requires Conv4.")
+            if spec_config is not None and model_engine is not None:
+                # DSpark verification builds its in-block decay as a product of
+                # two exponentials, which overflows past a decay of about 88.
+                from ..modules.kimi_kda.kimi_kda_mixer import \
+                    KimiKDALinearAttention
+                bounds = {
+                    module.gate_lower_bound
+                    for module in model_engine.model.modules()
+                    if isinstance(module, KimiKDALinearAttention)
+                }
+                if bounds - {-5.0}:
+                    raise ValueError(
+                        "KDA 2FP4 DSpark verification requires the -5 KDA "
+                        f"gate lower bound, got {sorted(map(str, bounds))}.")
             if getattr(quant_config, "mamba_ssm_stochastic_rounding", False):
                 raise ValueError(
                     "KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding."

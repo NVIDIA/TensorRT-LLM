@@ -20,7 +20,7 @@ from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .cute_dsl_kda_2fp4_commit import STATE_BYTES
+from .cute_dsl_kda_2fp4_commit import OUTER_SCALE, PRIMARY_SCALE, RESIDUAL_SCALE, STATE_BYTES
 
 THREADS = 256
 # Descriptor row (int64 fields): checkpoint pointer and slot stride in bytes, Conv pointer
@@ -1419,7 +1419,7 @@ def _commit_one(sb, stb, hb, n, tid, warp, lane, g, t, mi, rr, stg, jx, cnt):
             else:
                 st_s_v4(dst, Int32(0), Int32(0), Int32(0), Int32(0))
     if tid < 128:
-        od = exp_f32(ld_s_f32(gend + tid * 4)) * ld_s_f32(stb + 18432)
+        od = exp_f32(ld_s_f32(gend + tid * 4)) * ld_s_f32(stb + OUTER_SCALE)
         st_s_f32(s_dec + (((tid // 4) % 8) * 16 + (tid // 32) * 4 + tid % 4) * 4, od)
 
     # own state rows / columns
@@ -1427,12 +1427,12 @@ def _commit_one(sb, stb, hb, n, tid, warp, lane, g, t, mi, rr, stg, jx, cnt):
     r1 = r0 + 8
     wp0 = ld_s_v4(stb + r0 * 64 + t * 16)
     wr0 = ld_s_v4(stb + 8192 + r0 * 64 + t * 16)
-    sp0 = ld_s_u16(stb + 16384 + r0 * 8 + t * 2)
-    sr0 = ld_s_u16(stb + 17408 + r0 * 8 + t * 2)
+    sp0 = ld_s_u16(stb + PRIMARY_SCALE + r0 * 8 + t * 2)
+    sr0 = ld_s_u16(stb + RESIDUAL_SCALE + r0 * 8 + t * 2)
     wp1 = ld_s_v4(stb + r1 * 64 + t * 16)
     wr1 = ld_s_v4(stb + 8192 + r1 * 64 + t * 16)
-    sp1 = ld_s_u16(stb + 16384 + r1 * 8 + t * 2)
-    sr1 = ld_s_u16(stb + 17408 + r1 * 8 + t * 2)
+    sp1 = ld_s_u16(stb + PRIMARY_SCALE + r1 * 8 + t * 2)
+    sr1 = ld_s_u16(stb + RESIDUAL_SCALE + r1 * 8 + t * 2)
     cute.arch.barrier()
 
     # Decode old state * end decay directly into the MMA C fragments.  This
@@ -1503,10 +1503,10 @@ def _commit_one(sb, stb, hb, n, tid, warp, lane, g, t, mi, rr, stg, jx, cnt):
         qq = quant32x(fin[hr], outer, denom, rden, bmaxs[2 * hr], bmaxs[2 * hr + 1])
         st_g_v4(hb + Int64(row * 64 + t * 16), qq[0], qq[1], qq[2], qq[3])
         st_g_v4(hb + Int64(8192 + row * 64 + t * 16), qq[4], qq[5], qq[6], qq[7])
-        st_g_u16(hb + Int64(16384 + row * 8 + t * 2), qq[8] & 65535)
-        st_g_u16(hb + Int64(17408 + row * 8 + t * 2), (qq[8] >> 16) & 65535)
+        st_g_u16(hb + Int64(PRIMARY_SCALE + row * 8 + t * 2), qq[8] & 65535)
+        st_g_u16(hb + Int64(RESIDUAL_SCALE + row * 8 + t * 2), (qq[8] >> 16) & 65535)
     if tid == 0:
-        st_g_f32(hb + 18432, outer)
+        st_g_f32(hb + OUTER_SCALE, outer)
         st_g_s32(hb + 18436, Int32(0))
         st_g_s32(hb + 18440, Int32(0))
         st_g_s32(hb + 18444, Int32(0))
@@ -1566,7 +1566,7 @@ def _commit_one_p(
             else:
                 st_s_v4(dst, Int32(0), Int32(0), Int32(0), Int32(0))
     if tid < 128:
-        od = exp_f32(ld_s_f32(gend + tid * 4)) * ld_s_f32(stb + 18432)
+        od = exp_f32(ld_s_f32(gend + tid * 4)) * ld_s_f32(stb + OUTER_SCALE)
         st_s_f32(s_dec + (((tid // 4) % 8) * 16 + (tid // 32) * 4 + tid % 4) * 4, od)
 
     # own state rows / columns
@@ -1574,12 +1574,12 @@ def _commit_one_p(
     r1 = r0 + 8
     wp0 = ld_s_v4(stb + r0 * 64 + t * 16)
     wr0 = ld_s_v4(stb + 8192 + r0 * 64 + t * 16)
-    sp0 = ld_s_u16(stb + 16384 + r0 * 8 + t * 2)
-    sr0 = ld_s_u16(stb + 17408 + r0 * 8 + t * 2)
+    sp0 = ld_s_u16(stb + PRIMARY_SCALE + r0 * 8 + t * 2)
+    sr0 = ld_s_u16(stb + RESIDUAL_SCALE + r0 * 8 + t * 2)
     wp1 = ld_s_v4(stb + r1 * 64 + t * 16)
     wr1 = ld_s_v4(stb + 8192 + r1 * 64 + t * 16)
-    sp1 = ld_s_u16(stb + 16384 + r1 * 8 + t * 2)
-    sr1 = ld_s_u16(stb + 17408 + r1 * 8 + t * 2)
+    sp1 = ld_s_u16(stb + PRIMARY_SCALE + r1 * 8 + t * 2)
+    sr1 = ld_s_u16(stb + RESIDUAL_SCALE + r1 * 8 + t * 2)
     cute.arch.barrier()
     if tid == 0:
         if cv_k < cv_K:
@@ -1663,10 +1663,10 @@ def _commit_one_p(
         qq = quant32x(fin[hr], outer, denom, rden, bmaxs[2 * hr], bmaxs[2 * hr + 1])
         st_g_v4(hb + Int64(row * 64 + t * 16), qq[0], qq[1], qq[2], qq[3])
         st_g_v4(hb + Int64(8192 + row * 64 + t * 16), qq[4], qq[5], qq[6], qq[7])
-        st_g_u16(hb + Int64(16384 + row * 8 + t * 2), qq[8] & 65535)
-        st_g_u16(hb + Int64(17408 + row * 8 + t * 2), (qq[8] >> 16) & 65535)
+        st_g_u16(hb + Int64(PRIMARY_SCALE + row * 8 + t * 2), qq[8] & 65535)
+        st_g_u16(hb + Int64(RESIDUAL_SCALE + row * 8 + t * 2), (qq[8] >> 16) & 65535)
     if tid == 0:
-        st_g_f32(hb + 18432, outer)
+        st_g_f32(hb + OUTER_SCALE, outer)
         st_g_s32(hb + 18436, Int32(0))
         st_g_s32(hb + 18440, Int32(0))
         st_g_s32(hb + 18444, Int32(0))
@@ -1924,13 +1924,18 @@ def _get_compiled_small():
     return fn
 
 
+def _persistent_ctas(device: int) -> int:
+    """CTAs of the persistent commit: two per SM."""
+    return 2 * torch.cuda.get_device_properties(device).multi_processor_count
+
+
 def _get_compiled():
     device = torch.cuda.current_device()
-    fn = _compiled.get(device)
+    num_ctas = _persistent_ctas(device)
+    fn = _compiled.get((device, num_ctas))
     if fn is None:
         import cuda.bindings.driver as cuda
 
-        num_ctas = 2 * torch.cuda.get_device_properties(device).multi_processor_count
         fn = cute.compile(
             _host,
             *([Int64(0)] * 5),
@@ -1938,7 +1943,7 @@ def _get_compiled():
             num_ctas,
             cuda.CUstream(0),
         )
-        _compiled[device] = fn
+        _compiled[(device, num_ctas)] = fn
     return fn
 
 
