@@ -38,7 +38,7 @@ below names where its code is, and the README's
 | GPU architecture | Written `sm_103` or `sm_107` in directory names and code, for CUDA compute capability 10.3 and 10.7. `sm_10x` means the code serves several 10.x architectures; it declares which ones. |
 | Parallel layout | How the model is split over GPUs. `tp`: attention and MoE are both split by tensor parallelism. `tep`: attention by tensor parallelism, MoE by expert. `dep`: attention by data parallelism, MoE by expert. The number is the GPU count, as in `tp4`, `tep8`, `dep16`. |
 | Family | The directory `models/<family>/`. It usually matches one model architecture, which is `architectures[0]` in the checkpoint's `config.json`. |
-| ModelCore | The directory `models/<family>/<model_core>/`: one complete model implementation. A ModelCore can serve several deployments: `sm_10x` in its name means several GPU architectures, and `default` means every parallel layout that routing hands it. |
+| ModelCore | The directory `models/<family>/<model_core>/`: one complete model implementation. Its name is usually `<checkpoint>__<GPU architecture>__<parallel layout>`, by convention, not as a requirement. A ModelCore can serve several deployments: `sm_10x` in its name means several GPU architectures, and `default` means every parallel layout that routing hands it. |
 | Step | One call of the model's forward by the engine. A step that processes the prompt is prefill. A step that generates tokens is decode. |
 | Row | One token computed in a step. Prompt tokens are context rows. Generated tokens are generation rows. Tokens that speculative decoding predicted and has not verified yet are draft rows. |
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
@@ -48,7 +48,7 @@ below names where its code is, and the README's
 | `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
 | Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
 | Acceptance length | With speculative decoding on, the average number of tokens accepted per step. |
-| Model owner | The person responsible for the family or the ModelCore. |
+| Model owner | The person responsible for the family or the ModelCore. Families record their owners in `.github/CODEOWNERS`. |
 | pre-merge, post-merge, QA | The three CI stages: before merging, after merging, and before a release. |
 
 ## Rules, suggestions and exceptions
@@ -59,9 +59,11 @@ Every layer below is written the same way:
 - **Rules**: what merged code must satisfy.
 - **Suggestions**: recommended, not required. How code is organized, which file
   it is in and what it is called mostly belong here, and are decided by the
-  author and the model owner. Code that does not follow a suggestion needs no
-  comment and no explanation.
+  author, the agent and the model owner. Code that does not follow a suggestion
+  needs no comment and no explanation.
 - **Allowed exceptions**: cases where code may break a rule.
+
+Where the rules say nothing, the author, the agent and the model owner decide.
 
 Exceptions apply to rules only. A piece of code that breaks a rule is allowed
 when both of these hold, and it needs no approval:
@@ -340,15 +342,16 @@ reaches every ModelCore that uses it, and its test is written once.
 
 **Suggestions**
 
-- Where a kernel or an op lives is decided by the author, by whom it serves: in
-  the ModelCore directory when only that ModelCore uses it, and in the family
-  directory, imported by the ModelCores, when several of them use it.
-- Add to `catalog/` with care. Every family shares it, so a change there affects
-  every model.
-- When an existing kernel or op needs a change, the author decides whether to
-  change it in place or to make a dedicated copy. When several families need the
-  same kernel, each family keeps its own copy, because families cannot import
-  each other.
+- Where a kernel or an op lives is decided by the author or the agent, by whom
+  it serves: in the ModelCore directory when only that ModelCore uses it, and in
+  the family directory, imported by the ModelCores, when several of them use it.
+- An op that several families use, and that calls a shared TensorRT-LLM kernel,
+  goes in `catalog/`. Add to `catalog/` with care: every family shares it, so a
+  change there affects every model.
+- When an existing kernel or op needs a change, the author or the agent decides
+  whether to change it in place or to make a dedicated copy. When several
+  families need the same kernel written for a model, each family keeps its own
+  copy, because families cannot import each other.
 - A copy that was changed after copying should say at the top of the file, in a
   sentence or two, why it is separate.
 
