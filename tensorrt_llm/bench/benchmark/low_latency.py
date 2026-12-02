@@ -322,6 +322,8 @@ def latency_command(
         sampling_params = SamplingParams(**sampler_args)
 
         post_proc_params = None  # No detokenization
+        multi_turn_tokenizer = tokenizer if any(
+            request.is_multi_turn for request in requests) else None
 
         # Perform warmup if requested.
         if options.warmup > 0:
@@ -335,7 +337,8 @@ def latency_command(
                                 warmup_dataset,
                                 False,
                                 options.concurrency,
-                                modality=options.modality))
+                                modality=options.modality,
+                                tokenizer=multi_turn_tokenizer))
             # WAR: IterationResult is a singleton tied to the executor.
             # Since the benchmark calls asyncio.run() multiple times (e.g., during warmup),
             # we must reset it to ensure it attaches to the correct event loop.
@@ -353,6 +356,7 @@ def latency_command(
                                 options.concurrency,
                                 iteration_writer.full_address,
                                 modality=options.modality,
+                                tokenizer=multi_turn_tokenizer,
                                 duration=options.duration))
 
         logger.info("Benchmark done. Reporting results...")
