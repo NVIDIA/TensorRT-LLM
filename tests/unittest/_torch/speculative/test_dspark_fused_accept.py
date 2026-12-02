@@ -352,3 +352,29 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
             assert torch.equal(got_num, want_num)
             assert torch.equal(got_bonus, want_bonus)
             assert torch.equal(got_ctx, want_ctx)
+
+            # FP32-output LMHead must bypass BF16 fusion and preserve FP32 tie-breaking precision.
+            fp32_head = LMHead(
+                vocab, hidden, dtype=torch.bfloat16, output_dtype=torch.float32, mapping=mapping
+            ).to(device)
+            fp32_head.weight.data.zero_()
+            # Two candidates that tie after BF16 rounding (1.0 == bf16(1.0 + 2**-10)) but differ in FP32.
+            fp32_head.weight.data[10, 0] = 1.0
+            fp32_head.weight.data[20, 0] = 1.0
+            fp32_head.weight.data[20, 1] = 2.0**-10
+            fp32_hidden = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+            fp32_hidden[:, 0] = 1.0
+            fp32_hidden[:, 1] = 1.0
+            assert worker.takes_fused_target_head(fp32_head, attn, spec) is False
+            fp32_model = SimpleNamespace(
+                spec_worker=worker,
+                lm_head=fp32_head,
+                logits_processor=LogitsProcessor(),
+                model_config=SimpleNamespace(mapping=mapping),
+            )
+            fp32_logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(
+                fp32_model, fp32_hidden, attn, spec
+            )
+            assert not sharded and fp32_logits.dtype == torch.float32
+            assert fp32_logits.shape == (rows, vocab)
+            assert torch.all(fp32_logits.argmax(dim=-1) == 20)

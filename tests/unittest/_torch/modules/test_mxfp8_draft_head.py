@@ -260,19 +260,32 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
 
     # CUDA graph capture and replay re-arms the u64 scratch and updates tokens for new inputs.
-    captured_u64_keys = draft_head._gemm_u64_keys
-    initial_cap = captured_u64_keys.numel()
+    import gc
+    import weakref
+    from unittest.mock import patch
+
+    u64_ref = weakref.ref(draft_head._gemm_u64_keys)
+    signed_ref = weakref.ref(draft_head._gemm_signed_keys)
+    initial_cap = draft_head._gemm_u64_keys.numel()
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
         with torch.cuda.graph(graph, stream=stream):
             graph_tokens = draft_head.sample(x)
-    # Trigger geometric key-buffer growth above initial_cap; captured graph addresses must stay valid.
+    # Failed growth of the second buffer must leave both existing buffer identities untouched.
     x_big = _acts(initial_cap + 1, k=hidden, seed=34)
+    with patch("torch.full", side_effect=torch.OutOfMemoryError("injected")):
+        with pytest.raises(torch.OutOfMemoryError):
+            draft_head.sample(x_big)
+    assert draft_head._gemm_u64_keys is u64_ref()
+    assert draft_head._gemm_signed_keys is signed_ref()
+    # Restored growth succeeds and production retains retired buffers for the captured graph.
     big_tokens = draft_head.sample(x_big)
     torch.cuda.synchronize()
     assert draft_head._gemm_u64_keys.numel() >= initial_cap * 2
     assert big_tokens.shape == (initial_cap + 1,)
+    gc.collect()
+    assert u64_ref() is not None and signed_ref() is not None
 
     x_new = _acts(rows, k=hidden, seed=33)
     x.copy_(x_new)
@@ -281,7 +294,7 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     ref_new = _ref_logits(x_new, draft_head.values, draft_head.scales)
     picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
     assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
-    assert torch.all(captured_u64_keys[:rows] == 0)
+    assert torch.all(u64_ref()[:rows] == 0)
 
     # Signed key ordering across shards + partial-tile scale padding (2049 % 128 != 0):
     # positive winner on shard 1 must beat negative winner on shard 0.

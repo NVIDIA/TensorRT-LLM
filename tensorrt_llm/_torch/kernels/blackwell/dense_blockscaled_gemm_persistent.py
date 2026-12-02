@@ -647,6 +647,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             sfa_tensor (cute.Tensor): Scale factor tensor A
             sfb_tensor (cute.Tensor): Scale factor tensor B
             c_tensor (cute.Tensor): Output tensor C
+            alpha (cute.Tensor): Single-element FP32 alpha scale tensor. In
+                ``argmax_out`` mode, NVFP4 (``sf_vec_size == 16``) applies
+                ``alpha`` before folding while MXFP8 (``sf_vec_size == 32``)
+                ranks raw block-scaled accumulators assuming unit ``alpha == 1.0``.
             max_active_clusters (cutlass.Constexpr): Maximum number of active clusters
             stream (cuda.CUstream): CUDA stream for asynchronous execution
             epilogue_op (cutlass.Constexpr): Optional elementwise lambda function to apply to the output tensor
@@ -683,6 +687,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             raise ValueError("argmax_out does not support custom epilogue_op")
         if cutlass.const_expr(self.argmax_out != (argmax_tensor is not None)):
             raise ValueError("argmax_out requires argmax_tensor and vice versa")
+        if cutlass.const_expr(self.argmax_out):
+            am_stride = (argmax_tensor.stride[0] if isinstance(
+                argmax_tensor.stride, tuple) else argmax_tensor.stride)
+            if cutlass.const_expr(
+                    cute.rank(argmax_tensor) != 1
+                    or argmax_tensor.element_type != cutlass.Int64
+                    or not (isinstance(am_stride, int) and am_stride == 1)):
+                raise ValueError(
+                    "argmax_tensor must be a 1D contiguous Int64 tensor")
         if cutlass.const_expr(
                 self.argmax_add_base != (argmax_base_tensor is not None)):
             raise ValueError(
@@ -701,9 +714,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             raise ValueError(
                 "Gumbel sampling tensors require argmax_gumbel=True")
         if cutlass.const_expr(self.argmax_out
-                              and isinstance(c_tensor.shape[2], int)
-                              and c_tensor.shape[2] != 1):
-            raise ValueError("argmax_out requires batch dimension L == 1")
+                              and not (isinstance(c_tensor.shape[2], int)
+                                       and c_tensor.shape[2] == 1)):
+            raise ValueError(
+                "argmax_out requires static batch dimension L == 1")
 
         if cutlass.const_expr(
                 self.indexer_q_fusion and

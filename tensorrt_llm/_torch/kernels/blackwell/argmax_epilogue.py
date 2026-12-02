@@ -1264,7 +1264,7 @@ def bf16_head_argmax(
     rows = x.shape[0]
     key_buf = _key_scratch(rows, x.device) if keys is None else keys
     _validate_keys_buf(key_buf, rows, x.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf)
+    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
     bf16_head_argmax_keys(x, weight, key_buf, valid_n=valid_n, vocab_offset=vocab_offset)
     return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
@@ -1334,7 +1334,7 @@ def bf16_head_gumbel(
     rows = x.shape[0]
     key_buf = _key_scratch(rows, x.device) if keys is None else keys
     _validate_keys_buf(key_buf, rows, x.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf)
+    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
     bf16_head_gumbel_keys(
         x,
         weight,
@@ -1379,7 +1379,7 @@ def bf16_head_argmax_add_base(
             f"Unsupported BF16 head add-base operands: x={tuple(x.shape)}, "
             f"weight={tuple(weight.shape)}, base={tuple(base.shape)} {base.dtype}, valid_n={n}"
         )
-    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf)
+    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
     dims = (
         cutlass.Int32(rows),
         cutlass.Int32(n),
@@ -1477,7 +1477,7 @@ def mxfp8_head_argmax(
     rows = act.shape[0]
     key_buf = _key_scratch(rows, act.device) if keys is None else keys
     _validate_keys_buf(key_buf, rows, act.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf)
+    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
     mxfp8_head_argmax_keys(
         act, act_scale, weight, weight_scale, key_buf, valid_n=valid_n, vocab_offset=vocab_offset
     )
@@ -1557,7 +1557,7 @@ def mxfp8_head_gumbel(
     rows = act.shape[0]
     key_buf = _key_scratch(rows, act.device) if keys is None else keys
     _validate_keys_buf(key_buf, rows, act.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf)
+    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
     mxfp8_head_gumbel_keys(
         act,
         act_scale,
@@ -1608,7 +1608,7 @@ def mxfp8_head_argmax_add_base(
     sf_m, sf_n, sf_k = _validate_mxfp8_scales(
         rows, weight.shape[0], k, act_scale, weight_scale, act.device
     )
-    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf)
+    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
     dims = (
         rows,
         n,
