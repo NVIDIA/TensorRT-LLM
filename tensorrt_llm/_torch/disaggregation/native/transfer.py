@@ -1624,26 +1624,34 @@ class Sender(SenderBase):
         retirement_event = None
         disconnected_peer: Optional[str] = None
         disconnected_wait_s = 0.0
+        timed_out_probe_peer: Optional[str] = None
         succeeded_peers: set[str] = set()
         peer_state_generation: Optional[int] = None
         probed_peers: set[str] = set()
 
         def finalize_peer_state() -> None:
-            if peer_state_generation is None:
-                return
-            cleared = (
-                succeeded_peers - {disconnected_peer}
-                if disconnected_peer is not None
-                else succeeded_peers
-            )
-            if cleared:
-                self._clear_peer_disconnect_failures_locked(
-                    cleared, peer_state_generation, probed_names=probed_peers
-                )
-            if disconnected_peer is not None:
-                self._handle_peer_disconnect_locked(
-                    disconnected_peer, peer_state_generation, wait_s=disconnected_wait_s
-                )
+            if peer_state_generation is not None:
+                failed = {
+                    peer for peer in (disconnected_peer, timed_out_probe_peer) if peer is not None
+                }
+                cleared = succeeded_peers - failed if failed else succeeded_peers
+                if cleared:
+                    self._clear_peer_disconnect_failures_locked(
+                        cleared, peer_state_generation, probed_names=probed_peers
+                    )
+                if disconnected_peer is not None:
+                    self._handle_peer_disconnect_locked(
+                        disconnected_peer, peer_state_generation, wait_s=disconnected_wait_s
+                    )
+            if timed_out_probe_peer is not None and not self._shutdown_requested:
+                if (
+                    timed_out_probe_peer not in self._deferred_remote_agents
+                    and (descriptor := self._remote_agent_descriptors.get(timed_out_probe_peer))
+                    is not None
+                ):
+                    self._defer_disconnected_peer_locked(
+                        timed_out_probe_peer, descriptor, wait_s=self._retirement_timeout_s
+                    )
 
         with (
             self._peer_transfers(requests, on_release=finalize_peer_state) as active_probes,
@@ -1738,6 +1746,8 @@ class Sender(SenderBase):
                                 disconnected_peer = member.remote_name
                                 disconnected_wait_s = wait_s
                                 peer_state_generation = generation
+                            elif not retired and member.remote_name in probed_peers:
+                                timed_out_probe_peer = member.remote_name
                             break
                         succeeded_peers.add(member.remote_name)
                         peer_state_generation = generation
