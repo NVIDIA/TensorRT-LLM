@@ -40,7 +40,7 @@ l0_gb200_multi_gpus:
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
   # Dynamic expert parallelism at attention TP against the static expert split.
   - unittest/_torch/moe/test_moe_ep_dynamic.py
-  # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay.
+  # Two-rank cases include uneven/empty attention-DP batches.
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-groups]

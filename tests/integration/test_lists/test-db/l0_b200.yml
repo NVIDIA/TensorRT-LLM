@@ -110,7 +110,8 @@ l0_b200:
   # Four disjoint attention batches use the default per-entry timeout.
   # cpu_only cases run on CPU; distributed suites remain on the multi-GPU lists.
   # kernels/parallel_hw_agnostic GPU cases run on H100 and GB300.
-  # The excluded sparse files have separate entries below.
+  # sparse/dsa and sparse/deepseek_v4 run on B300, except test_prims_ts_sparse_mla_fmha.py
+  # below; the other excluded sparse files have their own entries below.
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu --ignore=unittest/_torch/attention/sparse --ignore=unittest/_torch/attention/kernels/parallel_hw_agnostic
   - unittest/_torch/attention/sparse --ignore=unittest/_torch/attention/sparse/dsa --ignore=unittest/_torch/attention/sparse/deepseek_v4 --ignore=unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py --ignore=unittest/_torch/attention/sparse/msa/test_minimax_m3_sparse_attn_decode.py --ignore=unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
   - unittest/_torch/pyexecutor/kv_cache/test_mixed_precision_kv_cache.py
@@ -124,6 +125,9 @@ l0_b200:
   - unittest/_torch/peft/test_fp8_lora_grouped_gemm_regressions.py
   - unittest/_torch/kv_cache_compression
   - unittest/disaggregated/test_nixl_vmm_preflight.py
+  # Blackwell KV page layout (auto dtype) across TP/PP/attention-DP layouts; H100 runs the
+  # fp8_ds_mla layout. The native sparse host transfer case sets its own layout.
+  - unittest/disaggregated/test_deepseek_v4_kv_transfer.py -k "not native_sparse_host_transfer"
   - unittest/disaggregated/test_fp4_mla_kv_transfer.py
   - unittest/_torch/attention/sparse/deepseek_v4/test_prims_ts_sparse_mla_fmha.py TIMEOUT (60)
   - unittest/_torch/modeling/test_modeling_deepseekv4.py

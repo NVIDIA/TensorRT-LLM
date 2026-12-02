@@ -2247,6 +2247,8 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash"
 
     # Checkpoint suffix: DeepSeek's MXFP4 experts, NVFP4 experts, and NVFP4 experts with MXFP4 Engram tables.
+    # nvfp4-dp8 is the GB200 two-node gate: its GB200/GB300 mark overrides the class-level
+    # GB300-only mark because the closest marker wins.
     @pytest.mark.parametrize("tp_size,attention_dp,checkpoint", [
         pytest.param(4,
                      False,
