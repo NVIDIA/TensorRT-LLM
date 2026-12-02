@@ -262,7 +262,8 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         self._dtype = self.config.text_config.dtype
         media_options = self.get_preferred_media_io_kwargs().get("video", {})
         if media_options.get("num_frames") == media_options.get("fps") == -1:
-            self.processor.video_processor.do_sample_frames = False
+            video_processor: Qwen3VLVideoProcessor = getattr(self.processor, "video_processor")
+            video_processor.do_sample_frames = False
 
     @classmethod
     def _build_temporal_block(
