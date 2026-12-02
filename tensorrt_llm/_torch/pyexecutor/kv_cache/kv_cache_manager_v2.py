@@ -18,6 +18,7 @@ import hashlib
 import math
 import os
 import sys
+import weakref
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -48,6 +49,7 @@ from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
+from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
 from tensorrt_llm._utils import (
     TensorWrapper,
     binding_to_torch_dtype,
@@ -104,6 +106,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheEventManager,
     KVCacheIterationStatsDelta,
     LayerId,
+    OutOfMemoryError,
     OutOfPagesError,
     PageIndexMode,
     PlannedDropHandle,
@@ -113,6 +116,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     RemoteMemError,
     RemoteTransferConfig,
     RemoteTransport,
+    ResourceBusyError,
     ReusePolicy,
     ReuseScope,
     SsmLayerConfig,
@@ -131,6 +135,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 
 from ..config_utils import get_layer_attention_window, uses_vswa_kv_cache_layout
 from ..connectors.kv_cache_connector import KvCacheConnectorManager
+from ..conversation_activity import request_conversation_key
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
     KVCacheV2IterationStatsReport,
@@ -197,6 +202,7 @@ KV_CACHE_ITERATION_STATS_POOL_GROUP_FIELDS = tuple(
 
 # Shared by capacity estimation and growth, in addition to speculative tokens.
 BASE_GENERATION_TOKEN_COUNT = 1
+
 
 # Readable name per CacheTier, used only to label level-indexed counters. The levels themselves
 # come from the configured tier list, so several levels may share a name. Keyed by the enum
@@ -509,6 +515,20 @@ PagePriorityCallback = Callable[[int, object], int]
 """Maps (block ordinal, life cycle) to the eviction priority of a page created by one cache."""
 
 
+def _kept_generation_capacity(
+    capacity: int, rewind: int, growth: int, tokens_per_block: int
+) -> int:
+    """``capacity - rewind``, raised to the first slot of the last allocated block when that shrink
+    would release the block and the next growth by ``growth`` slots would allocate it again."""
+    new_capacity = capacity - rewind
+    if rewind <= 0 or capacity <= 0:
+        return new_capacity
+    last_start = ((capacity - 1) // tokens_per_block) * tokens_per_block
+    if new_capacity <= last_start < new_capacity + growth:
+        return last_start + 1
+    return new_capacity
+
+
 def _swa_endpoint_priority(
     prompt_length: int, tokens_per_block: int, rewind_tokens: int
 ) -> Callable[[int, object], int]:
@@ -531,16 +551,6 @@ def _swa_endpoint_priority(
         return 0
 
     return priority
-
-
-def _request_conversation_id(request: LlmRequest) -> Optional[str]:
-    if request.is_dummy_request:
-        return None
-    conversation_params = request.py_conversation_params
-    if conversation_params is None:
-        return None
-    conversation_id = conversation_params.conversation_id.strip()
-    return conversation_id or None
 
 
 _TOKEN_WORD_BYTES = 8
@@ -585,14 +595,6 @@ class _RetainedTurn:
     committed_digest: bytes = b""
 
 
-def _request_conversation_key(request: LlmRequest) -> tuple[str, int | None, str | None] | None:
-    conversation_id = _request_conversation_id(request)
-    if conversation_id is None:
-        return None
-    # Retention plans must use the same namespace as prefix reuse.
-    return conversation_id, request.lora_task_id, request.cache_salt
-
-
 @dataclass(slots=True)
 class _ConversationState:
     current_request_id: Optional[int] = None
@@ -602,17 +604,22 @@ class _ConversationState:
 
 
 class ConversationManager:
-    """Track the current request and drop plan for each conversation."""
+    """Own conversation KV retention state."""
 
     def __init__(self, max_num_turns: int, drop_extended_turns: bool = False) -> None:
         self._max_num_turns = max_num_turns
         self._drop_extended_turns = drop_extended_turns
         self._conversation_states: Dict[tuple[str, int | None, str | None], _ConversationState] = {}
 
+    @property
+    def num_conversations(self) -> int:
+        """Number of tracked conversation IDs scoped by LoRA task and cache salt."""
+        return len(self._conversation_states)
+
     def save_drop_plan(self, request: LlmRequest, kv_cache: _KVCache) -> None:
         """Save a completed context's drop plan and apply the preceding plan on success."""
         request_id = request.py_request_id
-        conversation_key = _request_conversation_key(request)
+        conversation_key = request_conversation_key(request)
         if conversation_key is None:
             return
 
@@ -695,7 +702,7 @@ class ConversationManager:
 
     def prepare_request(self, request: LlmRequest) -> None:
         """Register a context request unless its conversation has another active one."""
-        conversation_key = _request_conversation_key(request)
+        conversation_key = request_conversation_key(request)
         if conversation_key is None:
             return
         request_id = request.py_request_id
@@ -713,7 +720,7 @@ class ConversationManager:
 
     def finish_request(self, request: LlmRequest) -> None:
         """Clear a request as active while preserving any saved drop plan."""
-        conversation_key = _request_conversation_key(request)
+        conversation_key = request_conversation_key(request)
         if conversation_key is None:
             return
         state = self._conversation_states.get(conversation_key)
@@ -725,7 +732,7 @@ class ConversationManager:
             self._conversation_states.pop(conversation_key)
 
     def clear(self) -> None:
-        """Clear state after reusable KV-cache blocks have been cleared."""
+        """Clear retention state after a KV-cache clear, preserving admission history."""
         self._conversation_states.clear()
 
 
@@ -2531,6 +2538,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # The manager config offload is sized from, built once with a placeholder
     # device quota; None until offload sizing first asks for it.
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
+    # On the class for instances built without running __init__.
+    _keep_growth_block = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -2773,12 +2782,13 @@ class KVCacheManagerV2(BaseResourceManager):
         self._helix_cp_size = mapping.cp_size if self._has_cp_helix else 1
         self._ledger_tokens_per_block = tokens_per_block * self._helix_cp_size
         if self._has_cp_helix:
-            if kv_cache_config.enable_block_reuse:
+            if kv_cache_config.enable_block_reuse and is_disagg:
                 raise ValueError(
                     "KVCacheManagerV2 does not support block reuse with "
-                    "helix context parallelism: a ledger block's bytes span "
-                    "all CP ranks, so publishing it requires a group-wide "
-                    "protocol. Set kv_cache_config.enable_block_reuse=False."
+                    "disaggregated helix context parallelism: each rank "
+                    "holds only its slice of the prompt, so ranks cannot "
+                    "agree on prefix hashes. "
+                    "Set kv_cache_config.enable_block_reuse=False."
                 )
             # K-only draft latents shard by page over CP like the target's.
             if is_draft or any(
@@ -2892,6 +2902,13 @@ class KVCacheManagerV2(BaseResourceManager):
             self._supports_partial_reuse,
             type(self).__name__,
         )
+        if kv_cache_config.enable_block_reuse and self.enable_partial_reuse and self._has_cp_helix:
+            if "enable_partial_reuse" in getattr(kv_cache_config, "model_fields_set", ()):
+                logger.warning(
+                    "Helix context parallelism reuses whole ledger blocks only; "
+                    "forcing enable_partial_reuse=False."
+                )
+            self.enable_partial_reuse = False
         # Mirror V1's KV reserve sizing (see V1 __init__ for rationale).
         self._kv_reserve_draft_tokens, self._generation_kv_capacity_headroom = (
             _get_generation_kv_capacity(
@@ -3568,6 +3585,7 @@ class KVCacheManagerV2(BaseResourceManager):
         }
 
         self.kv_cache_map: dict[int, _KVCache] = {}
+        self._sleep_restore_mode: RestoreMode | None = None
         self._disagg_receive_ready: dict[int, torch.cuda.Event] = {}
         # See `wait_allocation_fences`.
         self._allocation_stream: torch.cuda.Stream | None = None
@@ -3593,6 +3611,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # so the latest width in _allocated_draft_lens belongs to step N+1;
         # update_resources must rewind step N by the width step N was given.
         self._inflight_draft_lens: dict[int, list[int]] = {}
+        # Armed by keep_growth_blocks().
+        self._keep_growth_block = False
+        # Per request, the slots kept above the rewound capacity; the next update gives them back.
+        self._kept_growth_slack: dict[int, int] = {}
         # Defensive cap for get_num_available_tokens: when host cache is
         # enabled, clamp_max_seq_len_for_mem may return a value that spans
         # both GPU and host tiers.  Storing the explicit max_tokens (if set)
@@ -3745,6 +3767,29 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         first = self.pp_layers[0]
         return f"(layer {first} -> page {self._guard_page_by_layer.get(first)})"
+
+    def release_guard_page_for_sleep(self) -> bool:
+        """Release the diagnostic cache after its GPU readers have retired.
+
+        Returns:
+            Whether a guard cache must be recreated before inference resumes.
+        """
+        if _GUARD_PAGE_REQUEST_ID not in self.kv_cache_map:
+            return False
+        self._remove_kv_cache(_GUARD_PAGE_REQUEST_ID)
+        self._guard_page_by_layer.clear()
+        return True
+
+    def restore_guard_page_after_sleep(self) -> None:
+        """Recreate a previously reserved guard cache on usable backing.
+
+        Raises:
+            RuntimeError: The diagnostic reservation could not be rebuilt.
+                The caller must keep inference admission closed.
+        """
+        self._reserve_guard_page()
+        if not self._guard_page_by_layer:
+            raise RuntimeError("Could not recreate the KV cache guard page after sleep")
 
     def _reserve_guard_page(self) -> None:
         """Diagnostic: park masked-out page-table entries on a page nobody owns.
@@ -5219,17 +5264,35 @@ class KVCacheManagerV2(BaseResourceManager):
             upper_quota - 1,
             native_bytes * max_gpu_total_bytes // (native_bytes + external_bytes),
         )
+        best_quota = None
+        resized_quota = None
         while lower_quota < pool_quota < upper_quota:
             if not cache.resize(GPU_LEVEL, pool_quota):
-                # A quota below the native minimum cannot be resized. Search
-                # above it before concluding that the combined budget cannot fit.
-                lower_quota = pool_quota
+                resized_quota = None
+                if best_quota is None:
+                    # A quota below the native minimum cannot be resized. Search
+                    # above it before concluding that the combined budget cannot fit.
+                    lower_quota = pool_quota
+                else:
+                    # A failed probe above a known fit cannot be below the native minimum.
+                    upper_quota = pool_quota
             else:
+                resized_quota = pool_quota
                 external_bytes = self._get_external_cache_bytes(cache)
                 if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
-                    return cache
-                upper_quota = pool_quota
+                    best_quota = lower_quota = pool_quota
+                else:
+                    upper_quota = pool_quota
+            # Keep searching above a fitting quota until the bracket is within 1/4096 of its top.
+            if best_quota is not None and upper_quota - lower_quota <= upper_quota >> 12:
+                break
             pool_quota = (lower_quota + upper_quota) // 2
+        if best_quota is not None and (
+            resized_quota == best_quota or cache.resize(GPU_LEVEL, best_quota)
+        ):
+            external_bytes = self._get_external_cache_bytes(cache)
+            if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
+                return cache
         cache.shutdown()
         raise ValueError(
             "The GPU cache quota cannot accommodate native pools and "
@@ -9473,6 +9536,33 @@ class KVCacheManagerV2(BaseResourceManager):
             disk_prefetch_blocks=disk_prefetch_blocks,
             cached_tokens_by_level=list(cached_tokens_by_level),
             cache_level_tiers=self._stats_cache_level_tier_names(),
+            num_conversations=(
+                self.conversation_manager.num_conversations
+                if self.conversation_manager is not None
+                else None
+            ),
+            storage_stats=[
+                {
+                    "cacheLevel": level,
+                    "poolGroupId": pool_group_id,
+                    "slotSize": self._stats_slot_sizes(stats),
+                    "totalNumBlocks": int(stats.total),
+                    "freeNumBlocks": int(stats.free),
+                    "evictableNumBlocks": int(stats.evictable),
+                    **{
+                        key: value
+                        for key, attr in (
+                            ("restoredBlocks", "restored_blocks"),
+                            ("evictedBlocks", "evicted_blocks"),
+                            ("capacityDroppedBlocks", "capacity_dropped_blocks"),
+                            ("priorityDroppedBlocks", "priority_dropped_blocks"),
+                        )
+                        if (value := getattr(stats, attr, None)) is not None
+                    },
+                }
+                for level, level_stats in enumerate([primary_stats, *secondary_stats_by_level])
+                for pool_group_id, stats in enumerate(level_stats)
+            ],
             connector_cached_tokens=(
                 connector_cached_tokens if self._connector_reports_cached_tokens() else None
             ),
@@ -9557,6 +9647,8 @@ class KVCacheManagerV2(BaseResourceManager):
             assert len(locality_domain_ids) == len(request_ids), (
                 "locality_domain_ids must have the same length as request_ids"
             )
+        if draft_kv_cache_manager is self:
+            draft_kv_cache_manager = None
         _kv_draft = (
             kv_reserve_draft_tokens if kv_reserve_draft_tokens is not None else max_num_draft_tokens
         )
@@ -10031,6 +10123,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self._waiter_snapshot_points.pop(request.py_request_id, None)
         self._allocated_draft_lens.pop(request.py_request_id, None)
         self._inflight_draft_lens.pop(request.py_request_id, None)
+        if self._keep_growth_block:
+            self._kept_growth_slack.pop(request.py_request_id, None)
         self._request_stats_enabled_ids.discard(request.py_request_id)
         # The next owner of these pages fills them again; keeping the set would
         # both leak and let a recycled page skip its fill.
@@ -10998,9 +11092,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _generation_history_length(self, req: LlmRequest) -> int | None:
         """Return the history length a generation update records, or None to keep it."""
-        # Reuse (history's consumer) is disabled under helix, and under
-        # disaggregated helix max_beam_num_tokens mixes rank-local and global
-        # counts.
+        # Under helix, reuse advances history itself through commit(), and
+        # under disaggregated helix max_beam_num_tokens mixes rank-local and
+        # global counts.
         if self.kv_compression_manages_history or self._has_cp_helix:
             return None
         return req.max_beam_num_tokens - 1
@@ -11070,11 +11164,14 @@ class KVCacheManagerV2(BaseResourceManager):
             # Reclaim every reserved slot that was not occupied by an accepted
             # draft token.
             rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
-            new_capacity = (
-                None
-                if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
-                else kv_cache.capacity - rewind_len
-            )
+            if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT):
+                new_capacity = None
+            elif self._keep_growth_block and not self.kv_compression_manages_history:
+                new_capacity = self._kept_generation_update(
+                    req.py_request_id, kv_cache.capacity, rewind_len, allocated_draft_slots
+                )
+            else:
+                new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
             success = kv_cache.resize(new_capacity, history_length)
             if not success:
@@ -11088,6 +11185,26 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._after_shrink(req.py_request_id, kv_cache)
             self._allocated_draft_lens.pop(req.py_request_id, None)
             self.try_commit_generation_blocks(req)
+
+    def keep_growth_blocks(self) -> None:
+        """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),
+        except in a draft pool, under helix or under attention DP. Call before any request runs."""
+        self._keep_growth_block = (
+            not self.is_draft and not self._has_cp_helix and not self.mapping.enable_attention_dp
+        )
+
+    def _kept_generation_update(
+        self, request_id: int, capacity: int, rewind_len: int, draft_slots: int
+    ) -> int:
+        """The capacity a generation update shrinks to when it keeps its growth block (see
+        ``_kept_generation_capacity``); records the slack it keeps, gives back the previous one."""
+        rewind = rewind_len + self._kept_growth_slack.pop(request_id, 0)
+        # The next growth takes the width of the latest allocation.
+        growth = 1 + self._allocated_draft_lens.get(request_id, draft_slots)
+        new_capacity = _kept_generation_capacity(capacity, rewind, growth, self.tokens_per_block)
+        if new_capacity > capacity - rewind:
+            self._kept_growth_slack[request_id] = new_capacity - (capacity - rewind)
+        return new_capacity
 
     def copy_batch_block_offsets(
         self,
@@ -11417,6 +11534,209 @@ class KVCacheManagerV2(BaseResourceManager):
                 success = False
         return success
 
+    def validate_sleep_config(self, mode: RestoreMode) -> None:
+        """Reject unsupported ownership or backup tiers before memory dispatch.
+
+        Limited backup capacity emits a warning. Retained pages must still pass
+        the native capacity check after requests drain.
+
+        Args:
+            mode: The restore mode configured for the KV_CACHE tag.
+
+        Raises:
+            ValueError: Unsupported locality domains, an attached lender, or no backup tier.
+        """
+        if self.num_locality_domains > 1:
+            raise ValueError(
+                "KV_CACHE sleep with multiple locality domains is not supported. "
+                "Exclude KV_CACHE or disable locality domains."
+            )
+        if self._sharing is not None:
+            raise ValueError(
+                "KV_CACHE sleep with an attached KV cache lender requires a lender "
+                "sleep/wake lifecycle, which is not supported. Exclude KV_CACHE "
+                "while a lender is attached."
+            )
+        if mode in (RestoreMode.NONE, RestoreMode.MEMSET):
+            return
+        tiers = self.impl.init_config.cache_tiers
+        gpu_levels = [i for i, tier in enumerate(tiers) if isinstance(tier, GpuCacheTierConfig)]
+        gpu_quota = sum(tiers[i].quota for i in gpu_levels)
+        cold_tiers = tiers[gpu_levels[-1] + 1 :]
+        if not any(
+            isinstance(tier, (HostCacheTierConfig, DiskCacheTierConfig)) and tier.quota > 0
+            for tier in cold_tiers
+        ):
+            raise ValueError(
+                "KVCacheManagerV2 CPU/PINNED sleep requires a nonzero HOST or DISK "
+                "cache tier below all GPU levels. Configure offload capacity or "
+                "use NONE/MEMSET for KV_CACHE."
+            )
+        host_quota = max(
+            (tier.quota for tier in cold_tiers if isinstance(tier, HostCacheTierConfig)),
+            default=0,
+        )
+        if host_quota < gpu_quota:
+            shortfall = gpu_quota - host_quota
+            logger.warning_once(
+                "KVCacheManagerV2 CPU/PINNED sleep has a host tier below all GPU levels smaller "
+                "than the combined hot and cold GPU cache quota, so reusable pages may be dropped "
+                "and the release fails if live pages of retained internal requests do not fit. "
+                f"Combined GPU quota: {gpu_quota} bytes ({gpu_quota / (1 << 20):.2f} MiB); "
+                f"largest eligible host tier: {host_quota} bytes ({host_quota / (1 << 20):.2f} MiB); "
+                f"shortfall: {shortfall} bytes ({shortfall / (1 << 20):.2f} MiB). "
+                "These are configured per-manager quotas, not current usage or a "
+                "guaranteed host_cache_size requirement. Disk tiers and sparse backups "
+                "are not included; the native held-page preflight remains authoritative.",
+                # The logger's deduplication keys must not keep the manager alive.
+                key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
+            )
+
+    def validate_memory_release(
+        self, mode: RestoreMode, *, retiring_padding_ids: set[int] | None = None
+    ) -> None:
+        """Check held-page capacity and ownership after requests have drained.
+
+        Args:
+            mode: Configured KV restore policy.
+            retiring_padding_ids: When called by the executor, the graph requests it
+                will retire from this manager along with its diagnostic guard.
+
+        Raises:
+            ValueError: Configuration or native capacity preflight fails.
+            RuntimeError: Native ownership or transition state is invalid.
+        """
+        self.validate_sleep_config(mode)
+        discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
+        retiring = []
+        if not discard and retiring_padding_ids is not None:
+            retiring = [
+                self.kv_cache_map[key]
+                for key in sorted(retiring_padding_ids | {_GUARD_PAGE_REQUEST_ID})
+                if key in self.kv_cache_map
+            ]
+        try:
+            self.impl.validate_memory_release(discard=discard, retiring=retiring)
+        except (OutOfPagesError, OutOfMemoryError, ResourceBusyError, MemoryError) as error:
+            raise ValueError(f"KV memory release preflight failed: {error}") from error
+
+    def release_memory(
+        self, mode: RestoreMode, *, on_cleared: Optional[Callable[[], None]] = None
+    ) -> None:
+        """Release native backing after draining; repeat calls in the same mode are no-ops.
+
+        Args:
+            mode: Discard policy or best-effort preservation through cache tiers.
+            on_cleared: Invalidate dependent state when native prefix validity changes.
+
+        Raises:
+            ValueError: Unsupported configuration or a different mode while asleep.
+            RuntimeError: Discard would affect user caches or native release fails.
+            MemoryReleaseAbortedError: Local execution recovered after a failed release;
+                reuse_state_changed reports whether distributed reuse can differ.
+            OutOfMemoryError: Allocation or offload fails without proven recovery.
+            OutOfPagesError: Native page capacity is insufficient without proven recovery.
+            ResourceBusyError: Native resources cannot be released safely.
+            MemoryError: Host allocation fails without proven recovery.
+        """
+        if self._sleep_restore_mode is not None:
+            if self._sleep_restore_mode != mode:
+                raise ValueError("KV cache is already asleep with a different restore mode")
+            return
+        self.validate_sleep_config(mode)
+        discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
+        if discard and any(
+            not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
+            for req_id, cache in self.kv_cache_map.items()
+        ):
+            raise RuntimeError(
+                "Discarding KV cache memory requires all user requests to be drained"
+            )
+        reuse_version = self.impl.get_reuse_state_version()
+        try:
+            self.impl.release_gpu_memory(discard=discard)
+        except (
+            OutOfPagesError,
+            OutOfMemoryError,
+            ResourceBusyError,
+            RuntimeError,
+            MemoryError,
+        ) as error:
+            if not self.impl.is_memory_ready():
+                raise
+            reuse_state_changed = self.impl.get_reuse_state_version() != reuse_version
+            if reuse_state_changed:
+                self._fresh_pages_filled.clear()
+                self._clear_reuse_metadata(on_cleared)
+            self._restore_memory_bindings()
+            raise MemoryReleaseAbortedError(
+                "KV memory release failed; execution state restored",
+                reuse_state_changed=reuse_state_changed,
+            ) from error
+        else:
+            self._sleep_restore_mode = mode
+            if discard:
+                self._fresh_pages_filled.clear()
+                self._clear_reuse_metadata(on_cleared)
+        finally:
+            # Native release can emit events even when it fails. Publish them
+            # while inference is paused, without starting a buffered ADP gather.
+            event_manager = self.event_manager
+            if isinstance(event_manager, StreamingKVCacheEventManager):
+                dropped_batches = event_manager.dropped_batches
+                try:
+                    self.flush_iteration_events()
+                except Exception as error:
+                    # Event publication must not hide the native outcome used
+                    # to decide whether earlier managers can roll back.
+                    logger.error(
+                        f"Could not publish streaming KV events after memory release: {error}"
+                    )
+                if event_manager.dropped_batches != dropped_batches:
+                    # Event delivery is best-effort. It must not replace the
+                    # release outcome that controls rollback of other managers.
+                    logger.error("Could not enqueue streaming KV events after memory release")
+
+    def _zero_pools_on_wakeup(self, mode: RestoreMode) -> bool:
+        """Whether restored GPU pools are zeroed before surviving pages return to them."""
+        # Fresh backing must not expose NaNs in masked attention tails or
+        # uninitialized replay counters in retained internal SSM caches.
+        return True
+
+    def materialize_memory(self) -> None:
+        """Restore pool backing and reconnect surviving requests to their cache pages."""
+        mode = self._sleep_restore_mode
+        if mode is None:
+            return
+        self.impl.materialize_gpu_memory(zero=self._zero_pools_on_wakeup(mode))
+        self._restore_memory_bindings()
+        self._sleep_restore_mode = None
+
+    def _restore_memory_bindings(self) -> None:
+        """Republish Python-owned indices after native cache/Batch restoration."""
+        for req_id, cache in self.kv_cache_map.items():
+            if cache.is_active and cache.batch_row is None:
+                self._restore_page_index_bufs(req_id, cache)
+        if _GUARD_PAGE_REQUEST_ID in self.kv_cache_map:
+            self._guard_page_by_layer.clear()
+            for candidate in self._iter_guard_candidate_buffers():
+                key, buffer, pages = self._resolve_guard_candidate(candidate)
+                page = next((int(p) for p in pages if p != BAD_PAGE_INDEX), None)
+                if page is None or not 0 <= page < buffer.shape[0]:
+                    continue
+                if _fill_kv_pages(buffer, [page], self._guard_page_value):
+                    self._guard_page_by_layer[key] = page
+            if not self._guard_page_by_layer:
+                raise RuntimeError("Could not restore the KV cache guard page after wakeup")
+        self._stream.synchronize()
+
+    def _clear_reuse_metadata(self, on_cleared: Optional[Callable[[], None]]) -> None:
+        """Invalidate dependent state after native prefix validity can change."""
+        if on_cleared is not None:
+            on_cleared()
+        if self.conversation_manager is not None:
+            self.conversation_manager.clear()
+
     def reset_reuse_state(
         self,
         *,
@@ -11426,11 +11746,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self.flush_deferred_closes()
         try:
             self.impl.clear_reusable_blocks()
-            if on_cleared is not None:
-                on_cleared()
-            if self.conversation_manager is not None:
-                self.conversation_manager.clear()
+            self._clear_reuse_metadata(on_cleared)
             if self._sharing is not None:
+                # Explicit reuse resets can follow a weight update. Old names
+                # must not identify pages computed with the new weights.
                 self._sharing._on_reset()
         finally:
             # The sidecar consumes the per-rank streaming publisher. Flush it

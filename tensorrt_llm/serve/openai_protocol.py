@@ -65,7 +65,8 @@ from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
                                           check_logprobs_limit,
                                           validate_thinking_token_budget)
 from tensorrt_llm.scheduling_params import AgentHierarchy
-from tensorrt_llm.serve.serving_extensions import structured_output_format_for
+from tensorrt_llm.serve.serving_extensions import (structured_output_format_for,
+                                                   validate_tools_for)
 from tensorrt_llm.visual_gen.params import MediaRole
 
 _LOGIT_BIAS_MIN = -100.0
@@ -1295,9 +1296,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
     tools: Optional[List[ChatCompletionToolsParam]] = None
     tool_choice: Optional[Union[Literal["none", "auto", "required"],
                                 ChatCompletionNamedToolChoiceParam]] = "none"
-    # Standard OpenAI field, accepted for compatibility. `false` is not
-    # enforced: the engine does not restrict how many tool calls the model
-    # emits per turn, so parallel emission remains model behavior either way.
+    # Standard OpenAI field. `false` ends generation after the first tool
+    # call when the tool-call format has a text that ends one call
+    # (BaseToolParser.single_call_stops) and the request has no stops of its
+    # own that are left out of the output; otherwise it is accepted but not
+    # enforced.
     parallel_tool_calls: Optional[bool] = None
     user: Optional[str] = None
     reasoning_effort: Optional[ReasoningEffort | Literal[
@@ -1467,6 +1470,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
                            gather_generation_logits: bool = False,
                            reasoning_parser: Optional[str] = None,
                            backend: Optional[str] = None) -> SamplingParams:
+        validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
             logprobs = 1 if not self.top_logprobs else self.top_logprobs
@@ -1837,7 +1841,8 @@ class ResponsesRequest(OpenAIBaseModel):
     max_tool_calls: Optional[int] = None
     metadata: Optional[Metadata] = None
     model: str
-    parallel_tool_calls: Optional[bool] = False
+    # True unless the request says otherwise, as in the OpenAI API.
+    parallel_tool_calls: Optional[bool] = True
     previous_response_id: Optional[str] = None
     prompt: Optional[ResponsePrompt] = None
     reasoning: Optional[Reasoning] = None
@@ -1926,6 +1931,7 @@ class ResponsesRequest(OpenAIBaseModel):
         default_sampling_params: Optional[dict] = None,
         reasoning_parser: Optional[str] = None,
     ) -> SamplingParams:
+        validate_tools_for(reasoning_parser, self.tools)
         default_sampling_params = default_sampling_params or {}
         # A request that sets no max_output_tokens takes the server's default
         # cap, when there is one; the response then reports that cap.
