@@ -26,6 +26,14 @@ target_link_libraries(tllm_kernel_cutlass_headers INTERFACE tllm::common_cuda)
 
 include(kernelLinking.cmake)
 
+add_library(tllm_kernel_mhc_sm103 STATIC $<TARGET_OBJECTS:mhcSm103Kernels_src>)
+add_library(tllm::kernel_mhc_sm103 ALIAS tllm_kernel_mhc_sm103)
+set_property(TARGET tllm_kernel_mhc_sm103 PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET tllm_kernel_mhc_sm103 PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS
+                                                   ON)
+target_link_libraries(tllm_kernel_mhc_sm103 PUBLIC tllm::common_cuda)
+list(APPEND TLLM_KERNEL_COMPONENT_TARGETS tllm_kernel_mhc_sm103)
+
 if(ENABLE_MULTI_DEVICE)
   add_tllm_kernel_library(
     tllm_kernel_custom_all_reduce SOURCES customAllReduceKernels.cu
@@ -93,8 +101,8 @@ add_tllm_kernel_library(
 
 add_tllm_kernel_library(
   tllm_kernel_moe_load_balance SOURCES moe/loadBalance/moeLoadBalanceKernels.cu
-  moe/loadBalance/adaptiveEplbKernels.cu
-  LINK_LIBRARIES tllm::common_environment)
+  moe/loadBalance/adaptiveEplbKernels.cu LINK_LIBRARIES
+  tllm::common_environment)
 
 if(USING_OSS_CUTLASS_MOE_GEMM)
   add_tllm_kernel_library(

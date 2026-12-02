@@ -22,6 +22,15 @@ namespace
 {
 
 constexpr TorchRegistration kRegistrations[] = {{"trtllm::default_moe_routing_op", c10::DispatchKey::CUDA, true},
+    {"trtllm::adaptive_eplb_record", c10::DispatchKey::CUDA, true},
+    {"trtllm::adaptive_eplb_route_into", c10::DispatchKey::CUDA, true},
+    {"trtllm::adaptive_eplb_solve_shares", c10::DispatchKey::CPU, true},
+    {"trtllm::sm103_build_tile8_tables", c10::DispatchKey::CUDA, true},
+    {"trtllm::sm103_fast_shared_fc1_swiglu", c10::DispatchKey::CUDA, true},
+    {"trtllm::sm103_lowm_moe_fc1", c10::DispatchKey::CUDA, true},
+    {"trtllm::sm103_lowm_moe_fc2", c10::DispatchKey::CUDA, true},
+    {"trtllm::sm103_lowm_moe_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::sm103_lowm_route_quant", c10::DispatchKey::CUDA, true},
     {"trtllm::dsv3_router_gemm_op", c10::DispatchKey::CUDA, true},
     {"trtllm::dsv3_router_latent_gemm_op", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_per_tensor_scale_moe_runner", c10::DispatchKey::CUDA, true},

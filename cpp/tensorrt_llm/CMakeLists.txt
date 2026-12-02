@@ -245,7 +245,6 @@ set(TRTLLM_LINK_LIBS
     csa2_sm103_kernels_src
     fusedSamplingKernels_src
     mhcKernels_src
-    mhcSm103Kernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
 
