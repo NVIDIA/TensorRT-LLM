@@ -261,8 +261,9 @@ accuracy:
   #         render: raw                              # pre-rendered; or `loader`
 
   # The e2e test's engine limits. Without `max_seq_len` the engine sizes its KV cache for the
-  # checkpoint's `max_position_embeddings` and may not fit. When `max_seq_len` is bounded, the
-  # flow also derives a default `serve` test per unit (customizable under `verification.<unit>.serve`).
+  # checkpoint's `max_position_embeddings` and may not fit. The flow derives a default `serve`
+  # test per unit (customizable under `verification.<unit>.serve`) under the certified profile,
+  # and under the standard profile when `max_seq_len` is bounded; smoke and bringup derive none.
   # max_seq_len: 8192
   # max_batch_size: 32
 

@@ -492,6 +492,47 @@ def test_verification_defined_follows_a_base_class_of_the_tree(tmp_path):
     assert there is False and "test_y" in said
 
 
+def test_verification_defined_rejects_a_node_whose_file_is_outside_the_tree(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (tmp_path / "test_out.py").write_text("def test_x():\n    pass\n")
+    there, said = verification_mod.defined(repo, "../test_out.py::test_x")
+    assert there is False and "outside the tree" in said
+    (repo / "tests" / "test_link.py").symlink_to(tmp_path / "test_out.py")
+    there, said = verification_mod.defined(repo, "tests/test_link.py::test_x")
+    assert there is False and "outside the tree" in said
+    (repo / "tests" / "test_in.py").write_text("def test_x():\n    pass\n")
+    there, _ = verification_mod.defined(repo, "tests/test_in.py::test_x")
+    assert there is True
+
+
+def test_nodes_requires_pytest_even_at_one_and_deployment_datasets_must_be_names(tmp_path):
+    # `nodes: 1` on a test of datasets would drop its members and run it at the cheapest only.
+    spec = _spec(tmp_path, {"core": {"e2e": {"nodes": 1}}})
+    with pytest.raises(task_schema.TaskSchemaError, match="nodes' runs one pytest process"):
+        _load(tmp_path, spec)
+    spec["verification"]["core"]["e2e"] = {
+        "pytest": "tests/x/test_a.py::TestA::test_long",
+        "nodes": 1,
+        "devices": 4,
+    }
+    assert _test(_load(tmp_path, spec), "core", "e2e").gang_nodes == 1
+    stated = tmp_path / "stated"
+    stated.mkdir()
+    for name in ("config", "context", "generation"):
+        (stated / f"{name}.yaml").write_text("{}\n", encoding="utf-8")
+    deployment = {
+        name: str(stated / f"{name}.yaml") for name in ("config", "context", "generation")
+    }
+    spec = _spec(
+        tmp_path,
+        {"disagg": {"e2e": {"deployment": deployment, "datasets": [["gsm8k"]]}}},
+        features=["disagg"],
+    )
+    with pytest.raises(task_schema.TaskSchemaError, match="must name one benchmark"):
+        _load(tmp_path, spec)
+
+
 # ----------------------------------------------------------------------------- the e2e test
 
 
@@ -1756,6 +1797,25 @@ def test_landing_budget_warns_on_thinking_mode_and_skips_answered_checks(tmp_pat
     assert not any("landing budget" in w for w in budget.warnings)
 
 
+def test_landing_budget_counts_a_check_whose_answer_runs_only_at_delivery(tmp_path):
+    dup = {"purpose": "same gsm8k measurement as e2e", "datasets": ["gsm8k"], "members": "tep4"}
+    data = _load(tmp_path, _spec(tmp_path, {"core": {"e2e": {"stage": "delivery"}}}))
+    without = contract_mod.landing_budget(
+        data, contract_mod.compile_contract(data, world_size=4), world_size=4
+    )
+    data = _load(
+        tmp_path, _spec(tmp_path, {"core": {"e2e": {"stage": "delivery"}, "dup_gsm8k": dup}})
+    )
+    contract = contract_mod.compile_contract(data, world_size=4)
+    checks = {c.key: c for c in contract.checks}
+    assert checks["core:dup_gsm8k@tep4"].answered_by == "core:e2e@tep4"
+    assert checks["core:e2e@tep4"].stage == "delivery"
+    # The delivery answer does not run at landing, so the landing check runs itself.
+    budget = contract_mod.landing_budget(data, contract, world_size=4)
+    gsm8k = verification_mod.estimate_run_minutes(_test(data, "core", "dup_gsm8k"))
+    assert gsm8k and budget.estimated_minutes == without.estimated_minutes + gsm8k
+
+
 def test_bootstrap_prints_and_journals_landing_budget(tmp_path):
     from rich.console import Console
 
@@ -2093,6 +2153,19 @@ def test_equal_or_reordered_extra_checks_run_their_own_cases(tmp_path: Path) -> 
     }
     checks = _contract(_load(tmp_path, spec))
     assert all(not checks[f"core:{name}@tp1"].answered_by for name in ("first", "second", "third"))
+
+
+def test_an_acceptance_test_that_scores_no_benchmark_stages_the_default_one(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets
+
+    off = {"e2e": {"enabled": False}}
+    tests = {"core": dict(off), "mtp": dict(off)}
+    data = _load(tmp_path, _spec(tmp_path, tests, features=["mtp"]))
+    assert datasets.benchmarks(data) == []
+    tests["mtp"]["accept"] = {"purpose": "drafts are accepted", "datasets": ["acceptance"]}
+    data = _load(tmp_path, _spec(tmp_path, tests, features=["mtp"]))
+    # Its workload is drawn from the default benchmark's dataset, so that one is staged.
+    assert datasets.benchmarks(data) == [verification_mod.DEFAULT_BENCHMARK]
 
 
 def test_same_basename_model_roots_stage_separately(tmp_path: Path) -> None:

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ...infra.files import write_text_atomic
-from ...spec.verification import DEFAULT_BENCHMARK
+from ...spec.verification import DATASET_ACCEPTANCE, DEFAULT_BENCHMARK
 
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
@@ -76,7 +76,11 @@ def _holds_files(path: Path) -> bool:
 
 
 def benchmarks(task_data: Mapping[str, Any]) -> list[str]:
-    """The known benchmarks the run's tests score."""
+    """The known benchmarks the run's tests read.
+
+    Those they score, and the default benchmark an acceptance workload draws
+    from when its test scores none.
+    """
     from ..validation import contract as contract_mod
 
     try:
@@ -89,6 +93,10 @@ def benchmarks(task_data: Mapping[str, Any]) -> list[str]:
         for name in test.benchmarks
         if str(name).lower() in KNOWN
     }
+    if DEFAULT_BENCHMARK in KNOWN and any(
+        DATASET_ACCEPTANCE in test.datasets and not test.benchmarks for test in tests
+    ):
+        found.add(DEFAULT_BENCHMARK)
     return sorted(found)
 
 

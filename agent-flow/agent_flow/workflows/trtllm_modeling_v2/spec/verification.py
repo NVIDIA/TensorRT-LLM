@@ -733,7 +733,7 @@ def _validate_entry(
     if gang_nodes is not None:
         if isinstance(gang_nodes, bool) or not isinstance(gang_nodes, int) or gang_nodes < 1:
             errors.append(f"'{where}.nodes' must be an integer >= 1")
-        elif gang_nodes > 1 and nodes is None:
+        elif nodes is None:
             errors.append(f"'{where}.nodes' runs one pytest process per node and requires 'pytest'")
     stage = entry.get("stage")
     if stage is not None and stage not in STAGES:
@@ -812,7 +812,7 @@ def _validate_deployment(
         errors.append(f"'{where}.extra_checks' apply to the tree's e2e runner, not 'deployment'")
     datasets = entry.get("datasets")
     if datasets is not None and isinstance(datasets, list):
-        if len(datasets) != 1 or datasets[0] not in BENCHMARKS:
+        if len(datasets) != 1 or not isinstance(datasets[0], str) or datasets[0] not in BENCHMARKS:
             errors.append(
                 f"'{where}.datasets' with 'deployment' must name one benchmark from "
                 f"{sorted(BENCHMARKS)}"
@@ -1013,6 +1013,8 @@ def defined(repo: str | Path, node: str) -> tuple[bool | None, str]:
     path = Path(repo) / file
     if not file or not path.is_file():
         return False, f"{file or '(no file)'} is not in the tree"
+    if not path.resolve().is_relative_to(Path(repo).resolve()):
+        return False, f"{file} resolves outside the tree"
     names = [part.partition("[")[0] for part in rest.split("::") if part]
     if not names:
         return True, file
