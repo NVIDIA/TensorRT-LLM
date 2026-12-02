@@ -409,8 +409,10 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
 **Allowed exceptions**
 
 - A test of behavior that does not belong to one op, such as communication
-  between ranks. When no CI stage can run it, register it in `_NO_CI_STAGE` with
-  the reason.
+  between ranks.
+- A test that needs hardware no CI stage provides, such as the reference test of
+  an op that runs on several ranks. The test is still written and calls the op.
+  Register it in `_NO_CI_STAGE` with the hardware it waits for.
 - A regression test for a boundary case that once computed wrong. The comment
   names the pull request or the bug.
 
