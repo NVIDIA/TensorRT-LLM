@@ -1426,7 +1426,8 @@ def getAutoTriggerTagList(pipeline, testFilter, globalVars) {
 // ============================================================================
 
 // The PR description lines between these markers name test cases, like `--test-case`, for
-// bot clients that cannot pass the flag. Bullets and backticks around a test id are ignored.
+// bot clients that cannot pass the flag. Bullets, backticks and Markdown escapes (`test\_x`) in a
+// test id are ignored.
 @Field
 def TEST_CASE_DESCRIPTION_HEADER = "=== TEST CASES ==="
 @Field
@@ -1446,7 +1447,7 @@ def parseTestCasesFromDescription(String description, String header, String foot
         return null
     }
     def testCases = lines.subList(start + 1, end).collect { line ->
-        line.replaceFirst(/^[-*+]\s+/, "").replaceAll('`', "").trim()
+        line.replaceFirst(/^[-*+]\s+/, "").replaceAll('[`\\\\]', "").trim()
     }.findAll { it && !it.startsWith("#") }
     return testCases ?: null
 }
