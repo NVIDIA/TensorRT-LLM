@@ -52,7 +52,7 @@ from .dflash_kv_storage import (
     kv_compute_dtype,
     to_kv_storage,
 )
-from .interface import SpecMetadata, SpecWorkerBase
+from .interface import SpecMetadata, SpecWorkerBase, context_draft_enabled
 
 # Backends that keep the draft's private context K/V in a paged HND pool.
 # They share the pool layout, page table and paged append op
@@ -66,6 +66,39 @@ _WINDOWED_CTX_ARENA_ENV = "TRTLLM_DFLASH_WINDOWED_CTX_ARENA"
 
 def windowed_ctx_arena_enabled() -> bool:
     return os.environ.get(_WINDOWED_CTX_ARENA_ENV, "0") == "1"
+
+
+# Opt-in (``TRTLLM_DFLASH_BATCH_PREFILL_STORE=1``): the prefill context store runs
+# precompute_context_kv and the paged append once for all the context requests of a pass instead
+# of once per request (paged context cache only).
+_BATCH_PREFILL_STORE_ENV = "TRTLLM_DFLASH_BATCH_PREFILL_STORE"
+# A chunk of fewer tokens keeps the per-request store when batching: the fused K/V GEMM and the
+# input norm's mean take another kernel configuration at another row count, so a small batched
+# chunk's stored K / V can differ from the per-request store's by one bf16 ulp.
+_BATCH_STORE_MIN_TOKENS = 33
+
+
+def batch_prefill_store_enabled() -> bool:
+    return os.environ.get(_BATCH_PREFILL_STORE_ENV, "0") == "1"
+
+
+def context_draft_start(
+    num_contexts: int, last_chunk: Optional[List[bool]], stored_rows: Optional[set]
+) -> int:
+    """First batch row of the context rows drafted in this pass; ``num_contexts`` for none.
+
+    The drafted context rows are the longest run at the end of the context block whose rows all
+    end their prompt in this pass (``last_chunk[i]``) and had their context stored
+    (``i in stored_rows``). The batch lists a pass's continuing chunks before its last chunks, so
+    that run is every drafted row in a normal pass; with the generation rows after it, the drafter
+    takes one contiguous range of rows. Host values only.
+    """
+    if stored_rows is None or last_chunk is None or len(last_chunk) != num_contexts:
+        return num_contexts
+    start = num_contexts
+    while start > 0 and last_chunk[start - 1] and (start - 1) in stored_rows:
+        start -= 1
+    return start
 
 
 def drafter_config_window(draft_config: Optional[dict]) -> Optional[int]:
@@ -798,6 +831,8 @@ class DFlashWorker(SpecWorkerBase):
         self._saved_ctx_base_host = None
         self._saved_req_ctx_pos = None
         self._ctx_len_restore_pending = False
+        # Batch rows whose prefill context the current pass stored (TRTLLM_DFLASH_CONTEXT_DRAFT).
+        self._ctx_stored_rows = None
         # Deferred kv_lens_cuda rewind state (see _prepare_kv_for_draft_forward,
         # _apply_kv_rewind_after_draft, _ensure_spec_dec_state_restored).
         self._kv_rewind_pending = False
@@ -1601,11 +1636,13 @@ class DFlashWorker(SpecWorkerBase):
         v: torch.Tensor,
         rows: torch.Tensor,
         positions: torch.Tensor,
+        strided: bool = False,
     ) -> None:
         """Append the context K/V ``[rows, L, nkv, hd]`` into the paged context, per layer.
 
         K/V in the pool's dtype are appended as they are; a storage-only pool
-        (FP8) gets them through ``to_kv_storage``'s saturating cast.
+        (FP8) gets them through ``to_kv_storage``'s saturating cast. With ``strided``
+        each layer's view is passed as is when its last dim is contiguous.
         """
         if v is None:
             # Single-latent (MLA) cache: one vector per token per layer, so
@@ -1632,9 +1669,13 @@ class DFlashWorker(SpecWorkerBase):
         kv_indices, kv_indptr = self._ctx_paged_index_args()
         for layer_idx in range(k.size(1)):
             cache = self._ctx_kv_buf[layer_idx]
+            key = to_kv_storage(k[:, layer_idx], cache.dtype)
+            value = to_kv_storage(v[:, layer_idx], cache.dtype)
+            if not strided or key.stride(-1) != 1 or value.stride(-1) != 1:
+                key, value = key.contiguous(), value.contiguous()
             append_paged_kv_cache(
-                append_key=to_kv_storage(k[:, layer_idx], cache.dtype).contiguous(),
-                append_value=to_kv_storage(v[:, layer_idx], cache.dtype).contiguous(),
+                append_key=key,
+                append_value=value,
                 batch_indices=rows_i32,
                 positions=positions_i32,
                 paged_kv_cache=cache,
@@ -1937,6 +1978,8 @@ class DFlashWorker(SpecWorkerBase):
         and store them per-request so the draft model can use the full prompt
         as cross-attention context on subsequent gen steps.
         """
+        # Rows stored by this call, for the context-pass draft; none until a row is stored.
+        self._ctx_stored_rows = set() if context_draft_enabled() else None
         if not hasattr(draft_model, "fc") or not hasattr(draft_model, "hidden_norm"):
             return
 
@@ -1971,16 +2014,26 @@ class DFlashWorker(SpecWorkerBase):
             if self._ctx_block_tables is not None
             else None
         )
+        # Paged store of the whole pass: the loop only does the host bookkeeping and lists
+        # each stored chunk of at least _BATCH_STORE_MIN_TOKENS as (offset in ctx_proj,
+        # tokens, first position, row); the others are stored in the loop, one by one.
+        pending = [] if batch_prefill_store_enabled() and self._ctx_paged else None
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
             chunk_proj = ctx_proj[offset : offset + slen].detach()
-            chunk_pos = position_ids[offset : offset + slen].long().detach()
+            # Only the first position of a chunk is read from the device positions, and only
+            # without host positions; the batched store builds its own.
+            chunk_pos = None
+            if pending is None:
+                chunk_pos = position_ids[offset : offset + slen].long().detach()
 
             if slen == 0:
                 first_pos = 0
             elif host_pos is not None:
                 first_pos = int(host_pos[offset])
+            elif chunk_pos is None:
+                first_pos = position_ids[offset].item()
             else:
                 first_pos = chunk_pos[0].item()
 
@@ -2031,8 +2084,24 @@ class DFlashWorker(SpecWorkerBase):
             # even when the slot is full so the next chunk still reads as a
             # continuation.
             self._req_ctx_pos[req_id] = first_pos + slen
-            if actual > 0:
-                chunk_proj_cast = chunk_proj[:actual].to(self._ctx_store_compute_dtype())
+            if self._ctx_stored_rows is not None and actual > 0:
+                self._ctx_stored_rows.add(i)
+            chunk_proj_cast = None
+            if pending is not None and actual >= _BATCH_STORE_MIN_TOKENS:
+                ctx_len_updates[slot] = end
+                # Manager block tables are keyed by batch position, the private
+                # arena's by slot. See _ctx_paged_index_args.
+                pending.append(
+                    (offset, actual, cur, i if self._ctx_block_tables is not None else slot)
+                )
+            elif actual > 0:
+                cast_dtype = (
+                    self._ctx_store_compute_dtype()
+                    if pending is None
+                    else self._ctx_kv_buf[0].dtype
+                )
+                chunk_proj_cast = chunk_proj[:actual].to(cast_dtype)
+            if chunk_proj_cast is not None:
                 ctx_len_updates[slot] = end
                 # Precompute post-norm/post-RoPE K,V for this prefill chunk
                 # so decode iters can read without re-projecting.
@@ -2106,7 +2175,39 @@ class DFlashWorker(SpecWorkerBase):
                         self._ctx_v_buf[slot, :, cur:end] = chunk_v.permute(1, 0, 2, 3)
             offset += slen
 
+        if pending:
+            self._store_prefill_chunks(draft_model, ctx_proj, pending)
         self._write_ctx_len(ctx_len_updates, ctx_base_updates)
+
+    def _store_prefill_chunks(
+        self, draft_model, ctx_proj: torch.Tensor, chunks: List[tuple]
+    ) -> None:
+        """Store the context K/V of ``chunks`` in one pass over the paged pool.
+
+        ``chunks`` is a list of ``(offset in ctx_proj, tokens, first position, row)``, one per
+        stored request of at least ``_BATCH_STORE_MIN_TOKENS`` tokens. Every step is per row
+        (norms, RoPE position, page and offset) apart from the K/V GEMM, whose rows come out
+        the same in a call of the whole pass as in a call of their own chunk.
+        """
+        total = sum(tokens for _, tokens, _, _ in chunks)
+        first = chunks[0][0]
+        last = chunks[-1][0] + chunks[-1][1]
+        if last - first == total:  # consecutive slices: no request in between was skipped
+            chunk_proj = ctx_proj[first:last]
+        else:
+            chunk_proj = torch.cat([ctx_proj[o : o + n] for o, n, _, _ in chunks])
+        chunk_proj = chunk_proj.detach().to(self._ctx_kv_buf[0].dtype)
+        # Rows and slot-local positions (see _store_prefill_context) from one host buffer, in
+        # one async copy: [0] the rows, [1] the positions.
+        index = torch.empty((2, total), dtype=torch.int32, pin_memory=prefer_pinned())
+        start = 0
+        for _, tokens, cur, row in chunks:
+            index[0, start : start + tokens] = row
+            torch.arange(cur, cur + tokens, out=index[1, start : start + tokens])
+            start += tokens
+        rows, local_pos = index.to(ctx_proj.device, non_blocking=True)
+        chunk_k, chunk_v = draft_model.precompute_context_kv(chunk_proj, local_pos)
+        self._store_context_kv_paged(chunk_k, chunk_v, rows, local_pos, strided=True)
 
     def _ensure_spec_dec_state_restored(self, attn_metadata, spec_metadata):
         # Restore first (in warmup mode kv_lens_cuda was saved and comes back
@@ -2280,7 +2381,18 @@ class DFlashWorker(SpecWorkerBase):
             total_target_tokens=total_target_tokens,
         )
 
-        if num_gens > 0:
+        # The drafter takes rows [first_drafted, batch_size): the generation rows, and with
+        # TRTLLM_DFLASH_CONTEXT_DRAFT=1 the context rows ending their prompt in this pass.
+        first_drafted = num_contexts
+        if context_draft_enabled() and num_contexts > 0:
+            first_drafted = self._context_draft_start(spec_metadata, num_contexts)
+            if first_drafted < num_contexts:
+                inputs = self._with_context_rows(
+                    inputs, accepted_tokens, first_drafted, num_contexts, num_gens, draft_model
+                )
+        num_drafted = batch_size - first_drafted
+
+        if num_drafted > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
                 hidden_states_out = draft_model.dflash_forward(
                     noise_embedding=inputs["noise_embedding"],
@@ -2294,11 +2406,11 @@ class DFlashWorker(SpecWorkerBase):
                 )
 
                 # Gather K logits per gen request from the block outputs.
-                # hidden_states_out is flat: [num_gens * block_size, hidden_dim].
+                # hidden_states_out is flat: [num_drafted * block_size, hidden_dim].
                 # Which block slots carry them is a drafter-family convention,
                 # resolved through _draft_slot_ids.
                 block_size = self._compute_block_size
-                gen_gather_ids = self._draft_slot_ids(draft_model, num_gens, block_size, K)
+                gen_gather_ids = self._draft_slot_ids(draft_model, num_drafted, block_size, K)
                 # Shields only the last request: at block_size == K with
                 # shift_label off, slots run 1..K, so every request reads the
                 # next one's slot 0 and the last overruns. Degrades, never raises.
@@ -2315,7 +2427,7 @@ class DFlashWorker(SpecWorkerBase):
                     gen_logits = apply_logit_transform(gen_logits)
 
                 vocab_size = gen_logits.shape[-1]
-                gen_logits = gen_logits.reshape(num_gens, K, vocab_size)
+                gen_logits = gen_logits.reshape(num_drafted, K, vocab_size)
 
                 gen_logits = self._refine_block_logits(
                     draft_model, gen_logits, inputs, spec_metadata
@@ -2328,10 +2440,10 @@ class DFlashWorker(SpecWorkerBase):
                     gen_draft_tokens, vocab_size = self._sample_dflash2_block(
                         draft_model,
                         gen_logits,
-                        gen_hidden_states.reshape(num_gens, K, -1),
+                        gen_hidden_states.reshape(num_drafted, K, -1),
                         inputs["first_prev_tokens"],
                         spec_metadata,
-                        num_contexts,
+                        first_drafted,
                         batch_size,
                     )
                 else:
@@ -2339,7 +2451,7 @@ class DFlashWorker(SpecWorkerBase):
                         gen_logits = self._apply_dflash2_selector(
                             draft_model,
                             gen_logits,
-                            gen_hidden_states.reshape(num_gens, K, -1),
+                            gen_hidden_states.reshape(num_drafted, K, -1),
                             inputs["first_prev_tokens"],
                             spec_metadata,
                         )
@@ -2348,7 +2460,7 @@ class DFlashWorker(SpecWorkerBase):
                         gen_logits,
                         spec_metadata,
                         batch_size,
-                        num_contexts=num_contexts,
+                        num_contexts=first_drafted,
                     )
 
                 # Opt-in confidence-calibration recording (env-gated). The
@@ -2366,9 +2478,9 @@ class DFlashWorker(SpecWorkerBase):
                     and self._d2t is None
                 ):
                     self._accept_stats.record_draft_confidence(
-                        spec_metadata.request_ids[num_contexts:batch_size],
+                        spec_metadata.request_ids[first_drafted:batch_size],
                         draft_model,
-                        gen_hidden_states.reshape(num_gens, K, -1),
+                        gen_hidden_states.reshape(num_drafted, K, -1),
                         inputs["first_prev_tokens"],
                         gen_draft_tokens,
                     )
@@ -2376,17 +2488,22 @@ class DFlashWorker(SpecWorkerBase):
         else:
             gen_draft_tokens = torch.empty((0, K), dtype=torch.int32, device="cuda")
 
-        # Context requests are not drafted by the block worker (zero placeholder
+        # Context requests the block worker does not draft (zero placeholder
         # token); fill their draft-prob slot rows with a one-hot placeholder so
         # they are a legal distribution when they become gen requests next iter.
-        gen_vocab = vocab_size if num_gens > 0 else None
-        self.write_context_onehot_draft_probs(spec_metadata, num_contexts, num_gens, K, gen_vocab)
+        # Written after the drafted rows' scatter, at its vocab width.
+        gen_vocab = vocab_size if num_drafted > 0 else None
+        self.write_context_onehot_draft_probs(
+            spec_metadata, first_drafted, num_drafted, K, gen_vocab
+        )
+        if context_draft_enabled() and num_contexts > 0:
+            self._mark_context_rows(spec_metadata, first_drafted, num_contexts)
 
-        if num_contexts > 0 and num_gens > 0:
-            ctx_draft_tokens = torch.zeros((num_contexts, K), dtype=torch.int32, device="cuda")
+        if first_drafted > 0 and num_drafted > 0:
+            ctx_draft_tokens = torch.zeros((first_drafted, K), dtype=torch.int32, device="cuda")
             next_draft_tokens = torch.cat([ctx_draft_tokens, gen_draft_tokens], dim=0)
-        elif num_contexts > 0:
-            next_draft_tokens = torch.zeros((num_contexts, K), dtype=torch.int32, device="cuda")
+        elif first_drafted > 0:
+            next_draft_tokens = torch.zeros((first_drafted, K), dtype=torch.int32, device="cuda")
         else:
             next_draft_tokens = gen_draft_tokens
 
@@ -2418,6 +2535,92 @@ class DFlashWorker(SpecWorkerBase):
             "next_draft_tokens": next_draft_tokens,
             "next_new_tokens": next_new_tokens,
         }
+
+    def _context_draft_start(self, spec_metadata, num_contexts: int) -> int:
+        """First context row the drafter takes in this pass (``context_draft_start``), host-side.
+
+        Eager passes only: a CUDA-graph pass has no context rows, and a pass run inside a
+        capture keeps the placeholder.
+        """
+        if spec_metadata.is_cuda_graph or torch.cuda.is_current_stream_capturing():
+            return num_contexts
+        return context_draft_start(
+            num_contexts, getattr(spec_metadata, "context_last_chunk", None), self._ctx_stored_rows
+        )
+
+    def _drafter_position_limit(self, draft_model) -> Optional[int]:
+        """Largest position the drafter's RoPE table holds, or None when it has no table."""
+        if not getattr(draft_model, "_rope_initialized", True):
+            draft_model._init_rope()
+        table = getattr(draft_model, "_rotary_cos_sin", None)
+        return None if table is None else table.shape[0] - 1
+
+    def _with_context_rows(
+        self,
+        inputs: dict,
+        accepted_tokens: torch.Tensor,
+        first: int,
+        num_contexts: int,
+        num_gens: int,
+        draft_model,
+    ) -> dict:
+        """The draft forward's inputs with context rows ``[first, num_contexts)`` before the gens.
+
+        A context row is laid out as a generation row whose anchor is the token the
+        target sampled for it in this pass: the block's slot 0 holds that token at
+        position ``ctx_len`` (the prompt's stored context length, which has no feature
+        for the anchor yet), the mask slots follow at ``ctx_len + j``, and the block
+        attends over the context the prefill store just wrote, addressed by batch row
+        (the manager's block table) or by slot (the private arena) as the store wrote it.
+        Nothing is stored or committed for it here. The positions are clamped to the
+        drafter's RoPE table, which leaves every position inside it unchanged.
+        """
+        count = num_contexts - first
+        rows = torch.arange(first, num_contexts, dtype=torch.long, device="cuda")
+        slots = self._batch_to_slot[first:num_contexts]
+        anchor = accepted_tokens[first:num_contexts, 0].long()
+        block_size = self._compute_block_size
+        j_block = torch.arange(block_size, dtype=torch.long, device="cuda")
+        ctx_len = self._ctx_len[slots].clamp(max=self._max_ctx)
+        positions = ctx_len.unsqueeze(1) + j_block.unsqueeze(0)
+        limit = self._drafter_position_limit(draft_model)
+        if limit is not None:
+            positions.clamp_(max=limit)
+        num_ctx = self._drafter_context_lengths(slots, rows)
+
+        embed_tokens = draft_model.draft_model_full.model.embed_tokens
+        mask_tok = torch.full(
+            (1,), int(self._resolved_mask_token_id), dtype=torch.long, device="cuda"
+        )
+        combined_embed = embed_tokens(torch.cat([anchor, mask_tok], dim=0))
+        noise = combined_embed[count].expand(count, block_size, -1).clone()
+        noise[:, 0, :] = combined_embed[:count]
+        keys = rows if self._ctx_block_tables is not None else slots
+
+        merged = dict(inputs)
+        if num_gens > 0:
+            noise = torch.cat([noise, inputs["noise_embedding"]], dim=0)
+            positions = torch.cat([positions, inputs["query_positions"]], dim=0)
+            num_ctx = torch.cat([num_ctx, inputs["num_ctx_per_req"]], dim=0)
+            keys = torch.cat([keys, inputs["ctx_cache_batch_idx"]], dim=0)
+            anchor = torch.cat([anchor, inputs["first_prev_tokens"]], dim=0)
+        merged["noise_embedding"] = noise
+        merged["query_positions"] = positions
+        merged["num_ctx_per_req"] = num_ctx
+        merged["ctx_cache_batch_idx"] = keys
+        merged["first_prev_tokens"] = anchor
+        return merged
+
+    def _mark_context_rows(self, spec_metadata, first: int, num_contexts: int) -> None:
+        """Hand the slots of the drafted context rows to the next step's padding one-hot.
+
+        ``SpecMetadata.write_padding_onehot_draft_probs`` must leave their draft-prob rows alone:
+        they hold the distribution the drafts were drawn from.
+        """
+        host_slots = getattr(spec_metadata, "context_row_slot_ids", None)
+        state = getattr(spec_metadata, "context_draft_state", None)
+        if state is not None and host_slots is not None and len(host_slots) == num_contexts:
+            state["drafted_slots"] = frozenset(host_slots[first:num_contexts])
 
     def _draft_block_width(self, draft_model) -> int:
         """Block slots the draft forward must compute for K draft tokens.

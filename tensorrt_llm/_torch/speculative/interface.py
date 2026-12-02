@@ -145,6 +145,15 @@ _FORCE_ACCEPT_RNG_SEED = 0xACCE9D
 _FORCE_ACCEPT_RNG_COUNTER_STRIDE = 6007
 _FORCE_ACCEPT_RNG_SLOT_STRIDE = 1009
 
+# Opt-in (``TRTLLM_DFLASH_CONTEXT_DRAFT=1``): the DFlash worker drafts a context row whose last
+# prompt chunk runs in this pass in the same drafter call as the generation rows, from the token
+# the target sampled for it, so its first verify checks real drafts instead of the placeholder.
+_CONTEXT_DRAFT_ENV = "TRTLLM_DFLASH_CONTEXT_DRAFT"
+
+
+def context_draft_enabled() -> bool:
+    return os.environ.get(_CONTEXT_DRAFT_ENV, "0") == "1"
+
 # Write the CUDA-graph padding slots' one-hot draft-prob rows with index_fill_
 # and a pinned, non-blocking slot copy. The default assigns Python scalars
 # through a device index, which stages each scalar as a pageable host tensor and
@@ -833,6 +842,13 @@ class SpecMetadata:
     # slot rows as (token id, prob) records; draft_probs stays None while it is
     # set. See compact_draft_probs.py.
     compact_draft_probs: Optional[CompactDraftProbs] = None
+    # TRTLLM_DFLASH_CONTEXT_DRAFT only. Per context row of the batch, in batch order: whether its
+    # chunk ends the prompt, and its py_seq_slot (host lists).
+    context_last_chunk: Optional[List[bool]] = None
+    context_row_slot_ids: Optional[List[int]] = None
+    # The slots the last context pass drafted, until the next step's padding one-hot has seen
+    # them. A dict so that graph copies share it.
+    context_draft_state: dict = field(default_factory=dict)
 
     def __post_init__(self):
         pass
@@ -1232,7 +1248,17 @@ class SpecMetadata:
         published in draft_probs_last_dim (what acceptance reads), so it is NOT
         overwritten here. No-op unless rejection is enabled and slots exist.
         Static shapes -> CUDA-graph safe.
+
+        With TRTLLM_DFLASH_CONTEXT_DRAFT=1 a slot the previous step's context
+        pass drafted holds the distribution its drafts were drawn from, and the
+        step reads those drafts from the previous step's device tensors: it is
+        left out.
         """
+        if context_draft_enabled():
+            drafted = self.context_draft_state.pop("drafted_slots", None)
+            if drafted and padding_slot_ids:
+                kept = [s for s in padding_slot_ids if s not in drafted]
+                padding_slot_ids = kept
         compact = getattr(self, "compact_draft_probs", None)
         if (not padding_slot_ids
                 or not getattr(self, "use_rejection_sampling", False)
@@ -1500,6 +1526,29 @@ class SpecMetadata:
         self.group_all_greedy_sample = None
         self._scan_one_model_sampling(requests)
 
+    def _record_context_rows(self, requests: list["LlmRequest"],
+                             slot_ids: list[int]) -> None:
+        """Record, per context row in batch order, whether its chunk ends the
+        prompt and its slot (``context_last_chunk``, ``context_row_slot_ids``).
+
+        Context requests lead the batch (continuing chunks, then last chunks);
+        host values only.
+
+        A context-only request (the context server of disaggregated serving)
+        counts as not ending its prompt here: its drafts would reach the
+        generation server without the distribution they were drawn from.
+        """
+        last_chunk: list[bool] = []
+        for request in requests:
+            if not getattr(request, "is_context_init_state", False):
+                break
+            last_chunk.append(
+                bool(getattr(request, "is_last_context_chunk", False))
+                and getattr(request, "is_context_only_request", False)
+                is not True)
+        self.context_last_chunk = last_chunk
+        self.context_row_slot_ids = slot_ids[:len(last_chunk)]
+
     def populate_sampling_params_for_one_model(
             self, requests: list["LlmRequest"]) -> None:
         """
@@ -1525,6 +1574,8 @@ class SpecMetadata:
 
         per_request_normalized, per_request_slot_ids = (
             self._scan_one_model_sampling(requests))
+        if context_draft_enabled():
+            self._record_context_rows(requests, per_request_slot_ids)
 
         tokens_per_request = (self.max_total_draft_tokens + 1 if
                               self.is_spec_dec_tree else self.max_draft_len + 1)
