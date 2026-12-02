@@ -606,14 +606,23 @@ class SamplingParams:
         )
 
     def _setup(
-        self, tokenizer, hf_model_config, generation_config, add_special_tokens: bool = False
+        self,
+        tokenizer,
+        config_eos_token_id: Optional[Union[int, list[int]]],
+        generation_config,
+        add_special_tokens: bool = False,
     ) -> "SamplingParams":
+        """Fill in the end-of-generation defaults and tokenize the stop and bad strings.
+
+        `config_eos_token_id` is the EOS token id or ids the checkpoint's config.json names. It
+        applies only when neither the tokenizer nor `generation_config` declares an EOS.
+        """
         if self.end_id is None:
             self.end_id = tokenizer.eos_token_id
             self.pad_id = tokenizer.pad_token_id
 
             if self.end_id is None and not _declares_eos(generation_config):
-                self._set_end_id_from_model_config(hf_model_config)
+                self._set_end_id_from_config(config_eos_token_id)
 
             if self.pad_id is None:
                 self.pad_id = self.end_id
@@ -640,26 +649,20 @@ class SamplingParams:
 
         return self
 
-    def _set_end_id_from_model_config(self, hf_model_config) -> None:
-        """Take end_id from the model config's eos_token_id.
+    def _set_end_id_from_config(self, eos_token_id: Optional[Union[int, list[int]]]) -> None:
+        """Take end_id from the EOS token id or ids the checkpoint's config.json names.
 
         Checkpoints with multi-part chat formats may have no single terminator: their tokenizer
         lists its control tokens as additional special tokens and declares no EOS token, and they
-        may ship no generation_config.json. Their config.json can still name the EOS token id,
-        possibly only in the text config of a multimodal model, as `_get_decoder_start_token_id`
-        in llm.py also allows for. A list's first entry becomes end_id and the others stop tokens.
+        may ship no generation_config.json, while their config.json still names the EOS token id.
+        A list's first entry becomes end_id and the others stop tokens.
         """
-        config_eos = None
-        for config in (hf_model_config, getattr(hf_model_config, "text_config", None)):
-            config_eos = getattr(config, "eos_token_id", None)
-            if config_eos is not None:
-                break
-        if isinstance(config_eos, (list, tuple)):
-            if config_eos:
-                self.end_id = config_eos[0]
-                self._add_stop_token_ids(config_eos[1:])
-        elif config_eos is not None:
-            self.end_id = config_eos
+        if isinstance(eos_token_id, list):
+            if eos_token_id:
+                self.end_id = eos_token_id[0]
+                self._add_stop_token_ids(eos_token_id[1:])
+        elif eos_token_id is not None:
+            self.end_id = eos_token_id
 
     def _add_stop_token_ids(self, token_ids) -> None:
         """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""

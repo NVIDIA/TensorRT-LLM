@@ -22,8 +22,9 @@ from typing import Any, Optional
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
-from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.llmapi.llm import BaseLLM, _read_config_eos_token_id
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
@@ -625,11 +626,12 @@ class _WordTokenizer:
 
 
 def _prepare_sampling_params(
-    sampling_params: SamplingParams, tokenizer, generation_config=None, hf_model_config=None
+    sampling_params: SamplingParams, tokenizer, generation_config=None, config_eos_token_id=None
 ) -> SamplingParams:
     llm = _TestLLM()
     llm._tokenizer = tokenizer
-    llm._hf_model_config = hf_model_config
+    llm._hf_model_config = None
+    llm._config_eos_token_id = config_eos_token_id
     llm._generation_config = generation_config
     llm._generation_config_explicit_values = {}
     return llm._prepare_sampling_params(sampling_params)
@@ -700,44 +702,26 @@ def _tokenizer_with_eos(eos_token_id: Optional[int]) -> _WordTokenizer:
 
 
 @pytest.mark.parametrize(
-    "tokenizer_eos, hf_model_config, generation_eos, end_id, stop_token_ids",
+    "tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids",
     [
-        (2, SimpleNamespace(eos_token_id=200006), None, 2, None),
-        (None, SimpleNamespace(eos_token_id=200006), None, 200006, None),
-        (
-            None,
-            SimpleNamespace(
-                eos_token_id=None, text_config=SimpleNamespace(eos_token_id=[200006, 200010])
-            ),
-            None,
-            200006,
-            [200010],
-        ),
-        (
-            None,
-            SimpleNamespace(eos_token_id=7, text_config=SimpleNamespace(eos_token_id=8)),
-            None,
-            7,
-            None,
-        ),
-        (None, SimpleNamespace(eos_token_id=[7, 7, 8, 9]), None, 7, [8, 9]),
-        (None, SimpleNamespace(eos_token_id=7), [9, 10], None, [9, 10]),
+        (2, 200006, None, 2, None),
+        (None, 200006, None, 200006, None),
+        (None, [7, 7, 8, 9], None, 7, [8, 9]),
+        (None, 7, [9, 10], None, [9, 10]),
         (None, None, None, None, None),
     ],
     ids=[
         "tokenizer_first",
-        "model_config",
-        "text_config_list",
-        "top_level_before_text_config",
+        "config",
         "list_without_a_repeated_end_id",
         "generation_config_instead",
         "none",
     ],
 )
 def test_prepare_sampling_params_resolves_the_end_of_generation(
-    tokenizer_eos, hf_model_config, generation_eos, end_id, stop_token_ids
+    tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids
 ):
-    """Without an EOS in the tokenizer, the model config names it, unless generation_config does.
+    """Without an EOS in the tokenizer, config.json names it, unless generation_config does.
 
     Multi-part chat formats may have no single terminator: the tokenizer then declares no EOS,
     and a checkpoint without generation_config.json names it only in config.json. A list's first
@@ -748,7 +732,7 @@ def test_prepare_sampling_params_resolves_the_end_of_generation(
         None if generation_eos is None else SimpleNamespace(eos_token_id=generation_eos)
     )
     params = _prepare_sampling_params(
-        SamplingParams(), _tokenizer_with_eos(tokenizer_eos), generation_config, hf_model_config
+        SamplingParams(), _tokenizer_with_eos(tokenizer_eos), generation_config, config_eos
     )
     assert params.end_id == end_id
     assert params.pad_id == end_id
@@ -756,15 +740,15 @@ def test_prepare_sampling_params_resolves_the_end_of_generation(
 
 
 @pytest.mark.parametrize(
-    "hf_model_config, generation_config, expected",
+    "config_eos, generation_config, expected",
     [
-        (SimpleNamespace(eos_token_id=[7, 8, 9, 9]), None, [8, 42, 9]),
+        ([7, 8, 9, 9], None, [8, 42, 9]),
         (None, SimpleNamespace(eos_token_id=[9, 42, 10]), [8, 42, 9, 10]),
     ],
-    ids=["model_config", "generation_config"],
+    ids=["config", "generation_config"],
 )
 def test_prepare_sampling_params_appends_eos_ids_to_a_copy_of_the_requests_stop_tokens(
-    hf_model_config, generation_config, expected
+    config_eos, generation_config, expected
 ):
     """The request's stop tokens stay first, and the list the request passed is not changed."""
     request_stop_token_ids = [8, 42]
@@ -772,7 +756,7 @@ def test_prepare_sampling_params_appends_eos_ids_to_a_copy_of_the_requests_stop_
         SamplingParams(stop_token_ids=request_stop_token_ids),
         _tokenizer_with_eos(None),
         generation_config,
-        hf_model_config,
+        config_eos,
     )
     assert params.stop_token_ids == expected
     assert params._get_stop_words()[-len(expected) :] == [[i] for i in expected]
@@ -800,7 +784,41 @@ def test_prepare_sampling_params_warns_only_when_nothing_ends_generation(
 
 
 def test_prepare_sampling_params_explicit_end_id_is_not_overridden():
-    params = _prepare_sampling_params(
-        SamplingParams(end_id=42), _tokenizer_with_eos(2), None, SimpleNamespace(eos_token_id=7)
-    )
+    params = _prepare_sampling_params(SamplingParams(end_id=42), _tokenizer_with_eos(2), None, 7)
     assert params.end_id == 42
+
+
+@pytest.mark.parametrize(
+    "config, hf_model_config, expected",
+    [
+        ({"eos_token_id": 7, "text_config": {"eos_token_id": 8}}, None, 7),
+        ({"text_config": {"eos_token_id": [200006, 200010]}}, None, [200006, 200010]),
+        ({"eos_token_id": [5, 300000, 6], "vocab_size": 1000}, None, [5, 6]),
+        ({"eos_token_id": 300000, "vocab_size": 1000}, None, None),
+        ({"eos_token_id": 5, "llm_config": {"vocab_size": 4}}, None, None),
+        ({"eos_token_id": 5, "vocab_size": 1000}, SimpleNamespace(vocab_size=4), None),
+        ({"model_type": "llama", "vocab_size": 128256}, LlamaConfig(), None),
+        ({"eos_token_id": True}, None, None),
+    ],
+    ids=[
+        "top_level_before_text_config",
+        "text_config_list",
+        "list_inside_the_vocabulary",
+        "id_outside_the_vocabulary",
+        "llm_config_vocabulary",
+        "loaded_config_vocabulary",
+        "class_default_not_taken",
+        "not_an_id",
+    ],
+)
+def test_read_config_eos_token_id(tmp_path, config, hf_model_config, expected):
+    """The EOS config.json names, read from the file, within the vocabulary."""
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert _read_config_eos_token_id(tmp_path, hf_model_config) == expected
+
+
+def test_read_config_eos_token_id_without_a_config_file(tmp_path):
+    assert _read_config_eos_token_id(tmp_path, None) is None
+    assert _read_config_eos_token_id(None, None) is None
+    (tmp_path / "config.json").write_text("{not json")
+    assert _read_config_eos_token_id(tmp_path, None) is None
