@@ -269,8 +269,12 @@ class _WeightTable:
     def read(self, weights, ckpt_key, cut: Cut | None, transform, host, device=None):
         """One manifest source -> the tensor its destination receives."""
         keys = ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,)
-        for key in keys:
-            assert key in weights, f"checkpoint key missing: {key}"
+        # MV2-EXCEPTION(routing): the checkpoint's tensors are known only after the weights are
+        # read, so a checkpoint that lacks one, or holds it in another shape or dtype, is declined
+        # here with the reason; there is no fallback to V1 at this point
+        missing = [key for key in keys if key not in weights]
+        if missing:
+            raise ValueError(f"the checkpoint has no {', '.join(missing)}")
         src_all = tuple(_read(weights[key], cut) for key in keys)
         if device is not None:
             src_all = tuple(t.to(device, non_blocking=True) for t in src_all)
@@ -282,8 +286,11 @@ class _WeightTable:
     def _fill(self, weights, param, ckpt_key, index, cut, transform, host, consumed: set) -> None:
         dst = param.data if index is None else param.data[index]
         src = self.read(weights, ckpt_key, cut, transform, host, dst.device)
-        assert dst.shape == src.shape, (ckpt_key, tuple(dst.shape), tuple(src.shape))
-        assert src.dtype == dst.dtype, (ckpt_key, src.dtype, dst.dtype)
+        if dst.shape != src.shape or src.dtype != dst.dtype:
+            raise ValueError(
+                f"checkpoint tensor {ckpt_key} is {tuple(src.shape)} {src.dtype}; this ModelCore "
+                f"needs {tuple(dst.shape)} {dst.dtype}"
+            )
         dst.copy_(src, non_blocking=True)
         consumed.update(ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,))
 
@@ -305,10 +312,12 @@ class _WeightTable:
         torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(host, weights)
-        assert leftover == expected, (
-            f"{type(self).__name__} checkpoint coverage: "
-            f"unexpected {sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
-        )
+        if leftover != expected:
+            raise ValueError(
+                f"{type(self).__name__} checkpoint coverage: this ModelCore does not read "
+                f"{sorted(leftover - expected)[:8]} and expected to leave "
+                f"{sorted(expected - leftover)[:8]} unread"
+            )
 
     def load(self, host, weights) -> None:
         """Fill every declared weight of `host.w` and check the checkpoint's coverage."""
@@ -945,7 +954,8 @@ class Hyv4FlashUnifiedWeights(_WeightTable):
 
         for i, table in core.engram_tables.items():
             key = f"model.layers.{i}.engram_layer.multi_head_embedding.embedding.weight"
-            assert key in weights, f"checkpoint key missing: {key}"
+            if key not in weights:
+                raise ValueError(f"the checkpoint has no {key}")
             table.fill(*engram_host.shard_rows(weights, [key], d.engram_table_rows[i], _read))
             consumed.add(key)
 
