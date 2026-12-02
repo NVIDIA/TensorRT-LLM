@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -778,7 +779,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return 0
 
     @classmethod
-    def _states_bytes_per_layer(cls, params, mapping: Mapping, *, kv_cache_config) -> int | None:
+    def _states_bytes_per_layer(
+        cls,
+        params: RecurrentStateSpec | MambaKVCacheParams,
+        mapping: Mapping,
+        *,
+        kv_cache_config: KvCacheConfig,
+    ) -> int | None:
         """Override one recurrent layer's base storage size, or use the model declaration."""
         return None
 

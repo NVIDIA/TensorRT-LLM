@@ -5594,6 +5594,20 @@ def _create_kv_cache_manager(
             if get_sm_version() not in (100, 103):
                 raise ValueError(
                     "Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
+            if spec_config is not None and model_engine is not None:
+                # DSpark verification builds its in-block decay as a product of
+                # two exponentials, which overflows past a decay of about 88.
+                from ..modules.kimi_kda.kimi_kda_mixer import \
+                    KimiKDALinearAttention
+                bounds = {
+                    module.gate_lower_bound
+                    for module in model_engine.model.modules()
+                    if isinstance(module, KimiKDALinearAttention)
+                }
+                if bounds - {-5.0}:
+                    raise ValueError(
+                        "KDA 2FP4 DSpark verification requires the -5 KDA "
+                        f"gate lower bound, got {sorted(map(str, bounds))}.")
             if getattr(quant_config, "mamba_ssm_stochastic_rounding", False):
                 raise ValueError(
                     "KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding."
@@ -5638,7 +5652,8 @@ def _create_kv_cache_manager(
                 if state_layout.ssm_state_shape[1:] != (128, 128):
                     raise ValueError("KDA 2FP4 replay requires K=V=128.")
                 if state_layout.conv_state_dtype != torch.bfloat16:
-                    raise ValueError("KDA 2FP4 replay requires BF16 activations.")
+                    raise ValueError(
+                        "KDA 2FP4 replay requires BF16 activations.")
                 if state_layout.conv_state_shape[-1] != 3:
                     raise ValueError("KDA 2FP4 replay requires Conv4.")
             kv_cache_manager = construct_manager(

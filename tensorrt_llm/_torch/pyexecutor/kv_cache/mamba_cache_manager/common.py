@@ -19,9 +19,9 @@ import math
 import os
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
-from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Protocol, Tuple
 
 import torch
 
@@ -1081,7 +1081,8 @@ def _estimate_mamba_hybrid_cache_cost(
     include_explicit_snapshots: bool,
     cap_partial_attention_snapshots: bool,
     extra_state_bytes_per_rank: int = 0,
-    states_bytes_per_layer: Callable[[RecurrentStateSpec | MambaKVCacheParams], int | None] | None = None,
+    states_bytes_per_layer: Callable[[RecurrentStateSpec | MambaKVCacheParams], int | None]
+    | None = None,
     is_draft: bool = False,
     use_separate_draft_kv_cache: bool = False,
     attention_slope_override: int | None = None,

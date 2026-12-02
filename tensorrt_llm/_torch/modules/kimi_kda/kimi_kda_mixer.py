@@ -12,7 +12,7 @@ Cache ownership
 The module reads and updates three short-convolution states in the combined
 ``[slots, 3D, W - 1]`` bf16 pool and one delta-rule recurrent state in the
 ``[slots, H, V, K]`` FP32/BF16 pool, or a V2-owned packed 2FP4 checkpoint
-for non-speculative replay. It owns the ``AttentionMetadata`` split,
+for decode and DSpark verification replay. It owns the ``AttentionMetadata`` split,
 cache-slot indexing, and speculative-verification state handling directly.
 """
 
@@ -58,6 +58,7 @@ from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv, is_kda_verify_
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 
 if TYPE_CHECKING:
+    from .cache_manager import Kda2Fp4LayerCache
     from .kimi_k3_mamba_metadata import KimiK3MambaMetadata
 
 _KDA_INDEXED_STATE_POOL_ENABLED = os.environ.get("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1") == "1"
@@ -1339,7 +1340,7 @@ class KimiKDALinearAttention(nn.Module):
         slot_indices: torch.Tensor,
         replay_indices: torch.Tensor,
         dummy_mask: torch.Tensor,
-        layer_cache,
+        layer_cache: Kda2Fp4LayerCache,
         output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Fused Conv4, native checkpoint replay, and gated output norm.
@@ -1349,7 +1350,7 @@ class KimiKDALinearAttention(nn.Module):
         """
         from .kda_2fp4 import replay
 
-        if getattr(layer_cache, "history", None) is None:
+        if layer_cache.history is None:
             # A disaggregated context worker keeps no replay history. The
             # manager rejects its real generation requests in
             # prepare_resources, so every row here is an attention-DP padding

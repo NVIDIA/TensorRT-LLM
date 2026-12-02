@@ -19,6 +19,7 @@ from tensorrt_llm._torch.modules.kimi_kda.replay_region import (
     REPLAY_STATE_REGION,
     KDA2Fp4LiveHistory,
 )
+from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
@@ -44,16 +45,21 @@ def _manager(
     """A V2 hybrid manager with packed 2FP4 KDA checkpoints."""
     if manager_cls is Glm5NextCacheManager:
         kwargs.setdefault("index_state_dim", 16)
+    attn_mask = [False] * layers + [True]
     return manager_cls(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=heads,
-        mamba_n_groups=heads,
-        mamba_head_dim=128,
-        mamba_num_layers=layers,
-        mamba_layer_mask=[True] * layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=heads,
+            n_groups=heads,
+            head_dim=128,
+            mamba_layer_mask=[True] * layers + [False],
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096,
             enable_block_reuse=False,
@@ -61,7 +67,6 @@ def _manager(
             mamba_state_config={"kda_2fp4_replay": True},
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -70,7 +75,7 @@ def _manager(
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=DSparkDecodingConfig(max_draft_len=3) if dspark else None,
-        layer_mask=[False] * layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_2fp4_replay=True,

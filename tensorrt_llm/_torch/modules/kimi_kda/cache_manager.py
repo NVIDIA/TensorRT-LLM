@@ -67,6 +67,8 @@ from .replay_region import REPLAY_STATE_REGION, KDA2Fp4LiveHistory, KDAReplayReg
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
 
     from .kda_2fp4 import ReplayHistory
 
@@ -1362,7 +1364,6 @@ class KDAMtpReplayState(KDAReplayState):
         self._conv_descriptors = None
 
 
-_KDA_2FP4_HISTORY_ROLES = ("kda_2fp4_k", "kda_2fp4_u", "kda_2fp4_g")
 _KDA_2FP4_LENGTH_ROLE = "kda_2fp4_len"
 
 
@@ -1537,7 +1538,7 @@ class KDA2Fp4ReplayState(KDAReplayState):
 
     @staticmethod
     def estimate_reserved_bytes(
-        model_config, mapping: Mapping, max_batch_size: int, **kwargs
+        model_config: ModelConfig, mapping: Mapping, max_batch_size: int, **kwargs
     ) -> int:
         """Estimated ``reserved_gpu_bytes`` of a 2FP4 manager not yet built.
 
@@ -1715,6 +1716,10 @@ class KDA2Fp4ReplayState(KDAReplayState):
         """
         if not self.histories or replay_slots.numel() == 0:
             return
+        if self._stacked_history is not None:
+            # Every layer's lengths are one [L, R] plane: one launch resets them all.
+            self._stacked_history[_KDA_2FP4_LENGTH_ROLE][..., 0].index_fill_(1, replay_slots, 0)
+            return
         for history in self.histories:
             history.length.index_fill_(0, replay_slots, 0)
 
@@ -1887,7 +1892,9 @@ def validate_kda_replay_sleep(state: KDAReplayState | None) -> None:
         )
 
 
-def kda_2fp4_states_bytes_per_layer(params, mapping: Mapping) -> int:
+def kda_2fp4_states_bytes_per_layer(
+    params: RecurrentStateSpec | MambaKVCacheParams, mapping: Mapping
+) -> int:
     """One KDA layer's Conv state and packed 2FP4 checkpoints on this rank."""
     from .kda_2fp4 import STATE_BYTES_PER_HEAD
 
@@ -2149,6 +2156,11 @@ class KDAReplayHost(_KDAReplayHostBase):
     def validate_sleep_config(self, mode: RestoreMode) -> None:
         validate_kda_replay_sleep(self._kda_replay)
         super().validate_sleep_config(mode)
+
+    @property
+    def promotes_final_contexts(self) -> bool:
+        # Prefill writes the packed checkpoint and resets the history for 2FP4 decode.
+        return not self._kda_2fp4
 
     @property
     def commits_every_generation_step(self) -> bool:
@@ -2470,7 +2482,13 @@ class KDAReplayHost(_KDAReplayHostBase):
         )
 
     @classmethod
-    def _states_bytes_per_layer(cls, params, mapping: Mapping, *, kv_cache_config) -> int:
+    def _states_bytes_per_layer(
+        cls,
+        params: RecurrentStateSpec | MambaKVCacheParams,
+        mapping: Mapping,
+        *,
+        kv_cache_config: KvCacheConfig,
+    ) -> int | None:
         if kv_cache_config.mamba_state_config.kda_2fp4_replay:
             return kda_2fp4_states_bytes_per_layer(params, mapping)
         return super()._states_bytes_per_layer(params, mapping, kv_cache_config=kv_cache_config)

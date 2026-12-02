@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tensorrt_llm._torch.models.modeling_utils import get_model_config_recurrent_state_spec
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
     kda_2fp4_states_bytes_per_layer,
@@ -17,8 +18,14 @@ from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_k
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
-from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig, MTPDecodingConfig
+from tensorrt_llm.llmapi.llm_args import (
+    DSparkDecodingConfig,
+    KvCacheConfig,
+    MTPDecodingConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -75,6 +82,12 @@ def test_2fp4_configuration_and_physical_budget() -> None:
     params = extract_mamba_kv_cache_params(_model_config().pretrained_config)
     mapping = Mapping(world_size=2, tp_size=2)
     actual = kda_2fp4_states_bytes_per_layer(params, mapping)
+    spec = get_model_config_recurrent_state_spec(_model_config())
+    assert spec is not None
+    assert (
+        KimiK3HybridCacheManager._states_bytes_per_layer(spec, mapping, kv_cache_config=config)
+        == actual
+    )
     conv_bytes = (3 * 4 * 128 // 2) * 3 * torch.bfloat16.itemsize
     assert actual == conv_bytes + 2 * STATE_BYTES_PER_HEAD
     assert params.get_states_bytes_per_layer(mapping) > actual
@@ -89,7 +102,10 @@ def test_2fp4_rejects_unsupported_cache_layouts(kwargs: dict) -> None:
 
 
 def test_2fp4_rejects_non_kda_model() -> None:
-    model = SimpleNamespace(pretrained_config=SimpleNamespace(model_type="qwen3_next"))
+    model = _model_config()
+    model.pretrained_config = SimpleNamespace(
+        architectures=["Qwen3NextForCausalLM"], model_type="qwen3_next"
+    )
     with pytest.raises(ValueError, match="Kimi KDA"):
         get_kv_cache_manager_cls(model, _cache_config())
 
@@ -98,7 +114,9 @@ def test_2fp4_selects_the_glm5_next_manager() -> None:
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
 
     model = SimpleNamespace(
-        pretrained_config=SimpleNamespace(model_type="glm5_next_text"),
+        pretrained_config=SimpleNamespace(
+            architectures=["Glm5NextForCausalLM"], model_type="glm5_next_text"
+        ),
         sparse_attention_config=None,
         quant_config=None,
         get_num_mamba_layers=lambda: 2,
@@ -122,11 +140,6 @@ def test_2fp4_live_history_budget(monkeypatch: pytest.MonkeyPatch, dspark: bool)
     )
 
     model = _model_config()
-    params = extract_mamba_kv_cache_params(model.pretrained_config)
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.modules.kimi_kda.cache_manager._get_local_mamba_cache_layout",
-        lambda *args, **kwargs: (params, 2, 2),
-    )
     spec_config = DSparkDecodingConfig(max_draft_len=3) if dspark else None
     capacity = HISTORY_SIZE + (4 if dspark else 0)
     # Two local layers of four heads, plus each layer's length row.
@@ -154,6 +167,41 @@ def test_2fp4_live_history_budget(monkeypatch: pytest.MonkeyPatch, dspark: bool)
             model, Mapping(), is_disagg=True, **kwargs
         )
         == 0
+    )
+
+
+def _dspark(**fields) -> DSparkDecodingConfig:
+    """A standalone DSpark drafter with ``fields`` set as given, past DSpark's own validators."""
+    return DSparkDecodingConfig(max_draft_len=3, speculative_model="/tmp/dummy_drafter").model_copy(
+        update=fields
+    )
+
+
+@pytest.mark.parametrize(
+    "spec_config, message",
+    [
+        (MTPDecodingConfig(max_draft_len=3), "DSpark only"),
+        (_dspark(max_draft_len=8), "1..7"),
+        (
+            _dspark(
+                enable_confidence_scheduling=True, confidence_cost_table_path="/tmp/dummy_costs"
+            ),
+            "enable_confidence_scheduling",
+        ),
+    ],
+    ids=["mtp", "eight-drafts", "confidence-scheduling"],
+)
+def test_2fp4_speculation_is_rejected_before_the_weights_load(spec_config, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=_cache_config(),
+            speculative_config=spec_config,
+        )
+    TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=_cache_config(),
+        speculative_config=_dspark(max_draft_len=5),
     )
 
 
@@ -243,9 +291,50 @@ def test_2fp4_factory_keeps_decode_separate_from_mtp(
     else:
         create()
         assert captured["kda_2fp4_replay"] is True
-        for name in ("kda_replay_num_spec", "kda_mtp_replay", "kda_draft_records"):
-            assert name not in captured
-        assert captured["conv_state_layout"] == "q_k_v"
+        assert "kda_replay_num_spec" not in captured
+        assert captured["kda_mtp_replay"] is False
+        assert captured["kda_draft_records"] is False
+        assert captured["state_layout"].conv_section_dims == (512, 512, 512)
+
+
+@pytest.mark.parametrize(
+    "sm, quant_config, conv_width, message",
+    [
+        (90, None, 4, "SM100/SM103"),
+        (120, None, 4, "SM100/SM103"),
+        (100, QuantConfig(mamba_ssm_stochastic_rounding=True), 4, "stochastic rounding"),
+        (100, None, 3, "Conv4"),
+    ],
+    ids=["sm90", "sm120", "stochastic-rounding", "conv3"],
+)
+def test_2fp4_factory_rejects_what_its_kernels_do_not_run(
+    monkeypatch: pytest.MonkeyPatch, sm, quant_config, conv_width, message
+) -> None:
+    class RecordingManager(MambaHybridCacheManagerV2):
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.get_sm_version", lambda: sm)
+    model_config = _model_config()
+    model_config.quant_config = quant_config
+    model_config.pretrained_config.linear_attn_config["short_conv_kernel_size"] = conv_width
+    with pytest.raises(ValueError, match=message):
+        _create_kv_cache_manager(
+            model_engine=None,
+            kv_cache_manager_cls=RecordingManager,
+            mapping=Mapping(),
+            kv_cache_config=_cache_config(),
+            tokens_per_block=64,
+            max_seq_len=2048,
+            max_batch_size=4,
+            spec_config=None,
+            sparse_attention_config=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            kv_connector_manager=None,
+            model_config=model_config,
+            dtype=torch.bfloat16,
+        )
 
 
 def test_separate_dspark_drafter_does_not_inherit_2fp4_state() -> None:

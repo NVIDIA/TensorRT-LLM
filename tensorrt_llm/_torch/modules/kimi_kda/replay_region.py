@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from tensorrt_llm._torch.modules.mamba.replay_region import ReplayRegion
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
     _read_guard_page_setting,
@@ -178,6 +178,13 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         return KDAReplayState.replay_slot_count(capacity, max_util_for_resume)
 
 
+class KDACopySite(device_copy.CopySiteEnum):
+    """Copy sites of the KDA cache state."""
+
+    # KDA2Fp4LiveHistory.prepare: the batch's history rows.
+    TWO_FP4_HISTORY_ROWS = ("kda.2fp4_history_rows", device_copy.Direction.H2D)
+
+
 class KDA2Fp4LiveHistory:
     """The 2FP4 histories of the resident requests, beside the KV cache pools.
 
@@ -217,7 +224,7 @@ class KDA2Fp4LiveHistory:
         self.capacity = capacity
         self._scratch_row = capacity if scratch_row else None
         state.live_capacity = capacity + int(scratch_row)
-        self._indices: DeviceCopyBuffer | None = None
+        self._indices: device_copy.DeviceCopyBuffer | None = None
         self._host_indices: torch.Tensor | None = None
         self._rows: dict[int, int] = {}
         self._free_rows = list(range(capacity - 1, -1, -1))
@@ -243,9 +250,9 @@ class KDA2Fp4LiveHistory:
         """Allocate the stable int32 batch indices; the state allocates the table when bound."""
         if group_ids:
             raise RuntimeError("KDA 2FP4 live histories declare no region")
-        self._indices = DeviceCopyBuffer(
+        self._indices = device_copy.DeviceCopyBuffer(
             torch.zeros(batch_capacity, dtype=torch.int32, device=device),
-            site=CopySite.RECURRENT_REGION_INDICES,
+            site=KDACopySite.TWO_FP4_HISTORY_ROWS,
             pin_memory=prefer_pinned(),
         )
         self._host_indices = torch.zeros(
@@ -346,4 +353,10 @@ class KDA2Fp4LiveHistory:
         self._last_index_key = None
 
 
-__all__ = ["KDA2Fp4LiveHistory", "KDAReplayRegion", "REPLAY_STATE_REGION", "ReplayLayout"]
+__all__ = [
+    "KDA2Fp4LiveHistory",
+    "KDACopySite",
+    "KDAReplayRegion",
+    "REPLAY_STATE_REGION",
+    "ReplayLayout",
+]

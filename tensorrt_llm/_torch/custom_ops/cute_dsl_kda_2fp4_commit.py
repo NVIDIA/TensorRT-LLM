@@ -114,22 +114,6 @@ def _ld_global_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _ld_global_f32x4(addr: Int64, *, loc=None, ip=None):
-    r = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
-        [_ir(Int64(addr), loc, ip)],
-        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(Float32(llvm.extractvalue(T.f32(), r, [i], loc=loc, ip=ip)) for i in range(4))
-
-
-@dsl_user_op
 def _st_global_v4(addr: Int64, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -593,21 +577,6 @@ def _tmem_ld32(addr: Uint32, *, loc=None, ip=None):
         ip=ip,
     )
     return [Float32(llvm.extractvalue(T.f32(), r, [i], loc=loc, ip=ip)) for i in range(32)]
-
-
-@dsl_user_op
-def _fence_async_smem(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "fence.proxy.async.shared::cta;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op

@@ -31,9 +31,10 @@ Commit
     A suspended request's shorter history is committed the same way
     (``flush_histories``), so only running requests keep a history.
 
-Batch and pool sizes are runtime parameters; no kernel specializes on batch
-size. Decode replay, DSpark verification and the all-layer post-sampling
-commit use CuTe DSL; prefill checkpoint helpers use Triton.
+Batch and pool sizes are runtime parameters: the grid size picks a decode
+launch variant, but no compiled kernel depends on the batch size. Decode
+replay, DSpark verification and the all-layer post-sampling commit use CuTe
+DSL; prefill checkpoint helpers use Triton.
 """
 
 from dataclasses import dataclass
@@ -59,15 +60,22 @@ _STATE_BYTES = tl.constexpr(STATE_BYTES_PER_HEAD)
 
 
 def validate_speculative_config(spec_config: "DecodingBaseConfig | None") -> None:
-    """Accept ordinary decoding or linear DSpark verification up to MTP7."""
+    """Accept ordinary decoding or linear DSpark verification up to MTP7.
+
+    ``TorchLlmArgs`` checks the same rules before the weights load; this guards the
+    cache managers built from other configurations.
+    """
     if spec_config is None:
         return
     if not spec_config.spec_dec_mode.is_dspark():
         raise ValueError("KDA 2FP4 speculative decoding currently supports DSpark only")
     if not 2 <= spec_config.tokens_per_gen_step <= 8:
         raise ValueError("KDA 2FP4 DSpark requires 1..7 draft tokens")
-    if getattr(spec_config, "use_dynamic_tree", False):
-        raise ValueError("KDA 2FP4 DSpark requires a linear draft chain")
+    if getattr(spec_config, "enable_confidence_scheduling", False):
+        raise ValueError(
+            "KDA 2FP4 DSpark does not support speculative_config.enable_confidence_scheduling: "
+            "its verification needs one draft width for every request of a step"
+        )
 
 
 @dataclass(frozen=True)
@@ -260,9 +268,11 @@ def replay(
     BF16 output [B,H,128] is written directly, including BCG output views.
     ``history.arrivals`` holds persistent int32 zero counters for every row,
     and ``history.workspace`` the scratch from ``replay_workspace``.
-    The kernel prefetches this layer's checkpoint, history and Conv rows
-    before its PDL wait, so it must not directly follow another replay of
-    the same layer in a stream.
+    The kernel reads this layer's history length and prefetches its
+    checkpoint, history and Conv rows before its PDL wait, so it must not
+    directly follow another replay of the same layer in a stream. The arrival
+    counters and the workspace, which every layer shares, are used only after
+    the wait.
     """
     from ...custom_ops.cute_dsl_kda_2fp4_replay import fused_replay
 
