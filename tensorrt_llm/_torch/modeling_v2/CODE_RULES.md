@@ -24,7 +24,9 @@ below names where its code is, and the README's
   how to clean it up and which tests to run afterwards are decided by the author
   of the pull request and the model owner.
 - The rules apply to newly merged code. Code that was on `main` before these
-  rules existed may not follow them and carries no exception comments.
+  rules existed may not follow them and carries no exception comments. When a
+  pull request changes such a file, the rules cover the code it adds or changes,
+  not the rest of the file.
 - A pull request can also clean up code that predates the rules. Its description
   says which parts it brings in line, for example the Targets of one ModelCore or
   the op tests of one family. Those parts satisfy the rules when it merges. The
@@ -273,7 +275,9 @@ this layer.
 
 - Model code calls kernels only through ops, which are subclasses of
   `OpWrapper`. An op has no state. Weights and configuration are passed as
-  arguments.
+  arguments. Plain PyTorch operations, such as a residual add, a reshape or
+  `F.linear`, are not kernels in this sense: `forward` and modules call them
+  directly.
 - Every op has three things: `reference`, a reference implementation in plain
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
   with the reason it is there; and a test that runs the op on its `CELLS` and
@@ -421,9 +425,11 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
   was used.
 - Test an input check only when leaving it out would let the op compute a wrong
   result silently or make the kernel fault.
-- A ModelCore has one CUDA graph test: capture one forward step as a CUDA graph,
-  replay it on new inputs, and compare with the result without the graph. Do not
-  write one per op.
+- A ModelCore has at most one CUDA graph test: capture one forward step as a
+  CUDA graph, replay it on new inputs, and compare with the result without the
+  graph. Do not write one per op.
+- CPU tests that are not op tests, such as routing tests, need nothing beyond the
+  directory and the test list.
 - The test of an op that a family shares exists once, at family level. When an
   op moves to the family, its test moves with it. Test files are not copied.
 
@@ -479,7 +485,10 @@ in the stage that fits its cost and its value.
 - List the features to verify first, then pick the fewest deployments that cover
   them. A feature is one way the model is used, such as speculative decoding,
   long context or multimodal input. Every feature is covered by at least one
-  deployment. Combinations of features do not all have to be tested.
+  deployment. Combinations of features do not all have to be tested. Parallel
+  layouts and GPU architectures are not features: the case of each ModelCore
+  covers its own. For a ModelCore that serves several, which of them get a case
+  is the model owner's decision.
 - A case is listed in one stage only.
 
 **Suggestions**
