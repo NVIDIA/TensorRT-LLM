@@ -2684,6 +2684,17 @@ class OpenAIServer(_VideoRoutesMixin):
                         # least one tool has ``strict=True``.
                         strict_guided = _build_tool_strict_guided_decoding_params(
                             all_tools, self.tool_parser)
+                        if (strict_guided is not None
+                                and self.generator.args.guided_decoding_backend
+                                != "xgrammar"
+                                and _parser_extracts_forced_tool_calls(
+                                    self.tool_parser)):
+                            # These parsers' grammars are structural tags in
+                            # their own markup, which only xgrammar compiles.
+                            # Without it the tools stay unconstrained, as
+                            # strict tools are not mandatory, and the parser
+                            # keeps its recovery for unclosed parameters.
+                            strict_guided = None
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
                             # Only strict tools with parameters get a schema
