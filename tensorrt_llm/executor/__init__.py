@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib
-from typing import TYPE_CHECKING
+import types
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .executor import CppExecutorError  # noqa: F401
@@ -71,7 +72,7 @@ _LAZY_SUBMODULES = frozenset(
 
 def _import_lazy_module(module_name: str,
                         attr_name: str,
-                        package: str | None = None):
+                        package: str | None = None) -> types.ModuleType:
     try:
         return importlib.import_module(module_name, package)
     except AttributeError as e:
@@ -83,11 +84,18 @@ def _import_lazy_module(module_name: str,
         ) from e
 
 
-def __getattr__(name):
+def __getattr__(name: str) -> Any:
     module_name = _LAZY_EXPORTS.get(name)
     if module_name is not None:
         module = _import_lazy_module(module_name, name, __name__)
-        value = getattr(module, name)
+        try:
+            value = getattr(module, name)
+        except AttributeError as e:
+            raise ImportError(
+                f"cannot import {name!r} from {__name__!r}: "
+                f"{module.__name__!r} has no attribute {name!r}",
+                name=__name__,
+            ) from e
         globals()[name] = value
         return value
     if name in _LAZY_SUBMODULES:
@@ -95,24 +103,33 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def __dir__():
+def __dir__() -> list[str]:
     return sorted(
         set(__all__) | set(globals()) | set(_LAZY_EXPORTS)
         | set(_LAZY_SUBMODULES))
 
 
 __all__ = [
+    "GenerationExecutor",
+    "CppExecutorError",
     "PostprocWorker",
-    "PostprocWorkerConfig",
-    "GenerationRequest",
+    "DEFAULT_REQUEST_PRIORITY",
     "LoRARequest",
     "PromptAdapterRequest",
-    "GenerationExecutorWorker",
-    "RequestError",
-    "EngineDeadError",
+    "GenerationRequest",
+    "TruncateKVCacheRequest",
+    "CancellingRequest",
+    "StartProfileRequest",
+    "StopProfileRequest",
+    "PostprocArgs",
+    "PostprocParams",
     "CompletionOutput",
     "GenerationResultBase",
     "DetokenizedGenerationResultBase",
     "GenerationResult",
     "IterationResult",
+    "EngineDeadError",
+    "PostprocWorkerConfig",
+    "RequestError",
+    "GenerationExecutorWorker",
 ]

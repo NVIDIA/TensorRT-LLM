@@ -78,8 +78,9 @@ class PostprocArgs:
 
 @dataclass(kw_only=True)
 class PostprocParams:
-    post_processor: Callable[["GenerationResultBase", PostprocArgs], Any] = None
-    postproc_args: PostprocArgs = None
+    post_processor: Optional[Callable[["GenerationResultBase", PostprocArgs],
+                                      Any]] = None
+    postproc_args: Optional[PostprocArgs] = None
 
 
 @dataclass(slots=True)

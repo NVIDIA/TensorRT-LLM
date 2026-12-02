@@ -22,9 +22,11 @@ imports of the frontend. A contract forbids imports by module prefix; the legacy
 predate full separation are tracked explicitly so the baseline only shrinks.
 """
 
+import importlib
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -346,3 +348,78 @@ def test_imports_without_library_init(module, tmp_path):
         timeout=600,
     )
     assert result.returncode == 0, result.stderr[-4000:]
+
+
+def test_executor_lazy_exports_and_submodules(monkeypatch):
+    """Every lazy export and submodule on tensorrt_llm.executor resolves via __getattr__."""
+    import tensorrt_llm.executor as executor_pkg
+
+    assert set(executor_pkg._LAZY_EXPORTS).issubset(set(executor_pkg.__all__))
+    assert set(executor_pkg._LAZY_EXPORTS).issubset(set(dir(executor_pkg)))
+    assert set(executor_pkg._LAZY_SUBMODULES).issubset(set(dir(executor_pkg)))
+
+    for name, rel_module in executor_pkg._LAZY_EXPORTS.items():
+        # Remove from __dict__ directly so monkeypatch.delattr does not trigger
+        # module __getattr__ via hasattr() before our explicit getattr() check.
+        monkeypatch.delitem(executor_pkg.__dict__, name, raising=False)
+        expected_mod = importlib.import_module(rel_module, executor_pkg.__name__)
+        resolved = getattr(executor_pkg, name)
+        assert resolved is getattr(expected_mod, name), name
+
+    for submodule in executor_pkg._LAZY_SUBMODULES:
+        monkeypatch.delitem(executor_pkg.__dict__, submodule, raising=False)
+        resolved = getattr(executor_pkg, submodule)
+        expected = importlib.import_module(f".{submodule}", executor_pkg.__name__)
+        assert isinstance(resolved, types.ModuleType)
+        assert resolved is expected
+
+    with pytest.raises(AttributeError):
+        getattr(executor_pkg, "_nonexistent_executor_symbol")
+
+    # A missing attribute in a target module must surface as ImportError, not AttributeError.
+    monkeypatch.setitem(executor_pkg._LAZY_EXPORTS, "_missing_from_target", ".utils")
+    monkeypatch.delitem(executor_pkg.__dict__, "_missing_from_target", raising=False)
+    with pytest.raises(ImportError):
+        getattr(executor_pkg, "_missing_from_target")
+
+
+def test_relocated_executor_classes_serialization_round_trip():
+    """Classes moved into executor.{logprobs,request,utils} round-trip via BASE_EXAMPLE_CLASSES."""
+    from tensorrt_llm.executor.logprobs import Logprob, LogProbsResult
+    from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
+    from tensorrt_llm.executor.utils import PostprocWorkerConfig, ResponseWrapper
+    from tensorrt_llm.llmapi import serialization
+
+    logprob = Logprob(logprob=-0.25, rank=1)
+    logprobs_result = LogProbsResult(prompt=[{42: logprob}])
+    postproc_args = PostprocArgs(num_prompt_tokens=8, num_prompt_tokens_offset=1)
+    postproc_params = PostprocParams(postproc_args=postproc_args)
+    worker_cfg = PostprocWorkerConfig(num_postprocess_workers=2, postprocess_tokenizer_dir="/tmp")
+    wrapper = ResponseWrapper(
+        response=None,
+        logprobs=logprobs_result,
+        request_perf_metrics={"arrival_time": 1.5},
+    )
+
+    for obj in (
+        logprob,
+        logprobs_result,
+        postproc_args,
+        postproc_params,
+        worker_cfg,
+    ):
+        restored = serialization.loads(
+            serialization.dumps(obj),
+            approved_imports=serialization.BASE_EXAMPLE_CLASSES,
+        )
+        assert type(restored) is type(obj)
+        assert restored == obj
+
+    restored_wrapper = serialization.loads(
+        serialization.dumps(wrapper),
+        approved_imports=serialization.BASE_EXAMPLE_CLASSES,
+    )
+    assert type(restored_wrapper) is ResponseWrapper
+    assert restored_wrapper._response is None
+    assert restored_wrapper.logprobs == logprobs_result
+    assert restored_wrapper.request_perf_metrics == {"arrival_time": 1.5}

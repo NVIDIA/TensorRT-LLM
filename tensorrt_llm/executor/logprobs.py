@@ -18,7 +18,7 @@ Also the prompt log probabilities the engine computes from context logits.
 """
 
 from dataclasses import dataclass
-from typing import NamedTuple, Optional, TypeAlias
+from typing import NamedTuple, TypeAlias
 
 import torch
 import torch.nn.functional as F
@@ -39,7 +39,7 @@ class Logprob:
     """Holds logprob and vocab rank for a token."""
 
     logprob: float
-    rank: Optional[int] = None
+    rank: int | None = None
 
 
 # List of token_id_to_Logprob dict for prompt or generation texts.
@@ -56,11 +56,11 @@ SimpleTokenLogprobs: TypeAlias = list[float]
 class LogProbsResult(NamedTuple):
     """Optional prompt log probabilities computed post runtime."""
 
-    prompt: Optional[TokenLogprobs | SimpleTokenLogprobs] = None
+    prompt: TokenLogprobs | SimpleTokenLogprobs | None = None
 
 
 def _reduce_prompt_logprobs_chunk(
-    logits: torch.Tensor, token_ids: Optional[list[int]], top_k: int, normalized: bool
+    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, normalized: bool
 ) -> torch.Tensor:
     logprobs = logits.to(dtype=torch.float32)
     if not normalized:
@@ -81,7 +81,7 @@ def _reduce_prompt_logprobs_chunk(
 
 
 def reduce_prompt_logprobs(
-    logits: torch.Tensor, token_ids: Optional[list[int]], top_k: int, *, normalized: bool = False
+    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, *, normalized: bool = False
 ) -> torch.Tensor:
     """Reduce context logits to the values reported as prompt logprobs.
 
@@ -129,7 +129,7 @@ def reduce_prompt_logprobs(
 
 
 def prompt_logprobs_from_reduced(
-    reduced: torch.Tensor, token_ids: Optional[list[int]], top_k: int, simple: bool
+    reduced: torch.Tensor, token_ids: list[int] | None, top_k: int, simple: bool
 ) -> TokenLogprobs | SimpleTokenLogprobs:
     """Build the user-facing prompt logprobs from ``reduce_prompt_logprobs`` rows.
 
@@ -167,9 +167,9 @@ def prompt_logprobs_from_reduced(
 
 
 def compute_prompt_logprobs(
-    k_prompt_logprobs: int,
-    context_logits: Optional[torch.Tensor],
-    prompt_token_ids: Optional[list[int]] = None,
+    k_prompt_logprobs: int | None,
+    context_logits: torch.Tensor | None,
+    prompt_token_ids: list[int] | None = None,
     simple_prompt_logprobs: bool = False,
 ) -> LogProbsResult:
     """Compute prompt token logprobs from context logits.
