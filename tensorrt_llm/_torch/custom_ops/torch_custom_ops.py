@@ -3751,7 +3751,7 @@ class Fp4QuantTactic(enum.IntEnum):
 
     TRTLLM = -1
     FLASHINFER = 1
-    # FlashInfer's CuTe DSL NVFP4 quantizer (SM100+): 128x4 scales, any token count.
+    # FlashInfer's CuTe DSL NVFP4 quantizer (SM100f, SM 100-109): 128x4 scales, any token count.
     FLASHINFER_CUTE_DSL = 2
 
 
@@ -3792,6 +3792,8 @@ def _fp4_quantize_dispatch(input: torch.Tensor, input_scale: torch.Tensor,
             sf_vec_size=scaling_vector_size,
             enable_pdl=get_env_enable_pdl(),
             backend="cute-dsl",
+            # None, unlike omitting it, keeps 4over6 off whatever the FlashInfer
+            # environment says, so the output matches the TRTLLM tactic.
             nvfp4_4over6=None,
         )
         _, expected_sf_shape = fp4_utils.get_fp4_shape(input.shape,

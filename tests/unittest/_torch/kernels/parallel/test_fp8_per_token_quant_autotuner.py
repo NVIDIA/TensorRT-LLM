@@ -76,7 +76,7 @@ class TestVectorizedPerTokenFP8Quant(unittest.TestCase):
 
 
 class TestTunableFP8PerTokenQuant(unittest.TestCase):
-    """Test selection among the TRTLLM, VECTORIZED and WARP_PDL tactics."""
+    """Test the autotuner op that selects between TRT-LLM and vectorized kernels."""
 
     def setUp(self):
         import tensorrt_llm  # noqa: F401
@@ -312,7 +312,7 @@ def _assert_bitwise_equal(q, scale, reference_q, reference_scale):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_warp_fp8_quant_reference(dtype, enable_pdl):
-    """L1 T1: warp quantization versus FP32 rowwise math and the existing kernel."""
+    """Warp quantization versus FP32 rowwise math and the existing kernel."""
     import tensorrt_llm  # noqa: F401
 
     torch.manual_seed(53)
@@ -335,7 +335,7 @@ def test_warp_fp8_quant_reference(dtype, enable_pdl):
 
 @pytest.mark.parametrize("shape,offset", [((3, 3072), 0), ((8193, 513), 0), ((8193, 512), 1)])
 def test_warp_fp8_quant_fallback(shape, offset):
-    """L1 T1: small, odd-width, and unaligned inputs preserve the existing path."""
+    """Small, odd-width, and unaligned inputs preserve the existing path."""
     import tensorrt_llm  # noqa: F401
 
     torch.manual_seed(54)
