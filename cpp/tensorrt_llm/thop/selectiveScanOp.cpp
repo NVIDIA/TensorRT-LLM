@@ -147,8 +147,14 @@ std::tuple<th::Tensor, th::Tensor> run_selective_scan(th::Tensor const& input, t
     }
     else
     {
-        TORCH_CHECK(nheads > 0 && chunk_size > 0 && dim % nheads == 0,
-            "selective_scan requires nheads > 0, chunk_size > 0, and dim divisible by nheads");
+        TORCH_CHECK(nheads > 0 && dim % nheads == 0, "selective_scan: dim (", dim,
+            ") must be a positive multiple of nheads (", nheads, ")");
+        TORCH_CHECK(ngroups > 0 && nheads % ngroups == 0, "selective_scan: nheads (", nheads,
+            ") must be a multiple of ngroups (", ngroups, ")");
+        TORCH_CHECK(chunk_size == 128 || chunk_size == 256,
+            "selective_scan: the Mamba2 chunk scan supports chunk_size 128 or 256, got ", chunk_size);
+        TORCH_CHECK(input.scalar_type() != torch::kFloat32,
+            "selective_scan: the Mamba2 chunk scan supports float16 and bfloat16 input only");
         int64_t const H = nheads;
         int64_t const P = dim / H;
         int64_t const G = ngroups;
