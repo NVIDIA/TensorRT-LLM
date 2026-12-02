@@ -1471,6 +1471,7 @@ def _resolve_context_plan_geometry(
     window_left: int,
     out_dtype: torch.dtype,
     sage: SageAttentionConfig | None = None,
+    has_q_offset: bool = True,
 ) -> _ContextPlanGeometry:
     """Validate explicit static bounds for a reusable contiguous plan."""
 
@@ -1479,9 +1480,21 @@ def _resolve_context_plan_geometry(
     window_left = _validate_window_left(window_left, mask_type)
     if not isinstance(packed_query, bool):
         raise TypeError("packed_query must be a bool")
+    if not isinstance(has_q_offset, bool):
+        raise TypeError("has_q_offset must be a bool")
     if packed_query and mask_type == "variable_window":
         raise NotImplementedError(
             "mask_type='variable_window' requires fixed [B, S, H, D] tensors"
+        )
+    if (
+        not has_q_offset
+        and mask_type == "causal"
+        and not packed_query
+        and max_q_len != max_kv_len
+    ):
+        raise ValueError(
+            "has_q_offset=False requires max_q_len == max_kv_len for fixed "
+            f"causal tensors; got {max_q_len} and {max_kv_len}"
         )
     if qk_dtype == torch.float8_e8m0fnu and (packed_query or window_left > 0):
         raise NotImplementedError(
@@ -1521,9 +1534,14 @@ def _resolve_context_plan_geometry(
             f"even Hq/Hkv ratio greater than one; got {head_ratio}"
         )
 
-    # Packed request lengths are run inputs, so select conservative compile
-    # facts that remain valid for every request within the plan capacities.
-    has_q_offset = mask_type == "causal" and (packed_query or max_q_len != max_kv_len)
+    # Packed request lengths are run inputs, so the compile facts must hold for
+    # every request within the plan capacities. Without the caller's promise
+    # that each causal request has Sq == Sk, assume a bottom-right Q offset.
+    has_q_offset = (
+        has_q_offset
+        and mask_type == "causal"
+        and (packed_query or max_q_len != max_kv_len)
+    )
     geometry = _ContextPlanGeometry(
         device=device,
         device_index=device_index,
@@ -2864,6 +2882,12 @@ def _validate_runtime_inputs(
                         f"request; got batch {batch_idx}: Sq={q_length}, "
                         f"Sk={k_length}"
                     )
+                if not geometry.has_q_offset and q_length != k_length:
+                    raise ValueError(
+                        "has_q_offset=False requires Sq == Sk for every causal "
+                        f"request; got batch {batch_idx}: Sq={q_length}, "
+                        f"Sk={k_length}"
+                    )
         _validate_compact(q, "q", "[total_q, Hq, D]")
         _validate_compact(k, "k", "[total_k, Hkv, D]")
         _validate_value_layout(v)
@@ -3140,6 +3164,7 @@ class BatchPrefillTSWrapper:
         lse_mode: Literal["none", "base2"] = "none",
         use_attention_sinks: bool = False,
         sage: Optional[SageAttentionConfig] = None,
+        has_q_offset: bool = True,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -3162,6 +3187,9 @@ class BatchPrefillTSWrapper:
         reads them back. Types specialize the kernel, while values and addresses
         do not. Softmax scales use natural-exponential units for either type.
         Sage plans use BF16 output by default and require per-run Sage scales.
+        has_q_offset=False promises that every causal request of every run has
+        Sq == Sk, which selects the zero-offset causal schedule for packed
+        queries; validated runs reject a request that breaks it.
         Sage V-mean restoration cannot be combined with attention sinks.
         Equivalent plans reuse policy and compiled-kernel caches.
         VC runs sharing a plan must not overlap.
@@ -3209,6 +3237,7 @@ class BatchPrefillTSWrapper:
             window_left=window_left,
             out_dtype=resolved_out_dtype,
             sage=sage,
+            has_q_offset=has_q_offset,
         )
         if sage is not None and sage.v_mean and use_attention_sinks:
             raise NotImplementedError(

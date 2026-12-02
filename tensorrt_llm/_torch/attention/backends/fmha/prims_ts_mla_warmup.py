@@ -45,6 +45,7 @@ class _MlaContextPlan:
     output_scale: float | _ScaleKind
     lse_mode: Literal["none", "base2"]
     window_left: int = -1
+    has_q_offset: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -83,11 +84,16 @@ def _context_profiles(
     chunk_size: int,
     chunk_batch_size: int,
     capacities: Callable[[int, int], tuple[int, int]],
-) -> list[tuple[int, int, Literal["causal", "dense"], bool]]:
-    """Enumerate the normalized fresh, cached-prefix and current-chunk envelope."""
+) -> list[tuple[int, int, Literal["causal", "dense"], bool, bool]]:
+    """Enumerate the normalized fresh, cached-prefix and current-chunk envelope.
+
+    Each profile is (query capacity, KV capacity, mask, LSE export, Q offset).
+    Fresh and current-chunk causal calls have Sq == Sk for every request; only a
+    causal call over a cached prefix has a bottom-right Q offset.
+    """
     queries = _bucket_minima(min(max_num_tokens, max_seq_len))
-    profiles: set[tuple[int, int, Literal["causal", "dense"], bool]] = {
-        (*capacities(query, query), "causal", False) for query in queries
+    profiles: set[tuple[int, int, Literal["causal", "dense"], bool, bool]] = {
+        (*capacities(query, query), "causal", False, False) for query in queries
     }
     if not cached_context:
         return sorted(profiles)
@@ -97,16 +103,16 @@ def _context_profiles(
         max_cached_kv = min(max_seq_len - 1, chunk_size * chunk_batch_size)
         for query in queries:
             if query < max_seq_len:
-                profiles.add((*capacities(query, query), "causal", True))
+                profiles.add((*capacities(query, query), "causal", True, False))
             # Runtime takes these maxima independently across requests, so
             # their sum need not fit within one request's sequence limit.
             for cached_kv in _bucket_minima(max_cached_kv):
-                profiles.add((*capacities(query, cached_kv), "dense", True))
+                profiles.add((*capacities(query, cached_kv), "dense", True, False))
     else:
         for query in queries:
             for kv_length in _bucket_minima(max_seq_len):
                 if query <= kv_length:
-                    profiles.add((*capacities(query, kv_length), "causal", False))
+                    profiles.add((*capacities(query, kv_length), "causal", False, True))
     return sorted(profiles)
 
 
@@ -135,7 +141,7 @@ def _context_plans(
     if observed.num_qo_heads != observed.num_kv_heads or capacities(1, 1) != (256, 128):
         return
     features = metadata.runtime_features
-    for query_capacity, kv_capacity, mask, stats in _context_profiles(
+    for query_capacity, kv_capacity, mask, stats, has_q_offset in _context_profiles(
         max_num_tokens=max_num_tokens,
         max_seq_len=max_seq_len,
         cached_context=metadata.enable_context_mla_with_cached_kv,
@@ -151,6 +157,7 @@ def _context_plans(
             max_kv_len=kv_capacity,
             mask_type=mask,
             lse_mode="base2" if stats else "none",
+            has_q_offset=has_q_offset,
         )
 
 

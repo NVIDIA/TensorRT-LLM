@@ -5,6 +5,7 @@
 import ast
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,19 +16,18 @@ _ROOT = Path(__file__).resolve().parents[4]
 _ADAPTER = _ROOT / "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py"
 
 
-def _load_capacities() -> Callable[..., tuple[int, int]]:
+def _load_adapter_function(name: str) -> Callable[..., object]:
     tree = ast.parse(_ADAPTER.read_text())
     function = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_mla_context_capacities"
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
     )
     namespace = {"torch": torch}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(_ADAPTER), "exec"), namespace)
     return namespace[function.name]
 
 
-_capacities = _load_capacities()
+_capacities = _load_adapter_function("_mla_context_capacities")
+_has_q_offset = _load_adapter_function("_mla_context_has_q_offset")
 _GEOMETRY = dict(
     head_dim=192,
     head_dim_vo=128,
@@ -94,3 +94,16 @@ def test_capacity_floor_supported_precisions(dtype: torch.dtype, output_dtype: t
 )
 def test_unproved_geometry_keeps_original_buckets(override: dict) -> None:
     assert _capacities(3, 5, **(_GEOMETRY | override)) == (4, 8)
+
+
+def test_mla_context_q_offset_follows_host_lengths() -> None:
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([128, 64, 7], dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([128, 64, 9], dtype=torch.int32),
+    )
+    # Fresh and current-chunk requests: Sq == Sk.
+    assert _has_q_offset(metadata, 2) is False
+    # A cached prefix extends one request's K/V past its Q span.
+    assert _has_q_offset(metadata, 3) is True
+    # Without host lengths the plan keeps the bottom-right offset form.
+    assert _has_q_offset(SimpleNamespace(seq_lens=None, kv_lens_runtime=None), 1) is True

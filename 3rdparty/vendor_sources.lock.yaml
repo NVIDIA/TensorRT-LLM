@@ -15,14 +15,14 @@ vendors:
   flashinfer-prims-ts:
     url: https://github.com/kris1025/flashinfer.git
     branch: trtllm-prims-ts-sm107-mla-context-20261202
-    commit: 2132571f183057d08c49d21e6081e5ba2961cfb3
+    commit: 956e1ada1d4e9ceb9b0c6fc7abf96514e0e4b31d
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
     patch_digest: sha256:18c46484646256b4a77339187d2db1b43a836c622e6148e31275165b2c165eb2
-    digest: sha256-tree-v1:f1e8afb7363761f8b3cd7fb8abec9c5b197a71423a10642398ee1007823ca7d1
+    digest: sha256-tree-v1:683a693767be144eb6ff8c2fa0b5bc16d33ec8cad97ee8ab7f30064f63e60c2a
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
     tag: v0.2.0

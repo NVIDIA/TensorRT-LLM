@@ -103,11 +103,11 @@ def _profiles(**overrides: object) -> list[tuple[int, int, str, bool]]:
 def test_normalized_context_envelope_includes_tails_and_three_families() -> None:
     profiles = _profiles()
     assert len(profiles) == 38
-    assert (256, 128, "causal", False) in profiles
-    assert (256, 128, "causal", True) in profiles
-    assert (256, 4096, "dense", True) in profiles
-    assert (512, 8192, "dense", True) in profiles
-    assert (1024, 8192, "dense", True) in profiles
+    assert (256, 128, "causal", False, False) in profiles
+    assert (256, 128, "causal", True, False) in profiles
+    assert (256, 4096, "dense", True, False) in profiles
+    assert (512, 8192, "dense", True, False) in profiles
+    assert (1024, 8192, "dense", True, False) in profiles
     assert len(set(profiles)) == len(profiles)
 
 
@@ -123,8 +123,8 @@ def test_context_envelope_covers_independent_mixed_batch_maxima() -> None:
     max_query = int(query_lengths.max())
     max_cached_kv = int(cached_kv_lengths.max())
     assert max_query + max_cached_kv > max_seq_len
-    profile = (*_capacities()(max_query, max_cached_kv), "dense", True)
-    assert profile == (1024, 8192, "dense", True)
+    profile = (*_capacities()(max_query, max_cached_kv), "dense", True, False)
+    assert profile == (1024, 8192, "dense", True, False)
     assert profile in _profiles(
         max_num_tokens=max_num_tokens,
         max_seq_len=max_seq_len,
@@ -139,22 +139,34 @@ def test_context_envelope_covers_every_small_reachable_length() -> None:
         _profiles(max_num_tokens=257, max_seq_len=513, chunk_size=129, chunk_batch_size=1)
     )
     for query in range(1, 258):
-        assert (*capacities(query, query), "causal", False) in profiles
-        assert (*capacities(query, query), "causal", True) in profiles
+        assert (*capacities(query, query), "causal", False, False) in profiles
+        assert (*capacities(query, query), "causal", True, False) in profiles
         for kv_length in range(130):
-            assert (*capacities(query, kv_length), "dense", True) in profiles
+            assert (*capacities(query, kv_length), "dense", True, False) in profiles
 
 
 def test_context_profiles_respect_staging_and_cache_modes() -> None:
     assert len(_profiles(cached_context=False)) == 5
     limited = _profiles(chunk_size=128, chunk_batch_size=1)
-    assert all(kv == 128 for _, kv, mask, _ in limited if mask == "dense")
+    assert all(kv == 128 for _, kv, mask, _, _ in limited if mask == "dense")
     unchunked = _profiles(chunked_prefill=False)
-    assert (256, 8192, "causal", False) in unchunked
-    assert all(mask == "causal" and not stats for _, _, mask, stats in unchunked)
-    assert _profiles(max_seq_len=1) == [(256, 128, "causal", False)]
+    assert (256, 8192, "causal", False, True) in unchunked
+    assert all(mask == "causal" and not stats for _, _, mask, stats, _ in unchunked)
+    assert _profiles(max_seq_len=1) == [(256, 128, "causal", False, False)]
     with pytest.raises(ValueError, match="positive staging capacity"):
         _profiles(chunk_size=0)
+
+
+def test_context_profiles_mark_bottom_right_q_offsets() -> None:
+    # Fresh and current-chunk causal calls have Sq == Sk for every request.
+    for profiles in (_profiles(), _profiles(cached_context=False)):
+        assert not any(offset for _, _, mask, _, offset in profiles if mask == "causal")
+    # A causal call over a cached prefix keeps the bottom-right offset form,
+    # and fresh requests of the same model keep the zero-offset form.
+    unchunked = _profiles(chunked_prefill=False)
+    assert (256, 8192, "causal", False, True) in unchunked
+    assert (256, 128, "causal", False, False) in unchunked
+    assert not any(offset for _, _, mask, _, offset in _profiles() if mask == "dense")
 
 
 @pytest.fixture
@@ -322,6 +334,7 @@ def test_context_public_planning_and_model_profile_dedup(planners: SimpleNamespa
             c.kwargs["max_kv_len"],
             c.kwargs["mask_type"],
             c.kwargs["lse_mode"] == "base2",
+            c.kwargs["has_q_offset"],
         )
         for c in planners.context.plan.call_args_list
     } == set(_profiles())
