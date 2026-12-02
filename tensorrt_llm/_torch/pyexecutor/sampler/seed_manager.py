@@ -43,8 +43,12 @@ class _SeedManager:
     depend on that pair alone.
 
     - A seeded request uses its own seed, and an offset counted per sequence
-      slot. The counter restarts when a new request takes the slot, so the
-      stream depends only on how far the request has decoded.
+      slot. When a new request takes the slot, the counter starts at the
+      request's token count (prompt included), so with one row per step a
+      row's offset is the sequence position of the token it samples. A request
+      whose prompt ends with tokens that an earlier request with the same seed
+      sampled therefore continues that request's stream rather than
+      restarting it.
     - An unseeded request uses ``global_seed`` and an offset from a counter
       shared by all unseeded rows, which starts at ``UNSEEDED_OFFSET_BASE``
       and only ever grows. Unseeded requests therefore never replay each
@@ -70,10 +74,11 @@ class _SeedManager:
         """Seed any slot whose occupant changed.
 
         Called at the top of each sampling step rather than at slot-allocation
-        time, which keeps this state owned entirely by the sampler. Resetting
-        the offset on ownership change is what makes a seeded request start at
-        the beginning of its stream instead of wherever the slot's previous
-        occupant left off.
+        time, which keeps this state owned entirely by the sampler. Setting the
+        offset on ownership change is what makes a seeded request's stream
+        start from its own sequence position instead of wherever the slot's
+        previous occupant left off. The request has not sampled on this slot
+        yet, so its token count is the position of the next token it samples.
         """
         for request in requests:
             seq_slot = request.py_seq_slot
@@ -84,7 +89,7 @@ class _SeedManager:
                 self._slot_owner[seq_slot] = request_id
                 seed = request_random_seed(request)
                 self._seeds[seq_slot] = self._global_seed if seed is None else seed
-                self._offsets[seq_slot] = 0
+                self._offsets[seq_slot] = 0 if seed is None else request.get_num_tokens(0)
                 self._slot_seeded[seq_slot] = seed is not None
 
     def take_row_seeds(
