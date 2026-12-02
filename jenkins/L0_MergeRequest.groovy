@@ -2369,7 +2369,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                             --glob 'cov/.cbtscov.*.sqlite' \
                             --out-sqlite cov/cbts_touchmap.sqlite \
                             --out-dir cov/cbts_report \
-                            --expected-junit '*/results*.xml' \\\
+                            --expected-junit '*/results*.xml' \
                             --source-root llm
                     """
                     // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
