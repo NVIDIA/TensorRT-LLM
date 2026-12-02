@@ -14,7 +14,8 @@
 # limitations under the License.
 
 import math
-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Tuple
+from typing import (TYPE_CHECKING, Any, Dict, Iterable, Literal, Optional,
+                    Tuple, cast)
 
 import torch
 import triton
@@ -583,12 +584,13 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
         if image_token_mask is not None:
             context_lens, cached_token_lens = self._get_image_context_lengths(
                 attn_metadata)
+            layers = cast(Iterable[Gemma3DecoderLayer], self.model.layers)
             # Both global and sliding layers consume bounds; each backend must
             # support them under its current per-layer quantization settings.
             if (_use_compact_image_mask_for_lengths(
                     context_lens, cached_token_lens) and all(
                         layer.self_attn.attn.supports_variable_window(
-                            attn_metadata) for layer in self.model.layers)):
+                            attn_metadata) for layer in layers)):
                 local_starts, ends = [], []
                 offset = 0
                 for length, prefix_len in zip(context_lens,
