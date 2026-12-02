@@ -489,7 +489,6 @@ def run(
     managed: Optional[ManagedServer] = None,
     max_seq_len: Optional[int] = None,
     min_correct: Optional[int] = None,
-    min_acceptance_length: Optional[float] = None,
     request_timeout_s: Optional[float] = None,
     chat_template_kwargs: Optional[dict[str, Any]] = None,
     identity_extra: Optional[Mapping[str, Any]] = None,
@@ -704,7 +703,7 @@ def run(
                 else None,
             },
         )
-        summary["verdict"] = records.verdict(summary, min_correct, min_acceptance_length)
+        summary["verdict"] = records.verdict(summary, min_correct)
         if timing.get("startup_error"):
             failed = (
                 "server startup failed" if managed is not None else "the endpoint is not usable"
