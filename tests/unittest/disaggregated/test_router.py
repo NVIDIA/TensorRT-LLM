@@ -3822,3 +3822,89 @@ async def test_conversation_router_balances_pinned_sessions_across_servers(
     chosen, _, _ = await router.get_next_server_by_key("c-new", req_id=99)
     assert chosen == expected
     await router.finish_request_by_id(99)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_single_reaper_and_finish_batch():
+    """Single reaper expires stale reservations without per-request tasks and finish_batch works."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="round_robin",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9102),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.20,
+    )
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+
+    for rid in range(50):
+        await coordinator.select("generation", {}, rid, None)
+    reaper = coordinator._reaper_task
+    assert reaper is not None and not reaper.done()
+    assert len(coordinator._reservation_tasks) == 50
+
+    # Batch-finish 48 items through DisaggCoordinatorService.finish_batch.
+    await coordinator.finish_batch("generation",
+                                   [(rid, True) for rid in range(48)])
+    assert len(coordinator._reservation_tasks) == 2
+    assert (sum(st._num_active_requests
+                for st in coordinator.gen_router._server_state.values()) == 2)
+
+    # Renew rid=48 so rid=49 expires via the single reaper while rid=48 stays live.
+    await asyncio.sleep(0.10)
+    await coordinator.renew("generation", 48)
+    await asyncio.sleep(0.14)
+    assert ("generation", 49) not in coordinator._reservation_tasks
+    assert ("generation", 48) in coordinator._reservation_tasks
+    assert (sum(st._num_active_requests
+                for st in coordinator.gen_router._server_state.values()) == 1)
+
+    # Finishing the last reservation wakes the reaper and lets it exit cleanly.
+    await coordinator.finish("generation", 48, True)
+    assert coordinator._reservation_tasks == {}
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert coordinator._reaper_task is None
+
+    # Earlier deadline wakes a reaper already sleeping on a much longer lease.
+    pooled_cfg = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(
+            type="load_balancing",
+            server_role=ServerRole.GENERATION,
+            args={"max_requests_per_server": 2},
+        ),
+        server_configs=[
+            CtxGenServerConfig(type="ctx", hostname="127.0.0.1", port=9100),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    pooled_coord = DisaggCoordinatorService(
+        pooled_cfg,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.05,
+    )
+    try:
+        # Arm a long pooled generation reservation first, then a short 50 ms ctx reservation.
+        await pooled_coord.select("generation", {}, 1, None)
+        await pooled_coord.select("context", {}, 2, None)
+        await asyncio.sleep(0.12)
+        assert ("context", 2) not in pooled_coord._reservation_tasks
+        assert ("generation", 1) in pooled_coord._reservation_tasks
+        with pytest.raises(ValueError, match="pooled"):
+            await pooled_coord.finish_batch("generation", [(1, True)])
+    finally:
+        await pooled_coord.stop()
