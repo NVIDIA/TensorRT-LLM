@@ -369,13 +369,26 @@ class CopyEngineGather:
             and tensor.shape == pending[0].shape
         )
 
-    def project(self, weight: torch.Tensor) -> torch.Tensor:
-        """``view @ weight.T`` for the pending view, in row blocks behind the flags."""
+    def project(self, weight: torch.Tensor, linear=None) -> torch.Tensor:
+        """``view @ weight.T`` for the pending view, in row blocks behind the flags.
+
+        With ``linear`` carrying an MXFP8 copy of the weight (``MUSESPARK_OPEN_FP8_DENSE``) each
+        large enough block runs the Linear's MXFP8 GEMM instead of ``torch.matmul``."""
         view, own, shard, rows = self._pending
         self._pending = None
         out = torch.empty((rows, weight.shape[0]), dtype=view.dtype, device=view.device)
         w_t = weight.t()
         rank = self.rank
+        method = getattr(linear, "quant_method", None)
+        fp8_into = (
+            (lambda x, o: method.apply_into(linear, x, o))
+            if hasattr(method, "apply_into")
+            else None
+        )
+
+        def matmul(x: torch.Tensor, o: torch.Tensor) -> None:
+            if fp8_into is None or not fp8_into(x, o):
+                torch.matmul(x, w_t, out=o)
 
         def block(source: int) -> Optional[slice]:
             lo, hi = source * shard, min((source + 1) * shard, rows)
@@ -383,7 +396,7 @@ class CopyEngineGather:
 
         own_rows = block(rank)
         if own_rows is not None:
-            torch.matmul(own[: own_rows.stop - own_rows.start], w_t, out=out[own_rows])
+            matmul(own[: own_rows.stop - own_rows.start], out[own_rows])
         order = self.arrival_order()
         for index, source in enumerate(order):
             _wait_value(self._flag_address(rank, source), 1)
@@ -392,7 +405,7 @@ class CopyEngineGather:
                     _write_value(self._flag_address(rank, done), 0)
             rows_of = block(source)
             if rows_of is not None:
-                torch.matmul(self.recv[rank][rows_of], w_t, out=out[rows_of])
+                matmul(self.recv[rank][rows_of], out[rows_of])
         torch.cuda.current_stream().wait_stream(self.copy_stream)
         return out
 
@@ -555,7 +568,7 @@ class CopyEngineGatherQKV:
         gather = self._sp_ce_gather
         if gather is not None and isinstance(input, torch.Tensor) and gather.is_pending(input):
             if not args and not kwargs.get("lora_params"):
-                return gather.project(self.weight)
+                return gather.project(self.weight, self)
             gather.settle()
         return super().forward(input, *args, **kwargs)
 

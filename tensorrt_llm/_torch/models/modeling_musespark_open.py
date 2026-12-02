@@ -123,7 +123,7 @@ from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
 from ..modules.fused_ops.rmsnorm_fp4_quant import rmsnorm_fp4_quant_available
-from ..modules.linear import Linear, TensorParallelMode
+from ..modules.linear import Linear, TensorParallelMode, UnquantizedLinearMethod
 from ..modules.logit_soft_cap import soft_capped_logits
 from ..modules.logits_processor import LogitsProcessor
 from ..modules.rms_norm import RMSNorm
@@ -1874,6 +1874,185 @@ def _frozen_gate_cache_enabled() -> bool:
     )
 
 
+# MUSESPARK_OPEN_FP8_DENSE=1: opt-in MXFP8 GEMMs for the dense projections (attention QKV and
+# output, MoE pooler and unpooler) on large steps. Lossy: the outputs differ from BF16.
+_FP8_DENSE_MIN_ROWS = 512
+
+
+def _fp8_dense_enabled() -> bool:
+    return os.environ.get("MUSESPARK_OPEN_FP8_DENSE", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+#: Rows and columns of one program's tile of ``_mxfp8_quantize_triton``; K must be a multiple of BLOCK_K.
+_MXFP8_QUANT_BLOCK_M = 32
+_MXFP8_QUANT_BLOCK_K = 256
+
+
+# ``M`` stays unspecialized: one compiled variant per K, so no step (a CUDA-graph capture
+# included) meets a variant its warm-up did not. The rows are contiguous (stride K), which
+# keeps the loads vectorized.
+@triton.jit(do_not_specialize=["M"])
+def _mxfp8_quantize_kernel(
+    x_ptr,
+    q_ptr,
+    sf_ptr,
+    M,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    in_rows = rows < M
+    x = tl.load(
+        x_ptr + rows[:, None].to(tl.int64) * K + cols[None, :],
+        mask=in_rows[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    GROUPS: tl.constexpr = BLOCK_K // 32
+    xg = tl.reshape(x, (BLOCK_M, GROUPS, 32))
+    amax = tl.max(tl.abs(xg), axis=2)
+    bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    # UE8M0 scale rounded towards +inf: the exponent, plus one when any mantissa bit is set.
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    exponent = tl.minimum(exponent, 254)
+    # 2^(127 - exponent), the reciprocal of the scale; 0 for an all-zero block.
+    inverse = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+    inverse = tl.where(amax > 0.0, inverse, 0.0)
+    q = tl.reshape((xg * inverse[:, :, None]).to(tl.float8e4nv), (BLOCK_M, BLOCK_K))
+    tl.store(q_ptr + rows[:, None].to(tl.int64) * K + cols[None, :], q, mask=in_rows[:, None])
+    blocks = pid_k * GROUPS + tl.arange(0, GROUPS)
+    # The 128x4-swizzled scale layout cuBLASLt's 1x32 block scaling reads.
+    K_TILES: tl.constexpr = K // 128
+    offsets = (
+        (rows // 128).to(tl.int64)[:, None] * (K_TILES * 512)
+        + (blocks // 4)[None, :] * 512
+        + (rows % 32)[:, None] * 16
+        + ((rows % 128) // 32)[:, None] * 4
+        + (blocks % 4)[None, :]
+    )
+    tl.store(sf_ptr + offsets, exponent.to(tl.uint8))
+
+
+def _mxfp8_quantize_triton(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """What ``torch.ops.trtllm.mxfp8_quantize(x, True)`` returns for a 2-D bf16 ``x`` with
+    contiguous rows and K a multiple of 256, bit for bit: E4M3
+    values and the 128x4-swizzled UE8M0 scales (rows past M zero), in one pass over ``x``.
+    """
+    m, k = x.shape
+    if not x.is_contiguous():
+        x = x.contiguous()
+    padded_m = -(-m // 128) * 128
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    sf = torch.empty((padded_m * (k // 32),), dtype=torch.uint8, device=x.device)
+    _mxfp8_quantize_kernel[(padded_m // _MXFP8_QUANT_BLOCK_M, k // _MXFP8_QUANT_BLOCK_K)](
+        x,
+        q,
+        sf,
+        m,
+        K=k,
+        BLOCK_M=_MXFP8_QUANT_BLOCK_M,
+        BLOCK_K=_MXFP8_QUANT_BLOCK_K,
+        num_warps=4,
+    )
+    return q, sf
+
+
+class MuseSparkOpenMxfp8DenseLinearMethod(UnquantizedLinearMethod):
+    """BF16 weights with an MXFP8 copy (``module._mxfp8_weight`` and ``_mxfp8_weight_scale``, the
+    swizzled layout of ``trtllm::mxfp8_quantize``): steps of at least ``_FP8_DENSE_MIN_ROWS`` rows
+    quantize their activation per 1x32 block and run a block-scaled E4M3 GEMM; every other call
+    is the BF16 method. The BF16 weight is kept for the paths that read it directly."""
+
+    @staticmethod
+    def quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The MXFP8 activation (values, swizzled scales) of a contiguous 2-D bf16 ``x``."""
+        if x.shape[1] % _MXFP8_QUANT_BLOCK_K == 0:
+            return _mxfp8_quantize_triton(x)
+        return torch.ops.trtllm.mxfp8_quantize(x, True)
+
+    def _gemm(self, module: Linear, x: torch.Tensor) -> torch.Tensor:
+        act, act_scale = self.quantize(x)
+        return torch._scaled_mm(
+            act,
+            module._mxfp8_weight.t(),
+            scale_a=act_scale.view(torch.float8_e8m0fnu),
+            scale_b=module._mxfp8_weight_scale,
+            out_dtype=torch.bfloat16,
+        )
+
+    def apply(self, module: Linear, input: torch.Tensor, bias: Optional[torch.Tensor]):
+        weight = getattr(module, "_mxfp8_weight", None)
+        if (
+            weight is None
+            or bias is not None
+            or input.dtype != torch.bfloat16
+            or input.dim() < 2
+            or not input.is_cuda
+            or input.shape[-1] != weight.shape[1]
+            or input.numel() < _FP8_DENSE_MIN_ROWS * weight.shape[1]
+        ):
+            return super().apply(module, input, bias)
+        shape = input.shape
+        output = self._gemm(module, input.reshape(-1, shape[-1]).contiguous())
+        return output.reshape(*shape[:-1], output.shape[-1])
+
+    def apply_into(self, module: Linear, x: torch.Tensor, out: torch.Tensor) -> bool:
+        """``x @ weight.T`` into ``out`` (a contiguous ``[rows, N]`` bf16 slice) for a row block of
+        at least ``_FP8_DENSE_MIN_ROWS`` rows; False (nothing written) when the block stays bf16."""
+        weight = getattr(module, "_mxfp8_weight", None)
+        if (
+            weight is None
+            or x.dtype != torch.bfloat16
+            or x.dim() != 2
+            or not x.is_cuda
+            or x.shape[1] != weight.shape[1]
+            or x.shape[0] < _FP8_DENSE_MIN_ROWS
+            or out.dtype != torch.bfloat16
+            or tuple(out.shape) != (x.shape[0], weight.shape[0])
+            or not out.is_contiguous()
+        ):
+            return False
+        out.copy_(self._gemm(module, x.contiguous()))
+        return True
+
+
+def _quantize_dense_projection_mxfp8(module: Linear) -> None:
+    """Give ``module`` an MXFP8 copy of its bf16 weight and the dispatching method; a weight the
+    kernel does not take stays bf16."""
+    weight = module.weight
+    if (
+        getattr(module, "_mxfp8_weight", None) is not None
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or weight.dim() != 2
+        or weight.shape[1] % 32 != 0
+        or weight.shape[0] % 16 != 0
+        or getattr(module, "bias", None) is not None
+    ):
+        return
+    with torch.no_grad():
+        qweight, qscale = torch.ops.trtllm.mxfp8_quantize(weight.contiguous(), True)
+    module.register_buffer("_mxfp8_weight", qweight, persistent=False)
+    module.register_buffer(
+        "_mxfp8_weight_scale", qscale.view(torch.float8_e8m0fnu), persistent=False
+    )
+    module.quant_method = MuseSparkOpenMxfp8DenseLinearMethod()
+    if weight.shape[1] % _MXFP8_QUANT_BLOCK_K == 0:
+        # Compile this K's variant now so no step (CUDA-graph capture included) compiles one.
+        _mxfp8_quantize_triton(
+            torch.zeros((128, weight.shape[1]), dtype=torch.bfloat16, device=weight.device)
+        )
+
+
 class MuseSparkOpenRMSNormWeightFirst(nn.Module):
     """``rmsnorm((1 + w) * x, eps)`` with no output gain.
 
@@ -2642,6 +2821,11 @@ class MuseSparkOpenAttention(QKNormRoPEAttention):
         stream.wait_stream(main)
         return output
 
+    def post_load_weights(self) -> None:
+        if _fp8_dense_enabled():
+            _quantize_dense_projection_mxfp8(self.qkv_proj)
+            _quantize_dense_projection_mxfp8(self.o_proj)
+
     def forward(
         self,
         position_ids: Optional[torch.Tensor],
@@ -2964,6 +3148,11 @@ class MuseSparkOpenMoE(nn.Module):
         )
         self._pool_gather_workspace: "ProjectionGatherWorkspace | None" = None
         self._unpool_gather_workspace: "ProjectionGatherWorkspace | None" = None
+
+    def post_load_weights(self) -> None:
+        if _fp8_dense_enabled():
+            _quantize_dense_projection_mxfp8(self.pooler)
+            _quantize_dense_projection_mxfp8(self.unpooler)
 
     def _replicated_projection(
         self,
