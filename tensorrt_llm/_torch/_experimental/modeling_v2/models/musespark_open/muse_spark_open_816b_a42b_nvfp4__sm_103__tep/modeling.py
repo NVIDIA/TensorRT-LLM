@@ -410,6 +410,7 @@ sampler takes on the shipped sampler's 512-thread block (``target_head.widen``);
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -757,6 +758,29 @@ class DecodeTarget:
         self.batch_dense_gemms = getattr(core, "_batch_dense_gemms", None)
         self.wide_direct = getattr(core, "_wide_direct", None)
 
+    def _decode_sequence_parallel(self):
+        """The row-sharded decode step (``kernels/context_sequence_parallel/decode_sp``) of this model, or None.
+
+        Resolved on the first forward, when the weights are loaded: the switch is read once.
+        """
+        state = self.__dict__.get("_decode_sp", False)
+        if state is False:
+            state = None
+            if os.environ.get(
+                "MUSESPARK_OPEN_DECODE_SEQUENCE_PARALLEL", "0"
+            ).strip().lower() not in (
+                "",
+                "0",
+                "false",
+                "no",
+                "off",
+            ):
+                from .kernels.context_sequence_parallel import decode_sp as _decode_sp
+
+                state = _decode_sp.create(self.core)
+            self.__dict__["_decode_sp"] = state
+        return state
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -795,11 +819,18 @@ class DecodeTarget:
             kwargs = dict(kwargs, swa_block=self.swa_block)
         if self.layer_kwargs:
             kwargs = dict(kwargs, **self.layer_kwargs)
+        decode_sp = self._decode_sequence_parallel()
+        decode_sp_on = decode_sp is not None and decode_sp.takes(
+            int(hidden_states.shape[0]), attn_metadata, kwargs
+        )
         hop = self.post_attn_hop
         hop_armed = hop is not None and hop.takes(hidden_states.shape[0])
         wide_hop = self.wide_hop
         wide_hop_armed = (
-            not hop_armed and wide_hop is not None and wide_hop.takes(hidden_states.shape[0])
+            not hop_armed
+            and not decode_sp_on
+            and wide_hop is not None
+            and wide_hop.takes(hidden_states.shape[0])
         )
         if hop_armed or wide_hop_armed:
             kwargs = dict(kwargs, all_reduce_params=_NO_ALLREDUCE)
@@ -813,11 +844,11 @@ class DecodeTarget:
         pool = self.pool_direct
         pool_armed = pool is not None and pool.takes(rows)
         router = self.router_gemm
-        router_armed = router is not None and router.takes(rows)
+        router_armed = router is not None and not decode_sp_on and router.takes(rows)
         kv_splits = self.kv_splits
         kv_splits_armed = kv_splits is not None and kv_splits.takes(rows)
         wide_ar = self.wide_moe_allreduce
-        wide_ar_armed = wide_ar is not None and wide_ar.takes(rows)
+        wide_ar_armed = wide_ar is not None and not decode_sp_on and wide_ar.takes(rows)
         wide_proj = self.wide_projections
         wide_proj_armed = wide_proj is not None and wide_proj.takes(rows)
         # tep8_wide_direct_transports: 16/24/32-row steps of the wide projection
@@ -825,54 +856,68 @@ class DecodeTarget:
         wide_direct = self.wide_direct
         wide_direct_armed = wide_proj_armed and wide_direct is not None and wide_direct.takes(rows)
         published = self.published_projections
-        published_armed = published is not None and published.takes(rows)
+        published_armed = published is not None and not decode_sp_on and published.takes(rows)
         two_shot = self.finalize_two_shot
-        two_shot_armed = two_shot is not None and two_shot.takes(rows)
+        two_shot_armed = two_shot is not None and not decode_sp_on and two_shot.takes(rows)
         # Installed at weight load, after this target was built.
         hot = getattr(core, "_hot_replicas", None)
-        hot_armed = hot is not None and hot.takes(rows)
+        hot_armed = hot is not None and not decode_sp_on and hot.takes(rows)
         batch = self.batch_dense_gemms
         batch_armed = batch is not None and batch.takes(rows)
 
         layers = core.layers
         precomputed_attn_input = first_attn_input
+        decode_sp_state = None
+        if decode_sp_on:
+            hidden_states, precomputed_attn_input, decode_sp_state = decode_sp.begin(
+                hidden_states, first_attn_input, kwargs.get("spec_metadata")
+            )
         if hop_armed:
             arming = hop.armed(hidden_states.shape[0], hidden_states)
         elif wide_hop_armed:
             arming = wide_hop.armed(hidden_states.shape[0])
         else:
             arming = contextlib.nullcontext()
-        with (
-            arming,
-            direct.armed(rows) if direct_armed else contextlib.nullcontext(),
-            pool.armed(rows) if pool_armed else contextlib.nullcontext(),
-            router.armed() if router_armed else contextlib.nullcontext(),
-            kv_splits.armed() if kv_splits_armed else contextlib.nullcontext(),
-            wide_ar.armed() if wide_ar_armed else contextlib.nullcontext(),
-            wide_proj.armed() if wide_proj_armed else contextlib.nullcontext(),
-            wide_direct.armed(rows) if wide_direct_armed else contextlib.nullcontext(),
-            published.armed(rows) if published_armed else contextlib.nullcontext(),
-            two_shot.armed() if two_shot_armed else contextlib.nullcontext(),
-            hot.armed() if hot_armed else contextlib.nullcontext(),
-            batch.armed() if batch_armed else contextlib.nullcontext(),
-            model_boundary.armed() if model_boundary is not None else contextlib.nullcontext(),
-        ):
-            for index, decoder_layer in enumerate(layers):
-                next_norm = layers[index + 1].pre_qkv_proj_norm if index + 1 < len(layers) else None
-                result = decoder_layer(
-                    position_ids=position_ids,
-                    hidden_states=hidden_states,
-                    attn_metadata=attn_metadata,
-                    precomputed_attn_input=precomputed_attn_input,
-                    next_layer_norm=next_norm,
-                    sp_num_tokens=None,
-                    **kwargs,
-                )
-                if next_norm is None:
-                    hidden_states = result
-                else:
-                    hidden_states, precomputed_attn_input = result
-        hidden_states = core.norm(hidden_states.to(core.dtype))
+        try:
+            with (
+                arming,
+                direct.armed(rows) if direct_armed else contextlib.nullcontext(),
+                pool.armed(rows) if pool_armed else contextlib.nullcontext(),
+                router.armed() if router_armed else contextlib.nullcontext(),
+                kv_splits.armed() if kv_splits_armed else contextlib.nullcontext(),
+                wide_ar.armed() if wide_ar_armed else contextlib.nullcontext(),
+                wide_proj.armed() if wide_proj_armed else contextlib.nullcontext(),
+                wide_direct.armed(rows) if wide_direct_armed else contextlib.nullcontext(),
+                published.armed(rows) if published_armed else contextlib.nullcontext(),
+                two_shot.armed() if two_shot_armed else contextlib.nullcontext(),
+                hot.armed() if hot_armed else contextlib.nullcontext(),
+                batch.armed() if batch_armed else contextlib.nullcontext(),
+                model_boundary.armed() if model_boundary is not None else contextlib.nullcontext(),
+            ):
+                for index, decoder_layer in enumerate(layers):
+                    next_norm = (
+                        layers[index + 1].pre_qkv_proj_norm if index + 1 < len(layers) else None
+                    )
+                    result = decoder_layer(
+                        position_ids=position_ids,
+                        hidden_states=hidden_states,
+                        attn_metadata=attn_metadata,
+                        precomputed_attn_input=precomputed_attn_input,
+                        next_layer_norm=next_norm,
+                        sp_num_tokens=rows if decode_sp_on else None,
+                        **kwargs,
+                    )
+                    if next_norm is None:
+                        hidden_states = result
+                    else:
+                        hidden_states, precomputed_attn_input = result
+            if decode_sp_on:
+                hidden_states = decode_sp.finish(core, hidden_states, decode_sp_state)
+            else:
+                hidden_states = core.norm(hidden_states.to(core.dtype))
+        finally:
+            if decode_sp_on:
+                decode_sp.reset(decode_sp_state)
         _join_prefetch(core)
         return hidden_states
 

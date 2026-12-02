@@ -158,6 +158,10 @@ PERCEPTION_KEY_PREFIXES = ("vision_model.", "modalities.", "audio_model.")
 NVTX_DOMAIN = "MuseSparkOpen"
 _NVTX_OFF = contextlib.nullcontext()
 
+#: The row-sharded decode step being run (``kernels/context_sequence_parallel/decode_sp``), or None. Set for the
+#: duration of one forward by ``DecodeTarget``; the decoder layer and the MoE read it while ``sp_num_tokens`` is set.
+_decode_sp_active = None
+
 
 def nvtx_layer_ranges_enabled() -> bool:
     return (
@@ -3241,6 +3245,8 @@ class MuseSparkOpenMoE(nn.Module):
         *,
         sp_num_tokens: Optional[int] = None,
     ) -> torch.Tensor:
+        if sp_num_tokens is not None and _decode_sp_active is not None:
+            return _decode_sp_active.moe_forward(self, hidden_states, attn_metadata, sp_num_tokens)
         num_tokens = hidden_states.shape[0] if sp_num_tokens is None else sp_num_tokens
         finalize_ar_used = False
         routing_method = self.experts.routing_method
@@ -3567,9 +3573,12 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
                 and self._pad_sp_projection_enabled
                 and not torch.cuda.is_current_stream_capturing()
             )
+            decode_sp = _decode_sp_active if sp_num_tokens is not None else None
             if sp_num_tokens is not None:
                 gather = self._sp_attn_input_gather
-                if gather is None:
+                if decode_sp is not None:
+                    attn_input = decode_sp.attn_input_gather(attn_input)
+                elif gather is None:
                     attn_input = allgather(attn_input, self.mapping, dim=0)[:sp_num_tokens]
                 else:
                     attn_input = gather(attn_input, sp_num_tokens)
@@ -3588,11 +3597,14 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
             finally:
                 self.self_attn._sp_tail_split = False
             if sp_num_tokens is not None and not (overlap_projection or pad_projection):
-                attn_out = reducescatter(
-                    _pad_sequence_parallel_tokens(attn_out, self.mapping.tp_size),
-                    self.mapping,
-                    dim=0,
-                )
+                if decode_sp is not None:
+                    attn_out = decode_sp.attn_reduce_scatter(attn_out)
+                else:
+                    attn_out = reducescatter(
+                        _pad_sequence_parallel_tokens(attn_out, self.mapping.tp_size),
+                        self.mapping,
+                        dim=0,
+                    )
         # post_attn_norm + add_attn, and post_ffn_norm + add_ffn, each as one
         # kernel: seventeen elementwise launches per layer became two, and the
         # 8192-wide FP32 residual no longer round-trips through HBM between the
@@ -3600,7 +3612,15 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
         # prep branch's separate post_attn_norm and add_attn, because there is
         # no longer a boundary between them to annotate.
         with self.nvtx("norm_add_attn"):
-            if isinstance(attn_out, SplitProjection):
+            if sp_num_tokens is not None and decode_sp is not None:
+                hidden_states, ffn_input = decode_sp.attn_join(
+                    self.add_attn,
+                    hidden_states,
+                    attn_out,
+                    self.post_attn_norm.variance_epsilon,
+                    self.pre_ffn_norm,
+                )
+            elif isinstance(attn_out, SplitProjection):
                 hidden_states, ffn_input = self._sp_tail_pipeline(self, hidden_states, attn_out)
             else:
                 hidden_states, ffn_input = self.add_attn._add_after_rmsnorm_and_norm(

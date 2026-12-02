@@ -283,9 +283,10 @@ def cluster_boundary_supported(
     alpha: torch.Tensor,
     beta: torch.Tensor,
     next_weight: torch.Tensor,
+    max_rows: int = 32,
 ) -> bool:
     """Check shape, dtype and vector-copy alignment before dispatch."""
-    if residual.ndim != 2 or residual.shape[1] != 8192 or not 1 <= residual.shape[0] <= 32:
+    if residual.ndim != 2 or residual.shape[1] != 8192 or not 1 <= residual.shape[0] <= max_rows:
         return False
     if not cluster_boundary_available(residual.device):
         return False
@@ -322,14 +323,16 @@ def cluster_boundary(
     post_eps: float,
     pre_eps: float,
     norm_fp32_residual: bool = False,
+    max_rows: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the measured M1–32/H8192 boundary; caller retains the fallback.
 
     ``norm_fp32_residual`` selects the second (pre-QKV) norm's ordering; see
     ``_ClusterBoundaryKernel``. The default keeps the historical BF16-first
-    ordering.
+    ordering. ``max_rows`` raises the row bound of the dispatch check (the kernel's grid is the
+    row count; a row's arithmetic does not depend on it).
     """
-    if not cluster_boundary_supported(residual, branch, gain, alpha, beta, next_weight):
+    if not cluster_boundary_supported(residual, branch, gain, alpha, beta, next_weight, max_rows):
         raise ValueError("Unsupported cluster boundary inputs, device, or alignment")
     tokens = residual.shape[0]
     gain_arg = next_weight if gain is None else gain

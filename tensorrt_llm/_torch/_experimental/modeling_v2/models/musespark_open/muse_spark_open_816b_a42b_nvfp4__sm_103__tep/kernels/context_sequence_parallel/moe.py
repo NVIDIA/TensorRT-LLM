@@ -279,6 +279,7 @@ class ContextSequenceParallelMoE:
             or args
             or getattr(experts, "comm", None) is not None
             or rows > getattr(experts, "moe_max_num_tokens", rows)
+            or _builtin._decode_sp_active is not None
         ):
             self.sp_router_input = None
             self.sp_pre = None
