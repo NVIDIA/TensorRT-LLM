@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalL
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import mm_item_scheduling_enabled
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks, runtime_hooks_of
 from tensorrt_llm._utils import get_sm_version
 
 requires_blackwell = pytest.mark.skipif(
@@ -67,8 +68,10 @@ def check_declarations(
 
     shell = model.__new__(model)
     torch.nn.Module.__init__(shell)
-    shell.llm = llm.__new__(llm)
-    torch.nn.Module.__init__(shell.llm)
+    decoder = llm.__new__(llm)
+    torch.nn.Module.__init__(decoder)
+    decoder.runtime_hooks = RuntimeHooks(loop_on_execution_stream=True)
+    shell.llm = decoder
     shell.llm.model = body.__new__(body)
     torch.nn.Module.__init__(shell.llm.model)
     shell.llm.model.embed_tokens = torch.nn.Embedding.from_pretrained(torch.arange(4.0)[:, None])
@@ -91,10 +94,12 @@ def check_declarations(
     assert text["input_ids"] is media["input_ids"] is None
     assert torch.equal(text["inputs_embeds"], ids.float()[:, None])
     assert media["inputs_embeds"] is fused
+    hooks = runtime_hooks_of(shell)
+    assert hooks is decoder.runtime_hooks
     args = SimpleNamespace(disable_mm_encoder=False, pipeline_parallel_size=1)
     executor = make_partial_executor(
         model_engine=SimpleNamespace(model=shell),
-        _execution_stream_loop_armed=True,
+        _execution_stream_loop_armed=hooks.loop_on_execution_stream,
         _mm_encoder_item_scheduling_enabled=mm_item_scheduling_enabled(args, shell),
         drafter=None,
         guided_decoder=None,
