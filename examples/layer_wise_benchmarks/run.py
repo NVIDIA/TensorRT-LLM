@@ -265,6 +265,11 @@ if args.backend == "engine":
             " --balance-method NotModified"
         )
     prefix_num_layers(args.layer_indices)
+    if not args.use_cuda_graph and args.llm_args.get("cuda_graph_config") is not None:
+        parser.error(
+            "llm_args.cuda_graph_config is set but use_cuda_graph is false; set use_cuda_graph"
+            " (the captured batch sizes come from batch_size) or drop cuda_graph_config"
+        )
     needed_tokens = max(args.batch_size_list) * max(args.seq_len_q_list)
     max_num_tokens = args.llm_args.get("max_num_tokens", args.max_num_tokens)
     if max_num_tokens > needed_tokens:

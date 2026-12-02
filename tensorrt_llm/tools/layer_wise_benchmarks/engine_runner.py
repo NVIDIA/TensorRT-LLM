@@ -148,19 +148,26 @@ class EngineRunner:
             raise ValueError(f"layer_indices 0..{n - 1}: the checkpoint has {total} layers")
         num_layers = n if n < total else None
         load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
-        with Runner.truncate_layers_ctx(
-            pretrained_model_name_or_path,
-            num_layers,
-            reads_checkpoint=str(load_format).upper() != "DUMMY",
-        ):
-            executor = create_py_executor(
-                llm_args, checkpoint_dir=pretrained_model_name_or_path, start_worker=False
-            )
-        if not isinstance(executor, PyExecutor):
-            raise TypeError(
-                f"{pretrained_model_name_or_path} builds a {type(executor).__name__}; the engine "
-                "path replays a generation model's steps"
-            )
+        executor = None
+        try:
+            with Runner.truncate_layers_ctx(
+                pretrained_model_name_or_path,
+                num_layers,
+                reads_checkpoint=str(load_format).upper() != "DUMMY",
+            ):
+                executor = create_py_executor(
+                    llm_args, checkpoint_dir=pretrained_model_name_or_path, start_worker=False
+                )
+            if not isinstance(executor, PyExecutor):
+                raise TypeError(
+                    f"{pretrained_model_name_or_path} builds a {type(executor).__name__}; the "
+                    "engine path replays a generation model's steps"
+                )
+        except BaseException:
+            # A built executor holds GPU memory and communicators; release them before raising.
+            if executor is not None:
+                executor.shutdown()
+            raise
         self.executor = executor
         self.model_engine = self.executor.model_engine
         self.resource_manager = self.executor.resource_manager

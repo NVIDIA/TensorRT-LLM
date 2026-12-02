@@ -684,7 +684,8 @@ class Runner:
         def load_pretrained_config(model_name_or_path, *args, **kwargs):
             config = load_pretrained_config_orig(model_name_or_path, *args, **kwargs)
             if is_target(model_name_or_path):
-                layer_truncation.truncate_config(config, num_layers)
+                cut = layer_truncation.truncate_config(config, num_layers)
+                logger.info(f"Layer-wise benchmarks: cut to {num_layers} layers: {', '.join(cut)}")
             return config
 
         def from_pretrained(cls, checkpoint_dir, *args, **kwargs):
@@ -728,7 +729,11 @@ class Runner:
             def wrapped(config, *args, **kwargs):
                 try:
                     return route(config, *args, **kwargs)
-                except _router_index.NoTarget:
+                except _router_index.NoTarget as why:
+                    logger.info(
+                        f"Layer-wise benchmarks: the route refused the {num_layers}-layer config "
+                        f"({why}); routing on the checkpoint's config, building {num_layers} layers"
+                    )
                     with layer_truncation.untruncated(config.pretrained_config):
                         return route(config, *args, **kwargs)
 

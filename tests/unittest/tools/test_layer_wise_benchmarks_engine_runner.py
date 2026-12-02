@@ -22,6 +22,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
 from tensorrt_llm.tools.layer_wise_benchmarks.runner import Runner
 
 
+@pytest.mark.cpu_only
 def test_merge_llm_args_nested():
     base = {"max_batch_size": 8, "kv_cache_config": {"dtype": "fp8", "tokens_per_block": 32}}
     override = {"kv_cache_config": {"tokens_per_block": 64}, "modeling_v2": "require"}
@@ -33,12 +34,14 @@ def test_merge_llm_args_nested():
     assert base["kv_cache_config"]["tokens_per_block"] == 32
 
 
+@pytest.mark.cpu_only
 def test_prefix_num_layers():
     assert prefix_num_layers([0, 1, 2, 3]) == 4
     with pytest.raises(ValueError, match="prefix"):
         prefix_num_layers([4, 5, 6, 7])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "arch, llm_args, expected",
     [
@@ -65,6 +68,7 @@ def test_select_backend_auto(tmp_path, monkeypatch, arch, llm_args, expected):
     assert select_backend("layers", str(tmp_path), llm_args) == "layers"
 
 
+@pytest.mark.cpu_only
 def test_engine_runner_rejects_more_layers_than_the_checkpoint(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 4}))
     with pytest.raises(ValueError, match="has 4 layers"):
@@ -75,6 +79,7 @@ def test_engine_runner_rejects_more_layers_than_the_checkpoint(tmp_path):
         )
 
 
+@pytest.mark.cpu_only
 def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 4}))
     copied = {}

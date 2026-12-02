@@ -5,7 +5,11 @@
 import json
 import types
 
+import pytest
+
 from tensorrt_llm.tools.layer_wise_benchmarks import layer_truncation as lt
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _config(n, **extra):
@@ -15,7 +19,12 @@ def _config(n, **extra):
 def test_truncates_top_level_and_text_config():
     text = _config(10, layer_types=tuple(range(10)), full_attn_layers=[4, 8], sizes=[1, 2])
     cfg = _config(10, text_config=text, layer_types=list("abcdefghij"))
-    assert lt.truncate_config(cfg, 4)
+    assert lt.truncate_config(cfg, 4) == [
+        "num_hidden_layers",
+        "layer_types",
+        "text_config.num_hidden_layers",
+        "text_config.layer_types",
+    ]
     assert cfg.num_hidden_layers == 4 and cfg.layer_types == list("abcd")
     assert text.num_hidden_layers == 4 and text.layer_types == (0, 1, 2, 3)
     # Index lists and lists of another length stay; models filter indices themselves.

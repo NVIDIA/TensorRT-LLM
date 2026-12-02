@@ -42,6 +42,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._checkpoint_layers import checkpoint_num_hidden_layers
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
@@ -71,7 +72,6 @@ from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm.functional import RopeEmbeddingUtils
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.tools.layer_wise_benchmarks.layer_truncation import original_num_hidden_layers
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..ops.activation.sigmoid_gate_mul import k31_sigmoid_gate_mul
@@ -4638,9 +4638,9 @@ def _check_build(model_config: ModelConfig) -> None:
     cfg = model_config.pretrained_config
     cfg = getattr(cfg, "text_config", None) or cfg
     for key, want in _K31.items():
-        # The layer-wise benchmark builds a prefix of the layers; the pin holds the checkpoint's.
+        # A tool may build a prefix of the layers; the pin holds the checkpoint's.
         got = (
-            original_num_hidden_layers(cfg)
+            checkpoint_num_hidden_layers(cfg)
             if key == "num_hidden_layers"
             else getattr(cfg, key, None)
         )

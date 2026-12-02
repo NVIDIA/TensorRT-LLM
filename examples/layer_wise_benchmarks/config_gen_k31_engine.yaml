@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Kimi K3.1 Pro NVFP4 on SM107, tep8: decode step of the first N layers through the engine backend.
 layer_indices: [0, 1, 2, 3]  # >= 4: layer 3 is the first MLA layer, which DSA needs
 run_type: GEN

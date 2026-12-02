@@ -188,7 +188,7 @@ A modeling_v2 target (Kimi K3.1 on SM107, for example) runs its layers as one fo
 - **Routing:** a target whose route pins the checkpoint's full shape (its layer count) is routed on the original config; the truncated one is built.
 - **Targets:** run on Kimi K3.1 NVFP4 SM107 and Kimi K3.1 MXFP4 SM103 (tep8). GLM-5.3-Flash tp4 (NVFP4 and FP8) fixes its layer count in its weight layout and cannot be truncated. DeepSeek-R1 needs N ≥ 4 and Qwen3.8-Flash-Next N ≥ 2.
 - **Not supported:** `--scaled-from`, `--balance-method` other than `NotModified`, CTX.
-- **Known gap:** DFlash2 maps every request of the benchmark batch to the drafter's empty slot, so the drafter part of the step is cheaper than in serving.
+- **Known gaps:** DFlash2 maps every request of the benchmark batch to the drafter's empty slot, so the drafter part of the step is cheaper than in serving. The benchmark registers a CUDA-graph pre-replay hook, so a model whose Engram hook is fused only when it is the sole hook (`CUDAGraphRunner.fusible_engram_hook`) runs it unfused here.
 
 ### Run with Slurm
 

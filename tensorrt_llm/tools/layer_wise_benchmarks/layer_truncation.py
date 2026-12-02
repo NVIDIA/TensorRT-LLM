@@ -12,8 +12,9 @@ Checkpoint and per-layer quantization keys ``[...model.]layers.{i}....``: kept f
 layers stored past the original count (MTP / next-n modules at ``L..L+k-1``) move to
 ``N..N+k-1``; the rest are dropped.
 
-A model that asserts its own layer count compares ``original_num_hidden_layers(config)``;
-``untruncated(config)`` shows the original fields to a check that pins the checkpoint's shape.
+A model that asserts its own layer count compares
+``modeling_v2._checkpoint_layers.checkpoint_num_hidden_layers(config)``; ``untruncated(config)``
+shows the original fields to a check that pins the checkpoint's shape.
 """
 
 from __future__ import annotations
@@ -24,7 +25,11 @@ import os
 import re
 from typing import Any, List, Optional, Tuple
 
-ORIGINAL_NUM_LAYERS_ATTR = "_lwb_original_num_hidden_layers"
+from tensorrt_llm._torch.modeling_v2._checkpoint_layers import (
+    ORIGINAL_NUM_LAYERS_ATTR,
+    checkpoint_num_hidden_layers,
+)
+
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 _LAYER_KEY = re.compile(r"^((?:.*\bmodel\.)?layers\.)(\d+)(\..*)$")
 _LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
@@ -33,7 +38,7 @@ _NESTED = ("text_config", "llm_config", "language_config")
 
 def original_num_hidden_layers(config: Any) -> Optional[int]:
     """``num_hidden_layers`` before truncation, for checks that pin a model's layer count."""
-    return getattr(config, ORIGINAL_NUM_LAYERS_ATTR, getattr(config, "num_hidden_layers", None))
+    return checkpoint_num_hidden_layers(config)
 
 
 def _cut(value: Any, n: int, total: int) -> Any:
@@ -48,10 +53,10 @@ def _cut(value: Any, n: int, total: int) -> Any:
     return value
 
 
-def _truncate_one(config: Any, n: int) -> bool:
+def _truncate_one(config: Any, n: int) -> List[str]:
     total = getattr(config, "num_hidden_layers", None)
     if not isinstance(total, int) or total <= n:
-        return False
+        return []
     original = {"num_hidden_layers": total}
     for name, value in list(vars(config).items()):
         cut = value if name == "architectures" else _cut(value, n, total)
@@ -61,19 +66,24 @@ def _truncate_one(config: Any, n: int) -> bool:
     config.num_hidden_layers = n
     setattr(config, ORIGINAL_NUM_LAYERS_ATTR, total)
     setattr(config, _ORIGINAL_FIELDS_ATTR, original)
-    return True
+    return list(original)
 
 
 def _with_nested(config: Any) -> list:
     return [c for c in (config, *(getattr(config, a, None) for a in _NESTED)) if c is not None]
 
 
-def truncate_config(config: Any, n: int) -> bool:
+def truncate_config(config: Any, n: int) -> List[str]:
     """Keep the first ``n`` decoder layers of ``config`` and its nested configs, in place.
 
-    Returns True if any of them had more than ``n``.
+    Returns the fields it cut (``text_config.layer_types``), empty if none had more than ``n``:
+    a list is cut by its length alone, so the caller logs them.
     """
-    return any([_truncate_one(c, n) for c in _with_nested(config)])
+    cut = []
+    for prefix, c in [("", config), *((f"{a}.", getattr(config, a, None)) for a in _NESTED)]:
+        if c is not None:
+            cut += [prefix + name for name in _truncate_one(c, n)]
+    return cut
 
 
 @contextlib.contextmanager
