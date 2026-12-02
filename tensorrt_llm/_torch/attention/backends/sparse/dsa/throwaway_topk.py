@@ -146,6 +146,16 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a_lo < b_hi and b_lo < a_hi
 
 
+def _as_i32_flat(t: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous 1-D int32 view of packed scale bytes, cloning only if unaligned."""
+    t = t if t.is_contiguous() else t.contiguous()
+    if t.dtype == torch.int32:
+        return t.reshape(-1)
+    if t.data_ptr() & 3:
+        t = t.clone()
+    return t.reshape(-1).view(torch.int32)
+
+
 class ThrowawayPrefillTopK:
     """Runs the fused indexer + Top-K for single-request prefill chunks.
 
@@ -644,6 +654,8 @@ class ThrowawayPrefillTopK:
             return False
         if not pieces_with_koff:
             return True
+        if k.element_size() != 1:
+            raise ValueError("k must have one-byte elements")
         if k.ndim != 2 or k.shape[1] != _HEAD_DIM // 2:
             raise ValueError("k shape does not match MXFP4 runner geometry")
         k_rows = k.shape[0]
@@ -677,6 +689,8 @@ class ThrowawayPrefillTopK:
         num_q = q.shape[0]
         if total_rows > num_q or weights.shape[0] < total_rows:
             raise ValueError("pieces_with_koff rows exceed q/weights rows")
+        if q.element_size() != 1:
+            raise ValueError("q must have one-byte elements")
         if q.ndim != 3 or q.shape[1] != self._n_heads or q.shape[2] != _HEAD_DIM // 2:
             raise ValueError("q shape does not match MXFP4 runner geometry")
         if weights.ndim != 2 or weights.shape[1] != self._n_heads:
@@ -704,11 +718,7 @@ class ThrowawayPrefillTopK:
         if not weights.is_contiguous():
             weights = weights.contiguous()
         q_u8 = (q if q.is_contiguous() else q.contiguous()).view(torch.uint8)
-        q_sf = (
-            (q_scale if q_scale.is_contiguous() else q_scale.contiguous())
-            .view(torch.int32)
-            .reshape(num_q, self._n_heads)
-        )
+        q_sf = _as_i32_flat(q_scale).reshape(num_q, self._n_heads)
 
         k_prealigned = (
             all_prealigned
@@ -721,16 +731,23 @@ class ThrowawayPrefillTopK:
             k_u8 = (k if k.is_contiguous() else k.contiguous()).view(torch.uint8)
             if _tensors_overlap(k_u8, self._k_stage):
                 k_u8 = k_u8.clone()
-            ksf_i32 = (
-                (k_scale if k_scale.is_contiguous() else k_scale.contiguous())
-                .view(torch.int32)
-                .reshape(-1)
-            )
+            ksf_i32 = _as_i32_flat(k_scale)
             if _tensors_overlap(ksf_i32, self._k_scale_stage):
                 ksf_i32 = ksf_i32.clone()
         else:
             k_u8 = None
             ksf_i32 = None
+
+        if (
+            _tensors_overlap(out, q_u8)
+            or _tensors_overlap(out, weights)
+            or _tensors_overlap(out, q_sf)
+            or _tensors_overlap(out, self._k_stage)
+            or _tensors_overlap(out, self._k_scale_stage)
+            or (k_u8 is not None and _tensors_overlap(out, k_u8))
+            or (ksf_i32 is not None and _tensors_overlap(out, ksf_i32))
+        ):
+            raise ValueError("out must not overlap input or staging tensors")
 
         ckey = (
             "batched",

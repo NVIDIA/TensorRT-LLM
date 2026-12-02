@@ -909,7 +909,13 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
 
     out_packed = torch.full((total_q, top_k), -2, dtype=torch.int32, device="cuda")
     assert runner.run_batch(
-        q, weights, k_cat, ks_cat, out_packed, pieces_with_koff=pieces_packed, q_scale=q_scale
+        q,
+        weights,
+        k_cat,
+        ks_cat.reshape(-1, 2, 2),
+        out_packed,
+        pieces_with_koff=pieces_packed,
+        q_scale=q_scale,
     )
 
     # Pre-aligned K directly inside runner._k_stage
@@ -963,9 +969,10 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
         )
         q_cursor += pr
 
-    # Multi-range prealigned path must still reject an invalid scale inside a live range.
-    saved_scale_byte = int(runner._k_scale_stage[1536 + 5, 0].item())
-    runner._k_scale_stage[1536 + 5, 0] = 200
+    # Multi-range prealigned path must still reject an invalid scale beyond the first 1024-key tile.
+    bad_live_key = 1536 + 2049
+    saved_scale_byte = int(runner._k_scale_stage[bad_live_key, 0].item())
+    runner._k_scale_stage[bad_live_key, 0] = 200
     out_pre_bad = torch.full((total_q, top_k), -2, dtype=torch.int32, device="cuda")
     assert runner.run_batch(
         q,
@@ -979,7 +986,7 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
     torch.cuda.synchronize()
     assert bool((out_pre_bad == -1).all())
     assert int(runner._wrapper.repair_error.item()) & 16 != 0
-    runner._k_scale_stage[1536 + 5, 0] = saved_scale_byte
+    runner._k_scale_stage[bad_live_key, 0] = saved_scale_byte
 
     # Overlapping non-zero-offset slice of _k_stage must not raise self-copy RuntimeError.
     alias_k = runner._k_stage[256 : 256 + 1200]
@@ -1054,7 +1061,7 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
     assert bool((out_bad == -1).all())
     assert int(runner._wrapper.repair_error.item()) & 16 != 0
 
-    # Host-side bounds validation rejects inconsistent piece ranges before kernel launch.
+    # Host-side bounds, element-width, and output-overlap validation reject unsafe inputs.
     with pytest.raises(ValueError, match="exceed k/k_scale"):
         runner.run_batch(
             q_dir,
@@ -1063,6 +1070,26 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
             ks_dir,
             out_dir,
             pieces_with_koff=[(8192, 16, 4200, 100)],
+            q_scale=qs_dir,
+        )
+    with pytest.raises(ValueError, match="one-byte"):
+        runner.run_batch(
+            q_dir,
+            w_dir,
+            k_dir.to(torch.int16),
+            ks_dir,
+            out_dir,
+            pieces_with_koff=[(8192, 16, 4200, 0)],
+            q_scale=qs_dir,
+        )
+    with pytest.raises(ValueError, match="must not overlap"):
+        runner.run_batch(
+            q_dir,
+            w_dir,
+            k_dir,
+            ks_dir,
+            q_dir.view(torch.int32).reshape(16, top_k),
+            pieces_with_koff=[(8192, 16, 4200, 0)],
             q_scale=qs_dir,
         )
 
