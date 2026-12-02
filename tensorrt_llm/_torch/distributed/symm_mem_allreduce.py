@@ -139,7 +139,7 @@ class SymmetricMemoryAllReduce(nn.Module):
             providers.register_component(
                 providers.SymmMemProvider,
                 self.buffer,
-                device.index if device.index is not None else mapping.tp_rank,
+                device.index,
             )
 
             # Pass group name string

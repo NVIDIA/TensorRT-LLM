@@ -2371,7 +2371,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             providers.register_component(
                 providers.SymmMemProvider,
                 self._buf,
-                device.index if device.index is not None else torch.cuda.current_device(),
+                device.index,
             )
             # Zero the symmetric buffer once at construction so peers
             # read deterministic 0 in the TMA OOB-fill region (the

@@ -242,7 +242,8 @@ def capture(
     the monitor on during startup it has no startup steps or tags, but every
     component, pool and the per-process total are still read.
 
-    Every available provider is read and the startup tags and claimed
+    Every available provider on ``device_index`` is read (component groups
+    registered on other devices are skipped) and the startup tags and claimed
     modules are resolved. ``rank`` defaults to :func:`current_rank` and labels the report, so
     interleaved logs from several ranks can be told apart.
     """

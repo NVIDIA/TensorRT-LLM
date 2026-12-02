@@ -23,19 +23,31 @@ from weakref import WeakValueDictionary
 
 from ..schema import Category, Entry
 
-T = TypeVar("T")
+__all__ = ["ComponentProvider"]
+
+_T = TypeVar("_T")
 
 
-class ComponentProvider(Generic[T], ABC):
+class ComponentProvider(Generic[_T], ABC):
+    """Base provider for executor-scoped, weakly-referenced component instances.
+
+    Subclasses group live components registered on a specific CUDA device via
+    :func:`~tensorrt_llm._torch.memory.monitor.providers.register_component`
+    and report their combined memory usage without extending their lifetime.
+
+    Args:
+        device_index: CUDA device ordinal whose memory these components hold.
+    """
+
     name: str
     category: Category
 
     def __init__(self, device_index: int = 0) -> None:
         self.device_index = device_index
-        self._members: WeakValueDictionary[int, T] = WeakValueDictionary()
+        self._members: WeakValueDictionary[int, _T] = WeakValueDictionary()
         self._lock = RLock()
 
-    def add(self, component: T) -> None:
+    def add(self, component: _T) -> None:
         with self._lock:
             self._members[id(component)] = component
 
@@ -43,7 +55,7 @@ class ComponentProvider(Generic[T], ABC):
         with self._lock:
             self._members.pop(id(component), None)
 
-    def members(self) -> list[T]:
+    def members(self) -> list[_T]:
         with self._lock:
             return list(self._members.values())
 

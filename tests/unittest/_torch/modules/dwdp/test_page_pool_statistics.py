@@ -36,6 +36,15 @@ pytestmark = pytest.mark.skipif(
 MB = 1 << 20
 
 
+@pytest.fixture(autouse=True)
+def _reset_monitor_providers():
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    providers.clear_registered_providers()
+    yield
+    providers.clear_registered_providers()
+
+
 @pytest.fixture
 def pool():
     p = PagePool.create(slot_sizes=[64 * MB, 64 * MB], device_id=0)
@@ -137,6 +146,10 @@ def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch,
     _fail_every(monkeypatch, 1)
     pool.release()
     assert provider.collect() == []
-    (failed,) = providers.DwdpUnreleasedPagesProvider().collect()
+    (failed,) = [
+        e
+        for e in providers.collect_all(device_index=0)
+        if e.owner == "dwdp.PagePool, failed to release"
+    ]
     assert failed.size_bytes == unreleased() > 0
     assert failed.counts_toward_total is False

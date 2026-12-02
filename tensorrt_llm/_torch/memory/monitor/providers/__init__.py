@@ -30,6 +30,7 @@ it is diagnosing is worse than a missing line.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import RLock
@@ -107,7 +108,16 @@ _registry_lock = RLock()
 def register_component(
     provider_type: type[ComponentProvider[_ComponentT]], component: _ComponentT, device_index: int
 ) -> None:
-    """Register an instance with its executor's provider, without extending its lifetime."""
+    """Register an instance with its executor's provider, without extending its lifetime.
+
+    Args:
+        provider_type: :class:`ComponentProvider` subclass grouping instances of
+            this kind for the active executor and device.
+        component: Component instance (or lightweight size record) to track. Must
+            support weak references; the caller keeps it alive.
+        device_index: CUDA device ordinal holding the memory. :func:`collect_all`
+            skips component groups registered on other devices.
+    """
     with _registry_lock:
         if unmonitored_executor_current():
             return
@@ -130,12 +140,8 @@ class _PoolRowsProvider(Protocol):
     def collect_with_pool_rows(self) -> tuple[list[Entry], list[dict] | None]: ...
 
 
-#: Providers whose host object cannot be reached from here, with the
-#: executor that registered them. The KV cache manager lives in a
-#: ``ResourceManager`` owned by the executor and a
-#: ``SymmetricMemoryAllReduce`` is a model submodule; neither has a
-#: process-wide accessor, so the code that builds them registers them
-#: instead of this module guessing where to look.
+#: Providers registered by the components that allocate and own the memory,
+#: paired with the executor token under which they were registered.
 _registered: list[tuple[object | None, MonitorProvider]] = []
 
 #: Why an executor gets no monitoring: the monitor follows one executor per process.
@@ -174,7 +180,7 @@ _building: ContextVar[ExecutorToken | None] = ContextVar("monitor_building_execu
 
 
 @contextmanager
-def building_executor(token: ExecutorToken):
+def building_executor(token: ExecutorToken) -> Iterator[None]:
     """Keep registrations with this construction when other executors start concurrently."""
     previous = _building.set(token)
     try:
@@ -207,7 +213,7 @@ def begin_executor() -> ExecutorToken:
 
 
 def current_executor() -> ExecutorToken | None:
-    """The token of the executor being built, if any."""
+    """The token of the executor being built, or the last executor begun, if any."""
     building = _building.get()
     if building is not None:
         return building
@@ -260,11 +266,17 @@ def end_executor(token: ExecutorToken) -> None:
             _current_executor = None
         if token is not _monitored:
             return
-        _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
-        _monitored = None
-    triggers.release_oom_reporter(owner=token)
-    tagging.forget_startup_of(token)
-    pools.forget_released_tags()
+    try:
+        # Disarm first: a report still being built reads this executor's providers.
+        # Outside the lock: the report threads joined here take it in default_providers().
+        triggers.release_oom_reporter(owner=token)
+    finally:
+        tagging.forget_startup_of(token)
+        with _registry_lock:
+            _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
+            if _monitored is token:
+                _monitored = None
+        pools.forget_released_tags()
 
 
 def register_provider(provider: MonitorProvider) -> None:
@@ -313,11 +325,10 @@ def clear_registered_providers() -> None:
 
 
 def default_providers() -> list[MonitorProvider]:
-    """Providers that can find their host object without cooperation.
+    """Process-wide providers plus all executor-registered providers.
 
     Includes anything handed to :func:`register_provider` or
-    :func:`register_component`, which is how components that cannot be found
-    from here get in.
+    :func:`register_component` by components at allocation time.
     """
     with _registry_lock:
         registered = [provider for _, provider in _registered]
@@ -362,7 +373,9 @@ def collect_all(
 
     ``pool_rows``, when given, receives the KV pool-group rows each KV cache
     provider read for its entries, keyed by provider name, so a check on
-    them describes this collection and no other.
+    them describes this collection and no other. When ``device_index`` is
+    given, :class:`ComponentProvider` groups registered on other devices are
+    skipped.
     """
     entries: list[Entry] = []
     for provider in default_providers() if providers is None else providers:

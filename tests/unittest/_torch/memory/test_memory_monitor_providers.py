@@ -184,20 +184,22 @@ class _DwdpPool:
 def test_dwdp_page_pool_reads_held_pages_and_lists_failed_releases_apart(monkeypatch):
     """``num_pages()`` keeps reporting capacity after the pages are gone."""
     import tensorrt_llm._torch.modules.dwdp.page_pool as page_pool
+    from tensorrt_llm._torch.memory.monitor import providers
 
     monkeypatch.setattr(page_pool, "_unreleased_bytes", 0)
     pool = _DwdpPool()
     provider = DwdpPagePoolProvider()
     provider.add(pool)
-    (entry,) = provider.collect()
-    # 8 configured pages * 16 MiB = 128 MiB would be invented out of nothing.
-    assert entry.size_bytes == 0
-    assert entry.basis is Basis.PHYSICAL_BACKING
+    # 8 configured pages * 16 MiB = 128 MiB would be invented out of nothing;
+    # a fully released pool (0 held pages) is omitted.
+    assert provider.collect() == []
 
     monkeypatch.setattr(page_pool, "_unreleased_bytes", 3 * MB)
-    from tensorrt_llm._torch.memory.monitor.providers import DwdpUnreleasedPagesProvider
-
-    (failed,) = DwdpUnreleasedPagesProvider().collect()
+    (failed,) = [
+        e
+        for e in providers.collect_all(device_index=0)
+        if e.owner == "dwdp.PagePool, failed to release"
+    ]
     assert failed.size_bytes == 3 * MB and failed.counts_toward_total is False, (
         "pages that failed to release may or may not be resident, so they are not summed"
     )
@@ -309,9 +311,14 @@ class TestCollectAllIsFaultTolerant:
         assert failed.category is Category.COMM_MNNVL and "provider exploded" in failed.note
 
 
-def test_registrations_belong_to_their_executor():
-    from tensorrt_llm._torch.memory.monitor import pools
+def test_registrations_belong_to_their_executor(monkeypatch):
+    import threading
+
+    from memory_monitor_test_utils import FakeKvManager, kv_stats
+
+    from tensorrt_llm._torch.memory.monitor import pools, triggers
     from tensorrt_llm._torch.memory.monitor import providers as reg
+    from tensorrt_llm._torch.memory.monitor.providers.kv_cache import KvCacheProviderV2
 
     class _Kv:
         name = "kv_cache.main"
@@ -343,22 +350,49 @@ def test_registrations_belong_to_their_executor():
                 reg.register_component(DwdpPagePoolProvider, second_pool, 0)
             return token
 
-        class _DeepEpWrapper:
-            def __init__(self, nvl, rdma):
-                self.buffer = types.SimpleNamespace(num_nvl_bytes=nvl, num_rdma_bytes=rdma)
+        # Exercise DeepEP's real VariableLengthBuffer.reserve() registration path via
+        # lightweight _DeepEpSizeRecord (avoids holding strong refs to deep_ep.Buffer).
+        from tensorrt_llm._torch.moe.fused_moe import deep_ep_utils
 
-        with reg.building_executor(first), ThreadPoolExecutor(1) as workers:
-            second = workers.submit(build_second).result()
-            reg.register_provider(_Kv(21))
-            assert kv_sizes() == [21]
-            reg.register_component(DwdpPagePoolProvider, first_pool, 0)
-            deep_ep_wrapper = _DeepEpWrapper(4 * MB, 2 * MB)
-            reg.register_component(reg.DeepEpProvider, deep_ep_wrapper, 0)
+        class _FakeBuffer:
+            def __init__(self, _group, nvl, rdma, comm=None):
+                self.num_nvl_bytes = nvl
+                self.num_rdma_bytes = rdma
+
+            @staticmethod
+            def get_dispatch_config(_ws):
+                return types.SimpleNamespace(
+                    get_nvl_buffer_size_hint=lambda h, _w: h * 2,
+                    get_rdma_buffer_size_hint=lambda h, _w: h,
+                )
+
+            @staticmethod
+            def get_combine_config(_ws):
+                return types.SimpleNamespace(
+                    get_nvl_buffer_size_hint=lambda h, _w: h,
+                    get_rdma_buffer_size_hint=lambda h, _w: h,
+                )
+
+        with monkeypatch.context() as m:
+            m.setattr(deep_ep_utils, "Buffer", _FakeBuffer, raising=False)
+            m.setattr(deep_ep_utils.torch.cuda, "current_device", lambda: 0)
+            deep_ep_wrapper = object.__new__(deep_ep_utils.VariableLengthBuffer)
+            deep_ep_wrapper.comm = types.SimpleNamespace(Get_size=lambda: 2, Free=lambda: None)
+            deep_ep_wrapper.buffer = None
+            with reg.building_executor(first), ThreadPoolExecutor(1) as workers:
+                second = workers.submit(build_second).result()
+                reg.register_provider(_Kv(21))
+                assert kv_sizes() == [21]
+                reg.register_component(DwdpPagePoolProvider, first_pool, 0)
+                deep_ep_wrapper.reserve(hidden_size=1024, hidden_dtype=deep_ep_utils.torch.bfloat16)
+                deep_ep_wrapper.reserve(hidden_size=2048, hidden_dtype=deep_ep_utils.torch.bfloat16)
         (pages,) = [p for p in reg.default_providers() if isinstance(p, DwdpPagePoolProvider)]
         assert pages.members() == [first_pool]
         (deep_ep,) = [p for p in reg.default_providers() if isinstance(p, reg.DeepEpProvider)]
-        assert [e.size_bytes for e in reg.collect_all([deep_ep], device_index=0)] == [6 * MB]
+        assert [e.size_bytes for e in reg.collect_all([deep_ep], device_index=0)] == [2048 * 2 * 3]
         assert reg.collect_all([deep_ep], device_index=1) == []
+        # Provider holds only the size record, never the wrapper/Buffer itself.
+        assert all(m is not deep_ep_wrapper for m in deep_ep.members())
         del deep_ep_wrapper
         assert not deep_ep.available() and deep_ep.collect() == []
 
@@ -366,8 +400,47 @@ def test_registrations_belong_to_their_executor():
         reg.end_executor(second)
         assert kv_sizes() == [21] and pools.is_tag_released("kv_cache"), "nothing of the first's"
 
-        reg.end_executor(first)
+        # end_executor must wait for an in-flight background OOM report before clearing
+        # this executor's registered providers (KV cache + component groups).
+        kv_mgr = FakeKvManager(kv_stats(128 * MB, 0, 0))
+        reg.register_provider(KvCacheProviderV2(kv_mgr, role="main"))
+        report_started = threading.Event()
+        release_report = threading.Event()
+        collected_in_report = []
+
+        def _slow_report_now(**_kw):
+            report_started.set()
+            release_report.wait(5.0)
+            collected_in_report.extend(reg.collect_all(device_index=0))
+            return "report"
+
+        with monkeypatch.context() as m:
+            m.setattr(triggers, "_attached", True)
+            m.setattr(triggers, "report_now", _slow_report_now)
+            m.setenv("TLLM_MEM_MONITOR_OOM_INTERVAL", "0")
+            assert triggers.install_oom_reporter(rank=0, device=0, owner=first)
+            triggers.notify_error(
+                "CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0",
+                owner=first,
+                background=True,
+            )
+            bg_thread = triggers._background_report
+            assert bg_thread is not None and report_started.wait(2.0)
+            ender = threading.Thread(target=reg.end_executor, args=(first,))
+            ender.start()
+            deadline = threading.Event()
+            while triggers._armed is not None and not deadline.wait(0.01):
+                pass
+            release_report.set()
+            ender.join(timeout=5.0)
+            bg_thread.join(timeout=5.0)
+            assert not ender.is_alive() and not bg_thread.is_alive()
+        assert any(e.category is Category.KV_CACHE_POOL for e in collected_in_report), (
+            "in-flight OOM report must still see this executor's KV cache provider"
+        )
+
         assert kv_sizes() == []
+        assert not [p for p in reg.default_providers() if isinstance(p, reg.ComponentProvider)]
         # The monitored executor is gone: a new executor starts awake.
         assert not pools.is_tag_released("kv_cache")
     finally:

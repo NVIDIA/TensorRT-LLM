@@ -41,12 +41,18 @@ __all__ = [
 ]
 
 
-class _DeepEpBufferWrapper(Protocol):
-    buffer: object
+class _DeepEpSizeRecord(Protocol):
+    num_nvl_bytes: int
+    num_rdma_bytes: int
 
 
-class DeepEpProvider(ComponentProvider[_DeepEpBufferWrapper]):
-    """DeepEP NVL/RDMA buffers registered by live buffer wrappers.
+class DeepEpProvider(ComponentProvider[_DeepEpSizeRecord]):
+    """DeepEP NVL/RDMA buffers registered via lightweight size records.
+
+    Tracks small size records rather than ``deep_ep.Buffer`` wrappers directly,
+    so a report thread can never drop the last strong reference to a
+    ``deep_ep.Buffer`` and trigger its collective destructor off the main
+    thread.
 
     Basis is :attr:`Basis.REQUESTED`: ``num_nvl_bytes``/``num_rdma_bytes`` are
     the sizes DeepEP asked for, not the NVSHMEM heap actually reserved, so a
@@ -59,13 +65,14 @@ class DeepEpProvider(ComponentProvider[_DeepEpBufferWrapper]):
     def collect(self) -> list[Entry]:
         total = 0
         has_buffer = False
-        for wrapper in self.members():
-            buffer = getattr(wrapper, "buffer", None)
-            if buffer is None:
+        for record in self.members():
+            nvl = getattr(record, "num_nvl_bytes", None)
+            rdma = getattr(record, "num_rdma_bytes", None)
+            if nvl is None and rdma is None:
                 continue
             has_buffer = True
-            total += int(buffer.num_nvl_bytes)
-            total += int(buffer.num_rdma_bytes)
+            total += int(nvl or 0)
+            total += int(rdma or 0)
         if not has_buffer:
             return []
         return [
@@ -75,14 +82,17 @@ class DeepEpProvider(ComponentProvider[_DeepEpBufferWrapper]):
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.REQUESTED,
-                owner="deep_ep.BufferPool",
+                owner="deep_ep.Buffer",
                 note="requested bytes; NVSHMEM heap may be larger",
             )
         ]
 
 
 class DwdpPagePoolProvider(ComponentProvider[PagePool]):
-    """Physical backing of the live handles, including partially released pools."""
+    """Physical backing of currently held DWDP page-pool handles.
+
+    Released pools report zero held pages and are omitted.
+    """
 
     name = "dwdp_page_pool"
     category = Category.DWDP_PAGES
@@ -91,19 +101,27 @@ class DwdpPagePoolProvider(ComponentProvider[PagePool]):
         return [
             Entry(
                 category=Category.DWDP_PAGES,
-                size_bytes=sum(pool.held_pages(slot) for slot in range(pool.num_slots))
-                * pool.page_size,
+                size_bytes=size,
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.PHYSICAL_BACKING,
                 owner="dwdp.PagePool",
             )
             for pool in self.members()
+            if (
+                size := sum(pool.held_pages(slot) for slot in range(pool.num_slots))
+                * pool.page_size
+            )
         ]
 
 
 class DwdpUnreleasedPagesProvider:
-    """Failed releases remain diagnostic even after the owning pool is destroyed."""
+    """Failed page releases, kept diagnostic even after the owning pool is destroyed.
+
+    Basis is :attr:`Basis.REQUESTED` with ``counts_toward_total=False`` because
+    whether the GPU still backs failed-release pages is unknown, and if it does
+    they are already counted in the NVML process total.
+    """
 
     name = "dwdp_unreleased_pages"
     category = Category.DWDP_PAGES

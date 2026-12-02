@@ -42,7 +42,12 @@ __all__ = ["IpcMemoryProvider", "McastAllReduceProvider", "NcclWindowProvider", 
 
 
 class SymmMemProvider(ComponentProvider[torch.Tensor]):
-    """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address."""
+    """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address.
+
+    Covers both ``SymmetricMemoryAllReduce`` workspaces and MegaMoE symmetric
+    staging/profiling buffers registered at allocation time. Process-cached
+    MegaMoE buffers are attributed to the executor that allocated them.
+    """
 
     name = "comm.symm_mem"
     category = Category.COMM_SYMM_MEM

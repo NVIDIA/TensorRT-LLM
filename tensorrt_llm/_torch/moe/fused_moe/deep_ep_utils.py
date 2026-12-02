@@ -42,6 +42,21 @@ class _DeepEPTimeoutProxy:
 _TIMEOUT_PROXY = _DeepEPTimeoutProxy()
 
 
+class _DeepEpSizeRecord:
+    """Lightweight weak-referenceable record of a DeepEP buffer's requested sizes.
+
+    Kept on the wrapper and registered with ``DeepEpProvider`` so report threads
+    never hold a strong reference to ``deep_ep.Buffer`` (whose destructor runs a
+    collective intranode barrier).
+    """
+
+    __slots__ = ("__weakref__", "num_nvl_bytes", "num_rdma_bytes")
+
+    def __init__(self, num_nvl_bytes: int, num_rdma_bytes: int) -> None:
+        self.num_nvl_bytes = num_nvl_bytes
+        self.num_rdma_bytes = num_rdma_bytes
+
+
 class VariableLengthBuffer:
     """ A wrapper of deep_ep.Buffer that accepts future size change
     """
@@ -86,7 +101,10 @@ class VariableLengthBuffer:
                                  comm=self.comm)
             from tensorrt_llm._torch.memory.monitor import providers
 
-            providers.register_component(providers.DeepEpProvider, self,
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+            providers.register_component(providers.DeepEpProvider,
+                                         self._monitor_record,
                                          torch.cuda.current_device())
 
     def dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -173,7 +191,10 @@ class VariableLengthLowLatencyBuffer:
             self.num_experts = num_experts
             from tensorrt_llm._torch.memory.monitor import providers
 
-            providers.register_component(providers.DeepEpProvider, self,
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+            providers.register_component(providers.DeepEpProvider,
+                                         self._monitor_record,
                                          torch.cuda.current_device())
 
     def low_latency_dispatch(self, hidden_states: torch.Tensor,
