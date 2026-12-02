@@ -25,6 +25,7 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
                                        get_last_power_of_2_num_tokens_buckets,
                                        last_positive_power_of_2,
                                        next_positive_power_of_2)
+from tensorrt_llm.logger import logger
 
 from ..autotuner import (AutoTuner, ConstraintSpec, DynamicTensorSpec,
                          OptimizationProfile, TunableRunner, TuningConfig)
@@ -647,6 +648,88 @@ class FP4BlockScaleMoERunner(TunableRunner):
         return tuning_config
 
 
+_FP4_MOE_TACTIC_PIN_ENV = "TRTLLM_FP4_MOE_TACTIC_PIN"
+
+
+@lru_cache(maxsize=None)
+def _parse_fp4_moe_tactic_pin(spec: str) -> Tuple[Tuple[int, int, int, int], ...]:
+    """Parse ``lo-hi=tile,cfg[;lo-hi=tile,cfg...]`` into ``((lo, hi, tile, cfg), ...)``.
+
+    Each entry pins the ``[tile, cfg]`` tactic of ``fp4_block_scale_moe_runner``
+    for calls with ``lo <= num_tokens <= hi``. Raises ``ValueError`` on a
+    malformed or overlapping spec.
+    """
+    entries = []
+    for part in spec.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            span, tactic = part.split("=")
+            lo, hi = (int(v) for v in span.split("-"))
+            tile, cfg = (int(v) for v in tactic.split(","))
+        except ValueError as e:
+            raise ValueError(
+                f"{_FP4_MOE_TACTIC_PIN_ENV}: expected 'lo-hi=tile,cfg' entries "
+                f"separated by ';', got {part!r}") from e
+        if lo > hi:
+            raise ValueError(f"{_FP4_MOE_TACTIC_PIN_ENV}: empty range {part!r}")
+        entries.append((lo, hi, tile, cfg))
+    entries.sort()
+    for prev, nxt in zip(entries, entries[1:]):
+        if nxt[0] <= prev[1]:
+            raise ValueError(
+                f"{_FP4_MOE_TACTIC_PIN_ENV}: overlapping ranges {prev[:2]} and {nxt[:2]}"
+            )
+    return tuple(entries)
+
+
+# (num_tokens, hidden, intermediate, local experts, top_k, tile, cfg) -> whether the kernel library lists the tactic
+_fp4_moe_pin_valid = {}
+
+
+def _pin_fp4_moe_tactic(spec: str, kernel_runner: "FP4BlockScaleMoERunner",
+                        hidden_states: torch.Tensor,
+                        chosen: List[int]) -> List[int]:
+    """The tactic ``spec`` pins for this call's token count, else ``chosen``.
+
+    Only a tactic the kernel library lists as valid for the shape is applied;
+    otherwise the autotuner's choice stays and a warning is printed once.
+    """
+    num_tokens = hidden_states.shape[0]
+    for lo, hi, tile, cfg in _parse_fp4_moe_tactic_pin(spec):
+        if lo <= num_tokens <= hi:
+            break
+    else:
+        return chosen
+    pinned = [tile, cfg]
+    if pinned == list(chosen):
+        return chosen
+    hidden_size = hidden_states.shape[1] * 2
+    key = (num_tokens, hidden_size, kernel_runner.intermediate_size,
+           kernel_runner.local_num_experts, kernel_runner.top_k, tile, cfg)
+    valid = _fp4_moe_pin_valid.get(key)
+    if valid is None:
+        listed = kernel_runner.get_runner().get_valid_configs(
+            kernel_runner.top_k, hidden_size, kernel_runner.intermediate_size,
+            kernel_runner.local_num_experts, num_tokens)
+        valid = _fp4_moe_pin_valid[key] = any(
+            [int(t), int(c)] == pinned for t, c in listed)
+    if not valid:
+        logger.warning_once(
+            f"[fp4_block_scale_moe_runner] {_FP4_MOE_TACTIC_PIN_ENV}: tactic "
+            f"{pinned} is not valid for {num_tokens} tokens; keeping the "
+            f"autotuned {list(chosen)}",
+            key=("fp4_moe_tactic_pin_invalid", tile, cfg))
+        return chosen
+    logger.info_once(
+        f"[fp4_block_scale_moe_runner] {_FP4_MOE_TACTIC_PIN_ENV} active: "
+        f"{num_tokens} tokens run tactic {pinned} instead of the autotuned "
+        f"{list(chosen)} (pin spec {spec!r})",
+        key="fp4_moe_tactic_pin_active")
+    return pinned
+
+
 @torch.library.custom_op("trtllm::fp4_block_scale_moe_runner", mutates_args=())
 def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: Optional[torch.Tensor],
@@ -746,6 +829,11 @@ def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
         tuning_config_with_hook,
         input_tensors_for_tuner,
     )
+
+    pin_spec = os.environ.get(_FP4_MOE_TACTIC_PIN_ENV)
+    if pin_spec and best_tactic != -1 and not tuner.is_tuning_mode:
+        best_tactic = _pin_fp4_moe_tactic(pin_spec, kernel_runner,
+                                          hidden_states, best_tactic)
 
     input_tensors = input_tensors_for_tuner
     input_tensors[
