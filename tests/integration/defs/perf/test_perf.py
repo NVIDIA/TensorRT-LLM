@@ -20,7 +20,6 @@ TensorRT LLM perf tests
 # import_allowed_perf_config() below.
 __extra_import_path__ = ["."]
 
-import hashlib
 import json
 import os
 import re
@@ -2094,12 +2093,6 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         """
         escaped_label = self._test_param_labels.replace("+", "_").replace(
             ":", "_").replace(",", "_")
-        if len(os.fsencode(escaped_label)) > 240:
-            # Keep artifact names readable while bounding filesystem components.
-            digest = hashlib.sha256(
-                self._test_param_labels.encode()).hexdigest()[:16]
-            prefix = os.fsencode(escaped_label)[:200].decode(errors="ignore")
-            escaped_label = f"{prefix}_{digest}"
         return os.path.join(self._working_dir, "perf_engines", escaped_label)
 
     def _get_metrics(self) -> List[PerfTestMetric]:

@@ -87,6 +87,12 @@ _PERF_PRESETS = {
         'max_seq_len': 16384,
         'moe_config.backend': 'TRTLLM',
     },
+    'glm53_flash_dep4_mtp': {
+        'enable_attention_dp': True,
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'max_seq_len': 8192,
+    },
     'glm53_flash_nvfp4': {
         'disable_mm_encoder': True,
         'enable_chunked_prefill': True,
