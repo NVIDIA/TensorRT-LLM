@@ -8539,10 +8539,11 @@ class PyExecutor:
         120s cooldown before doing any real work.  On the slow path we
         drain pending GPU work, consume any in-flight ``previous_batch``
         (overlap loop only), suspend every active request, call
-        ``adjust()``, and resume.  Resume failures stay suspended; the
-        scheduler reactivates them through prepare_context /
-        try_allocate_generation on the next iteration, the same path it
-        uses today after eviction.
+        ``adjust()``, and resume.  A request whose resume is refused stays
+        suspended: one the scheduler still runs is reactivated through
+        prepare_context / try_allocate_generation on the next iteration, the
+        same path it uses after eviction; one that released its index slot
+        early only waits to be freed, which closes the suspended cache.
 
         This is the inline path used by ``_executor_loop`` and
         ``_executor_loop_overlap``, where consuming ``previous_batch`` is
@@ -8897,13 +8898,14 @@ class PyExecutor:
             suspended: List[Tuple[int, int, LlmRequest]]) -> None:
         """Resume the padding dummies suspended for ``adjust()``.
 
-        A real request that fails to resume is left suspended for the
-        scheduler to reactivate, but nothing reschedules a padding dummy,
-        and ``_get_or_create_padding_dummy`` returns a cached dummy without
-        checking that its cache is live.  A dummy left suspended would
-        therefore be padded into a batch with a torn-down block table, so
-        one that cannot be resumed is released and dropped from the runner
-        instead, falling back to lazy re-creation on a later padded step.
+        A real request that fails to resume is left suspended (for the
+        scheduler to reactivate, or until it is freed), but nothing
+        reschedules a padding dummy, and ``_get_or_create_padding_dummy``
+        returns a cached dummy without checking that its cache is live.  A
+        dummy left suspended would therefore be padded into a batch with a
+        torn-down block table, so one that cannot be resumed is released and
+        dropped from the runner instead, falling back to lazy re-creation on a
+        later padded step.
 
         The release goes through ``CUDAGraphRunner.release_padding_dummy`` so
         that every manager the dummy was registered with is covered, not just
