@@ -1,0 +1,207 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include "tensorrt_llm/common/config.h"
+
+#include <cstdint>
+#include <cuda_runtime_api.h>
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::csa2Indexer
+{
+
+//! Bitwise-exact SM103 (GB300) CSA2 sparse indexer, Top-K, metadata, and KV staging suite.
+//!
+//! Every entry point is fail-closed on non-SM103 GPUs or builds without sm_103a: callers check
+//! isSupported() and fall back to the architecture-portable CuTe-DSL / PyTorch path when false.
+
+constexpr int kSparseTopkWidth = 16384;
+constexpr int kSparseTopkK = 512;
+constexpr int kReindexMaxRows = 48;
+constexpr int kReindexWidth = 16384;
+constexpr int kReindexTopK = 512;
+constexpr int kReindexHeads = 32;
+constexpr int kIndexPageRows = 64;
+
+struct SparseTopkBlocksParams
+{
+    uint16_t const* logits{nullptr};      //!< BF16 [rows, 16384], 32-B aligned, stride % 16 == 0.
+    int32_t const* counts{nullptr};       //!< int32 [rows], contiguous.
+    int32_t const* sparseBlocks{nullptr}; //!< int32 [rows, >= 2048], unit inner stride.
+    int32_t* out{nullptr};                //!< int32 [rows, 512], 16-B aligned, stride % 4 == 0.
+    int64_t logitStride{0};
+    int64_t blkStride{0};
+    int64_t outStride{0};
+    int32_t rows{0};
+    bool enablePdl{false};
+};
+
+struct MappedRadixTopkParams
+{
+    uint16_t const* scores{nullptr};   //!< BF16 [rows, width], 16-B aligned, width <= 16384, width % 8 == 0.
+    int32_t const* counts{nullptr};    //!< int32 [rows], contiguous.
+    int32_t const* positions{nullptr}; //!< int32 [rows, >= width], unit inner stride.
+    int32_t* out{nullptr};             //!< int32 [rows, 512], contiguous.
+    int64_t scoreStride{0};
+    int64_t posStride{0};
+    int32_t rows{0};
+    int32_t width{0};
+    int32_t topK{0};
+    bool enablePdl{false};
+};
+
+struct PreMqaMetadataParams
+{
+    int32_t const* table{nullptr};     //!< int32 [requestCount, sourcePages].
+    int64_t const* tokenReq{nullptr};  //!< int64 [count], contiguous.
+    int64_t const* decodeVis{nullptr}; //!< int64 [count], contiguous.
+    int32_t* blocks{nullptr};          //!< int32 [count, pageCapacity].
+    int32_t* maskedBlocks{nullptr};    //!< Optional int32 [count, pageCapacity] with 0x80000000 on holes.
+    int32_t* ctx{nullptr};             //!< int32 [count].
+    int32_t* vis{nullptr};             //!< int32 [count].
+    uint8_t* valid{nullptr};           //!< bool/uint8 [count, pageCapacity].
+    int32_t* reqCtx{nullptr};          //!< Optional int32 [count / nextN] when splitHeads is true.
+    int32_t* schedule{nullptr};        //!< Optional int32 [numSms + 1, 2].
+    int64_t tableStride{0};
+    int64_t blocksStride{0};
+    int64_t maskedStride{0};
+    int64_t validStride{0};
+    int32_t count{0};
+    int32_t requestCount{0};
+    int32_t sourcePages{0};
+    int32_t contextRequests{0};
+    int32_t pageCapacity{0};
+    int32_t pps{0};
+    int32_t nextN{1};
+    int32_t numSms{0};
+    int32_t splitKv{256};
+    bool splitHeads{false};
+    bool emitSchedule{false};
+    bool vec4Ok{false};
+    bool maskedVec4Ok{false};
+    bool enablePdl{false};
+};
+
+struct ReindexSelectParams
+{
+    uint8_t const* q{nullptr};           //!< Packed MXFP4 [rows, 32, 64], contiguous, 16-B aligned.
+    int32_t const* sfQ{nullptr};         //!< int32 [rows, 32], contiguous.
+    uint32_t const* weights{nullptr};    //!< BF16 [rows, 32], contiguous.
+    uint8_t const* pages{nullptr};       //!< uint8 [P, 64, 1, 68], 16-B aligned.
+    int32_t const* table{nullptr};       //!< int32 [rows, cols], unit inner stride.
+    int32_t const* rowRequests{nullptr}; //!< int32 [rows], contiguous.
+    int32_t const* blocks{nullptr};      //!< int32 [rows, 2048], unit inner stride.
+    int32_t const* counts{nullptr};      //!< int32 [rows], contiguous.
+    int32_t const* positions{nullptr};   //!< int32 [rows, >= 16384], 16-B aligned.
+    int32_t* out{nullptr};               //!< int32 [rows, 512], contiguous.
+    int32_t rows{0};
+    int32_t tableStride{0};
+    int32_t blocksStride{0};
+    int32_t posStride{0};
+    int64_t pageStride{0};
+    bool enablePdl{false};
+};
+
+struct StageCompactDedupParams
+{
+    int64_t const* swaSlots{nullptr};    //!< int64 [count, swaWidth], unit inner stride.
+    int32_t const* mainLogical{nullptr}; //!< int32 [count, mainWidth], unit inner stride.
+    void const* requests{nullptr};       //!< int64 or int32 [count], contiguous.
+    int64_t const* visible{nullptr};     //!< int64 [count], contiguous.
+    int32_t const* table{nullptr};       //!< int32 [tableRows, tableCols], unit inner stride.
+    int32_t* reuseSwaTag{nullptr};       //!< int32 [count, capacity].
+    int32_t* srcDesc{nullptr};           //!< int32 [count, capacity].
+    int32_t* ownBlocks{nullptr};         //!< int32 [count].
+    int32_t* lengths{nullptr};           //!< int32 [count].
+    int32_t* indices{nullptr};           //!< int32 [count, capacity].
+    int64_t swaRowStride{0};
+    int64_t mainRowStride{0};
+    int64_t rtagRowStride{0};
+    int64_t descRowStride{0};
+    int64_t idxRowStride{0};
+    int64_t swaCapacity{0};
+    int64_t mainCapacity{0};
+    int32_t tableRows{0};
+    int32_t tableCols{0};
+    int64_t tableStride{0};
+    int32_t pageShift{0};
+    int32_t pageMask{0};
+    int64_t maxPositions{0};
+    int32_t bankExtra{0};
+    int32_t count{0};
+    int32_t swaWidth{0};
+    int32_t mainWidth{0};
+    int32_t capacity{0};
+    bool requestsInt64{true};
+    bool block8Aligned{false};
+    bool enablePdl{false};
+};
+
+struct StageDequantParams
+{
+    uint8_t const* swaPool{nullptr};     //!< uint8 [swaCapacity, swaStride], 16-B aligned.
+    uint8_t const* mainPool{nullptr};    //!< uint8 [mainCapacity, mainStride], 16-B aligned.
+    int64_t const* swaSlots{nullptr};    //!< int64 [count, swaWidth] (used on reuse).
+    int32_t const* srcDesc{nullptr};     //!< int32 [count, capacity] from StageCompactDedup.
+    int32_t const* reuseSwaTag{nullptr}; //!< int32 [count, capacity] from StageCompactDedup.
+    int32_t const* ownBlocks{nullptr};   //!< int32 [count] from StageCompactDedup.
+    uint8_t* primary{nullptr};           //!< E4M3 [count, 128, 512], 32-B aligned.
+    uint8_t* extra{nullptr};             //!< E4M3 [count, extraRows, 512], 32-B aligned.
+    uint32_t* counter{nullptr};          //!< uint32 [1].
+    float const* quantScale{nullptr};    //!< float32 [1] dynamic KV orig->quant scale.
+    float* stagedScales{nullptr};        //!< float32 [2] ping-pong scale tracker.
+    float const* qDequantScale{nullptr}; //!< float32 [1] Q quant->orig scale.
+    float const* dequantScale{nullptr};  //!< float32 [1] KV quant->orig scale.
+    float* bmm1Scale{nullptr};           //!< float32 [2].
+    float* bmm2Scale{nullptr};           //!< float32 [1].
+    uint8_t* qFixupTarget{nullptr};      //!< Optional E4M3 [qFixupChunks * 16], 16-B aligned.
+    float const* qFixupScale{nullptr};   //!< Optional float32 [1].
+    int64_t swaRowStride{0};
+    int64_t descRowStride{0};
+    int64_t rtagRowStride{0};
+    int64_t swaPoolStride{0};
+    int64_t mainPoolStride{0};
+    int64_t swaCapacity{0};
+    int32_t count{0};
+    int32_t swaWidth{0};
+    int32_t capacity{0};
+    int32_t extraRows{0};
+    int32_t slot{0};
+    int32_t qFixupChunks{0};
+    float softmaxScale{0.F};
+    bool main32BAligned{false};
+    bool reuse{false};
+    bool earlyTrigger{false};
+    bool pdlWait{false};
+};
+
+//! Whether the current device is SM103 and this build contains sm_103a images for these kernels.
+bool isSupported();
+
+void runSparseTopkBlocks(SparseTopkBlocksParams const& params, cudaStream_t stream);
+void runMappedRadixTopk(MappedRadixTopkParams const& params, cudaStream_t stream);
+void runPreMqaMetadata(PreMqaMetadataParams const& params, cudaStream_t stream);
+void runReindexSelect(ReindexSelectParams const& params, cudaStream_t stream);
+void runStageCompactDedup(StageCompactDedupParams const& params, cudaStream_t stream);
+void runStageDequant(StageDequantParams const& params, cudaStream_t stream);
+
+} // namespace kernels::csa2Indexer
+
+TRTLLM_NAMESPACE_END

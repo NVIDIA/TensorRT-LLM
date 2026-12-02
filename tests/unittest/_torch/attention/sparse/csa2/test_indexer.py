@@ -27,6 +27,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 
 from ._utils import _plan_indexer, _prediction_reference, _run_indexer, _run_modes, _selection_state
@@ -2731,3 +2732,176 @@ def test_batched_candidate_prefill_matches_per_request(monkeypatch, random, budg
     assert batched[2] == {"sparse_prefill": 1 if budget is None else 2, "sparse_paged": 1}
     assert per_request[3] == [(137, 169), (67, 211)]
     assert batched[3] == ([(204, 512)] if budget is None else [(137, 256), (67, 256)])
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(
+    not _sparse_kernels_available() or get_sm_version() != 103,
+    reason="SM103 TMA SparseTopK V2, Pre-MQA 4->1, and FullLogits require SM103",
+)
+@torch.inference_mode()
+def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch):
+    """Verify SM103 TMA SparseTopK V2, fused Pre-MQA metadata, and 2D FullLogits are bitwise exact."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.full_logits import full_logits_
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+        sparse_logits_topk_,
+        sparse_logits_topk_blocks_,
+    )
+    from tensorrt_llm.deep_gemm import fp8_fp4_paged_mqa_logits, get_paged_mqa_logits_metadata
+
+    assert torch.ops.trtllm.csa2_indexer_sm103_supported()
+    torch.manual_seed(202604)
+
+    # 1. TMA SparseTopK V2 vs CuTe-DSL sparse_logits_topk_ (including ties, +/-0, n <= 512, graph).
+    rows = 32
+    logits = torch.randn(rows, 16384, device="cuda", dtype=torch.bfloat16)
+    logits[0, :1024] = 0.0
+    logits[0, 1024:2048] = -0.0
+    logits[1, ::5] = 2.0
+    counts = torch.full((rows,), 16384, device="cuda", dtype=torch.int32)
+    counts[0] = 300
+    counts[1] = 512
+    counts[2] = 7777
+    sparse_blocks = (
+        torch.arange(2048, device="cuda", dtype=torch.int32)[None, :].expand(rows, -1).contiguous()
+        + torch.arange(rows, device="cuda", dtype=torch.int32)[:, None]
+    )
+    positions = (
+        sparse_blocks[:, :, None] * 8 + torch.arange(8, device="cuda", dtype=torch.int32)
+    ).reshape(rows, 16384)
+    out_sm103 = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+    out_dsl = torch.empty_like(out_sm103)
+    sparse_logits_topk_blocks_(logits, counts, sparse_blocks, out_sm103, pdl=True)
+    sparse_logits_topk_(logits, counts, positions, out_dsl, pdl=False)
+    assert torch.equal(out_sm103, out_dsl)
+
+    # 2. Pre-MQA 4->1 metadata vs _fill_indexer_descriptors + get_paged_mqa_logits_metadata
+    #    (both masked and unmasked, both split_heads=False and True, shrinking lengths).
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    n_reqs, next_n, src_pages, pps = 6, 4, 12, 4
+    count = n_reqs * next_n
+    owner_pages = src_pages * pps
+    table = torch.randint(0, 32, (n_reqs, src_pages), device="cuda", dtype=torch.int32)
+    table[:, 0] = torch.arange(n_reqs, device="cuda", dtype=torch.int32)
+    table[:, 2] = -1  # deterministic unbacked hole page to verify DEEPGEMM_MASKED_PAGE (1 << 30)
+    tok_req = torch.arange(n_reqs, device="cuda", dtype=torch.int64).repeat_interleave(next_n)
+    dec_vis = torch.tensor(
+        [100 + 300 * r + t for r in range(n_reqs) for t in range(next_n)],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    for split_heads in (False, True):
+        for with_masked in (False, True):
+            b_sm = torch.full((count, owner_pages), 99, device="cuda", dtype=torch.int32)
+            b_rf = torch.full_like(b_sm, 99)
+            m_sm = torch.full_like(b_sm, 99) if with_masked else None
+            m_rf = torch.full_like(b_sm, 99) if with_masked else None
+            c_sm = torch.empty((count, 1), device="cuda", dtype=torch.int32)
+            c_rf = torch.empty_like(c_sm)
+            v_sm = torch.empty(count, device="cuda", dtype=torch.int32)
+            v_rf = torch.empty_like(v_sm)
+            val_sm = torch.ones((count, owner_pages), device="cuda", dtype=torch.bool)
+            val_rf = torch.ones_like(val_sm)
+            rc_sm = torch.empty(n_reqs, device="cuda", dtype=torch.int32) if split_heads else None
+            sched_sm = torch.empty((num_sms + 1, 2), device="cuda", dtype=torch.int32)
+
+            torch.ops.trtllm.csa2_pre_mqa_metadata_sm103(
+                table,
+                tok_req,
+                dec_vis,
+                0,
+                pps,
+                b_sm,
+                c_sm.view(-1),
+                v_sm,
+                val_sm,
+                m_sm,
+                rc_sm,
+                sched_sm,
+                next_n,
+                num_sms,
+                256,
+                split_heads,
+                True,
+            )
+            from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+            csa2_kernel.fill_indexer_descriptors(
+                table, tok_req, dec_vis, 0, pps, b_rf, c_rf, v_rf, val_rf, m_rf
+            )
+            rc_rf = c_rf.view(-1, next_n)[:, -1].contiguous()
+            sched_rf = get_paged_mqa_logits_metadata(
+                rc_rf.view(-1, 1) if split_heads else c_rf.view(-1, next_n),
+                64,
+                num_sms,
+            )
+            assert torch.equal(b_sm, b_rf)
+            assert torch.equal(c_sm, c_rf)
+            assert torch.equal(v_sm, v_rf)
+            assert torch.equal(val_sm, val_rf)
+            if with_masked:
+                assert torch.equal(m_sm, m_rf)
+            if split_heads:
+                assert torch.equal(rc_sm, rc_rf)
+            assert torch.equal(sched_sm, sched_rf)
+
+    # 3. 2D FullLogits (num_reqs=1 and num_reqs=4) vs DeepGEMM fp8_fp4_paged_mqa_logits + mask.
+    for num_reqs in (1, 4):
+        fl_next_n = 4
+        fl_rows = num_reqs * fl_next_n
+        fl_pages = 16
+        width = fl_pages * 64
+        packed_k = pack_rows(
+            torch.randn(num_reqs * fl_pages * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+        )
+        index_pages = _index_pages_from_rows(packed_k)
+        q_raw = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        packed_q = pack_rows(q_raw.view(-1, 128), "index").view(fl_rows, 32, 68)
+        q_data = packed_q[:, :, :64].contiguous().view(torch.int8)
+        sf_q = packed_q[:, :, 64:].contiguous().view(torch.int32).reshape(fl_rows, 32)
+        w = torch.randn(fl_rows, 32, device="cuda", dtype=torch.float32)
+        bt = torch.arange(num_reqs * fl_pages, device="cuda", dtype=torch.int32).view(
+            num_reqs, fl_pages
+        )
+        valid_pages = torch.ones((fl_rows, fl_pages), device="cuda", dtype=torch.bool)
+        # Introduce one unbacked hole page in request 0 to verify in-kernel -inf masking.
+        valid_pages[:fl_next_n, 2] = False
+        masked_bt = bt.clone()
+        masked_bt[0, 2] = 1 << 30
+        vis = torch.tensor(
+            [
+                width - 10 * r - (fl_next_n - 1 - t)
+                for r in range(num_reqs)
+                for t in range(fl_next_n)
+            ],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        ctx = vis.clamp_min(1)
+        out_fl = torch.empty((fl_rows, width), device="cuda", dtype=torch.float32)
+        full_logits_(
+            q_data,
+            sf_q,
+            w,
+            index_pages,
+            bt[0] if num_reqs == 1 else bt,
+            ctx,
+            out_fl,
+            visible=vis,
+            valid=valid_pages,
+            num_reqs=num_reqs,
+        )
+        sched = get_paged_mqa_logits_metadata(ctx.view(num_reqs, fl_next_n), 64, num_sms)
+        out_dg = fp8_fp4_paged_mqa_logits(
+            (q_data.view(num_reqs, fl_next_n, 32, 64), sf_q.view(num_reqs, fl_next_n, 32)),
+            index_pages,
+            w,
+            ctx.view(num_reqs, fl_next_n),
+            masked_bt,
+            sched,
+            width,
+            page_mask=True,
+        )
+        for r in range(fl_rows):
+            vlen = int(vis[r].item())
+            assert torch.equal(out_fl[r, :vlen], out_dg[r, :vlen])

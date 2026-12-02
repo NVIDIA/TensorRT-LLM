@@ -13,6 +13,21 @@ PAGE_ROWS = 64
 HEADS = 32
 TOP_K = 512
 _FUSED_SELECT_MAX_ROWS = 19  # one wave of 8-CTA clusters on 152 SMs
+_SM103_FUSED_SELECT_MAX_ROWS = 48  # 1-wave multi-CTA/SM pipelined SM103 engine
+
+
+def _sm103_reindex_available() -> bool:
+    op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
+    return bool(op is not None and op())
+
+
+def fused_select_max_rows() -> int:
+    """Maximum decode row count eligible for single-launch fused ReindexSelect."""
+    if _FUSED_SELECT_MAX_ROWS <= 0:
+        return 0
+    if _sm103_reindex_available():
+        return max(_FUSED_SELECT_MAX_ROWS, _SM103_FUSED_SELECT_MAX_ROWS)
+    return _FUSED_SELECT_MAX_ROWS
 
 
 def cluster_for_rows(rows: int, num_sms: int, max_cluster: int) -> int:
@@ -971,41 +986,47 @@ _APPLIES: dict = {}
 def reindex_select_applies(rows: int, width: int, top_k: int) -> bool:
     """Whether a candidate consumer's decode rows take the fused launch: the shape fits and the
     two-launch path would select them with ``select_mapped_consumer_topk_``."""
-    if not 0 < rows <= _FUSED_SELECT_MAX_ROWS or width != WIDTH or top_k != TOP_K:
+    max_rows = fused_select_max_rows()
+    if not 0 < rows <= max_rows or width != WIDTH or top_k != TOP_K:
         return False
     device = torch.cuda.current_device()
-    key = (device, rows, width, top_k)
+    key = (device, rows, width, top_k, max_rows)
     cached = _APPLIES.get(key)
     if cached is not None:
         return cached
     cluster = 0
     try:
-        import cutlass  # noqa: F401
-
-        from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
-
         from . import decode_select
 
-        properties = torch.cuda.get_device_properties(device)
-        num_sms = properties.multi_processor_count
-        cluster = (
-            cluster_for_rows(rows, num_sms, decode_select._max_cluster_size())
-            if (properties.major, properties.minor) in ((10, 0), (10, 3), (10, 7))
-            else 0
-        )
-        ok = (
-            cluster > 0
-            and width % 32 == 0
-            and width <= decode_select._MAX_COLUMNS
-            and rows <= num_sms
-            and ops._radix_select_preferred(torch.bfloat16, width, rows)
-        )
-        if ok:
-            runner = ops.CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner
-            chunk, ctas, _ = runner._get_chunk_config(
-                ops._TORCH_TO_CUTLASS_DTYPE[torch.bfloat16], width, None, 256, rows
+        max_cluster = decode_select._max_cluster_size()
+        if _sm103_reindex_available() and rows <= _SM103_FUSED_SELECT_MAX_ROWS:
+            ok = max_cluster >= 8
+            cluster = 8 if ok else 0
+        else:
+            import cutlass  # noqa: F401
+
+            from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
+
+            properties = torch.cuda.get_device_properties(device)
+            num_sms = properties.multi_processor_count
+            cluster = (
+                cluster_for_rows(rows, num_sms, max_cluster)
+                if (properties.major, properties.minor) in ((10, 0), (10, 3), (10, 7))
+                else 0
             )
-            ok = ctas == 1 and chunk is not None and chunk >= width
+            ok = (
+                cluster > 0
+                and width % 32 == 0
+                and width <= decode_select._MAX_COLUMNS
+                and rows <= num_sms
+                and ops._radix_select_preferred(torch.bfloat16, width, rows)
+            )
+            if ok:
+                runner = ops.CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner
+                chunk, ctas, _ = runner._get_chunk_config(
+                    ops._TORCH_TO_CUTLASS_DTYPE[torch.bfloat16], width, None, 256, rows
+                )
+                ok = ctas == 1 and chunk is not None and chunk >= width
     except ImportError:
         ok = False
     _APPLIES[key] = ok
@@ -1039,22 +1060,13 @@ def reindex_select_(
     """Top-512 positions per row into ``output`` [R, 512] int32 from ``q`` [R, 32, 64] MXFP4 and
     index ``pages`` [P, 64, 1, 68]. Return False if there is no eligible cluster or if compilation
     would be required during capture."""
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_ptr
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     from .decode_select import _max_cluster_size
 
     rows = q.shape[0]
     if rows <= 0 or output.shape[1] != TOP_K:
         raise ValueError("CSA2 reindex select: unsupported shape")
-    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    max_cluster = _max_cluster_size()
-    if cluster is None:
-        cluster = cluster_for_rows(rows, num_sms, max_cluster)
-    if cluster not in (8, 16) or cluster > max_cluster or rows * cluster > num_sms:
-        return False
     for t, name in ((q, "q"), (sf_q, "sf_q"), (weights, "weights"), (output, "output")):
         if not t.is_contiguous():
             raise ValueError(f"CSA2 reindex select: {name} must be contiguous")
@@ -1065,6 +1077,47 @@ def reindex_select_(
     if positions.stride(0) % 4 or positions.data_ptr() % 16:
         raise ValueError("CSA2 reindex select: 16-byte aligned position rows")
     counts = counts.reshape(-1)
+    if not counts.is_contiguous():
+        counts = counts.contiguous()
+    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    max_cluster = _max_cluster_size()
+    # On SM103, rows that fit in 1 wave of CuTe-DSL CL=16/CL=8 (rows <= num_sms // 8)
+    # keep the CuTe-DSL cluster path; larger decode batches (num_sms // 8 < rows <= 48)
+    # use the 1-wave multi-CTA/SM pipelined SM103 engine instead of falling back to 2 launches.
+    dsl_cluster = cluster_for_rows(rows, num_sms, max_cluster) if cluster is None else cluster
+    if (
+        _sm103_reindex_available()
+        and rows <= _SM103_FUSED_SELECT_MAX_ROWS
+        and max_cluster >= 8
+        and cluster is None
+        and dsl_cluster == 0
+        and q.data_ptr() % 16 == 0
+        and pages.data_ptr() % 16 == 0
+    ):
+        row_req_c = row_requests if row_requests.is_contiguous() else row_requests.contiguous()
+        torch.ops.trtllm.csa2_reindex_select_sm103(
+            q,
+            sf_q,
+            weights,
+            pages,
+            table,
+            row_req_c,
+            blocks,
+            counts,
+            positions,
+            output,
+            bool(get_env_enable_pdl()),
+        )
+        return True
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    cluster = dsl_cluster
+    if cluster not in (8, 16) or cluster > max_cluster or rows * cluster > num_sms:
+        return False
     key = (num_sms, cluster, q.device.index)
     gmem = cute.AddressSpace.gmem
     args = (

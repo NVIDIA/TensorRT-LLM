@@ -196,3 +196,124 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
     monkeypatch.setattr(rs, "_APPLIES", {})
     assert torch.equal(forward(True), expected)
     assert not calls
+
+
+def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """All SM103 fast-path gates fail closed cleanly on non-SM103 GPUs or builds."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import full_logits as fl
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
+        sparse_logits_topk_dsl as topk_dsl,
+    )
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False, raising=False
+    )
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+
+    assert not rs._sm103_reindex_available()
+    assert rs.fused_select_max_rows() == rs._FUSED_SELECT_MAX_ROWS
+    assert not topk_dsl._sm103_sparse_topk_available()
+    assert not fl.full_logits_covers(4, 2, 32, True)
+
+    dummy_scores = torch.empty((4, 16384), dtype=torch.bfloat16)
+    dummy_blocks = torch.empty((4, 2048), dtype=torch.int32)
+    dummy_out = torch.empty((4, 512), dtype=torch.int32)
+    assert not decode_select._sm103_mapped_radix_available(dummy_scores, 512)
+    assert not topk_dsl.sparse_logits_topk_blocks_supported(
+        dummy_scores, dummy_blocks, 512, dummy_out
+    )
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(
+    not _sparse_kernels_available() or get_sm_version() != 103,
+    reason="SM103 native ReindexSelect and MappedRadixTopK cl22 require SM103",
+)
+@pytest.mark.parametrize("rows", [6, 24, 48])
+@torch.inference_mode()
+def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, rows):
+    """SM103 1-wave ReindexSelect (M=6/24/48) and MappedRadixTopK cl22 match references bit-for-bit."""
+    assert torch.ops.trtllm.csa2_indexer_sm103_supported()
+    torch.manual_seed(4403 + rows)
+    next_n = 6
+    requests = rows // next_n
+    page = 128
+    width = 24576
+    layout = _sparse_candidate_layout(NBLK, SB, topk=TOP_K)
+    manager = _StridedOwner(
+        layout, pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
+    )
+    manager.max_total_draft_tokens = next_n - 1
+    q, _, weights = _projected(rows)
+    metadata = CSA2TrtllmMetadata(max_num_requests=requests, max_num_tokens=rows)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = True
+    metadata.csa2_kv_sources = {0: 0, 1: 0}
+    metadata.csa2_num_context_requests = 0
+    metadata.csa2_request_query_ranges = [(r * next_n, (r + 1) * next_n) for r in range(requests)]
+    metadata.csa2_request_start_positions = [width - next_n - 512 * r for r in range(requests)]
+    metadata.csa2_request_lengths = [next_n] * requests
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: page}
+    table = torch.stack([torch.randperm(width // page, device="cuda") for _ in range(requests)]).to(
+        torch.int32
+    )
+    row_req = torch.arange(requests, device="cuda").repeat_interleave(next_n)
+    visible = torch.tensor(
+        [width - 512 * r - next_n + i + 1 for r in range(requests) for i in range(next_n)],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    metadata.csa2_global_page_tables = {0: table}
+    metadata.csa2_visible_lengths = {0: visible, 1: visible}
+    metadata.csa2_token_requests = row_req.to(torch.int64)
+    metadata.csa2_decode_row_requests = row_req.to(torch.int32)
+    metadata.csa2_indices = {}
+    metadata.csa2_candidates = {}
+    metadata.csa2_candidate_blocks = {}
+    metadata.csa2_candidate_counts = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    state = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(rows, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q,
+        index_weights=weights,
+    )
+    source = CSA2Indexer(layout, 0, 32, 128)
+    consumer = CSA2Indexer(layout, 1, 32, 128)
+
+    # Compare SM103 1-wave ReindexSelect against the 2-launch CuTe-DSL reference.
+    metadata._csa2_forward_serial = 1
+    source(state, 0, rows)
+    sm103_out = consumer(state, 0, rows).clone()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rs, "_FUSED_SELECT_MAX_ROWS", 0)
+        patch.setattr(decode_select, "_sm103_mapped_radix_available", lambda *a: False)
+        metadata._csa2_forward_serial = 2
+        source(state, 0, rows)
+        ref_out = consumer(state, 0, rows).clone()
+    assert torch.equal(sm103_out, ref_out)
+
+    # Also test MappedRadixTopK cl22 directly with ties, +/-0.0, and partial counts (<= 512 and > 512).
+    scores = torch.randn(rows, 16384, device="cuda", dtype=torch.bfloat16)
+    scores[0, :2048] = 0.0
+    scores[0, 2048:4096] = -0.0
+    scores[1, ::3] = 1.5
+    counts = torch.full((rows,), 16384, device="cuda", dtype=torch.int32)
+    counts[0] = 512
+    counts[1] = 257
+    counts[2] = 9001
+    positions = (
+        torch.arange(16384, device="cuda", dtype=torch.int32)[None, :].expand(rows, -1).contiguous()
+    )
+    out_cl22 = torch.empty((rows, TOP_K), device="cuda", dtype=torch.int32)
+    out_ref = torch.empty_like(out_cl22)
+    decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_cl22)
+    with monkeypatch.context() as patch:
+        patch.setattr(decode_select, "_sm103_mapped_radix_available", lambda *a: False)
+        decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_ref)
+    assert torch.equal(out_cl22, out_ref)
