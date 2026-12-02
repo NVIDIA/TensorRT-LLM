@@ -811,7 +811,7 @@ class _PersistentLoRAParamState:
     weight_param: torch.nn.Parameter
     original_weight: torch.Tensor
     merged_weight: torch.Tensor
-    scale_params: Dict[str, torch.nn.Parameter] = field(default_factory=dict)
+    scale_params: Dict[str, torch.Tensor] = field(default_factory=dict)
     original_scales: Dict[str, torch.Tensor] = field(default_factory=dict)
     merged_scales: Dict[str, torch.Tensor] = field(default_factory=dict)
     linear_module: Optional[Linear] = None
@@ -884,6 +884,7 @@ class _PersistentLoRAWeightCache:
 
             param = state[param_name]
             base = param_name.rsplit(".weight", 1)[0]
+            linear_mod = module_dict.get(base)
 
             if param.shape == delta.shape:
                 if param.dtype in _FP8_DTYPES:
@@ -917,6 +918,22 @@ class _PersistentLoRAWeightCache:
                         rowwise=is_rowwise,
                     )
                     new_scale = _scale_like(new_scale, ws_param.data)
+                    scale_params: Dict[str, torch.Tensor] = {scale_key: ws_param}
+                    original_scales = {scale_key: ws_param.data}
+                    merged_scales = {scale_key: new_scale}
+                    block_scale_key = f"{base}.weight_scale_block128"
+                    block_scale = getattr(linear_mod, "weight_scale_block128", None)
+                    if block_scale is not None:
+                        merged_block_scale = (
+                            inverse_transform_sf(new_scale, mn=out_f, k=in_f)
+                            if is_packed
+                            else new_scale
+                        )
+                        scale_params[block_scale_key] = block_scale
+                        original_scales[block_scale_key] = block_scale.data
+                        merged_scales[block_scale_key] = _scale_like(
+                            merged_block_scale.contiguous(), block_scale
+                        )
 
                     entries.append(
                         _PersistentLoRAParamState(
@@ -925,9 +942,9 @@ class _PersistentLoRAWeightCache:
                             weight_param=param,
                             original_weight=param.data,
                             merged_weight=qw,
-                            scale_params={scale_key: ws_param},
-                            original_scales={scale_key: ws_param.data},
-                            merged_scales={scale_key: new_scale},
+                            scale_params=scale_params,
+                            original_scales=original_scales,
+                            merged_scales=merged_scales,
                         )
                     )
                 else:
@@ -946,10 +963,19 @@ class _PersistentLoRAWeightCache:
                 continue
 
             if (
-                param.ndim == 2
+                param.dtype == torch.uint8
+                and param.ndim == 2
                 and delta.ndim == 2
-                and param.shape[0] == delta.shape[0]
-                and param.shape[1] * 2 == delta.shape[1]
+                and (
+                    (param.shape[0] == delta.shape[0] and param.shape[1] * 2 == delta.shape[1])
+                    or (
+                        requantize_fp4
+                        and isinstance(linear_mod, Linear)
+                        and delta.shape == (linear_mod.out_features, linear_mod.in_features)
+                        and param.shape[0] >= delta.shape[0]
+                        and param.shape[1] * 2 >= delta.shape[1]
+                    )
+                )
             ):
                 scale_key = f"{base}.weight_scale"
                 scale2_key = f"{base}.weight_scale_2"
@@ -961,7 +987,7 @@ class _PersistentLoRAWeightCache:
 
                 ws_param = state[scale_key]
                 ws2_param = state[scale2_key]
-                out_features, in_features = delta.shape
+                out_features, in_features = param.shape[0], param.shape[1] * 2
 
                 bf16 = _dequantize_fp4_weight(
                     param.data,
@@ -970,9 +996,8 @@ class _PersistentLoRAWeightCache:
                     out_features,
                     in_features,
                 )
-                bf16.add_(delta.to(bf16.device, bf16.dtype))
+                bf16[: delta.shape[0], : delta.shape[1]].add_(delta.to(bf16.device, bf16.dtype))
 
-                linear_mod = module_dict.get(base)
                 if linear_mod is None or not isinstance(linear_mod, Linear):
                     raise RuntimeError(
                         f"Packed FP4 persistent LoRA state: could not find "

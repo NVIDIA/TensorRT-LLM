@@ -91,6 +91,7 @@ class LTX23TwoStagesPipeline(LTX23Pipeline):
                 "CPU offloading is not supported."
             )
         self._lora_state = "original"
+        self._distilled_lora_deltas: dict[str, torch.Tensor] = {}
         super().__init__(pipeline_config)
 
     def _setup_cuda_graphs(self) -> None:
@@ -110,7 +111,7 @@ class LTX23TwoStagesPipeline(LTX23Pipeline):
         skip_components: list | None = None,
         **kwargs,
     ) -> None:
-        """Load base components, the upsampler and resident LoRA weight states.
+        """Load base components, the upsampler and CPU LoRA deltas.
 
         Args:
             checkpoint_dir: Directory containing the base model checkpoint.
@@ -139,20 +140,38 @@ class LTX23TwoStagesPipeline(LTX23Pipeline):
             self.spatial_upsampler = _load_spatial_upsampler(
                 str(upsampler_path), device, self.dtype, strict=True
             ).eval()
-            deltas = lora.result()
-            if not deltas:
+            self._distilled_lora_deltas = lora.result()
+            if not self._distilled_lora_deltas:
                 raise ValueError("Distilled LoRA did not match any LTX-2.3 transformer weights.")
-            # Keep both weight storages resident for CUDA graph replay.
-            self._lora_weights = _PersistentLoRAWeightCache.build(
-                self.transformer,
-                deltas,
+
+    def post_load_weights(self) -> None:
+        """Build LoRA states against finalized quantized parameters before compilation."""
+        super().post_load_weights()
+        if not self._distilled_lora_deltas:
+            return
+        entries = []
+        for _, model in self.transformer_quant_models("transformer"):
+            cache = _PersistentLoRAWeightCache.build(
+                model,
+                self._distilled_lora_deltas,
                 requantize_fp4=True,
                 lora_compute_dtype=torch.bfloat16,
             )
-            if self._lora_weights.applied_count != len(deltas):
+            if cache.applied_count != len(self._distilled_lora_deltas):
                 raise ValueError("Not every LTX-2.3 distilled LoRA delta could be applied.")
-            self._lora_weights.bind_original()
-            logger.info(f"LTX-2.3 two-stage: {len(deltas)} resident LoRA weight pairs loaded.")
+            entries.extend(cache._entries)
+        self._lora_weights = _PersistentLoRAWeightCache(entries)
+        self._lora_weights.bind_original()
+        self._distilled_lora_deltas.clear()
+        logger.info(
+            f"LTX-2.3 two-stage: {self._lora_weights.applied_count} resident LoRA weight pairs loaded."
+        )
+
+    def _validate_quant_ignore_steps(self, num_steps: int) -> None:
+        """Validate exclusions against the complete generation/refinement schedule."""
+        if not getattr(self, "_quant_ignore_step_offset", 0):
+            num_steps += len(_STAGE_2_SIGMAS) - 1
+        super()._validate_quant_ignore_steps(num_steps)
 
     @torch.inference_mode()
     def forward(
@@ -238,7 +257,8 @@ class LTX23TwoStagesPipeline(LTX23Pipeline):
         try:
             self._lora_weights.bind_merged()
             self._lora_state = "merged"
-            refined = self._refine_video(stage_1, video, frame_rate)
+            with self.transformer_quant_stage(ignore_steps_offset=len(self.scheduler.timesteps)):
+                refined = self._refine_video(stage_1, video, frame_rate)
         finally:
             self._lora_weights.bind_original()
             self._lora_state = "original"
@@ -296,7 +316,8 @@ class LTX23TwoStagesPipeline(LTX23Pipeline):
             dtype=stage_1.audio.dtype,
             generator=stage_1.generator,
         )
-        text_cache = self.transformer.prepare_text_cache(
+        text_cache = self.prepare_transformer_inputs(
+            "prepare_text_cache",
             video_context=stage_1.video_context,
             video_context_mask=stage_1.context_mask,
             video_positions=positions,
@@ -331,7 +352,7 @@ class LTX23TwoStagesPipeline(LTX23Pipeline):
                 video=video_mod,
                 # Cross-modality gates use the other stream's sigma.
                 audio=replace(audio_mod, cross_modality_sigma=timestep),
-                text_cache=text_cache,
+                text_cache=self.resolve_transformer_inputs(text_cache),
                 timestep=sigma.new_tensor(0.0),
             )
             # Match upstream's BF16 X0Model and to_velocity rounding boundaries.
