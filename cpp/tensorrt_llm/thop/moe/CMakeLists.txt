@@ -18,3 +18,12 @@
 # TORCH_LIBRARY(trtllm) block.
 file(GLOB_RECURSE SRC_CPP CONFIGURE_DEPENDS *.cpp)
 target_sources(th_common_moe PRIVATE ${SRC_CPP})
+
+tllm_extend_th_common_family(
+  th_common_moe
+  LINK_LIBRARIES
+  tllm::kernel_moe_prepare
+  tllm::kernel_moe_communication
+  tllm::kernel_moe_load_balance
+  tllm::runtime_moe_load_balance
+  tllm::runtime_host_accessible_memory)

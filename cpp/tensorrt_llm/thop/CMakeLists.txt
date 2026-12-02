@@ -66,25 +66,7 @@ target_link_libraries(
   PRIVATE tllm::common_fp8 tllm::kernel_quantization
           tllm::kernel_activation_quantization)
 
-function(add_th_common_family target)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" ""
-                        "SOURCES;LINK_LIBRARIES;OBJECT_LIBRARIES")
-  if(ARG_UNPARSED_ARGUMENTS
-     OR ARG_KEYWORDS_MISSING_VALUES
-     OR NOT ARG_SOURCES)
-    message(FATAL_ERROR "${target}: specify SOURCES and valid family arguments")
-  endif()
-  add_library(${target} OBJECT ${ARG_SOURCES})
-  set_property(TARGET ${target} PROPERTY POSITION_INDEPENDENT_CODE ON)
-  set_target_properties(${target} PROPERTIES CXX_STANDARD 20
-                                             CXX_STANDARD_REQUIRED ON)
-  target_link_libraries(
-    ${target} PRIVATE tllm::torch_utils ${ARG_LINK_LIBRARIES}
-                      ${ARG_OBJECT_LIBRARIES})
-  foreach(backend IN LISTS ARG_OBJECT_LIBRARIES)
-    target_sources(${target} INTERFACE $<TARGET_OBJECTS:${backend}>)
-  endforeach()
-endfunction()
+include(thopComponents.cmake)
 
 add_th_common_family(
   th_common_attention
@@ -130,7 +112,6 @@ add_th_common_family(
   tllm::kernel_cache_indexing
   tllm::kernel_indexer
   tllm::kernel_tensor_operations
-  tllm::kernel_minimax_m3
   trtllm_gen_fmha_interface
   OBJECT_LIBRARIES
   decoder_attention_src
@@ -138,9 +119,7 @@ add_th_common_family(
   kda_decode_src
   kimi_k3_attn_res_src
   csa2_sparse_context_src
-  csa2_sparse_decode_src
-  minimax_m3_attn_src
-  minimax_m3_sm107_src)
+  csa2_sparse_decode_src)
 add_library(tllm::torch_attention ALIAS th_common_attention)
 target_include_directories(th_common_attention
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
@@ -204,29 +183,18 @@ add_th_common_family(
   tllm::kernel_fp8_block_scale_gemm
   tllm::kernel_tiny_gemm
   fb_gemm_src
+  tllm::kernel_low_latency_gemm
+  tllm::kernel_fp4_gemm
+  ws_layernorm_src
+  fusedGatedRMSNormQuant_src
   OBJECT_LIBRARIES
   trtllm_gen_gemm
   trtllm_gen_gemm_gated_act
   trtllm_gen_batched_gemm
-  ws_layernorm_src
-  fusedGatedRMSNormQuant_src
   groupRmsNormKernels_src
   marlin_src
   dsv3_min_latency_kernels)
 add_library(tllm::torch_gemm_quant ALIAS th_common_gemm_quant)
-if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
-  target_link_libraries(th_common_gemm_quant PRIVATE low_latency_gemm_src)
-else()
-  target_link_libraries(th_common_gemm_quant
-                        PRIVATE ${INTERNAL_CUTLASS_KERNELS_TARGET})
-endif()
-if(USING_OSS_CUTLASS_FP4_GEMM)
-  target_link_libraries(th_common_gemm_quant PRIVATE fp4_gemm_src)
-else()
-  target_link_libraries(th_common_gemm_quant
-                        PRIVATE ${INTERNAL_CUTLASS_KERNELS_TARGET})
-endif()
-
 # TODO: th_common_moe does not compile with USING_OSS_CUTLASS_MOE_GEMM=OFF
 # because moe/utils/moeUtilOp.cpp depends on OSS-specific MoE utility types and
 # function signatures.
@@ -243,14 +211,9 @@ add_th_common_family(
   tllm::common_environment
   tllm::kernel_moe
   tllm::kernel_moe_custom_routing
-  tllm::kernel_moe_prepare
-  tllm::kernel_moe_communication
-  tllm::kernel_moe_load_balance
   tllm::kernel_quantization
   tllm::kernel_fp8_block_scale_gemm
   tllm::kernel_grouped_gemm
-  tllm::runtime_moe_load_balance
-  tllm::runtime_host_accessible_memory
   tllm::runtime_distributed
   pg_utils
   OBJECT_LIBRARIES
@@ -327,15 +290,10 @@ add_th_common_family(
   LINK_LIBRARIES
   tllm::kernel_recurrent
   tllm::common_cuda
+  OBJECT_LIBRARIES
   causalConv1d_src
   selective_scan_src
   mamba2_mtp_ssm_cache_src)
-# Object-library dependencies need their objects forwarded to final consumers.
-target_sources(
-  th_common_sequence
-  INTERFACE $<TARGET_OBJECTS:causalConv1d_src>
-            $<TARGET_OBJECTS:selective_scan_src>
-            $<TARGET_OBJECTS:mamba2_mtp_ssm_cache_src>)
 add_library(tllm::torch_sequence ALIAS th_common_sequence)
 
 add_th_common_family(
@@ -361,6 +319,7 @@ add_th_common_family(
   tllm::kernel_cache_indexing
   trtllm_gen_fmha
   trtllm_gen_fmha_interface)
+# The runner headers require the interface definitions to match backend layouts.
 add_library(tllm::torch_visual_gen ALIAS th_common_visual_gen)
 
 add_th_common_family(
@@ -402,16 +361,9 @@ set_property(TARGET th_common PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_target_properties(th_common PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED
                                                            ON)
 target_link_libraries(
-  th_common
-  PRIVATE ${TORCH_LIBRARIES}
-          th_utils
-          ${Python3_LIBRARIES}
-          ${SHARED_TARGET}
-          kernels_src
-          pg_utils
-          th_tensor_allocators
-          th_cublas
-          th_quantization)
+  th_common PRIVATE ${TORCH_LIBRARIES} th_utils ${Python3_LIBRARIES}
+                    ${SHARED_TARGET} kernels_src)
+tllm_link_th_common_families(th_common)
 
 if(BUILD_DEEP_GEMM)
   target_compile_definitions(th_common_decoding
@@ -455,4 +407,3 @@ if(NOT WIN32)
   set_target_properties(
     th_common PROPERTIES LINK_FLAGS "${AS_NEEDED_FLAG} ${UNDEFINED_FLAG}")
 endif()
-target_link_libraries(th_common PRIVATE context_attention_src)
