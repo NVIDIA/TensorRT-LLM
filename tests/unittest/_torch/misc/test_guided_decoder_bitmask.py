@@ -13,11 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
+from queue import Queue
 from typing import List
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch import hostfunc as hostfunc_module
 from tensorrt_llm._torch.pyexecutor import guided_decoder as guided_decoder_module
 from tensorrt_llm._torch.pyexecutor.guided_decoder import (
     CapturableGuidedDecoder,
@@ -333,6 +336,135 @@ def test_disagg_init_failure_is_skipped_by_rollback(monkeypatch):
     decoder._rollback_draft_tokens(requests)
 
     assert decoder.grammar_matchers[0] is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("max_num_draft_tokens", "expected_token_mask"),
+    [pytest.param(2, [0, 1], id="two-requests"), pytest.param(1, [0, 1, 0], id="three-requests")],
+)
+def test_capturable_draft_bitmask_mixed_batch(
+    monkeypatch: pytest.MonkeyPatch, max_num_draft_tokens: int, expected_token_mask: list[int]
+) -> None:
+    monkeypatch.setattr(
+        hostfunc_module,
+        "launch_hostfunc",
+        lambda callback, decoder, draft_step: callback(decoder, draft_step),
+    )
+    batch_size = len(expected_token_mask)
+    constrained = _generation_request(is_draft=False, draft_tokens=[12], seq_slot=1)
+    batch = [
+        GuidedRequest(seq_slot=slot, is_generation_in_progress_state=True)
+        for slot in range(batch_size)
+    ]
+    batch[1] = constrained
+    requests = GuidedRequests(
+        batch, num_contexts=0, num_generations=batch_size, max_num_draft_tokens=max_num_draft_tokens
+    )
+
+    # The constructor allocates CUDA buffers. The callbacks only need host state.
+    decoder = CapturableGuidedDecoder.__new__(CapturableGuidedDecoder)
+    decoder.requests_hostfunc = requests
+    decoder.vocab_size_padded = 64
+    num_rows = batch_size * (max_num_draft_tokens + 1)
+    decoder.bitmask_host = torch.zeros((num_rows, decoder.bitmask_size), dtype=torch.int32)
+    decoder.token_mask_host = torch.full((num_rows,), -1, dtype=torch.int32)
+    decoder.new_tokens = torch.empty((max_num_draft_tokens + 1, batch_size), dtype=torch.int32)
+    decoder.num_accepted_tokens = torch.full((batch_size,), 2, dtype=torch.int32)
+    decoder.num_advanced_tokens = [2] * batch_size
+    decoder.num_guided_tokens = [0] * batch_size
+    decoder.num_advanced_draft_tokens = [0] * batch_size
+    decoder.is_draft_terminated = [False] * batch_size
+    decoder.init_failed_requests = []
+    decoder.grammar_matchers = [None] * batch_size
+    decoder.grammar_matchers[1] = _ScriptedMatcher([True] * max_num_draft_tokens)
+
+    for draft_step in range(max_num_draft_tokens):
+        decoder.new_tokens[0] = torch.arange(batch_size, dtype=torch.int32) + 20 + draft_step
+        decoder.fetch_draft_batch(draft_step=draft_step)
+
+        assert decoder._build(requests) == []
+        assert decoder.token_mask_host[:batch_size].tolist() == expected_token_mask
+        assert requests.num_bitmask_tokens == batch_size
+        assert decoder.bitmask_host[1].tolist() == [1, 0]
+        assert all(req.is_draft for req in requests)
+        assert constrained.new_token == 21 + draft_step
+        assert constrained.num_accepted_draft_tokens == 1
+        assert batch[0].new_token is None
+        assert batch[0].num_accepted_draft_tokens is None
+
+
+@pytest.fixture
+def cpu_capturable_decoder(monkeypatch: pytest.MonkeyPatch) -> CapturableGuidedDecoder:
+    monkeypatch.setattr(
+        hostfunc_module,
+        "launch_hostfunc",
+        lambda callback, *args, **kwargs: callback(*args, **kwargs),
+    )
+    decoder = CapturableGuidedDecoder.__new__(CapturableGuidedDecoder)
+    decoder.queue = Queue()
+    decoder._num_added_batches = 0
+    decoder.requests_hostfunc = None
+    decoder._last_target_requests_hostfunc = None
+    return decoder
+
+
+@pytest.mark.cpu_only
+def test_capturable_warmup_restores_target_batch(
+    cpu_capturable_decoder: CapturableGuidedDecoder,
+) -> None:
+    decoder = cpu_capturable_decoder
+    decoder.requests = GuidedRequests(
+        [GuidedRequest(seq_slot=slot, is_generation_in_progress_state=True) for slot in range(2)],
+        num_contexts=0,
+        num_generations=2,
+        max_num_draft_tokens=1,
+    )
+    decoder.new_tokens = torch.tensor([[20, 21], [22, 23]], dtype=torch.int32)
+    decoder.num_accepted_tokens = torch.ones(2, dtype=torch.int32)
+    decoder._hand_over_batch(has_new_tokens=False)
+
+    decoder.fetch_batch()
+    decoder.fetch_draft_batch(draft_step=0)
+    assert decoder.requests_hostfunc.num_bitmask_tokens == 2
+
+    assert decoder.queue.empty()
+    decoder.fetch_batch()
+    assert decoder.requests.num_bitmask_tokens == 4
+    assert decoder.requests_hostfunc.num_bitmask_tokens == 4
+    decoder.fetch_draft_batch(draft_step=0)
+    assert decoder.requests_hostfunc.num_bitmask_tokens == 2
+
+    decoder.stream = Mock()
+    decoder.reset_warmup_state()
+    decoder.fetch_batch()
+    assert decoder.requests_hostfunc is None
+
+
+@pytest.mark.cpu_only
+def test_capturable_target_snapshot_preserves_fetched_tokens(
+    cpu_capturable_decoder: CapturableGuidedDecoder,
+) -> None:
+    decoder = cpu_capturable_decoder
+    request = _generation_request(is_draft=False, draft_tokens=[12])
+    request.prev_seq_slot = 0
+    decoder.requests = GuidedRequests(
+        [request], num_contexts=0, num_generations=1, max_num_draft_tokens=1
+    )
+    decoder.new_tokens = torch.tensor([[20], [21]], dtype=torch.int32)
+    decoder._hand_over_batch(has_new_tokens=True)
+
+    decoder.fetch_batch()
+    fetched = decoder.requests_hostfunc.requests[0]
+    assert (fetched.new_token, fetched.draft_tokens) == (20, [21])
+    assert (request.new_token, request.draft_tokens) == (11, [12])
+    fetched.draft_tokens.append(22)
+    decoder.new_tokens.fill_(0)
+
+    decoder.fetch_batch()
+    restored = decoder.requests_hostfunc.requests[0]
+    assert (restored.new_token, restored.draft_tokens) == (20, [21])
+    assert decoder.requests_hostfunc.batch_id == decoder.last_added_batch_id == 1
 
 
 # --- capturable decoder: failures travel through the host functions ------------
