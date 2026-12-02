@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from mpi4py import MPI
 from profiler_test_utils import decode_profiler_metadata, select_regions
 
 from tensorrt_llm import _profiler as profiler
@@ -482,7 +483,7 @@ def test_world_typed_broadcast_preserves_parent_root_and_int64_buffer(
 
     def bcast(buf: list[object], *, root: int) -> None:
         assert root == 5
-        assert buf[1] == communicator.MPI.INT64_T
+        assert buf[1] == MPI.INT64_T
         array = cast(np.ndarray, buf[0])
         assert array.dtype == np.int64 and array.flags.c_contiguous
         np.testing.assert_array_equal(array, [3, 4])
@@ -525,7 +526,7 @@ def test_typed_broadcast_retains_tp_then_cp_and_int64_buffer(
         comm.Get_group.return_value = _MpiGroup(members)
 
         def bcast(buf: list[object], *, root: int, label: str = name) -> None:
-            assert buf[1] == communicator.MPI.INT64_T
+            assert buf[1] == MPI.INT64_T
             arr = cast(np.ndarray, buf[0])
             calls.append((label, root, str(arr.dtype)))
             arr[:] += 1
@@ -615,7 +616,7 @@ def test_direct_collective_preserves_reduction_and_root(
             else mpi_dist.tp_allreduce(7, communicator.ReduceOp.MAX)
         )
         assert result is comm.allreduce.return_value
-        comm.allreduce.assert_called_once_with(7, communicator.MPI.MAX)
+        comm.allreduce.assert_called_once_with(7, MPI.MAX)
         assert _fields(record)["mpi.reduce_op"] == 3
     elif operation == "pp_broadcast":
         assert mpi_dist.pp_broadcast("x", root=1) is comm.bcast.return_value
@@ -645,7 +646,7 @@ def test_typed_allgather_uses_one_int64_collective(
     setattr(mpi_dist, f"_{group_name}_comm", subcomm)
 
     def allgather(send: list[object], recv: list[object]) -> None:
-        assert send[1] == recv[1] == communicator.MPI.INT64_T
+        assert send[1] == recv[1] == MPI.INT64_T
         np.testing.assert_array_equal(send[0], [3, 4])
         cast(np.ndarray, recv[0])[:] = [3, 4, 5, 6]
 
@@ -807,6 +808,7 @@ def _profile_mpi_rank() -> None:
     ):
         gathered = mpi_dist.tp_allgather(rank, small_payload=True)
         gathered_ints = mpi_dist.tp_allgather_int64([rank])
+        received: object = None
         if rank == 0:
             mpi_dist.send_object({"value": 7}, 1, tag=17)
         else:
