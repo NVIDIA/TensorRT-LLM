@@ -661,6 +661,30 @@ class TestOpenAIChatIntegration:
         assert postproc.chat_template_kwargs["enable_thinking"] is thinking
         assert postproc.tool_parser_grammar_constrained is True
 
+    @pytest.mark.parametrize(("second_tool_strict", "constrained"), [(True, True), (False, False)])
+    def test_strict_auto_marks_calls_constrained_only_when_all_tools_are(
+        self, required_chat_client, second_tool_strict, constrained
+    ):
+        client, server, rendered = required_chat_client
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        body = self.required_body()
+        body["tool_choice"] = "auto"
+        body["tools"] = [
+            {"type": "function", "function": {"name": "a", "parameters": params, "strict": True}},
+            {
+                "type": "function",
+                "function": {"name": "b", "parameters": params, "strict": second_tool_strict},
+            },
+        ]
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        assert rendered["generation"]["sampling_params"].guided_decoding is not None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        # A non-strict tool's parameters are free-form and may be left open.
+        assert postproc.tool_parser_grammar_constrained is constrained
+
     @pytest.mark.parametrize("backend", [None, "llguidance", "xgrammar"])
     def test_named_tool_choice_needs_xgrammar(self, required_chat_client, backend):
         client, server, rendered = required_chat_client
