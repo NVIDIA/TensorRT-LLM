@@ -25,6 +25,7 @@ import click
 from cbts.command import dryrun as _dryrun
 from cbts.command import main as _main
 from cbts.command import report_decision as _report_decision
+from cbts.command import test_case as _test_case
 from cbts.command.coverage import group as _coverage_group
 
 
@@ -36,4 +37,5 @@ def cli() -> None:
 cli.add_command(_main.main)
 cli.add_command(_report_decision.main)
 cli.add_command(_dryrun.main)
+cli.add_command(_test_case.main)
 cli.add_command(_coverage_group)
