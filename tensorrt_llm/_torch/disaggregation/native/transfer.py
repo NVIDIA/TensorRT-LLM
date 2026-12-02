@@ -6874,9 +6874,8 @@ class TransferWorker:
                 ] + [d for d in memory_descs if not arena_base <= d[0] < arena_base + arena_bytes]
             if memory_descs:
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
-                self._agent.register_memory(reg_memory_desc)
+                self._register_kv_memory(reg_memory_desc)
                 logger.debug(f"Registered {memory_type} KV cache memory: {memory_descs}")
-                self._registered_mem.append(reg_memory_desc)
                 self._kv_registered_mem.append(reg_memory_desc)
 
     # -- Incremental KV pool registration ---------------------------------------
@@ -6929,13 +6928,32 @@ class TransferWorker:
                         )
                     ],
                 )
-                self._agent.register_memory(descs)
-                self._registered_mem.append(descs)
+                self._register_kv_memory(descs)
                 segs.append((start, end, descs))
 
     def _deregister_kv_segment(self, descs: RegMemoryDescs) -> None:
+        self._deregister_kv_memory(descs)
+
+    def _kv_agent_usable(self) -> bool:
+        """Whether KV (de)registration may call the agent.
+
+        Not while it has failed: agent recovery shuts it down and registers
+        every ``_registered_mem`` entry on its replacement, so the resize then
+        updates only that list. A failed wrapper may still be set (one whose
+        ``shutdown()`` raised).
+        """
+        sender = getattr(self, "_sender", None)
+        return self._agent is not None and getattr(sender, "_agent_failed", False) is not True
+
+    def _register_kv_memory(self, descs: RegMemoryDescs) -> None:
+        if self._kv_agent_usable():
+            self._agent.register_memory(descs)
+        self._registered_mem.append(descs)
+
+    def _deregister_kv_memory(self, descs: RegMemoryDescs) -> None:
         self._registered_mem.remove(descs)
-        self._agent.deregister_memory(descs)
+        if self._kv_agent_usable():
+            self._agent.deregister_memory(descs)
 
     def _planned_kv_lengths(self) -> Optional[Dict[int, int]]:
         """Each pool's length in bytes after the next adjust(), or None if unknown."""
@@ -6986,8 +7004,7 @@ class TransferWorker:
             return
         regs, self._kv_registered_mem = self._kv_registered_mem, []
         for reg in regs:
-            self._registered_mem.remove(reg)
-            self._agent.deregister_memory(reg)
+            self._deregister_kv_memory(reg)
         if _incremental_kv_registration_enabled():
             pools = _paged_kv_pools(self._rank_info.page_table)
             if pools is not None:
@@ -7022,7 +7039,9 @@ class TransferWorker:
             # table; the registration and the agent desc stay valid.
             return
         self._register_kv_cache()
-        self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
+        if self._kv_agent_usable():
+            # Otherwise the recovery that replaces the agent publishes its descriptor.
+            self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
         before, self._kv_layout_before_resize = self._kv_layout_before_resize, None
         if intra_node_only and (before is None or before != _kv_pool_layout(page_table)):
             sender = getattr(self, "_sender", None)

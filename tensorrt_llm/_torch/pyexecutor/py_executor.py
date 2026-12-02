@@ -8752,18 +8752,17 @@ class PyExecutor:
         paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
 
         transceiver = self.kv_cache_transceiver
-        if transceiver is not None:
-            transceiver.begin_kv_pool_resize()
         try:
-            mgr.impl.adjust()
+            # begin/end_kv_pool_resize around adjust(); end runs whatever
+            # adjust() does.
+            with (transceiver.kv_pool_resize()
+                  if transceiver is not None else nullcontext()):
+                mgr.impl.adjust()
         except OutOfPagesError as e:
             # adjust() stamps the attempt on every exit, a throw included, so a
             # failed one waits out the cooldown like a completed one. No vote:
             # a rank that needs no suspension returns above and would not enter it.
             logger.warning(f"KV pool adjust() failed: {e!r}")
-        finally:
-            if transceiver is not None:
-                transceiver.end_kv_pool_resize()
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:
