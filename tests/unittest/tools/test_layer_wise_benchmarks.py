@@ -7,7 +7,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
 from pathlib import Path
 from subprocess import check_call
 
@@ -19,14 +18,7 @@ from utils.util import skip_pre_blackwell
 
 
 @pytest.fixture(scope="module", autouse=True)
-def software_cuda_tracing() -> Iterator[None]:
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("NSYS_CUDA_TRACE_MODE", "cuda-sw")
-        yield
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_nsys_cuda_tracing(software_cuda_tracing):
+def require_nsys_cuda_tracing():
     """Skip all tests in this module when nsys cannot record CUDA kernel activity.
 
     Every test here captures an nsys trace and feeds it to parse.py or
@@ -83,7 +75,7 @@ def require_nsys_cuda_tracing(software_cuda_tracing):
                     "nsys",
                     "profile",
                     "-t",
-                    os.environ["NSYS_CUDA_TRACE_MODE"],
+                    os.environ.get("NSYS_CUDA_TRACE_MODE") or "cuda-sw",
                     "-s",
                     "none",
                     "--cpuctxsw",
