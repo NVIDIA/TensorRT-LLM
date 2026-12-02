@@ -476,6 +476,18 @@ struct FmhaParams
             && meta.host_kv_cache_pool_mapping.has_value();
     }
 
+    /// Context-only MHA whose Q reads existing paged K/V without updating them.
+    [[nodiscard]] bool isReadOnlyQOnlyContext(bool isGen) const
+    {
+        if (isGen || num_gen_tokens != 0 || attn.is_mla_enable || is_cross || fwd.is_fused_qkv || fwd.update_kv_cache
+            || key_input.has_value() || value_input.has_value() || !meta.use_paged_context_fmha || !hasKvCache())
+        {
+            return false;
+        }
+        auto const& q = getQueryInput();
+        return q.dim() == 2 && q.size(-1) == attn.num_heads * attn.head_dim;
+    }
+
     [[nodiscard]] torch::Tensor const& getHostKvCachePoolPointers() const
     {
         return meta.host_kv_cache_pool_pointers.value();
