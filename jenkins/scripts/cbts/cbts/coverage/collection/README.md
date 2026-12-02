@@ -363,3 +363,9 @@ configuration identical; force fresh execution without reusing test results.
 Report pytest session duration and collector synchronization/flush time separately
 from queueing, container preparation, transfer and final report generation.
 Rank synchronization logs include phase, role scope and elapsed seconds.
+
+EFA `trtllm-serve` children also save before default SIGTERM termination, including
+Uvicorn's signal replay after graceful shutdown. The process still exits with
+its original signal status. A failed final save closes without LEAVE; EFA's
+strict context channels preserve that incomplete status even if EOF races with
+STOP. Other stages retain their existing channel and signal behavior.
