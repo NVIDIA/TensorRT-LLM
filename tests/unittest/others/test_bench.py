@@ -339,16 +339,18 @@ def test_report_engine_config_from_worker(
 
 
 @pytest.mark.parametrize(
-    "policy, kv_cache_config, expected",
+    "policy, kv_cache_config, scheduler_config, expected",
     [
-        (None, {}, "MAX_UTILIZATION"),
-        (None, {"use_kv_cache_manager_v2": False}, "GUARANTEED_NO_EVICT"),
-        ("GUARANTEED_NO_EVICT", {}, "GUARANTEED_NO_EVICT"),
+        (None, {}, None, "MAX_UTILIZATION"),
+        (None, {"use_kv_cache_manager_v2": False}, None, "GUARANTEED_NO_EVICT"),
+        ("GUARANTEED_NO_EVICT", {}, None, "GUARANTEED_NO_EVICT"),
+        (None, {}, {"capacity_scheduler_policy": "GUARANTEED_NO_EVICT"}, "GUARANTEED_NO_EVICT"),
+        (None, {}, {"capacity_scheduler_policy": "not_a_policy"}, "not_a_policy"),
     ],
-    ids=["implicit_v2", "implicit_v1", "explicit"],
+    ids=["implicit_v2", "implicit_v1", "explicit", "yaml", "yaml_unparsed"],
 )
 def test_report_shows_the_policy_the_manager_runs(
-    monkeypatch, policy, kv_cache_config, expected
+    monkeypatch, policy, kv_cache_config, scheduler_config, expected
 ) -> None:
     monkeypatch.setattr(ReportUtility, "_query_gpu_info", lambda _self: None)
     keeper = StatsKeeper()
@@ -365,7 +367,7 @@ def test_report_shows_the_policy_the_manager_runs(
         ),
         rt_cfg,
         mock.MagicMock(),
-        {"kv_cache_config": kv_cache_config},
+        {"kv_cache_config": kv_cache_config, "scheduler_config": scheduler_config},
     )
 
     assert report.get_statistics_dict()["world_info"]["scheduling_policy"] == expected

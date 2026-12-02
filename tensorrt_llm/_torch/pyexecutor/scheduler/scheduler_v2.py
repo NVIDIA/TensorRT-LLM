@@ -189,7 +189,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
     # _on_lost_kv_cache.
     _lost_kv_error: Optional[RemoteMemError] = None
-    # (request, error message) of requests that lost KV pages and cannot recompute them; take_lost_kv_requests.
+    # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
+    # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
     # Whether the scheduler runs GUARANTEED_NO_EVICT; see __init__.
     _guarantees_completion: bool = False
@@ -981,7 +982,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             request that paid a re-prefill for them. Letting a later context
             request take them instead would leave `req` preempting again every
             pass without ever being admitted.
+
+            Under GUARANTEED_NO_EVICT, no request is given up: `req` waits.
             """
+            if self._guarantees_completion:
+                self._report_completion_shortfall(req, "its context chunk")
+                return False
             protected = {r.py_request_id for r in scheduled_gen}
             protected.update(r.py_request_id for r in scheduled_ctx)
             protected.add(req.py_request_id)
@@ -1758,12 +1764,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Hand `req` to the executor to fail alone; other requests keep scheduling.
 
         Lock-step peers reject the same request: its completion capacity follows
-        from the GPU quota, which `KVCacheManagerV2` min-reduces across ranks, and
-        from padding allocations those peers make alike.
+        from the GPU quota, which `KVCacheManagerV2` min-reduces across ranks,
+        and from CUDA graph padding caches, which peers create for the same
+        batch in the same iteration. Under attention DP, only the rank that
+        holds `req` decides.
         """
         logger.error(f"[V2Scheduler] Failing request {req.py_request_id}: {message}")
         if all(rejected is not req for rejected, _ in self._lost_kv_requests):
             self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
+
+    def _report_completion_shortfall(self, req: LlmRequest, allocation: str) -> None:
+        """Log an allocation the completion ledger should have left room for."""
+        logger.error_once(
+            f"[V2Scheduler] GUARANTEED_NO_EVICT: request {req.py_request_id} could not "
+            f"allocate {allocation} although the completion ledger admitted it "
+            f"({self.kv_cache_manager.completion_shortfall(req)}); it waits instead of "
+            "evicting a request",
+            key=f"completion_shortfall:{req.py_request_id}",
+        )
 
     def _defer_for_completion_headroom(self, req: LlmRequest) -> bool:
         """Whether GUARANTEED_NO_EVICT holds `req` back, rejecting it if it can never fit."""
@@ -2547,6 +2565,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
                 return lost, 0, scheduled_beam_width, req_it_end
 
+        if not success and self._guarantees_completion:
+            # The ledger left room for this step, so no request is suspended or
+            # preempted for it; it waits for pages a finishing request frees.
+            self._report_completion_shortfall(req, "its generation step")
+            self._clear_request_runtime_state(req)
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         if not success and self.has_cp_helix and not self.enable_recompute_pause:
             # Without recompute pause (e.g. a disaggregated generation server,
             # which cannot replay a prefill) and with the deferred closes above
@@ -2704,8 +2729,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests the last passes could neither schedule nor recompute after a remote cache level failed, with their
-        error messages; the executor fails them."""
+        """Requests the last passes failed alone, with their error messages; the executor fails them.
+
+        They could not be recomputed after a remote cache level failed, or under GUARANTEED_NO_EVICT can never fit.
+        """
         lost, self._lost_kv_requests = self._lost_kv_requests, ()
         return list(lost)
 

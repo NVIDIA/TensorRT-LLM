@@ -485,8 +485,14 @@ class ReportUtility:
                 scheduling_policy = scheduler_config.capacity_scheduler_policy
         elif scheduling_policy is None and isinstance(scheduler_config, dict):
             if "capacity_scheduler_policy" in scheduler_config:
-                scheduling_policy = CapacitySchedulerPolicy(
-                    scheduler_config["capacity_scheduler_policy"])
+                # Parsed as the LLM parsed it; the report must not fail after
+                # the benchmark ran, so an unparsed value is shown as given.
+                try:
+                    scheduling_policy = SchedulerConfig.model_validate(
+                        scheduler_config).capacity_scheduler_policy
+                except ValueError:
+                    scheduling_policy = scheduler_config[
+                        "capacity_scheduler_policy"]
         if scheduling_policy is None:
             scheduling_policy = (CapacitySchedulerPolicy.MAX_UTILIZATION
                                  if use_kv_cache_manager_v2 is True else

@@ -9626,9 +9626,6 @@ class PyExecutor:
                     f"(prompt_len={request.orig_prompt_len}, "
                     f"max_new_tokens={request.max_new_tokens}, "
                     f"beam_width={request.py_beam_width}).")
-        if self._is_kv_manager_v2:
-            # GUARANTEED_NO_EVICT also excludes capacity that padding caches hold.
-            self.kv_cache_manager.validate_completion_capacity(request)
 
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
         embedding_bias = request.py_embedding_bias
@@ -11703,8 +11700,10 @@ class PyExecutor:
         finally:
             if batcher is not None:
                 batcher.after_schedule()
-        # Requests whose KV pages a failed remote cache level took with it, unable to recompute them here; a
-        # wrapping scheduler (e.g. MultimodalScheduler) forwards them from the scheduler it wraps.
+        # Requests the scheduler fails alone: those whose KV pages a failed remote cache level took with it, unable
+        # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
+        # error, so neither is charged to the error budget. A wrapping scheduler (e.g. MultimodalScheduler) forwards
+        # them from the scheduler it wraps.
         for request, error_msg in self.scheduler.take_lost_kv_requests():
             self._handle_errors(error_msg,
                                 requests=[request],

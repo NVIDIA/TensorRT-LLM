@@ -145,6 +145,7 @@ from ..kv_cache_stats import (
     KVCacheV2SsmSnapshotIterationStats,
 )
 from ..llm_request import (
+    ATTENTION_DP_DUMMY_REQUEST_ID,
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
@@ -2411,6 +2412,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _completion_capacity: int | None = None
     _completion_waiter: int | None = None
     _completion_waiter_seq: int | None = None
+    # Ledger blocks kept free for the attention DP pad dummy; 0 without attention DP.
+    _completion_adp_dummy_blocks: int = 0
     _disable_overlap_scheduler: bool = False
     max_total_draft_tokens: int = 0
     # True on hybrid Mamba/GDN managers; __init__ then coerces a positive
@@ -3771,6 +3774,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 ),
                 default=0,
             )
+            if self.mapping.enable_attention_dp:
+                self._completion_adp_dummy_blocks = self._adp_dummy_completion_blocks()
 
         # Last: bind the publisher socket and start its thread only once every check
         # above has passed. Constructing the manager is side-effect free, so a failure
@@ -7913,11 +7918,32 @@ class KVCacheManagerV2(BaseResourceManager):
                 lead += self.max_total_draft_tokens
         return lead
 
-    def completion_capacity(self) -> int | None:
-        """Idle ledger capacity, excluding live padding caches.
+    def _adp_dummy_completion_blocks(self) -> int:
+        """Ledger blocks the attention DP pad dummy reaches in the forward it pads.
 
-        A padding cache also counts the generation step it still takes. User
-        requests are accounted for at admission instead.
+        The executor builds it as a generation request of one step with its
+        draft slots, and the scheduler adds one more step while bounds are
+        admitted.
+        """
+        draft_tokens = self._generation_kv_capacity_headroom - self._kv_alloc_extra_tokens - 1
+        prompt_tokens = max(1 + draft_tokens, 2 if self._has_cp_helix else 0)
+        tokens = prompt_tokens + self._kv_alloc_extra_tokens + draft_tokens + 1 + draft_tokens
+        return ceil_div(tokens, self._ledger_tokens_per_block)
+
+    def _adp_dummy_room(self) -> int:
+        """Ledger blocks admission keeps free for an attention DP pad dummy not yet built."""
+        if ATTENTION_DP_DUMMY_REQUEST_ID in self._completion_dummy_limits:
+            # A live dummy's pages and bound are already counted.
+            return 0
+        return self._completion_adp_dummy_blocks
+
+    def completion_capacity(self) -> int | None:
+        """Idle ledger capacity a request can complete in.
+
+        Excludes the room kept for the attention DP pad dummy and the pages of
+        live CUDA graph padding caches, with the generation step each still
+        takes. A padding cache persists once created, so capacity it holds
+        does not come back while the executor runs.
         """
         if self._completion_capacity is None:
             return None
@@ -7927,9 +7953,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._completion_dummy_limits.get(request_id, 0),
             )
             for request_id in self._completion_dummy_ids
-            if request_id in self.kv_cache_map
+            if request_id in self.kv_cache_map and request_id != ATTENTION_DP_DUMMY_REQUEST_ID
         )
-        return max(0, self._completion_capacity - dummy_blocks)
+        return max(0, self._completion_capacity - self._completion_adp_dummy_blocks - dummy_blocks)
 
     def _completion_blocks_required(self, req: LlmRequest) -> int:
         """Ledger blocks `req` needs to complete, its lead included."""
@@ -7940,8 +7966,9 @@ class KVCacheManagerV2(BaseResourceManager):
     def validate_completion_capacity(self, req: LlmRequest) -> None:
         """Reject a request whose completion can never fit.
 
-        Runs on arrival and again at admission, since live padding caches can
-        shrink the idle capacity in between.
+        Runs again at admission, since a CUDA graph padding cache created after
+        the request arrived shrinks the idle capacity. The executor checks a
+        request on arrival through `get_request_kv_block_budget`.
 
         Raises:
             CompletionCapacityError: The request needs more blocks than are idle.
@@ -7956,8 +7983,9 @@ class KVCacheManagerV2(BaseResourceManager):
             raise CompletionCapacityError(
                 f"Request {req.request_id} needs {required} KV cache blocks to complete "
                 f"(prompt_len={self._completion_prompt_len(req)}, "
-                f"max_new_tokens={req.max_new_tokens}), but at most {capacity} are idle; "
-                "reduce the prompt or output length, or increase the KV cache capacity"
+                f"max_new_tokens={req.max_new_tokens}), but at most {capacity} are idle "
+                "beside the CUDA graph padding and attention DP dummy caches; reduce the "
+                "prompt or output length, or increase the KV cache capacity"
             )
 
     def _completion_limit(self, req: LlmRequest) -> int:
@@ -7975,7 +8003,26 @@ class KVCacheManagerV2(BaseResourceManager):
         candidate = self.kv_cache_map.get(request_id)
         needed = max(0, limit - (candidate.num_blocks if candidate is not None else 0))
         return self._completion_blocks_fit(
-            needed + self._unallocated_completion_blocks(exclude_request_id=request_id)
+            needed
+            + self._unallocated_completion_blocks(exclude_request_id=request_id)
+            + self._adp_dummy_room()
+        )
+
+    def completion_shortfall(self, req: LlmRequest) -> str:
+        """Describe the ledger for an allocation that failed inside its bound."""
+        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        free = min(
+            (
+                int(stats[pool_id].available) // count
+                for pool_id, count in self._completion_pool_counts.items()
+            ),
+            default=0,
+        )
+        return (
+            f"bound={self._completion_limits.get(req.py_request_id)} blocks, "
+            f"allocated={kv_cache.num_blocks if kv_cache is not None else 0} blocks, "
+            f"free={free} blocks, unallocated bounds={self._unallocated_completion_blocks()} blocks"
         )
 
     def _unallocated_completion_blocks(self, exclude_request_id: int | None = None) -> int:
@@ -11097,21 +11144,31 @@ class KVCacheManagerV2(BaseResourceManager):
         return 0
 
     def kv_block_budget_applies(self) -> bool:
-        # Only offloaded sparse history has a request-level budget here.
-        return self._host_history_capacity_blocks is not None
+        # Offloaded sparse history and GUARANTEED_NO_EVICT have request-level budgets.
+        return self._host_history_capacity_blocks is not None or self._reserves_completion
 
     def get_request_kv_block_budget(self, request: LlmRequest) -> Optional[Tuple[int, int]]:
-        """Return the host history pages ``request`` needs and the most it can be given.
+        """Return the blocks ``request`` needs to complete and the most it can be given.
 
         With sparse KV cache offload, a request must hold its history through
-        its last output token in the history pool when it runs alone. One that
-        needs more pages than the smallest rank's pool holds would wait forever,
-        so the executor rejects it when it arrives. Returns ``None`` without
-        offload.
+        its last output token in the history pool when it runs alone. Under
+        GUARANTEED_NO_EVICT, its completion must fit the idle GPU capacity; see
+        `completion_capacity`. One that needs more than the smallest rank holds
+        would wait forever, so the executor rejects it when it arrives. With
+        both, the host history budget is reported when the request exceeds it.
+        Returns ``None`` with neither.
         """
-        if self._host_history_capacity_blocks is None:
+        if self._host_history_capacity_blocks is not None:
+            history_budget = (
+                self._get_host_history_blocks(request),
+                self._host_history_capacity_blocks,
+            )
+            if not self._reserves_completion or history_budget[0] > history_budget[1]:
+                return history_budget
+        capacity = self.completion_capacity() if self._reserves_completion else None
+        if capacity is None:
             return None
-        return self._get_host_history_blocks(request), self._host_history_capacity_blocks
+        return self._completion_blocks_required(request), capacity
 
     # TODO: refactor get_cache_size_per_token and get_cache_bytes_per_token to use the same logic
     @classmethod
@@ -11705,9 +11762,13 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),
-        except in a draft pool, under helix or under attention DP. Call before any request runs."""
+        except in a draft pool, under helix, under attention DP or under GUARANTEED_NO_EVICT, whose
+        completion bounds do not count the kept slack. Call before any request runs."""
         self._keep_growth_block = (
-            not self.is_draft and not self._has_cp_helix and not self.mapping.enable_attention_dp
+            not self.is_draft
+            and not self._has_cp_helix
+            and not self.mapping.enable_attention_dp
+            and not self._reserves_completion
         )
 
     def _kept_generation_update(

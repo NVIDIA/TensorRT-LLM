@@ -159,10 +159,11 @@ explicitly; the field's default keeps `MAX_UTILIZATION`.
 With `GUARANTEED_NO_EVICT`, a request is admitted only while every admitted
 request can still finish on the GPU: its prompt, its output up to
 `max_new_tokens`, and speculative padding. Admitted requests are then never
-suspended or preempted for pages. A request that does not fit waits, and
-requests that arrived after it wait behind it, whatever the
-`context_scheduling_policy`; a request that can never fit is rejected. Cache
-tiers below GPU still take reusable pages of finished requests.
+suspended or preempted for pages. A request that does not fit waits. Requests
+that arrived after it wait behind it even when they would fit, so that smaller
+requests cannot starve it, whatever the `context_scheduling_policy`; requests
+that arrived before it are not held back. A request that can never fit is
+rejected. Cache tiers below GPU still take reusable pages of finished requests.
 
 The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
 deployment has any of the following:

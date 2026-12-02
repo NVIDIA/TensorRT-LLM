@@ -20,6 +20,7 @@ build a manager without `__init__` set the ledger state they use.
 """
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -201,10 +202,11 @@ def test_completion_reservation_counts_unallocated_pages_in_every_pool(
     manager._completion_limits = dict(limits)
     manager._completion_dummy_limits = {}
     manager._completion_pool_counts = {i: 1 for i in range(len(available))}
-    manager.kv_cache_map = {
+    caches = {
         i + 1: Mock(capacity=capacity, num_blocks=(capacity + 3) // 4)
         for i, capacity in enumerate(capacities)
     }
+    manager.kv_cache_map = caches
     manager._get_storage_statistics = Mock(
         return_value=[SimpleNamespace(available=count) for count in available]
     )
@@ -212,7 +214,7 @@ def test_completion_reservation_counts_unallocated_pages_in_every_pool(
     assert manager._can_reserve_completion(2, candidate_limit) is expected
     # Checking admission neither consumes a reservation nor touches a cache.
     assert manager._completion_limits == limits
-    for cache in manager.kv_cache_map.values():
+    for cache in caches.values():
         cache.resize.assert_not_called()
 
 
@@ -282,6 +284,11 @@ def _context_reservation_manager(available: int) -> KVCacheManagerV2:
     return manager
 
 
+def _storage(manager: KVCacheManagerV2) -> Mock:
+    """The storage statistics stub `_context_reservation_manager` installs."""
+    return cast(Mock, manager._get_storage_statistics)
+
+
 def _first_chunk(**overrides: object) -> SimpleNamespace:
     fields = dict(
         py_request_id=7,
@@ -316,7 +323,7 @@ def test_context_reservation_records_a_bound_once_it_fits(
     assert manager.reserve_context_completion(request)
     assert manager._completion_limits == {7: expected_limit}
     # A recorded bound is not checked again on later passes.
-    manager._get_storage_statistics.return_value = [SimpleNamespace(available=0)]
+    _storage(manager).return_value = [SimpleNamespace(available=0)]
     assert manager.reserve_context_completion(request)
 
 
@@ -416,10 +423,10 @@ def test_a_waiting_request_holds_back_only_later_arrivals() -> None:
     later = _first_chunk(py_request_id=8, prompt_len=4)
     assert not manager.reserve_context_completion(waiting)
     assert manager._completion_limits == {}
-    manager._get_storage_statistics.reset_mock()
+    _storage(manager).reset_mock()
     # A later arrival waits behind it without being checked.
     assert not manager.reserve_context_completion(later)
-    manager._get_storage_statistics.assert_not_called()
+    _storage(manager).assert_not_called()
     # Admitted work keeps running.
     manager._completion_limits[9] = 3
     assert not manager.completion_admission_blocked(_first_chunk(py_request_id=9))
@@ -441,7 +448,7 @@ def test_an_older_request_skipped_once_is_admitted_before_a_newer_waiter() -> No
     # The older request takes over the gate once it fails as well.
     assert not manager.reserve_context_completion(older)
     assert manager.completion_admission_blocked(newer)
-    manager._get_storage_statistics.return_value = [SimpleNamespace(available=5)]
+    _storage(manager).return_value = [SimpleNamespace(available=5)]
     assert manager.reserve_context_completion(older)
     assert manager._completion_limits == {1: 5}
 
@@ -479,14 +486,76 @@ def test_admission_rejects_a_request_whose_capacity_shrank_after_arrival() -> No
     manager._completion_capacity = 5
     request = _first_chunk(prompt_len=16)
     manager.validate_completion_capacity(request)
-    # Padding allocations grow after arrival and take half the idle capacity.
+    # A CUDA graph padding cache created after arrival persists and takes part
+    # of the idle capacity; the transient attention DP dummy does not count.
+    manager.kv_cache_map[0] = Mock(num_blocks=3)
+    manager._completion_dummy_ids = {0}
+    manager.validate_completion_capacity(request)
     manager.kv_cache_map[99] = Mock(num_blocks=2)
-    manager._completion_dummy_ids = {99}
+    manager._completion_dummy_ids = {0, 99}
     with pytest.raises(CompletionCapacityError, match="are idle"):
         manager.reserve_context_completion(request)
     # A request that can never fit does not hold newcomers back.
     assert manager._completion_limits == {}
     assert manager._completion_waiter is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "headroom, extra_tokens, helix, expected_blocks",
+    [(1, 0, False, 1), (1, 0, True, 1), (7, 1, False, 5)],
+    ids=["plain", "helix", "speculative"],
+)
+def test_attention_dp_keeps_room_for_its_pad_dummy(
+    headroom: int, extra_tokens: int, helix: bool, expected_blocks: int
+) -> None:
+    manager = _context_reservation_manager(available=6)
+    manager._generation_kv_capacity_headroom = headroom
+    manager.num_extra_kv_tokens = extra_tokens
+    manager._has_cp_helix = helix
+    # Prompt, extra KV, drafts, and the next step with its drafts, in 4-token blocks.
+    assert manager._adp_dummy_completion_blocks() == expected_blocks
+
+    manager._generation_kv_capacity_headroom = 1
+    manager.num_extra_kv_tokens = 0
+    manager._has_cp_helix = False
+    manager._completion_capacity = 10
+    manager._completion_adp_dummy_blocks = 2
+    assert manager.completion_capacity() == 8
+    # A 5-block bound leaves no room for a dummy not yet built.
+    assert not manager.reserve_context_completion(_first_chunk(prompt_len=16))
+    # A live dummy's pages are already taken and counted once.
+    manager._completion_waiter = None
+    manager.kv_cache_map[0] = Mock(num_blocks=2)
+    manager._completion_dummy_ids = {0}
+    manager._completion_dummy_limits = {0: 2}
+    assert manager.completion_capacity() == 8
+    assert manager.reserve_context_completion(_first_chunk(prompt_len=16))
+
+
+@pytest.mark.cpu_only
+def test_a_request_that_can_never_fit_is_rejected_through_the_budget_hook() -> None:
+    manager = _context_reservation_manager(available=100)
+    manager._host_history_capacity_blocks = None
+    manager._completion_capacity = 4
+    assert manager.kv_block_budget_applies()
+    # 16 prompt tokens + 1 base token need five 4-token blocks; four are idle.
+    assert manager.get_request_kv_block_budget(_first_chunk(prompt_len=16)) == (5, 4)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reserves_completion", [False, True])
+def test_growth_blocks_are_not_kept_under_the_policy(reserves_completion: bool) -> None:
+    """Kept slack is outside the completion bound, so the policy turns it off."""
+    manager = object.__new__(KVCacheManagerV2)
+    manager.is_draft = False
+    manager._has_cp_helix = False
+    manager.mapping = Mapping()
+    manager._reserves_completion = reserves_completion
+
+    manager.keep_growth_blocks()
+
+    assert manager._keep_growth_block is not reserves_completion
 
 
 @pytest.mark.cpu_only
