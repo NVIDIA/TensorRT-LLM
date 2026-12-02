@@ -332,6 +332,12 @@ def quantize_nvfp4(
 # ---------------------------------------------------------------------------------------------
 
 
+# The calibration scalars that ``initialize_dummy_weights`` must leave at their ``create_weights``
+# value, and that no checkpoint ships a KV cache scale for.
+_CALIBRATION_SUFFIXES = (".input_scale", ".inv_input_scale", ".kv_scales", ".inv_kv_scales")
+_NEVER_SHIPPED_SUFFIXES = (".kv_scales", ".inv_kv_scales")
+
+
 def bind_mapper(model: nn.Module, model_config: ModelConfig, mapper: Any) -> tuple[nn.Module, Any]:
     """Attach the mapper a refit hands to ``load_weights``, and bring the model to the state of an
     engine started with ``load_format="dummy"`` before its first refit: dummy weights, post-load
@@ -340,10 +346,14 @@ def bind_mapper(model: nn.Module, model_config: ModelConfig, mapper: Any) -> tup
 
     Everything is zeroed first. Dummy initialization leaves the calibration scalars and the integer
     buffers alone, and a fresh module holds uninitialized memory in some of them, which would make
-    two models differ without any refit."""
+    two models differ without any refit. The calibration scalars are then set to the ``1.0`` that
+    ``create_weights`` gives them."""
     mapper.init_model_and_config(model, model_config)
     for tensor in [*model.parameters(), *model.buffers()]:
         tensor.data.zero_()
+    for name, param in model.named_parameters():
+        if name.endswith(_CALIBRATION_SUFFIXES):
+            param.data.fill_(1.0)
     initialize_dummy_weights(model)
     model_hooks.walk_full_post_load(model)
     return model, mapper
@@ -554,12 +564,6 @@ def test_qwen3_bucketed_refit_detects_an_undelivered_weight(moe: bool, precision
     )
 
 
-# The calibration scalars that ``initialize_dummy_weights`` must leave at their ``create_weights``
-# value, and that no checkpoint ships a KV cache scale for.
-_CALIBRATION_SUFFIXES = (".input_scale", ".inv_input_scale", ".kv_scales", ".inv_kv_scales")
-_NEVER_SHIPPED_SUFFIXES = (".kv_scales", ".inv_kv_scales")
-
-
 @pytest.mark.parametrize(
     "make_model, checkpoint",
     [
@@ -591,25 +595,18 @@ def test_calibration_scalars_are_not_randomized_by_dummy_init_or_touched_by_refi
     random KV scale corrupts every cached key and value. Scales the checkpoint does not ship, the
     KV cache scales, are not touched by a refit either."""
     model, mapper = make_model()
-    scalars = {
-        name: param
-        for name, param in model.named_parameters()
-        if name.endswith(_CALIBRATION_SUFFIXES)
-    }
-    assert scalars
-    for param in scalars.values():
-        param.data.fill_(1.0)
 
-    def assert_all_ones(names: list[str], when: str) -> None:
-        for name in names:
-            assert torch.equal(scalars[name], torch.ones_like(scalars[name])), f"{name} {when}"
+    def assert_all_ones(suffixes: tuple[str, ...], when: str) -> int:
+        scalars = {
+            name: param for name, param in model.named_parameters() if name.endswith(suffixes)
+        }
+        for name, param in scalars.items():
+            assert torch.equal(param, torch.ones_like(param)), f"{name} {when}"
+        return len(scalars)
 
-    initialize_dummy_weights(model)
-    assert_all_ones(list(scalars), "after dummy initialization")
+    assert assert_all_ones(_CALIBRATION_SUFFIXES, "after dummy initialization")
     refit(model, mapper, buckets_by_kind(checkpoint()))
-    assert_all_ones(
-        [name for name in scalars if name.endswith(_NEVER_SHIPPED_SUFFIXES)], "after a refit"
-    )
+    assert_all_ones(_NEVER_SHIPPED_SUFFIXES, "after a refit")
 
 
 @requires_hopper
@@ -1176,15 +1173,19 @@ def test_mamba_derived_state_follows_each_refit_in_place() -> None:
         for name, value in expected(checkpoint).items():
             torch.testing.assert_close(getattr(mixer, name), value, rtol=0, atol=0, msg=name)
 
+    def addresses_of() -> dict[str, int]:
+        return {name: getattr(mixer, name).data_ptr() for name in expected(first)}
+
+    addresses = addresses_of()
     refit(model, mapper, buckets_by_kind(first))
-    addresses = {name: getattr(mixer, name).data_ptr() for name in expected(first)}
+    assert addresses_of() == addresses
     assert_derived(first)
     for name, value in expected(second).items():
         assert not torch.equal(getattr(mixer, name), value), name
 
     refit(model, mapper, buckets_by_kind(second, reverse=True))
 
-    assert {name: getattr(mixer, name).data_ptr() for name in addresses} == addresses
+    assert addresses_of() == addresses
     assert_derived(second)
 
 
