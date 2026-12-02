@@ -1609,9 +1609,8 @@ class KvCacheCreator:
                 # pools. The draft manager never derives (see there).
                 kv_cache_config = kv_cache_config.model_copy(
                     update={"max_attention_window": derived_windows})
-        model_engine = getattr(self, "_model_engine", None)
-        model = (getattr(model_engine, "model", None)
-                 if not is_draft and model_engine is not None else None)
+        model = (self._model_engine.model
+                 if not is_draft and self._model_engine is not None else None)
         cost = CacheCost.from_raw(
             manager_cls.get_cache_size_per_token(
                 model_config,

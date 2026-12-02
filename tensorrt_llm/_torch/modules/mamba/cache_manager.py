@@ -621,7 +621,6 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         sparse_attention_config: object = None,
         **pool_args,
     ) -> None:
-        del model, sparse_attention_config
         if mamba_ssm_stochastic_rounding is None:
             if model_config is not None:
                 mamba_params = pool_args.get("mamba_params")

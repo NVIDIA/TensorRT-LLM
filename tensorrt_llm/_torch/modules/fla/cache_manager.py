@@ -1360,7 +1360,6 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
         sparse_attention_config: object = None,
         **pool_args,
     ) -> None:
-        del sparse_attention_config
         pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
@@ -1588,8 +1587,6 @@ def uses_gdn_fused_verify(model: torch.nn.Module) -> bool:
     """Return whether a GDN layer of ``model`` verifies drafts with the fused kernels."""
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
-    if not isinstance(model, torch.nn.Module):
-        return False
     return any(
         module.fused_verify
         for module in model.modules()
@@ -1606,8 +1603,6 @@ def uses_gdn_mtp_replay(model: torch.nn.Module) -> bool:
     """
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
-    if not isinstance(model, torch.nn.Module):
-        return False
     layers = [module for module in model.modules() if isinstance(module, Qwen3NextGatedDeltaNet)]
     return bool(layers) and not any(
         layer.fused_verify and layer.norm.fp8_scale is not None for layer in layers

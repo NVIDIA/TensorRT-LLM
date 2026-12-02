@@ -132,7 +132,6 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             model: Built model, used to resolve KDA speculative options when
                 ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
         """
-        del sparse_attention_config
         if model_config is not None:
             # The sparse MLA layers keep one head of the latent and RoPE widths.
             text_config = unwrap_glm5_next_text_config(model_config.pretrained_config)

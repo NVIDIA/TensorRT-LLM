@@ -1318,6 +1318,7 @@ def test_creator_uses_v2_affine_cache_cost():
             return 20, 21
 
     creator = object.__new__(KvCacheCreator)
+    creator._model_engine = None
     creator._mapping = Mock()
     creator._tokens_per_block = 64
     creator._max_seq_len = 1024
