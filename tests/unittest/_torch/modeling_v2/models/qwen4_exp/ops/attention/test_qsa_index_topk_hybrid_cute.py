@@ -93,11 +93,19 @@ def test_bitwise_parity_standard_and_ragged():
         assert qsa_index_topk_hybrid_cute_supports(q, cache, bt, TPB, CR, TOKEN_TOPK, sel)
         live_cols = (max_seq + 4) // CR + 1
         qsa_index_topk_hybrid_cute(
-            q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, live_cols=live_cols
+            q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, live_cols=live_cols, sort_topk=True
         )
         torch.cuda.synchronize()
         assert torch.equal(tk, tk_ref), f"topk mismatch on {rows_per_req}"
         assert torch.equal(sel, sel_ref), f"sel mismatch on {rows_per_req}"
+        # Default sort_topk=False produces the exact same top-512 block set and causal tail
+        tk_u, sel_u = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
+        qsa_index_topk_hybrid_cute(
+            q, cache, bt, pos, req, vis, seqlen, tk_u, sel_u, TPB, CR, live_cols=live_cols
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(torch.sort(tk_u, dim=1).values, torch.sort(tk_ref, dim=1).values)
+        assert torch.equal(sel_u[:, 2048:], sel_ref[:, 2048:])
 
 
 def test_edge_cases_zero_const_and_forced_overflow():
@@ -107,7 +115,7 @@ def test_edge_cases_zero_const_and_forced_overflow():
     cache.zero_()
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR)
+    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True)
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref) and torch.equal(sel, sel_ref)
 
@@ -117,7 +125,7 @@ def test_edge_cases_zero_const_and_forced_overflow():
     q.fill_(1.0)
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR)
+    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True)
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref) and torch.equal(sel, sel_ref)
 
@@ -125,7 +133,9 @@ def test_edge_cases_zero_const_and_forced_overflow():
     q, cache, bt, pos, req, vis, seqlen, _ = _make_inputs([512], [40000], seed=13)
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, cand_cap=64)
+    qsa_index_topk_hybrid_cute(
+        q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, cand_cap=64, sort_topk=True
+    )
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref), "forced overflow fallback topk mismatch"
     assert torch.equal(sel, sel_ref), "forced overflow fallback sel mismatch"
@@ -134,6 +144,6 @@ def test_edge_cases_zero_const_and_forced_overflow():
     q, cache, bt, pos, req, vis, seqlen, _ = _make_inputs([300], [50], seed=14)
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR)
+    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True)
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref) and torch.equal(sel, sel_ref)
