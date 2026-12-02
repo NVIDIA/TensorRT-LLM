@@ -111,6 +111,10 @@ def _make_executor(
     exe.kv_cache_manager.impl.need_adjustment = need_adjustment
     exe._rebalance_check_interval = rebalance_check_interval
     exe.iter_counter = 0
+    # Real disaggregated back-off (never active here): the spec'd MagicMock would
+    # answer it with a truthy mock and veto every rebalance.
+    exe._disagg_rebalance_retry_at = 0.0
+    exe._in_disagg_rebalance_backoff = lambda: PyExecutor._in_disagg_rebalance_backoff(exe)
     return exe
 
 
