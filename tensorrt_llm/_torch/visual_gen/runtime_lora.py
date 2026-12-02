@@ -139,7 +139,7 @@ def _prepare_runtime_lora(
         mapped = map_names(names)
         pairs = [replace(pair, name=mapped.get(pair.name, pair.name)) for pair in pairs]
     elif _is_minimax_h3_turbo_lora(modules, pairs, strip_prefixes=strip_prefixes):
-        pairs = _normalize_minimax_h3_turbo_pairs(pairs)
+        pairs = _normalize_minimax_h3_turbo_pairs(pairs, strip_prefixes=strip_prefixes)
 
     qkv_groups: Dict[str, Dict[str, _LoRAPair]] = {}
     incomplete_qkv_names: List[str] = []
@@ -610,10 +610,19 @@ def _is_minimax_h3_turbo_lora(
     )
 
 
-def _normalize_minimax_h3_turbo_pairs(pairs: Iterable[_LoRAPair]) -> List[_LoRAPair]:
-    # MiniMax-H3 Turbo LoRA adapters use Diffusers-style target names.
+def _normalize_minimax_h3_turbo_pairs(
+    pairs: Iterable[_LoRAPair], *, strip_prefixes: Tuple[str, ...]
+) -> List[_LoRAPair]:
+    # MiniMax-H3 Turbo LoRA adapters use Diffusers-style target names. Rename
+    # the prefix-stripped name, as detection reads it, so a prefixed key such
+    # as "transformer.blocks.0.mlp.fc1" reaches the trunk like a bare one.
     return [
-        _LoRAPair(_normalize_minimax_h3_turbo_name(pair.name), pair.a, pair.b, pair.scale)
+        _LoRAPair(
+            _normalize_minimax_h3_turbo_name(_strip_known_prefix(pair.name, strip_prefixes)),
+            pair.a,
+            pair.b,
+            pair.scale,
+        )
         for pair in pairs
     ]
 
