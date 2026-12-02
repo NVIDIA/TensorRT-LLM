@@ -783,6 +783,7 @@ def test_receive_admission_fence_only_fails_the_unpublished_request(
         _local_agent_ready=lambda: not sender._agent_failed,
     )
     node._init_gen_idle_poll(False)
+    node._init_receive_cancellation_state()
     h.transceiver.request_and_receive_async = node.request_and_receive_async
     h.transceiver.request_and_receive_sync = node.request_and_receive_sync
     h.transceiver.check_gen_transfer_status = node.check_gen_transfer_status
@@ -981,6 +982,7 @@ def test_pp_receive_counts_backend_evidence_during_client_abort(
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._gen_need_sync = True
     transceiver._init_gen_idle_poll(False)
+    transceiver._init_receive_cancellation_state()
     transceiver._gen_idle_probe = False
     transceiver._ever_had_recv_session = True
     transceiver._pending_rank_info_admissions = None
@@ -1358,6 +1360,15 @@ def test_pace_idle_observes_off_list_receive_retirement(monkeypatch: pytest.Monk
     sleep.assert_called_once_with(0.001)
 
     h.coordinator._retiring_gen_receives.clear()
+    # A FAILED receive can still need a poll even on a vote-only rank.
+    failed = _Request(2, is_context_only_request=False, state=LlmRequestState.DISAGG_TRANS_ERROR)
+    h.active.append(failed)
+    h.transceiver.has_inflight_transfer = Mock(return_value=True)
+    sleep.reset_mock()
+    h.coordinator.pace_idle()
+    sleep.assert_called_once_with(0.001)
+    h.transceiver.has_inflight_transfer.assert_called_once_with(failed)
+    h.transceiver.has_inflight_transfer.return_value = False
     sleep.reset_mock()
     h.coordinator.pace_idle()
     sleep.assert_not_called()

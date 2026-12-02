@@ -77,6 +77,7 @@ def make_mm_encoder_transient_cache_key(request_id: int,
 
 
 if TYPE_CHECKING:
+    from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
 
@@ -897,6 +898,10 @@ class LlmResult:
         self._result = result
         self._py_result = py_result
         self.is_final = is_final
+        # Whether the request ended after its context (prefill) pass.
+        self.ends_after_context = False
+        # Whether the request asked for perf metrics.
+        self.return_perf_metrics = False
         self.cached_tokens = 0
         # Cumulative (accepted, drafted) speculative-decoding draft-token
         # totals from the PyTorch executor; used to backfill
@@ -965,6 +970,14 @@ class LlmResponse:
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
+
+    # Read-only property exposed by the native base class.
+    if TYPE_CHECKING:
+
+        @property
+        def kv_cache_retention_config(
+                self) -> "tllm_executor.KvCacheRetentionConfig | None":
+            ...
 
     def __init__(
             self,
@@ -1090,11 +1103,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_kv_transfer_timed_out = False
         # Agreed PP handoff stop while another stage still owns its receive.
         self.py_pp_handoff_stop: Optional[Literal["cancel", "timeout"]] = None
-        # A transfer outcome ("timeout" or "error") that a session committed
-        # or the ranks' outcome vote agreed. It drives outcome accounting only,
-        # never transfer cleanup.
-        self.py_kv_transfer_committed_cause: Optional[Literal["timeout",
-                                                              "error"]] = None
+        # Transfer evidence for accounting, never permission to release KV.
+        # A peer cancellation counts as an error only without a matching client abort.
+        self.py_kv_transfer_committed_cause: Optional[Literal[
+            "timeout", "error", "peer_cancel"]] = None
         # Set once a received generation request's first token is found not
         # to end it, so the executor does not recheck it while it waits.
         self.py_first_token_checked = False
@@ -1103,6 +1115,12 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_locality_domain_id = locality_domain_id
         # Prevent recreation after a send session drops peer registration.
         self.py_kv_send_session_retired = False
+        # Written once by the receive owner after closure; duplicate-call
+        # outcome, not independent evidence that memory may be released.
+        self.py_kv_receive_cancel_outcome: "ReceiveCancellation | None" = None
+        # Legacy rank-local logical disposition, independent of physical
+        # retirement. Group cancellation keeps its decision with its owner.
+        self.py_kv_receive_cancel_disposition: "ReceiveCancellation | None" = None
 
         # Encoder-decoder handoff, set by PyExecutor._scatter_encoder_output
         # when the encoder output is published:
@@ -1234,7 +1252,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         beam_width_array asks for. The two counters are equal wherever the C++
         side reads the width -- the micro-batch scheduler runs before the
         sampler advances ``py_decoding_iter`` -- so the clamping formula still
-        agrees with llmRequest.cpp; test_vbws_cpp_formula_matches_past_array_end
+        agrees with llmRequest.cpp; test_vbws_beam_width_by_iter_follows_array
         pins that with the counters held in sync.
 
         The C++ implementation used to clamp with the global
@@ -1435,6 +1453,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
             llm_result.remote_tail_start = self.py_csa2_remote_tail_start
         llm_result.cached_tokens = self.cached_tokens
+        if is_final and not self.is_generation_only_request:
+            # A generation-only request runs no context pass here.
+            llm_result.ends_after_context = self.py_decoding_iter <= 1
+        llm_result.return_perf_metrics = self.return_perf_metrics
         return LlmResponse(
             request_id=self.py_request_id
             if not self.is_child else self.parent_request_id,

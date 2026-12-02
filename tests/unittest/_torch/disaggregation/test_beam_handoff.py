@@ -16,7 +16,7 @@ under test:
   manager, which holds the draft layers too, completes;
 * the executor ends generation requests no batch reaches yet: an abort of a pending receive
   only once the transceiver reports it safe to free, without a decode; an expired receive is
-  failed, also when it completed after its deadline; a received request whose context token
+  failed while in flight; a completed receive survives a stale local deadline; a received request whose context token
   already ends it (budget, end id) is finished with that token instead of being scheduled.
 """
 
@@ -30,6 +30,7 @@ from unittest.mock import Mock
 import pytest
 from torch import nn
 
+from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     HANDOFF_RECORD_WORDS,
     AuxBuffer,
@@ -474,6 +475,11 @@ class _Transceiver:
     """A Python transceiver whose receive cancellation is safe once ``drained`` holds."""
 
     kv_transfer_timeout_ms = 60000
+    cancel_gen_logically = KvCacheTransceiver.cancel_gen_logically
+    closed_gen_admission_ids = KvCacheTransceiver.closed_gen_admission_ids
+    supports_group_receive_cancellation = KvCacheTransceiver.supports_group_receive_cancellation
+    supports_idle_request_cancellation = KvCacheTransceiver.supports_idle_request_cancellation
+    supports_no_context_gen_cancellation = KvCacheTransceiver.supports_no_context_gen_cancellation
 
     def __init__(self, drained):
         self.drained = set(drained)
@@ -622,7 +628,10 @@ def test_a_receive_whose_first_token_ends_the_request_is_not_scheduled(
     req = _gen_request(
         5, max_new_tokens, first_token, LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
     )
-    executor, _ = _executor([req], _Transceiver(drained=(5,)))
+    transceiver = _Transceiver(drained=(5,))
+    # Group cancellation inspects the same ready candidates before the first-token check.
+    transceiver.supports_group_receive_cancellation = Mock(return_value=True)
+    executor, _ = _executor([req], transceiver)
     executor.dist = types.SimpleNamespace(mapping=types.SimpleNamespace(has_cp_helix=lambda: False))
     executor.enable_iter_perf_stats = False
     executor._is_kv_manager_v2 = False

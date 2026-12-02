@@ -824,6 +824,32 @@
     "ColdPageQuantizationCompressionConfig": {
       "additionalProperties": false,
       "description": "Quantize Host and Disk KV pages without changing the active GPU cache.",
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "turboquant_bits"
+              ]
+            },
+            {
+              "required": [
+                "turboquant_seed"
+              ]
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "quant": {
+            "const": "turboquant"
+          }
+        },
+        "required": [
+          "quant"
+        ]
+      },
       "properties": {
         "algorithm": {
           "const": "quantization_for_cold_page",
@@ -859,9 +885,12 @@
           "type": "integer"
         },
         "quant": {
-          "const": "nvfp4",
           "default": "nvfp4",
-          "description": "Quantization format stored in the compressed cache tier.",
+          "description": "Quantization format stored in the compressed cache tier: nvfp4, or turboquant (prototype) for 2 to 4 bits per value.",
+          "enum": [
+            "nvfp4",
+            "turboquant"
+          ],
           "title": "Quant",
           "type": "string"
         },
@@ -884,10 +913,49 @@
         },
         "skip_rope_quantization": {
           "default": false,
-          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest to NVFP4. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
+          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
           "status": "prototype",
           "title": "Skip Rope Quantization",
           "type": "boolean"
+        },
+        "turboquant_bits": {
+          "default": 4.0,
+          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "enum": [
+            2,
+            3,
+            4
+          ],
+          "status": "prototype",
+          "title": "Turboquant Bits",
+          "type": "number"
+        },
+        "turboquant_seed": {
+          "default": 5,
+          "description": "TurboQuant seed of the random rotation matrices; equal seeds give equal matrices in every process. Every seed has the same expected distortion; the default is one under which the all-equal vector, a common structured input, also gets a typical distortion.",
+          "minimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Turboquant Seed",
+          "type": "integer"
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "nvfp4_residual_dim"
+              ]
+            },
+            {
+              "required": [
+                "scale_checkpoint_path"
+              ]
+            }
+          ]
         }
       },
       "title": "ColdPageQuantizationCompressionConfig",
@@ -2434,6 +2502,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/DynamicEplbPrefill"
         }
       ],
       "properties": {
@@ -4843,6 +4914,76 @@
       "title": "DynamicBatchConfig",
       "type": "object"
     },
+    "DynamicEplbPrefill": {
+      "if": {
+        "properties": {
+          "moe_config": {
+            "properties": {
+              "load_balancer": {
+                "$ref": "#/$defs/MoePerLayerDynamicLoadBalancerConfig",
+                "required": [
+                  "mode"
+                ]
+              }
+            },
+            "required": [
+              "load_balancer"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "moe_config"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "if": {
+          "properties": {
+            "prefill_cuda_graph_backend": {
+              "const": "breakable"
+            }
+          },
+          "required": [
+            "prefill_cuda_graph_backend"
+          ],
+          "type": "object"
+        },
+        "properties": {
+          "prefill_cuda_graph_backend": {
+            "enum": [
+              "disabled",
+              "breakable"
+            ]
+          },
+          "torch_compile_config": {
+            "not": {
+              "properties": {
+                "enable_piecewise_cuda_graph": {
+                  "const": true
+                }
+              },
+              "required": [
+                "enable_piecewise_cuda_graph"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "enable_attention_dp": {
+              "const": true
+            },
+            "prefill_capture_num_tokens": {
+              "const": [
+                8192
+              ]
+            }
+          }
+        }
+      }
+    },
     "Eagle3DecodingConfig": {
       "additionalProperties": false,
       "not": {
@@ -7147,7 +7288,7 @@
             }
           ],
           "default": "oom",
-          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees and records nothing else; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
+          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
           "title": "Mode"
         },
         "oom_report_interval_s": {
@@ -7666,8 +7807,8 @@
           "type": "integer"
         },
         "helper_slot_mode": {
-          "default": "per_layer_resident",
-          "description": "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+          "default": "shared_banks",
+          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank.",
           "enum": [
             "per_layer_resident",
             "shared_banks"
@@ -10855,7 +10996,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc5/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc6/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -11116,6 +11257,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/DynamicEplbPrefill"
     },
     {
       "if": {
@@ -13115,6 +13259,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc5 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc6 trtllm-serve disaggregated --config",
   "type": "object"
 }
