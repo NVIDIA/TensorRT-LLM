@@ -445,6 +445,18 @@ class PersistentDenseGemmKernel:
             raise ValueError("argmax_out does not support custom epilogue_op")
         if cutlass.const_expr(self.argmax_out != (argmax_tensor is not None)):
             raise ValueError("argmax_out requires argmax_tensor and vice versa")
+        if cutlass.const_expr(self.argmax_out):
+            am_stride = (
+                argmax_tensor.stride[0]
+                if isinstance(argmax_tensor.stride, tuple)
+                else argmax_tensor.stride
+            )
+            if cutlass.const_expr(
+                cute.rank(argmax_tensor) != 1
+                or argmax_tensor.element_type != cutlass.Int64
+                or not (isinstance(am_stride, int) and am_stride == 1)
+            ):
+                raise ValueError("argmax_tensor must be a 1D contiguous Int64 tensor")
         if cutlass.const_expr(self.argmax_add_base != (base_tensor is not None)):
             raise ValueError("argmax_add_base requires base_tensor and vice versa")
         if cutlass.const_expr(
@@ -468,8 +480,10 @@ class PersistentDenseGemmKernel:
             )
         ):
             raise ValueError("Gumbel sampling tensors require argmax_gumbel=True")
-        if cutlass.const_expr(self.argmax_out and isinstance(c.shape[2], int) and c.shape[2] != 1):
-            raise ValueError("argmax_out requires batch dimension L == 1")
+        if cutlass.const_expr(
+            self.argmax_out and not (isinstance(c.shape[2], int) and c.shape[2] == 1)
+        ):
+            raise ValueError("argmax_out requires static batch dimension L == 1")
 
         tiled_mma = self._create_tiled_mma()
         self._setup_attributes()

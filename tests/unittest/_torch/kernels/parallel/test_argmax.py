@@ -402,10 +402,11 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     assert torch.all((huge_local >= 0) & (huge_local < 32))
     assert len(set(huge_local.tolist())) > 4
 
-    # 3. Output/workspace validation (invalid dtype, overlap, 2D keys, OOM before launch)
-    #    must not pollute shared key scratch, and two concurrent streams stay isolated.
+    # 3. Output/workspace validation (invalid dtype, overlap, disjoint tail, 2D keys, OOM before
+    #    launch) must not pollute shared key scratch, and two concurrent streams stay isolated.
     from unittest.mock import patch
 
+    import tensorrt_llm._torch.kernels.blackwell.argmax_epilogue as ae_mod
     from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import bf16_head_argmax
 
     x_hi = torch.zeros((4, 128), dtype=torch.bfloat16, device=device)
@@ -414,9 +415,12 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     w_hi[9, 0] = 10.0
     with pytest.raises(ValueError, match="tokens must be contiguous int64"):
         bf16_head_argmax(x_hi, w_hi, tokens=torch.empty((4,), dtype=torch.int32, device=device))
-    alias_keys = torch.zeros((4,), dtype=torch.int64, device=device)
+    alias_keys = torch.zeros((8,), dtype=torch.int64, device=device)
     with pytest.raises(ValueError, match="overlap"):
-        bf16_head_argmax(x_hi, w_hi, tokens=alias_keys, keys=alias_keys)
+        bf16_head_argmax(x_hi, w_hi, tokens=alias_keys[:4], keys=alias_keys)
+    # Disjoint tail of an oversized key buffer must remain valid.
+    tail_tokens = bf16_head_argmax(x_hi, w_hi, tokens=alias_keys[4:8], keys=alias_keys)
+    assert torch.all(tail_tokens == 9) and torch.all(alias_keys[:4] == 0)
     with pytest.raises(ValueError, match="1D contiguous int64"):
         bf16_head_argmax(x_hi, w_hi, keys=torch.zeros((1, 4), dtype=torch.int64, device=device))
     with patch("torch.empty", side_effect=torch.OutOfMemoryError("injected")):
@@ -430,33 +434,46 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     bf16_head_argmax(x_lo, w_lo, tokens=valid_out)
     assert torch.all(valid_out == 3)
 
-    # Two distinct streams + concurrently captured CUDA graphs use isolated default workspaces.
+    # Two distinct streams + concurrently captured CUDA graphs use distinct default workspaces.
+    seen_ptrs: list[int] = []
+    orig_key_scratch = ae_mod._key_scratch
+
+    def _spy_key_scratch(rows_arg, dev_arg):
+        buf = orig_key_scratch(rows_arg, dev_arg)
+        seen_ptrs.append(buf.data_ptr())
+        return buf
+
     s_a, s_b = torch.cuda.Stream(), torch.cuda.Stream()
     out_a = torch.empty((4,), dtype=torch.int64, device=device)
     out_b = torch.empty((4,), dtype=torch.int64, device=device)
     ev_start = torch.cuda.Event()
     ev_start.record()
-    with torch.cuda.stream(s_a):
-        s_a.wait_event(ev_start)
-        bf16_head_argmax(x_hi, w_hi, tokens=out_a)
-    with torch.cuda.stream(s_b):
-        s_b.wait_event(ev_start)
-        bf16_head_argmax(x_lo, w_lo, tokens=out_b)
+    with patch.object(ae_mod, "_key_scratch", side_effect=_spy_key_scratch):
+        with torch.cuda.stream(s_a):
+            s_a.wait_event(ev_start)
+            bf16_head_argmax(x_hi, w_hi, tokens=out_a)
+        with torch.cuda.stream(s_b):
+            s_b.wait_event(ev_start)
+            bf16_head_argmax(x_lo, w_lo, tokens=out_b)
     torch.cuda.synchronize()
+    assert len(seen_ptrs) == 2 and seen_ptrs[0] != seen_ptrs[1]
     assert torch.all(out_a == 9) and torch.all(out_b == 3)
 
+    seen_ptrs.clear()
     g_a, g_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with patch.object(ae_mod, "_key_scratch", side_effect=_spy_key_scratch):
+        with torch.cuda.stream(s_a):
+            with torch.cuda.graph(g_a, stream=s_a):
+                bf16_head_argmax(x_hi, w_hi, tokens=out_a)
+        with torch.cuda.stream(s_b):
+            with torch.cuda.graph(g_b, stream=s_b):
+                bf16_head_argmax(x_lo, w_lo, tokens=out_b)
+    assert len(seen_ptrs) == 2 and seen_ptrs[0] != seen_ptrs[1]
     with torch.cuda.stream(s_a):
-        with torch.cuda.graph(g_a, stream=s_a):
-            bf16_head_argmax(x_hi, w_hi, tokens=out_a)
-    with torch.cuda.stream(s_b):
-        with torch.cuda.graph(g_b, stream=s_b):
-            bf16_head_argmax(x_lo, w_lo, tokens=out_b)
-    out_a.zero_()
-    out_b.zero_()
-    with torch.cuda.stream(s_a):
+        out_a.zero_()
         g_a.replay()
     with torch.cuda.stream(s_b):
+        out_b.zero_()
         g_b.replay()
     torch.cuda.synchronize()
     assert torch.all(out_a == 9) and torch.all(out_b == 3)
@@ -696,6 +713,66 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
             ptr(a_bf16, cutlass.BFloat16, 16),
             ptr(b_bf16, cutlass.BFloat16, 16),
             ptr(keys_bf16, cutlass.Int64, 16),
+            stream,
+        )
+
+    @cute.jit
+    def _reject_strided_keys_dense(a_p, b_p, k_p, cur_stream):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((bm, bk, 1), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((bn, bk, 1), order=(1, 0, 2)))
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((bm, bn, 1), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout((bm,), stride=(2,)))
+        gemm_dense_reject(a_t, b_t, c_t, clusters_1, cur_stream, argmax_tensor=am_t)
+
+    with pytest.raises(ValueError, match="1D contiguous Int64"):
+        cute.compile(
+            _reject_strided_keys_dense,
+            ptr(a_bf16, cutlass.BFloat16, 16),
+            ptr(b_bf16, cutlass.BFloat16, 16),
+            ptr(keys_bf16, cutlass.Int64, 16),
+            stream,
+        )
+
+    @cute.jit
+    def _reject_dyn_batch_bs(
+        a_p, b_p, sfa_p, sfb_p, k_p, alpha_t, dyn_l: cutlass.Int32, cur_stream
+    ):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((m, k, dyn_l), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((n, k, dyn_l), order=(1, 0, 2)))
+        sfa_t = cute.make_tensor(
+            sfa_p,
+            layout=cute.make_ordered_layout(
+                (32, 4, sf_m, 4, sf_k, dyn_l), order=(2, 1, 4, 0, 3, 5)
+            ),
+        )
+        sfb_t = cute.make_tensor(
+            sfb_p,
+            layout=cute.make_ordered_layout(
+                (32, 4, sf_n, 4, sf_k, dyn_l), order=(2, 1, 4, 0, 3, 5)
+            ),
+        )
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((m, n, dyn_l), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout(m))
+        gemm_reject(
+            a_t, b_t, sfa_t, sfb_t, c_t, alpha_t, clusters_1, cur_stream, argmax_tensor=am_t
+        )
+
+    with pytest.raises(ValueError, match="static batch dimension L == 1"):
+        cute.compile(
+            _reject_dyn_batch_bs,
+            ptr(a_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(b_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(sfa, cutlass.Float8E8M0FNU, 16),
+            ptr(sfb, cutlass.Float8E8M0FNU, 16),
+            ptr(keys, cutlass.Int64, 16),
+            alpha_cute,
+            cutlass.Int32(2),
             stream,
         )
 
