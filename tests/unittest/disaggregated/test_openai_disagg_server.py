@@ -500,6 +500,58 @@ async def test_first_chunk_wait_releases_receive_listener_before_streaming() -> 
     assert upstream_closed.is_set()
 
 
+_ENGINE_ERROR_EVENT = (
+    b'data: {"error": {"message": "Engine has died: rank 1 exited", '
+    b'"type": "ServiceUnavailableError", "code": 503, "param": null}}\n\n'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split", [False, True], ids=["one_chunk", "done_separate"])
+async def test_first_chunk_engine_error_event_is_an_http_error(split: bool) -> None:
+    """A worker that opens its stream with an engine error event gives that status."""
+    closed = asyncio.Event()
+
+    async def generation_stream() -> AsyncGenerator[bytes, None]:
+        try:
+            if split:
+                yield _ENGINE_ERROR_EVENT
+                yield b"data: [DONE]\n\n"
+            else:
+                yield _ENGINE_ERROR_EVENT + b"data: [DONE]\n\n"
+        finally:
+            closed.set()
+
+    with pytest.raises(HTTPException) as raised:
+        await OpenAIDisaggServer._start_stream(generation_stream(), _streaming_raw_request())
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == "Engine has died: rank 1 exited"
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first",
+    [
+        b'data: {"error": {"message": "boom", "type": "server_error", "code": null, '
+        b'"param": null}}\n\n',
+        b'data: {"error": {"message": "partial',
+        b'data: {"choices": [{"delta": {"content": "error"}}]}\n\n',
+    ],
+    ids=["no_status_code", "incomplete_event", "ordinary_chunk"],
+)
+async def test_first_chunk_without_an_error_status_is_relayed(first: bytes) -> None:
+    """Only an error event with a 4xx or 5xx code changes the response status."""
+
+    async def generation_stream() -> AsyncGenerator[bytes, None]:
+        yield first
+
+    stream = await OpenAIDisaggServer._start_stream(generation_stream(), _streaming_raw_request())
+
+    assert [chunk async for chunk in stream] == [first]
+
+
 def _stream_request(kind):
     if kind == "completion":
         return CompletionRequest(model="test-model", prompt="hello", stream=True)
