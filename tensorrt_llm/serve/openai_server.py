@@ -2527,6 +2527,7 @@ class OpenAIServer(_VideoRoutesMixin):
             forced_tool_name = None
             forced_tool_begin_prefix = None
             forced_tool_grammar = False
+            strict_tool_grammar = False
             if isinstance(request.tool_choice,
                           ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
@@ -2671,6 +2672,12 @@ class OpenAIServer(_VideoRoutesMixin):
                             all_tools, self.tool_parser)
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
+                            # Only strict tools with parameters get a schema
+                            # grammar; any other tool's call stays free-form.
+                            strict_tool_grammar = all(
+                                tool.function.strict
+                                and tool.function.parameters
+                                for tool in all_tools)
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
                 return self.create_error_response(
@@ -2705,9 +2712,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         key="chat_parallel_tool_calls_unenforced")
             postproc_args = ChatPostprocArgs.from_request(request)
             postproc_args.single_call_stops = single_call_stops
-            if forced_tool_grammar:
-                # Every parameter of a grammar-forced call is closed, so the
-                # parser reads parameter markup inside a value as literal text.
+            if forced_tool_grammar or strict_tool_grammar:
+                # Every parameter of a grammar-constrained call is closed, so
+                # the parser reads parameter markup inside a value as literal
+                # text.
                 postproc_args.tool_parser_grammar_constrained = True
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
