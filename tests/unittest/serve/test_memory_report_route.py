@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from test_common.serve.app_factory import AggConfig
 
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve import openai_server
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
@@ -84,11 +85,23 @@ def test_requires_authentication(serve_env):
     assert client.get("/memory_report").status_code == 401
     assert _get(client, "wrong-key").status_code == 401
 
+    # VisualGen serves the same route in full mode with the same HMAC auth.
+    _, vg_client = _build(serve_env, AggConfig(role=ServerRole.VISUAL_GEN, env=_env()))
+    assert vg_client.get("/memory_report").status_code == 401
+    assert _get(vg_client, "wrong-key").status_code == 401
+    response = _get(vg_client, _ENV_KEY)
+    assert response.status_code == 200
+    assert response.json() == {
+        "reports": [{"rank": 0, "status": "ok", "groups": {"kv_cache": 1024}}]
+    }
+
 
 @pytest.mark.parametrize("mode", [None, "oom", "0"])
 def test_not_served_without_full_mode(serve_env, mode):
     _, client = _build(serve_env, AggConfig(env=_env(mode=mode)))
     assert _get(client, _ENV_KEY).status_code == 404
+    _, vg_client = _build(serve_env, AggConfig(role=ServerRole.VISUAL_GEN, env=_env(mode=mode)))
+    assert _get(vg_client, _ENV_KEY).status_code == 404
 
 
 def test_not_served_without_a_key_and_says_why(serve_env, monkeypatch):
@@ -97,6 +110,13 @@ def test_not_served_without_a_key_and_says_why(serve_env, monkeypatch):
     _, client = _build(serve_env, AggConfig(env=_env(key=None)))
     assert _get(client, _ENV_KEY).status_code == 404
     assert any("/memory_report is not served" in m and _KEY_ENV in m for m in logged), logged
+
+    logged.clear()
+    _, vg_client = _build(serve_env, AggConfig(role=ServerRole.VISUAL_GEN, env=_env(key=None)))
+    assert _get(vg_client, _ENV_KEY).status_code == 404
+    assert any(
+        "/memory_report is not served" in m and "VisualGen.get_memory_report()" in m for m in logged
+    ), logged
 
 
 def test_not_served_by_several_frontends(serve_env, monkeypatch):

@@ -147,10 +147,10 @@ cannot detach an observer, so it stays attached and is made inert.
 
 ## Asking for a report
 
-`LLM.get_memory_report()` (also on `AsyncLLM`) returns one JSON-compatible dictionary per rank,
+`LLM.get_memory_report()` (also on `AsyncLLM` and `VisualGen`) returns one JSON-compatible dictionary per rank,
 rank 0 first, in every mode. Under the default MPI executor the other ranks
 send their reports only in full mode; otherwise their entries say that they
-were not gathered.
+were not gathered. VisualGen gathers every worker rank in every mode.
 
 ```python
 from tensorrt_llm import LLM
@@ -242,10 +242,12 @@ Reports come from the processes that run a model:
   `LLM.get_memory_report()` and `GET /memory_report`.
 * **VisualGen (`VisualGen`, `trtllm-serve --visual_gen_args`):** each
   diffusion worker. Out-of-memory reports for failed requests in `oom` and
-  `full` mode; in full mode also a startup report, with the pipeline load and
-  warmup as the `model` step, and periodic reports. VisualGen has no
-  on-demand report. Configure it with the `TLLM_MEM_MONITOR*` environment
-  variables; `memory_monitor_config` is an LLM API setting.
+  `full` mode; on-demand reports through `VisualGen.get_memory_report()` in
+  every mode (and `GET /memory_report` in full mode with
+  `TRTLLM_RUNTIME_CONTROL_API_KEY` set); in full mode also a startup report,
+  with the pipeline load and warmup as the `model` step, and periodic reports.
+  Configure it with the `TLLM_MEM_MONITOR*` environment variables;
+  `memory_monitor_config` is an LLM API setting.
 
 Reports are logged by the process that builds them and, with `report_dir`
 (`TLLM_MEM_MONITOR_DIR`), also written there.
