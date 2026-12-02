@@ -5,9 +5,13 @@
 
 Every TRT-LLM CUDA graph capture that may use NCCL symmetric windows must bind
 its shared graph-pool handle with ``nccl_window_graph_owner``. Most captures
-should use ``nccl_window_graph_capture``, which also starts the PyTorch graph.
-Bypassing ownership emits a warning and uses unregistered buffers to prevent unsafe reuse,
-which preserves correctness but loses symmetric-window performance.
+should use ``nccl_window_graph_capture``, which also starts the PyTorch graph
+and defers automatic cyclic GC; direct captures that call ``capture_begin``
+themselves must also hold ``defer_capture_gc()`` across ``capture_begin`` through
+``capture_end``. Requesting a symmetric window during capture without an owner
+logs a warning and aborts in default builds (when
+``TLLM_NCCL_WINDOW_LIFECYCLE_ASSERT`` is enabled); with lifecycle assertions
+disabled, it falls back to an unregistered buffer to prevent unsafe reuse.
 """
 
 import contextlib
@@ -31,7 +35,12 @@ _capture_gc_was_enabled = False
 
 @contextlib.contextmanager
 def defer_capture_gc() -> Iterator[None]:
-    """Defer automatic cyclic GC until all overlapping graph captures finish."""
+    """Disable automatic cyclic GC process-wide until every overlapping capture exits.
+
+    Enter before ``capture_begin`` and exit only after ``capture_end`` (or
+    ``torch.cuda.graph``'s exit) returns or raises; the last exit restores the
+    GC state seen at the first entry.
+    """
     global _capture_gc_depth, _capture_gc_was_enabled
 
     with _capture_gc_lock:

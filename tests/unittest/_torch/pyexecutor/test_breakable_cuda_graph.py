@@ -7,7 +7,9 @@ import contextlib
 import gc
 import logging
 import weakref
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -45,47 +47,67 @@ from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 
+@pytest.fixture
+def cleanup() -> Iterator[contextlib.ExitStack]:
+    with contextlib.ExitStack() as stack:
+        yield stack
+
+
 @pytest.mark.parametrize("failure_point", ["begin", "end"])
-def test_capture_failure_unwinds_owner_context(monkeypatch, failure_point):
+def test_capture_failure_unwinds_owner_context(
+    monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
     events = []
 
     class OwnerContext:
-        def __enter__(self):
+        def __enter__(self) -> None:
             events.append("enter")
 
-        def __exit__(self, exc_type, _exc_value, _traceback):
+        def __exit__(self, exc_type: Any, _exc_value: Any, _traceback: Any) -> None:
             events.append(("exit", exc_type))
 
     monkeypatch.setattr(bcg, "nccl_window_graph_owner", lambda _pool: OwnerContext())
     capture = BreakableCUDAGraphCapture(BreakableCUDAGraph(), stream=torch.cuda.Stream())
+    gc_at_boundary: list[bool] = []
 
-    def fail():
+    def fail() -> None:
+        gc_at_boundary.append(gc.isenabled())
         raise RuntimeError(f"capture {failure_point} failed")
 
     if failure_point == "begin":
         monkeypatch.setattr(capture, "_begin_new_segment", fail)
     else:
-        monkeypatch.setattr(capture, "_begin_new_segment", lambda: None)
+        monkeypatch.setattr(
+            capture, "_begin_new_segment", lambda: gc_at_boundary.append(gc.isenabled())
+        )
         monkeypatch.setattr(capture, "_end_current_segment", fail)
 
     original_gc_enabled = gc.isenabled()
-    gc_in_body = []
-    with pytest.raises(RuntimeError, match=f"capture {failure_point} failed"):
-        with capture:
-            assert events == ["enter"]
-            gc_in_body.append(gc.isenabled())
+    gc_in_body: list[bool] = []
+    try:
+        gc.enable()
+        with pytest.raises(RuntimeError, match=f"capture {failure_point} failed"):
+            with capture:
+                assert events == ["enter"]
+                gc_in_body.append(gc.isenabled())
 
-    assert events == ["enter", ("exit", RuntimeError)]
-    if failure_point == "end":
-        assert gc_in_body == [False]
-    assert gc.isenabled() == original_gc_enabled
-    assert capture._exit_stack is None
-    assert bcg._current_capture.get() is None
-    assert bcg._current_stream.get() is None
-    assert bcg._forked_streams.get() is None
+        assert events == ["enter", ("exit", RuntimeError)]
+        assert gc_at_boundary == [False] * (1 if failure_point == "begin" else 2)
+        if failure_point == "end":
+            assert gc_in_body == [False]
+        assert gc.isenabled()
+        assert capture._exit_stack is None
+        assert bcg._current_capture.get() is None
+        assert bcg._current_stream.get() is None
+        assert bcg._forked_streams.get() is None
+    finally:
+        if original_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
-def _make_cyclic_cuda_graph():
+def _make_cyclic_cuda_graph() -> tuple[list[object], weakref.ref[torch.cuda.CUDAGraph]]:
     x = torch.zeros(4, device="cuda")
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
@@ -96,17 +118,17 @@ def _make_cyclic_cuda_graph():
             y = x + 1
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
-    holder = [graph, y]
+    holder: list[object] = [graph, y]
     holder.append(holder)
     return holder, weakref.ref(graph)
 
 
 @pytest.mark.parametrize("gc_enabled", [True, False])
-def test_breakable_capture_defers_cyclic_gc(gc_enabled):
+def test_breakable_capture_defers_cyclic_gc(gc_enabled: bool) -> None:
     original_gc_enabled = gc.isenabled()
     graph = None
     failed_graph = None
-    cyclic_holder = []
+    cyclic_holder: list[list[object]] = []
     try:
         try:
             gc.collect()
@@ -120,16 +142,16 @@ def test_breakable_capture_defers_cyclic_gc(gc_enabled):
             assert cyclic_ref() is not None
 
             @eager_on_graph
-            def add_one(value):
+            def add_one(value: torch.Tensor) -> torch.Tensor:
                 return value + 1
 
             stream = torch.cuda.Stream()
             with torch.cuda.stream(stream):
                 x = torch.zeros(4, device="cuda")
                 output = torch.zeros_like(x)
-                seen_gc_states = []
+                seen_gc_states: list[bool] = []
 
-                def body():
+                def body() -> None:
                     seen_gc_states.append(gc.isenabled())
                     cyclic_holder.clear()
                     assert cyclic_ref() is not None
@@ -183,25 +205,25 @@ def test_breakable_capture_defers_cyclic_gc(gc_enabled):
         gc.collect()
 
 
-def test_graphed_break_capture_defers_cyclic_gc():
+def test_graphed_break_capture_defers_cyclic_gc() -> None:
     original_gc_enabled = gc.isenabled()
     graph = None
-    cyclic_holder = []
+    cyclic_holder: list[list[object]] = []
     try:
         try:
             gc.collect()
             gc.enable()
             keys = {"value": "a"}
             scale = torch.ones(4, device="cuda")
-            seen_capturing = []
-            cyclic_ref = None
+            gc_enabled_while_capturing: list[bool] = []
+            cyclic_ref: weakref.ref[torch.cuda.CUDAGraph] | None = None
 
-            def eager_scale(value):
+            def eager_scale(value: torch.Tensor) -> None:
                 value.mul_(scale)
 
-            def body_scale(value):
+            def body_scale(value: torch.Tensor) -> None:
                 if torch.cuda.is_current_stream_capturing():
-                    seen_capturing.append(gc.isenabled())
+                    gc_enabled_while_capturing.append(gc.isenabled())
                     if keys["value"] == "fail":
                         value.mul_(scale)
                         raise RuntimeError("break body failed")
@@ -219,7 +241,7 @@ def test_graphed_break_capture_defers_cyclic_gc():
             x = torch.zeros(4, device="cuda")
             output = torch.zeros_like(x)
 
-            def body():
+            def body() -> None:
                 value = x + 1
                 scale_in_place(value)
                 output.copy_(value + 1)
@@ -230,19 +252,19 @@ def test_graphed_break_capture_defers_cyclic_gc():
             del holder
             assert cyclic_ref() is not None
 
-            def replay(value, factor, pool=None):
+            def replay(value: int, factor: int, break_graph_pool: Any = None) -> None:
                 x.fill_(value)
                 scale.fill_(factor)
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
-                    graph.replay(break_graph_pool=pool)
+                    graph.replay(break_graph_pool=break_graph_pool)
                 torch.cuda.current_stream().wait_stream(stream)
                 torch.cuda.synchronize()
 
             pool = torch.cuda.graph_pool_handle()
             replay(2, 3, pool)
-            assert seen_capturing == [False]
+            assert gc_enabled_while_capturing == [False]
             assert gc.isenabled()
             assert graph.num_break_graphs == 1
             torch.testing.assert_close(output, torch.full_like(output, 10))
@@ -253,7 +275,7 @@ def test_graphed_break_capture_defers_cyclic_gc():
             keys["value"] = "fail"
             with pytest.raises(RuntimeError, match="break body failed"):
                 replay(1, 2, pool)
-            assert seen_capturing == [False, False]
+            assert gc_enabled_while_capturing == [False, False]
             assert gc.isenabled()
         finally:
             cyclic_holder.clear()
@@ -1042,116 +1064,115 @@ def _prepared_runner(agree_replay=None):
     return body, runner, inputs, engine_forward
 
 
-def test_runner_prepared_inputs_refresh_owned_nested_storage():
-    with contextlib.ExitStack() as cleanup:
-        body, runner, inputs, engine_forward = _prepared_runner()
-        cleanup.callback(runner.clear)
-        assert runner.stages_inputs
-        source_ref = weakref.ref(inputs["value"])
-        source_ptr = inputs["value"].data_ptr()
-        runner.capture(4, engine_forward)
-        captured = runner._inputs[4]
-        captured_ptr = captured["value"].data_ptr()
-        assert captured_ptr != source_ptr
-        assert captured["config"]["features"][0] is not inputs["config"]["features"][0]
-        assert captured["config"]["offset"][0] is not inputs["config"]["offset"][0]
+def test_runner_prepared_inputs_refresh_owned_nested_storage(
+    cleanup: contextlib.ExitStack,
+) -> None:
+    body, runner, inputs, engine_forward = _prepared_runner()
+    cleanup.callback(runner.clear)
+    assert runner.stages_inputs
+    source_ref = weakref.ref(inputs["value"])
+    source_ptr = inputs["value"].data_ptr()
+    runner.capture(4, engine_forward)
+    captured = runner._inputs[4]
+    captured_ptr = captured["value"].data_ptr()
+    assert captured_ptr != source_ptr
+    assert captured["config"]["features"][0] is not inputs["config"]["features"][0]
+    assert captured["config"]["offset"][0] is not inputs["config"]["offset"][0]
 
-        replay_calls = []
-        original_replay = runner.replay
+    replay_calls = []
+    original_replay = runner.replay
 
-        def replay(num_tokens):
-            replay_calls.append(num_tokens)
-            return original_replay(num_tokens)
+    def replay(num_tokens):
+        replay_calls.append(num_tokens)
+        return original_replay(num_tokens)
 
-        cleanup.enter_context(patch.object(runner, "replay", replay))
-        for value in (5, 11):
-            inputs["value"] = torch.full((4, 4), float(value), device="cuda")
-            inputs["config"] = {
-                "features": [torch.full((4, 4), float(value + 1), device="cuda")],
-                "offset": (torch.full((4, 4), float(value + 2), device="cuda"),),
-            }
-            inputs["extra"] = torch.full((4, 4), float(value + 3), device="cuda")
-            assert source_ref() is None
-            churn = [torch.full_like(inputs["value"], index) for index in range(8)]
-            assert all(tensor.data_ptr() != captured_ptr for tensor in churn)
-            expected = body(**inputs)
-            eager_calls = body.forward_calls
+    cleanup.enter_context(patch.object(runner, "replay", replay))
+    for value in (5, 11):
+        inputs["value"] = torch.full((4, 4), float(value), device="cuda")
+        inputs["config"] = {
+            "features": [torch.full((4, 4), float(value + 1), device="cuda")],
+            "offset": (torch.full((4, 4), float(value + 2), device="cuda"),),
+        }
+        inputs["extra"] = torch.full((4, 4), float(value + 3), device="cuda")
+        assert source_ref() is None
+        churn = [torch.full_like(inputs["value"], index) for index in range(8)]
+        assert all(tensor.data_ptr() != captured_ptr for tensor in churn)
+        expected = body(**inputs)
+        eager_calls = body.forward_calls
 
-            actual = runner.execute(4, engine_forward)
-            torch.cuda.synchronize()
+        actual = runner.execute(4, engine_forward)
+        torch.cuda.synchronize()
 
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert body.forward_calls == eager_calls
-            assert captured["value"].data_ptr() == captured_ptr
-            for index, tensor in enumerate(churn):
-                torch.testing.assert_close(tensor, torch.full_like(tensor, index))
-        assert replay_calls == [4, 4]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert body.forward_calls == eager_calls
+        assert captured["value"].data_ptr() == captured_ptr
+        for index, tensor in enumerate(churn):
+            torch.testing.assert_close(tensor, torch.full_like(tensor, index))
+    assert replay_calls == [4, 4]
 
 
-def test_runner_prepared_inputs_share_the_largest_bucket_storage():
+def test_runner_prepared_inputs_share_the_largest_bucket_storage(
+    cleanup: contextlib.ExitStack,
+) -> None:
     """A smaller bucket stages its token-major device inputs in the leading rows of the
     largest bucket's; alternate replays still read only the current step's rows."""
-    with contextlib.ExitStack() as cleanup:
-        body = _PreparedBody().cuda()
-        runner = BreakableCUDAGraphRunner(body, prepare_inputs=lambda inputs: inputs)
-        cleanup.callback(runner.clear)
-        inputs = {}
+    body = _PreparedBody().cuda()
+    runner = BreakableCUDAGraphRunner(body, prepare_inputs=lambda inputs: inputs)
+    cleanup.callback(runner.clear)
+    inputs = {}
 
-        def set_inputs(num_tokens, value):
-            rows = torch.arange(num_tokens, device="cuda", dtype=torch.float32)[:, None]
+    def set_inputs(num_tokens, value):
+        rows = torch.arange(num_tokens, device="cuda", dtype=torch.float32)[:, None]
 
-            def full(offset):
-                return torch.full((num_tokens, 4), float(value + offset), device="cuda") + rows
+        def full(offset):
+            return torch.full((num_tokens, 4), float(value + offset), device="cuda") + rows
 
-            inputs.update(value=full(0), config={"features": [full(1)], "offset": (full(2),)})
-            # A host tensor and a tensor whose other dimensions change with the bucket.
-            inputs.update(extra=full(3), host_scale=torch.tensor(1.0))
-            inputs.update(positions=torch.zeros((3, 1, num_tokens), device="cuda"))
+        inputs.update(value=full(0), config={"features": [full(1)], "offset": (full(2),)})
+        # A host tensor and a tensor whose other dimensions change with the bucket.
+        inputs.update(extra=full(3), host_scale=torch.tensor(1.0))
+        inputs.update(positions=torch.zeros((3, 1, num_tokens), device="cuda"))
 
-        def engine_forward():
-            if runner.is_capturing:
-                return runner.capture_model_body(lambda: body(**inputs))
-            return body(**inputs)
+    def engine_forward():
+        if runner.is_capturing:
+            return runner.capture_model_body(lambda: body(**inputs))
+        return body(**inputs)
 
-        for num_tokens in (8, 4):
-            set_inputs(num_tokens, 0)
-            runner.capture(num_tokens, engine_forward)
-        largest, smaller = runner._inputs[8], runner._inputs[4]
-        for name in ("value", "extra"):
-            assert smaller[name].data_ptr() == largest[name].data_ptr()
-            assert smaller[name].shape == (4, 4)
-        assert (
-            smaller["config"]["features"][0].data_ptr()
-            == largest["config"]["features"][0].data_ptr()
+    for num_tokens in (8, 4):
+        set_inputs(num_tokens, 0)
+        runner.capture(num_tokens, engine_forward)
+    largest, smaller = runner._inputs[8], runner._inputs[4]
+    for name in ("value", "extra"):
+        assert smaller[name].data_ptr() == largest[name].data_ptr()
+        assert smaller[name].shape == (4, 4)
+    assert (
+        smaller["config"]["features"][0].data_ptr() == largest["config"]["features"][0].data_ptr()
+    )
+    assert smaller["config"]["offset"][0].data_ptr() == largest["config"]["offset"][0].data_ptr()
+    for name in ("host_scale", "positions"):
+        assert smaller[name].untyped_storage().data_ptr() != (
+            largest[name].untyped_storage().data_ptr()
         )
-        assert (
-            smaller["config"]["offset"][0].data_ptr() == largest["config"]["offset"][0].data_ptr()
-        )
-        for name in ("host_scale", "positions"):
-            assert smaller[name].untyped_storage().data_ptr() != (
-                largest[name].untyped_storage().data_ptr()
-            )
-        calls_after_capture = body.forward_calls
-        replay_calls = []
-        original_replay = runner.replay
+    calls_after_capture = body.forward_calls
+    replay_calls = []
+    original_replay = runner.replay
 
-        def replay(num_tokens):
-            replay_calls.append(num_tokens)
-            return original_replay(num_tokens)
+    def replay(num_tokens):
+        replay_calls.append(num_tokens)
+        return original_replay(num_tokens)
 
-        cleanup.enter_context(patch.object(runner, "replay", replay))
-        steps = [(8, 5), (4, 11), (8, 17), (4, 23)]
-        for num_tokens, value in steps:
-            set_inputs(num_tokens, value)
-            actual = runner.execute(num_tokens, engine_forward)
-            torch.cuda.synchronize()
+    cleanup.enter_context(patch.object(runner, "replay", replay))
+    steps = [(8, 5), (4, 11), (8, 17), (4, 23)]
+    for num_tokens, value in steps:
+        set_inputs(num_tokens, value)
+        actual = runner.execute(num_tokens, engine_forward)
+        torch.cuda.synchronize()
 
-            # value + offset + feature + extra, each with its row index added.
-            rows = torch.arange(num_tokens, device="cuda", dtype=torch.float32)[:, None]
-            expected = torch.full((num_tokens, 4), 4.0 * value + 6, device="cuda") + 4 * rows
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert body.forward_calls == calls_after_capture
-        assert replay_calls == [num_tokens for num_tokens, _ in steps]
+        # value + offset + feature + extra, each with its row index added.
+        rows = torch.arange(num_tokens, device="cuda", dtype=torch.float32)[:, None]
+        expected = torch.full((num_tokens, 4), 4.0 * value + 6, device="cuda") + 4 * rows
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert body.forward_calls == calls_after_capture
+    assert replay_calls == [num_tokens for num_tokens, _ in steps]
 
 
 def test_stage_inputs_share_only_views_with_the_layout_of_a_clone():
@@ -1261,126 +1282,132 @@ def test_runner_prepared_inputs_read_model_buffers_in_place():
         ("owner", "inputs['owner']"),
     ],
 )
-def test_runner_prepared_inputs_incompatible_values_fall_back_eager(monkeypatch, change, mismatch):
-    with contextlib.ExitStack() as cleanup:
-        body, runner, inputs, engine_forward = _prepared_runner()
-        cleanup.callback(runner.clear)
-        runner.capture(4, engine_forward)
-        logged = []
-        monkeypatch.setattr(
-            runner_module.logger, "info_once", lambda message, key: logged.append((message, key))
-        )
-        original_forward = body.forward
-        if change == "shape":
-            inputs["config"]["features"][0] = torch.full((1, 4), 5.0, device="cuda")
-        elif change == "dtype":
-            inputs["value"] = inputs["value"].double()
-        elif change == "optional":
-            inputs["optional"] = torch.full_like(inputs["value"], 5)
-        elif change == "list_length":
-            inputs["config"]["features"].append(torch.full_like(inputs["value"], 5))
-        elif change == "list_type":
-            inputs["config"]["features"] = tuple(inputs["config"]["features"])
-        elif change == "scalar":
-            inputs["scale"] = 2
-        else:
-            inputs["owner"] = SimpleNamespace(offset=7.0)
-        expected = body(**inputs)
-        eager_calls = body.forward_calls
+def test_runner_prepared_inputs_incompatible_values_fall_back_eager(
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup: contextlib.ExitStack,
+    change: str,
+    mismatch: str,
+) -> None:
+    body, runner, inputs, engine_forward = _prepared_runner()
+    cleanup.callback(runner.clear)
+    runner.capture(4, engine_forward)
+    logged = []
+    monkeypatch.setattr(
+        runner_module.logger, "info_once", lambda message, key: logged.append((message, key))
+    )
+    original_forward = body.forward
+    if change == "shape":
+        inputs["config"]["features"][0] = torch.full((1, 4), 5.0, device="cuda")
+    elif change == "dtype":
+        inputs["value"] = inputs["value"].double()
+    elif change == "optional":
+        inputs["optional"] = torch.full_like(inputs["value"], 5)
+    elif change == "list_length":
+        inputs["config"]["features"].append(torch.full_like(inputs["value"], 5))
+    elif change == "list_type":
+        inputs["config"]["features"] = tuple(inputs["config"]["features"])
+    elif change == "scalar":
+        inputs["scale"] = 2
+    else:
+        inputs["owner"] = SimpleNamespace(offset=7.0)
+    expected = body(**inputs)
+    eager_calls = body.forward_calls
 
-        def unexpected_replay(_num_tokens):
-            pytest.fail("incompatible prepared inputs must not replay")
+    def unexpected_replay(_num_tokens):
+        pytest.fail("incompatible prepared inputs must not replay")
 
-        cleanup.enter_context(patch.object(runner, "replay", unexpected_replay))
-        for step in (1, 2):
-            actual = runner.execute(4, engine_forward)
-            torch.cuda.synchronize()
+    cleanup.enter_context(patch.object(runner, "replay", unexpected_replay))
+    for step in (1, 2):
+        actual = runner.execute(4, engine_forward)
+        torch.cuda.synchronize()
 
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert body.forward_calls == eager_calls + step
-            assert runner.num_eager_fallbacks == step
-        assert body.forward == original_forward
-        assert runner.state == BreakableCUDAGraphRunnerState.IDLE
-        # One info-level key per bucket (the logger prints a key once), naming the input.
-        assert [key for _, key in logged] == ["breakable_prefill_eager_fallback_4"] * 2
-        assert f"{mismatch} differs from the capture" in logged[0][0]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert body.forward_calls == eager_calls + step
+        assert runner.num_eager_fallbacks == step
+    assert body.forward == original_forward
+    assert runner.state == BreakableCUDAGraphRunnerState.IDLE
+    # One info-level key per bucket (the logger prints a key once), naming the input.
+    assert [key for _, key in logged] == ["breakable_prefill_eager_fallback_4"] * 2
+    assert f"{mismatch} differs from the capture" in logged[0][0]
 
 
 @pytest.mark.parametrize("late_input", ["extra", "optional"])
 @pytest.mark.parametrize("matches", [(True, True), (True, False), (False, True)])
 def test_runner_prepared_inputs_attention_dp_ranks_agree_before_copying(
-    monkeypatch, matches, late_input
-):
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup: contextlib.ExitStack,
+    matches: tuple[bool, bool],
+    late_input: str,
+) -> None:
     """Two attention DP ranks share their staged-input checks: both replay or both run eagerly.
 
     The mismatching rank changes a late input, ``extra``'s shape or ``optional``, which
     was None at capture, so a rank that copied while it checked would already have
     written ``value`` into the graph's inputs.
     """
-    with contextlib.ExitStack() as cleanup:
-        ranks = []
-        for rank, rank_matches in enumerate(matches):
-            local_answers = []
+    ranks = []
+    for rank, rank_matches in enumerate(matches):
+        local_answers = []
 
-            def agree_replay(replayable, rank=rank, local_answers=local_answers):
-                local_answers.append(replayable)
-                # Stand-in for the all-gather: the other rank's answer is its scripted check.
-                return all(
-                    replayable if peer == rank else peer_matches
-                    for peer, peer_matches in enumerate(matches)
-                )
-
-            body, runner, inputs, engine_forward = _prepared_runner(agree_replay)
-            cleanup.callback(runner.clear)
-            runner.capture(4, engine_forward)
-            ranks.append((body, runner, inputs, engine_forward, local_answers, rank_matches))
-
-        for body, runner, inputs, engine_forward, local_answers, rank_matches in ranks:
-            captured = runner._inputs[4]
-            inputs["value"] = torch.full((4, 4), 5.0, device="cuda")
-            if not rank_matches and late_input == "extra":
-                inputs["extra"] = torch.full((1, 4), 3.0, device="cuda")
-            elif not rank_matches:
-                inputs["optional"] = torch.ones((4, 4), device="cuda")
-            expected = body(**inputs)
-            eager_calls = body.forward_calls
-            replay_calls = []
-            original_replay = runner.replay
-
-            def replay(num_tokens, original_replay=original_replay, replay_calls=replay_calls):
-                replay_calls.append(num_tokens)
-                return original_replay(num_tokens)
-
-            logged = []
-            monkeypatch.setattr(
-                runner_module.logger, "info_once", lambda message, key: logged.append(message)
+        def agree_replay(replayable, rank=rank, local_answers=local_answers):
+            local_answers.append(replayable)
+            # Stand-in for the all-gather: the other rank's answer is its scripted check.
+            return all(
+                replayable if peer == rank else peer_matches
+                for peer, peer_matches in enumerate(matches)
             )
-            with patch.object(runner, "replay", replay):
-                actual = runner.execute(4, engine_forward)
-            torch.cuda.synchronize()
 
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert local_answers == [rank_matches]
-            if all(matches):
-                assert replay_calls == [4]
-                assert body.forward_calls == eager_calls
-                assert runner.num_eager_fallbacks == 0 and logged == []
-                torch.testing.assert_close(captured["value"], inputs["value"], rtol=0, atol=0)
-            else:
-                assert replay_calls == []
-                assert body.forward_calls == eager_calls + 1
-                assert runner.num_eager_fallbacks == 1
-                reason = (
-                    "another attention DP rank's inputs differ"
-                    if rank_matches
-                    else f"inputs['{late_input}'] differs"
-                )
-                assert len(logged) == 1 and reason in logged[0]
-                # Nothing was copied into the graph's inputs before the ranks agreed.
-                torch.testing.assert_close(
-                    captured["value"], torch.zeros_like(captured["value"]), rtol=0, atol=0
-                )
-            assert runner.state == BreakableCUDAGraphRunnerState.IDLE
+        body, runner, inputs, engine_forward = _prepared_runner(agree_replay)
+        cleanup.callback(runner.clear)
+        runner.capture(4, engine_forward)
+        ranks.append((body, runner, inputs, engine_forward, local_answers, rank_matches))
+
+    for body, runner, inputs, engine_forward, local_answers, rank_matches in ranks:
+        captured = runner._inputs[4]
+        inputs["value"] = torch.full((4, 4), 5.0, device="cuda")
+        if not rank_matches and late_input == "extra":
+            inputs["extra"] = torch.full((1, 4), 3.0, device="cuda")
+        elif not rank_matches:
+            inputs["optional"] = torch.ones((4, 4), device="cuda")
+        expected = body(**inputs)
+        eager_calls = body.forward_calls
+        replay_calls = []
+        original_replay = runner.replay
+
+        def replay(num_tokens, original_replay=original_replay, replay_calls=replay_calls):
+            replay_calls.append(num_tokens)
+            return original_replay(num_tokens)
+
+        logged = []
+        monkeypatch.setattr(
+            runner_module.logger, "info_once", lambda message, key: logged.append(message)
+        )
+        with patch.object(runner, "replay", replay):
+            actual = runner.execute(4, engine_forward)
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert local_answers == [rank_matches]
+        if all(matches):
+            assert replay_calls == [4]
+            assert body.forward_calls == eager_calls
+            assert runner.num_eager_fallbacks == 0 and logged == []
+            torch.testing.assert_close(captured["value"], inputs["value"], rtol=0, atol=0)
+        else:
+            assert replay_calls == []
+            assert body.forward_calls == eager_calls + 1
+            assert runner.num_eager_fallbacks == 1
+            reason = (
+                "another attention DP rank's inputs differ"
+                if rank_matches
+                else f"inputs['{late_input}'] differs"
+            )
+            assert len(logged) == 1 and reason in logged[0]
+            # Nothing was copied into the graph's inputs before the ranks agreed.
+            torch.testing.assert_close(
+                captured["value"], torch.zeros_like(captured["value"]), rtol=0, atol=0
+            )
+        assert runner.state == BreakableCUDAGraphRunnerState.IDLE
 
 
 @pytest.mark.parametrize("stages_inputs", [False, True])
@@ -1426,31 +1453,32 @@ def test_decoder_runner_agrees_staged_replay_only_under_attention_dp(
 
 
 @pytest.mark.parametrize("source_kind", ["mutable_owner", "cpu_tensor"])
-def test_runner_prepared_inputs_mutable_host_values_fall_back_eager(source_kind):
-    with contextlib.ExitStack() as cleanup:
-        body, runner, inputs, engine_forward = _prepared_runner()
-        cleanup.callback(runner.clear)
-        if source_kind == "mutable_owner":
-            inputs["owner"] = SimpleNamespace(offset=0.5)
-        else:
-            inputs["host_scale"] = torch.tensor(1.0)
-        runner.capture(4, engine_forward)
-        if source_kind == "mutable_owner":
-            inputs["owner"].offset = 7.0
-        else:
-            inputs["host_scale"].fill_(7)
-        expected = body(**inputs)
-        eager_calls = body.forward_calls
+def test_runner_prepared_inputs_mutable_host_values_fall_back_eager(
+    cleanup: contextlib.ExitStack, source_kind: str
+) -> None:
+    body, runner, inputs, engine_forward = _prepared_runner()
+    cleanup.callback(runner.clear)
+    if source_kind == "mutable_owner":
+        inputs["owner"] = SimpleNamespace(offset=0.5)
+    else:
+        inputs["host_scale"] = torch.tensor(1.0)
+    runner.capture(4, engine_forward)
+    if source_kind == "mutable_owner":
+        inputs["owner"].offset = 7.0
+    else:
+        inputs["host_scale"].fill_(7)
+    expected = body(**inputs)
+    eager_calls = body.forward_calls
 
-        def unexpected_replay(_num_tokens):
-            pytest.fail("changed mutable host values must not replay captured Python decisions")
+    def unexpected_replay(_num_tokens):
+        pytest.fail("changed mutable host values must not replay captured Python decisions")
 
-        cleanup.enter_context(patch.object(runner, "replay", unexpected_replay))
-        actual = runner.execute(4, engine_forward)
-        torch.cuda.synchronize()
+    cleanup.enter_context(patch.object(runner, "replay", unexpected_replay))
+    actual = runner.execute(4, engine_forward)
+    torch.cuda.synchronize()
 
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert body.forward_calls == eager_calls + 1
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert body.forward_calls == eager_calls + 1
 
 
 def test_runner_prepared_warmup_normalizes_positional_inputs_under_the_flag():
