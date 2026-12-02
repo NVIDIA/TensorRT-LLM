@@ -35,8 +35,12 @@ if TYPE_CHECKING:
 from tensorrt_llm._torch.distributed import all_to_all_4d, all_to_all_5d
 
 from ....attention.backends.interface import PredefinedAttentionMask
+from ...parallel.ulysses_ce_exchange import UlyssesHeadGroupDispatch
+from .cudnn import CuDNNAttention
+from .cute_dsl import CuTeDSLAttention
 from .flash_attn4 import _install_cutlass_dsl_compatibility
 from .interface import AttentionBackend, AttentionTensorLayout
+from .vanilla import VanillaAttention
 
 _flash_attn_combine_import_error = None
 try:
@@ -383,7 +387,12 @@ class UlyssesAttention(AttentionBackend):
         Step 3: All-to-All → [B, S/P, H, D] (restore sequence sharding)
         Output: [B, S/P, H, D] (sequence sharded)
 
-    Three modes:
+    Exchange modes:
+    - Head-chunked: on a supported single-node CUDA group, overlap the input and output
+      exchanges of neighboring head groups with dense attention. The copy engines exchange
+      BF16 Q/K/V. Eligible backends then run BF16 attention or CuTe per-tensor FP8 attention.
+      Both eager execution and warmed VisualGen-managed CUDA graphs are supported.
+      Layers share one scratch slot. Eager calls transfer slot ownership on stream changes.
     - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives).
     - Inner-backend fused QKV: selected via ``inner_backend.support_fused_qkv()``.
       Stacks Q/K/V into [B, S/P, 3, H, D], uses 1 fused 5D all-to-all, then
@@ -405,6 +414,7 @@ class UlyssesAttention(AttentionBackend):
         inner_backend: AttentionBackend,
         process_group: torch.distributed.ProcessGroup,
         async_ulysses: bool = False,
+        ulysses_head_plan: str = "auto",
     ):
         self.inner_backend = inner_backend
         self.process_group = process_group
@@ -414,6 +424,7 @@ class UlyssesAttention(AttentionBackend):
 
         self.head_dim = inner_backend.head_dim
         self.sharded_num_heads = inner_backend.num_heads
+        self._head_groups = UlyssesHeadGroupDispatch(process_group, ulysses_head_plan)
         self.sharded_num_kv_heads = getattr(inner_backend, "num_kv_heads", self.sharded_num_heads)
 
         self.world_size = torch.distributed.get_world_size(group=process_group)
@@ -484,6 +495,17 @@ class UlyssesAttention(AttentionBackend):
         # grouped-query models take the per-tensor path, and so does the K/V cache
         # path, whose backends take q, k, v separately.
         kv = kwargs.get("kv")
+        if not torch.compiler.is_compiling() and self._supports_head_groups(q, k, v, kwargs):
+            output = self._head_groups.try_forward(
+                q,
+                k,
+                v,
+                self.inner_backend.forward_head_group,
+                heads_first=self.inner_backend.preferred_layout == AttentionTensorLayout.HND,
+                **kwargs,
+            )
+            if output is not None:
+                return output
         if self.inner_backend.support_fused_qkv() and q.shape[2] == k.shape[2] and kv is None:
             out = self._forward_fused(q, k, v, **kwargs)
         elif kv is None and self._supports_packed_self_attention(q, k, v, kwargs):
@@ -491,6 +513,55 @@ class UlyssesAttention(AttentionBackend):
         else:
             out = self._forward_unfused(q, k, v, **kwargs)
         return out
+
+    def _supports_head_groups(self, q, k, v, kwargs) -> bool:
+        # forward_async sends each projection as it finishes, while head groups schedule both
+        # exchanges after Q, K and V are ready.
+        if (
+            self._async_side_stream is not None
+            or self.sharded_num_heads != self.sharded_num_kv_heads
+            or q.shape[2:] != (self.num_heads, self.head_dim)
+        ):
+            return False
+        # Gates, cached/replicated KV and per-head metadata need their own redistribution.
+        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
+        allowed = ("batch_size", "seq_len", "seq_len_kv", "attention_mask", "timestep", *scales)
+        backend = self.inner_backend
+        if type(backend) is VanillaAttention:
+            # Vanilla broadcasts the global [batch, sequence] key mask across head groups.
+            allowed += ("key_padding_mask", "valid_seq_len", "discard_padded_queries")
+        if any(key not in allowed and value is not None for key, value in kwargs.items()):
+            return False
+        if (
+            kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
+            != PredefinedAttentionMask.FULL
+        ):
+            return False
+        if type(backend) is VanillaAttention:
+            return True
+        if type(backend) is CuDNNAttention:
+            return backend.quant_dtype is None and backend.dtype == torch.bfloat16
+        if type(backend) is not CuTeDSLAttention or backend.sparse_params is not None:
+            return False
+        if backend.skip_softmax_threshold_scale is not None:
+            return False
+        quant = backend.quant_attention_config
+        # With one group, CuTe sees exactly the same per-rank tensor (and dynamic amax)
+        # as the NCCL path. Splitting heads requires fixed per-tensor Q/K/V scales.
+        whole = self._head_groups.plan in ("whole", str(self.sharded_num_heads))
+        return quant is None or (
+            quant.qk_dtype == quant.v_dtype == "fp8"
+            and all(
+                (whole and scale is None)
+                or (
+                    isinstance(scale, torch.Tensor)
+                    and scale.numel() == 1
+                    and scale.device == q.device
+                    and scale.dtype == torch.float32
+                )
+                for scale in (kwargs.get(s) for s in scales)
+            )
+        )
 
     def _supports_packed_self_attention(
         self,
@@ -1478,6 +1549,7 @@ def wrap_parallel_attention(
     enable_sequence_parallel: bool = True,
     use_ulysses: bool = True,
     async_ulysses: bool = False,
+    ulysses_head_plan: str = "auto",
     ulysses_group: Optional[dist.ProcessGroup] = None,
 ) -> AttentionBackend:
     """Wrap a compute backend with the configured parallelism strategy.
@@ -1521,11 +1593,13 @@ def wrap_parallel_attention(
                 attn,
                 process_group=ulysses_group,
                 async_ulysses=async_ulysses,
+                ulysses_head_plan=ulysses_head_plan,
             )
     elif ulysses_size > 1 and use_ulysses:
         attn = UlyssesAttention(
             attn,
             process_group=vgm.ulysses_group,
             async_ulysses=async_ulysses,
+            ulysses_head_plan=ulysses_head_plan,
         )
     return attn

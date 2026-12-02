@@ -5,6 +5,19 @@ import torch
 import torch.distributed as dist
 
 from ..ops.ulysses_qkv import exchange_shards, ulysses_qkv_all_to_all, ulysses_unscatter_qkv
+from .dense_attention import H3DenseAttention
+
+# These describe the full sequence and apply unchanged to every group of heads.
+_HEAD_GROUP_KWARGS = {
+    "batch_size",
+    "seq_len",
+    "seq_len_kv",
+    "key_padding_mask",
+    "discard_padded_queries",
+    "valid_seq_len",
+    "timestep",
+    "token_tags",
+}
 
 
 class H3UlyssesAttention:
@@ -12,9 +25,10 @@ class H3UlyssesAttention:
 
     heads_first = False
 
-    def __init__(self, inner, group, stream):
+    def __init__(self, inner, group, stream, head_groups=None):
         self.inner = inner
         self.group = group
+        self.head_groups = head_groups
         self.size = dist.get_world_size(group)
         self.inner_heads_first = inner.heads_first
         if stream is not None:
@@ -32,6 +46,16 @@ class H3UlyssesAttention:
         return self._output(self.inner.forward(q=q, k=k, v=v, **kwargs), batch, seq)
 
     def forward(self, q, k, v, **kwargs):
+        if (
+            self.head_groups is not None
+            and q.shape[2:] == (self.size * self.inner.num_heads, self.inner.head_dim)
+            and all(key in _HEAD_GROUP_KWARGS or value is None for key, value in kwargs.items())
+        ):
+            out = self.head_groups.try_forward(
+                q, k, v, self.inner.forward, heads_first=self.inner_heads_first, **kwargs
+            )
+            if out is not None:
+                return out
         batch, local_rows = q.shape[:2]
         seq = local_rows * self.size
         if self.inner.support_fused_qkv():
@@ -75,7 +99,9 @@ class H3UlyssesAttention:
 def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config):
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
+    group = visual_gen_mapping.ulysses_group
     stream = None
+    head_groups = None
     if async_ulysses:
         if config.attention_metadata_state is None:
             config.attention_metadata_state = {}
@@ -84,4 +110,15 @@ def wrap_parallel_attention(inner, *, visual_gen_mapping, async_ulysses, config)
         if device not in streams:
             streams[device] = torch.cuda.Stream(device=device)
         stream = streams[device]
-    return H3UlyssesAttention(inner, visual_gen_mapping.ulysses_group, stream)
+    elif (
+        type(inner) is H3DenseAttention
+        and inner.backend == "VANILLA"
+        and inner.recipe is None
+        and config.attention.sparse_attention_config is None
+    ):
+        from tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange import (
+            UlyssesHeadGroupDispatch,
+        )
+
+        head_groups = UlyssesHeadGroupDispatch(group, config.parallel.ulysses_head_plan)
+    return H3UlyssesAttention(inner, group, stream, head_groups)

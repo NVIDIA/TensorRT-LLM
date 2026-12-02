@@ -6,11 +6,13 @@
 import os
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 from diffusers import AutoencoderKLMiniMaxH3
 
 from tensorrt_llm._torch.visual_gen.config import (
@@ -27,6 +29,8 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tra
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
+from tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange import release_ulysses_exchanges
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig
@@ -45,6 +49,7 @@ def _run_rank(rank, world_size, rendezvous, check, args, kwargs):
     try:
         check(rank, world_size, *args, **kwargs)
     finally:
+        release_ulysses_exchanges()
         dist.destroy_process_group()
 
 
@@ -135,6 +140,7 @@ def _logic_h3_ulysses_and_parallel_vae(
     async_ulysses: bool = False,
     tp_size: int = 1,
     ulysses_size: int = 2,
+    head_plan: str | None = None,
 ) -> None:
     assert world_size == tp_size * ulysses_size
     device = torch.device("cuda", rank)
@@ -149,6 +155,8 @@ def _logic_h3_ulysses_and_parallel_vae(
             else:
                 parameter.normal_(0, 0.02)
     config = _make_model_config(backend, async_ulysses)
+    if head_plan is not None:
+        config.parallel = ParallelConfig(ulysses_size=ulysses_size, ulysses_head_plan=head_plan)
     config.pretrained_config.num_attention_heads = 4
     vgm = VisualGenMapping(
         world_size=world_size,
@@ -285,6 +293,37 @@ def test_h3_partial_vae_groups(run_h3_ranks) -> None:
     if torch.cuda.device_count() < 4:
         pytest.skip(f"Test requires 4 GPUs, only {torch.cuda.device_count()} available")
     run_h3_ranks(4, _logic_h3_partial_vae_groups)
+
+
+def _logic_h3_ulysses_head_groups(rank: int, world_size: int) -> None:
+    with patch.object(
+        F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
+    ) as attn:
+        _logic_h3_ulysses_and_parallel_vae(rank, world_size, "VANILLA", head_plan="per_head")
+
+    # The unsharded reference is unpadded. Each distributed SDPA call receives one of
+    # the two local heads and the full mask for the text refiner or a joint block.
+    calls = [call for call in attn.call_args_list if call.kwargs["attn_mask"] is not None]
+    for call, valid in zip(calls, (1, 1, 5, 5, 5, 5), strict=True):
+        q = call.args[0]
+        assert q.dtype == torch.bfloat16 and q.shape[:3] == (1, 1, valid + 1)
+        assert call.kwargs["attn_mask"].flatten().tolist() == [True] * valid + [False]
+
+
+def test_h3_ulysses_head_groups(run_h3_ranks) -> None:
+    if torch.cuda.device_count() < 2:
+        pytest.skip("H3 copy-engine Ulysses requires two GPUs")
+    caps = [torch.cuda.get_device_capability(rank) for rank in range(2)]
+    if caps[0] != caps[1] or caps[0] not in ((10, 0), (10, 3)):
+        pytest.skip("H3 copy-engine Ulysses requires two matching SM100 or SM103 GPUs")
+    member_ids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in range(2)]
+    for rank in range(2):
+        with torch.cuda.device(rank):
+            reason = _peer_atomics_error(member_ids)
+        if reason.startswith("native peer atomics unavailable"):
+            pytest.skip(reason)
+        assert not reason, reason
+    run_h3_ranks(2, _logic_h3_ulysses_head_groups)
 
 
 @pytest.mark.parametrize("tp_size,ulysses_size", [(2, 1), (4, 1), (2, 2)])

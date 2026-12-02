@@ -31,7 +31,7 @@ TP       project local heads -> attention on those heads -> output projection an
 Ulysses  local tokens -> exchange Q/K/V -> attention on all tokens for local heads -> return exchange
 ```
 
-For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention. Its async path starts transfers as each projection becomes ready.
+For TP, attention assigns heads and [Linear](components/linear.py) owns the projection shards and output reduction. The [Ulysses component](components/ulysses_attention.py) coordinates both exchanges around attention. With the default `async_ulysses: false`, dense `VANILLA` BF16 attention on eligible single-node SM100/SM103 groups can overlap head-group transfers with attention. Setting `async_ulysses: true` selects the separate schedule that starts each transfer as its Q, K or V projection finishes.
 
 The family also decides which layers and denoising steps use a sparse prediction. The [catalog SOL op](../../catalog/attention/sol_predictor.py) takes prepared Q/K/V and calls the [existing predictor](../../../attention/backends/sparse/sol/kernels.py). Apply the same [V1 dependency review](../../README.md#allowed-dependencies) to new providers.
 

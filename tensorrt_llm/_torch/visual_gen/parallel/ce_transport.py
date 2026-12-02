@@ -90,7 +90,7 @@ class CeTransport:
             transport = None
             if not error:
                 try:
-                    transport = cls(SymmMemPool(group, device))
+                    transport = cls(SymmMemPool(group, device, probe_fused_waits=True))
                 except RuntimeError as exc:
                     error = str(exc)
             jit_error = ""
@@ -134,6 +134,16 @@ class CeTransport:
         self._can_drain = True
         self._enabled = True
         self._fused_waits = False
+
+    @property
+    def fused_waits(self) -> bool:
+        """Whether this pool allocation passed setup and the peer signal-word probe."""
+        return self._fused_waits and self.pool.fused_wait_compatible
+
+    @property
+    def interrupted(self) -> bool:
+        """Whether this rank has an unfinished boundary; recovery must be agreed by all ranks."""
+        return self._unfinished
 
     @property
     def _completion_channel(self) -> int:
@@ -206,12 +216,15 @@ class CeTransport:
         copy_to: Callable[[int], None],
         *,
         destinations: Iterable[int] | None = None,
-    ) -> None:
+        record_publication: bool = False,
+    ) -> tuple[torch.cuda.Event, ...]:
         """Run copy_to(peer) and signal on each peer's stream after preceding compute.
 
         Keep each source alive and unmodified until its copies complete. For a temporary source,
-        call src.record_stream(torch.cuda.current_stream()) inside copy_to. Reuse the source on the ordered compute
-        stream only after normal boundary exit or successful collective eager recovery.
+        call src.record_stream(torch.cuda.current_stream()) inside copy_to. Reuse the source on
+        the ordered compute stream only after normal boundary exit or successful collective eager
+        recovery. When requested, return one event per destination recorded immediately after its
+        signal.
         """
         if self._expected is None:
             raise RuntimeError("A CE push requires an active boundary.")
@@ -223,6 +236,7 @@ class CeTransport:
             dst not in self._streams or (dst, channel) in self._sent for dst in peers
         ):
             raise ValueError(f"Invalid or duplicate CE destination on channel {channel}.")
+        published = []
         ready = torch.cuda.current_stream(self.pool.device).record_event()
         for dst in peers:
             stream = self._streams[dst]
@@ -233,6 +247,9 @@ class CeTransport:
                 with self._record_launch():
                     self.pool.signal(dst, channel)
                     self._sent.add((dst, channel))
+                if record_publication:
+                    published.append(stream.record_event())
+        return tuple(published)
 
     def wait_ready(self, src: int, channel: int) -> None:
         """Order subsequent compute after one sender's data. Each flag is consumed once."""
@@ -259,7 +276,7 @@ class CeTransport:
         if not signals.issubset(self._expected):
             raise ValueError("CE waits must be declared in the active boundary.")
         outstanding = tuple(sorted(signals - self._received))
-        if len(outstanding) > 1 and self._fused_waits:
+        if len(outstanding) > 1 and self.fused_waits:
             with self._record_launch():
                 if self.pool.try_wait_many(outstanding):
                     self._received.update(outstanding)
