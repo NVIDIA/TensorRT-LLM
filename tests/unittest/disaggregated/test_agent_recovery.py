@@ -921,3 +921,55 @@ def test_timed_out_probe_defers_peer_and_applies_backoff_and_hold(worker, task, 
     assert submit(sender, task, 1) == (True, None)
     assert not sender._peer_disconnect_failures
     assert "decode" not in sender._instance_probe_hold_until
+
+
+def test_fenced_probe_that_succeeds_during_rebuild_lifts_hold_and_replays(
+    worker, task, monkeypatch
+):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._retirement_timeout_s = 30.0
+    sender._peer_instance_names = {"decode11": "decode", "other0": "other"}
+    sender._loaded_remote_agents.add("other0")
+    sender._remote_agent_descriptors["other0"] = b"other"
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    # Initial released disconnect schedules a 1s backoff (attempt=1, instance_attempt=1).
+    old.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+
+    # At t=1.0, another thread fences _agent_failed while the probe is waiting; during
+    # rebuild drain, wait(timeout_ms=0) reports SUCCESS for the fenced probe handle.
+    now[0] = 1.0
+    fenced_status = Mock(in_progress=True)
+    fenced_status.release.return_value = True
+
+    def fenced_wait(timeout_ms=0, **_kwargs) -> bool:
+        if timeout_ms > 0:
+            now[0] += 0.2
+            sender._agent_failed = True
+            return False
+        fenced_status.in_progress = False
+        return True
+
+    fenced_status.wait.side_effect = fenced_wait
+    fenced_status.last_status_str.return_value = "NIXL_IN_PROG"
+    old.submit_transfer_requests.return_value = fenced_status
+
+    assert submit(sender, task, 0) == (False, "NIXL request awaits agent teardown")
+    replacement = worker._agent
+    assert replacement is not old
+    assert sender._agent_generation == 1
+    assert not sender._agent_failed
+    replayed_names = {c.args[0] for c in replacement.load_remote_agent.call_args_list}
+    assert "decode11" in replayed_names
+    assert "decode11" not in sender._deferred_remote_agents
+    assert "decode11" not in sender._peer_disconnect_failures
+    assert "decode" not in sender._instance_probe_hold_until
+    assert not sender._fenced_probe_statuses
+
+    # Immediate writes to decode11 succeed on generation 1 without any 9x hold.
+    replacement.submit_transfer_requests.return_value = _ok_status()
+    assert submit(sender, task, 1) == (True, None)
