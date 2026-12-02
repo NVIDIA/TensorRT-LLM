@@ -464,8 +464,10 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
     def containerConfig = ""
     def nodeLabelPrefix = ""
 
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     switch(type)
     {
@@ -1899,8 +1901,6 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/communicationKernels/",
         "cpp/tensorrt_llm/kernels/customAllReduceKernels.cu",
         "cpp/tensorrt_llm/kernels/customAllReduceKernels.h",
-        "cpp/tensorrt_llm/kernels/fmhaDispatcher.cpp",
-        "cpp/tensorrt_llm/kernels/fmhaDispatcher.h",
         "cpp/tensorrt_llm/kernels/gptKernels.cu",
         "cpp/tensorrt_llm/kernels/gptKernels.h",
         "cpp/tensorrt_llm/kernels/moe/communication/",
@@ -1913,8 +1913,6 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/unfusedAttentionKernels.cu",
         "cpp/tensorrt_llm/kernels/unfusedAttentionKernels.h",
         "cpp/tensorrt_llm/kernels/userbuffers/",
-        "cpp/tensorrt_llm/kernels/xqaDispatcher.cpp",
-        "cpp/tensorrt_llm/kernels/xqaDispatcher.h",
         "cpp/tensorrt_llm/nanobind/",
         "cpp/tensorrt_llm/runtime/ipcUtils.cpp",
         "cpp/tensorrt_llm/runtime/ncclCommunicator.cpp",
@@ -1923,6 +1921,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/runtime/worldConfig.cpp",
         "cpp/tensorrt_llm/thop/allgatherOp.cpp",
         "cpp/tensorrt_llm/thop/allreduceOp.cpp",
+        "cpp/tensorrt_llm/thop/phasedFmha",
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
@@ -2628,10 +2627,14 @@ def getPLCRepoUrlKey()
     return repoUrlKey
 }
 
-def findCachedPLCSourceScanResult(commit) {
+def findCachedPLCSourceScanResult(commit, scanMode) {
     def plcJobUrl = "${trtllm_utils.resolveCurrentJenkinsBaseUrl(this)}/job/LLM/job/helpers/job/PLCScanningSetup"
+    // Omit --scan-mode for pre_merge (the script's default) so older helper
+    // revisions without --scan-mode still reuse pre-merge builds, while
+    // release mode passes --scan-mode release and misses on older helpers.
+    def scanModeArg = scanMode == "pre_merge" ? "" : " --scan-mode ${scanMode}"
     def exitCode = sh(
-        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl} > find_plc_build.json",
+        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl}${scanModeArg} > find_plc_build.json",
         returnStatus: true
     )
     if (exitCode != 0) {
@@ -2778,15 +2781,16 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         // the top-level pipeline agent (createKubernetesPodConfig("", "agent")) is
                         // a bare alpine container with neither, so run the lookup in a "package"
                         // pod instead (same image used by preparation()'s mergeWaiveList.py call).
+                        def scanMode = isNightlyRelease ? 'release' : 'pre_merge'
                         def cached
                         def packageImage = "urm.nvidia.com/docker/buildpack-deps:trixie-scm"
                         trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(packageImage, "package", "amd64", "OSS-Compliance-Check"), "trt-llm", {
                             trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
-                            cached = findCachedPLCSourceScanResult(env.gitlabCommit)
+                            cached = findCachedPLCSourceScanResult(env.gitlabCommit, scanMode)
                         })
                         def handleResult
                         if (cached) {
-                            echo "Commit ${env.gitlabCommit} unchanged since a prior PLC source-code scan; reusing its result: ${cached.result}"
+                            echo "Commit ${env.gitlabCommit} unchanged since a prior PLC source-code scan (${scanMode}); reusing its result: ${cached.result}"
                             echo "Reused PLC scan pipeline: ${cached.url}"
                             handleResult = cached.result
                         } else {
@@ -2797,7 +2801,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                                 string(name: 'forkOwner', value: ''),
                                 string(name: 'postMergePipelineName', value: ''),
                                 string(name: 'postMergeBuildNumber', value: ''),
-                                string(name: 'scanMode', value: isNightlyRelease ? 'release' : 'pre_merge'),
+                                string(name: 'scanMode', value: scanMode),
                                 string(name: 'runSourceCodeScanning', value: 'true'),
                                 string(name: 'runContainerOssScanning', value: 'false'),
                                 string(name: 'runContainerMalwareScanning', value: 'false'),

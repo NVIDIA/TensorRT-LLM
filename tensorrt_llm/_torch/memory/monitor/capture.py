@@ -22,9 +22,12 @@ changes it: no ``empty_cache()``, no synchronisation, no peak-stat reset.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass, field
 
 import torch
+
+from tensorrt_llm.logger import logger
 
 from . import settings, startup
 from .capability import NVML_UNAVAILABLE, Capability, nvml_process_usage, probe_capability
@@ -35,10 +38,17 @@ from .pools import pool_usage, released_tags_pinned
 from .providers import collect_all
 from .report import render
 from .schema import Basis, Category, Entry, Group, Placement, Source
-from .summary import group_totals
+from .summary import GroupTotals, group_totals
 from .tagging import get_frozen_map, live_attribution
 
-__all__ = ["MonitorCapture", "capture", "read_device", "read_torch", "render_capture"]
+__all__ = [
+    "MonitorCapture",
+    "capture",
+    "read_device",
+    "read_torch",
+    "render_capture",
+    "structured_report",
+]
 
 
 @dataclass(frozen=True)
@@ -51,6 +61,12 @@ class MonitorCapture:
     pid: int
     rank: int | None
     device_index: int
+    timestamp_ns: int
+    totals: GroupTotals
+    startup_tagging_supported: bool
+    startup_report: startup.StartupReport = field(
+        default_factory=lambda: startup.StartupReport(None, None, None)
+    )
     checks: tuple[CheckResult, ...] = ()
     #: One line saying what happened, shown above the summary (e.g. the
     #: failed allocation on OOM).
@@ -59,11 +75,8 @@ class MonitorCapture:
     baseline: dict[Group, int | None] | None = None
     #: Advice that overrides the summary's own, when the cause is known.
     suggestion: str = ""
-    #: Whether the summary may give tuning advice; off for a failure that
-    #: is not about memory.
-    advise: bool = True
-    #: Whether to list memory taken by each startup step.
-    startup_steps: bool = False
+    #: The executor's tuning suggestions at capture time.
+    advice: dict[Group, str] = field(default_factory=dict)
     #: Untagged PyTorch memory by allocating code; empty unless stack
     #: recording (``TLLM_MEM_MONITOR_STACKS=1``) is on.
     unattributed_sites: dict[str, int] | None = None
@@ -112,13 +125,23 @@ def read_torch(device_index: int, segments: list[dict] | None = None) -> TorchRe
     )
 
 
+def device_segments(segments: list[dict], device: int) -> tuple[list[dict], bool]:
+    """Select one device and flag segments whose ownership could not be established."""
+    missing_device = any("device" not in segment for segment in segments)
+    assume_current = missing_device and torch.cuda.device_count() == 1 and device == 0
+    fallback = device if assume_current else None
+    return [
+        s for s in segments if s.get("device", fallback) == device
+    ], missing_device and not assume_current
+
+
 def _segments(device_index: int) -> list[dict] | None:
     """This device's allocator segments, or ``None`` if they cannot be read."""
     try:
         segments = torch.cuda.memory._snapshot()["segments"]
     except (RuntimeError, KeyError):
         return None
-    return [s for s in segments if s.get("device", device_index) == device_index]
+    return device_segments(segments, device_index)[0]
 
 
 #: Labels attached during startup, by the category they report under.
@@ -222,6 +245,7 @@ def capture(
     advise: bool = True,
     startup_steps: bool = False,
     force: bool = False,
+    segments: list[dict] | None = None,
 ) -> MonitorCapture | None:
     """Collect a snapshot, or ``None`` when the monitor is disabled.
 
@@ -231,7 +255,9 @@ def capture(
 
     Every available provider is read and the startup tags and claimed
     modules are resolved. ``rank`` defaults to :func:`current_rank` and labels the report, so
-    interleaved logs from several ranks can be told apart.
+    interleaved logs from several ranks can be told apart. Supply ``segments``
+    already filtered to ``device_index`` to reuse a fault-time allocator
+    snapshot without reading the allocator again.
     """
     if rank is None:
         rank = settings.current_rank()
@@ -247,20 +273,30 @@ def capture(
     # tags: a snapshot costs milliseconds, and two would disagree. The sleep
     # release state is pinned for the same reason: sleep or wakeup on another
     # thread must not change it between the readings below.
-    segments = _segments(device_index)
+    timestamp_ns = time.time_ns()
+    if segments is None:
+        segments = _segments(device_index)
     with released_tags_pinned():
         torch_reading = read_torch(device_index, segments)
         # One tag reading feeds the entries, check B and the stack breakdown;
         # reading twice would let the allocator move between them.
-        by_tag, sites = live_attribution(get_frozen_map(), segments)
+        tag_map = get_frozen_map()
+        by_tag, sites = live_attribution(tag_map, segments)
         pool_rows: dict[str, list[dict]] = {}
         entries = collect_all(pool_rows=pool_rows) + _tag_entries(by_tag)
+    if (
+        tag in ("startup_complete", "startup_failed")
+        and tag_map.supported
+        and not any(size for label, size in by_tag.items() if label != UNTAGGED)
+    ):
+        logger.warning("memory monitor: startup attributed no bytes")
     checks = _run_checks(by_tag, torch_reading.live, pool_rows)
 
     frame = build_frame(read_device(device_index), torch_reading, entries)
+    totals = group_totals(frame)
     baseline = None if record_baseline else startup.baseline()
     if record_baseline:
-        startup.record_baseline(group_totals(frame).sizes)
+        startup.record_baseline(totals.sizes)
 
     return MonitorCapture(
         frame=frame,
@@ -271,14 +307,76 @@ def capture(
         pid=os.getpid(),
         rank=rank,
         device_index=device_index,
+        timestamp_ns=timestamp_ns,
+        totals=totals,
+        startup_tagging_supported=tag_map.supported,
+        startup_report=startup.StartupReport.capture(startup_steps, tag == "startup_failed"),
         checks=checks,
         headline=headline,
         baseline=baseline,
         suggestion=suggestion,
-        advise=advise,
-        startup_steps=startup_steps,
+        advice=_advice() if advise else {},
         unattributed_sites=sites or None,
     )
+
+
+def structured_report(snapshot: MonitorCapture) -> dict:
+    """One rank's JSON-compatible report. All memory quantities are bytes."""
+    frame = snapshot.frame
+    totals = snapshot.totals
+    device = frame.device
+    context = snapshot.startup_report
+    return {
+        "timestamp_ns": snapshot.timestamp_ns,
+        "tag": snapshot.tag,
+        "status": "ok",
+        "rank": snapshot.rank,
+        "pid": snapshot.pid,
+        "device": snapshot.device_index,
+        "device_total_bytes": device.total,
+        "device_free_bytes": device.free,
+        "process_used_bytes": device.process_used,
+        "process_missing_reason": device.process_missing_reason
+        if device.process_used is None
+        else None,
+        "residual_is_negative": frame.residual_is_negative,
+        "residual_is_upper_bound": frame.residual_is_upper_bound,
+        "accounted_bytes": totals.process_total,
+        "accounted_bytes_is_upper_bound": totals.process_total_is_upper_bound,
+        "groups": {group.name.lower(): size for group, size in totals.sizes.items()},
+        "baseline_bytes": (
+            {group.name.lower(): size for group, size in snapshot.baseline.items()}
+            if snapshot.baseline is not None
+            else None
+        ),
+        "torch": {
+            "reserved_bytes": frame.torch.reserved,
+            "live_bytes": frame.torch.live,
+            "pools": [{**asdict(pool), "pool_id": list(pool.pool_id)} for pool in frame.torch.pools]
+            if frame.torch.pools is not None
+            else None,
+        },
+        "entries": [asdict(entry) for entry in frame.entries],
+        "group_members_bytes": {
+            group.name.lower(): dict(members) for group, members in totals.members.items()
+        },
+        "unmeasured": list(totals.unmeasured),
+        "startup_tagging_supported": snapshot.startup_tagging_supported,
+        "checks": [asdict(check) for check in snapshot.checks],
+        "capability": asdict(snapshot.capability),
+        "startup_plan": asdict(context.plan)
+        if context.plan is not None and not totals.released
+        else None,
+        "startup_steps": [asdict(stage) for stage in context.steps]
+        if context.steps is not None
+        else None,
+        "failed_stage": asdict(context.failed) if context.failed is not None else None,
+        "unattributed_sites": dict(snapshot.unattributed_sites)
+        if snapshot.unattributed_sites is not None
+        else None,
+        "headline": snapshot.headline,
+        "suggestion": snapshot.suggestion,
+    }
 
 
 def render_capture(snapshot: MonitorCapture) -> str:
@@ -293,9 +391,10 @@ def render_capture(snapshot: MonitorCapture) -> str:
         checks=list(snapshot.checks),
         headline=snapshot.headline,
         baseline=snapshot.baseline,
-        advice=_advice() if snapshot.advise else {},
+        advice=snapshot.advice,
         suggestion=snapshot.suggestion,
-        startup_steps=snapshot.startup_steps,
+        startup_report=snapshot.startup_report,
+        totals=snapshot.totals,
         unattributed_sites=snapshot.unattributed_sites,
     )
 
