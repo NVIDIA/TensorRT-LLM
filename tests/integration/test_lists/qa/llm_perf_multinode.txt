@@ -108,8 +108,8 @@ perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con8_
 # GB300 Qwen3.8-Flash-Next NVFP4 aggregated: AgentX multi-turn trace replay, one GPU, fixed acceptance length 3
 perf/test_perf_sanity.py::test_e2e[aggr-gb300_qwen3_8_flash_next_nvfp4_agentx-tp1_mtp3_agentx_con1]
 
-# Cases merged from llm_perf_multinode_basic.txt: Post Merge perf-sanity cases
-# migrated to the QA multi-node pipeline (DeepSeek-V4-Pro FP4, Nemotron-Ultra-V3 FP4, B200).
+# Post Merge perf-sanity cases migrated to the QA multi-node pipeline
+# (DeepSeek-V4-Pro FP4, Nemotron-Ultra-V3 FP4, B200).
 
 # GB300 DeepSeek-V4-Pro gen-only
 perf/test_perf_sanity.py::test_e2e[disagg-gen_only-gb300_deepseek-v4-pro-fp4_8k1k_con4301_ctx12_dep4_gen1_dep8_eplb384_mtp1_ccb-NIXL]
