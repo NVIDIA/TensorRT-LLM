@@ -43,7 +43,7 @@ kernel) and two kinds of tests (unit tests and accuracy tests). The README's
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
 | Module | In this document, code that groups the op calls of one block of the model, such as attention or MoE: for example a method of a Target or a function of a ModelCore. A module is not an op. |
 | Op | A class that wraps one kernel call: a subclass of `OpWrapper`. The README calls it an operation. |
-| Kernel | GPU code written for the purpose: CuTe DSL or Triton code in `kernels/`, C++/CUDA code in `csrc/`, and the shared TensorRT-LLM kernels reached through `torch.ops.trtllm.*`. |
+| Kernel | GPU code written for the purpose: CuTe DSL or Triton code, usually in `kernels/`, C++/CUDA code in `csrc/`, and the shared TensorRT-LLM kernels reached through `torch.ops.trtllm.*`. |
 | `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
 | Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
 | Acceptance length | With speculative decoding on, the average number of tokens accepted per step. |
@@ -253,7 +253,8 @@ Optimizing one kind of step does not affect another.
 
 ## Op
 
-**Code.** `ops/` in a family or a ModelCore, and `catalog/`.
+**Code.** Subclasses of `OpWrapper`. They usually live in `ops/` of a family or
+a ModelCore, and in `catalog/`.
 
 **Purpose.** There are two. First, every kernel call has an explicit contract:
 what it computes, which inputs it must not get, and which input configurations
@@ -285,6 +286,12 @@ this layer.
 - When a kernel accepts some inputs and computes a wrong result for them, the op
   rejects those inputs in `is_valid`.
 
+**Suggestions**
+
+- Keep an op file thin: it holds the `OpWrapper` subclass, and the kernel it
+  calls is written elsewhere: CuTe DSL and Triton kernels in `kernels/`,
+  C++/CUDA kernels in `csrc/`.
+
 **Allowed exceptions**
 
 - An op whose main path is a fused kernel and which also has a fallback path that
@@ -308,7 +315,9 @@ this layer.
 
 ## Kernel
 
-**Code.** `kernels/` and `csrc/` in a family or a ModelCore.
+**Code.** The GPU code that ops call. CuTe DSL and Triton code usually lives in
+`kernels/` of a family or a ModelCore. C++/CUDA code lives in `csrc/` of a
+family or a ModelCore.
 
 **Purpose.** Performance comes mostly from kernels, so a kernel can be written
 for one deployment, or copied for one deployment and then changed. What has to
