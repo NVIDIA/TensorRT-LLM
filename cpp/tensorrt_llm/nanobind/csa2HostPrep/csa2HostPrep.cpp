@@ -176,7 +176,20 @@ public:
             int64_t* const dst = allocate(static_cast<size_t>(n));
             for (Py_ssize_t i = 0; i < n; ++i)
             {
-                if (!extractInt64(PyList_GET_ITEM(ptr, i), dst[static_cast<size_t>(i)]))
+                PyObject* const item = PyList_GET_ITEM(ptr, i);
+                if (!PyLong_CheckExact(item) && !PyBool_Check(item))
+                {
+                    // Non-builtin items may invoke __index__ and mutate the list; convert from
+                    // an immutable tuple snapshot with owned references instead.
+                    nb::object const snapshot = nb::steal(PyList_AsTuple(ptr));
+                    if (!snapshot.is_valid())
+                    {
+                        PyErr_Clear();
+                        return false;
+                    }
+                    return readTuple(snapshot.ptr());
+                }
+                if (!extractInt64(item, dst[static_cast<size_t>(i)]))
                 {
                     return false;
                 }
@@ -185,16 +198,7 @@ public:
         }
         if (PyTuple_CheckExact(ptr))
         {
-            Py_ssize_t const n = PyTuple_GET_SIZE(ptr);
-            int64_t* const dst = allocate(static_cast<size_t>(n));
-            for (Py_ssize_t i = 0; i < n; ++i)
-            {
-                if (!extractInt64(PyTuple_GET_ITEM(ptr, i), dst[static_cast<size_t>(i)]))
-                {
-                    return false;
-                }
-            }
-            return true;
+            return readTuple(ptr);
         }
         if (nb::try_cast<I64Array>(obj, mBorrowedI64, false))
         {
@@ -218,23 +222,13 @@ public:
         {
             return false;
         }
-        nb::object const fast = nb::steal(PySequence_Fast(ptr, "integer sequence"));
-        if (!fast.is_valid())
+        nb::object const snapshot = nb::steal(PySequence_Tuple(ptr));
+        if (!snapshot.is_valid())
         {
             PyErr_Clear();
             return false;
         }
-        Py_ssize_t const n = PySequence_Fast_GET_SIZE(fast.ptr());
-        PyObject** const items = PySequence_Fast_ITEMS(fast.ptr());
-        int64_t* const dst = allocate(static_cast<size_t>(n));
-        for (Py_ssize_t i = 0; i < n; ++i)
-        {
-            if (!extractInt64(items[i], dst[static_cast<size_t>(i)]))
-            {
-                return false;
-            }
-        }
-        return true;
+        return readTuple(snapshot.ptr());
     }
 
     [[nodiscard]] size_t size() const
@@ -253,6 +247,20 @@ public:
     }
 
 private:
+    bool readTuple(PyObject* tuple)
+    {
+        Py_ssize_t const n = PyTuple_GET_SIZE(tuple);
+        int64_t* const dst = allocate(static_cast<size_t>(n));
+        for (Py_ssize_t i = 0; i < n; ++i)
+        {
+            if (!extractInt64(PyTuple_GET_ITEM(tuple, i), dst[static_cast<size_t>(i)]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     int64_t* allocate(size_t n)
     {
         mSize = n;
