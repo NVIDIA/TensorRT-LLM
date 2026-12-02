@@ -1524,6 +1524,12 @@ def _create_py_executor(
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
+    if model_engine.has_flashinfer_prebuild:
+        # The FlashInfer JIT modules the model load started building, which the
+        # warmup below uses.
+        with _startup_timer.phase("flashinfer_prebuild"):
+            model_engine.join_flashinfer_prebuild()
+
     if not skip_est:
         log_memory_usage("after loading weights")
 

@@ -642,6 +642,16 @@ class ModelEngine:
         return self._torch_compile_backend is not None
 
     @property
+    def has_flashinfer_prebuild(self) -> bool:
+        """Whether the model load started FlashInfer JIT module builds not joined yet."""
+        return self.model_loader is not None and self.model_loader.has_flashinfer_prebuild
+
+    def join_flashinfer_prebuild(self) -> None:
+        """Wait for the FlashInfer JIT module builds the model load started."""
+        if self.model_loader is not None:
+            self.model_loader.join_flashinfer_prebuild()
+
+    @property
     def attn_metadata(self) -> AttentionMetadata | None:
         if isinstance(self._runner, DecoderRunner):
             return self._runner.attn_metadata

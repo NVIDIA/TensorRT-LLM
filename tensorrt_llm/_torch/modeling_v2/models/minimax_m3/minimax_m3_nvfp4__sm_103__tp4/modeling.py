@@ -4522,6 +4522,14 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
+    # The FlashInfer JIT modules the warmup builds; the model loader builds them while the
+    # checkpoint loads.
+    flashinfer_modules_to_prebuild = (
+        "sampling",
+        "trtllm_gen_fmha",
+        "trtllm_utils",
+        "mxfp8_gemm_cutlass",
+    )
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         assert torch.cuda.get_device_capability() == _SM, (

@@ -688,6 +688,9 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
     #: The KDA layers reset a fresh request's recurrent state and conv window in their prefill
     #: only, so the engine must not run a one-token prompt as a decode row.
     resets_recurrent_state_in_context = True
+    #: The FlashInfer JIT modules the warmup builds; the model loader builds them while the
+    #: checkpoint loads.
+    flashinfer_modules_to_prebuild = ("sampling", "trtllm_gen_fmha")
 
     def __init__(self, model_config: ModelConfig, *args: Any, **kwargs: Any) -> None:
         # ``route`` declines the same facts; this covers a direct construction.

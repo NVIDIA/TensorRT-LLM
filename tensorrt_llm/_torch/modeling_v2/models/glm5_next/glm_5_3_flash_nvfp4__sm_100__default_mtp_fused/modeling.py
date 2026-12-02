@@ -2471,6 +2471,9 @@ class ModelingV2Glm53FlashNvfp4Sm100DefaultMtpFused(Glm5NextForCausalLM):
     defaults, the V2 hybrid cache manager, the KDA metadata class) come with them.
     """
 
+    # The FlashInfer JIT modules the warmup builds; the model loader builds them while the checkpoint loads.
+    flashinfer_modules_to_prebuild = ("sampling", "trtllm_gen_fmha")
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         _check_construction(model_config)
         super().__init__(model_config)

@@ -224,6 +224,13 @@ Targets are fine when they make the code clearer or faster. The
 its [weight loader](models/gpt_oss/gpt_oss_120b__sm_10x__default/weights.py)
 are a small example.
 
+A ModelCore lists the FlashInfer JIT modules its warmup builds in
+`flashinfer_modules_to_prebuild`, by their names in
+`flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES`. Every model's warmup builds
+the `sampling` module. The model loader builds the listed modules on background
+threads while the checkpoint loads, and the executor waits for them before the
+warmup.
+
 ## Routing
 
 Each family's `routing.py` defines one `route` function, registered with

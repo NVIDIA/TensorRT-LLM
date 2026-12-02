@@ -40,6 +40,8 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
+from ..flashinfer_utils import (FlashInferModulePrebuild,
+                                start_flashinfer_module_builds)
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
@@ -1240,6 +1242,8 @@ class ModelLoader:
 
     # Loaders built without __init__ keep the process's torch thread count.
     _weight_load_num_threads: Optional[int] = None
+    # The FlashInfer JIT module builds load() started and nothing joined yet.
+    _flashinfer_prebuild: Optional[FlashInferModulePrebuild] = None
 
     def __init__(self,
                  llm_args: TorchLlmArgs,
@@ -1289,6 +1293,17 @@ class ModelLoader:
     def metrics(self) -> dict[str, float]:
         """Return weight loading and processing time metrics."""
         return self._metrics
+
+    @property
+    def has_flashinfer_prebuild(self) -> bool:
+        """Whether load() started FlashInfer JIT module builds not joined yet."""
+        return self._flashinfer_prebuild is not None
+
+    def join_flashinfer_prebuild(self) -> None:
+        """Wait for the FlashInfer JIT module builds load() started."""
+        prebuild, self._flashinfer_prebuild = self._flashinfer_prebuild, None
+        if prebuild is not None:
+            prebuild.join()
 
     @property
     def startup_metadata(self) -> _CheckpointStartupMetadata:
@@ -1587,6 +1602,10 @@ class ModelLoader:
                 config)
         # load() unmaps the model's localized MoE banks if loading fails after this.
         self._model_in_load = model
+        # Build the FlashInfer JIT modules the warmup needs while the checkpoint
+        # loads; the executor creator joins them before the warmup.
+        self._flashinfer_prebuild = start_flashinfer_module_builds(
+            getattr(model, "flashinfer_modules_to_prebuild", ()))
 
         validate_lm_head_output_dtype(model, self.llm_args.lm_head_output_dtype)
         validate_confidence_scheduling_support(model, self.spec_config)

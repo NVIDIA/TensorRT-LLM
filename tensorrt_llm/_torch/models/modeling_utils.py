@@ -664,6 +664,10 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # The FlashInfer JIT modules this model's warmup builds, by name
+    # (flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES). ModelLoader.load
+    # builds them on background threads while the checkpoint loads.
+    flashinfer_modules_to_prebuild: ClassVar[tuple[str, ...]] = ()
 
     @staticmethod
     def _checkpoint_has_lm_head_scale(

@@ -248,6 +248,10 @@ class DecodeTarget:
 class ModelingV2Glm52Nvfp4Sm103Tp8(GlmMoeDsaForCausalLM):
     """GLM-5.2-NVFP4 on sm_103: the built-in causal LM with this target's core and dispatch."""
 
+    # The FlashInfer JIT modules the warmup builds; the model loader builds them while the
+    # checkpoint loads.
+    flashinfer_modules_to_prebuild = ("sampling", "rope")
+
     def __init__(self, model_config: ModelConfig):
         world_size = model_config.mapping.world_size
         mode = resolved_mode(type(self))

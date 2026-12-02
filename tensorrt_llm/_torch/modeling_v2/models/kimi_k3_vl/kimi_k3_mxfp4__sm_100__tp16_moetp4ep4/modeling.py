@@ -994,6 +994,8 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
     # anything in them.
     moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_mxfp8"})
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
+    # The FlashInfer JIT modules the warmup builds; the model loader builds them while the checkpoint loads.
+    flashinfer_modules_to_prebuild = ("sampling", "rope", "page", "trtllm_gen_fmha")
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:

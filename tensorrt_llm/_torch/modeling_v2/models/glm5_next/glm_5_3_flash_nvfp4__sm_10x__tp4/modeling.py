@@ -1081,6 +1081,9 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
     # the glm5_next cache manager's metadata (KDA slots, sparse-layer block tables), with the
     # slot tables built from the page-index buffers
     mamba_metadata_cls = _SlotTablesMetadata
+    # the FlashInfer JIT modules the warmup builds; the model loader builds them while the
+    # checkpoint loads
+    flashinfer_modules_to_prebuild = ("sampling",)
 
     def __init__(self, model_config: ModelConfig):
         model_config = _runtime_model_config(model_config)

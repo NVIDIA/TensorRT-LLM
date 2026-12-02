@@ -8919,6 +8919,8 @@ class ModelingV2KimiK31ProMxfp4Sm103Tep(KimiK31ForConditionalGeneration):
 
     # The decoder body can replay text-only prefill. Batches with image inputs run eagerly.
     supports_prefill_cuda_graph = True
+    # The FlashInfer JIT modules the warmup builds; the model loader builds them while the checkpoint loads.
+    flashinfer_modules_to_prebuild = ("sampling",)
 
     def __init__(self, model_config, *args, **kwargs) -> None:
         super().__init__(model_config, *args, **kwargs)
