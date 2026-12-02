@@ -916,6 +916,7 @@ class Sender(SenderBase):
         self._instance_probing: set[str] = set()
         self._instance_disconnect_failures: dict[str, int] = {}
         self._instance_probe_hold_until: dict[str, float] = {}
+        self._fenced_probe_statuses: dict[int, tuple[str, list[bool]]] = {}
         self._peer_transfer_counts: dict[str, int] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
@@ -1494,6 +1495,24 @@ class Sender(SenderBase):
                 if instance_holds is not None:
                     instance_holds.pop(instance, None)
 
+    def _forget_peer_disconnect_locked(self, name: str) -> None:
+        failures = getattr(self, "_peer_disconnect_failures", None)
+        if failures is not None:
+            failures.pop(name, None)
+        heard = getattr(self, "_peer_disconnect_heard_seq", None)
+        if heard is not None:
+            heard.pop(name, None)
+        pending = self._deferred_remote_agents.get(name)
+        if pending is not None:
+            self._deferred_remote_agents[name] = (pending[0], 0.0)
+        instance = self._peer_instance_key(name)
+        instance_failures = getattr(self, "_instance_disconnect_failures", None)
+        if instance_failures is not None:
+            instance_failures.pop(instance, None)
+        instance_holds = getattr(self, "_instance_probe_hold_until", None)
+        if instance_holds is not None:
+            instance_holds.pop(instance, None)
+
     def _defer_disconnected_peer_locked(
         self, name: str, descriptor: bytes, *, wait_s: float = 0.0
     ) -> None:
@@ -1625,6 +1644,7 @@ class Sender(SenderBase):
         disconnected_peer: Optional[str] = None
         disconnected_wait_s = 0.0
         timed_out_probe_peer: Optional[str] = None
+        fenced_probe_outcome: Optional[list[bool]] = None
         succeeded_peers: set[str] = set()
         peer_state_generation: Optional[int] = None
         probed_peers: set[str] = set()
@@ -1643,7 +1663,11 @@ class Sender(SenderBase):
                     self._handle_peer_disconnect_locked(
                         disconnected_peer, peer_state_generation, wait_s=disconnected_wait_s
                     )
-            if timed_out_probe_peer is not None and not self._shutdown_requested:
+            if (
+                timed_out_probe_peer is not None
+                and not self._shutdown_requested
+                and not (fenced_probe_outcome is not None and fenced_probe_outcome[0])
+            ):
                 if (
                     timed_out_probe_peer not in self._deferred_remote_agents
                     and (descriptor := self._remote_agent_descriptors.get(timed_out_probe_peer))
@@ -1708,6 +1732,7 @@ class Sender(SenderBase):
                                 break
                         status = None
                         retired = True
+                        fenced_during_wait = False
                         wait_s = 0.0
                         submit_started_at = time.monotonic()
                         try:
@@ -1719,6 +1744,7 @@ class Sender(SenderBase):
                                 timeout_ms=max(1, int(self._retirement_timeout_s * 1000)),
                                 stop_requested=lambda: self._agent_failed,
                             )
+                            fenced_during_wait = self._agent_failed
                             wait_s = max(0.0, time.monotonic() - submit_started_at)
                             if not completed:
                                 detail = status.last_status_str()
@@ -1735,6 +1761,15 @@ class Sender(SenderBase):
                                     except RuntimeError:
                                         retired = False
                             if not retired:
+                                if (
+                                    status is not None
+                                    and fenced_during_wait
+                                    and member.remote_name in probed_peers
+                                ):
+                                    fenced_probe_outcome = [False]
+                                    self.__dict__.setdefault("_fenced_probe_statuses", {})[
+                                        id(status)
+                                    ] = (member.remote_name, fenced_probe_outcome)
                                 retirement_event = threading.Event()
                                 self._unreleased_statuses.append((status, task, retirement_event))
                                 with self._admission_lock:
@@ -6754,13 +6789,22 @@ class TransferWorker:
             pending = []
             active = False
             for status, task, retired in sender._unreleased_statuses:
+                succeeded = False
                 try:
                     if status.in_progress:
-                        status.wait(timeout_ms=0)
+                        succeeded = status.wait(timeout_ms=0) is True
                     released = not status.in_progress and status.release()
                 except RuntimeError:
                     released = False
                 if released:
+                    fenced_probe = getattr(sender, "_fenced_probe_statuses", {}).pop(
+                        id(status), None
+                    )
+                    if fenced_probe is not None:
+                        probe_peer, probe_outcome = fenced_probe
+                        probe_outcome[0] = succeeded
+                        if succeeded:
+                            sender._forget_peer_disconnect_locked(probe_peer)
                     with task.lock:
                         task._native_inflight -= 1
                     retired.set()
@@ -6785,6 +6829,7 @@ class TransferWorker:
                     # Only terminal handles may reach teardown. Interrupted writes
                     # remain rooted and are polled above until they are terminal.
                     _retire_unreleased_statuses(sender._unreleased_statuses)
+                    getattr(sender, "_fenced_probe_statuses", {}).clear()
                     if sender._shutdown_requested:
                         self._registered_mem.clear()
                         return True
