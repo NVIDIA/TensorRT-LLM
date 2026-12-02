@@ -12,19 +12,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU coverage for the VisualGen ffmpeg install helper.
+"""The masked multi-head attention library of the native attention op."""
 
-This runs the real apt install (no mock) so it verifies the deps install
-actually works end-to-end — the bounded/retried command really makes the
-``ffmpeg`` CLI available. It needs network + apt but no GPU or model.
-"""
+import torch
 
-import shutil
+from tensorrt_llm.bindings.internal import thop
 
-from defs.examples.visual_gen.conftest import install_ffmpeg_via_apt
+from .native import NativeFmha
+from .phased import FmhaParams
 
 
-def test_install_ffmpeg_via_apt_installs_ffmpeg():
-    """Running the helper leaves the ffmpeg CLI available on PATH."""
-    install_ffmpeg_via_apt()
-    assert shutil.which("ffmpeg") is not None
+class MmhaFmha(NativeFmha):
+    """Masked multi-head attention: generation for what XQA and trtllm-gen decline."""
+
+    op_is_supported = staticmethod(thop.mmha_is_supported)
+
+    @torch.compiler.disable
+    def run_generation(self, params: FmhaParams) -> None:
+        thop.mmha_run_generation(params)
+
+
+__all__ = ["MmhaFmha"]
