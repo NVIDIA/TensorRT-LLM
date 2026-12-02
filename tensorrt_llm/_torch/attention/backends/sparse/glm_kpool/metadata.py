@@ -25,6 +25,10 @@ from .cache_manager import Glm5NextCacheManager
 
 
 class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
+    # Blocks of each request that its staged row of glm_block_tables covers
+    # (None until prepare() has staged the table).
+    _glm_staged_num_blocks: list[int] | None = None
+
     def __init__(self, max_batch_size: int, chunk_size: int, max_num_tokens: int) -> None:
         super().__init__(max_batch_size, chunk_size, max_num_tokens)
         self.glm_block_tables: torch.Tensor | None = None
@@ -54,6 +58,7 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
             "glm5_next metadata requires Glm5NextCacheManager"
         )
         super().prepare(attn_metadata)
+        self._glm_staged_num_blocks = None
         kv_params = attn_metadata.kv_cache_params
         request_ids = attn_metadata.request_ids
         if (
@@ -81,10 +86,50 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
 
         width = manager.max_blocks_per_seq
         self._glm_ensure_tables(width)
-        pages = manager.get_batch_slot_tables(list(request_ids)[:batch])
+        batch_request_ids = list(request_ids)[:batch]
+        pages = manager.get_batch_slot_tables(batch_request_ids)
         staging = self._glm_block_tables_cpu
         staging[:batch].zero_()
         for row, page_ids in enumerate(pages):
             if page_ids:
                 staging[row, : len(page_ids)].copy_(torch.as_tensor(page_ids, dtype=torch.long))
         self.glm_block_tables[:batch].copy_(staging[:batch], non_blocking=True)
+        self._glm_staged_num_blocks = self._glm_num_blocks(manager, batch_request_ids)
+
+    @staticmethod
+    def _glm_num_blocks(manager, request_ids) -> list[int]:
+        return [int(manager.kv_cache_map[request_id].num_blocks) for request_id in request_ids]
+
+    def prepare_steady_gen_step(self, attn_metadata) -> None:
+        """Advance the slot tables with the decode fast path.
+
+        ``prepare()`` stages every request's slot row; a steady decode step
+        skips it. A request that starts a cache block in such a step owns a
+        slot its staged row does not hold yet: the row still has the fill
+        value 0 there, so the latent and indexer rows of the new block would
+        be written to and read from slot 0, on top of earlier blocks and of
+        other requests. Stage the row again whenever its request has more
+        blocks than the row covers, the event on which the fast path also
+        re-stages the KV block table.
+        """
+        super().prepare_steady_gen_step(attn_metadata)
+        staged = self._glm_staged_num_blocks
+        manager = attn_metadata.kv_cache_manager
+        request_ids = attn_metadata.request_ids
+        if not staged or manager is None or request_ids is None:
+            return
+        batch_request_ids = list(request_ids)[: len(staged)]
+        num_blocks = self._glm_num_blocks(manager, batch_request_ids)
+        grown = [row for row, blocks in enumerate(num_blocks) if blocks != staged[row]]
+        if not grown:
+            return
+        pages = manager.get_batch_slot_tables([batch_request_ids[row] for row in grown])
+        for row, page_ids in zip(grown, pages):
+            if page_ids:
+                # A fresh pinned source: a later prepare cannot overwrite an
+                # in-flight transfer, and the decode loop does not wait for it.
+                host_row = torch.tensor(
+                    page_ids, dtype=torch.long, device="cpu", pin_memory=prefer_pinned()
+                )
+                self.glm_block_tables[row, : len(page_ids)].copy_(host_row, non_blocking=True)
+            staged[row] = num_blocks[row]
