@@ -453,6 +453,12 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
 - The test of an op that a family shares exists once, at family level. When an
   op moves to the family, its test moves with it. Test files are not copied.
 
+**Suggestions**
+
+- Whether a unit test runs pre-merge or post-merge is the model owner's
+  decision. It weighs what the test can catch, how much GPU time it takes and
+  how often the code changes.
+
 **Allowed exceptions**
 
 - A test of behavior that does not belong to one op, such as communication
