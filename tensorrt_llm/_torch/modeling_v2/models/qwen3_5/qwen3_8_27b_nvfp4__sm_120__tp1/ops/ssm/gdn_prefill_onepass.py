@@ -6,7 +6,7 @@ states.
 
 One Triton kernel reads the token-major in_proj_qkvz column view and writes contiguous
 q, k, v, fp32 g (log space) and beta, replacing the transpose + C++
-``causal_conv1d_fwd`` + ``fused_gdn_post_conv`` chain bit for bit. Each program owns
+``causal_conv1d_fwd`` + ``fused_gdn_post_conv`` chain. Each program owns
 one (sequence-aligned 16-token tile, 128-channel head) block, so a head's L2 norm is
 done in registers; ``REDUCE`` replays the order in which ``fused_gdn_post_conv``'s
 layout sums the squared norm for that token count. The conv arithmetic is
@@ -432,9 +432,10 @@ class GdnPrefillOnepass(OpWrapper):
 
     Numerics: the conv is the C++ kernel's fma.rn chain from +0 and non-ftz SiLU, rounded
     once to bf16; q/k normalized as `y * (1 / sqrt(sum y^2 + 1e-6))` (the prefill form),
-    the sum in `fused_gdn_post_conv`'s order for this P. Bitwise equal to
-    `extract_transpose_prefill_slice` + `causal_conv1d_fn` + `fused_gdn_post_conv` --
-    for the Triton build whose layout choice `REDUCE` replays. The gates use the same
+    the sum in `fused_gdn_post_conv`'s order for this P. This was bitwise equal to
+    `extract_transpose_prefill_slice` + `causal_conv1d_fn` + `fused_gdn_post_conv` until
+    #20916 moved the C++ conv's SiLU to a `tanh.approx` form; the entry keeps the exact
+    SiLU, and its test certifies it against `reference`. The gates use the same
     expressions as `fused_gdn_post_conv` (`log(1 + exp(x))` below 20, approximate
     exp / log).
 
