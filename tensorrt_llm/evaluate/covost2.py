@@ -22,6 +22,7 @@ Gemma4's HF blog reports CoVoST scores for the E2B/E4B checkpoints, so this
 task is added here for apples-to-apples comparison.
 """
 
+import re
 from typing import Iterable, List, Optional, Tuple
 
 import click
@@ -249,27 +250,17 @@ class CoVoST2(Evaluator):
         The Gemma4 HF model-card AST prompt instructs the model to emit
         transcription first, then ``"{TARGET_LANGUAGE}: <translation>"``.
         To score BLEU we need the translation only, not the transcription.
-        Strategy: look for the ``"{target_lang_name}:"`` marker on its own
-        line (most robust) or after a newline.  If found, return the text
-        after the last occurrence (the final translation line when the
-        model emits multiple sections).  If not found (model disobeyed the
-        format, thinking-mode output, etc.), fall back to
-        ``_normalize_prediction`` on the whole response.
+        A marker is a header only at the start of a line. Use the last
+        header when the model emits multiple sections, and normalize the
+        whole response when it emits no header.
         """
-        if not text:
-            return ""
-        marker = f"{target_lang_name}:"
-        lower = text.lower()
-        marker_lower = marker.lower()
-        # rfind so that if the model dumps chain-of-thought with the
-        # target language name mentioned earlier, we still pick the
-        # last (= canonical) translation line.
-        idx = lower.rfind(marker_lower)
-        if idx >= 0:
-            translation = text[idx + len(marker) :]
-            # Stop at the next all-caps language tag (e.g. "CHINESE:") if
-            # the model looped back — rare but defensive.
-            translation = translation.split("\n\n", 1)[0]
+        headers = list(
+            re.finditer(
+                rf"^[ \t]*{re.escape(target_lang_name)}:", text, re.IGNORECASE | re.MULTILINE
+            )
+        )
+        if headers:
+            translation = text[headers[-1].end() :].split("\n\n", 1)[0]
             return cls._normalize_prediction(translation)
         return cls._normalize_prediction(text)
 
