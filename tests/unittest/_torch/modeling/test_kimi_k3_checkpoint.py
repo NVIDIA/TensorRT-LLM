@@ -331,7 +331,7 @@ def test_model_streamer_matches_regular_loader(
     monkeypatch.setattr(
         model_streamer,
         "_get_weight_source_map",
-        lambda _: dict.fromkeys(weights, "model.safetensors"),
+        lambda *_: dict.fromkeys(weights, "model.safetensors"),
     )
     # This process stands in for one rank, so _run_model_streamer() gathers no other ranks.
     model_streamer._run_model_streamer(streamed, "/checkpoint", rank=0, world_size=1)

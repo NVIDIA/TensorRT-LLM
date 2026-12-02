@@ -259,7 +259,7 @@ def test_streamer_expert_loading_matches_regular_loader(
     monkeypatch.setattr(
         model_streamer,
         "_get_weight_source_map",
-        lambda _: dict.fromkeys(checkpoint, "model.safetensors"),
+        lambda *_: dict.fromkeys(checkpoint, "model.safetensors"),
     )
     model_streamer._run_model_streamer(streamed, "/checkpoint", rank=0, world_size=1)
 
