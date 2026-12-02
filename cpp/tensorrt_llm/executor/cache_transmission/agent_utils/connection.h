@@ -26,6 +26,7 @@
 #include "tensorrt_llm/executor/cacheCommunicator.h"
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/transferAgent.h"
+#include <functional>
 #include <map>
 
 namespace tensorrt_llm::executor::kv_cache
@@ -291,6 +292,7 @@ private:
     std::vector<batch_manager::BaseTransBufferManager*> const& mCacheTransBufferManagers;
     std::vector<std::optional<size_t>> mCacheBufferIds;
     std::vector<uint8_t> mBufferKinds;
+    std::string mBackendType;
     mutable SenderState mSenderState;
     bool mNeedSendMetadata{true};
     bool mHasLoadRemoteAgent{false};
@@ -301,7 +303,8 @@ class AgentConnectionManager : public ConnectionManager
 public:
     AgentConnectionManager(std::vector<batch_manager::BaseTransBufferManager*> cacheTransBufferManagers,
         CacheState cacheState, std::string const& backendType,
-        std::optional<CacheState::RnnCacheState> rnnCacheState = std::nullopt);
+        std::optional<CacheState::RnnCacheState> rnnCacheState = std::nullopt,
+        std::function<std::unique_ptr<BaseTransferAgent>(BaseAgentConfig const*)> makeAgent = nullptr);
     ~AgentConnectionManager();
     AgentConnection* recvConnect(DataContext const& ctx, void* data, size_t size) override;
     [[nodiscard]] std::vector<Connection const*> getConnections(CommState const& state) override;
@@ -316,7 +319,7 @@ public:
         std::optional<std::string> metadata = std::nullopt, bool isSender = false);
     int getDeviceId() const;
     [[nodiscard]] std::string const& getAgentName() const;
-
+    [[nodiscard]] std::string const& getBackendType() const;
     template <typename NotificationType>
     bool waitForNotification(
         std::string const& remoteAgentName, NotificationType& expectedInfo, std::atomic<bool> const& terminateFlag);
@@ -340,6 +343,8 @@ private:
     std::mutex mNotificationMutex;
     std::unordered_map<std::string, std::list<std::string>> mUnhandledNotifications;
     std::unique_ptr<BaseTransferAgent> m_Agent;
+    std::string mBackendType;
+
     int mDeviceId;
     int mRank{0};
     int mWorldSize{1};
