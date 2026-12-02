@@ -175,16 +175,30 @@ def test_readiness_after_poll_sleep_cannot_bypass_deadline(clock: list[float]) -
 
 
 @pytest.fixture
-def four_gpu_mpi_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def mpi_gpu_count(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> int:
     """Expose the supervisor's native platform prerequisites without launching ranks."""
+    count = getattr(request, "param", 4)
     monkeypatch.setitem(
-        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 4))
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: count))
     )
     monkeypatch.setattr(qualification.sys, "platform", "linux")
     monkeypatch.setattr(qualification.shutil, "which", lambda name: "/test/mpirun")
+    return count
 
 
-@pytest.mark.usefixtures("four_gpu_mpi_environment")
+@pytest.mark.usefixtures("mpi_gpu_count")
+def test_tp1_rejects_four_visible_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A two-rank pilot on a four-device host cannot qualify the two-GPU measurement."""
+    launcher = Mock(side_effect=AssertionError("unexpected MPI launch"))
+    monkeypatch.setattr(qualification.subprocess, "Popen", launcher)
+    with pytest.raises(AssertionError, match="exactly two visible GPUs"):
+        qualification._run_transfer_lifecycle_gpu(
+            "cancel_late_kv", tmp_path, context_first=False, endpoint_size=1
+        )
+    launcher.assert_not_called()
+
+
+@pytest.mark.usefixtures("mpi_gpu_count")
 @pytest.mark.parametrize("survivor_exits", [False, True], ids=["alive", "exits_during_observation"])
 def test_survivor_must_remain_alive_until_target_exit_is_observed(
     clock: list[float],
@@ -278,19 +292,34 @@ def test_survivor_must_remain_alive_until_target_exit_is_observed(
         cleanup.assert_called_once_with(jobs, tmp_path)
 
 
-@pytest.mark.usefixtures("four_gpu_mpi_environment")
-def test_supervisor_propagates_one_startup_deadline(
+@pytest.mark.parametrize(
+    ("mpi_gpu_count", "context_first"),
+    [(2, False), (2, True), (4, False), (4, True)],
+    ids=["fp4-tp1", "bf16-tp1", "fp4-tp2", "bf16-tp2"],
+    indirect=["mpi_gpu_count"],
+)
+def test_supervisor_gates_each_expected_rank_with_one_startup_deadline(
     clock: list[float],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
+    mpi_gpu_count: int,
+    context_first: bool,
 ) -> None:
-    """Both worlds and supervisor gates share a deadline set before launch."""
+    """Both worlds must launch disjoint ranks and report evidence before one deadline."""
+    ranks = mpi_gpu_count // 2
     expected_deadline = clock[0] + qualification._WORKER_TIMEOUT_S
 
     def launch(command: list[str], **kwargs: object) -> Mock:
         assert float(command[command.index("--startup-deadline") + 1]) == expected_deadline
         role = command[command.index("--role") + 1]
+        assert (
+            command[command.index("-n") + 1]
+            == command[command.index("--endpoint-size") + 1]
+            == str(ranks)
+        )
+        assert command[command.index("--gpu-offset") + 1] == str({"ctx": 0, "gen": ranks}[role])
+        assert ("--context-first" in command) == context_first
         (tmp_path / f"{role}.log").write_text(
             "discarded prefix\n" + "x" * 9000 + f"\n{role} startup stalled\n"
         )
@@ -317,18 +346,43 @@ def test_supervisor_propagates_one_startup_deadline(
     ) -> None:
         assert deadline == expected_deadline
         waits.append(description)
+        if len(waits) == 1:
+            markers = [
+                tmp_path / f"{role}.{rank}.ready.json"
+                for role in ("ctx", "gen")
+                for rank in range(ranks)
+            ]
+        elif context_first:
+            markers = [
+                tmp_path / str(rank) / f"{role}.allocated.json"
+                for role in ("ctx", "gen")
+                for rank in range(ranks)
+            ]
+        else:
+            markers = [tmp_path / f"{role}.allocated.json" for role in ("ctx", "gen")]
+            if ranks == 2:
+                markers.extend(tmp_path / f"{role}.1.blocked.json" for role in ("ctx", "gen"))
+        for marker in markers:
+            marker.touch()
+        assert predicate()
+        for marker in markers:
+            marker.unlink()
+            assert not predicate(), f"startup gate ignored missing {marker.name}"
+            marker.touch()
         if len(waits) == 2:
             raise StartupObserved
         clock[0] += 40.0
 
     monkeypatch.setattr(qualification, "_wait", observe_wait)
     with pytest.raises(StartupObserved):
-        qualification.test_transfer_lifecycle_gpu("baseline", tmp_path)
+        qualification._run_transfer_lifecycle_gpu(
+            "cancel_late_kv", tmp_path, context_first, endpoint_size=ranks
+        )
 
     assert launcher.call_count == 2
     assert len(waits) == 2
     cleanup.assert_called_once()
     diagnostics = capfd.readouterr().out
-    assert "ctx.0.ready" in diagnostics and "gen.1.ready" in diagnostics
+    assert "ctx.0.spawned" in diagnostics and f"gen.{ranks - 1}.spawned" in diagnostics
     assert "ctx startup stalled" in diagnostics and "gen startup stalled" in diagnostics
     assert "discarded prefix" not in diagnostics

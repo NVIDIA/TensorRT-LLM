@@ -250,6 +250,15 @@ without simultaneously losing its peer. This is fault isolation, not a claim to
 qualify arbitrary mixed configurations. The suite is included in the four-GPU
 B200 pre-merge list, [l0_dgx_b200.yml](../../integration/test_lists/test-db/l0_dgx_b200.yml).
 
+The [two-GPU pilot](test_transfer_lifecycle_tp1_gpu.py) runs only
+`cancel_late_kv` for the generation-first FP4 and context-first BF16 profiles.
+CTX and GEN each launch a separate single-rank MPI job on a different B200.
+The pilot checks the same late-completion, retention and reuse behavior; it
+does not exercise an idle sibling, TP2 consensus, or fatal containment.
+Compare each pilot case with its matching four-GPU case, not with the entire
+11-case module. Report GPU count × case duration separately from the actual
+Slurm allocation, which may include setup and unrelated tests.
+
 ```bash
 python -m pytest tests/unittest/disaggregated/test_transfer_lifecycle_gpu.py -q
 ```
