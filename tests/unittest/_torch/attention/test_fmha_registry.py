@@ -317,13 +317,16 @@ def test_create_attention_keeps_explicit_fmha_configuration(
         attn.update_quant_config(None)
 
     first_manager = attn._fmha_manager
+    assert first_manager is not None
     assert [type(lib) for lib in first_manager.fmha_libs] == [_AnonymousFmha, UnfusedFmha]
     first_anonymous = first_manager.fmha_libs[0]
 
     attn.update_quant_config(QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8))
 
-    assert attn._fmha_manager is not first_manager
-    assert [type(lib) for lib in attn._fmha_manager.fmha_libs] == [_AnonymousFmha, UnfusedFmha]
-    anonymous = attn._fmha_manager.fmha_libs[0]
+    rebuilt_manager = attn._fmha_manager
+    assert rebuilt_manager is not None
+    assert rebuilt_manager is not first_manager
+    assert [type(lib) for lib in rebuilt_manager.fmha_libs] == [_AnonymousFmha, UnfusedFmha]
+    anonymous = rebuilt_manager.fmha_libs[0]
     assert anonymous.attn is attn
     assert anonymous is not first_anonymous
