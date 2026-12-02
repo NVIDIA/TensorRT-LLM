@@ -6077,6 +6077,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
     {
         def runTestsExitCode = 0
         def runTestsError = null
+        boolean agentLossWins = true
         def infraDryRun = isInfraDryRun()
         if (infraDryRun) {
             testList = INFRA_DRY_RUN_TEST_CONTEXT
@@ -6239,6 +6240,8 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                 } catch (Exception e) {
                     runTestsError = e
                     runTestsExitCode = shStepExitCode(e)
+                    agentLossWins = !(runTestsExitCode in [
+                        RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN])
                     if (runTestsExitCode == null) {
                         throw e
                     }
@@ -6246,7 +6249,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                     // timeout XML generated below.
                     collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
                 } finally {
-                    preservePrimaryFailure(runTestsError, true) {
+                    preservePrimaryFailure(runTestsError, agentLossWins) {
                         removeCheckpointNetrc(pipeline, watcher.netrcDir)
                     }
                 }
@@ -6277,7 +6280,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
 
         // Upload the rerun report run_tests.py generated, to the attempt's primary location alone
-        preservePrimaryFailure(runTestsError, true) {
+        preservePrimaryFailure(runTestsError, agentLossWins) {
             if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
                 def primary = attemptPrimary(stageName, postTag)
                 trtllm_utils.uploadArtifacts(
@@ -6312,7 +6315,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
 
         def hadTimeoutResults = false
-        preservePrimaryFailure(runTestsError, true) {
+        preservePrimaryFailure(runTestsError, agentLossWins) {
             hadTimeoutResults = generateTimeoutTestResultXml(pipeline, stageName)
         }
         if (hadTimeoutResults || fileExists("${stageName}/results-timeout.xml")) {
@@ -6326,9 +6329,10 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             error "Some tests failed and were not eligible for rerun under this stage's rerun policy (the rerun list log says why), please check the test report."
         }
 
-        // Render/collection and internal errors stay retryable.
+        // Classify only the deciding failure evidence, not the step's echoed signature list.
         if (runTestsExitCode != 0) {
-            throw runTestsError
+            throw classifyRunTestsFailure(
+                pipeline, runTestsError, stageName, retryContext?.scope ?: InfraFailure.K8S)
         }
     }
 
