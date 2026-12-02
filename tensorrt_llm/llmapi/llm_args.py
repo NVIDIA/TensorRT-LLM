@@ -4453,6 +4453,18 @@ def embedded_dfly_draft_config(config: dict) -> dict:
     return {}
 
 
+def checkpoint_embeds_dfly_draft(model) -> bool:
+    """Whether the local checkpoint ``model`` declares an embedded DFly2 draft."""
+    config_path = os.path.join(str(model), "config.json")
+    if not os.path.isfile(config_path):
+        return False
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            return bool(embedded_dfly_draft_config(json.load(f)))
+    except (OSError, ValueError):
+        return False
+
+
 class DFlashDecodingConfig(DecodingBaseConfig):
     """Configuration for DFlash speculative decoding.
 
@@ -10296,8 +10308,10 @@ class TorchLlmArgs(BaseLlmArgs):
                         "same configuration run aggregated.")
                 assert self.speculative_config.max_draft_len > 0, "DFlash max_draft_len must be > 0"
                 # As for MTP: an unset speculative_model means the draft lives
-                # in the target checkpoint (HY4-Flash's ``model.dfly_layers.*``).
-                if self.speculative_config.speculative_model is None:
+                # in the target checkpoint when that checkpoint declares one
+                # (HY4-Flash's ``dfly_*`` keys and ``model.dfly_layers.*``).
+                if (self.speculative_config.speculative_model is None
+                        and checkpoint_embeds_dfly_draft(self.model)):
                     self.speculative_config.speculative_model = self.model
                 # A Hugging Face repo id is not readable yet: both calls below
                 # then run without the drafter's config.json (the budget check

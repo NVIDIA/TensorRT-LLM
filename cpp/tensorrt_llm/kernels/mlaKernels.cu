@@ -1887,8 +1887,12 @@ void launchMlaContextFp8QuantizeQ(
     MlaParams<T> const& params, int q_len, int num_heads_z, size_t src_v_token_stride, cudaStream_t stream)
 {
     constexpr int threads_per_block = 384;
-    constexpr int tokens_per_block
-        = threads_per_block / ((QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM) * static_cast<int>(sizeof(T)) / 16);
+    // The kernel strides over the grid, so this only sets how many passes a block makes. The
+    // (128, 64, 128) shape launches 64 bf16 tokens per block (four passes); other shapes one pass.
+    constexpr bool kD192V128 = QK_NOPE_HEAD_DIM == 128 && QK_ROPE_HEAD_DIM == 64 && V_HEAD_DIM == 128;
+    constexpr int tokens_per_block = kD192V128
+        ? threads_per_block * 16 / 192 * static_cast<int>(sizeof(T))
+        : threads_per_block / ((QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM) * static_cast<int>(sizeof(T)) / 16);
     dim3 grid(std::max(1, int(tensorrt_llm::common::divUp(q_len, tokens_per_block))), 1, num_heads_z);
 
     TLLM_LOG_DEBUG(

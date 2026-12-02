@@ -1265,6 +1265,22 @@ def test_dflash_embedded_drafter_reads_the_dfly_keys(tmp_path: Path,
 
 
 @pytest.mark.cpu_only
+def test_dflash_without_an_embedded_draft_keeps_speculative_model_unset(
+        tmp_path: Path) -> None:
+    # A target without dfly_* keys is not its own drafter.
+    config = {"architectures": ["Qwen3ForCausalLM"]}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    args = TorchLlmArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        speculative_config=DFlashDecodingConfig(max_draft_len=5),
+    )
+
+    assert args.speculative_config.speculative_model is None
+
+
+@pytest.mark.cpu_only
 def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     # When the user leaves target_layer_ids unset, the checkpoint's ordered
     # dspark_target_layer_ids must be adopted verbatim.
