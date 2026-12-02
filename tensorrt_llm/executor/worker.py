@@ -33,12 +33,12 @@ from .._utils import mpi_comm, mpi_rank, print_all_stacks
 from ..llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
                                         configure_moe_launch_queues,
                                         uses_collective_shutdown)
-from ..llmapi.llm_args import BaseLlmArgs
+from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
 from ..llmapi.mpi_session import set_mpi_session_cpp
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
-from .base_worker import BaseWorker, _init_hf_modules
+from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue
 from .postproc_worker import (PostprocWorker, PostprocWorkerConfig,
                               postproc_worker_main)
@@ -364,7 +364,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def block_subordinates(self):
         if self.rank != 0:
             from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-            if isinstance(self.engine, PyExecutor):
+            from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import \
+                ScheduledEncoderExecutor
+            if isinstance(self.engine, (PyExecutor, ScheduledEncoderExecutor)):
                 self.engine.wait_shutdown()
 
 
@@ -635,6 +637,12 @@ def worker_main(
             logger.error("Failed to deliver error message to proxy")
         return
 
+    # The leader sends responses straight to the proxy unless it post-processes
+    # them or routes them to frontends, so the other ranks can pack the final
+    # responses of their prefill-only requests.
+    if not postproc_worker_config.enabled and multi_frontend_addrs is None:
+        worker.engine.peer_response_packer = pack_final_responses
+
     # Optionally disable GC (default: not disabled)
     if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
         gc.disable()
@@ -655,6 +663,7 @@ def worker_main(
                     worker.set_frontend_result_queues(frontend_result_queues)
                 else:
                     worker.set_result_queue(result_queue)
+                    worker.proxy_holds_results = True
 
                 # Send ready signal with confirmation
                 ready_msg = (ready_signal, None, worker_process_identities)
@@ -668,6 +677,10 @@ def worker_main(
                     # ranks.
                     worker.engine.set_resource_governor_queue(
                         resource_governor_queue)
+                if (isinstance(llm_args, TorchLlmArgs)
+                        and llm_args.enable_client_io_during_gpu_wait):
+                    # Parse each received request while the executor waits on the GPU.
+                    request_queue.parse_gate = worker.engine.wait_for_intake_window
 
                 for req in _incoming_requests(request_queue):
                     if isinstance(req, CancellingRequest):

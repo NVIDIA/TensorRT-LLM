@@ -326,6 +326,18 @@ def test_hierarchical_fused_submit_launches_bound_scheduler_and_copy():
         broadcast.release_generation_after(3, SimpleNamespace(cuda_event=0))
 
 
+@pytest.mark.parametrize(("world", "limit"), [(4, 137), (6, 95), (8, 63), (16, 119)])
+def test_per_layer_helper_sets_are_limited_by_the_bind_budget(world: int, limit: int) -> None:
+    """A helper set per layer stops where a GPU's multicast binds run out: before Kimi K3's 92
+    MoE layers at EP8, after them at EP16."""
+    path = _TORCH_ROOT / "moe/kernels/megamoe_scheduler/geometry.py"
+    spec = importlib.util.spec_from_file_location("_scheduler_geometry_under_test", path)
+    assert spec is not None and spec.loader is not None
+    geometry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(geometry)
+    assert geometry.per_layer_helper_set_limit(world) == limit
+
+
 @pytest.mark.parametrize(
     (
         "hidden",
@@ -641,7 +653,12 @@ def test_model_engine_cleanup_shuts_manager_after_graphs_while_model_is_alive():
             "_release_model_loader",
             "cleanup",
         },
-        {"release_gc": lambda: events.append("release_gc")},
+        {
+            "release_gc": lambda: events.append("release_gc"),
+            "release_localized_moe_weights": lambda _model: events.append(
+                "release_localized_moe_weights"
+            ),
+        },
     )
     engine = engine_cls()
     model = object()
@@ -668,6 +685,7 @@ def test_model_engine_cleanup_shuts_manager_after_graphs_while_model_is_alive():
     assert events == [
         "release_graphs",
         ("manager.shutdown", True),
+        "release_localized_moe_weights",
         "release_gc",
     ]
     assert engine.moe_load_balancer is None
@@ -686,7 +704,12 @@ def test_model_engine_prepare_failure_participates_in_unsafe_preflight():
             "_release_model_loader",
             "cleanup",
         },
-        {"release_gc": lambda: events.append("release_gc")},
+        {
+            "release_gc": lambda: events.append("release_gc"),
+            "release_localized_moe_weights": lambda _model: events.append(
+                "release_localized_moe_weights"
+            ),
+        },
     )
 
     class Manager:
@@ -878,10 +901,18 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
     executor_cls = _extract_class(
         _TORCH_ROOT / "pyexecutor/py_executor.py",
         "PyExecutor",
-        {"shutdown", "_release_execution_resources", "_release_execution_pools"},
+        {
+            "shutdown",
+            "_release_execution_resources",
+            "_release_execution_pools",
+            "_shutdown_resource_managers",
+        },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
+            "monitor_providers": SimpleNamespace(
+                unregister_providers_of=lambda manager: events.append("monitor_unregister")
+            ),
         },
     )
     worker_cls = _extract_class(
@@ -912,6 +943,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
     executor._kv_connector_failed = False
     executor.dist = SimpleNamespace(pp_size=1)
     executor._shutdown_sleep_wakeup_listeners = lambda: events.append("listener_shutdown")
+    executor._release_memory_monitor = lambda: events.append("monitor_release")
     executor.encoder_launch_executor = None
     executor.worker_started = True
     executor.resource_manager = SimpleNamespace(
@@ -953,8 +985,10 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         "profile_cleanup",
         "worker_join",
         "listener_shutdown",
+        "monitor_release",
         ("sampler_stop", 1),
         "release_graphs",
+        "monitor_unregister",
         "resource_shutdown",
         ("pool_delete", 1),
         ("terminal_cleanup", False),
@@ -1251,7 +1285,7 @@ def test_fused_submit_orders_generations_and_defers_the_route_wait(auxiliary_sms
     )
     torch = SimpleNamespace(cuda=cuda, _C=raw, Tensor=_Routes, int32="int32")
     source = _TORCH_ROOT / "moe/fused_moe/per_layer_dynamic_eplb/planner.py"
-    namespace = {"torch": torch}
+    namespace = {"torch": torch, "contextmanager": contextmanager}
     group_cls = _extract_class(source, "RebalanceSlotSchedulerGroup", None, namespace)
     lease_cls = _extract_class(source, "_LiveBankLeaseProvider", None, namespace)
     group = group_cls.__new__(group_cls)
@@ -1270,6 +1304,10 @@ def test_fused_submit_orders_generations_and_defers_the_route_wait(auxiliary_sms
     group._lent_rows = -1
     group._lent_routes = None
     group._closed = False
+    group.graph_generation = None
+    group.is_capturing_parent_graph = False
+    group._captured_route_wait = False
+    group._graph_replay_failed = False
     group._execution_stream_handle = None
     group.device = 0
     group.topk = 6
@@ -1649,20 +1687,33 @@ def test_native_launch_and_release_order_the_copy_stream_after_main():
     # HALO-Q must not read routes before MAIN wrote them, and the next generation's
     # copy must not overwrite the live bank before MAIN's consumer of it.
     source = (_ROOT / "cpp/tensorrt_llm/thop/moe/loadBalance/moeRebalanceTmaOp.cpp").read_text()
-    submit = _cpp_method_body(source, "void submitFused(torch::Tensor const& routes")
+    # The eager and the captured submit check the routes, then share one launch path.
+    checks = _cpp_method_body(
+        source, "kernels::MoeRebalanceHaloQParams schedulerForRoutes(torch::Tensor const& routes"
+    )
+    _assert_in_order(
+        checks, ("TORCH_CHECK_VALUE(routes.is_cuda()", "TORCH_CHECK_VALUE(spinCycles > 0")
+    )
+    for signature in (
+        "void submitFused(torch::Tensor const& routes",
+        "void submitGraph(torch::Tensor const& routes",
+    ):
+        entry = _cpp_method_body(source, signature)
+        _assert_in_order(entry, ("schedulerForRoutes(routes, spinCycles)", "submit("))
+        assert "currentExecutionStream()" in entry
+    submit = _cpp_method_body(
+        source, "void submit(kernels::MoeRebalanceHaloQParams const& scheduler"
+    )
     _assert_in_order(
         submit,
         (
-            "TORCH_CHECK_VALUE(routes.is_cuda()",
-            "TORCH_CHECK_VALUE(spinCycles > 0",
-            "cudaStream_t const execution = currentExecutionStream();",
             "cudaEventRecord(mInputReady, execution)",
             "cudaStreamWaitEvent(mCopyStream, mInputReady, 0)",
             "megamoe_tma_copy_submit_fused(",
         ),
     )
     launch = submit[submit.index("megamoe_tma_copy_submit_fused(") :]
-    assert "reinterpret_cast<void*>(mCopyStream)" in launch
+    assert "mCopyStream" in launch
     release = _cpp_method_body(source, "void releaseAfterCurrentStream()")
     _assert_in_order(
         release,
@@ -1800,7 +1851,6 @@ def test_route_wait_occurs_after_independent_staging():
     def run():
         trace = []
         owner = impl()
-        owner._last_staged_T = {8: 8}
         owner._wait_rebalance_routes = lambda replica_plan=None: trace.append("wait")
         bufs = SimpleNamespace(
             **{
@@ -1824,7 +1874,6 @@ def test_route_wait_occurs_after_independent_staging():
     assert trace.index("copy:activation") < trace.index("wait")
     assert trace.index("copy:topk_weights") < trace.index("wait")
     assert trace.index("wait") < trace.index("copy:topk_idx_local")
-    assert owner._last_staged_T[8] == 4
 
 
 @pytest.mark.parametrize("has_sm_budget", [True, False])
@@ -1867,6 +1916,7 @@ def test_megamoe_quantize_reserves_sms_only_for_a_replica_plan(has_sm_budget):
     _extract_function(source, "_fp4_quantize_has_sm_budget", namespace)
     impl = _extract_class(source, "TrtllmCutedslMegaMoeNvfp4Impl", {"quantize_input"}, namespace)
     owner = impl()
+    owner._shared_activation_target = lambda num_tokens: None
     owner.fc31_input_scale = "scale"
 
     owner.quantize_input(Activation(3, 64))
@@ -1947,16 +1997,25 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
             "_megamoe_autotune_num_tokens": None,
         },
     )
-    first, second = runner_cls(), runner_cls()
-    for runner in (first, second):
-        runner.max_tokens_per_rank = 8192
+    first, scalar, graph = runner_cls(), runner_cls(), runner_cls()
+    first.max_tokens_per_rank = 8192
+    first.helper_expert_count = 0
+    scalar.max_tokens_per_rank = 1024
+    scalar.helper_expert_count = 3
+    graph.max_tokens_per_rank = 8192
+    graph.helper_expert_count = 3
 
     config = first.get_tuning_config()
     assert first.get_tuning_config() is config
     # The profiling pre-hook stays bound to the runner that built the config.
     assert config.inputs_pre_hook.__self__ is first
-    assert second.get_tuning_config().inputs_pre_hook.__self__ is second
-    assert len(configs) == 2
+    assert config.dynamic_tensor_specs == ((0, 0, None, None),)
+    for runner in (scalar, graph):
+        halo_config = runner.get_tuning_config()
+        assert halo_config.inputs_pre_hook.__self__ is runner
+        assert halo_config.dynamic_tensor_specs == ((0, 0),)
+        assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
+    assert len(configs) == 3
 
 
 def test_megamoe_runner_identity_is_built_once():
@@ -1988,8 +2047,24 @@ def _autotune_helpers(torch):
         "_epi_flag_batch_for_tokens",
         "_expand_megamoe_ready_tactics",
         "enumerate_megamoe_candidate_tactics",
+        "_default_megamoe_tactic_for_problem",
+        "_default_megamoe_tactic_for_key",
+        "_shape_tuned_megamoe_tactic",
+        "_megamoe_problem_key",
+        "_megamoe_weight_evict_first",
+        "_sm107_dsv4_pro_problem_key",
+        "_sm107_default_combine_dedup",
+        "_with_combine_dedup",
+        "_sm107_tactic_bucket",
+        "_sm107_glm52_problem_key",
+        "_sm107_dsv41_flash_problem_key",
+        "_sm107_kimi_k3_problem_key",
+        "_sm107_decode_tactic",
+        "_sm107_genphase_shape_tactic",
+        "default_megamoe_tactic",
     }
     constants = {
+        "MEGAMOE_TUNING_OP_PREFIX",
         "_NVFP4_BLOCK_SIZE",
         "_SUPPORTED_MMA_TILE_M",
         "_SUPPORTED_MMA_TILE_N",
@@ -1997,6 +2072,7 @@ def _autotune_helpers(torch):
         "_DEFAULT_TOKEN_BACK_READY_GRANULARITY",
         "_TOKEN_BACK_READY_GRANULARITIES",
         "_TACTIC_LEN",
+        "_TACTIC_LEN_V5",
         "_TACTIC_LEN_V4",
         "_LEGACY_TACTIC_LEN",
         "_FLAG_BATCH_MAX",
@@ -2009,6 +2085,24 @@ def _autotune_helpers(torch):
         "_EPI_FLAG_BATCH_SMALL",
         "_EPI_FLAG_BATCH_LARGE",
         "_EPI_FLAG_BATCH_TOKEN_THRESHOLD",
+        "_MEGAMOE_NONBULK_STANDALONE_TACTIC",
+        "_MEGAMOE_QUANTIZED_COMBINE_TACTIC",
+        "_MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS",
+        "_MEGAMOE_NVFP4_COMBINE_BULK_TACTIC",
+        "_SM107_DSV4_PRO_DEFAULT_TACTICS",
+        "_SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS",
+        "_SM107_DSV41_FLASH_DEFAULT_TACTICS",
+        "_SM103_DSV41_FLASH_DEFAULT_TACTICS",
+        "_SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT",
+        "_SM103_DSV41_FLASH_SMALL_RUNG_TACTICS",
+        "_SM107_N128_LEAD27",
+        "_SM107_N128_LEAD14",
+        "_SM107_N256_LEAD14",
+        "_SM107_GENPHASE_SHAPE_TACTICS",
+        "_SM107_GENPHASE_TACTICS",
+        "_SM107_GENPHASE_MAX_TOKENS_PER_RANK",
+        "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
+        "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
     }
     tree = ast.parse(source.read_text())
     nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
@@ -2020,7 +2114,7 @@ def _autotune_helpers(torch):
             if any(isinstance(target, ast.Name) and target.id in constants for target in targets):
                 nodes.append(node)
     namespace = {
-        "torch": torch,
+        "torch": torch if torch is not None else SimpleNamespace(bfloat16="torch.bfloat16"),
         "math": math,
         "functools": functools,
         "Tuple": Tuple,
@@ -2120,22 +2214,61 @@ def test_megamoe_runner_cache_reuses_only_production_runners():
     assert len(created) == 4
 
 
-def test_on_autotune_uses_distinct_tactics():
+@pytest.mark.parametrize("sm,tokens", [(100, 8192), (103, 8192), (100, 16384), (107, 8192)])
+def test_on_autotune_uses_distinct_tactics(sm, tokens):
     helpers = _autotune_helpers(None)
 
     off_key = helpers["_megamoe_tuning_op_name"](0)
     on_key = helpers["_megamoe_tuning_op_name"](4)
     assert off_key == "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
-    assert on_key != off_key and "alpha=0.8" in on_key
+    assert "profile_v3:load_balance=1:alpha=1.5" in on_key
+    runner = _extract_class(
+        _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
+        "Sm100MegaMoENvfp4Runner",
+        {
+            "__init__",
+            "get_valid_tactics",
+            "unique_id",
+            "_build_unique_id",
+            "_tactic_lookup_key",
+            "_build_tactic_key",
+        },
+        dict(helpers, get_sm_version=lambda: sm),
+    )
+    world_size = 4 if sm == 107 else 16
+    inputs = [SimpleNamespace(shape=(tokens,))]
 
-    off = helpers["enumerate_megamoe_candidate_tactics"](32, 107)
-    on = helpers["enumerate_megamoe_candidate_tactics"](32, 107, load_balance=True)
-    assert all(helpers["_unpack_tactic"](tactic)[10] == "expert" for tactic in off)
-    assert {helpers["_unpack_tactic"](tactic)[10] for tactic in on} == {
-        "expert",
-        "token_tile",
-    }
-    assert any(tactic[2] is not None for tactic in on)
+    def tactics(helper_count, graph=False):
+        instance = runner(
+            local_rank=0,
+            world_size=world_size,
+            num_topk=6,
+            num_experts_per_rank=384 // world_size + helper_count,
+            hidden_size=7168,
+            intermediate_size_per_partition=3072,
+            expand_intermediate_size_per_partition=6144,
+            max_tokens_per_rank=tokens,
+            output_dtype=helpers["torch"].bfloat16,
+            gate_up_clamp=10.0,
+            combine_format="bf16" if sm == 107 else "16e2m1xbf16",
+            helper_expert_count=helper_count,
+            ready_generation_from_device=graph,
+        )
+        return instance.get_valid_tactics(inputs, None)
+
+    off = tactics(0)
+    assert all(t[10] == "expert" for t in off)
+    for count in (2, 3):
+        on = tactics(count)
+        assert on == tactics(count, graph=True)
+        # The provider sizes the combine-dedup default only for a helper-free runner.
+        assert not any(t[11] for t in on)
+        assert all(t in on for t in off if not t[11])
+        if sm == 107:
+            assert any(t[10] == "token_tile" for t in on)
+        else:
+            assert len(off) == 14
+            assert on == off
 
 
 def test_on_autotune_builds_balanced_powerlaw_input(request):
@@ -2164,6 +2297,16 @@ def test_on_autotune_builds_balanced_powerlaw_input(request):
     uniform = helpers["synthesize_profiling_topk"](**{**kwargs, "alpha": 0.0})
     expected = (torch.arange(8192 * 6) % (8 * 52)).view(8192, 6)
     assert torch.equal(uniform, expected)
+
+    # Exercise rotation when a source's assignment count is not divisible by EP.
+    total = torch.zeros(8, 52, dtype=torch.long)
+    for source in range(8):
+        routes = helpers["synthesize_profiling_topk"](
+            **{**kwargs, "num_tokens": 127, "source_rank": source}
+        )
+        total += torch.bincount(routes.flatten(), minlength=8 * 52).view(8, 52)
+    assert (total.sum(1) == 127 * 6).all()
+    assert (total[:, 1:] >= total[:, :-1]).all()
 
 
 def test_per_layer_dynamic_shutdown_reports_in_iter_through_collective_preflight():
@@ -2376,8 +2519,13 @@ class _ChunkRoutes:
         self.name = name
 
 
-@pytest.mark.parametrize("mode", ["per_layer_dynamic", "standard", "off"])
+@pytest.mark.parametrize(
+    "mode", ["per_layer_dynamic", "per_layer_dynamic_fused", "standard", "off"]
+)
 def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode):
+    # "per_layer_dynamic_fused": the backend's route+quant launch also serves a replica plan.
+    fused = mode == "per_layer_dynamic_fused"
+    mode = mode.removesuffix("_fused")
     source = _TORCH_ROOT / "moe/fused_moe/moe_scheduler.py"
     trace = []
     labels = []
@@ -2405,11 +2553,16 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode):
         "get_active_route_capture": lambda: None,
         "torch": SimpleNamespace(int32="int32", float32="float32"),
         "Fp4QuantizedTensor": type("Fp4QuantizedTensor", (), {}),
+        "RouterLogitPartials": type("RouterLogitPartials", (), {}),
         "MoERunContext": lambda **kwargs: SimpleNamespace(**kwargs),
     }
     _extract_function(source, "_record_routes", namespace)
     _extract_function(source, "_leading_rows", namespace)
-    scheduler_cls = _extract_class(source, "FusedCommMoEScheduler", {"_forward_chunk"}, namespace)
+    _extract_function(source, "_num_rows", namespace)
+    _extract_class(source, "MoEScheduler", {"_try_fused_route_quant"}, namespace)
+    scheduler_cls = _extract_class(
+        source, "FusedCommMoEScheduler", {"_forward_chunk"}, namespace, bases=("MoEScheduler",)
+    )
 
     plan = SimpleNamespace(reserved_sms=4)
     layer = (
@@ -2427,6 +2580,7 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode):
 
     def run_moe(ctx):
         trace.append(("run_moe", ctx.token_selected_experts.name, ctx.replica_plan))
+        assert (ctx.x, ctx.x_sf) == (("fused x", "fused sf") if fused else ("x", "sf"))
         return "out"
 
     moe = SimpleNamespace(
@@ -2453,7 +2607,22 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode):
         _load_balancer_route=route,
         _load_balancer_start_set_cpu_stage=lambda is_last_call: trace.append("start_set_cpu"),
         _load_balancer_done_set_cpu_stage=lambda is_last_call: trace.append("done_set_cpu"),
+        _using_dynamic_load_balancer=lambda: False,
+        _warmup_placement_route_counters=lambda row_offset: None,
+        _load_balancer_count_warmup=lambda *args: None,
         backend=SimpleNamespace(
+            fused_route_quant_enabled=fused,
+            replica_plan_fuses_route_quant=fused,
+            try_fused_route_quant=lambda x, logits: (
+                trace.append("fused_route_quant")
+                or SimpleNamespace(
+                    token_selected_experts=_ChunkRoutes("logical"),
+                    token_final_scales=SimpleNamespace(dtype="float32"),
+                    x="fused x",
+                    x_sf="fused sf",
+                    routes_counted=False,
+                )
+            ),
             quantize_input=lambda x, **kwargs: trace.append(("quantize", kwargs)) or ("x", "sf"),
             set_adaptive_launch_tokens=lambda tokens: trace.append(("bucket", tokens)),
             run_moe=run_moe,
@@ -2472,30 +2641,33 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode):
     )
 
     assert out == "out"
-    tail = [("quantize", {}), ("bucket", 6)]
     if mode == "per_layer_dynamic":
         # The planner consumes the logical routes the calibrator records or
         # replays, and quantization leaves the plan's SMs to its copy kernel.
         # The layer has no CPU stage or host statistics, so only the post-MoE
         # hook that releases its plan runs.
+        # A backend whose route+quant launch serves a replica plan routes and quantizes
+        # in that launch, ahead of the planner, which still gets the logical routes.
         expected = [
+            ("bucket", 6),
+            *(["fused_route_quant"] if fused else []),
             ("statistic", "logical"),
             ("calibrator", "logical"),
             ("route", "replayed logical"),
-            ("quantize", {"reserved_sms": 4}),
-            ("bucket", 6),
+            *([] if fused else [("quantize", {"reserved_sms": 4})]),
             ("run_moe", "physical", plan),
             "start_set_cpu",
         ]
     elif mode == "standard":
         expected = [
             "start_wait_gpu",
+            ("bucket", 6),
             "done_wait_gpu",
             ("update_statistic", "logical"),
             ("route", "logical"),
             ("statistic", "slots"),
             ("calibrator", "slots"),
-            *tail,
+            ("quantize", {}),
             ("run_moe", "replayed slots", None),
             "start_set_cpu",
             "done_set_cpu",
@@ -2503,9 +2675,10 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode):
     else:
         expected = [
             "start_wait_gpu",
+            ("bucket", 6),
             ("statistic", "logical"),
             ("calibrator", "logical"),
-            *tail,
+            ("quantize", {}),
             ("run_moe", "replayed logical", None),
             "start_set_cpu",
             "done_set_cpu",

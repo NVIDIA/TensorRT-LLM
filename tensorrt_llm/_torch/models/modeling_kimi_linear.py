@@ -107,7 +107,6 @@ from typing import (
 )
 
 import torch
-from safetensors import safe_open
 from torch import nn
 
 from ..._utils import get_sm_version, is_sm_100f
@@ -126,7 +125,7 @@ from ..distributed import (
 )
 from ..distributed.symm_mem_allgather import SymmetricMemoryAllGather
 from ..kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV, get_kimi_k3_fp8_kv_layer_ids
-from ..model_config import ModelConfig
+from ..model_config import KIMI_K3_DEFAULT_ROUTED_QUANT_ALGO, ModelConfig
 from ..modules.dwdp.dense.manager import get_global_dense_dwdp_manager
 from ..modules.gated_mlp import GatedMLP
 from ..modules.kimi_kda import KimiKDALinearAttention
@@ -139,13 +138,16 @@ from ..modules.linear import (
 )
 from ..modules.linear import Linear as TrtllmLinear
 from ..modules.multi_stream_utils import do_multi_stream, maybe_execute_in_parallel
+from ..modules.mxfp8_fused_mlp import Mxfp8SharedExpertMLP
 from ..modules.rms_norm import RMSNorm
 from ..modules.situ import SituAndMul
 from ..moe.fused_moe import ConfigurableMoE, SiTuActivation, TRTLLMGenFusedMoE, create_moe
 from ..moe.fused_moe.interface import MoESchedulerKind
 from ..moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
 from ..nccl_window_tensor_scope import nccl_window_tensor_scoped_module
+from ..recurrent_state_spec import RecurrentStateSpec, recurrent_state_spec_from_mamba_params
 from ..utils import AuxStreamType, Fp4QuantizedTensor
+from .checkpoints.hf.pinned_safetensors import PinnedSafetensorsFile
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import DecoderModel, register_auto_model, run_concurrently
 
@@ -180,6 +182,10 @@ _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
 # BF16 shared/latent MLP weights are optionally quantized once after loading.
 # Checkpoint-native attention FP8 is independent of this lossy conversion.
 _KIMI_K3_FP8_WEIGHT_READ_MOE_MLP_ENV = "KIMI_K3_FP8_WEIGHT_READ_MOE_MLP"
+# On SM107 with the CuTe DSL Rubin package, runs the replicated (attention-DP)
+# shared experts on packed MXFP8 weights (fused FC12 for large eager batches,
+# two MXFP8 GEMMs otherwise). Experts it cannot take keep their previous path.
+_KIMI_K3_MXFP8_SHARED_EXPERT_ENV = "KIMI_K3_MXFP8_SHARED_EXPERT"
 
 # The two token-count bounds of the MoE front's issue order (``KimiK3MoERuntime._front_plan``).
 # Expected routed rows per rank (tokens x top-k x local experts / experts) from which the routed
@@ -1433,13 +1439,43 @@ def _has_weights(module: nn.Module) -> bool:
     return not getattr(module, "_weights_removed", False)
 
 
+def _convert_shared_experts_to_mxfp8(model: nn.Module) -> Tuple[int, Dict[str, int]]:
+    """Swap each loaded shared-expert GatedMLP for its SM107 MXFP8 module and
+    free its BF16 weights.
+
+    Returns the number of experts converted and, for the rest, how many each
+    unmet condition kept.
+    """
+    converted = 0
+    kept: Dict[str, int] = {}
+    for layer in model.layers:
+        if not _has_weights(layer):
+            continue
+        moe = getattr(layer, "block_sparse_moe", None)
+        shared = getattr(moe, "shared_experts", None)
+        if not isinstance(shared, GatedMLP):
+            continue
+        reason = Mxfp8SharedExpertMLP.unsupported_reason(shared)
+        if reason is not None:
+            kept[reason] = kept.get(reason, 0) + 1
+            continue
+        moe.shared_experts = Mxfp8SharedExpertMLP(shared)
+        for projection in (shared.gate_up_proj, shared.down_proj):
+            projection.weight.data = projection.weight.data.new_empty(0)
+        converted += 1
+    if converted:
+        gc.collect()
+        torch.cuda.empty_cache()
+    return converted, kept
+
+
 def _convert_moe_mlps_to_fp8_weight_read(
     model: nn.Module, include_fused_gate_up: bool = True
 ) -> int:
     """Swap the replicated MoE-layer MLP projections to an FP8 weight read.
 
-    Targets the shared-expert MLP (gate/up/down) and the latent up/down
-    projection on every MoE layer — the bias-free BF16 projections that
+    Targets the shared-expert MLP (gate/up/down), unless it already runs MXFP8,
+    and the latent up/down projection on every MoE layer — the bias-free BF16 projections that
     attention data-parallelism re-reads in full each decode step. Attention
     follows checkpoint quantization separately. Routed experts and the dense
     layer-0 MLP are not converted. Returns the number of projections converted.
@@ -1453,7 +1489,7 @@ def _convert_moe_mlps_to_fp8_weight_read(
         if moe is None:
             continue
         shared = getattr(moe, "shared_experts", None)
-        if shared is not None:
+        if shared is not None and not isinstance(shared, Mxfp8SharedExpertMLP):
             # GatedMLP fuses gate and up into gate_up_proj; keep the split
             # names too so either MLP layout converts. The fused gate_up read
             # only pays off when attention DP re-reads it per rank per step;
@@ -1498,12 +1534,6 @@ _K3_ROUTED_EXPERT_KEY_SUFFIXES = ("block_sparse_moe.experts", "mlp.experts")
 # matches with wildcards and walks ancestor prefixes, so an empty prefix would
 # widen what matches instead of just missing, as it does in the dict lookup.
 _K3_ROUTED_EXPERT_MODULE_PREFIXES = ("language_model.model.", "model.")
-
-# Routed-expert quantization used when the checkpoint declares nothing per
-# layer. The original ``moonshotai/Kimi-K3`` ships a compressed-tensors
-# ``mxfp4-pack-quantized`` config with no ModelOpt per-layer entries, and that
-# checkpoint is what this default has always served.
-_K3_DEFAULT_ROUTED_QUANT_ALGO = QuantAlgo.W4A8_MXFP4_MXFP8
 
 
 # ---------------------------------------------------------------------------
@@ -1625,6 +1655,8 @@ class KimiK3MoERuntime(nn.Module):
 
     # SMs the shared expert's GEMMs keep to beside the routed experts (0: all; set in __init__).
     _shared_sms: int = 0
+    # The routed experts run under per-layer dynamic EPLB (set in __init__).
+    _per_layer_dynamic_eplb: bool = False
 
     def __init__(
         self,
@@ -1748,10 +1780,24 @@ class KimiK3MoERuntime(nn.Module):
             raise RuntimeError(
                 "Kimi K3 requires ConfigurableMoE; ENABLE_CONFIGURABLE_MOE must not be disabled."
             )
-        if self.routed_experts.layer_load_balancer is not None:
+        # Per-layer dynamic EPLB keeps the static resident experts that the checkpoint streams
+        # into and plans its helper slots on the GPU in every forward.
+        self._per_layer_dynamic_eplb = self.routed_experts._load_balancer_uses_replica_plan()
+        backend = self.routed_experts.backend
+        if (
+            self._per_layer_dynamic_eplb
+            and backend.replica_plan_fuses_route_quant
+            and backend.takes_router_logit_partials()
+        ):
+            # forward() writes the latent in the route's overlap; this launch would read it before.
+            raise NotImplementedError(
+                "Kimi K3 under per-layer dynamic EPLB does not support a routed backend that "
+                "quantizes its input in the routing launch."
+            )
+        if self.routed_experts.layer_load_balancer is not None and not self._per_layer_dynamic_eplb:
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "
-                "dynamic EPLB or replicated expert slots."
+                "standard EPLB or replicated expert slots."
             )
         local_expert_ids = list(self.routed_experts.backend.initial_local_expert_ids)
         if local_expert_ids != list(
@@ -1874,6 +1920,14 @@ class KimiK3MoERuntime(nn.Module):
             hidden_states, projection.weight.t(), None, None
         )
 
+    def _latent_down_into(self, hidden_states: torch.Tensor, latent: torch.Tensor) -> None:
+        """latent_down of ``hidden_states`` written into the preallocated ``latent``."""
+        down = self.routed_expert_down_proj
+        if isinstance(down, nn.Linear):
+            torch.mm(hidden_states, down.weight.t(), out=latent)
+        else:
+            latent.copy_(down(hidden_states))
+
     def _can_fuse_router_down(self, hidden_states: torch.Tensor) -> bool:
         """Whether one fused GEMM can produce the router logits and the latent
         down-projection (trtllm::dsv3_router_latent_gemm_op).
@@ -1983,9 +2037,9 @@ class KimiK3MoERuntime(nn.Module):
             "Kimi K3 layer %d routed experts: no per-layer quant config in the "
             "checkpoint, defaulting to %s",
             layer_idx,
-            _K3_DEFAULT_ROUTED_QUANT_ALGO,
+            KIMI_K3_DEFAULT_ROUTED_QUANT_ALGO,
         )
-        return QuantConfig(quant_algo=_K3_DEFAULT_ROUTED_QUANT_ALGO)
+        return QuantConfig(quant_algo=KIMI_K3_DEFAULT_ROUTED_QUANT_ALGO)
 
     @staticmethod
     def _check_trtllm_situ_quant(moe_backend: str, quant_algo: Optional[QuantAlgo]) -> None:
@@ -2047,10 +2101,11 @@ class KimiK3MoERuntime(nn.Module):
                 "CUTEDSL, CUTEDSL_FC12, MEGAMOE_DEEPGEMM, and MEGAMOE_CUTEDSL backends; "
                 f"got {model_config.moe_backend!r}."
             )
-        if model_config.moe_load_balancer is not None:
+        load_balancer = model_config.moe_load_balancer
+        if load_balancer is not None and load_balancer.mode != "per_layer_dynamic":
             raise NotImplementedError(
                 "Kimi K3 packed-checkpoint streaming does not yet support "
-                "EPLB or replicated expert slots."
+                "standard EPLB or replicated expert slots."
             )
         mapping = model_config.mapping
         if getattr(mapping, "_dwdp_size", 0) > 1:
@@ -2144,13 +2199,16 @@ class KimiK3MoERuntime(nn.Module):
         ``do_multi_stream``, or an AutoTuner pass, which must profile the shrunk
         FC12 grid the captured graphs go on to launch -- or when the shared
         projections no longer go through torch's cuBLAS (``F.linear``): the FP8
-        weight-read swap can have replaced them with a CuTe DSL GEMM after
-        construction, and those kernels ignore the carveout."""
+        weight-read or MXFP8 shared-expert swap can have replaced them with CuTe
+        DSL GEMMs after construction, and those kernels ignore the carveout."""
         from ..autotuner import AutoTuner
 
         if not (do_multi_stream() or AutoTuner.get().is_tuning_mode):
             return 0
-        down = self.shared_experts.down_proj
+        shared = self.shared_experts
+        if isinstance(shared, Mxfp8SharedExpertMLP):
+            return 0
+        down = shared.down_proj
         if (
             isinstance(down, _Fp8BlockScaleWeightReadLinear)
             or getattr(down, "use_cute_dsl_bf16_gemm", False)
@@ -2294,6 +2352,13 @@ class KimiK3MoERuntime(nn.Module):
                 router_logits = self.gate.compute_logits(hidden_states)
             if plan is not None and plan.shared_first:
                 shared_partial = self._issue_shared_gemms(identity)
+        # Per-layer dynamic EPLB: latent_down runs in the route's overlap (below), into this tensor.
+        # The routed experts read their input only after the route.
+        deferred_latent = (
+            hidden_states.new_empty((hidden_states.shape[0], self.moe_hidden_size))
+            if self._per_layer_dynamic_eplb and projected_input is None
+            else None
+        )
         moe_all_reduce = self.routed_experts.all_reduce if self._reduce_routed_output else None
         overlap_shared_allreduce = (
             self._defer_shared_allreduce
@@ -2326,6 +2391,8 @@ class KimiK3MoERuntime(nn.Module):
                         else self.moe_shared_gemm_event
                     )
                 }
+            elif deferred_latent is not None:
+                routed_in = deferred_latent
             else:
                 routed_in = self._routed_projection(hidden_states, self.routed_expert_down_proj)
             if isinstance(routed_in, Fp4QuantizedTensor):
@@ -2380,7 +2447,23 @@ class KimiK3MoERuntime(nn.Module):
         # MegaMoE). The final join includes the shared all-reduce, so it
         # precedes the routed all-reduce: concurrent collectives on different
         # streams can corrupt SYMM_MEM all-reduce state.
-        if shared_partial is not None:
+        if self._per_layer_dynamic_eplb:
+            # The route submits HALO-Q and the helper-weight copy on the copy stream and then
+            # calls ``_overlap``, so latent_down and the shared expert run beside them; MegaMoE
+            # follows without a host wait.
+            shared_box = []
+
+            def _overlap():
+                if deferred_latent is not None:
+                    self._latent_down_into(hidden_states, deferred_latent)
+                shared_box.append(_shared_output())
+
+            with self.routed_experts.load_balancer_overlap(_overlap):
+                routed_out = _routed_output()
+            if not shared_box:
+                raise RuntimeError("Kimi K3 routed experts did not run the load-balancer overlap")
+            shared_out = shared_box[0]
+        elif shared_partial is not None:
             routed_out = _routed_output()
             with torch.cuda.stream(self.shared_expert_stream):
                 shared_out = shared_partial
@@ -3181,7 +3264,7 @@ class KimiLinearModel(DecoderModel):
         if runtime.gate.logits_kernel:
             compiled += kimi_k3_router_logits.precompile()
         if runtime.routed_experts.sort_routing_applies:
-            compiled += kimi_k3_routing.precompile(self.num_experts)
+            compiled += kimi_k3_routing.precompile(runtime.num_experts)
         return compiled
 
     def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
@@ -3455,6 +3538,9 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
     architecture is registered by that wrapper, not here."""
 
     mamba_metadata_cls = KimiK3MambaMetadata
+    # Set from the environment in __init__; loaders that build the model without
+    # it (modeling_v2 targets, checkpoint tests) inherit the defaults.
+    _mxfp8_shared_expert: bool = False
 
     def __init__(self, model_config: ModelConfig):
         mlp_fp8 = os.environ.get(_KIMI_K3_FP8_WEIGHT_READ_MOE_MLP_ENV, "0")
@@ -3463,6 +3549,12 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                 f"{_KIMI_K3_FP8_WEIGHT_READ_MOE_MLP_ENV} must be 0 or 1; got {mlp_fp8!r}"
             )
         self._fp8_weight_read_moe_mlp = mlp_fp8 == "1"
+        mxfp8_shared = os.environ.get(_KIMI_K3_MXFP8_SHARED_EXPERT_ENV, "0")
+        if mxfp8_shared not in ("0", "1"):
+            raise ValueError(
+                f"{_KIMI_K3_MXFP8_SHARED_EXPERT_ENV} must be 0 or 1; got {mxfp8_shared!r}"
+            )
+        self._mxfp8_shared_expert = mxfp8_shared == "1"
         cfg = _get_text_config(model_config.pretrained_config)
         assert model_config.mapping.pp_size == 1, "Kimi K3 does not support pipeline parallelism"
         spec_config = getattr(model_config, "spec_config", None)
@@ -3683,6 +3775,19 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         routed to a path that cannot transfer the recurrent state.
         """
         return "PYTHON"
+
+    @classmethod
+    def get_recurrent_state_spec(
+        cls,
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> RecurrentStateSpec:
+        """Declare the KDA state of the linear-attention layers."""
+        from ..modules.kimi_kda.cache_manager import get_kimi_cache_params
+
+        params = get_kimi_cache_params(pretrained_config, quant_config=quant_config)
+        return recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
 
     # ------------------------------------------------------------------
     # Weight loading (streams the 1.5TB checkpoint; only the rank-local
@@ -4006,6 +4111,14 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
             # Lazy source mappings are load-scoped; finish nonblocking H2D
             # work before the caller can release the weights container.
             torch.cuda.synchronize(device)
+            # With the copies done, return the expert stream's cached pinned
+            # blocks to the OS so the rank does not keep its peak page-locked
+            # footprint after load.
+            hec = getattr(torch.cuda, "host_empty_cache", None) or getattr(
+                torch._C, "_host_emptyCache", None
+            )
+            if hec is not None:
+                hec()
 
     def _validate_checkpoint_keys(
         self, weights: Dict[str, torch.Tensor], expected_keys: Set[str], prefix: str
@@ -4355,7 +4468,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         # cgroup and OOM-kills the step (observed repeatedly on GB300
         # trays). Instead, group the rank-local expert tensors by shard file
         # and stream each file through a short-lived handle:
-        # open -> copy -> close (unmap) -> fadvise(DONTNEED).
+        # open -> read -> copy -> close -> fadvise(DONTNEED).
         # The lazy loader records the directory it opened; prefer it over
         # ``_name_or_path``, which transformers no longer populates (it is
         # empty on transformers 5.x, which silently sent the whole load down
@@ -4416,7 +4529,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                 if device.type == "cuda":
                     torch.cuda.set_device(device)
                 path = os.path.join(ckpt_dir, file_name)
-                with safe_open(path, framework="pt", device="cpu") as fh:
+                with PinnedSafetensorsFile(path) as fh:
                     # A job lands here only when every key it needs -- optional
                     # ones included, see the grouping above -- is in this file,
                     # so presence in this file is the whole question.
@@ -4434,7 +4547,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                                 else None
                             ),
                         )
-                # Handle closed -> pages unmapped -> the drop takes effect.
+                # Drop this shard's page cache now that all of its reads are done.
                 drop_file_pages(file_name)
 
             def load_split_file_expert(job, files):
@@ -4443,9 +4556,7 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
                 with ExitStack() as stack:
                     handles = {
                         file_name: stack.enter_context(
-                            safe_open(
-                                os.path.join(ckpt_dir, file_name), framework="pt", device="cpu"
-                            )
+                            PinnedSafetensorsFile(os.path.join(ckpt_dir, file_name))
                         )
                         for file_name in files
                     }
@@ -4538,6 +4649,24 @@ class KimiLinearForCausalLM(SpecDecOneEngineForCausalLM[KimiLinearModel, Any]):
         logger.info(
             f"Kimi K3: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
         )
+        if self._mxfp8_shared_expert:
+            if _rubin_mxfp8_is_available():
+                converted, kept = _convert_shared_experts_to_mxfp8(self.model)
+                kept_note = (
+                    f"; {sum(kept.values())} kept their previous path: {kept}" if kept else ""
+                )
+                if converted:
+                    logger.info(f"Kimi K3: {converted} shared experts run SM107 MXFP8{kept_note}")
+                else:
+                    logger.warning(
+                        f"{_KIMI_K3_MXFP8_SHARED_EXPERT_ENV}=1 converted no shared expert"
+                        f"{kept_note}"
+                    )
+            else:
+                logger.warning(
+                    f"{_KIMI_K3_MXFP8_SHARED_EXPERT_ENV}=1 needs SM107 with the CuTe DSL "
+                    "Rubin package; shared experts keep their previous path"
+                )
         if self._fp8_weight_read_moe_mlp and is_sm_100f():
             converted = _convert_moe_mlps_to_fp8_weight_read(
                 self.model, include_fused_gate_up=self.model_config.mapping.enable_attention_dp
