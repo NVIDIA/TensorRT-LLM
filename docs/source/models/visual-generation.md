@@ -176,49 +176,6 @@ FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_r
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
 
-## MiniMax-H3 Notes
-
-MiniMax-H3 parallel VAE uses independent spatial tiles via
-`parallel_config.parallel_vae_size`, with size from 1 through the world size (`tp_size * ulysses_size`).
-Tile geometry and blending follow the loaded Diffusers VAE.
-
-Tensor parallelism shards the DiT attention and gated MLP weights via
-`parallel_config.tp_size`. The text encoder, AdaLN modulation, and media
-input/output projections remain replicated. TP can be combined with Ulysses.
-CFG, ring, and Attention2D parallelism are not supported. See the
-[2-GPU TP config](../../../examples/visual_gen/configs/minimax-h3-bf16-tp2.yaml).
-
-- Text-to-video (T2VA), first/last-frame-to-video (FL2VA), and reference-to-video
-  with audio (Ref2VA) are supported on one GPU. Enable Ref2VA with
-  `pipeline_config: {workflow: ref2va}`; it requires `transformer_ref/` weights.
-  Pass image, video, and audio inputs through the existing reference slots with
-  role `reference`. Audio requires an image or video reference. See the
-  [Ref2VA example](../../../examples/visual_gen/README.md#minimax-h3-reference-to-video-and-audio)
-  for input limits, ordering, and media dependencies.
-- MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. This is a
-  model-specific restriction, not a general VisualGen backend requirement.
-- DeCo-Attention (`algorithm: deco_attention`) runs on the V1 pipeline only during the
-  rollout; V2 rejects it when the attention is built.
-- For H3 TRTLLM attention with sparse routes, choose a block-scaled Sage recipe to quantize Q/K/V. The block-sparse runner uses the input dtype on routed calls with a per-tensor FP8 recipe. See [VisualGen quantized attention](../features/visualgen-quantized-attention.md).
-- The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)
-  restricts use by territory. Obtain legal approval before downloading or running the weights.
-
-- FastH3 uses the MiniMax-H3 transformer architecture with a
-  distilled 8-step V2 checkpoint. Model-specific VSA is the supported inference path
-  for this checkpoint and is selected by default with the TRTLLM backend and the
-  checkpoint's sparsity (80% for V2). Explicit incompatible backends
-  or sparse attention algorithms are rejected. Dense attention omits the trained
-  compression gate and is not equivalent to this checkpoint's VSA inference.
-  The example reads nine sigma-grid points (eight transformer forwards) from
-  `fastvideo_inference.json` and uses its trained DMD ladder with video/audio
-  scheduler shifts of 10/3. Changing only the step count is not equivalent.
-  For single-GPU text-to-video with audio, see
-  `fasth3-bf16-trtllm-vsa-1gpu.yaml`. To use CUTEDSL instead, set
-  `attention_config.backend: CUTEDSL` in that config.
-  Both backends preserve the trained compression gate and dense text/audio routes.
-  CUTEDSL VSA requires supported Blackwell hardware and at most 4096 tiles;
-  unsupported shapes fail explicitly rather than silently running dense attention.
-
 ## FLUX 3 Notes
 
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
