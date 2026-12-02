@@ -294,7 +294,7 @@ DeCo-Attention therefore uses *T* = 4 for both formats, as the balance of accura
 
 ## Results
 
-We evaluate DeCo-Attention at the kernel level and end to end. At the kernel level, we measure the error on attention calls captured from the models and the attention time, and end to end we measure video quality in the original model pipelines, and the generation times of Wan2.2 and MiniMax-H3 in TensorRT-LLM VisualGen. The models are Wan2.2, [LongCat-Video](https://arxiv.org/abs/2510.22200), [HunyuanVideo-1.5](https://arxiv.org/abs/2511.18870), and MiniMax-H3, on GB300, VR200, and RTX PRO 6000. An ablation at the end of this section shows what each half of the co-design contributes.
+We evaluate DeCo-Attention at the kernel level and end to end. At the kernel level, we measure the error on attention calls captured from the models and the attention time, and end to end we measure video quality in the original model pipelines, and the generation times of Wan2.2 and MiniMax-H3 in TensorRT-LLM VisualGen. The quality results cover Wan2.2, [LongCat-Video](https://arxiv.org/abs/2510.22200), [HunyuanVideo-1.5](https://arxiv.org/abs/2511.18870), and MiniMax-H3, and the GPUs are GB300, VR200, and RTX PRO 6000. An ablation at the end of this section shows what each half of the co-design contributes.
 
 ### Speedup
 
