@@ -177,6 +177,7 @@ NP=4 ./mpi_launch.sh ./run.sh config_gen.yaml --balance-method ImbalancedExperts
 
 A modeling_v2 target (Kimi K3.1 on SM107, for example) runs its layers as one forward over its own caches and metadata, so `model.model.layers[i]` does not exist. For such models `--backend engine` builds the first N layers through the serving executor and replays its generation step; `--backend auto` (the default) picks it for every architecture modeling_v2 routes. The run flow, the CLI and the output stay the same.
 
+- **Weights:** `load_format` defaults to `AUTO` here: modeling_v2 targets (K3.1 among them) prepare their decode weights while loading the checkpoint, so a `DUMMY` build fails at the first forward.
 - **Layers:** `layer_indices` must be `0..N-1`. The config, the checkpoint and the ModelOpt per-layer quantization config are cut to the first N layers while the model loads, and nothing else is built. A window `[a, b)` is the difference of two runs.
 - **Serving settings:** the executor is built from `TorchLlmArgs` derived from the options above (parallelism, `max_batch_size`, `max_seq_len`, `kv_cache_dtype`, …) and merged with `llm_args` (a mapping in the config file, or `--llm-args <yaml>`). Speculative decoding, sparse attention and MoE backend come from there, as in serving.
 - **CUDA graphs:** with `use_cuda_graph` the executor captures `batch_size` during its warmup. Each measured step must replay a captured graph, or the run stops: an eager step runs other kernels.

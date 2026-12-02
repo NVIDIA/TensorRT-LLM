@@ -206,8 +206,6 @@ if args.mamba_ssm_cache_dtype is None:
     args.mamba_ssm_cache_dtype = "auto"
 if args.vision_config is None:
     args.vision_config = "none"
-if args.load_format is None:
-    args.load_format = "DUMMY"
 if args.max_num_tokens is None:
     args.max_num_tokens = args.max_batch_size * max(args.seq_len_q_list)
 if args.moe_backend_for_prefill is None:
@@ -251,6 +249,9 @@ if isinstance(args.llm_args, str):
 elif args.llm_args is None:
     args.llm_args = {}
 args.backend = select_backend(args.backend, args.model, args.llm_args)
+if args.load_format is None:
+    # modeling_v2 targets finalize their decode weights while loading them, which DUMMY skips.
+    args.load_format = "AUTO" if args.backend == "engine" else "DUMMY"
 if args.backend == "engine":
     if args.run_type != "GEN":
         parser.error("the engine backend measures --run-type GEN only")
