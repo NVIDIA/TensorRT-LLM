@@ -2570,3 +2570,224 @@ async def test_raw_audio_mime_type_is_validated(image_video_audio_llm):
 
     with pytest.raises(ValueError, match="must start with audio/"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
+
+
+def _make_kimi_openengine_llm(
+    monkeypatch, alt_sequences: tuple[tuple[int, ...], ...] = ((163605,),)
+):
+    import torch
+
+    native_ids = [27, 91, 74, 30223, 11947, 114136, 91, 29]
+    added = {
+        "<|sep|>": 163588,
+        "<|media_begin|>": 163602,
+        "<|media_content|>": 163603,
+        "<|media_end|>": 163604,
+        "<|media_pad|>": 163605,
+    }
+    id_to_tok = {v: k for k, v in added.items()}
+
+    def encode(text: str, add_special_tokens: bool = True) -> list[int]:
+        ids, idx = [], 0
+        while idx < len(text):
+            if text.startswith("<|kimi_image_placeholder|>", idx):
+                ids.extend(native_ids)
+                idx += len("<|kimi_image_placeholder|>")
+            elif (m := next((t for t in added if text.startswith(t, idx)), None)) is not None:
+                ids.append(added[m])
+                idx += len(m)
+            else:
+                ids.append(1000 + ord(text[idx]))
+                idx += 1
+        return ids
+
+    def decode(token_ids: list[int], skip_special_tokens: bool = False) -> str:
+        out, i = [], 0
+        while i < len(token_ids):
+            if token_ids[i : i + len(native_ids)] == native_ids:
+                out.append("<|kimi_image_placeholder|>")
+                i += len(native_ids)
+            elif (t := id_to_tok.get(token_ids[i])) is not None:
+                out.append(t)
+                i += 1
+            else:
+                out.append(chr(token_ids[i] - 1000))
+                i += 1
+        return "".join(out)
+
+    class _KimiLikeProcessor(_ImageInputProcessor):
+        supports_token_id_mm_expansion = True
+        supported_modalities = frozenset({"image"})
+
+        def get_mm_token_ids(self):
+            return torch.tensor([163605], dtype=torch.int32)
+
+        def get_alternative_placeholder_token_ids(self, modality: str):
+            return alt_sequences if modality == "image" else ()
+
+    config = SimpleNamespace(
+        model_type="kimi_k31",
+        media_placeholder_token_id=163605,
+        image_placeholder="<|kimi_image_placeholder|>",
+        vision_config=SimpleNamespace(patch_size=14, merge_kernel_size=(2, 2)),
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "is_valid",
+        lambda mt, mod: mt == "kimi_k31" and mod == "image",
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY, "get_placeholder", lambda *_: "<|kimi_image_placeholder|>"
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_registered_modalities",
+        lambda mt: frozenset({"image"}) if mt == "kimi_k31" else frozenset(),
+    )
+    monkeypatch.setattr(MULTIMODAL_PLACEHOLDER_REGISTRY, "get_content_format", lambda *_: None)
+    tok = SimpleNamespace(
+        all_special_tokens=list(added),
+        get_added_vocab=lambda: dict(added),
+        encode=encode,
+        decode=decode,
+    )
+    llm = _ImageLlm(_KimiLikeProcessor(config), config)
+    llm.tokenizer = tok
+    return llm, config, tok, native_ids
+
+
+def test_validate_media_placeholders_accepts_alternative_tokenized_placeholder(monkeypatch):
+    pad_id, alt_id = 163605, 163606
+    llm, _, _, native_ids = _make_kimi_openengine_llm(monkeypatch)
+
+    def validate(
+        target_llm, *, prompt: str | None = None, token_ids: list[int] | None = None, count: int = 1
+    ):
+        req = generation_pb2.GenerateRequest(
+            media=[
+                generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")
+            ]
+            * count
+        )
+        if prompt is not None:
+            req.prompt = prompt
+        else:
+            req.token_ids.ids.extend(token_ids or [])
+        return request_mapping._validate_media_placeholders(
+            request_mapping._prepare_input_from_request(req, target_llm), target_llm
+        )
+
+    for tokens, count in [
+        ([10, pad_id, pad_id, 20], 2),
+        ([10, pad_id, 20, *native_ids], 1),
+        ([10, *native_ids, 20], 1),
+    ]:
+        assert validate(llm, token_ids=tokens, count=count) == tokens
+    assert validate(llm, prompt="<|kimi_image_placeholder|>describe") is not None
+    with pytest.raises(ValueError, match="placeholder count"):
+        validate(llm, prompt="<|media_pad|>describe")
+    for bad_tokens, count in [([10, pad_id, 20], 2), ([10, pad_id, *native_ids], 2)]:
+        with pytest.raises(ValueError, match="placeholder count"):
+            validate(llm, token_ids=bad_tokens, count=count)
+
+    # Two distinct registered alternative sequences: each alone passes, mixing both raises.
+    multi_llm, _, _, _ = _make_kimi_openengine_llm(monkeypatch, ((pad_id,), (alt_id,)))
+    assert validate(multi_llm, token_ids=[10, pad_id, 20], count=1) == [10, pad_id, 20]
+    assert validate(multi_llm, token_ids=[10, alt_id, 20], count=1) == [10, alt_id, 20]
+    with pytest.raises(ValueError, match="mixed image placeholder token sequences"):
+        validate(multi_llm, token_ids=[10, pad_id, alt_id, 20], count=2)
+
+
+@pytest.mark.asyncio
+async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch):
+    import torch
+    from PIL import Image
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import K31InputProcessor
+
+    _, config, tok, _ = _make_kimi_openengine_llm(monkeypatch)
+    processor = K31InputProcessor.__new__(K31InputProcessor)
+    (
+        processor._config,
+        processor._tokenizer,
+        processor._dtype,
+        processor._media_placeholder_token_id,
+    ) = (
+        config,
+        tok,
+        torch.bfloat16,
+        163605,
+    )
+    processor._processor = lambda *, medias, text, return_tensors="pt": {
+        "input_ids": torch.tensor(
+            [
+                tok.encode(
+                    text.replace(
+                        "<|kimi_image_placeholder|>",
+                        "<|media_begin|><|media_content|><|media_pad|><|media_end|>",
+                    ),
+                    False,
+                )
+            ],
+            dtype=torch.long,
+        ),
+        "pixel_values": torch.zeros((8, 3, 14, 14), dtype=torch.float32),
+        "grid_thws": torch.tensor([(1, 2, 4)], dtype=torch.int64),
+    }
+
+    async def load_img(_self, _data):
+        return Image.new("RGB", (56, 28))
+
+    monkeypatch.setattr(
+        request_mapping,
+        "ImageMediaIO",
+        SimpleNamespace(
+            create=lambda *_a: SimpleNamespace(async_load_bytes=lambda d: load_img(None, d))
+        ),
+    )
+    llm = _ImageLlm(processor, config)
+    llm.tokenizer = tok
+    llm.preprocess = lambda inputs, sampling_params, disaggregated_params=None: processor(
+        inputs, sampling_params
+    )
+
+    req = generation_pb2.GenerateRequest(
+        request_id="kimi-media-pad-e2e",
+        model="kimi-k31",
+        media=[generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")],
+    )
+    req.token_ids.ids.extend([10, 163605, 20])
+    responses = [
+        item
+        async for item in OpenEngineInferenceServicer(llm, "kimi-k31").Generate(
+            req, FakeServicerContext()
+        )
+    ]
+    assert responses[-1].HasField("finished")
+    expanded_ids, extra = llm.generate_kwargs["inputs"]
+    assert expanded_ids[0] == 10 and expanded_ids[-1] == 20
+    assert expanded_ids.count(163605) == 2 and "image" in extra["multimodal_data"]
+
+    # Raw-text OpenEngine Kimi image prompt delegates back to call_with_text_prompt with original text.
+    seen_texts: list[str] = []
+    orig_text_call = processor.call_with_text_prompt
+
+    def spy_text_call(inputs, sampling_params):
+        seen_texts.append(inputs["prompt"])
+        return orig_text_call(inputs, sampling_params)
+
+    monkeypatch.setattr(processor, "call_with_text_prompt", spy_text_call)
+    raw_req = generation_pb2.GenerateRequest(
+        request_id="kimi-raw-text-e2e",
+        model="kimi-k31",
+        prompt="<|kimi_image_placeholder|>describe",
+        media=[generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")],
+    )
+    raw_responses = [
+        item
+        async for item in OpenEngineInferenceServicer(llm, "kimi-k31").Generate(
+            raw_req, FakeServicerContext()
+        )
+    ]
+    assert raw_responses[-1].HasField("finished")
+    assert seen_texts == ["<|kimi_image_placeholder|>describe"]

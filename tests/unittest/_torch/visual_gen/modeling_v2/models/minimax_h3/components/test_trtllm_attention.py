@@ -82,7 +82,7 @@ def _attention_pair(config, num_heads=1, *, v1_sparse=None, v2_sparse=None):
     return v1, v2
 
 
-def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
+def test_h3_primts_unavailable_rejects_sage_smooth_v(monkeypatch):
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
     from tensorrt_llm._torch.attention.backends.sparse.params import (
         BlockSparseForwardInputs,
@@ -112,10 +112,9 @@ def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
         for _ in range(3)
     ]
     inputs = dict(batch_size=1, seq_len=128)
-    expected = v1.forward(q, k, v, **inputs)
-    actual = v2.forward(q, k, v, **inputs)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert v2.state["h3_thop"]
+    for attention in (v1, v2):
+        with pytest.raises(RuntimeError, match="SageAttention V smoothing needs the PrimTS"):
+            attention.forward(q, k, v, **inputs)
     routes = PrimsRoutes(
         q_block_size=128,
         kv_block_size=128,
@@ -123,7 +122,7 @@ def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
         block_indptr=torch.tensor([[[0, 1]]], dtype=torch.int32, device=q.device),
         block_indices=torch.tensor([0], dtype=torch.int32, device=q.device),
     )
-    with pytest.raises(RuntimeError, match="No TRT-LLM attention FMHA library"):
+    with pytest.raises(RuntimeError, match="SageAttention V smoothing needs the PrimTS"):
         v1.forward(
             q,
             k,
@@ -215,15 +214,19 @@ def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
     q[..., 0] = 128**0.5
     k[:, 128:256, :, 0], k[:, 256:384, :, 0], k[:, 384:, :, 0] = -4, -5, -9
     v[:, 128:256], v[:, 256:384], v[:, 384:] = 1, 8, 64
-    results = {}
     for active in (skip_first, not skip_first, skip_first):
         timestep = torch.tensor([0.4 if active else 0.8], device=q.device)
         inputs = dict(batch_size=1, seq_len=512, timestep=timestep)
-        expected = v1.forward(q, k, v, **inputs)
-        actual = v2.forward(q, k, v, **inputs)
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        results[active] = actual
-    assert not torch.equal(results[True], results[False])
+        if active:
+            for attention in (v1, v2):
+                with pytest.raises(
+                    RuntimeError, match="SageAttention V smoothing needs the PrimTS"
+                ):
+                    attention.forward(q, k, v, **inputs)
+        else:
+            expected = v1.forward(q, k, v, **inputs)
+            actual = v2.forward(q, k, v, **inputs)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_sol_trtllm_predictor_and_dense_prefix():

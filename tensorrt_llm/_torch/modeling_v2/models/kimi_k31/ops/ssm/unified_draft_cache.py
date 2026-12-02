@@ -137,7 +137,7 @@ class DraftHistoryUpdate:
         return self.copied is None or self.copied.query()
 
     def publish(self) -> None:
-        """Publish the readback without reviving released or replaced requests."""
+        """Publish the readback for active caches without rewinding their draft position."""
         if self.copied is not None:
             self.copied.synchronize()
         for request_id, cache, (length, position) in zip(
@@ -145,6 +145,11 @@ class DraftHistoryUpdate:
         ):
             current = self.manager.kv_cache_map.get(request_id)
             if current is cache and current.is_active:
+                # A later context chunk can publish its history on the host
+                # while this forward's readback is still queued.
+                published = self.manager.get_draft_history(request_id)
+                if published is not None and position < published.position:
+                    continue
                 self.manager.set_draft_history(request_id, length, position)
 
 
