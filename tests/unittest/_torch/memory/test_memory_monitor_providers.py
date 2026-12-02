@@ -487,8 +487,10 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         import time
 
         kv_mgr = FakeKvManager(kv_stats(128 * MB, 0, 0))
+        live_dense = _FakeDenseRuntime()
         with reg.building_executor(first):
             reg.register_provider(KvCacheProviderV2(kv_mgr, role="main"))
+            reg.register_component(reg.DwdpDenseWeightsProvider, live_dense, 0)
         report_started = threading.Event()
         release_report = threading.Event()
         collected_in_report = []
@@ -526,6 +528,10 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         assert any(e.category is Category.KV_CACHE_POOL for e in collected_in_report), (
             "in-flight OOM report must still see this executor's KV cache provider"
         )
+        assert any(
+            e.owner == "DWDP dense shards" and e.size_bytes == 16 * MB for e in collected_in_report
+        ), "in-flight OOM report must still see this executor's component groups"
+        del live_dense
         assert not [p for p in reg.default_providers() if isinstance(p, KvCacheProviderV2)]
 
         assert kv_sizes() == []
