@@ -135,6 +135,9 @@ def test_keyword_expression_admits(expression, test_id, expected):
         ('unittest/_torch/modeling -k "modeling_llama"', "unittest/_torch/modeling/test_modeling_llama.py::t", True),
         ('unittest/_torch/modeling -k "modeling_llama"', "unittest/_torch/modeling/test_modeling_qwen.py::t", False),
         ('unittest/_torch/sampler -k "not test_slow"', "unittest/_torch/sampler/test_a.py::test_slow", False),
+        # A directory request keeps the entry's -k for pytest to apply.
+        ('unittest/_torch/modeling -k "modeling_llama"', "unittest/_torch/modeling", True),
+        ('unittest/_torch -k "modeling_llama"', "unittest/_torch/modeling", True),
         # --ignore, --ignore-glob and --deselect exclude parts of the subtree.
         ("unittest/attn --ignore=unittest/attn/multi_gpu", "unittest/attn/multi_gpu/test_a.py::t", False),
         ("unittest/attn --ignore=unittest/attn/multi_gpu", "unittest/attn/test_a.py::t", True),
@@ -197,6 +200,15 @@ def test_unittest_cpu_only(tmp_path: Path):
         @pytest.mark.parametrize("d", [pytest.param("cpu", marks=pytest.mark.cpu_only), "cuda"])
         def test_param(d):
             pass
+
+        @pytest.mark.parametrize("n", [1, 2])
+        @pytest.mark.parametrize("d", [pytest.param("h", id="host", marks=[pytest.mark.cpu_only]), "cuda"])
+        def test_param_id(d, n):
+            pass
+
+        @pytest.mark.parametrize("d", [pytest.param(object(), marks=pytest.mark.cpu_only), "cuda"])
+        def test_param_opaque(d):
+            pass
         """,
     )
     assert unittest_cpu_only(tmp_path, "unittest/a/test_gpu.py::test_x") is False
@@ -204,7 +216,12 @@ def test_unittest_cpu_only(tmp_path: Path):
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_cpu") is True
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_gpu") is False
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::TestC::test_m") is True
-    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param[cpu]") is None
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param[cpu]") is True
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param[cuda]") is False
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param") is None
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param_id[host-2]") is True
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param_id[cuda-1]") is False
+    assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_param_opaque[cuda]") is None
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py") is None
     assert unittest_cpu_only(tmp_path, "unittest/a/test_mixed.py::test_missing") is None
     assert unittest_cpu_only(tmp_path, "unittest/a") is None
@@ -258,6 +275,7 @@ _GROOVY = """\
         "CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 1],
         "DGX_H100-4_GPUs-PyTorch-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
     ]
     SBSATestConfigs = [
         "CPU-Generic-arm-1": ["cpu", "l0_cpu", 1, 1],
@@ -338,6 +356,13 @@ def fake_repo(tmp_path: Path) -> Path:
     _write_unittest(tmp_path, "unittest/_torch/attention/test_gpu.py", "def test_x():\n    pass\n")
     _write_unittest(
         tmp_path,
+        "unittest/_torch/attention/test_param.py",
+        "import pytest\n"
+        '@pytest.mark.parametrize("d", [pytest.param("cpu", marks=pytest.mark.cpu_only), "cuda"])\n'
+        "def test_x(d):\n    pass\n",
+    )
+    _write_unittest(
+        tmp_path,
         "unittest/_torch/attention/test_cpu.py",
         "import pytest\npytestmark = pytest.mark.cpu_only\ndef test_x():\n    pass\n",
     )
@@ -375,6 +400,8 @@ def test_select_routes_each_test_to_the_first_shard_of_its_stages(fake_repo: Pat
             "examples/test_e.py::test_y",
             "accuracy/test_multi.py::TestBig::test_z",
             "unittest/_torch/cpu_x86/test_cpu.py::t",
+            "unittest/_torch/attention/test_param.py::test_x[cpu]",
+            "unittest/_torch/attention/test_param.py::test_x[cuda]",
         ],
     )
     assert selection.errors == []
@@ -388,7 +415,10 @@ def test_select_routes_each_test_to_the_first_shard_of_its_stages(fake_repo: Pat
         "accuracy/test_a.py::TestPost::test_x": ["A10-PyTorch-Post-Merge-1"],
         # The block matches both; the pre-merge stage is preferred, perf stages never run.
         "examples/test_e.py::test_y": ["A10-PyTorch-1"],
-        # The default stage is preferred over its DeepSeek variant.
+        # Each parametrization goes only to the stages whose marker expression keeps it.
+        "unittest/_torch/attention/test_param.py::test_x[cpu]": ["CPU-Generic-arm-1", "CPU-Generic-x86-1"],
+        "unittest/_torch/attention/test_param.py::test_x[cuda]": ["A10-PyTorch-1"],
+        # The default stage is preferred over its DeepSeek variant; OnDemand is never resolved.
         "accuracy/test_multi.py::TestBig::test_z": ["DGX_H100-4_GPUs-PyTorch-1"],
         # cpu: x86_64 keeps the arm CPU stage out.
         "unittest/_torch/cpu_x86/test_cpu.py::t": ["CPU-Generic-x86-1"],
@@ -459,7 +489,7 @@ def test_command(fake_repo: Path):
 
 
 def test_real_test_db_resolves_to_known_stages():
-    """Every pre-merge PyTorch entry of l0_a10 resolves, through the real Groovy, to A10 stages."""
+    """The first entry of l0_a10's first pre-merge block resolves to an A10 stage."""
     test_db = _REPO_ROOT / "tests/integration/test_lists/test-db"
     stages = parse_stages_from_groovy(
         _REPO_ROOT / "jenkins/L0_Test.groovy", include_post_merge=True
