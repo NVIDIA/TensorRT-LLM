@@ -273,3 +273,27 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
     assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
     assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
+
+    # Signed key ordering across shards: positive winner on shard 1 must beat negative winner on shard 0.
+    shard_rows, shard_vocab = mod.MAX_ROWS + 4, 2048
+    x_s = torch.zeros((shard_rows, hidden), dtype=torch.bfloat16, device="cuda")
+    x_s[:, 0] = 2.0
+    h0 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
+    h0.weight.data.zero_()
+    h0.weight.data[:, 0] = -2.0
+    h0.weight.data[11, 0] = -1.0  # best logit on shard 0 is -2.0 (negative)
+    dh0 = mod.build_mxfp8_draft_head(h0, mapping=None)
+    assert dh0 is not None
+    h1 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
+    h1.weight.data.zero_()
+    h1.weight.data[:, 0] = -2.0
+    h1.weight.data[29, 0] = 1.0  # best logit on shard 1 is +2.0 (positive)
+    dh1 = mod.build_mxfp8_draft_head(h1, mapping=None)
+    assert dh1 is not None
+    dh1.vocab_offset = shard_vocab
+    k0 = dh0.local_keys(x_s).clone()
+    k1 = dh1.local_keys(x_s).clone()
+    scratch = torch.empty((shard_rows,), dtype=torch.int64, device="cuda")
+    merged = mod.decode_keys(torch.cat([k0, k1]), 2, scratch)
+    torch.cuda.synchronize()
+    assert torch.all(merged == shard_vocab + 29)

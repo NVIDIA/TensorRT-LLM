@@ -752,6 +752,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._vocab_sharded_sampler: Optional["VocabShardedSampler"] = None
         # Fused target tokens cached by ``fused_target_head`` and consumed by ``_fused_accept``.
         self._fused_target_tokens: Optional[torch.Tensor] = None
+        # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._fused_target_keys: Optional[torch.Tensor] = None
+        self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
         # back-fill projection forked in this forward (_fork_backfill_projection).
         self._prep_fork_model: tuple = ()
@@ -932,11 +935,30 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         if torch.cuda.is_current_stream_capturing():
             from ..kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
 
-            if not is_bf16_argmax_ready(
-                rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+            if (
+                self._fused_target_keys is None
+                or self._fused_target_keys.device != weight.device
+                or self._fused_target_keys.numel() < rows
+                or not is_bf16_argmax_ready(
+                    rows,
+                    lm_head.num_embeddings,
+                    weight.device,
+                    gumbel=is_temp_only,
+                    external_keys=True,
+                )
             ):
                 return False
         return True
+
+    def _ensure_fused_target_keys(self, rows: int, device: torch.device) -> torch.Tensor:
+        keys = self._fused_target_keys
+        if keys is None or keys.device != device or keys.numel() < rows:
+            prev = keys.numel() if (keys is not None and keys.device == device) else 0
+            if keys is not None:
+                self._retired_fused_target_keys.append(keys)
+            cap = max(rows, prev * 2, 4096)
+            keys = self._fused_target_keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+        return keys
 
     def fused_target_head(self, lm_head: nn.Module, spec_metadata):
         """Return a callable that computes BF16 target tokens in the GEMM epilogue with zero
@@ -968,12 +990,19 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             ):
                 self._fused_target_tokens = None
                 return lm_head(normalized)
+            key_buf = self._ensure_fused_target_keys(rows, lm_head.weight.device)
             if is_temp_only:
                 tokens = bf16_head_gumbel(
-                    normalized, lm_head.weight, temps, seeds, offsets, valid_n=valid_n
+                    normalized,
+                    lm_head.weight,
+                    temps,
+                    seeds,
+                    offsets,
+                    valid_n=valid_n,
+                    keys=key_buf,
                 )
             else:
-                tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n)
+                tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens
             return normalized.new_empty((rows, 0))
 

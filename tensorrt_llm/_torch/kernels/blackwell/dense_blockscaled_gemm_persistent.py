@@ -57,7 +57,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
 from .argmax_epilogue import (GREEDY_TEMPERATURE_THRESHOLD, LOG2_E,
-                              MIN_INV_TEMP_LOG2, argmax_add_base_fold_fast_row,
+                              argmax_add_base_fold_fast_row,
                               argmax_fold_bf16x2_row, argmax_fold_gumbel_row,
                               argmax_red_max, i64_hi_u32, i64_lo_u32,
                               ldg_bf16x8_4rows_to_smem, ldg_bf16x8_to_smem)
@@ -672,6 +672,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 "Q FP8 amax output requires the E4M3 output and the amax word")
         if cutlass.const_expr(self.q_fp8_only and q_fp8_tensor is None):
             raise ValueError("Q FP8-only output requires the E4M3 output")
+        if cutlass.const_expr(self.argmax_out and q_fp8_tensor is not None):
+            raise ValueError("argmax_out cannot combine with q_fp8_tensor")
         if cutlass.const_expr(self.argmax_out != (argmax_tensor is not None)):
             raise ValueError("argmax_out requires argmax_tensor and vice versa")
         if cutlass.const_expr(
@@ -2014,10 +2016,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                 GREEDY_TEMPERATURE_THRESHOLD)
                             g_inv_temp = cutlass.Float32(0.0)
                             if g_sampled:
-                                g_inv_temp = cute.arch.fmax(
-                                    cutlass.Float32(LOG2_E) / g_temp,
-                                    cutlass.Float32(MIN_INV_TEMP_LOG2),
-                                )
+                                g_inv_temp = cutlass.Float32(LOG2_E) / g_temp
                             g_seed_lo = i64_lo_u32(g_seed)
                             g_seed_hi = i64_hi_u32(g_seed)
                             g_off_lo = i64_lo_u32(g_offset)
