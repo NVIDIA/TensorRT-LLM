@@ -621,7 +621,16 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
         gather_ids = self._gather_ids_buf[:batch_size]
 
         if original_all_rank_num_tokens is not None:
-            attn_metadata.all_rank_num_tokens = original_all_rank_num_tokens
+            step0_all_rank_num_tokens = original_all_rank_num_tokens
+            if spec_metadata.all_rank_num_gens is not None:
+                # Generation requests were repacked to accepted-path width.
+                step0_all_rank_num_tokens = [
+                    num_tokens - num_rank_gens * self._kv_correction
+                    for num_tokens, num_rank_gens in zip(
+                        original_all_rank_num_tokens, spec_metadata.all_rank_num_gens
+                    )
+                ]
+            attn_metadata.all_rank_num_tokens = step0_all_rank_num_tokens
 
         # Step-0 causal spec-dec (None in prefill-only warmup).
         if attn_metadata.spec_decoding_generation_lengths is not None:
@@ -688,9 +697,13 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             for layer_idx in range(1, self.max_draft_len):
                 num_tokens_per_req = layer_idx * self.K
 
-                if original_all_rank_num_tokens is not None:
-                    if spec_metadata.all_rank_num_seqs is not None:
-                        attn_metadata.all_rank_num_tokens = spec_metadata.all_rank_num_seqs
+                if (
+                    original_all_rank_num_tokens is not None
+                    and spec_metadata.all_rank_num_seqs is not None
+                ):
+                    attn_metadata.all_rank_num_tokens = [
+                        n * num_tokens_per_req for n in spec_metadata.all_rank_num_seqs
+                    ]
 
                 # Growing context: process ALL accumulated tokens
                 num_infer_tokens = batch_size * num_tokens_per_req

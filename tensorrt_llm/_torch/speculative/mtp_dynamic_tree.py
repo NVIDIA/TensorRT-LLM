@@ -919,14 +919,22 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
         if num_gens > 0 and hasattr(attn_metadata, "kv_lens_cuda"):
             attn_metadata.kv_lens_cuda[num_contexts:batch_size] -= self._kv_correction
         self._refresh_blackwell_tree_mask_metadata(attn_metadata)
-        if spec_metadata.all_rank_num_tokens is not None:
+        step0_all_rank_num_tokens = spec_metadata.all_rank_num_tokens
+        if step0_all_rank_num_tokens is not None:
             # Keep attention/MoE token counts aligned with step-0 repack.
-            attn_metadata.all_rank_num_tokens = spec_metadata.all_rank_num_tokens
+            if spec_metadata.all_rank_num_gens is not None:
+                step0_all_rank_num_tokens = [
+                    num_tokens - num_rank_gens * self._kv_correction
+                    for num_tokens, num_rank_gens in zip(
+                        step0_all_rank_num_tokens, spec_metadata.all_rank_num_gens
+                    )
+                ]
+            attn_metadata.all_rank_num_tokens = step0_all_rank_num_tokens
 
         with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
             hidden_states = draft_model.mtp_layers[0](
                 embed_tokens=draft_model.embed_tokens,
-                all_rank_num_tokens=spec_metadata.all_rank_num_tokens,
+                all_rank_num_tokens=step0_all_rank_num_tokens,
                 **inputs,
             )
 
