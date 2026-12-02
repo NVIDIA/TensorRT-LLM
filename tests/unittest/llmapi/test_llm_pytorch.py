@@ -66,7 +66,7 @@ def test_llm_abort_queued_request() -> None:
     """Aborting a request queued behind a full batch finishes its stream."""
 
     async def run(llm: LLM) -> None:
-        params = SamplingParams(max_tokens=256, ignore_eos=True)
+        params = SamplingParams(max_tokens=1024, ignore_eos=True)
         active = llm.generate_async(prompts[0],
                                     sampling_params=params,
                                     streaming=True)
@@ -77,8 +77,11 @@ def test_llm_abort_queued_request() -> None:
         queued.abort()
         outputs = [output async for output in queued]
         assert outputs[-1].outputs[0].finish_reason == "cancelled"
+        # The active request still held the only slot, so the cancelled one
+        # was never admitted.
         active.abort()
-        _ = [output async for output in active]
+        outputs = [output async for output in active]
+        assert outputs[-1].outputs[0].finish_reason == "cancelled"
 
     with LLM(model=llama_model_path,
              kv_cache_config=global_kvcache_config,
