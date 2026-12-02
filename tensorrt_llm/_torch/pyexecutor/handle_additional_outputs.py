@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from itertools import chain
 from typing import Dict, List
 
@@ -61,9 +64,9 @@ class HandleAdditionalOutputs:
             outputs_begin = output_index_with_context
             outputs_end = output_index_with_context + context_output_length
 
-            additional_outputs = llm_req.py_additional_outputs
+            req_additional_outputs = llm_req.py_additional_outputs or ()
             req_context_output = False
-            for name in additional_outputs:
+            for name in req_additional_outputs:
                 if gather_context[name]:
                     output_device_view = outputs[name][
                         outputs_begin:outputs_end]
@@ -80,7 +83,7 @@ class HandleAdditionalOutputs:
             output_index_without_context += 1
 
             if llm_req.is_last_context_chunk:
-                for name in additional_outputs:
+                for name in req_additional_outputs:
                     outputs_begin = (output_index_with_context
                                      if gather_context[name] else
                                      output_index_without_context) - 1
@@ -94,9 +97,9 @@ class HandleAdditionalOutputs:
 
         for llm_req in generation_requests:
             if llm_req.state != LlmRequestState.GENERATION_COMPLETE:
-                additional_outputs = llm_req.py_additional_outputs
+                req_additional_outputs = llm_req.py_additional_outputs or ()
 
-                for name in additional_outputs:
+                for name in req_additional_outputs:
                     outputs_begin = (output_index_with_context
                                      if gather_context[name] else
                                      output_index_without_context)
