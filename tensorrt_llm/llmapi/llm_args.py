@@ -4986,8 +4986,8 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         DSpark ships in two shapes, and they need different runtime plumbing:
 
         - embedded: the draft is the ``mtp.*`` namespace of the *target*
-          checkpoint, built from full target decoder blocks, and served by
-          ``DSv4DSparkWorker`` with its own rolling captured-context window.
+          checkpoint. The V4 worker uses a rolling captured-context window,
+          and the V4.1 worker uses draft pages in the target's CSA2 KV manager.
         - standalone: the draft is its own checkpoint with a registry-resolved
           backbone, served by ``DFlashWorker`` and its paged draft KV cache.
 
@@ -10465,6 +10465,15 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
+        beam_loader = self.checkpoint_format == "beam_nvfp4"
+        if self.checkpoint_loader is not None:
+            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
+                BeamNvfp4CheckpointLoader
+            beam_loader = isinstance(self.checkpoint_loader,
+                                     BeamNvfp4CheckpointLoader)
+        if beam_loader and self.modeling_v2 != "require":
+            raise ValueError(
+                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
         return self
 
     @model_validator(mode="after")

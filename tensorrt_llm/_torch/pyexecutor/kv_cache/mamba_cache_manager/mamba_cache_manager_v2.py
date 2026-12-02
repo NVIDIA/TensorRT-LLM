@@ -41,7 +41,6 @@ else:
     from typing_extensions import override
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
-from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     BlockReusePolicy,
@@ -95,6 +94,7 @@ from .common import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -170,33 +170,23 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def __init__(
         self,
-        # mamba cache parameters
-        mamba_d_state: int,
-        mamba_d_conv: int,
-        mamba_num_heads: int,
-        mamba_n_groups: int,
-        mamba_head_dim: int,
-        mamba_num_layers: int,
-        mamba_layer_mask: List[bool],
-        mamba_cache_dtype: torch.dtype,
-        mamba_ssm_cache_dtype: torch.dtype,
+        *,
+        mamba_params: MambaKVCacheParams,
         kv_cache_config: KvCacheConfig,
         kv_cache_type: CacheTypeCpp,
-        *,
-        num_layers: int,
         num_kv_heads: Union[int, List[Optional[int]]],
-        head_dim: int,
+        head_dim: Union[int, List[int]],
         tokens_per_block: int,
         max_seq_len: int,
         max_batch_size: int,
         mapping: Mapping,
         dtype: DataType = DataType.HALF,
         spec_config: Optional["DecodingBaseConfig"] = None,
+        mamba_layer_mask: Optional[List[bool]] = None,
         layer_mask: Optional[List[bool]] = None,
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c",
-        ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None,
         **kwargs,
     ) -> None:
         """See the class docstring."""
@@ -217,30 +207,39 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 f"{type(self).__name__} describes its layers itself; layer_specs "
                 "are accepted only by a manager that appends a drafter's layers"
             )
-        num_model_layers = len(mamba_layer_mask)
-        mamba_layer_mask, layer_mask, num_kv_heads = self._append_layers(
-            mamba_layer_mask,
-            layer_mask,
+        if mamba_layer_mask is None:
+            resolved_mamba_mask = list(mamba_params.mamba_layer_mask)
+            resolved_layer_mask = (
+                list(mamba_params.target_full_attention_layer_mask)
+                if layer_mask is None
+                else list(layer_mask)
+            )
+        else:
+            resolved_mamba_mask = list(mamba_layer_mask)
+            resolved_layer_mask = None if layer_mask is None else list(layer_mask)
+        resolved_mamba_mask, resolved_layer_mask, num_kv_heads = self._append_layers(
+            resolved_mamba_mask,
+            resolved_layer_mask,
             num_kv_heads,
             k_only=kv_cache_type == CacheTypeCpp.SELFKONLY,
         )
-        num_layers += len(mamba_layer_mask) - num_model_layers
-        total_layers = len(mamba_layer_mask)
-        if layer_mask is None:
+        total_layers = len(resolved_mamba_mask)
+        if resolved_layer_mask is None:
             full_attention_layer_mask = [False] * total_layers
-        elif len(layer_mask) != total_layers:
+        elif len(resolved_layer_mask) != total_layers:
             raise ValueError(
-                f"layer_mask length ({len(layer_mask)}) must match "
+                f"layer_mask length ({len(resolved_layer_mask)}) must match "
                 f"mamba_layer_mask length ({total_layers})"
             )
         else:
-            full_attention_layer_mask = list(layer_mask)
+            full_attention_layer_mask = list(resolved_layer_mask)
 
         combined_layer_mask = [
-            mamba_layer_mask[i] or full_attention_layer_mask[i] for i in range(total_layers)
+            resolved_mamba_mask[i] or full_attention_layer_mask[i] for i in range(total_layers)
         ]
+        num_combined_layers = sum(combined_layer_mask)
 
-        self._mamba_layer_mask = list(mamba_layer_mask)
+        self._mamba_layer_mask = list(resolved_mamba_mask)
         self.spec_config = spec_config
         self._recurrent_evicted_blocks_total = 0
         self._recurrent_onboarded_blocks_total = 0
@@ -266,29 +265,31 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             kwargs.pop("num_reserved_index_slots", 0),
         )
         self.ssm_state_dtype = (
-            mamba_ssm_cache_dtype if mamba_ssm_cache_dtype is not None else mamba_cache_dtype
+            mamba_params.mamba_ssm_cache_dtype
+            if mamba_params.mamba_ssm_cache_dtype is not None
+            else mamba_params.dtype
         )
-        self.conv_state_dtype = mamba_cache_dtype
-        self._global_n_groups = mamba_n_groups
+        self.conv_state_dtype = mamba_params.dtype
+        self._global_n_groups = mamba_params.n_groups
 
         self.pp_layers, _ = get_pp_layers(
-            mamba_num_layers + num_layers,
+            num_combined_layers,
             mapping,
             spec_config=spec_config,
             layer_mask=combined_layer_mask,
         )
         self.mamba_pp_layers = [
-            layer_idx for layer_idx in self.pp_layers if mamba_layer_mask[layer_idx]
+            layer_idx for layer_idx in self.pp_layers if resolved_mamba_mask[layer_idx]
         ]
         self.local_num_mamba_layers = len(self.mamba_pp_layers)
         self._bind_appended_layers()
 
         if self.local_num_mamba_layers > 0:
             tp_size = _mamba_effective_tp_size(mapping)
-            d_inner = mamba_head_dim * mamba_num_heads
-            grouped_state_dim = mamba_n_groups * mamba_d_state
+            d_inner = mamba_params.head_dim * mamba_params.num_heads
+            grouped_state_dim = mamba_params.n_groups * mamba_params.state_size
             conv_dim = d_inner + 2 * grouped_state_dim
-            nheads = mamba_num_heads
+            nheads = mamba_params.num_heads
             assert nheads % tp_size == 0, "mamba_num_heads must be divisible by tp_size"
             assert conv_dim % tp_size == 0, "conv_dim must be divisible by tp_size"
             if kwargs.get("is_disagg", False) and grouped_state_dim % tp_size != 0:
@@ -296,12 +297,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     "Disaggregated Mamba transfer requires each convolution "
                     "state section to be divisible by tp_size"
                 )
-            self._n_groups_per_rank = mamba_n_groups // tp_size
+            self._n_groups_per_rank = mamba_params.n_groups // tp_size
             d_inner_local = d_inner // tp_size
             grouped_state_dim_local = grouped_state_dim // tp_size
             conv_dim = conv_dim // tp_size
             nheads = nheads // tp_size
-            self.conv_state_shape = [conv_dim, mamba_d_conv - 1]
+            self.conv_state_shape = [conv_dim, mamba_params.conv_kernel - 1]
+            ssm_state_pool_geometry = mamba_params.ssm_state_pool_geometry
             self.ssm_state_pool_geometry = ssm_state_pool_geometry
             if (
                 ssm_state_pool_geometry is not None
@@ -313,7 +315,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             state_shape = (
                 ssm_state_pool_geometry.shape
                 if ssm_state_pool_geometry is not None
-                else (mamba_head_dim, mamba_d_state)
+                else (mamba_params.head_dim, mamba_params.state_size)
             )
             self.ssm_state_shape = [nheads, *state_shape]
             if self.ssm_state_dtype == torch.int8 and (
@@ -377,12 +379,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     f"match total layers ({total_layers})"
                 )
             per_layer_kv_heads = list(num_kv_heads)
-        for i, is_mamba in enumerate(mamba_layer_mask):
+        for i, is_mamba in enumerate(resolved_mamba_mask):
             if is_mamba:
                 per_layer_kv_heads[i] = 0
 
         kv_cache_config = kv_cache_config.model_copy(deep=True)
-        if any(mamba_layer_mask) and kv_cache_config.enable_block_reuse:
+        if any(resolved_mamba_mask) and kv_cache_config.enable_block_reuse:
             block_reuse_config = kv_cache_config.block_reuse_config
             block_reuse_policy = BlockReusePolicy(block_reuse_config.policy)
             if block_reuse_policy == BlockReusePolicy.ALL_REUSABLE:
@@ -406,7 +408,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         super().__init__(
             kv_cache_config,
             kv_cache_type,
-            num_layers=mamba_num_layers + num_layers,
+            num_layers=num_combined_layers,
             num_kv_heads=per_layer_kv_heads,
             head_dim=head_dim,
             tokens_per_block=tokens_per_block,

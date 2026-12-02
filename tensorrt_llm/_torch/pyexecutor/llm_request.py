@@ -77,6 +77,7 @@ def make_mm_encoder_transient_cache_key(request_id: int,
 
 
 if TYPE_CHECKING:
+    from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
 
@@ -1100,11 +1101,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
-        # A transfer outcome ("timeout" or "error") that a session committed
-        # or the ranks' outcome vote agreed. It drives outcome accounting only,
-        # never transfer cleanup.
-        self.py_kv_transfer_committed_cause: Optional[Literal["timeout",
-                                                              "error"]] = None
+        # Transfer evidence for accounting, never permission to release KV.
+        # A peer cancellation counts as an error only without a matching client abort.
+        self.py_kv_transfer_committed_cause: Optional[Literal[
+            "timeout", "error", "peer_cancel"]] = None
         # Set once a received generation request's first token is found not
         # to end it, so the executor does not recheck it while it waits.
         self.py_first_token_checked = False
@@ -1113,6 +1113,12 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_locality_domain_id = locality_domain_id
         # Prevent recreation after a send session drops peer registration.
         self.py_kv_send_session_retired = False
+        # Written once by the receive owner after closure; duplicate-call
+        # outcome, not independent evidence that memory may be released.
+        self.py_kv_receive_cancel_outcome: "ReceiveCancellation | None" = None
+        # Legacy rank-local logical disposition, independent of physical
+        # retirement. Group cancellation keeps its decision with its owner.
+        self.py_kv_receive_cancel_disposition: "ReceiveCancellation | None" = None
 
         # Encoder-decoder handoff, set by PyExecutor._scatter_encoder_output
         # when the encoder output is published:

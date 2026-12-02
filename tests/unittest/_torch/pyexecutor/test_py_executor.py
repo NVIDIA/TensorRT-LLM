@@ -566,6 +566,50 @@ def test_context_model_without_decoder_rejects_non_context_requests(
         PyExecutor._configure_csa2_remote_tail(executor, request)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("request_type", "max_new_tokens", "overlap", "rejected"),
+    [
+        (LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, 1, False, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 2, False, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, True, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 2, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 2, False, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 1, True, False),
+    ],
+)
+def test_dspark_context_worker_rejects_requests_that_would_decode(
+    request_type: LlmRequestType, max_new_tokens: int, overlap: bool, rejected: bool
+) -> None:
+    executor = types.SimpleNamespace(
+        model_engine=types.SimpleNamespace(_dspark_context_worker=True),
+        disable_overlap_scheduler=not overlap,
+        _configure_csa2_remote_tail=Mock(),
+        _is_kv_manager_v2=True,
+        kv_cache_transceiver=None,
+        max_beam_width=1,
+        _validate_token_id_range=Mock(),
+        _validate_embedding_bias=Mock(),
+        _validate_request_budget=Mock(),
+        sampler=Mock(),
+    )
+    request = LlmRequest(
+        request_id=41,
+        max_new_tokens=max_new_tokens,
+        input_tokens=[1, 2, 3],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        llm_request_type=request_type,
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="DSpark context worker cannot run decode"):
+            PyExecutor._validate_request(executor, request)
+        executor.sampler.validate_request.assert_not_called()
+    else:
+        PyExecutor._validate_request(executor, request)
+        executor.sampler.validate_request.assert_called_once_with(request)
+
+
 @pytest.mark.parametrize("is_warmup", [False, True])
 @pytest.mark.parametrize("has_transceiver", [False, True])
 def test_context_model_capacity_profile_uses_real_dummy_requests(
@@ -860,6 +904,7 @@ def _make_admission_executor(model, requests):
 def _make_admission_request(request_id: int) -> types.SimpleNamespace:
     return make_llm_request_stub(
         request_id=request_id,
+        py_embedding_bias=None,
         py_disaggregated_params=None,
         sampling_config=None,
         raise_if_validation_failed=Mock(),
@@ -923,6 +968,25 @@ def test_sparse_offload_admission_fails_only_prefill_request(
     assert PyExecutor._fetch_and_activate_new_requests(executor) == [followup]
     assert executor.active_requests == [existing, *expected, followup]
     assert executor._handle_errors.call_count == int(offload)
+
+
+@pytest.mark.parametrize("bad_id", [-1, 10])
+def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
+    model = types.SimpleNamespace(embedding_bias_vocab_size=10)
+    requests = [_make_admission_request(i) for i in range(3)]
+    for request, token_id in zip(requests, (0, bad_id, 9)):
+        request.py_embedding_bias = ((token_id, 1.0),)
+    executor = _make_admission_executor(model, requests)
+    executor._num_embeddings = None
+    executor._validate_embedding_bias = types.MethodType(
+        PyExecutor._validate_embedding_bias, executor
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._handle_errors.assert_called_once_with(
+        "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
+    )
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
@@ -3119,14 +3183,17 @@ def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
         py_client_id=105,
         py_disaggregated_params=None,
         is_context_only_request=True,
+        is_generation_only_request=False,
         state=LlmRequestState.CONTEXT_INIT,
         context_remaining_length=4,
         context_current_position=4,
+        py_kv_transfer_timed_out=False,
         py_kv_send_session_retired=False,
     )
     session = PartialSendSession()
 
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._send_sessions = {5: session}
     transceiver._send_reqs = {5: request}
     transceiver._recv_sessions = {}
@@ -3141,6 +3208,7 @@ def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
 
     coordinator = object.__new__(DisaggTransferCoordinator)
     coordinator._transceiver = transceiver
+    coordinator._deferred_gen_receives = []
     coordinator._unpublished_gen_receives = {}
     # The partial send is not in the transfer manager; only the reaper retires it.
     coordinator._dist = dist
