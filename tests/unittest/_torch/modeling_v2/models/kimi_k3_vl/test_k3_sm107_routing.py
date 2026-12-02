@@ -442,6 +442,7 @@ def test_ull_accepts_a_transceiver_when_the_launcher_does_not_forward_the_role(m
         ("acceptance_rate_threshold", 0.3),
         ("max_concurrency", 4),
         ("draft_len_schedule", [(4, 7)]),
+        ("enable_confidence_scheduling", True),
     ],
 )
 def test_ull_declines_dynamic_draft_length(field, value):
