@@ -202,7 +202,7 @@ def test_openengine_server_serves_the_control_contract() -> None:
             assert error.value.code() == grpc.StatusCode.UNIMPLEMENTED
             assert info.schema_revision == 1
             assert info.minimum_client_revision == 1
-            assert info.schema_release == SCHEMA_RELEASE
+            assert info.schema_release == SCHEMA_RELEASE == "b7001e32713d4b8abc70d49dd1be6113"
             transfers = []
             inference = server._control._inference
             inference.encoder_role = "encode"

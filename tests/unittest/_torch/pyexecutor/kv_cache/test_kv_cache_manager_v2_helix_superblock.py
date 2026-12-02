@@ -478,6 +478,7 @@ def test_estimation_prepare_promotes_skip_est_for_v2() -> None:
 
     def creator(is_v2, cp_type=CpType.HELIX):
         return SimpleNamespace(
+            release_encoder_profile_output=lambda: None,
             _skip_est=False,
             _is_disagg=True,
             _is_agg_helix=False,

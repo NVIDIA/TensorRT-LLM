@@ -1831,8 +1831,8 @@ def _cbtsParseSelectionResult(String text)
     ]
 }
 
-// Returns true when the PR touches any file that requires @NVIDIA/trt-llm-oss-compliance review
-// (mirrors the patterns in .github/CODEOWNERS under "OSS Compliance & Legal").
+// Returns true when the PR touches dependency manifests, third-party trees, or license files
+// relevant to the pre-merge PLC source-code scan.
 def getOssComplianceFileChanged(pipeline, globalVars)
 {
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -1846,22 +1846,20 @@ def getOssComplianceFileChanged(pipeline, globalVars)
         "LICENSE",
         "setup.py",
         "pyproject.toml",
+        "constraints.txt",
         "requirements.txt",
         "requirements-dev.txt",
+        "requirements-grpc-smg.txt",
+        "requirements-build-openengine.txt",
         "cpp/CMakeLists.txt",
-        ".github/CODEOWNERS",
-        "jenkins/license_cpp.json",
-        "tensorrt_llm/usage/llm_args_golden_manifest.json",
     ] as Set
 
-    // Prefix matches (directory trees and glob-style prefixes from CODEOWNERS)
+    // Prefix matches for third-party trees and attribution files
     def prefixes = [
         "ATTRIBUTIONS-",
         "cpp/cmake/",
         "3rdparty/",
         "triton_kernels/",
-        "docker/common/",
-        "tensorrt_llm/usage/",
     ]
 
     def changedFileList = getMergeRequestChangedFileList(pipeline, globalVars)
@@ -1870,7 +1868,10 @@ def getOssComplianceFileChanged(pipeline, globalVars)
     }
 
     def matched = changedFileList.find { file ->
-        exactFiles.contains(file) || prefixes.any { prefix -> file.startsWith(prefix) }
+        exactFiles.contains(file) ||
+        file.endsWith("/requirements.txt") ||
+        file.endsWith("/pyproject.toml") ||
+        prefixes.any { prefix -> file.startsWith(prefix) }
     }
     if (matched) {
         pipeline.echo("OSS compliance file changed: ${matched}")
@@ -1901,8 +1902,6 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/communicationKernels/",
         "cpp/tensorrt_llm/kernels/customAllReduceKernels.cu",
         "cpp/tensorrt_llm/kernels/customAllReduceKernels.h",
-        "cpp/tensorrt_llm/kernels/fmhaDispatcher.cpp",
-        "cpp/tensorrt_llm/kernels/fmhaDispatcher.h",
         "cpp/tensorrt_llm/kernels/gptKernels.cu",
         "cpp/tensorrt_llm/kernels/gptKernels.h",
         "cpp/tensorrt_llm/kernels/moe/communication/",
@@ -1915,8 +1914,6 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/unfusedAttentionKernels.cu",
         "cpp/tensorrt_llm/kernels/unfusedAttentionKernels.h",
         "cpp/tensorrt_llm/kernels/userbuffers/",
-        "cpp/tensorrt_llm/kernels/xqaDispatcher.cpp",
-        "cpp/tensorrt_llm/kernels/xqaDispatcher.h",
         "cpp/tensorrt_llm/nanobind/",
         "cpp/tensorrt_llm/runtime/ipcUtils.cpp",
         "cpp/tensorrt_llm/runtime/ncclCommunicator.cpp",
@@ -1925,6 +1922,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/runtime/worldConfig.cpp",
         "cpp/tensorrt_llm/thop/allgatherOp.cpp",
         "cpp/tensorrt_llm/thop/allreduceOp.cpp",
+        "cpp/tensorrt_llm/thop/phasedFmha",
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
@@ -2630,10 +2628,14 @@ def getPLCRepoUrlKey()
     return repoUrlKey
 }
 
-def findCachedPLCSourceScanResult(commit) {
+def findCachedPLCSourceScanResult(commit, scanMode) {
     def plcJobUrl = "${trtllm_utils.resolveCurrentJenkinsBaseUrl(this)}/job/LLM/job/helpers/job/PLCScanningSetup"
+    // Omit --scan-mode for pre_merge (the script's default) so older helper
+    // revisions without --scan-mode still reuse pre-merge builds, while
+    // release mode passes --scan-mode release and misses on older helpers.
+    def scanModeArg = scanMode == "pre_merge" ? "" : " --scan-mode ${scanMode}"
     def exitCode = sh(
-        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl} > find_plc_build.json",
+        script: "python3 ${LLM_ROOT}/jenkins/scripts/find_plc_build.py --commit ${commit} --jenkins-base ${plcJobUrl}${scanModeArg} > find_plc_build.json",
         returnStatus: true
     )
     if (exitCode != 0) {
@@ -2780,15 +2782,16 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         // the top-level pipeline agent (createKubernetesPodConfig("", "agent")) is
                         // a bare alpine container with neither, so run the lookup in a "package"
                         // pod instead (same image used by preparation()'s mergeWaiveList.py call).
+                        def scanMode = isNightlyRelease ? 'release' : 'pre_merge'
                         def cached
                         def packageImage = "urm.nvidia.com/docker/buildpack-deps:trixie-scm"
                         trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(packageImage, "package", "amd64", "OSS-Compliance-Check"), "trt-llm", {
                             trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
-                            cached = findCachedPLCSourceScanResult(env.gitlabCommit)
+                            cached = findCachedPLCSourceScanResult(env.gitlabCommit, scanMode)
                         })
                         def handleResult
                         if (cached) {
-                            echo "Commit ${env.gitlabCommit} unchanged since a prior PLC source-code scan; reusing its result: ${cached.result}"
+                            echo "Commit ${env.gitlabCommit} unchanged since a prior PLC source-code scan (${scanMode}); reusing its result: ${cached.result}"
                             echo "Reused PLC scan pipeline: ${cached.url}"
                             handleResult = cached.result
                         } else {
@@ -2799,7 +2802,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                                 string(name: 'forkOwner', value: ''),
                                 string(name: 'postMergePipelineName', value: ''),
                                 string(name: 'postMergeBuildNumber', value: ''),
-                                string(name: 'scanMode', value: isNightlyRelease ? 'release' : 'pre_merge'),
+                                string(name: 'scanMode', value: scanMode),
                                 string(name: 'runSourceCodeScanning', value: 'true'),
                                 string(name: 'runContainerOssScanning', value: 'false'),
                                 string(name: 'runContainerMalwareScanning', value: 'false'),
