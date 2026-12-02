@@ -6488,8 +6488,8 @@ class KvPoolRebalanceConfig(StrictBaseModel):
         "KV transfer peer is found on another node. A resize remaps pool tails, "
         "which is validated for intra-node transfers only, so by default "
         "rebalancing is switched off on every rank once a peer on another host "
-        "registers, and once this server has rebalanced, generation peers on "
-        "other hosts reject it (their requests to it fail). With "
+        "registers, and once a rebalance has resized this server's pools, it sends "
+        "no KV to generation peers on other hosts (their requests to it fail). With "
         "copy_based_rebalancing nothing is remapped or re-registered, peers on "
         "other nodes never veto, and this field has no effect.")
 

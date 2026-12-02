@@ -936,6 +936,11 @@ class Sender(SenderBase):
     # long after the context side gave up on it (its request may wait in the generation queue
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
+    # Set by TransferWorker.end_kv_pool_resize once a resize changed this rank's KV pool layout
+    # without kv_pool_rebalance_config.allow_cross_node_disagg; never reverts. A resize unmaps
+    # and remaps pool memory, which is validated for intra-node transfers only, so from then on
+    # this rank sends no KV to a peer on another host (see _cross_host_refusal).
+    _refuse_cross_host_peers: bool = False
 
     def __init__(
         self,
@@ -2752,6 +2757,15 @@ class Sender(SenderBase):
         # critical section small.  When not provided, we fetch it here (legacy / standalone path).
         if req_info_snapshot is None:
             req_info_snapshot = dict(self._get_req_info(task._unique_rid) or {})
+        refusal = next(
+            filter(None, map(self._cross_host_refusal, req_info_snapshot.values())), None
+        )
+        if refusal is not None:
+            # The request cannot complete without that peer's share, so no peer is written: each
+            # one gets a failed result now instead of waiting out its transfer timeout.
+            for info in req_info_snapshot.values():
+                self._send_failed_task_result_to_receiver(task, info)
+            raise ValueError(refusal)
         first_error: Optional[Exception] = None
         for info in req_info_snapshot.values():
             try:
@@ -2763,6 +2777,30 @@ class Sender(SenderBase):
                     first_error = error
         if first_error is not None:
             raise first_error
+
+    def _cross_host_refusal(self, info: RecvReqInfo) -> Optional[str]:
+        """Why this rank sends no KV to the peer that sent ``info``, or None.
+
+        Set once this rank has resized its KV pools (``_refuse_cross_host_peers``) and the peer's
+        registered endpoint is on another host. Checked where a send meets its peers, on this side,
+        where both the resize and the peer's host are known: no send session exists while the
+        pools are resized, so every write after a resize passes here. A peer that has not
+        registered gets None; no write to it can be built either.
+        """
+        if not self._refuse_cross_host_peers:
+            return None
+        try:
+            peer = self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
+        except KeyError:
+            return None
+        if not self._registrar.is_on_another_host(peer):
+            return None
+        return (
+            f"generation peer {info.instance_name} rank {info.instance_rank} is on another host "
+            "and this context rank has rebalanced its KV pools, which is validated for intra-node "
+            "transfers only (set kv_cache_config.kv_pool_rebalance_config.allow_cross_node_disagg "
+            "on the context server to allow it)"
+        )
 
     def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
         owned = False
@@ -2782,6 +2820,9 @@ class Sender(SenderBase):
             ):
                 peer = self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
                 validate_context_first_peer(self._registrar.self_rank_info, peer)
+            refusal = self._cross_host_refusal(info)
+            if refusal is not None:
+                raise ValueError(refusal)
             if task._perf_timer is not None:
                 task._perf_timer.record_task_start(info.instance_rank)
             trans_meta = (
@@ -3024,6 +3065,19 @@ class Sender(SenderBase):
         if len(message) != 3:
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
+        refusal = self._cross_host_refusal(info)
+        if refusal is not None:
+            logger.warning_once(
+                f"Failing KV transfers to a generation peer: {refusal}.",
+                key=("kv_pool_resized_cross_host_peer", info.instance_name, info.instance_rank),
+            )
+            with self._sessions_lock:
+                refused_session = self._get_session(info.unique_rid)
+            if refused_session is not None:
+                # Failed first, so the terminal path below answers this peer (and every later
+                # one) FAILED. Without a session yet, its info is parked as usual and the send
+                # that would use it refuses (dispatch_task).
+                refused_session.set_exception(refusal)
         # _sessions_lock prevents a race between session lookup and req_info save.
         # session.lock atomically saves peer info and snapshots tasks against send().
         received_timestamp = None
@@ -4830,7 +4884,6 @@ class Receiver(ReceiverBase):
                 )
                 self._registrar.validate_draft_layers_compatible(sender_info)
                 self._registrar.validate_view_head_geometry(sender_info)
-                self._registrar.validate_resized_peer_host(sender_info)
             except ValueError as e:
                 msg = (
                     f"context peer at '{info_endpoint}' is incompatible: {e} "
@@ -6261,6 +6314,23 @@ def _paged_kv_pools(page_table: KVCachePageTable) -> Optional[Dict[int, tuple]]:
     return pools
 
 
+def _kv_pool_layout(page_table: Optional[KVCachePageTable]) -> Optional[tuple]:
+    """Every pool's base, slot count and mapped ranges: what a resize changes, if anything."""
+    if page_table is None:
+        return None
+    return tuple(
+        (
+            int(pool.base_address),
+            int(pool.num_slots),
+            tuple(tuple(r) for r in mapped)
+            if (mapped := getattr(pool, "mapped_ranges", None)) is not None
+            else None,
+        )
+        for pg in page_table.pool_groups
+        for pool in pg.pools
+    )
+
+
 def _create_nixl_agent(
     name: str,
     rank: int,
@@ -6325,6 +6395,10 @@ class TransferWorkerConfig:
 
 
 class TransferWorker:
+    # The KV pool layout begin_kv_pool_resize found, for end_kv_pool_resize to compare; on the
+    # class for workers built without __init__.
+    _kv_layout_before_resize: Optional[tuple] = None
+
     def __init__(self, config: TransferWorkerConfig):
         self._shutdown_prepared = False
         self._config = config
@@ -6902,6 +6976,7 @@ class TransferWorker:
         if self.kv_pool_layout_fixed:
             # Copy-based rebalancing: the registered arena is neither unmapped nor resized.
             return
+        self._kv_layout_before_resize = _kv_pool_layout(self._rank_info.page_table)
         if self._kv_segments is not None:
             planned = self._planned_kv_lengths()
             for base, segs in self._kv_segments.items():
@@ -6921,9 +6996,12 @@ class TransferWorker:
     def end_kv_pool_resize(self, intra_node_only: bool = True) -> None:
         """Rebuild the local page table and re-register the KV pools.
 
-        ``intra_node_only`` (no ``allow_cross_node_disagg``) publishes in this
-        rank's RankInfo that it has resized, so generation peers on other hosts
-        that register from now on reject it.
+        ``intra_node_only`` (no ``allow_cross_node_disagg``): if the resize
+        changed a pool's slot count or mapped ranges, this rank's sender
+        refuses every later send to a peer on another host
+        (``Sender._cross_host_refusal``). A failed ``adjust()`` that changed
+        nothing marks nothing, and neither does copy-based rebalancing, which
+        remaps and re-registers nothing.
 
         Must run after every ``begin_kv_pool_resize``, whether or not
         ``adjust()`` succeeded. Base addresses survive a resize and only
@@ -6945,8 +7023,11 @@ class TransferWorker:
             return
         self._register_kv_cache()
         self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
-        if intra_node_only:
-            self._rank_info.kv_pool_resized_intra_node_only = True
+        before, self._kv_layout_before_resize = self._kv_layout_before_resize, None
+        if intra_node_only and (before is None or before != _kv_pool_layout(page_table)):
+            sender = getattr(self, "_sender", None)
+            if sender is not None:
+                sender._refuse_cross_host_peers = True
 
     @property
     def has_registered_with_peers(self) -> bool:

@@ -1706,7 +1706,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return self._transfer_worker.has_registered_with_peers
 
     def kv_pool_rebalance_veto_reason(self, allow_cross_node: bool = False) -> Optional[str]:
-        # The drain asks this before every resize; end_kv_pool_resize publishes it.
+        # The drain asks this before every resize; end_kv_pool_resize passes it on.
         self._kv_pool_rebalance_allow_cross_node = allow_cross_node
         reason = super().kv_pool_rebalance_veto_reason(allow_cross_node)
         if reason is not None:
