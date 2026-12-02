@@ -30,7 +30,8 @@ from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams
 from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
 from ..llmapi.llm_utils import KvCacheRetentionConfig
-from ..llmapi.mpi_session import (MpiSession, external_mpi_comm_available,
+from ..llmapi.mpi_session import (ENABLE_MULTI_DEVICE, MpiSession,
+                                  external_mpi_comm_available,
                                   need_spawn_mpi_workers)
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.utils import (enable_llm_debug,
@@ -706,7 +707,9 @@ class GenerationExecutor(ABC):
         # Partition the workload to multiple processes for streaming performance.
         # While this requires users to protect their entrypoint to
         # `if __name__ == "__main__":`.
-        if not platform.system() == 'Windows':
+        # mpi4py is unavailable on Windows and in builds without multi-device
+        # support, so those spawn the worker with a ProcessPoolExecutorSession.
+        if ENABLE_MULTI_DEVICE and platform.system() != 'Windows':
             if orchestrator_is_rpc:
                 return GenerationExecutor._create_rpc_executor(
                     worker_kwargs,
@@ -724,7 +727,6 @@ class GenerationExecutor(ABC):
                 use_worker=False)
         else:
             ctx = multiprocessing.get_context("spawn")
-            # The ProcessPoolExecutorSession is used to support Windows, as mpi4py cannot.
             mpi_session = ProcessPoolExecutorSession(n_workers=1,
                                                      mp_context=ctx)
             # TODO: add rpc worker here
