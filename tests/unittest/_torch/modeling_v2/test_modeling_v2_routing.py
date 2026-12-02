@@ -39,7 +39,6 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import (
     _RESOLVED_MODES,
     _ROUTES,
@@ -244,29 +243,6 @@ _DEP4 = dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1, enable_atten
 _TEP4 = dict(_DEP4, enable_attention_dp=False)
 
 
-@pytest.mark.parametrize("builtin", [None, object])
-def test_auto_refusal_explains_missing_fallback(monkeypatch, builtin) -> None:
-    arch = "RefusedTestForCausalLM"
-
-    def refuse(config, llm_args, sm):
-        raise NoTarget("unsupported test deployment")
-
-    monkeypatch.setitem(registered_routes(), arch, refuse)
-    monkeypatch.setattr(AutoModelForCausalLM, "_resolve_class", lambda config: builtin)
-    log = Mock()
-    monkeypatch.setattr(_router_index, "logger", log)
-    config = _model_config(PretrainedConfig(architectures=[arch]))
-    assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    if builtin is None:
-        message = log.warning.call_args.args[0]
-        assert arch in message and "unsupported test deployment" in message
-        assert "no built-in implementation" in message
-        log.info.assert_not_called()
-    else:
-        log.warning.assert_not_called()
-        assert "using the built-in implementation" in log.info.call_args.args[0]
-
-
 def test_off_resolves_nothing():
     """``off`` must be indistinguishable from modeling_v2 not existing, even for a deployment a target claims."""
     config = _model_config(_gpt_oss_config())
@@ -419,10 +395,15 @@ def test_gpt_oss_tp1_matches(mode):
     assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _GPT_OSS_DEFAULT_TARGET
 
 
-def test_a_moe_tactic_keeps_the_builtin_implementation():
+def test_a_moe_tactic_keeps_the_builtin_implementation(monkeypatch: pytest.MonkeyPatch) -> None:
     """gpt-oss's target runs its own expert kernels, which no tactic names."""
     config = replace(_model_config(_gpt_oss_config()), moe_tactic="cutlass")
-    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with monkeypatch.context() as routing:
+        lookup = Mock(side_effect=AssertionError("fallback lookup belongs to the loader"))
+        routing.setattr(AutoModelForCausalLM, "_resolve_class", lookup)
+        assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    builtin = AutoModelForCausalLM._resolve_class(config)
+    assert builtin is not None and builtin.__module__ == _BUILTIN_GPT_OSS
     with pytest.raises(ValueError, match="moe_config.tactic='cutlass' pins a MoE implementation"):
         modeling_v2_resolve(config, _llm_args("require"))
 
