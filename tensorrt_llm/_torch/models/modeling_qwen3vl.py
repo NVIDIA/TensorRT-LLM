@@ -44,6 +44,7 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    _compute_mm_masks,
 )
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
@@ -506,7 +507,21 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             prompt_token_ids, item_metadata.item_refs, item_metadata
         )
         if spans is None:
-            raise ValueError("Encoder prompt embedding slots do not match embedding lengths")
+            cumsum = mm_data.get("multimodal_embed_mask_cumsum")
+            if not isinstance(cumsum, torch.Tensor):
+                _, mask, _ = _compute_mm_masks(
+                    torch.as_tensor(prompt_token_ids),
+                    self.get_vocab_size(),
+                    self.get_mm_token_ids(),
+                    self.get_mm_special_token_ids(),
+                )
+                slots = int(mask.sum())
+            else:
+                slots = int(cumsum[-1]) if len(cumsum) else 0
+            raise ValueError(
+                f"Cannot match {slots} encoder prompt embedding slots to "
+                f"per-item embedding lengths {list(embedding_lengths)}"
+            )
         refs, layout = spans
         layout.item_types = [0 if modality == "image" else 1 for modality, _ in refs]
         return layout

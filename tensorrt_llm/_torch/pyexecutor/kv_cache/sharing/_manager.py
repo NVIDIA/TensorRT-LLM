@@ -352,8 +352,6 @@ def block_keys(
 ) -> list[bytes]:
     """The 32-byte reuse keys of the request's first ``count`` whole blocks, over the tokens
     and reuse scope the manager commits with. ``ValueError`` if the request has fewer."""
-    # TODO: reuse keys miss a request's encoder input, multimodal embeddings without digests and
-    # how the input processor treats a digested item, so requests that differ only there share keys.
     if count <= 0:
         return []
     from tensorrt_llm.runtime.kv_cache_manager_v2 import sequence_to_blockchain_keys

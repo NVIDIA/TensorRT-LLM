@@ -366,6 +366,35 @@ def test_kimi_video_chunk_token_budgets():
     assert ids == [99] * 9
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("opening", ["media_begin", "media_start"])
+def test_kimi_chat_template_image_with_video(opening):
+    processor = KimiK25InputProcessor.__new__(KimiK25InputProcessor)
+    processor._config = SimpleNamespace()
+    processor._media_placeholder_token_id = 99
+    processor._tokenizer = mock.Mock(return_value={"input_ids": torch.tensor([[99, 99]])})
+    vision = mock.Mock(media_proc_cfg={})
+    vision.preprocess.return_value = {"grid_thws": torch.tensor([[1, 2, 4], [1, 2, 2]])}
+    processor._processor = SimpleNamespace(image_processor=vision, media_processor=vision)
+    image_marker = f"<|{opening}|>image<|media_content|><|media_pad|><|media_end|>"
+    frame = np.zeros((16, 32, 3), dtype=np.uint8)
+
+    ids, extra = processor.call_with_text_prompt(
+        {
+            "prompt": f"<|kimi_k25_video_placeholder|> then {image_marker}",
+            "multi_modal_data": {"image": [frame], "video": [[frame]]},
+        },
+        sampling_params=None,
+    )
+
+    assert processor._tokenizer.call_args.args[0].endswith(f" then {image_marker}")
+    metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    assert metadata is not None
+    assert metadata.item_refs == (("video", 0), ("image", 0))
+    assert metadata.output_embedding_lengths == (2, 1)
+    assert ids == [99] * 3
+
+
 class TestKimiK25Structure(unittest.TestCase):
     """Structural tests for Kimi K2.5 — no forward pass."""
 
@@ -552,6 +581,7 @@ class TestKimiK25Structure(unittest.TestCase):
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
+    @pytest.mark.cpu_only
     def test_input_processor_num_tokens_various_resolutions(self):
         """The expanded prompt follows NaViT resizing and spatial merging."""
         from PIL import Image
@@ -579,6 +609,7 @@ class TestKimiK25Structure(unittest.TestCase):
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
+    @pytest.mark.cpu_only
     def test_input_processor_multi_image(self):
         """Input processor handles multi-image input and expands placeholders correctly."""
         from PIL import Image
@@ -629,6 +660,7 @@ class TestKimiK25Structure(unittest.TestCase):
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
+    @pytest.mark.cpu_only
     def test_mixed_media_digest_owns_its_expanded_tokens(self):
         from PIL import Image
 
@@ -669,6 +701,7 @@ class TestKimiK25Structure(unittest.TestCase):
     @unittest.skipUnless(
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
+    @pytest.mark.cpu_only
     def test_input_processor_video(self):
         """Input processor handles video input and produces video multimodal data.
 

@@ -20,7 +20,7 @@ from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.inputs.multimodal import (
     _MM_METADATA_ONLY_KEYS, _MM_OCCURRENCE_FIELDS, _MM_SPAN_FIELDS,
-    MultimodalEncoderRequestState, MultimodalParams, _mm_fields_conflict,
+    MultimodalEncoderRequestState, MultimodalParams, _conflicting_mm_field,
     _validate_multimodal_positions_and_lengths, _validate_multimodal_run_order,
     _validate_multimodal_runs, get_multimodal_item_metadata,
     warn_unkeyed_multimodal_request)
@@ -2037,14 +2037,17 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
     hashes = getattr(req, "_unkeyed_mm_hashes", req.multimodal_hashes)
     params = req.py_disaggregated_params
     layout = params.multimodal_input_layout if params is not None else None
-    if params is not None and (
-        (params.multimodal_hashes is not None and hashes is not None
-         and params.multimodal_hashes != hashes)
-            or _mm_fields_conflict(req, params, _MM_SPAN_FIELDS) or
-        (layout is not None and
-         (_mm_fields_conflict(req, layout)
-          or _mm_fields_conflict(params, layout, _MM_SPAN_FIELDS)))):
-        raise ValueError("Multimodal handoff differs from the bound identity")
+    if params is not None:
+        conflict = _conflicting_mm_field(req, params, _MM_SPAN_FIELDS)
+        if params.multimodal_hashes is not None and hashes is not None and params.multimodal_hashes != hashes:
+            conflict = "multimodal_hashes"
+        elif layout is not None and conflict is None:
+            conflict = (_conflicting_mm_field(req, layout) or
+                        _conflicting_mm_field(params, layout, _MM_SPAN_FIELDS))
+        if conflict:
+            raise ValueError(
+                f"Multimodal handoff differs from the bound identity: {conflict}"
+            )
 
     positions, lengths, offsets, starts, sizes = (
         getattr(req, name) if getattr(req, name) is not None or layout is None
@@ -2159,6 +2162,9 @@ def executor_request_to_llm_request(
     # Preserve input-processor values and fill only missing entries when a
     # directly constructed executor request carries the public MropeConfig.
     py_multimodal_data = inputs.multimodal_data
+    if (llm_request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            and not py_multimodal_data):
+        py_multimodal_data = None
     if executor_request.mrope_config is not None:
         if py_multimodal_data is None:
             py_multimodal_data = {}

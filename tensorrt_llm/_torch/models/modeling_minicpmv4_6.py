@@ -842,8 +842,12 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             videos = [vd.frames for vd in video_datas]
             video_metadata = [getattr(vd, "metadata", None) for vd in video_datas]
         items = images or video_datas or []
-        if len(items) > 1 and "return_text_replacement_offsets" in (
-            self.processor.valid_processor_kwargs._defaults.get("text_kwargs", {})
+        processor = self.processor
+        if (
+            len(items) > 1
+            and hasattr(processor, "valid_processor_kwargs")
+            and "return_text_replacement_offsets"
+            in processor.valid_processor_kwargs._defaults.get("text_kwargs", {})
         ):
             mm_processor_kwargs = {
                 **mm_processor_kwargs,
@@ -885,17 +889,19 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                 lengths = [part["replacement"].count(part["text"]) for part in replacements[0]]
             else:
                 # Older processors expose one start marker per image or a local ID per video.
-                marker = (
-                    self.processor.image_start_token
-                    if images
-                    else self.processor.image_id_start_token
+                marker = getattr(
+                    processor, "image_start_token" if images else "image_id_start_token", None
                 )
-                starts = torch.where(input_ids == self.tokenizer.convert_tokens_to_ids(marker))[0]
                 lengths = []
-                if len(starts) == len(items) and marker not in text_prompt:
-                    token_id = self.config.image_token_id if images else self.config.video_token_id
-                    counts = (input_ids == token_id).cumsum(0)
-                    lengths = torch.diff(counts[starts], append=counts[-1:]).tolist()
+                if isinstance(marker, str) and marker not in text_prompt:
+                    marker_id = self.tokenizer.convert_tokens_to_ids(marker)
+                    starts = torch.where(input_ids == marker_id)[0]
+                    if len(starts) == len(items):
+                        token_id = (
+                            self.config.image_token_id if images else self.config.video_token_id
+                        )
+                        counts = (input_ids == token_id).cumsum(0)
+                        lengths = torch.diff(counts[starts], append=counts[-1:]).tolist()
             if len(lengths) == len(items):
                 multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
                     [(modality, i) for i in range(len(items))], output_embedding_lengths=lengths

@@ -109,8 +109,8 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
     rescale = {}
     local = processor
     if images:
-        if (len(images) > 1 and type(getattr(processor, "image_processor",
-                                             None)) is Qwen2VLImageProcessor
+        image_processor = getattr(processor, "image_processor", None)
+        if (len(images) > 1 and type(image_processor) is Qwen2VLImageProcessor
                 and "do_rescale" not in kwargs.get("images_kwargs", {})):
             scales = [
                 not (isinstance(image, torch.Tensor) or scaled_arrays([image]))
@@ -119,16 +119,16 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
             rescale["images_kwargs"] = any(scales)
             MultimodalHasher.record_rescale("image", scales)
             if len(set(scales)) > 1:
+                preprocess_image = image_processor.preprocess
+
                 # HF takes one scale per call. Pack each image's singleton patches
                 # and grid so resizing and rescaling both match standalone processing.
                 def preprocess(images: list,
                                **options) -> dict[str, torch.Tensor]:
                     parts = [
-                        processor.image_processor.preprocess(
-                            image, **{
-                                **options, "do_rescale": scale
-                            })
-                        for image, scale in zip(images, scales, strict=True)
+                        preprocess_image(image, **{
+                            **options, "do_rescale": scale
+                        }) for image, scale in zip(images, scales, strict=True)
                     ]
                     return {
                         key: torch.cat([part[key] for part in parts])
@@ -136,8 +136,9 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
                     }
 
                 local = copy.copy(processor)
-                local.image_processor = copy.copy(processor.image_processor)
-                local.image_processor.preprocess = preprocess
+                local_image_processor = copy.copy(image_processor)
+                local_image_processor.preprocess = preprocess
+                setattr(local, "image_processor", local_image_processor)
         else:
             rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
                                             or scaled_arrays(images))
@@ -579,10 +580,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     # ------------------------------------------------------------------
     # Deterministic dummy-input sizing for multimodal profiling.
     #
-    # `_num_vision_tokens` / `get_size_for_max_tokens` are the encoder-
-    # side counterpart to the LLM's `max_num_tokens`: they report (and
-    # invert) the exact number of attention tokens the vision encoder will
-    # process for a given input size. The unit is **pre-merger patches** so
+    # The encoder token budget is measured in pre-merger patches so
     # that values are directly comparable with ``encoder_max_num_tokens``
     # and ``AttentionMetadata.max_num_tokens``. Callers working in
     # LLM-visible (post-merger) units multiply/divide by
@@ -622,26 +620,6 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # HF `smart_resize` defaults.
         return 3136, 1003520
 
-    def _num_vision_tokens(
-        self,
-        *,
-        width: int,
-        height: int,
-        num_frames: int = 1,
-    ) -> int:
-        """Return the encoder attention tokens (pre-merger) that result from
-        an image/video of the given pixel dimensions.
-
-        Defers to HF Qwen-VL's ``smart_resize`` (the exact resize the processor
-        applies) so the predicted token count matches what the processor
-        actually produces, **including** the ``[min_pixels, max_pixels]``
-        clamping from the live processor configuration.
-        """
-        grid_t, grid_h, grid_w = self._grid_thw_for_size(width=width,
-                                                         height=height,
-                                                         num_frames=num_frames)
-        return grid_t * grid_h * grid_w
-
     def _grid_thw_for_size(
         self,
         *,
@@ -651,8 +629,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     ) -> Tuple[int, int, int]:
         """``(grid_t, grid_h, grid_w)`` patch-grid dimensions the processor would
         produce for an image/video of the given pixel size, after HF
-        ``smart_resize`` (so the ``[min_pixels, max_pixels]`` clamp is honored).
-        Shared by :meth:`_num_vision_tokens` and the profiling dummy builder."""
+        ``smart_resize`` (so the ``[min_pixels, max_pixels]`` clamp is honored)."""
         cfg = self.config.vision_config
         patch_size = cfg.patch_size
         merge_size = cfg.spatial_merge_size
@@ -679,12 +656,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         *,
         max_tokens: int,
     ) -> Dict[str, int]:
-        """Invert ``_num_vision_tokens``: pick the ``(width, height)`` whose
+        """Pick the ``(width, height)`` whose pre-merger
         attention-token count is the largest value ≤ ``max_tokens`` while
         keeping the aspect ratio bounded.
-
-        ``max_tokens`` is in the same unit as ``_num_vision_tokens`` /
-        ``encoder_max_num_tokens`` (pre-merger).
 
         Returns a single-image geometry (``num_frames=1``). Video profiling
         uses the video processor's separate spatial and temporal constraints
@@ -746,7 +720,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         post_merger_budget = max_tokens // (merge_size * merge_size)
         min_post_merger = max(1, math.ceil(min_pixels / (unit * unit)))
         # A single image can't exceed the processor's ``max_pixels`` -- past
-        # that, ``smart_resize`` (in ``_num_vision_tokens``) clamps the image
+        # that, ``smart_resize`` clamps the image
         # back down, so an uncapped budget would produce a size whose real
         # token count falls short of ``max_tokens``. Cap so the chosen size
         # round-trips exactly (size the worst case by ``max_pixels``).

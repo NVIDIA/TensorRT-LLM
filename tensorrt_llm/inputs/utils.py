@@ -1725,7 +1725,7 @@ def default_multimodal_input_loader(
         "format": image_data_format
     } if image_data_format is not None else {}
 
-    def load_item(item, kind):
+    def load_item(item: str | Path | bytes | Image.Image, kind: str) -> Any:
         if isinstance(item, Image.Image):
             return load_image(item, device=device, **format_kwargs)
         if isinstance(item, bytes):

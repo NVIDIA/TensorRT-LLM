@@ -5,6 +5,7 @@ import functools
 import importlib
 import math
 import random
+import re
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2302,6 +2303,43 @@ class TestFastPathVideoWithExtractedAudio:
         )
         assert layout.multimodal_embedding_lengths == [512 + audio_features]
         assert layout.multimodal_lengths == [516 + (audio_features + 2 if with_audio else 0)]
+
+    @pytest.mark.parametrize("audio_index", [0, 1])
+    def test_evs_video_runs_with_one_audio_stream(self, audio_index):
+        proc = _make_fast_path_audio_processor(video_target_num_patches=4)
+        proc.video_pruning_rate = 0.5
+        tokens = {
+            proc.img_context_token: proc.img_context_token_id,
+            proc.img_start_token: proc.image_start_token_id,
+            proc.img_end_token: proc.image_end_token_id,
+            proc._sound_context_token: proc._sound_context_token_id,
+            proc._sound_start: proc._sound_start_token_id,
+            proc._sound_end: proc._sound_end_token_id,
+        }
+
+        def encode(text, **kwargs):
+            ids = [tokens.get(part, 100) for part in re.findall(r"<[^>]+>|[^<]+", text)]
+            return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
+
+        proc.tokenizer.encode.side_effect = encode
+        frames = [Image.new("RGB", (64, 64))] * 2
+        audio = self._audio_data()
+        videos = [
+            VideoData(frames, self._video_metadata(), audio=audio if i == audio_index else None)
+            for i in range(2)
+        ]
+        refs = (("video", 0), ("video", 1))
+        ids, extra = proc.call_with_token_ids(
+            {"prompt_token_ids": [21, 55, 21], "multi_modal_data": {"video": videos}}, None
+        )
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        _, layout = proc.find_mm_item_positions(
+            ids, refs, metadata, item_run_cu_offsets=extra.get("multimodal_item_run_cu_offsets")
+        )
+        assert layout.multimodal_item_run_cu_offsets == [0, 2, 4]
+        lengths = layout.multimodal_embedding_lengths
+        audio_features = proc._audio_extractor.audio_token_count(len(audio.samples))
+        assert lengths[audio_index] - lengths[1 - audio_index] == audio_features
 
 
 class TestNemotronEpdEvs:

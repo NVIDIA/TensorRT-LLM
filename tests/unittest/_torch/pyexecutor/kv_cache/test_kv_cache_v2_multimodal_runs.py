@@ -199,6 +199,7 @@ def test_unkeyed_context_advances_private_history(manager_cls):
         multimodal_run_positions=None,
         multimodal_run_lengths=None,
     )
+    request.expect_snapshot_points = [request.prompt_len]
     cache = Mock(is_active=True, num_committed_tokens=0)
     manager = object.__new__(manager_cls)
     manager.vocab_size = 1000

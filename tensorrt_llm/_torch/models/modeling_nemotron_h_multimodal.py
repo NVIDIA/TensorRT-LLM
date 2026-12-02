@@ -2399,7 +2399,7 @@ class NemotronHMultimodalInputProcessor(
                     if stream is not None:
                         output_lengths["video"][i] += int(next(streams).sum())
                 video_data["audio"] = audio_data
-            elif evs_ids is not None and len(videos) > 1 and images is None and audios is None:
+            if evs_ids is not None and len(videos) > 1 and images is None and audios is None:
                 extra["multimodal_item_run_cu_offsets"] = list(
                     accumulate(map(len, num_tokens_per_frame_lst), initial=0)
                 )
@@ -2560,7 +2560,10 @@ class NemotronHMultimodalInputProcessor(
             item_run_cu_offsets=item_run_cu_offsets,
         )
         if spans is None:
-            raise RuntimeError("Multimodal embedding length mismatch between prompt and handles.")
+            raise RuntimeError(
+                f"Cannot match {expanded_ids.count(self.img_context_token_id)} prompt image/video "
+                f"embedding slots to per-handle embedding lengths {multimodal_embedding_lengths}."
+            )
         _, layout = spans
         return expanded_ids, MultimodalParams.from_embeddings(
             mm_handles,

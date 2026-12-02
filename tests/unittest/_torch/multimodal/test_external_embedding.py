@@ -307,7 +307,12 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     hidden_size = 8
     image_token_index = 32
     processor = _make_llava_next_processor(hidden_size, image_token_index)
-    inputs = {"prompt_token_ids": [1, image_token_index, 5, image_token_index]}
+    inputs = {
+        "prompt_token_ids": [1, image_token_index, 5, image_token_index],
+        "multi_modal_uuids": {
+            "image": ["first", "second"]
+        },
+    }
     first = torch.zeros(3, hidden_size)
     second = torch.ones(3, hidden_size)
 
@@ -322,8 +327,18 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     assert multimodal_input.multimodal_lengths == [3, 3]
     # The processor also takes the images as one tensor split per placeholder.
     concatenated = _attach(processor, inputs, torch.cat([first, second]))[1]
+    assert concatenated["multimodal_input"].multimodal_uuids == [
+        "first", "second"
+    ]
     assert (concatenated["multimodal_input"].multimodal_hashes ==
             multimodal_input.multimodal_hashes)
+    with pytest.raises(ValueError,
+                       match="UUID list length.*doesn't match.*image"):
+        _attach(processor, {
+            **inputs, "multi_modal_uuids": {
+                "image": ["first"]
+            }
+        }, torch.cat([first, second]))
     changed = _attach(processor, inputs, [first, second + 1])[1]
     assert (changed["multimodal_input"].multimodal_hashes[0] ==
             multimodal_input.multimodal_hashes[0])
