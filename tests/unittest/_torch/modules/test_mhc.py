@@ -2865,10 +2865,10 @@ def test_split_boundary_side_stream_in_cuda_graph() -> None:
     expected = hc.split_hc_lagged(x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
     for got, want, tol in zip(expected[1:4], hc.hc_coeffs(expected[0]), (1e-5, 1e-5, 1e-4)):
         torch.testing.assert_close(got, want, rtol=1e-3, atol=tol)
-    # The coefficient half collapses a zero stand-in: the full collapse's coefficients, bit for bit.
+    # The coefficient half matches the full collapse's coefficients up to FP32 summation order.
     full = hc.pre_mapping_lagged(expected[0], torch.ones_like(pre))
     for got, want in zip(expected[1:4], full[:3]):
-        assert torch.equal(got, want)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
     side = torch.cuda.Stream()
     events = (torch.cuda.Event(), torch.cuda.Event())
 
@@ -3263,6 +3263,315 @@ def test_lag_changes_the_block_output():
 
     rel = (lagged.float() - unlagged.float()).abs().max() / unlagged.float().abs().max()
     assert rel > 1e-2, f"lagged and unlagged wiring agree to {rel:.3e} — gate is blind"
+
+
+# ---------------------------------------------------------------------------
+# SM103 256-bit / Hardware-Cluster mHC, Norm, Quant & TopkReduce regressions
+# ---------------------------------------------------------------------------
+
+
+def _require_sm103_mhc() -> None:
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import _sm103_mhc_supported
+
+    if not _sm103_mhc_supported():
+        pytest.skip("SM103 mHC/Norm fused kernels require an SM103 GPU and sm_103a build")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cap", [(9, 0), (10, 0), (10, 7), (12, 0)])
+def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch, cap: tuple[int, int]):
+    """Non-SM103 devices fail closed and never dispatch into SM103-only kernels."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_proj
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: cap)
+    mhc_lowm._sm103_mhc_supported.cache_clear()
+    csa2_proj._sm103_norm_quant_supported.cache_clear()
+    try:
+        assert not mhc_lowm._sm103_mhc_supported()
+        assert not csa2_proj._sm103_norm_quant_supported()
+    finally:
+        mhc_lowm._sm103_mhc_supported.cache_clear()
+        csa2_proj._sm103_norm_quant_supported.cache_clear()
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_tokens", [6, 12, 24, 48, 96, 128])
+def test_sm103_mhc_coef_exact_and_cuda_graph(num_tokens: int):
+    """Unified SM103 cluster mHC coefficient kernel matches FP64 reference and replays bitwise."""
+    _require_sm103_mhc()
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=11)
+    residual = _residual(num_tokens, V41_REAL_HIDDEN_SIZE, seed=17)
+
+    pre, post, comb = module.lagged_coefficients(residual)
+    flat = residual.reshape(num_tokens, -1).double()
+    rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + module.norm_eps)
+    ref_pre, ref_post, ref_comb = module.split_sinkhorn(flat @ module.fn.double().t() * rstd)
+    for got, want in zip((pre, post, comb), (ref_pre, ref_post, ref_comb)):
+        want = want.reshape(got.shape)
+        torch.testing.assert_close(got.double(), want, rtol=1e-5, atol=1e-6)
+        cos = F.cosine_similarity(got.float().reshape(1, -1), want.float().reshape(1, -1)).item()
+        assert cos >= 0.999999
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_out = module.lagged_coefficients(residual)
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(cg_out, (pre, post, comb)):
+        assert torch.equal(got, want)
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_tokens", [12, 24, 48, 192])
+@pytest.mark.parametrize("fold_kind", ["plain", "shared_add", "bf16", "fp4"])
+def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(num_tokens: int, fold_kind: str):
+    """SM103 C=5/3/2 cluster and 256-bit PostCollapseNorm + PostMoE fold match reference & CG."""
+    _require_sm103_mhc()
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeCombinePlane, MoeSharedAdd
+
+    torch.manual_seed(23 + num_tokens)
+    hidden = V41_REAL_HIDDEN_SIZE
+    x, res, post, comb, pre, weight = _split_inputs(num_tokens)
+
+    if fold_kind == "plain":
+        x_in = x
+        x_ref = x
+    elif fold_kind == "shared_add":
+        routed = torch.randn_like(x)
+        x_in = MoeSharedAdd(shared=x, routed=routed)
+        x_ref = x_in.finalize()
+    elif fold_kind == "bf16":
+        plane = torch.randn(num_tokens, 6, hidden, device="cuda", dtype=torch.bfloat16) * 0.25
+        idx = torch.randint(0, 384, (num_tokens, 6), device="cuda", dtype=torch.int32)
+        idx[:, -1] = -1
+        x_in = MoeCombinePlane(
+            shared=x, combine_quant=plane, topk_indices=idx, combine_format="bf16", num_experts=384
+        )
+        x_ref = x_in.finalize()
+    else:
+        q_u8 = torch.randint(0, 256, (num_tokens, 6, hidden // 2), device="cuda", dtype=torch.uint8)
+        sf_bf16 = (torch.rand(num_tokens, 6, hidden // 16, device="cuda") + 0.1).to(torch.bfloat16)
+        idx = torch.randint(0, 384, (num_tokens, 6), device="cuda", dtype=torch.int32)
+        idx[:, -1] = -1
+        x_in = MoeCombinePlane(
+            shared=x,
+            combine_quant=q_u8,
+            combine_sf=sf_bf16,
+            topk_indices=idx,
+            combine_format="16e2m1xbf16",
+            num_experts=384,
+        )
+        x_ref = x_in.finalize()
+
+    ref_res, ref_li, (ref_q, ref_sf) = mhc_post_collapse_norm(
+        x_ref, res, post, comb, pre, weight, V41_RMS_NORM_EPS, mxfp8=True
+    )
+    out_res, out_li, (out_q, out_sf) = mhc_post_collapse_norm(
+        x_in, res, post, comb, pre, weight, V41_RMS_NORM_EPS, mxfp8=True
+    )
+    assert torch.equal(out_res, ref_res)
+    _assert_bf16_within_one_ulp(out_li, ref_li, f"pcn_{fold_kind}_{num_tokens}")
+    q_ref_exact, sf_ref_exact = torch.ops.trtllm.mxfp8_quantize(out_li, True)
+    assert torch.equal(out_q.view(torch.uint8), q_ref_exact.view(torch.uint8))
+    index = _mxfp8_scale_index(num_tokens, hidden)
+    assert torch.equal(out_sf[index], sf_ref_exact.view(torch.uint8).reshape(-1)[index])
+
+    # skip_bf16=True must produce identical residual and MXFP8 outputs.
+    s_res, _, (s_q, s_sf) = mhc_post_collapse_norm(
+        x_in, res, post, comb, pre, weight, V41_RMS_NORM_EPS, mxfp8=True, skip_bf16=True
+    )
+    assert torch.equal(s_res, out_res)
+    assert torch.equal(s_q.view(torch.uint8), out_q.view(torch.uint8))
+    assert torch.equal(s_sf[index], out_sf[index])
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_res, cg_li, (cg_q, cg_sf) = mhc_post_collapse_norm(
+            x_in, res, post, comb, pre, weight, V41_RMS_NORM_EPS, mxfp8=True
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cg_res, out_res)
+    assert torch.equal(cg_li, out_li)
+    assert torch.equal(cg_q.view(torch.uint8), out_q.view(torch.uint8))
+    assert torch.equal(cg_sf[index], out_sf[index])
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_tokens", [192, 512])
+@pytest.mark.parametrize("has_extra", [False, True])
+def test_sm103_topk_reduce_fp4_v256_exact_and_cuda_graph(num_tokens: int, has_extra: bool):
+    """SM103 256-bit TopkReduce 16e2m1xbf16 achieves cos=1.0 and bitwise CG replay."""
+    _require_sm103_mhc()
+    torch.manual_seed(37 + num_tokens)
+    hidden, topk, num_experts = V41_REAL_HIDDEN_SIZE, 6, 384
+    q_u8 = torch.randint(0, 256, (num_tokens, topk, hidden // 2), device="cuda", dtype=torch.uint8)
+    sf_bf16 = (torch.rand(num_tokens, topk, hidden // 16, device="cuda") + 0.1).to(torch.bfloat16)
+    idx = torch.randint(0, num_experts, (num_tokens, topk), device="cuda", dtype=torch.int32)
+    idx[:, -1] = -1
+    extra = (
+        torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16) if has_extra else None
+    )
+    out = torch.empty(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    torch.ops.trtllm.mhc_topk_reduce_fp4_v256(q_u8, sf_bf16, idx, extra, out, num_experts, True)
+
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        device="cuda",
+        dtype=torch.float32,
+    )
+    raw = q_u8.to(torch.int64)
+    vals = torch.stack([lut[raw & 0xF], lut[(raw >> 4) & 0xF]], dim=-1).reshape(
+        num_tokens, topk, hidden // 16, 16
+    )
+    deq = (vals * (sf_bf16.float() * (1.0 / 6.0)).unsqueeze(-1)).reshape(num_tokens, topk, hidden)
+    valid = ((idx >= 0) & (idx < num_experts)).unsqueeze(-1)
+    ref = (deq * valid).sum(1)
+    if extra is not None:
+        ref = ref + extra.float()
+    ref_bf16 = ref.to(torch.bfloat16)
+    cos = F.cosine_similarity(out.float().reshape(1, -1), ref_bf16.float().reshape(1, -1)).item()
+    assert cos == pytest.approx(1.0, abs=1e-6)
+    torch.testing.assert_close(out.float(), ref_bf16.float(), rtol=1e-2, atol=1e-5)
+
+    cg_out = torch.empty_like(out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
+            q_u8, sf_bf16, idx, extra, cg_out, num_experts, True
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cg_out, out)
+
+
+@requires_cuda
+def test_sm103_qnorm_80t_and_v256_quant_exact():
+    """SM103 Q-Norm 80T m0, 256-bit NVFP4/MXFP8 quantizers and fused Q-Norm+SWA match reference."""
+    _require_sm103_mhc()
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        fused_qnorm_mxfp8_swa_scatter,
+        mxfp8_quantize_rows,
+        rms_norm_mxfp8,
+    )
+
+    torch.manual_seed(53)
+    m = 512
+    x_q = torch.randn(m, 1280, device="cuda", dtype=torch.bfloat16)
+    w_q = (torch.rand(1280, device="cuda", dtype=torch.bfloat16) + 0.5).contiguous()
+    scale = torch.tensor([21.0], device="cuda", dtype=torch.float32)
+
+    # Q-Norm 80T m0 via production op fused_rmsnorm_fp4_quantize.
+    norm_out, q4, sf4 = torch.ops.trtllm.fused_rmsnorm_fp4_quantize(x_q, w_q, scale, 1e-6, True)
+    x_f = x_q.float()
+    ref_norm = (x_f * torch.rsqrt(x_f.square().mean(-1, keepdim=True) + 1e-6) * w_q.float()).to(
+        torch.bfloat16
+    )
+    _assert_bf16_within_one_ulp(norm_out, ref_norm, "qnorm_80t_norm_out")
+    ref_q4, ref_sf4 = torch.ops.trtllm.fp4_quantize(norm_out, scale, 16, False, True)
+    assert torch.equal(q4.view(torch.uint8), ref_q4.view(torch.uint8))
+    assert torch.equal(sf4.view(torch.uint8).flatten(), ref_sf4.view(torch.uint8).flatten())
+
+    # 256-bit MXFP8 quantize matches Triton reference bit for bit.
+    x_h = torch.randn(m, V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
+    q8, sf8 = mxfp8_quantize_rows(x_h)
+    ref_q8, ref_sf8 = torch.ops.trtllm.mxfp8_quantize(x_h, True)
+    assert torch.equal(q8.view(torch.uint8), ref_q8.view(torch.uint8))
+    assert torch.equal(sf8.view(torch.uint8).flatten(), ref_sf8.view(torch.uint8).flatten())
+
+    # Unified fused Q-Norm (1280) + MXFP8 + SWA (512) scatter matches standalone rms_norm_mxfp8.
+    comb = torch.randn(m, 1792, device="cuda", dtype=torch.bfloat16)
+    kv_w = (torch.rand(512, device="cuda", dtype=torch.bfloat16) + 0.5).contiguous()
+    positions = torch.arange(m, device="cuda", dtype=torch.int32)
+    cos_sin = torch.zeros(m, 64, device="cuda", dtype=torch.float32)
+    cos_sin[:, :32] = 1.0
+    swa_pool = torch.zeros(m, 528, device="cuda", dtype=torch.uint8)
+    swa_slots = torch.arange(m, device="cuda", dtype=torch.int64)
+    fused_res = fused_qnorm_mxfp8_swa_scatter(
+        comb, w_q, 1e-6, kv_w, 1e-6, positions, cos_sin, swa_pool, swa_slots
+    )
+    assert fused_res is not None
+    fq, fsf = fused_res
+    _, sq, ssf = rms_norm_mxfp8(comb[:, :1280], w_q, 1e-6, normalized=False)
+    assert sq is not None and ssf is not None
+    assert torch.equal(fq.view(torch.uint8), sq.view(torch.uint8))
+    assert torch.equal(fsf.view(torch.uint8), ssf.view(torch.uint8))
+    assert swa_pool.any()
+
+
+@requires_cuda
+def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph():
+    """Upstream mega_mhc skip_bf16=True matches plain MXFP8 bit-for-bit and replays under CG."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    _require_sm103_mhc()
+    if mhc_cuda._get_mega_mhc() is None:
+        pytest.skip("DeepGEMM mega_mhc not available")
+    num_tokens = 1024
+    hidden = V41_REAL_HIDDEN_SIZE
+    module_prev = _build_mhc(hidden, seed=0)
+    module = _build_mhc(hidden, seed=2)
+    res_prev = _residual(num_tokens, hidden, seed=1)
+    x_prev = _residual(num_tokens, hidden, seed=4)[:, 0, :].contiguous()
+    _, post_prev, comb_prev = module_prev.hc_coeffs(res_prev)
+    pre_ext = module_prev.hc_coeffs(_residual(num_tokens, hidden, seed=3))[0]
+    norm_w = (torch.rand(hidden, device="cuda") + 0.5).bfloat16()
+
+    plain = module.fused_hc_lagged(
+        x_prev, res_prev, post_prev, comb_prev, pre_ext, norm_weight=norm_w, norm_eps=1e-6
+    )
+    *s_out, (s_q8, s_sf8) = module.fused_hc_lagged(
+        x_prev,
+        res_prev,
+        post_prev,
+        comb_prev,
+        pre_ext,
+        norm_weight=norm_w,
+        norm_eps=1e-6,
+        mxfp8=True,
+        skip_bf16=True,
+    )
+    assert torch.equal(s_out[0], plain[0])
+    for got, want in zip(s_out[1:4], plain[1:4]):
+        assert torch.equal(got, want)
+    ref_q8, ref_sf8 = torch.ops.trtllm.mxfp8_quantize(plain[4], True)
+    assert torch.equal(s_q8.view(torch.uint8), ref_q8.view(torch.uint8))
+    assert torch.equal(s_sf8.view(torch.uint8).flatten(), ref_sf8.view(torch.uint8).flatten())
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        module.fused_hc_lagged(
+            x_prev,
+            res_prev,
+            post_prev,
+            comb_prev,
+            pre_ext,
+            norm_weight=norm_w,
+            norm_eps=1e-6,
+            mxfp8=True,
+            skip_bf16=True,
+        )
+        with torch.cuda.graph(graph, stream=stream):
+            *cg_out, (cg_q8, cg_sf8) = module.fused_hc_lagged(
+                x_prev,
+                res_prev,
+                post_prev,
+                comb_prev,
+                pre_ext,
+                norm_weight=norm_w,
+                norm_eps=1e-6,
+                mxfp8=True,
+                skip_bf16=True,
+            )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cg_out[0], s_out[0])
+    assert torch.equal(cg_q8.view(torch.uint8), s_q8.view(torch.uint8))
+    assert torch.equal(cg_sf8.view(torch.uint8), s_sf8.view(torch.uint8))
 
 
 # ---------------------------------------------------------------------------

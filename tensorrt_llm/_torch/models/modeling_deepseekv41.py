@@ -1397,6 +1397,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 else:
                     x_prev = hc_state.reduced_x_prev()
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self.self_attn.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
             boundary = self.hc_attn.split_hc_lagged(
                 x_prev,
                 residual,
@@ -1409,6 +1410,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 events=self._mhc_attn_events,
                 allreduce=entry_allreduce,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
                 # The split FFN boundary reads these coefficients after its dependency wait.
                 coefficients_release_after_wait=ffn_split,
                 # The attention's o_b projection then reads its weights from L2.
@@ -1421,6 +1423,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             # Previous layer's post update + this boundary in one fused pair; `residual`
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self.self_attn.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,
@@ -1430,6 +1433,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
             )
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
