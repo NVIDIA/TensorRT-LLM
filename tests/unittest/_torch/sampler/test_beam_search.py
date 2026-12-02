@@ -1984,6 +1984,7 @@ def test_beam_search_handoff_keeps_receiving_rank_in_step(
             generator=generator,
         ) for step in range(num_steps)
     ]
+    eos_scores: tuple[list[float], float] | None = None
     if early_eos:
         # Start distinct live beams, then fill the completed pool before the
         # length limit, with no finished beam in the predictor's previous step.
@@ -1994,8 +1995,10 @@ def test_beam_search_handoff_keeps_receiving_rank_in_step(
                                                  device="cuda")
         logits[1].fill_(-100.0)
         logits[1][:, end_id] = 100.0
-        context_log_probs = logits[0][0].log_softmax(-1)[:beam_width].tolist()
-        eos_log_prob = logits[1][0].log_softmax(-1)[end_id].item()
+        eos_scores = (
+            logits[0][0].log_softmax(-1)[:beam_width].tolist(),
+            logits[1][0].log_softmax(-1)[end_id].item(),
+        )
     sampling_rank, receiving_rank = make_sampler(), make_sampler()
     sampled_requests, received_requests = make_requests(), make_requests()
     sampled_store = sampling_rank.store.beam_search_store
@@ -2056,6 +2059,8 @@ def test_beam_search_handoff_keeps_receiving_rank_in_step(
         assert received.py_result.log_probs == sampled.py_result.log_probs
         assert received.py_result.cum_log_probs == sampled.py_result.cum_log_probs
         if early_eos:
+            assert eos_scores is not None
+            context_log_probs, eos_log_prob = eos_scores
             prompt = prompts[sampled.py_seq_slot]
             for beam in range(beam_width):
                 assert sampled.get_tokens(beam) == prompt + [beam, end_id]
