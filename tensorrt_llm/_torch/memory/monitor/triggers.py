@@ -716,21 +716,26 @@ class _StartupCapture:
         cached = self.recent.get(key)
         if cached is not None:
             cached_summary, taken_at, cached_has_capture = cached
-            allocation = _capture_allocation(
-                device, size, limit, free, rank=self.rank, snapshot_on_oom=False, startup=True
-            )
-            age_s = max(0.0, allocation.at - taken_at) if cached_has_capture else None
-            self.failed = replace(
-                allocation,
-                snapshot_summary=cached_summary,
-                has_capture=cached_has_capture,
-                snapshot_age_s=age_s,
-            )
-            return
+            if cached_has_capture:
+                allocation = _capture_allocation(
+                    device, size, limit, free, rank=self.rank, snapshot_on_oom=False, startup=True
+                )
+                age_s = max(0.0, allocation.at - taken_at)
+                self.failed = replace(
+                    allocation,
+                    snapshot_summary=cached_summary,
+                    has_capture=True,
+                    snapshot_age_s=age_s,
+                )
+                return
         allocation = _capture_allocation(
             device, size, limit, free, rank=self.rank, snapshot_on_oom=True, startup=True
         )
-        self.recent[key] = (allocation.snapshot_summary, allocation.at, allocation.has_capture)
+        self.recent[key] = (
+            allocation.snapshot_summary if allocation.has_capture else "",
+            allocation.at,
+            allocation.has_capture,
+        )
         self.failed = allocation
 
     def record_foreign(self, device: int, size: int) -> None:
@@ -745,24 +750,27 @@ class _StartupCapture:
         failed = self.failed
         if failed is None:
             return None
+        now = time.monotonic()
         messages = tuple(_allocation_messages(error))
         if (
-            time.monotonic() - failed.at > _FAILED_ALLOCATION_WINDOW_S
+            now - failed.at > _FAILED_ALLOCATION_WINDOW_S
             or not is_device_oom(error)
             or not any(failed.is_reported_by(msg) for msg in messages)
         ):
             return None
         if any(
-            device == failed.device
+            now - taken_at <= _FAILED_ALLOCATION_WINDOW_S
+            and device == failed.device
             and size != failed.requested_bytes
             and any(replace(failed, requested_bytes=size).is_reported_by(msg) for msg in messages)
-            for device, size in self.recent
+            for (device, size), (_, taken_at, _) in self.recent.items()
         ):
             return None
         with self._lock:
             foreign = list(self.foreign)
         if any(
             at >= failed.at
+            and now - at <= _FAILED_ALLOCATION_WINDOW_S
             and device == failed.device
             and any(replace(failed, requested_bytes=size).is_reported_by(msg) for msg in messages)
             for at, device, size in foreign
@@ -809,18 +817,22 @@ def startup_snapshot_window() -> Iterator[None]:
 
 
 def has_matching_startup_oom(error: BaseException) -> bool:
-    """Whether ``error`` matches the active construction-thread startup capture.
+    """Whether ``error`` matches a usable construction-thread startup capture.
 
     Called by :func:`tagging.startup_window` so it can skip the post-unwinding
     tag freeze and breakdown when :func:`startup_snapshot_window` will publish
-    the retained fault-time report for ``error``. Records the decision on the
-    active window so :func:`report_startup_oom` reuses the same match result.
+    the retained fault-time report for ``error``. Requires ``failed.has_capture``
+    so a failed allocator snapshot read still lets full mode emit its
+    ``startup_failed`` breakdown. Records the decision on the active window so
+    :func:`report_startup_oom` reuses the same match result.
     """
     window = getattr(_startup_thread, "window", None)
     if window is None:
         return False
     try:
         failed = window.match(error)
+        if failed is not None and not failed.has_capture:
+            failed = None
     except Exception as exc:  # Diagnostic failures must preserve the startup error.
         logger.debug(f"memory monitor: could not match startup allocation ({exc})")
         failed = None
@@ -917,9 +929,12 @@ def _capture_allocation(
     if startup:
         # Observer runs synchronously on the failing thread, so its Python stack
         # names the failing caller in every mode without relying on trace event
-        # size matching or a fresh snapshot.
+        # size matching or a fresh snapshot. Pass an explicit frame limit so an
+        # application setting sys.tracebacklimit=0 does not hide the caller.
         try:
-            stack = traceback.StackSummary.extract(traceback.walk_stack(None), lookup_lines=False)
+            stack = traceback.StackSummary.extract(
+                traceback.walk_stack(None), limit=64, lookup_lines=False
+            )
             site = site_of(
                 [{"filename": f.filename, "line": f.lineno, "name": f.name} for f in stack]
             )

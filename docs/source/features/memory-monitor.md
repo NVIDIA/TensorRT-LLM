@@ -97,7 +97,7 @@ them, on every rank -- the LLM API raises the level for rank 0 only.
 | `oom_report_interval_s` | minimum seconds between fault-time reports, 0 to 604800, default 60; missing-snapshot notices are throttled separately | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
 | `report_dir` | directory that also receives each startup, periodic and out-of-memory report as its own file, in every mode except `off`; reports asked for with `LLM.get_memory_report()` or `GET /memory_report` are returned, not written; see [Report files](#report-files) | `TLLM_MEM_MONITOR_DIR` | directory path |
 | `periodic_report_interval_s` | full mode only: report every this many seconds while serving, to watch memory that grows slowly; 1 to 604800 | `TLLM_MEM_MONITOR_INTERVAL` | seconds, 0 to 604800; `0` turns periodic reports off, and a value between 0 and 1 uses 1 |
-| `record_stacks` | full mode only: `true` continues recording the allocating Python stack of every live PyTorch block while serving (in full mode, live startup allocations already carry Python stacks recorded during startup), so that serving-time growth in "PyTorch, unattributed" is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations while serving; turn it on to reproduce a problem, not in production. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
+| `record_stacks` | full mode only: `true` continues recording the allocating Python stack of every live PyTorch block while serving (in full mode, live startup allocations already carry Python stacks when the monitor owns startup history recording), so that serving-time growth in "PyTorch, unattributed" is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations while serving; turn it on to reproduce a problem, not in production. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
 | *(env only)* | fault-time PyTorch OOM snapshot capture (default on in `oom` and `full` modes) | `TLLM_MEM_MONITOR_OOM_SNAPSHOT` | `0`/`off`/`false`/`no` disables capture; `1`/`on`/`true`/`yes` or blank uses the default (enabled) |
 
 `periodic_report_interval_s` and `record_stacks` act only in full mode;
@@ -353,10 +353,13 @@ and failing Python call site.
 In `full` mode, the startup tagging window retains up to 1,000,000 allocate/free
 events without per-event stacks (`context="state", stacks="python"`) while
 attaching Python allocation stacks to currently live startup blocks from before
-model loading through warmup. The `record_stacks` setting controls whether stack
-recording continues during serving; post-warmup growth suggestions rank sites by
-growth above the warmup baseline so live startup blocks are not blamed for
-serving-time growth.
+model loading through warmup, provided the native allocator is active and no
+external caller has already started allocator history recording (an existing
+recording is left in place untouched, so startup blocks will lack Python stacks
+if it was started without them). The `record_stacks` setting controls whether
+stack recording continues during serving; post-warmup growth suggestions rank
+sites by growth above the warmup baseline so live startup blocks are not blamed
+for serving-time growth.
 
 Both default and full monitoring capture the PyTorch allocator on failure
 during monitored startup and serving. Set `TLLM_MEM_MONITOR_OOM_SNAPSHOT=0` before
