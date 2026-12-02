@@ -390,7 +390,12 @@ def _state_logic(rank, world_size, device):
 
     state.effective = True
     state.transport = SimpleNamespace(
-        tp_size=world_size, rank=rank, consume_order=(), issue=_raise_resync, reset=_no_reset
+        boundary=lambda slot: ce_workspace.CeWorkspace.boundary(state.transport, slot),
+        tp_size=world_size,
+        rank=rank,
+        consume_order=(),
+        issue=_raise_resync,
+        reset=_no_reset,
     )
     with pytest.raises(ce_workspace.CeUnavailableError, match="recovery failed"):
         _OP(x, sf, w, ws, name, rank, world_size, 1, 8, plan.padded_seq_len)
@@ -456,6 +461,8 @@ def test_shared_op_one_exchange_all_readers_before_release(batch, seq, tp, monke
     current = []
 
     class Transport:
+        boundary = ce_workspace.CeWorkspace.boundary
+
         rank, tp_size = 0, tp
         consume_order = list(range(1, tp))
 

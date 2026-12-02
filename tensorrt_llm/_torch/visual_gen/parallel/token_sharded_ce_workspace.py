@@ -14,8 +14,8 @@
 # limitations under the License.
 """Token-sharded workspace allocation and per-group lifecycle over the shared CE transport."""
 
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from typing import NamedTuple, TypeVar, cast
 
 import torch
@@ -153,6 +153,25 @@ class CeWorkspace:
                 f"{self.world_size}."
             )
 
+    @contextmanager
+    def boundary(self, slot: int) -> Iterator[None]:
+        """Complete the slot on success; reset and propagate any interrupted execution.
+
+        The body must issue or begin the boundary so interruptions during setup also unwind
+        through this scope. A recovery refusal leaves the workspace idle and needs no reset.
+        """
+        try:
+            yield
+            self.done(slot)
+        except CeUnavailableError:
+            raise
+        except BaseException:
+            try:
+                self.reset()
+            except BaseException as exc:
+                logger.error(f"Failed to reset an interrupted token-sharded CE boundary: {exc!r}")
+            raise
+
     def open(self, slot: int, expected: Iterable[tuple[int, int]]) -> None:
         self._check_slot(slot)
         self.drain()
@@ -252,7 +271,7 @@ class CeState:
 
     A subclass builds its pool(s) and transport in :meth:`_make_transport`; the op body looks the
     state up with :meth:`get`, checks ``effective`` rank-symmetrically and runs the protocol
-    inside ``try: ... except Exception: state.transport.reset(); raise``.
+    inside ``with state.transport.boundary(slot): ...``.
 
     Args:
         group: The process group.
