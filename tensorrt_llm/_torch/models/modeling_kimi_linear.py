@@ -256,6 +256,56 @@ _K31_SHARDED_MOE_FRONT_SHARED_MAX_M = 16
 # shared output and the MoE tail come later (TEP16 B1 nsys: tail +5 us per MoE layer, and a shorter step without
 # it); TEP32 gains from it.
 _K31_SHARDED_MOE_FRONT_SORT = False
+# Routed experts that publish (K3.1 TEP gen at TP 8 behind the sharded MoE front; forwards of 1 ..
+# TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M rows, at most 8; default 0: off). The CuTe DSL W4A8 expert GEMMs
+# (moe/kernels/blackwell/k31_w4a8_moe_gemm: the TRTLLM-Gen runner's arithmetic on its own weights) replace the
+# runner for those rows: a small launch writes their routing from the front's top-16 (k31_w4a8_route; the front's
+# own routing sort holds at most 256 local experts), FC2 does the top-16 sum and multicasts
+# this rank's latent fragment while the grid still runs, and the one-kernel MoE tail neither waits for the experts
+# nor sums their rows (KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1 builds that tail). The step's
+# output is the same bits as with these GEMMs followed by the tail's own sum, except that a -0 expert output is
+# stored as +0.
+_K31_PUBLISHED_EXPERTS_MAX_M = min(
+    8, int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M", "0"))
+)
+_K31_PUBLISHED_TILE = 8
+# Pipeline stages of the expert kernels (their shared memory per CTA): all that fit. With 6 stages the two GEMMs
+# of a 6-row step take 5 us longer on GB300.
+_K31_PUBLISHED_STAGES = 16
+# Per device: the experts' intermediate rows and their output rows (which hold the tail's empty marker between
+# launches), shared by every layer; ``ready`` once the kernels are compiled (a first eager forward).
+_K31_PUBLISHED: dict = {"ready": False, "buffers": {}}
+
+
+def _k31_published_buffers(device: torch.device, inter: int, hidden: int) -> Optional[dict]:
+    """Buffers of the publishing routed experts on ``device`` (``None`` while a CUDA graph is being captured and
+    they do not exist yet)."""
+    key = (device.index, inter, hidden)
+    buffers = _K31_PUBLISHED["buffers"].get(key)
+    if buffers is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from ..moe.kernels.blackwell import k31_w4a8_moe_gemm
+
+        # 8 rows x 16 experts: at most 128 tiles of 8 rows.
+        tiles = 8 * 16
+        rows = tiles * _K31_PUBLISHED_TILE
+        y = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+        y.view(torch.int32).fill_(-0x80000000)
+        buffers = dict(
+            h=torch.empty(rows, inter, dtype=torch.float8_e4m3fn, device=device),
+            h_sf=torch.empty(rows, inter // 32, dtype=torch.uint8, device=device),
+            y=y,
+            workspace=torch.zeros(
+                k31_w4a8_moe_gemm.workspace_bytes(tiles, inter, hidden, _K31_PUBLISHED_TILE),
+                dtype=torch.uint8,
+                device=device,
+            ),
+        )
+        _K31_PUBLISHED["buffers"][key] = buffers
+    return buffers
+
+
 # KIMI_K31_ROUTER_SORT (Kimi K3.1 only, routed experts on the TRTLLM-Gen MXFP4 x MXFP8 runner without attention DP or
 # a dispatch): the CuTe routing tail (moe/kernels/blackwell/k3_route_tail) replaces the decode routing chain --
 # noaux_tc top-16 (deepseek_v3_topk, or kimi_k3_noaux_tc_mxfp8_quant at <= 64 rows), the BF16 weight cast and the
@@ -2445,6 +2495,10 @@ class KimiK3MoERuntime(nn.Module):
         self._k31f_weight = None
         self._k31f_shared = None
         self._k31f_shared_act = None
+        # Publishing routed experts: the SiTU soft-caps, and the routing the front wrote for this forward.
+        self._k31_situ_caps = (float(situ_beta), float(situ_linear_beta))
+        self._k31_published_route = None
+        self._k31_published_step = False
         if (
             _K31_SHARDED_MOE_FRONT
             and self._reduce_routed_output
@@ -2911,6 +2965,86 @@ class KimiK3MoERuntime(nn.Module):
             and self._k31_sharded_front_shared_cols(num_tokens) > 0
         )
 
+    def _k31_published_wanted(self, m: int) -> bool:
+        """Whether this forward's routed experts run as the CuTe DSL W4A8 GEMMs that publish for the one-kernel MoE
+        tail (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M``)."""
+        if not 1 <= m <= _K31_PUBLISHED_EXPERTS_MAX_M or not self._fused_tail_wanted:
+            return False
+        if self._k31f_weight is None:
+            return False
+        backend = self.routed_experts.backend
+        names = ("w3_w1_weight", "w3_w1_weight_scale", "w2_weight", "w2_weight_scale")
+        if any(getattr(backend, name, None) is None for name in names):
+            return False
+        if getattr(backend, "slot_start", None) is None or getattr(backend, "bias", False):
+            return False
+        if getattr(backend, "num_slots", None) != self.gate.num_experts:
+            return False
+        tail = self._fused_tail
+        if tail is not None and tail.publish_target(m) is None:
+            logger.warning_once(
+                f"TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M is set, but the MoE tail does not take published "
+                f"steps of {m} rows here (it needs the one-kernel tail built with "
+                f"KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1): the routed experts stay on the runner.",
+                key=f"k31_published_experts_no_tail_{m}",
+            )
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            # Everything the path launches must be compiled, and its buffers allocated, before a capture.
+            return tail is not None and _K31_PUBLISHED["ready"]
+        return True
+
+    def _k31_published_experts(
+        self, routed_in, route, fused_tail
+    ) -> Optional[UnfinalizedRoutedOutput]:
+        """Launch the routing tables and the CuTe DSL W4A8 expert GEMMs of the front's top-16 (``route``); FC2
+        publishes for the one-kernel tail. ``None`` where the tail does not take a published step (the runner
+        then routes from the top-16 as usual)."""
+        topk_ids, topk_weights = route
+        m = topk_weights.shape[0]
+        target = None if fused_tail is None else fused_tail.publish_target(m)
+        if target is None or not isinstance(routed_in, MxFp8QuantizedTensor):
+            return None
+        from ..moe.kernels.blackwell import k31_w4a8_moe_gemm as gemm
+        from ..moe.kernels.blackwell import k31_w4a8_route
+
+        backend = self.routed_experts.backend
+        inter = backend.w3_w1_weight.shape[1] // 2
+        buffers = _k31_published_buffers(routed_in.fp8_tensor.device, inter, self.moe_hidden_size)
+        if buffers is None:
+            return None
+        e2p, p2t, t2e, t2l, num_tiles = k31_w4a8_route.route_tables(
+            topk_ids, backend.slot_start, backend.expert_size_per_partition
+        )
+        gate_cap, linear_cap = self._k31_situ_caps
+        common = dict(
+            n_tile=_K31_PUBLISHED_TILE,
+            max_tiles=t2e.shape[0],
+            gate_cap=gate_cap,
+            linear_cap=linear_cap,
+            max_stages=_K31_PUBLISHED_STAGES,
+        )
+        tables = (t2e, t2l, p2t, num_tiles, buffers["workspace"])
+        h, h_sf, y = buffers["h"], buffers["h_sf"], buffers["y"]
+        gemm.run_w4a8_moe(
+            backend.w3_w1_weight, backend.w3_w1_weight_scale, None, None,
+            routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, None, *tables,
+            early_release=True, **common,
+        )  # fmt: skip
+        gemm.run_w4a8_moe(
+            None, None, backend.w2_weight, backend.w2_weight_scale, None, None, h, h_sf, y, *tables,
+            early_weights=True, publish=dict(target, e2p=e2p, weights=topk_weights, rows=m), **common,
+        )  # fmt: skip
+        # The top-16 the front handed to the routing method is consumed here.
+        self.routed_experts.routing_method.precomputed = None
+        _K31_PUBLISHED["ready"] = True
+        captured = torch.cuda.is_current_stream_capturing()
+        logger.info_once(
+            f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'})",
+            key=f"k31_published_experts_{m}_{captured}",
+        )
+        return UnfinalizedRoutedOutput(y, topk_weights, e2p.view(m, -1), published=True)
+
     def _k31_sharded_front_applies(self, hidden_states: torch.Tensor) -> bool:
         """Whether this forward runs the sharded MoE front."""
         if self._k31f_weight is None or torch.compiler.is_compiling():
@@ -2978,6 +3112,10 @@ class KimiK3MoERuntime(nn.Module):
         self._k31f_shared_act = shared_act
         routing = self.routed_experts.routing_method
         routing.precomputed = (topk_ids, topk_weights)
+        # Publishing routed experts take the top-16 from here.
+        self._k31_published_route = None
+        if self._k31_published_wanted(x.shape[0]):
+            self._k31_published_route = (topk_ids, topk_weights)
         if prerouted is not None:
             routing.presorted = (prerouted, sort[0], topk_ids)
         # The routing method returns the precomputed top-k; the logits only carry the shape.
@@ -4129,6 +4267,17 @@ class KimiK3MoERuntime(nn.Module):
                         moe_kwargs["output_dtype"] = hidden_states.dtype
                 else:
                     self._k31_dep_route(logits, all_rank_num_tokens)
+            route, self._k31_published_route = self._k31_published_route, None
+            self._k31_published_step = False
+            if route is not None and unfinalized:
+                # Publishing routed experts: the CuTe DSL W4A8 GEMMs on the front's routing.
+                published = self._k31_published_experts(routed_in, route, fused_tail)
+                if published is not None:
+                    # The shared expert's branch sends its partial itself (_shared_reduce).
+                    self._k31_published_step = True
+                    if self._l2pf is not None:
+                        self._l2pf.fork("next_attention", self.layer_idx, num_tokens)
+                    return published
             y = self.routed_experts(
                 routed_in,
                 logits,
@@ -4195,7 +4344,11 @@ class KimiK3MoERuntime(nn.Module):
             """Reduce the shared expert's down-projection output (or hand it to the merged
             reduction)."""
             if fused_tail is not None:
-                # The fused tail reduce-scatters the partial itself.
+                # The fused tail reduce-scatters the partial itself, except in a published step: there the
+                # partial goes out now, behind the shared expert on its stream, so that the tail (which the
+                # experts' fragments reach earlier) does not wait for it.
+                if self._k31_published_step:
+                    fused_tail.push_shared(shared_out)
                 return shared_out
             if merged is not None:
                 # The partial joins the routed reduction (``_merged_reduce``).

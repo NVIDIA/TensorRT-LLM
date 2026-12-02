@@ -140,6 +140,12 @@ def fused_tail_wave_requested(
     return torch.cuda.get_device_capability(device) == (10, 3)
 
 
+def fused_tail_published_requested() -> bool:
+    """Whether the one-kernel tail is also built for routed experts that do the top-16 sum and
+    multicast the latent fragment themselves (``KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1``, default off)."""
+    return os.environ.get("KIMI_K3_FUSED_MOE_TAIL_PUBLISHED", "0") == "1"
+
+
 def fused_tail_dispatch_max_tokens(tp_size: int) -> int:
     """Largest token count the model sends to the fused tail."""
     return _DISPATCH_MAX_NUM_TOKENS.get(tp_size, 0)
@@ -507,6 +513,9 @@ class KimiK3LatentMoETail:
                 wave = WaveTail(
                     rank=rank,
                     token_counts=range(1, wave_tokens + 1),
+                    published_counts=(
+                        range(1, wave_tokens + 1) if fused_tail_published_requested() else ()
+                    ),
                     latent=self._wave_latent,
                     rs=self._wave_rs,
                     latent_mc=wave_latent_mc,
@@ -537,6 +546,18 @@ class KimiK3LatentMoETail:
     def folds_finalize(self) -> bool:
         """Whether ``__call__`` accepts the routed experts' unfinalized output."""
         return self._finalize_top_k > 0
+
+    def publish_target(self, m: int) -> Optional[dict]:
+        """The ``publish`` geometry for routed experts that multicast this rank's latent fragment
+        of an ``m``-token step themselves (``UnfinalizedRoutedOutput.published``), or ``None`` where
+        the one-kernel tail does not serve such a step."""
+        return None if self._wave is None else self._wave.publish_target(m)
+
+    def push_shared(self, shared_partial: torch.Tensor) -> None:
+        """A published step: send this rank's shared-expert partial ``[M, hidden]`` now (on the
+        current stream, behind the kernel that wrote it); the tail call of the step then gets
+        ``UnfinalizedRoutedOutput.published`` and does not send it again."""
+        self._wave.push_shared(shared_partial.contiguous())
 
     def __call__(
         self,
@@ -588,6 +609,9 @@ class KimiK3LatentMoETail:
             routed_partial = routed_partial.contiguous()
         if not 1 <= m <= self.max_num_tokens:
             raise ValueError(f"fused MoE tail supports 1..{self.max_num_tokens} tokens, got {m}")
+        published = unfinalized and routed_partial.published
+        if published and (stages < 2 or self.publish_target(m) is None):
+            raise ValueError("published routed output needs the one-kernel tail built for it")
         if unfinalized and stages >= 2 and self._wave is not None and self._wave.supports(m):
             # One kernel: finalize, both collectives, RMSNorm, up-projection + shared add and
             # the all-gather store into the mailbox.

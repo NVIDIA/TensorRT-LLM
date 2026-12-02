@@ -25,9 +25,10 @@ collective and the up-projection of ``latent_moe_tail`` and their flags protocol
 * each 64-row output line has one owner CTA, which adds the shared shard and multicasts the
   line into the output mailbox (the all-gather).
 
-Unlike vLLM's kernel, which reads latent rows the routed experts publish from their epilogue,
-this one does the top-16 sum itself after the experts finish (TRTLLM-Gen's FC2 is precompiled)
-and releases its dependents only after that wait, as the other tail kernels do. It also keeps
+Behind the TRTLLM-Gen runner, whose FC2 is precompiled, the launch differs from vLLM's kernel,
+which reads latent rows the routed experts publish from their epilogue: it does the top-16 sum
+itself after the experts finish and releases its dependents only after that wait, as the other
+tail kernels do (``published`` launches, below, follow experts that publish). It also keeps
 the rotation of its three buffer slots on the device: ``state`` holds the slot and the token
 count of the previous launch, read after the wait and advanced by one thread once every CTA has
 read it, so the host passes nothing that depends on the call sequence and CUDA graphs replay
@@ -42,6 +43,16 @@ Numerics are those of the collective and the up-projection except for the summat
 the sum of squares and of the up-projection: rank-order FP32 sum of the routed fragments, one
 BF16 rounding, BF16-rounded squares, up-projection rounded to BF16 before the BF16 shared shard
 is added in FP32.
+
+``published`` launches follow routed experts that do the top-16 sum and multicast this rank's
+latent fragment themselves (``k31_w4a8_moe_gemm`` with ``publish``), as vLLM's do. Such a launch
+neither waits for the experts' grid nor reads their rows: it releases its dependents at entry
+and polls. The experts release it only after their own grid dependency, so every grid before
+them is complete when it starts (the rotation ``state`` of the previous launch). The shared
+expert's partial of such a step goes out from :class:`SharedPushKernel`, a small grid behind
+the shared expert on its own stream, long before the experts end: the tail's clusters wait
+for those rows as well, so sent from the tail they would hold back fragments that arrive
+earlier than they used to.
 """
 
 from collections.abc import Iterable
@@ -328,10 +339,10 @@ class WaveTailKernel:
     smem = 116 * 1024
     poll_ns = 64
 
-    def __init__(self, m: int, rank: int):
+    def __init__(self, m: int, rank: int, published: bool = False):
         if not 1 <= m <= CAPACITY:
             raise ValueError(f"wave tail supports 1..{CAPACITY} tokens, got {m}")
-        self.m, self.rank = m, rank
+        self.m, self.rank, self.published = m, rank, published
 
     @cute.jit
     def __call__(
@@ -392,6 +403,10 @@ class WaveTailKernel:
         output_mc: Int64,
         eps: Float32,
     ):
+        if cutlass.const_expr(self.published):
+            # Nothing of the previous grid (the experts) is read: the dependents (the reader of the
+            # output mailbox) may become resident as early as this grid.
+            cute.arch.griddepcontrol_launch_dependents()
         tid, warp, lane, block = thread()
         q = cute.arch.block_idx_in_cluster()
         m, rank = self.m, self.rank
@@ -432,18 +447,20 @@ class WaveTailKernel:
             [load_weight_words(base + h * 8 * LATENT + 32 * k) for h in range(2)] for k in range(7)
         ]
 
-        # FC2 and everything before it are complete from here on. The dependents (the reader of
-        # the output mailbox) are released after this wait, as the other tail kernels do.
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.published):
+            # FC2 and everything before it are complete from here on. The dependents (the reader
+            # of the output mailbox) are released after this wait, as the other tail kernels do.
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         prev = load_words(state.iterator, count=2, in_place=True)
         prev_slot, prev_m = Int32(prev[0]), Int32(prev[1])
         slot = (prev_slot + 1) % NUM_LAMPORT_BUFFERS
         # This rank's first token row in the slot, and the slot's first row.
         mine, first = (slot * TP + rank) * CAPACITY, slot * TP * CAPACITY
 
-        # Cluster 0: this rank's latent fragment (top-16 weighted sum), multicast to every rank.
-        if (block < self.cluster) & lat & (warp < m):
+        # Cluster 0: this rank's latent fragment (top-16 weighted sum), multicast to every rank
+        # (the experts did it for a published launch).
+        if cutlass.const_expr(not self.published) and (block < self.cluster) & lat & (warp < m):
             col = 224 * q + 8 * lane
             # Side-effecting: the FC2 rows are written during the step.
             packed = finalize_top16_bf16(
@@ -457,7 +474,10 @@ class WaveTailKernel:
         # The CTAs behind cluster 0, one thread per 16-byte chunk (3.5 CTAs per token): the
         # shared-expert partials to their owner ranks (reduce-scatter).
         task = (block - self.cluster) * self.threads + tid
-        if (block >= self.cluster) & (task < m * (HIDDEN // 8)):
+        # (A published step's shared partials went out from SharedPushKernel.)
+        if cutlass.const_expr(not self.published) and (block >= self.cluster) & (
+            task < m * (HIDDEN // 8)
+        ):
             token, column = task // (HIDDEN // 8), 8 * (task % (HIDDEN // 8))
             word = load_words(shared.iterator + token * HIDDEN + column, count=4, in_place=True)
             clean = tuple(sanitize_negative_zero_u32(w) for w in word)
@@ -636,6 +656,46 @@ class WaveTailKernel:
                 store_lamport_sentinel_128(dst + 8 * frag)
 
 
+class SharedPushKernel:
+    """The shared-expert half of a published step: this rank's shared-expert partial ``[m, 7168]``
+    to its owner ranks (reduce-scatter), one thread per 16-byte chunk, into the buffer the tail
+    of the step polls. Launched behind the shared expert; it reads the partial and the rotation
+    ``state`` (the previous step's, which the tail of this step advances only once it has every
+    rank's rows) after its grid dependency."""
+
+    threads = 256
+
+    def __init__(self, m: int, rank: int):
+        if not 1 <= m <= CAPACITY:
+            raise ValueError(f"wave tail supports 1..{CAPACITY} tokens, got {m}")
+        self.m, self.rank = m, rank
+        self.grid = (m * (HIDDEN // 8) + self.threads - 1) // self.threads
+
+    @cute.jit
+    def __call__(
+        self, shared: cute.Tensor, peers: cute.Tensor, state: cute.Tensor, stream: cuda.CUstream
+    ):
+        self.kernel(shared, peers, state).launch(
+            grid=(self.grid, 1, 1), block=(self.threads, 1, 1), stream=stream, use_pdl=True
+        )
+
+    @cute.kernel
+    def kernel(self, shared: cute.Tensor, peers: cute.Tensor, state: cute.Tensor):
+        tid, _, _, block = thread()
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        prev = load_words(state.iterator, count=2, in_place=True)
+        slot = (Int32(prev[0]) + 1) % NUM_LAMPORT_BUFFERS
+        mine = (slot * TP + self.rank) * CAPACITY
+        task = block * self.threads + tid
+        if task < self.m * (HIDDEN // 8):
+            token, column = task // (HIDDEN // 8), 8 * (task % (HIDDEN // 8))
+            word = load_words(shared.iterator + token * HIDDEN + column, count=4, in_place=True)
+            clean = tuple(sanitize_negative_zero_u32(w) for w in word)
+            offset = (mine + token) * SHARD + column % SHARD
+            store_relaxed(peers[column // SHARD] + Int64(offset) * 2, clean)
+
+
 # --------------------------------------------------------------------------- host side
 def region_bytes() -> dict[str, int]:
     """Bytes of the two symmetric regions: latent ``[3, TP, CAPACITY, 3584]`` and shared shard
@@ -657,6 +717,7 @@ class WaveTail:
         *,
         rank: int,
         token_counts: Iterable[int],
+        published_counts: Iterable[int] = (),
         latent: torch.Tensor,
         rs: torch.Tensor,
         latent_mc: int,
@@ -672,21 +733,54 @@ class WaveTail:
         self._state = torch.tensor(
             [NUM_LAMPORT_BUFFERS - 1, 0, 0, 0], dtype=torch.int32, device=device
         )
-        self._compiled = {}
-        for m in sorted(set(token_counts)):
+        self.rank = rank
+        self._compiled, self._compiled_published, self._compiled_push = {}, {}, {}
+        published_counts = set(published_counts)
+        for m in sorted(set(token_counts) | published_counts):
             gemm2 = torch.empty((m * 16, LATENT), dtype=torch.bfloat16, device=device)
             weights = torch.empty((m, 16), dtype=torch.bfloat16, device=device)
             index = torch.empty((m, 16), dtype=torch.int32, device=device)
             shared = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=device)
             up = torch.empty((SHARD, LATENT), dtype=torch.bfloat16, device=device)
             gamma = torch.empty((LATENT,), dtype=torch.bfloat16, device=device)
-            self._compiled[m] = cute.compile(
-                WaveTailKernel(m, rank),
-                *self._args(gemm2, weights, index, shared, up, gamma),
-            )
+            args = self._args(gemm2, weights, index, shared, up, gamma)
+            self._compiled[m] = cute.compile(WaveTailKernel(m, rank), *args)
+            if m in published_counts:
+                self._compiled_published[m] = cute.compile(WaveTailKernel(m, rank, True), *args)
+                self._compiled_push[m] = cute.compile(
+                    SharedPushKernel(m, rank), *self._push_args(shared)
+                )
 
     def supports(self, m: int) -> bool:
         return m in self._compiled
+
+    def _push_args(self, shared):
+        return (
+            to_cute_dynamic_m(shared, mode=0, assumed_align=16),
+            to_cute(self._peers, 16),
+            to_cute(self._state, 16),
+            cuda.CUstream(torch.cuda.current_stream(shared.device).cuda_stream),
+        )
+
+    def push_shared(self, shared: torch.Tensor) -> None:
+        """Send this rank's shared-expert partial ``[M, 7168]`` of a published step (on the current
+        stream, behind the kernel that wrote it); the published launch of that step follows."""
+        self._compiled_push[shared.shape[0]](*self._push_args(shared))
+
+    def publish_target(self, m: int) -> dict | None:
+        """``publish`` geometry for the routed experts of an ``m``-token step that this tail then
+        follows as a published launch (``k31_w4a8_moe_gemm.run_w4a8_moe``; the caller adds the
+        routing), or ``None``."""
+        if m not in self._compiled_published:
+            return None
+        return dict(
+            rank=self.rank,
+            ranks=TP,
+            capacity=CAPACITY,
+            buffers=NUM_LAMPORT_BUFFERS,
+            state=self._state,
+            latent_mc=self._latent_mc,
+        )
 
     def _args(self, gemm2, weights, index, shared, up_shard, gamma):
         return (
@@ -708,9 +802,11 @@ class WaveTail:
 
     def __call__(self, routed, shared, gamma, up_shard) -> None:
         """Launch for ``routed`` (an ``UnfinalizedRoutedOutput``) and this rank's shared-expert
-        partial ``[M, 7168]``; the output lands in the mailbox rows ``[0, M)`` on every rank."""
+        partial ``[M, 7168]``; the output lands in the mailbox rows ``[0, M)`` on every rank.
+        ``routed.published``: the experts multicast the latent fragment (:meth:`publish_target`)."""
         m = routed.expanded_idx_to_permuted_idx.shape[0]
-        self._compiled[m](
+        compiled = self._compiled_published if routed.published else self._compiled
+        compiled[m](
             *self._args(
                 routed.gemm2_permuted,
                 routed.expert_weights,
