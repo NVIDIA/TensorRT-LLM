@@ -84,8 +84,10 @@ class _Core:
         }
 
     def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
+        """Every rank of the group holds this rank's partial here, so the sum is it times the
+        group size."""
         self.allreduced.append(x)
-        return x
+        return x * len(self._dp_group)
 
 
 @pytest.fixture
@@ -143,13 +145,12 @@ def test_attention_dp_step_exchanges_the_rows(collectives):
 
 
 def test_attention_tp_step_sums_the_ranks_partials(collectives):
-    """One allreduce completes both the routed and the shared partials; no row is exchanged."""
+    """The ranks' routed and shared partials are summed over the group; no row is exchanged."""
     core = _Core(attention_dp=False, group=[0, 1, 2, 3], rank=1, moe_ep=4)
     out = _step(torch.ones(4, HIDDEN), core, collectives)
 
     assert not collectives.gather and not collectives.scatter
     assert collectives.runner[0]["routing_logits"].shape[0] == 4
-    assert len(core.allreduced) == 1
-    # 4 from the window + 4 from the shared slice.
-    assert torch.all(core.allreduced[0] == 8.0)
-    assert torch.all(out == 8.0)
+    # Each rank's partial is 4 from the window + 4 from the shared slice, summed over 4 ranks: a
+    # missing or repeated allreduce of either partial gives another value.
+    assert torch.all(out == 32.0)

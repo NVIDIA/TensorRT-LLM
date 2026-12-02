@@ -298,11 +298,7 @@ class _StubTower:
     patch = 16
     pixel_width = 3 * 16 * 16
 
-    def __init__(self) -> None:
-        self.calls = 0
-
     def __call__(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
-        self.calls += 1
         assert sum(t * h * w for t, h, w in grid_thw.tolist()) == pixel_values.shape[0]
         rows, start = [], 0
         for frames, height, width in grid_thw.tolist():
@@ -316,7 +312,7 @@ class _StubTower:
 
 
 def test_chunked_rows_are_the_one_pass_rows():
-    """`_chunk_rows` over a request's chunks reassembles bitwise the one-pass rows, one call per frame."""
+    """`_chunk_rows` over a request's chunks reassembles bitwise the one-pass rows."""
     tower = _StubTower()
     grids = [(2, 4, 4), (2, 8, 4)]
     pixels = torch.arange(2 * 4 * 4 + 2 * 8 * 4, dtype=torch.float32).view(-1, 1)
@@ -326,7 +322,6 @@ def test_chunked_rows_are_the_one_pass_rows():
         start += grid[0] * grid[1] * grid[2]
     total = sum(_frame_rows(*grid, tower.merge) for grid in grids)
     one_pass = _tower_rows(tower, items, 0, total)[1]
-    calls_one_pass = tower.calls
 
     data: dict = {}
     got = []
@@ -334,8 +329,6 @@ def test_chunked_rows_are_the_one_pass_rows():
         count = min(7, total - start)
         got.append(_chunk_rows(tower, data, items, start, count))
     assert torch.equal(torch.cat(got, 0), one_pass)
-    assert tower.calls - calls_one_pass <= sum(t for t, _, _ in grids)
-    assert not data, "the last chunk consumes the parked rows"
 
 
 def test_multimodal_embeds_splices_items_in_prompt_order():

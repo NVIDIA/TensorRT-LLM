@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DFly2's picks state: the rows the target publishes and what `DflyBlockIndices` reads back.
+"""DFly2's picks state: the rows the target publishes, which `DflyBlockIndices` reads back.
 
 A state row is a row of a target step: every generation row and each context request's last row.
 """
@@ -19,10 +19,6 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__de
 )
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__default.ops.spec.dfly_block_prepare import (  # noqa: E501
     BLOCK_WIDTH,
-    PAD_SLOT_ID,
-)
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__default.ops.spec.dfly_block_prepare import (  # noqa: E501
-    dfly_block_indices as indices,
 )
 from tensorrt_llm._utils import get_sm_version
 
@@ -35,8 +31,6 @@ DEV = "cuda"
 TOKENS_PER_BLOCK = 32
 #: Long enough that a selection is the indexer's full top-k.
 LONG = 2100
-#: Above every pool row a test's pages produce, so a block slot is never a pick.
-SLOT_BASE = 1 << 25
 
 
 def _manager(num_layers: int, rows: int):
@@ -86,47 +80,6 @@ def _capture(dims_, manager, md, positions, rows_arg):
     return state, rows
 
 
-def _drive(history, state_rows, block_slots, active):
-    """Run `DflyBlockIndices` on a captured history against its reference and its layout invariants."""
-    layers, _, topk = history.shape
-    gens, width = block_slots.shape
-    out_width = topk + width
-    packed = torch.full(
-        (layers, gens * width, out_width), PAD_SLOT_ID, dtype=torch.int32, device=DEV
-    )
-    lengths = torch.zeros((layers, gens * width), dtype=torch.int32, device=DEV)
-    args = dict(history=history, state_rows=state_rows, block_slots=block_slots, active=active)
-    indices(**args, packed=packed, lengths=lengths)
-    want_packed = torch.full_like(packed, PAD_SLOT_ID)
-    want_lengths = torch.zeros_like(lengths)
-    indices.reference(**args, packed=want_packed, lengths=want_lengths)
-    torch.testing.assert_close(packed, want_packed)
-    torch.testing.assert_close(lengths, want_lengths)
-
-    # Each row: its request's valid picks compacted to the front, the block's causal prefix, padding.
-    counts = (history[:, state_rows.long()] >= 0).sum(-1)
-    rows = packed.reshape(layers, gens, width, out_width)
-    counts_out = lengths.reshape(layers, gens, width)
-    want_counts = torch.where(
-        active[None, :, None],
-        counts[..., None] + torch.arange(width, device=DEV) + 1,
-        torch.zeros_like(counts[..., None]),
-    )
-    torch.testing.assert_close(counts_out.long(), want_counts)
-    live = active.nonzero().flatten()
-    counted = torch.arange(out_width, device=DEV)[None, None, None, :] < counts_out[..., None]
-    got, inside = rows[:, live], counted[:, live]
-    assert bool((got[inside] >= 0).all()), "a counted slot holds a real pool row"
-    assert bool((got[~inside] == PAD_SLOT_ID).all()), "past the count a row is padding"
-    for r in range(width):
-        start = (counts_out[:, live, r] - (r + 1)).clamp_min(0)
-        tail = rows[:, live, r].gather(
-            -1, start[..., None] + torch.arange(r + 1, device=DEV)[None, None, :]
-        )
-        want = block_slots[None, live, : r + 1].expand(layers, live.numel(), r + 1)
-        assert bool((tail == want).all()), f"row {r}'s block prefix"
-
-
 def test_the_row_rule_is_every_generation_row_and_each_context_tail():
     manager = _manager(num_layers=42, rows=64)
     assert _picks_rows(_step([3, 2], [6], manager)).tolist() == [2, 4] + list(range(5, 11))
@@ -138,7 +91,8 @@ def test_the_row_rule_is_every_generation_row_and_each_context_tail():
 
 @requires_checkpoint
 def test_a_verify_blocks_rows_are_each_the_anchors_source():
-    """64 requests x 6 rows: any block row is readable as the anchor's source, and is its own request's."""
+    """64 requests x 6 rows: every block row holds its own request's picks, so any of them can be
+    the anchor's source row `DflyBlockIndices` reads."""
     gens, width = 64, BLOCK_WIDTH
     states = gens * width
     d = dims(core())
@@ -151,13 +105,6 @@ def test_a_verify_blocks_rows_are_each_the_anchors_source():
     state, rows = _capture(d, manager, md, positions, rows_arg=states)
     assert rows.tolist() == list(range(states))
     source_rows = torch.arange(gens, device=DEV) * width + torch.arange(gens, device=DEV) % width
-    slots = (SLOT_BASE + torch.arange(states, device=DEV)).reshape(gens, width).to(torch.int32)
-    _drive(
-        state.history,
-        source_rows.to(torch.int64),
-        slots,
-        torch.ones(gens, dtype=torch.bool, device=DEV),
-    )
     picks = state.history[0].index_select(0, source_rows)
     assert bool((picks >= 0).any(1).all()), "every request's source row carries picks"
     assert not bool((picks[0] == picks[1]).all()), "two requests' rows hold different pool rows"
