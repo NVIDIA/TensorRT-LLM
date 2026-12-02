@@ -702,7 +702,15 @@ class ThrowawayPrefillTopK:
 
         # Invalidate single-request planned key before dispatch so partial failures still replan.
         self._planned_key = None
-        for qb_meta, num_qblocks, m_pad, n_pad, kb_meta, num_kblocks, direct_out in plans:
+        for sub_idx, (
+            qb_meta,
+            num_qblocks,
+            m_pad,
+            n_pad,
+            kb_meta,
+            num_kblocks,
+            direct_out,
+        ) in enumerate(plans):
             self._wrapper.run_batch_fast(
                 q_u8,
                 weights,
@@ -719,6 +727,7 @@ class ThrowawayPrefillTopK:
                 k_src=k_u8,
                 ksf_src=ksf_i32,
                 direct_out=direct_out,
+                reset_status=(sub_idx == 0),
             )
         return True
 

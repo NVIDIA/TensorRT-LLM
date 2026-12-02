@@ -1107,6 +1107,35 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
     assert bool((out_split_bad == -1).all())
     assert int(fresh._wrapper.repair_error.item()) & 16 != 0
 
+    # Two subplans where only the first has an invalid scale: bit 16 must survive the second.
+    fresh._k_stage[2048 : 2048 + 1200].copy_(k_live)
+    fresh._k_scale_stage[2048 : 2048 + 1200].copy_(ks_live)
+    q_two = q[:16]
+    qs_two = q_scale[:16]
+    w_two = weights[:16]
+    out_two = torch.full((16, top_k), -2, dtype=torch.int32, device="cuda")
+    assert fresh.run_batch(
+        q_two,
+        w_two,
+        fresh._k_stage,
+        fresh._k_scale_stage,
+        out_two,
+        pieces_with_koff=[(2048, 8, 1200, 512), (2048, 8, 1200, 2048)],
+        q_scale=qs_two,
+        lpt_sort=False,
+    )
+    torch.cuda.synchronize()
+    assert bool((out_two[:8] == -1).all())
+    assert int(fresh._wrapper.repair_error.item()) & 16 != 0
+    ends_valid_sub = ((2048 + torch.arange(1, 9, device="cuda")) // cr).clamp(max=1200)
+    _assert_valid_topk(
+        out_two[8:],
+        Inputs(q_two[8:], k_live, ks_live, w_two[8:], qs_two[8:], "mxfp4"),
+        ends_valid_sub,
+        top_k,
+        "second valid subplan preserves earlier repair_error bit 16",
+    )
+
     # Runner with max_chunk_size < 8 cleanly declines run_batch before warmup.
     monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK_MAX_CHUNK", "4")
     tiny = ThrowawayPrefillTopK(

@@ -554,6 +554,7 @@ class _CapacitySelectiveTopKPlan:
         k_src=None,
         ksf_src=None,
         direct_out: bool = False,
+        reset_status: bool = True,
     ):
         """Run a packed multi-request batch in a single dynamic K1..K4 launch."""
         from .batched_tw_ops import (
@@ -579,7 +580,8 @@ class _CapacitySelectiveTopKPlan:
 
         def _exec() -> None:
             self._batch_bad_flag.zero_()
-            self._repair_error.zero_()
+            if reset_status:
+                self._repair_error.zero_()
             pack_q_meta_and_validate(
                 q,
                 q_scale,
