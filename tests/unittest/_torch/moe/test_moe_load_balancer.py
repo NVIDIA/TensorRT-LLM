@@ -1025,8 +1025,11 @@ def test_release_skips_empty_active_slot(monkeypatch):
         _remove_host_weights(balancer.shared_memory_base_name)
 
 
-_EXPERTS, _HIDDEN, _INTERMEDIATE = 4, 2048, 2048
+_EXPERTS, _HIDDEN, _INTERMEDIATE = 4, 4096, 4096
 _RELEASE_TIMEOUT_S = 120
+# The VMM chunks of the scratch tiles unbacked slots share, at most one tile of
+# each size in UnbackedSlotMemory::kScratchTileChunks per process.
+_SCRATCH_CHUNKS = 16 + 4 + 1
 
 
 def _vmm_granularity() -> int:
@@ -1225,12 +1228,13 @@ def test_spare_slots_unbacked_while_loading(monkeypatch, meta_init, moe_backend,
     assert with_spares["loaded"] == without["loaded"] == [0, 1]
     assert {"w2_weight", "w3_w1_weight"} <= set(with_spares["unbacked"])
     assert without["unbacked"] == []
-    tolerance = (len(with_spares["unbacked"]) + 1) * _vmm_granularity()
+    tolerance = (len(with_spares["unbacked"]) + 1 +
+                 _SCRATCH_CHUNKS) * _vmm_granularity()
     if quant_algo is None:
         assert with_spares["w2"] == without["w2"] == [1.0, 2.0]
         assert with_spares["unbacked"] == ["w2_weight", "w3_w1_weight"]
         # Two spare slots of w3_w1 and w2 in bfloat16, which loading took before.
-        assert 2 * 3 * _HIDDEN * _INTERMEDIATE * 2 > 4 * tolerance
+        assert 2 * 3 * _HIDDEN * _INTERMEDIATE * 2 > 3 * tolerance
     for key in ("peak", "after"):
         assert abs(with_spares[key] -
                    without[key]) <= tolerance, (key, with_spares[key],
