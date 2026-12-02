@@ -218,17 +218,22 @@ def validate_mrope_positions(
     mrope_config: Mapping[str, torch.Tensor],
     table_size: int,
     max_draft_tokens: int,
+    *,
+    can_finish_disagg_on_first_token: bool,
 ) -> None:
     """Check all prompt axes and the furthest position a decode step may forward."""
     # Helix decode uses global prompt positions even when this rank owns only a slice.
     prompt_length = request.total_input_len_cp
     positions = mrope_config.get("mrope_position_ids")
-    if positions is None:
+    if positions is None or positions.numel() == 0:
         first, last = 0, prompt_length - 1
     else:
         lowest, highest = torch.aminmax(positions)
         first, last = int(lowest), int(highest)
-    if request.max_new_tokens > 1 or request.is_generation_only_request:
+    needs_disagg_decode_check = request.is_generation_only_request and (
+        request.py_beam_width != 1 or not can_finish_disagg_on_first_token
+    )
+    if request.max_new_tokens > 1 or needs_disagg_decode_check:
         delta = mrope_config.get("mrope_position_deltas")
         decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
         # Prefill produces the first token. The final sampled token is never forwarded.
