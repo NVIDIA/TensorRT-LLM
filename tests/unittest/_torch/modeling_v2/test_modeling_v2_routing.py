@@ -631,6 +631,15 @@ def test_a_basic_feature_the_target_declares_unsupported_is_an_error(monkeypatch
         ):
             modeling_v2_resolve(config, _llm_args(mode, enable_chunked_prefill=True))
 
+    # A target the deployment has not opted into is not built, so it is not checked.
+    @disable_v2_by_default
+    class _TargetDisabledByDefault(_Target):
+        pass
+
+    config = _claimed_by(monkeypatch, _TargetDisabledByDefault)
+    llm_args = TorchLlmArgs(model=_DUMMY_MODEL, enable_chunked_prefill=True)
+    assert modeling_v2_resolve(config, llm_args) is None
+
 
 def test_a_functional_feature_the_target_does_not_declare_is_refused(monkeypatch):
     monkeypatch.setattr(AdvancedFunctionalFeature, "_features", [])

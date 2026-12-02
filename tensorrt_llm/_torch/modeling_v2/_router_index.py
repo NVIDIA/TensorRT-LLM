@@ -364,7 +364,7 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     (``_features``). For an architecture without a built-in fallback, ``auto``
     raises ``NoTarget``. In ``require``, these refusals raise ``ValueError``. A
     ``@disable_v2_by_default`` target also falls back when ``modeling_v2`` was
-    left at its default.
+    left at its default, before any check of the target.
     It raises ``ValueError`` in every mode when the deployment turns on a basic
     feature that a step target of the returned class declares it does not serve,
     and it warns when the target it builds does not declare an advanced perf
@@ -385,6 +385,12 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             known = ", ".join(sorted(registered_routes())) or "(none)"
             raise NoTarget(f"no route for this architecture; routed architectures: {known}")
         target = route(config, llm_args, _device_compute_capability())
+        if target in _V2_DISABLED_BY_DEFAULT and not _modeling_v2_set_explicitly(llm_args):
+            logger.info(
+                f"modeling_v2: {target.__name__} fits {arch!r} but is built only when modeling_v2 "
+                "is set; using the built-in implementation"
+            )
+            return None
         if target is not None:
             _refuse_unhonored_moe_tactics(config, target, arch)
             unserved = BasicFeature.gaps(target, config, llm_args)
@@ -413,12 +419,6 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             logger.info(
                 f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
             )
-        return None
-    if target in _V2_DISABLED_BY_DEFAULT and not _modeling_v2_set_explicitly(llm_args):
-        logger.info(
-            f"modeling_v2: {target.__name__} fits {arch!r} but is built only when modeling_v2 "
-            "is set; using the built-in implementation"
-        )
         return None
     if target is not None:
         _RESOLVED_MODES[target] = mode
