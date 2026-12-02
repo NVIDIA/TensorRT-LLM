@@ -258,8 +258,19 @@ def test_runtime_lora_applies_transformer_name_map(tmp_path: Path) -> None:
     torch.testing.assert_close(model.proj.weight, before + torch.tensor([[1.0, 0.0]]))
 
 
-def test_runtime_lora_maps_minimax_h3_turbo_names(tmp_path: Path) -> None:
+@pytest.mark.parametrize("key_prefix", ["", "transformer.", "diffusion_model."])
+@pytest.mark.parametrize("name_map", ["runtime_lora", "modeling_v2"])
+def test_runtime_lora_maps_minimax_h3_turbo_names(
+    tmp_path: Path, key_prefix: str, name_map: str
+) -> None:
+    """Bare and prefixed Turbo keys reach the same trunk, refiner and output layers."""
     model = TinyMiniMaxH3Transformer()
+    if name_map == "modeling_v2":
+        from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
+            map_runtime_lora_names,
+        )
+
+        model.map_runtime_lora_names = map_runtime_lora_names
     with torch.no_grad():
         for module in model.modules():
             if isinstance(module, nn.Linear):
@@ -272,8 +283,8 @@ def test_runtime_lora_maps_minimax_h3_turbo_names(tmp_path: Path) -> None:
     qkv_targets = ("blocks.0.attn", "token_refiner.blocks.0.attn")
     for prefix in qkv_targets:
         for suffix, value in (("to_q", 1.0), ("to_k", 2.0), ("to_v", 3.0)):
-            _add_rank_one_lora_pair(tensors, f"{prefix}.{suffix}", value)
-        _add_rank_one_lora_pair(tensors, f"{prefix}.out_proj", 4.0)
+            _add_rank_one_lora_pair(tensors, f"{key_prefix}{prefix}.{suffix}", value)
+        _add_rank_one_lora_pair(tensors, f"{key_prefix}{prefix}.out_proj", 4.0)
 
     for name, value in (
         ("blocks.0.mlp.fc1", 5.0),
@@ -283,7 +294,7 @@ def test_runtime_lora_maps_minimax_h3_turbo_names(tmp_path: Path) -> None:
         ("token_refiner.blocks.0.mlp.fc2", 9.0),
         ("final_layer.adaln_proj.linear", 10.0),
     ):
-        _add_rank_one_lora_pair(tensors, name, value)
+        _add_rank_one_lora_pair(tensors, f"{key_prefix}{name}", value)
     save_file(tensors, str(lora_path))
 
     report = apply_runtime_lora(model, RuntimeLoRAConfig(path=str(lora_path)))
