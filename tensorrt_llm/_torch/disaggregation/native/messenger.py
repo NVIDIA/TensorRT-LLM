@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from abc import ABC, abstractmethod
 from threading import Event, Lock, Thread
 from typing import Callable, Optional
@@ -30,9 +33,11 @@ class MessengerInterface(ABC):
         ...
 
     @abstractmethod
-    def receive(self) -> list[bytes]:
+    def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
         """
         Receive messages.
+        :param timeout_ms: Maximum wait in milliseconds, or None to wait indefinitely.
+        :raises TimeoutError: If no message arrives within the timeout.
         :return: List of byte messages received.
         """
         ...
@@ -123,7 +128,29 @@ class ZMQMessenger(MessengerInterface):
         else:
             self._socket.send_multipart(messages)
 
-    def receive(self) -> list[bytes]:
+    def try_send(self, messages: list[bytes]) -> bool:
+        """Queue one DEALER message without waiting for transport capacity.
+
+        Args:
+            messages: Complete multipart message to queue.
+
+        Returns:
+            False on backpressure; the caller retains responsibility for retry.
+
+        Raises:
+            ValueError: The messenger is not a DEALER socket.
+        """
+        if self._mode != "DEALER":
+            raise ValueError("try_send requires a DEALER socket")
+        try:
+            self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+        except zmq.Again:
+            return False
+        return True
+
+    def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
+        if timeout_ms is not None and not self._socket.poll(timeout_ms, zmq.POLLIN):
+            raise TimeoutError("Timed out waiting for a peer response")
         return self._socket.recv_multipart()
 
     def start_listener(

@@ -14,6 +14,7 @@ configuration. Merge the router settings into the corresponding server sections:
 ```yaml
 conversation_affinity_header_for_subagents: X-Dynamo-Parent-Session-ID
 subagent_affinity_scope: context
+internal_request_auth_key: <shared-secret>
 
 context_servers:
   router:
@@ -25,6 +26,18 @@ preserves ordinary conversation routing. Choose a dedicated parent-session heade
 supplied by your agent gateway, separate from the headers identifying each agent's
 own conversation.
 
+Set the same `internal_request_auth_key` on the edge and its context/generation
+workers. A combined disaggregated launch propagates this key to its workers;
+independently launched workers need it in their own configuration. Forwarding
+sub-agent affinity requires this key, even while KV-transfer authentication still
+permits a missing key with a transitional warning. The edge rejects an affinity
+configuration without an internal key at startup.
+
+Workers may omit `--server_role`: when no role is configured, affinity
+validation infers context or generation from `disaggregated_params.request_type`.
+The inferred role selects the signature to verify; a valid signature is still
+required. An explicitly configured role takes precedence.
+
 On the context workers, enable conversation affinity in your existing attention-DP
 configuration:
 
@@ -33,6 +46,34 @@ enable_attention_dp: true
 attention_dp_config:
   kv_cache_routing_conversation_affinity: true
 ```
+
+For token-aware placement, add
+`kv_cache_routing_new_conv_placement: least_tokens` under `attention_dp_config`.
+This chooses an eligible ADP rank with the lowest active prompt-token load,
+including input tokens of requests assigned in the current batch. The default
+is `round_robin`; `least_queued` uses active-request counts. `least_prefill`
+balances the prefill still to compute instead of prompt length: a later turn
+of a conversation counts only the tokens appended since its previous prompt,
+which the pinned rank already caches, so multi-turn traffic with long cached
+histories does not make a rank look busy. Existing conversation affinity still
+applies.
+
+By default a later turn whose rank is at its active-request limit overflows to
+another rank, where its prefix is not cached. Under saturation that turns cached
+turns into full prefills. `kv_cache_routing_strict_conversation_affinity: true`
+keeps such a turn queued, in arrival order, until its rank has a slot; requests
+behind it are still admitted. `kv_cache_routing_strict_affinity_max_wait_iters`
+bounds that wait in scheduler iterations (0, the default, waits without limit).
+
+With KV cache manager V2 and chunked prefill, the router can also keep long
+uncached prefills from holding the token budget while short turns wait. It
+estimates each turn's uncached prefill: the tokens added since the
+conversation's previous prompt, or the whole prompt for a first turn. The
+environment variable `TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` schedules a request
+estimated above that many tokens after the other context requests of each
+iteration, and `TLLM_V2_CTX_DEMOTE_MAX_ITERS` bounds how many consecutive
+iterations a request is demoted before it keeps its arrival order (0, the
+default, means no limit). Both default to off.
 
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.
@@ -71,8 +112,23 @@ workers as well. Use `context` scope with conditional disaggregation, which requ
 a KV-cache-aware generation router.
 
 Placement follows the existing conversation routers' behavior. Affinity is best
-effort: a saturated ADP rank can overflow to another rank, and affinity bindings can
-be evicted. Cache reuse depends on matching prompt prefixes and cache availability.
+effort: affinity bindings can be evicted, and by default a request whose home ADP
+rank has no free request slot overflows at once to another rank chosen by
+`kv_cache_routing_new_conv_placement`. Cache reuse depends on matching prompt
+prefixes and cache availability.
+
+To trade queueing delay for reuse on the home rank, set
+`attention_dp_config.kv_cache_routing_home_wait_rounds` (prototype; requires
+`kv_cache_routing_conversation_affinity: true`). A returning conversation (or a
+sub-agent routed by its parent's key) whose home rank is full then stays in the
+waiting queue until a slot frees there, for up to that many scheduling rounds in
+which another rank had room. After that it overflows as above; its conversation
+stays bound to the home rank. While it waits, later requests can be admitted
+ahead of it. With `scheduler_config.waiting_queue_policy: priority`, later
+requests of the same priority can take any rank, and lower-priority requests
+can take other ranks but not the held request's home rank, so each rank still
+admits in priority order. It cannot be combined with
+`kv_cache_routing_strict_conversation_affinity`.
 
 ## Gateway trust boundary
 
@@ -82,7 +138,8 @@ configured header can request affinity to another session's instance and ADP ran
 
 Deployments accepting untrusted requests should place a gateway before
 `trtllm-serve`. The gateway should prune client-supplied copies of the configured
-parent-session header and the internal `x-trtllm-subagent-affinity-id` header,
+parent-session header and the internal `x-trtllm-subagent-affinity-id` and
+`x-trtllm-subagent-affinity-auth` headers,
 then set the parent-session header only for authorized sub-agent requests.
 Keep worker endpoints behind this trusted boundary as well. Each agent's own
 session ID should continue to identify its independent conversation.
@@ -91,9 +148,19 @@ session ID should continue to identify its independent conversation.
 
 The disagg edge reads the configured parent header into an internal routing key.
 The conversation router uses that key to select the parent's instance, and the HTTP
-client forwards it as `x-trtllm-subagent-affinity-id`. The worker places the key in
-`SchedulingParams.subagent_affinity_id` for the conversation-aware ADP router.
+client forwards it as `x-trtllm-subagent-affinity-id` with a separate HMAC signature
+in `x-trtllm-subagent-affinity-auth`. Context/generation workers validate the
+signature before placing the key in `SchedulingParams.subagent_affinity_id` for
+the conversation-aware ADP router. The signature binds the hint to the worker
+role, model, child's conversation ID, request type, and disaggregated request ID.
+Ordinary aggregated requests with neither a configured worker role nor a
+context/generation request type ignore the affinity header and retain ordinary
+conversation routing. Worker requests carrying unsigned or invalid affinity are
+rejected, including requests sent to workers without an explicit role.
 
 The child's conversation ID continues to identify its own history throughout this
 path. The internal affinity field is excluded from the serialized request body;
 older workers can ignore the new header during a rolling deployment.
+Upgrade edges before workers: upgraded workers reject affinity headers from
+older edges that do not sign them. The existing KV-transfer authentication
+signature remains unchanged.

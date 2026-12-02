@@ -42,9 +42,6 @@ class LlmLauncherEnvs(StrEnum):
     TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR = "TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR"
     TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY = "TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY"
 
-    # Whether to use periodical responses handler in await_responses
-    TLLM_EXECUTOR_PERIODICAL_RESP_IN_AWAIT = "TLLM_EXECUTOR_PERIODICAL_RESP_IN_AWAIT"
-
 
 _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY: bytes | None = None
 _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -136,6 +133,61 @@ def has_event_loop() -> bool:
 
 class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
+
+
+# Machine-readable error code the OpenAI-compatible server attaches to
+# over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
+CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
+
+
+def context_length_exceeded_message(max_context_length: int,
+                                    num_prompt_tokens: int) -> str:
+    """Client-facing message for a prompt that exceeds the model context.
+
+    Mirrors OpenAI's wording so agent frameworks that pattern-match it (to
+    trigger context compaction) work unchanged. Keep in sync with
+    ``is_context_length_exceeded_message``.
+    """
+    return (
+        f"This model's maximum context length is {max_context_length} tokens. "
+        f"However, your messages resulted in {num_prompt_tokens} tokens. "
+        "Please reduce the length of the messages.")
+
+
+def check_prompt_capacity(num_prompt_tokens: int, max_prompt_len: int) -> None:
+    """Raise ValueError with the context-length message for a prompt longer than max_prompt_len."""
+    if num_prompt_tokens > max_prompt_len:
+        raise ValueError(
+            context_length_exceeded_message(
+                max_context_length=max_prompt_len,
+                num_prompt_tokens=num_prompt_tokens))
+
+
+_CONTEXT_LENGTH_EXCEEDED_RE = re.compile(
+    r"This model's maximum context length is (\d+) tokens\. "
+    r"However, your messages resulted in (\d+) tokens\.")
+
+
+def context_length_exceeded_counts(message: str) -> tuple[int, int] | None:
+    """``(max_context_length, num_prompt_tokens)`` of a ``context_length_exceeded_message``.
+
+    None if ``message`` contains none. Searched for like
+    ``is_context_length_exceeded_message`` does.
+    """
+    match = _CONTEXT_LENGTH_EXCEEDED_RE.search(message)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def is_context_length_exceeded_message(message: str) -> bool:
+    """True if ``message`` contains a ``context_length_exceeded_message``.
+
+    Substring search rather than equality: the message crosses the executor
+    IPC boundary as a plain string (``RequestError``) and may arrive wrapped
+    in extra context.
+    """
+    return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 
 
 class EngineDeadError(RuntimeError):
@@ -295,6 +347,15 @@ def multi_frontend_request_addr(ipc_dir: str) -> str:
 def multi_frontend_result_addr(ipc_dir: str, frontend_id: int) -> str:
     """The result lane bound by a frontend; worker/postproc PUSH-connect."""
     return f"ipc://{os.path.join(ipc_dir, f'result_{frontend_id}.sock')}"
+
+
+class PackedResponses(NamedTuple):
+    """Final responses of one attention-DP rank, pickled once for the proxy.
+
+    The leader forwards ``payload`` unopened and forgets ``client_ids``.
+    """
+    client_ids: list[int]
+    payload: bytes
 
 
 def is_llm_response(instance):

@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
@@ -18,14 +18,29 @@ from tensorrt_llm.quantization.modelopt_config import (
 )
 
 from ...pyexecutor.resource_manager import DataType
-from .quantization_for_cold_page import ColdPageQuantizationCompression
+from .quantization_for_cold_page import (
+    _DEEPSEEK_V4_COMPRESS,
+    _DEEPSEEK_V4_CSA_ROLES,
+    _DEEPSEEK_V4_HCA_ROLES,
+    _DEEPSEEK_V4_NOPE_DIM,
+    _DEEPSEEK_V4_ROW_STRIDE,
+    _RUNTIME_TYPES,
+    ColdPageQuantizationCompression,
+    _ColdPageBufferLayout,
+    _ColdPageCodecState,
+    _ColdPageLayerLayout,
+)
 
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 
-_LayerScales = tuple[tuple[float, float], tuple[float, float]]
+_ScalePair = tuple[float, float]
+_LayerScales = dict[str, _ScalePair]
 
-_IDENTITY_NVFP4_SCALES: _LayerScales = ((1.0, 1.0), (1.0, 1.0))
+_IDENTITY_NVFP4_SCALE: _ScalePair = (1.0, 1.0)
 _MODEL_OPT_LANGUAGE_KV_SCALE_KEY = re.compile(
     r"^model(?:\.language_model)?\.layers\.(?P<layer_id>\d+)\.self_attn\."
     r"(?P<kind>[kv])_proj\.(?P=kind)_scale$"
@@ -37,10 +52,11 @@ _ELEMENTS_PER_HALF_GROUP = 8
 _MAX_HALF_GROUPS_PER_TILE = 2048
 _MAX_BUFFERS_PER_LAUNCH = 256
 _WIDE_FIELDS = 6
-_INTEGER_FIELDS = 5
+_INTEGER_FIELDS = 7
 _SCALE_FIELDS = 4
 _NVFP4_TRANSFORM = 0
 _LOSSLESS_TRANSFORM = 1
+_NVFP4_RESIDUAL_TRANSFORM = 2
 
 
 @dataclass(frozen=True)
@@ -52,18 +68,11 @@ class _Nvfp4Scales:
 
 
 @dataclass(frozen=True)
-class _Nvfp4BufferLayout:
-    role: str
+class _Nvfp4BufferLayout(_ColdPageBufferLayout):
+    """A hot buffer with NVFP4 scales; a buffer without scales is stored unchanged."""
+
     scales: _Nvfp4Scales | None = None
-
-
-@dataclass(frozen=True)
-class _Nvfp4LayerLayout:
-    layer_id: int
-    num_kv_heads: int
-    tokens_per_page: int
-    head_dim: int
-    buffers: tuple[_Nvfp4BufferLayout, ...]
+    rope_residual_elements: int = 0
 
 
 @dataclass(frozen=True)
@@ -76,16 +85,6 @@ class _Nvfp4ColdPageMetadata:
     num_buffers: int
     max_half_groups_per_tile: int
     cold_page_bytes: int
-
-
-@dataclass
-class _Nvfp4ColdPageCodecState:
-    """NVFP4 state owned by one target, draft, or retry codec."""
-
-    layer_layouts: dict[int, _Nvfp4LayerLayout]
-    layer_ids: tuple[int, ...]
-    runtime_type: int
-    lifecycle_metadata: tuple[_Nvfp4ColdPageMetadata, ...] = field(init=False)
 
 
 def _load_modelopt_nvfp4_scales(
@@ -139,31 +138,121 @@ def _load_modelopt_nvfp4_scales(
 
     result: dict[int, _LayerScales] = {}
     for layer_id, layer_values in values.items():
-        k_values, v_values = layer_values["k"], layer_values["v"]
-        if not k_values or not v_values:
-            raise ValueError(f"ModelOpt KV scales for layer {layer_id} must contain both K and V")
-        quant_orig = (max(k_values), max(v_values))
-        orig_quant = (1.0 / quant_orig[0], 1.0 / quant_orig[1])
-        stored_scales = torch.tensor(
-            (*orig_quant, *quant_orig), dtype=torch.float32, device="cpu"
-        ).tolist()
-        if any(not math.isfinite(value) or value <= 0.0 for value in stored_scales):
-            raise ValueError(
-                f"ModelOpt KV scales for layer {layer_id} are not representable as float32"
-            )
-        result[layer_id] = (
-            (stored_scales[0], stored_scales[1]),
-            (stored_scales[2], stored_scales[3]),
-        )
+        stored: _LayerScales = {}
+        for role in ("k", "v"):
+            if not layer_values[role]:
+                continue
+            quant_orig = max(layer_values[role])
+            stored_scales = torch.tensor(
+                (1.0 / quant_orig, quant_orig), dtype=torch.float32, device="cpu"
+            ).tolist()
+            if any(not math.isfinite(value) or value <= 0.0 for value in stored_scales):
+                raise ValueError(
+                    f"ModelOpt {role.upper()} scale for layer {layer_id} "
+                    "is not representable as float32"
+                )
+            stored[role] = (stored_scales[0], stored_scales[1])
+        result[layer_id] = stored
     return result
 
 
 class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
     """NVFP4 layout, calibration metadata, and CUDA dispatch."""
 
-    def __init__(self, config: "ColdPageQuantizationCompressionConfig") -> None:
-        super().__init__(config)
+    _FORMAT_NAME = "NVFP4"
+    _RANGE_ALIGNMENT = _ELEMENTS_PER_SCALE
+    _RANGE_ALIGNMENT_UNIT = "NVFP4 scale groups"
+
+    def __init__(
+        self,
+        config: "ColdPageQuantizationCompressionConfig",
+        *,
+        pretrained_config: "PretrainedConfig",
+    ) -> None:
+        super().__init__(config, pretrained_config=pretrained_config)
         self._model_scales = _load_modelopt_nvfp4_scales(config.scale_checkpoint_path)
+        self._nvfp4_residual_dim = config.nvfp4_residual_dim
+
+    def _build_deepseek_v4_layer_layouts(
+        self,
+        cache_config: object,
+        *,
+        attention_layers: Sequence["AttentionLayerConfig"],
+        pp_layers: Sequence[int],
+        runtime_type: int,
+        is_draft: bool,
+        skip_rope: bool,
+    ) -> dict[int, _ColdPageLayerLayout | None]:
+        """Build layouts for DeepSeek-V4 lifecycles; None selects lossless fallback."""
+
+        roles_by_layer, has_csa_cache, model_layers = self._deepseek_v4_model_layers(
+            attention_layers, pp_layers
+        )
+        layouts: dict[int, _ColdPageLayerLayout | None] = {}
+        for layer in attention_layers:
+            layer_id = int(layer.layer_id)
+            buffer_roles = roles_by_layer.get(layer_id)
+            if buffer_roles is None:
+                continue
+            if buffer_roles != _DEEPSEEK_V4_CSA_ROLES:
+                layout = None
+                if has_csa_cache and buffer_roles == _DEEPSEEK_V4_HCA_ROLES:
+                    layout = _ColdPageLayerLayout(
+                        layer_id=layer_id,
+                        num_kv_heads=0,
+                        tokens_per_page=0,
+                        raw_row_stride_elements=0,
+                        buffers=tuple(
+                            _Nvfp4BufferLayout(role=str(buffer.role)) for buffer in layer.buffers
+                        ),
+                    )
+                layouts[layer_id] = layout
+                continue
+
+            tokens_per_page = self._deepseek_v4_csa_tokens_per_page(
+                cache_config, layer, runtime_type=runtime_type
+            )
+
+            scale = _IDENTITY_NVFP4_SCALE
+            if not is_draft:
+                model_scales = self._model_scales.get(model_layers[layer_id])
+                if model_scales:
+                    if "k" not in model_scales:
+                        raise ValueError(
+                            "DeepSeek-V4 NVFP4 cold pages require a K scale when "
+                            "model-layer scale metadata is present"
+                        )
+                    scale = model_scales["k"]
+
+            # A compressed row is 448 NoPE elements followed by 64 RoPE elements.
+            range_start, range_elements = self._calculate_quantized_range(
+                _DEEPSEEK_V4_ROW_STRIDE,
+                skip_rope=skip_rope,
+                rope=(_DEEPSEEK_V4_NOPE_DIM, _DEEPSEEK_V4_ROW_STRIDE - _DEEPSEEK_V4_NOPE_DIM),
+                buffer_name=f"cold-page layer {layer_id} {_DEEPSEEK_V4_COMPRESS}",
+            )
+            layouts[layer_id] = _ColdPageLayerLayout(
+                layer_id=layer_id,
+                num_kv_heads=1,
+                tokens_per_page=tokens_per_page,
+                raw_row_stride_elements=_DEEPSEEK_V4_ROW_STRIDE,
+                buffers=tuple(
+                    _Nvfp4BufferLayout(
+                        role=str(buffer.role),
+                        scales=_Nvfp4Scales(*scale),
+                        quantized_range_start=range_start,
+                        quantized_range_elements=range_elements,
+                        rope_residual_elements=(
+                            self._nvfp4_residual_dim if not skip_rope and not is_draft else 0
+                        ),
+                    )
+                    if str(buffer.role) == _DEEPSEEK_V4_COMPRESS
+                    else _Nvfp4BufferLayout(role=str(buffer.role))
+                    for buffer in layer.buffers
+                ),
+            )
+
+        return layouts
 
     def build_codec_state(
         self,
@@ -174,14 +263,10 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         num_kv_heads_per_layer: Sequence[int],
         head_dim_per_layer: Sequence[int],
         is_draft: bool = False,
-    ) -> _Nvfp4ColdPageCodecState:
+    ) -> _ColdPageCodecState:
         from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 
-        runtime_type = {
-            DataType.HALF: 0,
-            DataType.BF16: 1,
-            DataType.FP8: 2,
-        }.get(runtime_dtype)
+        runtime_type = _RUNTIME_TYPES.get(runtime_dtype)
         attention_layers = [
             layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)
         ]
@@ -191,9 +276,28 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 f"Attention KV, not {runtime_dtype}"
             )
 
+        skip_rope = self._skip_rope(is_draft)
+
+        deepseek_v4_layouts = {}
+        if self.pretrained_config.model_type == "deepseek_v4":
+            deepseek_v4_layouts = self._build_deepseek_v4_layer_layouts(
+                cache_config,
+                attention_layers=attention_layers,
+                pp_layers=pp_layers,
+                runtime_type=runtime_type if runtime_type is not None else 0,
+                is_draft=is_draft,
+                skip_rope=skip_rope,
+            )
+
         layer_layouts = []
         for layer in attention_layers:
             layer_id = int(layer.layer_id)
+            if layer_id in deepseek_v4_layouts:
+                layout = deepseek_v4_layouts[layer_id]
+                if layout is not None:
+                    layer_layouts.append(layout)
+                continue
+
             buffer_roles = {str(buffer.role) for buffer in layer.buffers}
             if "key" not in buffer_roles:
                 raise NotImplementedError(
@@ -201,12 +305,15 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 )
 
             compressed_roles = ("key", "value") if "value" in buffer_roles else ("key",)
-            if len(compressed_roles) == 2 and not is_draft:
-                orig_quant, quant_orig = self._model_scales.get(
-                    int(pp_layers[layer_id]), _IDENTITY_NVFP4_SCALES
+            model_scales = None if is_draft else self._model_scales.get(int(pp_layers[layer_id]))
+            if model_scales and set(model_scales) != {"k", "v"}:
+                raise ValueError(
+                    f"ModelOpt KV scales for layer {pp_layers[layer_id]} must contain both K and V"
                 )
+            if len(compressed_roles) == 2 and model_scales:
+                scales = tuple(model_scales[role] for role in ("k", "v"))
             else:
-                orig_quant, quant_orig = _IDENTITY_NVFP4_SCALES
+                scales = (_IDENTITY_NVFP4_SCALE,) * len(compressed_roles)
 
             num_kv_heads = int(num_kv_heads_per_layer[layer_id])
             tokens_per_page = int(cache_config.tokens_per_block)
@@ -215,10 +322,18 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 raise ValueError(
                     f"NVFP4 cold pages require head_dim divisible by 16, got {head_dim}"
                 )
+            key_range = self._calculate_quantized_range(
+                head_dim,
+                skip_rope=skip_rope,
+                key_only=compressed_roles == ("key",),
+                buffer_name=f"cold-page layer {layer_id} key",
+            )
             buffer_layouts = [
                 _Nvfp4BufferLayout(
                     role=role,
-                    scales=_Nvfp4Scales(orig_quant[index], quant_orig[index]),
+                    scales=_Nvfp4Scales(*scales[index]),
+                    quantized_range_start=key_range[0] if role == "key" else 0,
+                    quantized_range_elements=key_range[1] if role == "key" else head_dim,
                 )
                 for index, role in enumerate(compressed_roles)
             ]
@@ -228,24 +343,24 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                     buffer_layouts.append(_Nvfp4BufferLayout(role=role))
 
             layer_layouts.append(
-                _Nvfp4LayerLayout(
+                _ColdPageLayerLayout(
                     layer_id=layer_id,
                     num_kv_heads=num_kv_heads,
                     tokens_per_page=tokens_per_page,
-                    head_dim=head_dim,
+                    raw_row_stride_elements=head_dim,
                     buffers=tuple(buffer_layouts),
                 )
             )
 
         layouts_by_layer = {layout.layer_id: layout for layout in layer_layouts}
-        return _Nvfp4ColdPageCodecState(
+        return _ColdPageCodecState(
             layer_layouts=layouts_by_layer,
             layer_ids=tuple(sorted(layouts_by_layer)),
             runtime_type=runtime_type if runtime_type is not None else 0,
         )
 
     def build_lifecycle_metadata(
-        self, codec_state: _Nvfp4ColdPageCodecState, lifecycle: object
+        self, codec_state: _ColdPageCodecState, lifecycle: object
     ) -> _Nvfp4ColdPageMetadata:
         wide_rows: list[list[int]] = []
         integer_rows: list[list[int]] = []
@@ -258,18 +373,32 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
             expected_roles = {buffer.role for buffer in layout.buffers}
             if set(hot_buffers) != expected_roles:
                 raise ValueError(f"Cold-page layer {layer_id} roles do not match its KVCM layout")
-            elements = layout.num_kv_heads * layout.tokens_per_page * layout.head_dim
             element_bytes = 1 if codec_state.runtime_type == 2 else 2
-            expected_raw_bytes = elements * element_bytes
-            half_groups = elements // _ELEMENTS_PER_HALF_GROUP
-            compressed_count = sum(buffer.scales is not None for buffer in layout.buffers)
-            packed_bytes = elements // _ELEMENTS_PER_BYTE
-            scale_bytes = elements // _ELEMENTS_PER_SCALE
-            layer_start = cold_page_bytes
-            scale_start = layer_start + compressed_count * packed_bytes
-            cursor = scale_start + compressed_count * scale_bytes
+            rows = layout.num_kv_heads * layout.tokens_per_page
+            stride = layout.raw_row_stride_elements
+            expected_raw_bytes = rows * stride * element_bytes
 
-            compressed_index = 0
+            # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
+            # per compressed buffer][buffers copied whole][16-byte padding].
+            compressed = [buffer for buffer in layout.buffers if buffer.scales is not None]
+            packed_bytes = {
+                buffer.role: rows
+                * (buffer.quantized_range_elements + buffer.rope_residual_elements)
+                // _ELEMENTS_PER_BYTE
+                for buffer in compressed
+            }
+            scale_and_lossless_bytes = {
+                buffer.role: rows
+                * (buffer.quantized_range_elements + buffer.rope_residual_elements)
+                // _ELEMENTS_PER_SCALE
+                + rows * (stride - buffer.quantized_range_elements) * element_bytes
+                for buffer in compressed
+            }
+            layer_start = cold_page_bytes
+            data_cursor = layer_start
+            scale_cursor = layer_start + sum(packed_bytes.values())
+            cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
+
             for buffer in layout.buffers:
                 is_compressed = buffer.scales is not None
                 hot = hot_buffers[buffer.role]
@@ -280,15 +409,16 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                     raise ValueError("Cold-page hot buffer has invalid address or size")
 
                 if is_compressed:
-                    data_offset = layer_start + compressed_index * packed_bytes
-                    scale_offset = scale_start + compressed_index * scale_bytes
-                    compressed_index += 1
+                    data_offset, scale_offset = data_cursor, scale_cursor
+                    data_cursor += packed_bytes[buffer.role]
+                    scale_cursor += scale_and_lossless_bytes[buffer.role]
                     if raw_bytes != expected_raw_bytes:
                         raise ValueError("Hot buffer size does not match NVFP4 geometry")
                     if raw_base % 16 or raw_slot_bytes % 16:
                         raise ValueError(
                             "NVFP4 hot address and Slot stride must be 16-byte aligned"
                         )
+                    half_groups = rows * buffer.quantized_range_elements // _ELEMENTS_PER_HALF_GROUP
                     max_half_groups_per_tile = max(
                         max_half_groups_per_tile,
                         min(half_groups, _MAX_HALF_GROUPS_PER_TILE),
@@ -297,6 +427,10 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                     data_offset = cursor
                     scale_offset = 0
                     cursor += raw_bytes
+
+                transform = _NVFP4_TRANSFORM if is_compressed else _LOSSLESS_TRANSFORM
+                if buffer.rope_residual_elements:
+                    transform = _NVFP4_RESIDUAL_TRANSFORM
 
                 wide_rows.append(
                     [
@@ -311,10 +445,12 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 integer_rows.append(
                     [
                         0,
-                        _NVFP4_TRANSFORM if is_compressed else _LOSSLESS_TRANSFORM,
+                        transform,
                         layout.num_kv_heads if is_compressed else 0,
                         layout.tokens_per_page if is_compressed else 0,
-                        layout.head_dim if is_compressed else 0,
+                        buffer.quantized_range_elements if is_compressed else 0,
+                        stride if is_compressed else 0,
+                        buffer.quantized_range_start if is_compressed else 0,
                     ]
                 )
                 buffer_scales = buffer.scales if is_compressed else _Nvfp4Scales(1.0, 1.0)
@@ -363,7 +499,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
     def encode_cold_pages(
         self,
-        codec_state: _Nvfp4ColdPageCodecState,
+        codec_state: _ColdPageCodecState,
         lifecycle_index: int,
         cold_base: int,
         page_indices: int,
@@ -389,7 +525,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
     def decode_cold_pages(
         self,
-        codec_state: _Nvfp4ColdPageCodecState,
+        codec_state: _ColdPageCodecState,
         lifecycle_index: int,
         cold_base: int,
         page_indices: int,

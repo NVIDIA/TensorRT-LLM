@@ -13,7 +13,7 @@ module.
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
@@ -24,6 +24,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_scatter import (
     fused_write_layer_caches,
+    fused_write_layer_caches_nvfp4,
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
@@ -32,11 +33,129 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     write_kv_slots,
 )
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import MsaDecodeSpan
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.triton_sparse_decode import (
+    minimax_m3_sparse_attn_decode,
+)
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import (
+    MiniMaxM3MsaSparseAttentionMetadata,
+    MsaDecodeSpan,
+)
 from tensorrt_llm._torch.attention.backends.sparse.registry import _resolve_minimax_m3_backend_cls
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "tail_in_forward", [True, False], ids=["tail_in_forward", "tail_in_prepare"]
+)
+@pytest.mark.parametrize("empty_state", ["empty_batch", "no_requests", "no_lengths"])
+def test_msa_metadata_clears_padded_cache_slot_tail(
+    monkeypatch: pytest.MonkeyPatch, empty_state: str, tail_in_forward: bool
+) -> None:
+    """A smaller replay must not reuse the previous step's live cache slots."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
+
+    monkeypatch.setattr(msa_backend, "maybe_pin_memory", lambda tensor: tensor)
+    monkeypatch.setattr(msa_backend, "TAIL_FILL_IN_FORWARD", tail_in_forward)
+    metadata_cls = MiniMaxM3MsaSparseAttention.Metadata
+    metadata = metadata_cls.__new__(metadata_cls)
+    metadata._msa_buffers_ready = True
+    metadata.request_ids = [0]
+    metadata.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=4,
+        get_buffers=lambda layer_idx: torch.empty(1),
+        get_block_ids_per_seq=lambda request_ids: torch.tensor([[3]], dtype=torch.int32),
+    )
+    metadata.msa_out_cache_loc = torch.full((4,), 99, dtype=torch.int32)
+    metadata.msa_block_table = torch.zeros((1, 1), dtype=torch.int32)
+    metadata.msa_seq_lens_cuda = torch.zeros(1, dtype=torch.int32)
+    metadata.msa_subpage_block_table = None
+    metadata._msa_runs_no_fmha = lambda: True
+    metadata._msa_kv_lens_may_change = lambda: False
+    original_ptr = metadata.msa_out_cache_loc.data_ptr()
+
+    for count in (4, 2, 0, 1):
+        metadata._msa_qo_lens_cpu = torch.tensor([count], dtype=torch.int32)
+        metadata._msa_kv_lens_cpu = metadata._msa_qo_lens_cpu.clone()
+        metadata._msa_qo_offset_cpu = torch.zeros(1, dtype=torch.int32)
+        # What the base seq_lens setter would derive; the cache writers read the
+        # live count off it.
+        metadata._num_tokens = count
+        metadata._build_msa_fields()
+        # TAIL_FILL_IN_FORWARD: the forward (on_update_kv_lens) fills the tail before anything reads it.
+        metadata._fill_tail_in_forward()
+        assert metadata.msa_out_cache_loc.tolist() == list(range(12, 12 + count)) + [-1] * (
+            4 - count
+        )
+        assert metadata.msa_out_cache_loc.data_ptr() == original_ptr
+        assert metadata._msa_fields_ready
+
+    if empty_state == "empty_batch":
+        metadata.request_ids = []
+        metadata._msa_qo_lens_cpu = torch.empty(0, dtype=torch.int32)
+    elif empty_state == "no_requests":
+        metadata.request_ids = None
+    else:
+        metadata._msa_qo_lens_cpu = None
+    metadata._build_msa_fields()
+    assert metadata.msa_out_cache_loc.tolist() == [-1] * 4
+
+
+@pytest.mark.cpu_only
+def test_msa_metadata_stages_query_rows_for_dynamic_kv_lens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Speculative steps stage each query token's request row and offset, refreshed every step."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
+
+    monkeypatch.setattr(msa_backend, "maybe_pin_memory", lambda tensor: tensor)
+    metadata_cls = MiniMaxM3MsaSparseAttention.Metadata
+    metadata = metadata_cls.__new__(metadata_cls)
+    metadata._msa_buffers_ready = True
+    # One four-token page per request, page id 10 + request id.
+    metadata.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=4,
+        get_buffers=lambda layer_idx: torch.empty(1),
+        get_block_ids_per_seq=lambda request_ids: torch.tensor(
+            [[10 + request_id] for request_id in request_ids], dtype=torch.int32
+        ),
+    )
+    max_batch, max_tokens = 4, 8
+    metadata.msa_out_cache_loc = torch.full((max_tokens,), 99, dtype=torch.int32)
+    metadata.msa_block_table = torch.zeros((max_batch, 1), dtype=torch.int32)
+    metadata.msa_seq_lens_cuda = torch.zeros(max_batch, dtype=torch.int32)
+    metadata.msa_q_batch_row = torch.full((max_tokens,), 99, dtype=torch.int32)
+    metadata.msa_q_intra = torch.full((max_tokens,), 99, dtype=torch.int32)
+    metadata.msa_kv_lens_staged = torch.zeros(max_batch, dtype=torch.int32)
+    metadata.msa_subpage_block_table = None
+    metadata._msa_runs_no_fmha = lambda: True
+    metadata._msa_kv_lens_may_change = lambda: True
+
+    # The second step is shorter, so a missed refresh would leave the first step's rows behind.
+    for qo_lens in ([3, 0, 1, 2], [1, 2, 0]):
+        batch = len(qo_lens)
+        total = sum(qo_lens)
+        metadata.request_ids = list(range(batch))
+        metadata._msa_qo_lens_cpu = torch.tensor(qo_lens, dtype=torch.int32)
+        # One cached token ahead of each request's new ones.
+        metadata._msa_kv_lens_cpu = metadata._msa_qo_lens_cpu + 1
+        metadata._msa_qo_offset_cpu = torch.ones(batch, dtype=torch.int32)
+        metadata._num_tokens = total
+        metadata._build_msa_fields()
+
+        expected_rows, expected_offsets = [], []
+        for row, qo_len in enumerate(qo_lens):
+            for offset in range(qo_len):
+                expected_rows.append(row)
+                expected_offsets.append(offset)
+        assert metadata._msa_fields_ready
+        assert metadata._msa_kv_lens_dynamic
+        assert metadata.msa_q_batch_row[:total].tolist() == expected_rows
+        assert metadata.msa_q_intra[:total].tolist() == expected_offsets
+        assert metadata.msa_kv_lens_staged[:batch].tolist() == [n + 1 for n in qo_lens]
 
 
 def test_msa_package_availability_installs_cutlass_compatibility_aliases(monkeypatch):
@@ -158,7 +277,7 @@ def test_cache_manager_honors_executor_sparse_attention_config(
         del args, kwargs
         self.is_disagg = False
         self.dtype = base_dtype
-        self.layer_offsets = {}
+        self.layer_offsets = {3: 0}
 
     def fake_get_index_k_buffer(self, layer_idx, **kwargs):
         del self, layer_idx
@@ -168,7 +287,8 @@ def test_cache_manager_honors_executor_sparse_attention_config(
     monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
     monkeypatch.setattr(KVCacheManagerV2, "get_index_k_buffer", fake_get_index_k_buffer)
     monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "_compute_num_total_slots", lambda self: 0)
-    sparse_config = SimpleNamespace(
+    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "get_buffers", lambda self, *args: None)
+    sparse_config = MiniMaxM3SparseAttentionConfig.model_construct(
         sparse_index_dim=configured_sparse_index_dim,
         indexer_kv_dtype=indexer_kv_dtype,
     )
@@ -186,11 +306,160 @@ def test_cache_manager_honors_executor_sparse_attention_config(
     assert observed_index_buffer_args["dtype"] is expected_dtype
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("capability", [(8, 0), (9, 0), (12, 0)])
+def test_nvfp4_sparse_decode_rejects_unsupported_device(
+    monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
+) -> None:
+    """Unsupported devices fail before NVFP4 quantization or Triton compilation."""
+    get_capability = Mock(spec_set=torch.cuda.get_device_capability, return_value=capability)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", get_capability)
+    q = torch.empty((1, 8, 128), dtype=torch.bfloat16)
+    kv = torch.empty((1, 1, 128, 64), dtype=torch.uint8)
+    block_scale = torch.empty((1, 1, 128, 8), dtype=torch.uint8)
+    global_scale = torch.ones(1)
+
+    with pytest.raises(NotImplementedError, match="NVFP4 sparse decode requires SM100/SM103/SM107"):
+        minimax_m3_sparse_attn_decode(
+            q,
+            kv,
+            kv,
+            torch.zeros((1, 1, 1), dtype=torch.int32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.ones(1, dtype=torch.int32),
+            sm_scale=128**-0.5,
+            output=torch.empty_like(q),
+            decode_query_len=1,
+            k_block_scale=block_scale,
+            v_block_scale=block_scale,
+            k_global_scale=global_scale,
+            v_global_scale=global_scale,
+        )
+    get_capability.assert_called_once_with(q.device)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+def test_nvfp4_sparse_decode_admits_the_sm100_family(
+    monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
+) -> None:
+    """SM100-family devices, Rubin included, pass the device check and reach
+    input validation, which here rejects the missing scales."""
+    get_capability = Mock(spec_set=torch.cuda.get_device_capability, return_value=capability)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", get_capability)
+    q = torch.empty((1, 8, 128), dtype=torch.bfloat16)
+    kv = torch.empty((1, 1, 128, 64), dtype=torch.uint8)
+
+    with pytest.raises(ValueError, match="needs all four"):
+        minimax_m3_sparse_attn_decode(
+            q,
+            kv,
+            kv,
+            torch.zeros((1, 1, 1), dtype=torch.int32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.ones(1, dtype=torch.int32),
+            sm_scale=128**-0.5,
+            output=torch.empty_like(q),
+            decode_query_len=1,
+            k_block_scale=torch.empty((1, 1, 128, 8), dtype=torch.uint8),
+        )
+    get_capability.assert_called_once_with(q.device)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("indexer_kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("implementation", ["msa", "triton"])
+def test_index_k_views_are_fullgraph_safe(
+    monkeypatch: pytest.MonkeyPatch, indexer_kv_dtype: str, implementation: str
+) -> None:
+    """Compiled cache reads/writes preserve per-layer and per-manager aliases."""
+    dtype = torch.float8_e4m3fn if indexer_kv_dtype == "fp8" else torch.bfloat16
+    pools = []
+
+    def fake_base_init(self: KVCacheManagerV2, *args: object, **kwargs: object) -> None:
+        self.is_disagg = False
+        self.dtype = DataType.BF16
+        # Dense layer 0 and draft layer 60 have no INDEX_KEY; sparse layer 5
+        # is non-local. Two local sparse layers share an interleaved pool.
+        self.layer_offsets = {0: 0, 3: 1, 4: 2, 60: 3}
+        self._test_index_pool = torch.zeros((3, 2, 4, 1, 8), dtype=dtype)
+        pools.append(self._test_index_pool)
+
+    @torch.compiler.disable
+    def resolve_index_view(
+        self: KVCacheManagerV2, layer_idx: int, **kwargs: object
+    ) -> torch.Tensor:
+        # Model the eager-only nanobind/TensorWrapper boundary. Entering this
+        # resolver from forward must fail with fullgraph=True.
+        view = self._test_index_pool[:, layer_idx - 3]
+        return view.permute(0, 2, 1, 3) if kwargs["kv_layout"] == "HND" else view
+
+    monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
+    monkeypatch.setattr(KVCacheManagerV2, "get_index_k_buffer", resolve_index_view)
+    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "_compute_num_total_slots", lambda self: 0)
+    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "get_buffers", lambda self, *args: None)
+    config = MiniMaxM3SparseAttentionConfig.model_construct(
+        implementation=implementation, indexer_kv_dtype=indexer_kv_dtype
+    )
+    managers = [
+        MiniMaxM3KVCacheManagerV2(
+            num_layers=61,
+            sparse_layer_ids=[3, 4, 5],
+            sparse_index_dim=8,
+            sparse_attention_config=config,
+        )
+        for _ in range(2)
+    ]
+    metadata = [object.__new__(MiniMaxM3MsaSparseAttentionMetadata) for _ in managers]
+    expected_shape = (3, 1, 4, 8) if implementation == "msa" else (3, 4, 1, 8)
+    for manager, meta in zip(managers, metadata):
+        meta.kv_cache_manager = manager
+        for layer in (0, 5, 60):
+            assert manager.get_index_k_buffer(layer) is None
+        cache = manager.get_index_k_buffer(3)
+        assert cache.shape == expected_shape
+        assert cache.data_ptr() == manager._test_index_pool.data_ptr()
+        assert cache.stride(0) == 2 * 4 * 8
+        if implementation == "msa":
+            assert meta.msa_idx_k_cache(3) is cache
+
+    def forward(meta: MiniMaxM3MsaSparseAttentionMetadata, value: torch.Tensor) -> torch.Tensor:
+        get_cache = (
+            meta.msa_idx_k_cache
+            if implementation == "msa"
+            else meta.kv_cache_manager.get_index_k_buffer
+        )
+        first = get_cache(3)
+        second = get_cache(4)
+        first.copy_(value.to(first.dtype))
+        return first.float() + second.float()
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    value = torch.full(expected_shape, 2.0)
+    try:
+        pools[0].fill_(1)
+        torch.testing.assert_close(compiled(metadata[0], value), torch.full_like(value, 3))
+        # A later replay must see writes to the underlying pool without a
+        # cloned or stale tensor. The other layer must remain independent.
+        pools[0][:, 1].fill_(7)
+        torch.testing.assert_close(compiled(metadata[0], value + 2), torch.full_like(value, 11))
+        torch.testing.assert_close(pools[0][:, 0].float(), torch.full((3, 4, 1, 8), 4.0))
+        pools[1].fill_(9)
+        torch.testing.assert_close(compiled(metadata[1], value + 4), torch.full_like(value, 15))
+        torch.testing.assert_close(pools[0][:, 0].float(), torch.full((3, 4, 1, 8), 4.0))
+    finally:
+        torch._dynamo.reset()
+
+
 @pytest.mark.parametrize("sparse_index_dim", [0, -1])
 def test_cache_manager_rejects_non_positive_sparse_index_dim(sparse_index_dim: int) -> None:
     for kwargs in (
         {"sparse_index_dim": sparse_index_dim},
-        {"sparse_attention_config": SimpleNamespace(sparse_index_dim=sparse_index_dim)},
+        {
+            "sparse_attention_config": MiniMaxM3SparseAttentionConfig.model_construct(
+                sparse_index_dim=sparse_index_dim
+            )
+        },
     ):
         with pytest.raises(ValueError, match=r"sparse_index_dim must be greater than 0"):
             MiniMaxM3KVCacheManagerV2(num_layers=4, **kwargs)
@@ -238,7 +507,7 @@ def _buffer_metadata(**manager_fields):
     metadata.kv_cache_manager = SimpleNamespace(
         max_blocks_per_seq=MAX_BLOCKS_PER_SEQ,
         tokens_per_block=128,
-        get_index_k_buffer=lambda layer_idx, kv_layout=None: None,
+        get_index_k_buffer=lambda layer_idx: None,
         **manager_fields,
     )
     metadata.is_cuda_graph = True
@@ -270,6 +539,127 @@ def test_msa_buffers_include_graph_stable_block_table():
         True,
     )
     assert requested["msa_seq_lens_cuda"] == ((MAX_NUM_SEQUENCES,), torch.int32, True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_msa_buffers_stage_local_cache_views(monkeypatch: pytest.MonkeyPatch, nvfp4: bool) -> None:
+    """Stage zero-copy cache views only for sparse layers on the local rank."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
+
+    metadata = _buffer_metadata(sparse_layer_ids=[3, 4], layer_offsets={3: 0})
+    main_cache = torch.zeros(2, 2, 1, 128, 128)
+    index_cache = torch.zeros(2, 1, 128, 128)
+    scale_cache = torch.zeros(2, 2, 1, 128, 8, dtype=torch.uint8)
+    manager = metadata.kv_cache_manager
+    manager.get_buffers = Mock(return_value=main_cache)
+    manager.is_nvfp4_layer = lambda layer_idx: nvfp4
+    manager.get_block_scale_buffers = Mock(return_value=scale_cache)
+    manager.get_index_k_buffer = create_autospec(
+        MiniMaxM3KVCacheManagerV2, instance=True, spec_set=True
+    ).get_index_k_buffer
+    manager.get_index_k_buffer.return_value = index_cache
+    monkeypatch.setattr(
+        metadata,
+        "get_empty",
+        lambda buffers, shape, **kwargs: torch.empty(shape, dtype=kwargs["dtype"]),
+    )
+    # No native pool in this CPU test; only zero-copy cache-view staging is under test.
+    monkeypatch.setattr(msa_backend, "uniform_subpages_per_slot", lambda manager: 0)
+    metadata._create_msa_buffers()
+    manager.get_buffers.assert_called_once_with(3, kv_layout="HND")
+    manager.get_index_k_buffer.assert_called_once_with(3)
+    assert set(metadata.msa_layer_cache_tensors) == {3}
+    main, index, scales = metadata.msa_layer_cache_tensors[3]
+    assert main is main_cache and index is index_cache
+    if nvfp4:
+        manager.get_block_scale_buffers.assert_called_once_with(3, kv_layout="HND")
+        assert scales is scale_cache
+    else:
+        manager.get_block_scale_buffers.assert_not_called()
+        assert scales is None
+    main.fill_(2)
+    index.fill_(3)
+    torch.testing.assert_close(main_cache, torch.full_like(main_cache, 2))
+    torch.testing.assert_close(index_cache, torch.full_like(index_cache, 3))
+
+
+@pytest.mark.cpu_only
+def test_msa_buffers_stage_no_views_for_offloaded_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offloaded layers' arenas belong to the cache manager, so no view of them is staged.
+
+    The compiled producer, the only reader of the staged views, never runs with offload.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
+
+    metadata = _buffer_metadata(
+        sparse_layer_ids=[3, 4],
+        layer_offsets={3: 0, 4: 1},
+        _enable_kv_cache_offload=True,
+        offloads_layer=lambda layer_idx: True,
+        is_nvfp4_layer=lambda layer_idx: True,
+    )
+    manager = metadata.kv_cache_manager
+    getters = (
+        "get_buffers",
+        "get_block_scale_buffers",
+        "get_sparse_arena_buffers",
+        "get_index_k_buffer",
+    )
+    for name in getters:
+        setattr(manager, name, Mock())
+    monkeypatch.setattr(
+        metadata,
+        "get_empty",
+        lambda buffers, shape, **kwargs: torch.empty(shape, dtype=kwargs["dtype"]),
+    )
+    # No native pool in this CPU test; only zero-copy cache-view staging is under test.
+    monkeypatch.setattr(msa_backend, "uniform_subpages_per_slot", lambda manager: 0)
+
+    metadata._create_msa_buffers()
+
+    assert metadata.msa_layer_cache_tensors == {}
+    for name in getters:
+        getattr(manager, name).assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("kv_dtype", "expect_lengths"),
+    [
+        (DataType.FP8, False),
+        (DataType.NVFP4, True),
+    ],
+)
+def test_msa_buffers_reserve_cumulative_lengths_for_csr_prefill(
+    monkeypatch: pytest.MonkeyPatch,
+    kv_dtype: DataType,
+    expect_lengths: bool,
+) -> None:
+    """The NVFP4 CSR kernel reads graph-stable cumulative lengths, so only an
+    NVFP4 cache reserves them."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
+
+    metadata = _buffer_metadata(dtype=kv_dtype, sparse_layer_ids=[], layer_offsets={})
+    reserved = {}
+
+    def get_empty(buffers, shape, **kwargs):
+        reserved[kwargs["cache_name"]] = tuple(shape)
+        return torch.empty(shape, dtype=kwargs["dtype"])
+
+    monkeypatch.setattr(metadata, "get_empty", get_empty)
+    monkeypatch.setattr(msa_backend, "uniform_subpages_per_slot", lambda manager: 0)
+    metadata._create_msa_buffers()
+
+    names = ("msa_qo_lens_cuda", "msa_cu_q_lens", "msa_cu_kv_lens")
+    if expect_lengths:
+        assert reserved["msa_qo_lens_cuda"] == (MAX_NUM_SEQUENCES,)
+        assert reserved["msa_cu_q_lens"] == (MAX_NUM_SEQUENCES + 1,)
+        assert reserved["msa_cu_kv_lens"] == (MAX_NUM_SEQUENCES + 1,)
+        assert all(getattr(metadata, name) is not None for name in names)
+    else:
+        assert not set(names) & set(reserved)
+        assert all(getattr(metadata, name) is None for name in names)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -475,21 +865,23 @@ def test_msa_index_k_uses_hnd_cache_view_and_writer():
         def __init__(self):
             self.calls = []
 
-        def get_index_k_buffer(self, layer_idx, kv_layout="NHD"):
-            self.calls.append((layer_idx, kv_layout))
+        def get_index_k_buffer(self, layer_idx):
+            self.calls.append(layer_idx)
             return hnd_cache
 
     manager = FakeCacheManager()
     metadata.kv_cache_manager = manager
     metadata.msa_out_cache_loc = torch.tensor([2, page_size + 5], dtype=torch.int32)
     values = torch.arange(2 * head_dim, dtype=torch.float32).reshape(2, 1, head_dim)
+    metadata._msa_fields_ready = True
+    metadata._num_tokens = 2
 
     returned = metadata.msa_idx_k_cache(3)
     metadata.msa_write_idx_k(3, values)
 
     assert returned.data_ptr() == hnd_cache.data_ptr()
     assert not returned.is_contiguous()
-    assert manager.calls == [(3, "HND"), (3, "HND")]
+    assert manager.calls == [3, 3]
     torch.testing.assert_close(hnd_cache[0, 0, 2], values[0, 0].to(torch.bfloat16))
     torch.testing.assert_close(hnd_cache[1, 0, 5], values[1, 0].to(torch.bfloat16))
 
@@ -584,8 +976,9 @@ def test_msa_indexer_enforces_real_fp8_and_bf16_handoff_states() -> None:
         # indexer takes the proxy path and needs no decode span.
         msa_decode_span = None
         msa_prefill_proxy_plan = (False, 0, 2, {}, None)
+        _msa_prefill_identity = None
         msa_prefill_n_valid_blocks = torch.ones(2, dtype=torch.int32, device="cuda")
-        msa_kv_indices = torch.arange(2, dtype=torch.int32, device="cuda")
+        msa_prefill_proxy_kv_indices = torch.arange(2, dtype=torch.int32, device="cuda")
         msa_qo_lens_cpu = torch.ones(2, dtype=torch.int32)
         msa_kv_lens_cpu = torch.full((2,), 128, dtype=torch.int32)
         msa_qo_offset_cpu = torch.full((2,), 127, dtype=torch.int32)
@@ -607,6 +1000,7 @@ def test_msa_indexer_enforces_real_fp8_and_bf16_handoff_states() -> None:
                 self.cache,
                 self.msa_out_cache_loc,
                 idx_k,
+                int(idx_k.shape[0]),
                 layout="HND",
             )
 
@@ -700,10 +1094,12 @@ def test_run_indexer_hands_the_indexer_this_steps_generation_span(
             return torch.zeros(num_tokens, 1, 16, dtype=torch.int32)
 
     class FakeMetadata:
+        _msa_prefill_identity = None
+
         msa_prefill_n_valid_blocks = torch.ones(num_tokens, dtype=torch.int32)
         msa_n_valid_blocks = torch.ones(num_tokens, dtype=torch.int32)
         msa_worst_case_max_k_tiles = 8
-        msa_kv_indices = torch.arange(num_tokens, dtype=torch.int32)
+        msa_prefill_proxy_kv_indices = torch.arange(num_tokens, dtype=torch.int32)
         msa_qo_lens_cpu = torch.tensor([num_tokens], dtype=torch.int32)
         msa_kv_lens_cpu = torch.tensor([num_tokens], dtype=torch.int32)
         msa_qo_offset_cpu = torch.tensor([0], dtype=torch.int32)
@@ -762,6 +1158,7 @@ def test_run_indexer_hands_the_indexer_this_steps_generation_span(
     )
 
     assert result.shape == (num_tokens, 1, 16)
+    assert captured["kv_indices"] is metadata.msa_prefill_proxy_kv_indices
     assert captured["gen_token_first"] == expected_gen_first
     assert captured["ctx_rows"] == expected_ctx_rows
     # Set together with the rest of the scorer's inputs, so it says whether the
@@ -1024,6 +1421,97 @@ def test_the_decode_span_of_a_mixed_step_is_its_generation_suffix():
     assert metadata.msa_max_kv_len == 40
 
 
+def test_the_triton_sparse_decode_rejects_a_q_that_outruns_the_batch():
+    """The guard has to be reached, not merely available.
+
+    Eleven speculative decode requests of 4 query tokens each, padded by a
+    piecewise CUDA graph out to 512: the kernel would read 512 page table rows
+    out of a batch that has 11. It reads its shapes before touching a device,
+    so the refusal happens at the call and needs no GPU.
+    """
+    batch, query_len, total_q, num_heads, head_dim = 11, 4, 512, 4, 128
+    q = torch.empty(total_q, num_heads, head_dim)
+    paged = torch.empty(1, 1, 128, head_dim)
+    with pytest.raises(
+        ValueError, match=r"Triton sparse decode: total_q \(512\) must be batch \(11\)"
+    ):
+        minimax_m3_sparse_attn_decode(
+            q,
+            paged,
+            paged,
+            torch.zeros(1, total_q, 64, dtype=torch.int64),
+            torch.zeros(batch, 4, dtype=torch.int32),
+            torch.zeros(batch, dtype=torch.int32),
+            sm_scale=head_dim**-0.5,
+            output=torch.empty_like(q),
+            decode_query_len=query_len,
+        )
+
+
+def test_the_trtllm_gen_dense_decode_rejects_a_q_that_outruns_the_batch():
+    """The same padded q against the dense kernel, which had no such guard.
+
+    It is handed no cache manager: its multi-CTA counters are sized off the
+    batch, so it has to decline before consulting one.
+    """
+    pytest.importorskip("flashinfer")
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
+        minimax_m3_trtllm_gen_dense_decode,
+    )
+
+    batch, query_len, total_q, num_heads, head_dim = 11, 4, 512, 4, 128
+    q = torch.empty(total_q, num_heads, head_dim)
+    with pytest.raises(
+        ValueError, match=r"trtllm-gen dense decode: total_q \(512\) must be batch \(11\)"
+    ):
+        minimax_m3_trtllm_gen_dense_decode(
+            q,
+            None,
+            0,
+            torch.zeros(batch, 4, dtype=torch.int32),
+            torch.zeros(batch, dtype=torch.int32),
+            sm_scale=head_dim**-0.5,
+            output=torch.empty_like(q),
+            decode_query_len=query_len,
+            max_seq_len=1024,
+            max_num_requests=batch,
+        )
+
+
+def test_the_eager_writer_drops_the_sentinel_tail_it_is_handed():
+    """The padded rows of a step must reach no page at all, the wrap target of a
+    surviving -1 included."""
+    num_pages, page_size, head_dim = 4, 8, 16
+    cache = torch.zeros(num_pages, 1, page_size, head_dim, dtype=torch.bfloat16)
+    # Two live tokens, then the -1 tail a capture bucket pads the step out to.
+    out_cache_loc = torch.tensor([2, page_size + 5, -1, -1], dtype=torch.int32)
+    values = torch.arange(4 * head_dim, dtype=torch.float32).reshape(4, 1, head_dim)
+
+    write_kv_slots(cache, out_cache_loc, values, 2, layout="HND")
+
+    torch.testing.assert_close(cache[0, 0, 2], values[0, 0].to(torch.bfloat16))
+    torch.testing.assert_close(cache[1, 0, 5], values[1, 0].to(torch.bfloat16))
+    # The page a wrapped -1 would have hit.
+    assert not cache[num_pages - 1].any()
+
+
+def test_the_eager_writer_refuses_a_live_count_it_has_no_rows_for():
+    """A count past the rows supplied is a caller bug, not a short write."""
+    cache = torch.zeros(4, 1, 8, 16, dtype=torch.bfloat16)
+    out_cache_loc = torch.tensor([2, 5], dtype=torch.int32)
+    values = torch.zeros(2, 1, 16)
+
+    with pytest.raises(ValueError, match=r"num_live_tokens=3 exceeds the rows supplied"):
+        write_kv_slots(cache, out_cache_loc, values, 3, layout="HND")
+
+    with pytest.raises(ValueError, match="must be non-negative"):
+        write_kv_slots(cache, out_cache_loc, values, -1, layout="HND")
+
+    # A step that scheduled nothing writes nothing rather than erroring.
+    write_kv_slots(cache, out_cache_loc, values, 0, layout="HND")
+    assert not cache.any()
+
+
 def test_a_pure_prefill_step_has_no_decode_span():
     """A step with no generation row has nothing for the decode kernels, and
     fmha_sm100 keeps every plan and the page table they read."""
@@ -1063,6 +1551,43 @@ def test_plan_rows_narrow_to_the_rows_fmha_sm100_still_runs():
     # No generation row, so the proxy scores every row.
     assert prefill._msa_proxy_plan_rows() == (0, 2)
     assert prefill._msa_attn_plan_rows() == (0, 2)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])
+def test_nvfp4_step_plans_skip_the_sparse_attention_plan(monkeypatch, dtype):
+    """NVFP4 sparse layers run the CSR kernel, so only FP8 caches plan sparse GQA."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
+
+    planned = []
+
+    def fmha_sm100_plan(qo_lens, kv_lens, **kwargs):
+        planned.append(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(
+        msa_backend, "require_msa_module", lambda: SimpleNamespace(fmha_sm100_plan=fmha_sm100_plan)
+    )
+    monkeypatch.setattr(msa_backend, "_cache_device", lambda metadata: torch.device("cpu"))
+    metadata = _span_metadata(num_contexts=2, qo_lens=(5, 7), kv_lens=(5, 7))
+    metadata._set_decode_span()
+    metadata._msa_fields_ready = True
+    metadata._msa_params = SimpleNamespace(
+        sharded_index_head_count=lambda mapping: 4,
+        sharded_head_counts=lambda mapping: (8, 2),
+        topk=16,
+    )
+    metadata.kv_cache_manager = SimpleNamespace(tokens_per_block=128, dtype=dtype)
+
+    metadata._build_step_plans()
+
+    assert metadata.msa_prefill_proxy_plan["output_maxscore"]
+    assert "kv_block_num" not in metadata.msa_prefill_dense_plan
+    if dtype == DataType.NVFP4:
+        assert metadata.msa_prefill_gqa_plan is None
+        assert len(planned) == 2
+    else:
+        assert metadata.msa_prefill_gqa_plan["kv_block_num"] == 16
+        assert len(planned) == 3
 
 
 @pytest.mark.parametrize("head_major", [False, True])
@@ -1496,7 +2021,8 @@ def _kv_lens_update_metadata(
     return metadata
 
 
-def test_on_update_kv_lens_rederives_lengths_slots_and_counts(monkeypatch):
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_on_update_kv_lens_rederives_lengths_slots_and_counts(monkeypatch, nvfp4):
     """Request 0 loses one rejected draft token (staged 9 -> corrected 8), request 1
     is unchanged. The per-request length the decode kernels read, the write
     slots and the per-token valid-block counts must all follow.
@@ -1505,7 +2031,17 @@ def test_on_update_kv_lens_rederives_lengths_slots_and_counts(monkeypatch):
         monkeypatch, qo_lens=(2, 3), kv_staged=(9, 12), kv_corrected=(8, 12), page_size=4
     )
 
+    if nvfp4:
+        # Both rows are in the context prefix when extend_ctx is active.
+        metadata.num_contexts = 2
+        metadata.msa_cu_kv_lens = torch.tensor([0, 9, 21, -1], dtype=torch.int32)
+        metadata.msa_cu_q_lens = torch.tensor([0, 2, 5], dtype=torch.int32)
+
     metadata.on_update_kv_lens()
+    metadata.on_update_kv_lens()  # Corrections must be idempotent.
+    if nvfp4:
+        assert metadata.msa_cu_kv_lens.tolist() == [0, 8, 20, -1]
+        assert metadata.msa_cu_q_lens.tolist() == [0, 2, 5]
 
     # One length per request, in the buffer every decode kernel reads.
     assert metadata.msa_seq_lens_cuda.tolist() == [8, 12]
@@ -1590,6 +2126,122 @@ def test_on_update_kv_lens_is_a_noop_without_speculative_decoding(monkeypatch):
     assert metadata.msa_n_valid_blocks.tolist() == [0] * 5
 
 
+class _RecordingKvUpdate:
+    """A model's one-launch KV update (MsaKvUpdate) that takes or declines every step."""
+
+    def __init__(self, taken: bool) -> None:
+        self._taken = taken
+        self.calls = []
+
+    def __call__(
+        self,
+        kv_lens,
+        kv_lens_staged,
+        seq_lens,
+        q_batch_row,
+        q_intra,
+        block_table,
+        tokens_per_block,
+        batch,
+        total_q,
+        msa_seq_lens,
+        cu_kv_lens,
+        out_cache_loc,
+        n_valid_blocks,
+    ) -> bool:
+        self.calls.append(
+            dict(
+                kv_lens=kv_lens,
+                kv_lens_staged=kv_lens_staged,
+                seq_lens=seq_lens,
+                q_batch_row=q_batch_row,
+                q_intra=q_intra,
+                block_table=block_table,
+                tokens_per_block=tokens_per_block,
+                batch=batch,
+                total_q=total_q,
+                msa_seq_lens=msa_seq_lens,
+                cu_kv_lens=cu_kv_lens,
+                out_cache_loc=out_cache_loc,
+                n_valid_blocks=n_valid_blocks,
+            )
+        )
+        return self._taken
+
+
+def test_default_msa_policy_has_no_kv_update(monkeypatch):
+    metadata = _kv_lens_update_metadata(
+        monkeypatch, qo_lens=(1,), kv_staged=(5,), kv_corrected=(5,), page_size=4
+    )
+
+    assert metadata.msa_policy == MsaRuntimePolicy()
+    assert metadata.msa_policy.kv_update is None
+
+
+@pytest.mark.parametrize("prefill_counts", [False, True])
+def test_a_taken_kv_update_replaces_the_rederivation(monkeypatch, prefill_counts):
+    metadata = _kv_lens_update_metadata(
+        monkeypatch,
+        qo_lens=(2, 3),
+        kv_staged=(9, 12),
+        kv_corrected=(8, 12),
+        page_size=4,
+        prefill_counts=prefill_counts,
+    )
+    kv_update = _RecordingKvUpdate(taken=True)
+    metadata.msa_policy = MsaRuntimePolicy(kv_update=kv_update)
+
+    metadata.on_update_kv_lens()
+
+    # The hook owns the update: the metadata's own re-derivation does not run.
+    assert metadata.msa_seq_lens_cuda.tolist() == [9, 12]
+    assert metadata.msa_out_cache_loc.tolist() == [-1] * 8
+    assert metadata.msa_n_valid_blocks.tolist() == [0] * 8
+    assert len(kv_update.calls) == 1
+    call = kv_update.calls[0]
+    assert call["kv_lens"] is metadata.kv_lens_cuda
+    assert call["kv_lens_staged"] is metadata.msa_kv_lens_staged
+    assert call["q_batch_row"] is metadata.msa_q_batch_row
+    assert call["q_intra"] is metadata.msa_q_intra
+    assert call["block_table"] is metadata.msa_block_table
+    assert call["msa_seq_lens"] is metadata.msa_seq_lens_cuda
+    assert call["out_cache_loc"] is metadata.msa_out_cache_loc
+    assert call["seq_lens"].tolist() == [2, 3]
+    assert (call["tokens_per_block"], call["batch"], call["total_q"]) == (4, 2, 5)
+    assert call["cu_kv_lens"] is None
+    counts = metadata._msa_prefill_n_valid_blocks if prefill_counts else metadata.msa_n_valid_blocks
+    assert call["n_valid_blocks"].data_ptr() == counts.data_ptr()
+    assert call["n_valid_blocks"].numel() == 5
+
+
+def test_a_declined_kv_update_falls_back_to_the_rederivation(monkeypatch):
+    metadata = _kv_lens_update_metadata(
+        monkeypatch, qo_lens=(2, 3), kv_staged=(9, 12), kv_corrected=(8, 12), page_size=4
+    )
+    kv_update = _RecordingKvUpdate(taken=False)
+    metadata.msa_policy = MsaRuntimePolicy(kv_update=kv_update)
+
+    metadata.on_update_kv_lens()
+
+    assert len(kv_update.calls) == 1
+    assert metadata.msa_seq_lens_cuda.tolist() == [8, 12]
+    assert metadata.msa_out_cache_loc[:5].tolist() == [6, 7, 109, 110, 111]
+    assert metadata.msa_n_valid_blocks[:5].tolist() == [2, 2, 3, 3, 3]
+
+
+def test_kv_update_is_not_called_without_dynamic_kv_lens(monkeypatch):
+    metadata = _kv_lens_update_metadata(
+        monkeypatch, qo_lens=(1, 1), kv_staged=(4, 6), kv_corrected=(3, 5), page_size=4
+    )
+    metadata._msa_kv_lens_dynamic = False
+    kv_update = _RecordingKvUpdate(taken=True)
+    metadata.msa_policy = MsaRuntimePolicy(kv_update=kv_update)
+
+    metadata.on_update_kv_lens()
+
+    assert kv_update.calls == []
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("src_dtype", "cache_dtype"),
@@ -1621,14 +2273,16 @@ def test_fused_scatter_matches_reference(src_dtype, cache_dtype, with_idx):
 
     # Paged HND caches carved from a pool with a coalescing axis, so the
     # views are non-contiguous like production get_buffers(...) output.
+    # Guard pages make an accidental negative-slot write observable without
+    # accessing memory outside the allocation.
     pool = torch.zeros(
-        num_pages, 2, num_kv_heads, tokens_per_block, head_dim, dtype=cache_dtype, device=device
+        num_pages + 2, 2, num_kv_heads, tokens_per_block, head_dim, dtype=cache_dtype, device=device
     )
-    k_cache, v_cache = pool[:, 0], pool[:, 1]
+    k_cache, v_cache = pool[1:-1, 0], pool[1:-1, 1]
     idx_pool = torch.zeros(
-        num_pages, 2, 1, tokens_per_block, head_dim, dtype=torch.bfloat16, device=device
+        num_pages + 2, 2, 1, tokens_per_block, head_dim, dtype=torch.bfloat16, device=device
     )
-    idx_cache = idx_pool[:, 0]
+    idx_cache = idx_pool[1:-1, 0]
 
     # Strided sources: rows sliced out of a wider fused-projection tensor.
     # randn has no fp8 variant, so generate bf16 and cast the whole buffer, as
@@ -1642,18 +2296,37 @@ def test_fused_scatter_matches_reference(src_dtype, cache_dtype, with_idx):
     v = qkv[:, inner : 2 * inner]
 
     slots = torch.randperm(num_pages * tokens_per_block, device=device)[:num_tokens].to(torch.int32)
+    # Padding rows must leave both the KV and index pools untouched, including
+    # the FP8 scatter path. Compare the complete pools to catch stray writes.
+    slots[0] = -1
+    valid = slots >= 0
 
     ref_pool = pool.clone()
     ref_idx_pool = idx_pool.clone()
+    # The sentinel sits at the head here rather than in a tail, so the
+    # reference masks it out and states the surviving row count.
+    num_live_slots = int(valid.sum())
     write_kv_slots(
-        ref_pool[:, 0], slots, k.reshape(num_tokens, num_kv_heads, head_dim), layout="HND"
+        ref_pool[1:-1, 0],
+        slots[valid],
+        k.reshape(num_tokens, num_kv_heads, head_dim)[valid],
+        num_live_slots,
+        layout="HND",
     )
     write_kv_slots(
-        ref_pool[:, 1], slots, v.reshape(num_tokens, num_kv_heads, head_dim), layout="HND"
+        ref_pool[1:-1, 1],
+        slots[valid],
+        v.reshape(num_tokens, num_kv_heads, head_dim)[valid],
+        num_live_slots,
+        layout="HND",
     )
     if with_idx:
         write_kv_slots(
-            ref_idx_pool[:, 0], slots, idx_k.reshape(num_tokens, 1, head_dim), layout="HND"
+            ref_idx_pool[1:-1, 0],
+            slots[valid],
+            idx_k.reshape(num_tokens, 1, head_dim)[valid],
+            num_live_slots,
+            layout="HND",
         )
 
     assert fused_write_layer_caches(
@@ -1664,13 +2337,16 @@ def test_fused_scatter_matches_reference(src_dtype, cache_dtype, with_idx):
     torch.testing.assert_close(idx_pool, ref_idx_pool)
 
 
-@pytest.mark.parametrize("sparse", [True, False])
-def test_msa_attention_core_owns_the_cache_write(sparse):
+@pytest.mark.parametrize("nvfp4", [True, False])
+@pytest.mark.parametrize("sparse,indexer_dtype", [(True, "fp8"), (True, "bf16"), (False, "fp8")])
+def test_msa_attention_core_owns_the_cache_write(
+    sparse: bool, indexer_dtype: str, nvfp4: bool
+) -> None:
     """The model layer's MSA core must write the caches exactly once and in
     the right place: write_layer_caches runs before run_indexer (whose proxy
     pass reads the index-K cache), run_indexer is told index-K is already
-    resident, and forward() receives k=v=None so no FMHA phase writes K/V
-    again."""
+    resident (with no live index-K for FP8), and forward() receives k=v=None
+    so no FMHA phase writes K/V again."""
     from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3Attention
 
     num_tokens, width = 3, 128
@@ -1679,9 +2355,10 @@ def test_msa_attention_core_owns_the_cache_write(sparse):
 
     class FakeBackend:
         layer_idx = 7
+        indexer_kv_dtype = indexer_dtype
 
-        def write_layer_caches(self, k, v, idx_k, metadata):
-            events.append(("write", k, v, idx_k, metadata))
+        def write_layer_caches(self, k, v, idx_k, metadata, *, kv_scale_orig_quant=None):
+            events.append(("write", k, v, idx_k, metadata, kv_scale_orig_quant))
 
         def run_indexer(self, idx_q, idx_k, metadata, *, idx_k_prewritten=False):
             events.append(("indexer", idx_q, idx_k, metadata, idx_k_prewritten))
@@ -1690,7 +2367,14 @@ def test_msa_attention_core_owns_the_cache_write(sparse):
         def forward(self, q, k, v, metadata, forward_args=None):
             events.append(("forward", q, k, v, metadata, forward_args))
 
-    layer = SimpleNamespace(is_sparse_attention_layer=sparse, attn=FakeBackend())
+    scales = torch.tensor([1.0, 0.5, 0.25])
+    inverse_scales = scales.reciprocal()
+    layer = SimpleNamespace(
+        is_sparse_attention_layer=sparse,
+        main_kv_is_nvfp4=nvfp4,
+        qkv_proj=SimpleNamespace(kv_scales=scales, inv_kv_scales=inverse_scales),
+        attn=FakeBackend(),
+    )
     q, k, v = (torch.zeros(num_tokens, width) for _ in range(3))
     idx_q = torch.zeros(num_tokens, width) if sparse else None
     idx_k = torch.zeros(num_tokens, width) if sparse else None
@@ -1704,20 +2388,138 @@ def test_msa_attention_core_owns_the_cache_write(sparse):
     if sparse:
         assert names == ["write", "indexer", "forward"]
         _, indexer_q, indexer_k, indexer_metadata, prewritten = events[1]
-        assert indexer_q is idx_q and indexer_k is idx_k and indexer_metadata is metadata
+        assert indexer_q is idx_q and indexer_metadata is metadata
+        if indexer_dtype == "fp8":
+            assert indexer_k is None
+        else:
+            assert indexer_k is idx_k
         assert prewritten is True
     else:
         assert names == ["write", "forward"]
 
-    _, written_k, written_v, written_idx_k, write_metadata = events[0]
+    _, written_k, written_v, written_idx_k, write_metadata, write_scale = events[0]
     assert written_k is k and written_v is v and write_metadata is metadata
     assert written_idx_k is idx_k
+    assert write_scale is (inverse_scales if nvfp4 else None)
 
     _, forward_q, forward_k, forward_v, forward_metadata, forward_args = events[-1]
     assert forward_q is q and forward_metadata is metadata
     assert forward_k is None and forward_v is None
     assert forward_args.output is output
+    assert forward_args.kv_scale_quant_orig is (scales if nvfp4 else None)
+    assert forward_args.kv_scale_orig_quant is (inverse_scales if nvfp4 else None)
     if sparse:
         assert forward_args.sparse_backend_args.topk_indices is topk_indices
     else:
         assert forward_args.sparse_backend_args is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_scatter_writes_physical_p32_data_and_scale_layouts():
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() not in (100, 103):
+        pytest.skip("NVFP4 quantization requires Blackwell")
+    torch.manual_seed(13)
+    num_slots, pages_per_role, num_heads = 2, 4, 1
+    physical_page, head_dim = 32, 128
+    packed_dim, scale_cols = head_dim // 2, head_dim // 16
+    shape = (num_slots, pages_per_role, num_heads, physical_page, packed_dim)
+    scale_shape = (num_slots, pages_per_role, num_heads, physical_page, scale_cols)
+    # Guard slots on either side make an invalid-row write observable without
+    # touching another allocation, even if the kernel's write mask regresses.
+    k_backing = torch.zeros((num_slots + 2, *shape[1:]), dtype=torch.uint8, device="cuda")
+    v_backing = torch.zeros_like(k_backing)
+    ksf_backing = torch.zeros((num_slots + 2, *scale_shape[1:]), dtype=torch.uint8, device="cuda")
+    vsf_backing = torch.zeros_like(ksf_backing)
+    k_cache, v_cache = k_backing[1:-1], v_backing[1:-1]
+    k_scale_cache, v_scale_cache = ksf_backing[1:-1], vsf_backing[1:-1]
+    slots = torch.tensor([0, 31, 32, 127, 128, -1], dtype=torch.int32, device="cuda")
+    k = torch.randn(slots.numel(), head_dim, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    inv_scales = torch.ones(3, dtype=torch.float32, device="cuda")
+
+    # The kernel flattens token-row scale offsets, so an exact shape and
+    # contiguous columns are insufficient when rows contain hidden padding.
+    padded_k_scale_cache = torch.zeros(
+        (*scale_shape[:-1], scale_cols + 1), dtype=torch.uint8, device="cuda"
+    )[..., :scale_cols]
+    padded_v_scale_cache = torch.zeros(
+        (*scale_shape[:-1], scale_cols + 1), dtype=torch.uint8, device="cuda"
+    )[..., :scale_cols]
+    assert padded_k_scale_cache.stride(-1) == 1
+    assert padded_k_scale_cache.stride(-2) == scale_cols + 1
+    assert padded_v_scale_cache.stride(-2) == scale_cols + 1
+    assert not fused_write_layer_caches_nvfp4(
+        k_cache,
+        v_cache,
+        padded_k_scale_cache,
+        v_scale_cache,
+        None,
+        slots,
+        k,
+        v,
+        None,
+        inv_scales,
+    )
+    assert not fused_write_layer_caches_nvfp4(
+        k_cache,
+        v_cache,
+        k_scale_cache,
+        padded_v_scale_cache,
+        None,
+        slots,
+        k,
+        v,
+        None,
+        inv_scales,
+    )
+
+    wrote = fused_write_layer_caches_nvfp4(
+        k_cache,
+        v_cache,
+        k_scale_cache,
+        v_scale_cache,
+        None,
+        slots,
+        k,
+        v,
+        None,
+        inv_scales,
+    )
+    assert wrote
+    expected_k, expected_ksf = torch.ops.trtllm.fp4_quantize(
+        k.view(slots.numel(), 1, head_dim), inv_scales[1:2], 16, False, False
+    )
+    expected_v, expected_vsf = torch.ops.trtllm.fp4_quantize(
+        v.view(slots.numel(), 1, head_dim), inv_scales[2:3], 16, False, False
+    )
+    expected_k = expected_k.view(torch.uint8)
+    expected_v = expected_v.view(torch.uint8)
+    expected_ksf = expected_ksf.view(slots.numel(), 1, scale_cols)
+    expected_vsf = expected_vsf.view(slots.numel(), 1, scale_cols)
+
+    expected_k_pool = torch.zeros_like(k_cache)
+    expected_v_pool = torch.zeros_like(v_cache)
+    expected_ksf_pool = torch.zeros_like(k_scale_cache)
+    expected_vsf_pool = torch.zeros_like(v_scale_cache)
+    for row, slot in enumerate(slots.tolist()):
+        if slot < 0:
+            continue
+        logical_page, logical_within = divmod(slot, 128)
+        subpage, within = divmod(logical_within, physical_page)
+        expected_k_pool[logical_page, subpage, 0, within] = expected_k[row, 0]
+        expected_v_pool[logical_page, subpage, 0, within] = expected_v[row, 0]
+        expected_ksf_pool[logical_page, subpage, 0, within] = expected_ksf[row, 0]
+        v_region = expected_vsf_pool[logical_page, subpage, 0].view(-1)
+        offsets = torch.arange(scale_cols, device="cuda") * 4
+        offsets += (within // 4) * (4 * scale_cols) + within % 4
+        v_region[offsets] = expected_vsf[row, 0]
+
+    assert torch.equal(k_cache, expected_k_pool)
+    assert torch.equal(v_cache, expected_v_pool)
+    assert torch.equal(k_scale_cache, expected_ksf_pool)
+    assert torch.equal(v_scale_cache, expected_vsf_pool)
+    for backing in (k_backing, v_backing, ksf_backing, vsf_backing):
+        assert torch.count_nonzero(backing[0]).item() == 0
+        assert torch.count_nonzero(backing[-1]).item() == 0

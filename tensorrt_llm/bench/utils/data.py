@@ -21,6 +21,7 @@ from transformers import PreTrainedTokenizer
 from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
                                                     InferenceRequest)
 from tensorrt_llm.bench.dataclasses.statistics import PercentileStats
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.inputs import default_multimodal_input_loader
 from tensorrt_llm.tokenizer.tokenizer import TransformersTokenizer
@@ -31,7 +32,8 @@ class DatasetFormatError(ValueError):
 
 
 def initialize_tokenizer(model_name: str,
-                         custom_tokenizer: str = None) -> PreTrainedTokenizer:
+                         custom_tokenizer: str = None,
+                         checkpoint_format: str = None) -> PreTrainedTokenizer:
     """Initialize a tokenizer.
 
     Args:
@@ -41,27 +43,28 @@ def initialize_tokenizer(model_name: str,
         'deepseek_v32') or a fully-qualified 'module.path.ClassName' for
         models whose HF tokenizer_config.json is incompatible with
         AutoTokenizer.
+        checkpoint_format (str, optional): The checkpoint format the LLM loads
+        the checkpoint in. A Mistral-native one (``mistral`` or
+        ``mistral_large_3``) gets the mistral-common tokenizer its input
+        processor uses, whatever Hugging Face tokenizer files the checkpoint
+        also ships.
 
     Returns:
-        PreTrainedTokenizer: An initialized HuggingFace tokenizer.
+        PreTrainedTokenizer: An initialized HuggingFace tokenizer, or the
+        Mistral-native checkpoint's ``MistralTokenizer``.
     """
     if custom_tokenizer:
-        from tensorrt_llm.tokenizer import TOKENIZER_ALIASES
+        from tensorrt_llm.tokenizer import load_custom_tokenizer
 
-        tokenizer_path = TOKENIZER_ALIASES.get(custom_tokenizer,
-                                               custom_tokenizer)
-        from importlib import import_module
-        try:
-            module_path, class_name = tokenizer_path.rsplit('.', 1)
-            module = import_module(module_path)
-            tokenizer_class = getattr(module, class_name)
-            tokenizer = tokenizer_class.from_pretrained(model_name,
-                                                        padding_side="left",
-                                                        trust_remote_code=True)
-        except (ValueError, ImportError, AttributeError) as e:
-            raise ValueError(
-                f"Failed to load custom_tokenizer '{custom_tokenizer}'. "
-                "Expected alias or 'module.path.ClassName'.") from e
+        tokenizer = load_custom_tokenizer(custom_tokenizer,
+                                          model_name,
+                                          trust_remote_code=True,
+                                          padding_side="left")
+    elif checkpoint_format in (CheckpointFormat.MISTRAL,
+                               CheckpointFormat.MISTRAL_LARGE_3):
+        from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import \
+            MistralTokenizer
+        tokenizer = MistralTokenizer.from_pretrained(str(model_name))
     else:
         # Route through TransformersTokenizer so trtllm-bench inherits its
         # post-load fixes -- in particular ``maybe_fix_byte_level_tokenizer``,
@@ -88,7 +91,7 @@ def create_dataset_from_stream(
     model_dir: str = None,
     model_type: str = None,
     modality: str = None,
-    image_data_format: str = "pt",
+    image_data_format: str | None = None,
     data_device: str = "cpu",
     max_input_seq_len_for_multimodal: int = 4096,
 ) -> Tuple[DatasetMetadata, List[InferenceRequest]]:

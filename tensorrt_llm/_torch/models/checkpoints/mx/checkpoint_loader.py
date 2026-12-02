@@ -23,16 +23,24 @@ through its shared load-strategy chain.
 import logging
 import os
 from importlib import import_module
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
 from tensorrt_llm._torch.models.modeling_utils import register_checkpoint_loader
-from tensorrt_llm._torch.weight_sharing import SOURCE_IDENTITY_FORMAT_VERSION, SourceIdentity
+from tensorrt_llm._torch.weight_sharing import (
+    SOURCE_IDENTITY_FORMAT_VERSION,
+    SourceIdentity,
+    maybe_write_weight_manifest,
+)
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 def _enable_mx_transfer_logging() -> None:
@@ -45,7 +53,22 @@ def _enable_mx_transfer_logging() -> None:
         mx_logger.setLevel(logging.INFO)
 
 
-@register_checkpoint_loader("MX")
+def _maybe_write_mx_transfer_manifest(model: "nn.Module", *, rank: int, boundary: str) -> None:
+    """Fingerprint the bytes at an MX transfer boundary when `MX_WEIGHT_MANIFEST_DIR` is set.
+
+    `build_weight_manifest` synchronizes every CUDA device it hashes, so no
+    device synchronization is added here; without the environment gate this
+    is a no-op for production loads.
+    """
+    maybe_write_weight_manifest(
+        model,
+        family="transfer",
+        rank=rank,
+        context={"boundary": boundary, "checkpoint_format": CheckpointFormat.MX.value},
+    )
+
+
+@register_checkpoint_loader(CheckpointFormat.MX)
 class MXCheckpointLoader(HfCheckpointLoader):
     """Load a TRT-LLM shard through ModelExpress, with native HF fallback."""
 
@@ -62,7 +85,7 @@ class MXCheckpointLoader(HfCheckpointLoader):
             weight_mapper=weight_mapper,
             config_loader=config_loader,
         )
-        self._checkpoint_format = "MX"
+        self._checkpoint_format = CheckpointFormat.MX
         self._mx_server_url = mx_server_url
         self._p2p_succeeded = False
         self._post_transform_weights_preloaded = False
@@ -72,17 +95,25 @@ class MXCheckpointLoader(HfCheckpointLoader):
         self._mx_loader = None
 
     @property
-    def checkpoint_format(self) -> str:
-        return "MX"
+    def checkpoint_format(self) -> CheckpointFormat:
+        return CheckpointFormat.MX
 
     @property
     def mx_server_url(self) -> Optional[str]:
         return self._mx_server_url
 
     def is_weights_preloaded(self) -> bool:
+        """Whether the last load wrote the weights into the model over P2P."""
         return self._p2p_succeeded
 
     def is_post_transform_weights_preloaded(self) -> bool:
+        """Whether the last P2P load delivered post-transform weights.
+
+        This is narrower than `is_weights_preloaded`: a P2P load may write
+        bytes that still use the raw checkpoint layout. This is True only when
+        the source identity was verified and the bytes can skip the module
+        transform hooks.
+        """
         return (
             self._p2p_succeeded
             and self._post_transform_weights_preloaded
@@ -255,6 +286,12 @@ class MXCheckpointLoader(HfCheckpointLoader):
                 )
             self._post_transform_weights_preloaded = post_transform_compatible
             self._source_identity_compatible_for_last_load = post_transform_compatible
+            if self._p2p_succeeded:
+                # The receiver's transfer-boundary fingerprint: the complete
+                # shard as ModelExpress wrote it, before TRT-LLM finalization.
+                _maybe_write_mx_transfer_manifest(
+                    model, rank=mapping.rank, boundary="receiver_p2p_success"
+                )
             return weights
         except Exception:
             self._p2p_succeeded = False
@@ -267,33 +304,35 @@ class MXCheckpointLoader(HfCheckpointLoader):
     def publish_as_source(
         self,
         model,
-        checkpoint_dir: Optional[str] = None,
         *,
         source_identity: Optional[SourceIdentity] = None,
     ) -> None:
-        """Publish through the active MX session.
+        """Publish the loaded weights through the active MX session.
 
-        ``checkpoint_dir`` and ``source_identity`` are retained only for the
-        common checkpoint-loader hook signature; the session captured both at
-        load time.
+        Called after the post-load hooks, so receivers copy the final weights.
+        With weight-manifest capture enabled, a natively loaded donor
+        fingerprints its bytes right before publication.
+
+        Args:
+            model: model whose weights are final
+            source_identity: identity of this rank's model, named in the
+                donor's weight manifest; the identity captured at load time
+                when None
         """
-        if self._mx_loader is not None:
-            self._mx_loader.publish_model(model)
-
-    def post_load_publish(
-        self,
-        model,
-        *,
-        checkpoint_dir: str,
-        weights_preloaded: bool = False,
-        source_identity: Optional[SourceIdentity] = None,
-    ) -> None:
-        """Publish final post-transform weights after any successful load path."""
-        self.publish_as_source(
-            model,
-            checkpoint_dir=checkpoint_dir,
-            source_identity=source_identity,
-        )
+        if self._mx_loader is None:
+            return
+        if not self._p2p_succeeded:
+            # A receiver republishes the shard it already fingerprinted at P2P
+            # success, so only a native-loaded donor writes a manifest here.
+            # It runs before publication on purpose: a manifest problem must
+            # surface instead of being masked by the publish path.
+            identity = (
+                source_identity if source_identity is not None else self._local_source_identity
+            )
+            if identity is None:
+                raise RuntimeError("MX publish requires the SourceIdentity captured at load time")
+            _maybe_write_mx_transfer_manifest(model, rank=identity.rank, boundary="donor_publish")
+        self._mx_loader.publish_model(model)
 
     def cleanup(self) -> None:
         self._cleanup_mx_loader()

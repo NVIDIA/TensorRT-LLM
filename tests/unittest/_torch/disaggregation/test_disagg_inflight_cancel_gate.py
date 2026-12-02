@@ -29,6 +29,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
     MambaHybridCacheManagerV2,
@@ -53,9 +54,14 @@ def _reset_inflight_cancel_env_cache(monkeypatch):
     monkeypatch.setattr(transceiver_module, "_disagg_inflight_cancel_enabled_cache", None)
 
 
-def _make_timeout_request(request_id=7, in_progress=False):
+def _make_timeout_request(
+    request_id: int = 7, in_progress: bool = False, *, context: bool = False
+) -> SimpleNamespace:
+    """Model the request role independently of its transfer progress."""
     return SimpleNamespace(
         is_attention_dp_dummy=False,
+        is_generation_only_request=not context,
+        is_context_only_request=context,
         py_kv_transfer_timed_out=True,
         py_request_id=request_id,
         is_disagg_generation_transmission_in_progress=in_progress,
@@ -120,8 +126,6 @@ def _make_reap_coordinator(*, requests_in_transfer, inflight_cancel_supported=Tr
         effects=effects,
         registry=_registry_over([]),
         enable_attention_dp=False,
-        force_terminate_ctx_for_partial_reuse=False,
-        delegates=Mock(),
     )
     return coordinator, transceiver, effects
 
@@ -243,7 +247,7 @@ def test_enabled_generation_timeout_fails_transfer_that_completed_late(monkeypat
 
 
 def test_flag_unset_context_timeout_preserves_legacy_cleanup():
-    request = _make_timeout_request()
+    request = _make_timeout_request(context=True)
     request.py_kv_transfer_start_time = 1.0
     request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     coordinator, transceiver, effects = _make_reap_coordinator(
@@ -262,7 +266,7 @@ def test_flag_unset_context_timeout_preserves_legacy_cleanup():
 
 
 def test_enabled_context_timeout_defers_cleanup_until_cpp_terminal_state(monkeypatch):
-    request = _make_timeout_request()
+    request = _make_timeout_request(context=True)
     request.py_kv_transfer_start_time = 1.0
     request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     coordinator, transceiver, effects = _make_reap_coordinator(
@@ -298,17 +302,19 @@ def test_context_transfer_error_keeps_request_active_until_all_owners_release():
     effects.terminate_request.assert_not_called()
 
 
-def test_user_cancel_waits_for_context_transfer_owners(monkeypatch):
+def test_user_cancel_waits_for_context_transfer_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     request = SimpleNamespace(
         state=LlmRequestState.DISAGG_TRANS_ERROR,
         py_request_id=7,
         is_child=False,
         is_context_only_request=True,
+        is_generation_only_request=False,
         py_kv_transfer_timed_out=True,
         py_decoding_iter=3,
         finish_by_reason=Mock(),
     )
     executor = object.__new__(PyExecutor)
+    executor.enable_attention_dp = False
     executor.active_requests = [request]
     executor.canceled_req_ids = [request.py_request_id]
     executor.waiting_queue = Mock()
@@ -489,7 +495,7 @@ def test_direct_cpp_wrapper_rejects_python_runtime_opt_in(monkeypatch):
 
 
 def test_flag_unset_preserves_existing_backend_selection(monkeypatch):
-    config = CacheTransceiverConfig(backend="UCX")
+    config = CacheTransceiverConfig(backend="UCX", transceiver_runtime="CPP")
     expected = object()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
@@ -508,7 +514,9 @@ def test_flag_unset_preserves_python_transceiver(monkeypatch):
     fake_module = SimpleNamespace(KvCacheTransceiverV2=constructor)
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.disaggregation.transceiver", fake_module)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = transceiver_module.create_kv_cache_transceiver(
+        Mock(), Mock(), Mock(spec=KVCacheManagerV2), Mock(), config
+    )
 
     assert result is expected
     constructor.assert_called_once()
@@ -569,7 +577,7 @@ def test_cpp_runtime_keeps_cpp_mamba_manager(monkeypatch, runtime):
 
 def test_flag_unset_preserves_libfabric_selection(monkeypatch):
     monkeypatch.setenv(transceiver_module._NIXL_KVCACHE_BACKEND_ENV, "LIBFABRIC")
-    config = CacheTransceiverConfig(backend="NIXL")
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
     expected = object()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
@@ -591,7 +599,7 @@ def test_flag_unset_preserves_libfabric_selection(monkeypatch):
 )
 def test_flag_unset_preserves_legacy_backend_env(monkeypatch, selector, expected_backend):
     monkeypatch.setenv(selector, "1")
-    config = CacheTransceiverConfig(backend="DEFAULT")
+    config = CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
     constructor = Mock(return_value=object())
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
@@ -609,7 +617,7 @@ def test_flag_unset_preserves_legacy_backend_env_precedence(monkeypatch):
         "TRTLLM_USE_NIXL_KVCACHE",
     ):
         monkeypatch.setenv(selector, "1")
-    config = CacheTransceiverConfig(backend="DEFAULT")
+    config = CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", Mock())
 
     transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)

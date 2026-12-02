@@ -33,9 +33,10 @@ import pickle
 import sys
 import tempfile
 import traceback
+from collections.abc import Sequence
 from contextlib import nullcontext
 from itertools import product
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import cloudpickle
 import pytest
@@ -60,7 +61,6 @@ from _torch.moe.moe_test_utils import (
     should_skip_to_accelerate_ci,
     should_skip_trtllm,
     skip_if_insufficient_gpu_memory,
-    skip_trtllm_bf16_on_sm103,
     supports_autotuner_capture,
 )
 from _torch.moe.quantize_utils import get_test_quant_params
@@ -69,12 +69,13 @@ from mpi4py.futures import MPIPoolExecutor
 from transformers.configuration_utils import PretrainedConfig
 
 import tensorrt_llm.bindings.internal.runtime as _tbr
-from tensorrt_llm._mnnvl_utils import MnnvlMemory
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import (
     DEFAULT_MOE_ACTIVATION,
     DeepSeekV3MoeRoutingMethod,
+    DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
     Llama4RenormalizeMoeRoutingMethod,
     MiniMaxM2MoeRoutingMethod,
@@ -86,12 +87,13 @@ from tensorrt_llm._torch.moe.fused_moe import (
     create_moe,
 )
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
-from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
+from tensorrt_llm._torch.moe.fused_moe.interface import MoE, MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
 )
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    BF16TRTLLMGenFusedMoEMethod,
     DeepSeekFP8BlockScalesFusedMoEMethod,
     DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm,
     FP8QDQFusedMoEMethod,
@@ -110,10 +112,12 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
     WFP4A16FusedMoEMethod,
     WInt4AFP8FusedMoEMethod,
 )
+from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
+from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm._utils import get_sm_version, mpi_comm, mpi_rank
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 G_LOGGER = logging.getLogger(__name__)
 
@@ -123,6 +127,18 @@ MPI.pickle.__init__(
     cloudpickle.loads,
     pickle.HIGHEST_PROTOCOL,
 )
+
+
+def test_duplicate_layer_ids_preserve_all_moe_registrations() -> None:
+    model_config = ModelConfig(skip_create_weights_in_init=True)
+    moe_layers = [torch.nn.Module() for _ in range(3)]
+    for layer in moe_layers:
+        layer.layer_idx = 0
+        layer.layer_idx_str = "0"
+        MoE._register_layer(layer, model_config)
+
+    assert [layer.layer_idx_str for layer in moe_layers] == ["0", "0_0", "0_1"]
+    assert [ref() for ref in model_config.extra_attrs["moe_layers"].values()] == moe_layers
 
 
 def _ensure_dist_for_megamoe(moe_backend: str, rank: int, world_size: int) -> None:
@@ -320,7 +336,6 @@ def _run_autotune_test(
     backend_type,
     quant_algo,
     run_all_tactics=False,
-    use_flashinfer=False,
 ):
     """Run autotune phase and tactic replay test.
 
@@ -338,9 +353,7 @@ def _run_autotune_test(
         _ = run_forward_fn()
 
     # Check if we should run full tactic replay
-    if not run_all_tactics or not supports_autotuner_capture(
-        backend_type, quant_algo, use_flashinfer
-    ):
+    if not run_all_tactics or not supports_autotuner_capture(backend_type, quant_algo):
         # Simple accuracy check for unsupported backends or when run_all_tactics is False
         with torch.inference_mode():
             output = run_forward_fn()
@@ -591,15 +604,18 @@ def _test_moe_worker_impl(
                 (seq_len, num_experts), dtype=dtype_routing_logits, device="cuda"
             )
 
+        backend_type = MoeBackendType(moe_backend)
+
         # Determine swiglu_gptoss_style
         swiglu_gptoss_style = swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
+        is_minimax_megamoe = backend_type == MoeBackendType.MEGAMOE_CUTEDSL and swiglu_gptoss_style
+        expert_bias = swiglu_gptoss_style and not is_minimax_megamoe
 
         # In EP mode, swiglu tensors must be sized per local experts
         # (C++ kernels check: swiglu_alpha.size(0) == num_experts_on_rank)
         num_local_experts = num_experts // mapping.moe_ep_size
 
         # Setup quantization
-        backend_type = MoeBackendType(moe_backend)
         quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
             quant_algo, x, backend_type
         )
@@ -609,12 +625,15 @@ def _test_moe_worker_impl(
             intermediate_size=intermediate_size,
             hidden_size=hidden_size,
             quant_config=quant_config,
-            bias=swiglu_gptoss_style,
+            bias=expert_bias,
             swiglu_gptoss_style=swiglu_gptoss_style,
             swiglu_alpha=swiglu_alpha if swiglu_gptoss_style else None,
             swiglu_beta=swiglu_beta if swiglu_gptoss_style else None,
             swiglu_limit=swiglu_limit if swiglu_gptoss_style else None,
             num_local_experts=num_local_experts,
+            activation_type=(
+                ActivationType.SwigluBias if is_minimax_megamoe else ActivationType.Swiglu
+            ),
         )
         ref_cls = quant_kwargs.pop("ref_cls", None)
         ref_module_kwargs = {}
@@ -654,12 +673,14 @@ def _test_moe_worker_impl(
         )
 
         with (
+            # Standalone outputs remain live through reference and accuracy checks.
+            nccl_window_tensor_scope(x),
             moe_load_balancer,
             create_moe(
                 routing_method=routing_method,
                 reduce_results=True,
                 model_config=model_cfg,
-                bias=swiglu_gptoss_style,
+                bias=expert_bias,
                 activation=(
                     SwigluBiasActivation(
                         gate_sigmoid_scale=swiglu_tensors["swiglu_alpha"],
@@ -672,6 +693,9 @@ def _test_moe_worker_impl(
                 weight_loading_mode=weight_loading_mode,
             ) as fused_moe,
         ):
+            # Direct construction: no host post-init to allocate for us, and
+            # the branch below reads the backend's quant_method shapes.
+            fused_moe.create_weights()
             # W4A8_MXFP4_MXFP8 needs backend-layout-aware weights.  In
             # particular, MegaMoEDeepGemm and TRTLLMGen can have different
             # padded backend/ref tensor layouts, so create weights after the
@@ -722,6 +746,16 @@ def _test_moe_worker_impl(
             ref_fused_moe.load_weights([ref_weights])
             ref_fused_moe.cuda(f"cuda:{mapping.rank}")
 
+            if (
+                mapping.enable_attention_dp
+                and backend_type == MoeBackendType.TRTLLM
+                and quant_algo == QuantAlgo.W4A8_MXFP4_FP8
+            ):
+                # Keep checkpoint weights and scales identical across ranks,
+                # then vary inputs/routes without changing their calibration range.
+                x.copy_(x.roll(mapping.rank, dims=-1))
+                router_logits.copy_(router_logits.roll(mapping.rank, dims=-1))
+
             # Define forward function
             def run_forward():
                 with torch.inference_mode():
@@ -741,9 +775,6 @@ def _test_moe_worker_impl(
             with torch.inference_mode():
                 ref_output = ref_fused_moe.forward(x, router_logits)
 
-            # flashinfer has no capture and replay mechanisms, so we skip test_all_kernels
-            use_flashinfer = getattr(fused_moe, "use_flashinfer", False)
-
             # Run tests
             if enable_autotune:
                 _setup_autotuner_for_test(mapping)
@@ -753,7 +784,6 @@ def _test_moe_worker_impl(
                     ref_output,
                     backend_type,
                     quant_algo,
-                    use_flashinfer=use_flashinfer,
                 )
             else:
                 output = run_forward()
@@ -779,7 +809,7 @@ def _test_moe_worker_impl(
 # thread is spawned lazily on first submit and persists by design, so the
 # multi-GPU tests disable pytest-threadleak via @pytest.mark.threadleak(
 # enabled=False) (same convention as the conftest mpi_pool_executor users
-# test_moe_a2a / test_autotuner), rather than excluding it in pytest.ini.
+# test_nvlink_one_sided / test_autotuner), rather than excluding it in pytest.ini.
 # ---------------------------------------------------------------------------
 
 
@@ -841,7 +871,7 @@ def moe_multi_gpu_executor():
     pool's manager thread is spawned lazily on first submit and persists by
     design, so the multi-GPU tests disable pytest-threadleak via
     @pytest.mark.threadleak(enabled=False) (same convention as the other
-    mpi_pool_executor users, test_moe_a2a / test_autotuner). world_size is 4.
+    mpi_pool_executor users, test_nvlink_one_sided / test_autotuner). world_size is 4.
     """
     world_size = 4
     with MPIPoolExecutor(
@@ -1276,8 +1306,7 @@ def generate_multi_gpu_test_params(
                 # TP modes shard intermediate_size; EP modes don't
                 moe_tp_size = 4 if parallel_mode in ("DTP", "TTP") else 1
                 # Match the canonical predicate used by the worker impl so
-                # backend skip checks (e.g. the W4A8_MXFP4_FP8 + TRTLLM-Gen
-                # gpt-oss SwiGLU kernel-bug skip) fire on multi-GPU runs too.
+                # backend skip checks also apply to multi-GPU runs.
                 swiglu_gptoss_style = (
                     swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
                 )
@@ -1288,7 +1317,6 @@ def generate_multi_gpu_test_params(
                         quant_algo,
                         model_config,
                         swiglu_gptoss_style=swiglu_gptoss_style,
-                        comm_method=comm_method,
                         moe_tp_size=moe_tp_size,
                         parallel_mode=parallel_mode,
                     ),
@@ -1396,9 +1424,9 @@ def _generate_focused_multi_gpu_test_params(
     - Marlin: an EXTERNAL_COMM backend whose ``run_moe`` can route internally,
       but under attention-DP the scheduler precomputes routing and dispatches
       plain BF16 activations (W4A16 — no activation scales). Coverage is
-      pinned to ALLGATHER, which is available on every SM90 box; the NVLink
-      a2a strategies in ``COMM_METHODS`` require MNNVL fabric that Hopper CI
-      nodes lack.
+      pinned to ALLGATHER, which every SM90 node has; the NVLink a2a
+      strategies in ``COMM_METHODS`` also need all NVLink links up
+      (``_get_comm_method_skip_reason``).
     """
     params: List = []
     seq_lens = [8] if IS_CI_MODE else SEQ_LENS
@@ -1558,7 +1586,6 @@ def test_configurable_moe_single_gpu(
     """
     swiglu_gptoss_style = swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
     backend_type = MoeBackendType(moe_backend)
-    skip_trtllm_bf16_on_sm103(backend_type, quant_algo, dtype)
     ci_skip = should_skip_to_accelerate_ci(
         backend_type=backend_type,
         quant_algo=quant_algo,
@@ -1579,7 +1606,7 @@ def test_configurable_moe_single_gpu(
     )
 
     # DeepSeekV3 routing requires float32 routing_logits for TRTLLM backend
-    # See: cpp/tensorrt_llm/thop/fp4BlockScaleMoe.cpp:70-72
+    # See: cpp/tensorrt_llm/thop/moe/trtllmGen/fp4BlockScaleMoe.cpp:70-72
     dtype_routing_logits = None
     if (
         moe_backend == MoeBackendType.TRTLLM.value
@@ -1600,6 +1627,30 @@ def test_configurable_moe_single_gpu(
         swiglu_beta=swiglu_beta,
         swiglu_limit=swiglu_limit,
     )
+
+
+@pytest.mark.parametrize(
+    "moe_tactic", ["cutlass", "cutlass.none", "trtllm.cutlass.grouped_gemm.none"]
+)
+def test_a_tactic_builds_the_implementation_it_names(moe_tactic: str):
+    """Model code builds MoE layers through create_moe; under a tactic the layer runs the
+    implementation the tactic names on the layer's format, here CUTLASS over BF16 weights."""
+    model_cfg = _create_model_config(
+        num_experts=8,
+        hidden_size=256,
+        intermediate_size=512,
+        dtype=torch.bfloat16,
+        mapping=Mapping(),
+        quant_config=QuantConfig(),
+        moe_backend="CUTLASS",
+    ).copy_with(moe_backend="CUTLASS", moe_tactic=moe_tactic)
+
+    with create_moe(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+        reduce_results=True,
+        model_config=model_cfg,
+    ) as moe:
+        assert type(moe.backend).descriptor.impl_id == "trtllm.cutlass.grouped_gemm.none"
 
 
 # ============================================================================
@@ -1710,6 +1761,160 @@ def test_trtllm_gen_fp32_routing_bias(routing_method_cls, moe_model_config, quan
     )
 
 
+@pytest.mark.parametrize("moe_backend", [MoeBackendType.TRTLLM, MoeBackendType.MEGAMOE_CUTEDSL])
+@pytest.mark.parametrize("seq_len", [6, 192])
+def test_dsv4_fused_route_quant_matches_separate_launches(moe_backend, seq_len):
+    """The one-launch DeepSeek-V4 routing + NVFP4 quantization leaves the MoE output bitwise."""
+    model = MoeModelConfig(num_experts=256, top_k=6, hidden_size=2048, intermediate_size=512)
+    dtype = torch.bfloat16
+    skip_reason = (
+        should_skip_trtllm(moe_backend, QuantAlgo.NVFP4, model)
+        if moe_backend == MoeBackendType.TRTLLM
+        else should_skip_megamoe_cutedsl(moe_backend, QuantAlgo.NVFP4, dtype, model)
+    )
+    if skip_reason:
+        pytest.skip(skip_reason)
+    torch.manual_seed(0)
+    bias = torch.randn(model.num_experts, dtype=torch.float32, device="cuda") * 0.1
+    routing_method = DeepSeekV4MoeRoutingMethod(
+        top_k=model.top_k,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=2.5,
+        callable_e_score_correction_bias=lambda: bias,
+        callable_tid2eid=lambda: None,
+        is_hashed=False,
+    )
+    x = torch.randn((seq_len, model.hidden_size), dtype=dtype, device="cuda")
+    router_logits = torch.randn((seq_len, model.num_experts), dtype=torch.float32, device="cuda")
+    quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+        QuantAlgo.NVFP4, x, moe_backend
+    )
+    quant_kwargs.pop("ref_cls", None)
+    quantize_util = quantize_util_cls(
+        num_experts=model.num_experts,
+        dtype=dtype,
+        intermediate_size=model.intermediate_size,
+        hidden_size=model.hidden_size,
+        quant_config=quant_config,
+    )
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, moe_tp_size=1, moe_ep_size=1)
+    model_cfg = _create_model_config(
+        num_experts=model.num_experts,
+        hidden_size=model.hidden_size,
+        intermediate_size=model.intermediate_size,
+        dtype=dtype,
+        mapping=mapping,
+        quant_config=quant_config,
+        moe_backend=moe_backend.value,
+        max_num_tokens=256,
+    )
+    # Unfinalized (per-expert rows, weights, permutation), as the model's fused all-reduce takes it.
+    unfinalized = moe_backend == MoeBackendType.TRTLLM
+    with create_moe(
+        routing_method=routing_method, reduce_results=not unfinalized, model_config=model_cfg
+    ) as fused_moe:
+        fused_moe.create_weights()
+        fused_moe.load_weights([quantize_util.create_weights(**quant_kwargs)])
+        fused_moe.post_load_weights()
+        fused_moe.cuda()
+        assert fused_moe.backend._fuses_route_quant
+
+        def forward(do_finalize):
+            return fused_moe.forward(
+                x, router_logits, all_rank_num_tokens=[seq_len], do_finalize=do_finalize
+            )
+
+        with torch.inference_mode():
+            fused = forward(True)
+            fused_rows = forward(False) if unfinalized else None
+            fused_moe.backend._fuses_route_quant = False
+            separate = forward(True)
+            separate_rows = forward(False) if unfinalized else None
+    # Bitwise, also where the TRTLLM leaf hands the runner its routing tables (6 tokens, not 192).
+    torch.testing.assert_close(fused, separate, atol=0, rtol=0)
+    if unfinalized:
+        # An expert's rows may sit elsewhere in its block: compare them by expanded index.
+        rows = [out[0][out[2].flatten().long()] for out in (fused_rows, separate_rows)]
+        torch.testing.assert_close(rows[0], rows[1], atol=0, rtol=0)
+        torch.testing.assert_close(fused_rows[1], separate_rows[1], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("seq_len", [5, 64])
+def test_dspark_draft_fused_route_quant_matches_separate_launches(seq_len, monkeypatch):
+    """The DSpark draft bank (top-3 of 128, bias-selected) on TRTLLM-Gen MXFP4 x MXFP8 routes and
+    quantizes its input in one launch, and the MoE output is bitwise that of the separate
+    routing, scale cast and quantization launches."""
+    moe_backend = MoeBackendType.TRTLLM
+    model = MoeModelConfig(num_experts=128, top_k=3, hidden_size=2048, intermediate_size=512)
+    dtype = torch.bfloat16
+    skip_reason = should_skip_trtllm(moe_backend, QuantAlgo.W4A8_MXFP4_MXFP8, model)
+    if skip_reason:
+        pytest.skip(skip_reason)
+    torch.manual_seed(3)
+    bias = torch.randn(model.num_experts, dtype=torch.float32, device="cuda") * 0.1
+    routing_method = DeepSeekV4MoeRoutingMethod(
+        top_k=model.top_k,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.5,
+        callable_e_score_correction_bias=lambda: bias,
+        callable_tid2eid=lambda: None,
+        is_hashed=False,
+    )
+    x = torch.randn((seq_len, model.hidden_size), dtype=dtype, device="cuda")
+    router_logits = torch.randn((seq_len, model.num_experts), dtype=torch.float32, device="cuda")
+    quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+        QuantAlgo.W4A8_MXFP4_MXFP8, x, moe_backend
+    )
+    quant_kwargs.pop("ref_cls", None)
+    quantize_util = quantize_util_cls(
+        num_experts=model.num_experts,
+        dtype=dtype,
+        intermediate_size=model.intermediate_size,
+        hidden_size=model.hidden_size,
+        quant_config=quant_config,
+    )
+    model_cfg = _create_model_config(
+        num_experts=model.num_experts,
+        hidden_size=model.hidden_size,
+        intermediate_size=model.intermediate_size,
+        dtype=dtype,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, moe_tp_size=1, moe_ep_size=1),
+        quant_config=quant_config,
+        moe_backend=moe_backend.value,
+        max_num_tokens=256,
+    )
+    with create_moe(
+        routing_method=routing_method, reduce_results=False, model_config=model_cfg
+    ) as fused_moe:
+        fused_moe.create_weights()
+        fused_moe.load_weights([quantize_util.create_weights(**quant_kwargs)])
+        fused_moe.post_load_weights()
+        fused_moe.cuda()
+        backend = fused_moe.backend
+        fused_launch = backend._try_dsv4_draft_route_quant
+        taken = []
+
+        def spy(*args):
+            result = fused_launch(*args)
+            taken.append(result is not None)
+            return result
+
+        def forward():
+            return fused_moe.forward(
+                x, router_logits, all_rank_num_tokens=[seq_len], output_dtype=dtype
+            )
+
+        with torch.inference_mode():
+            monkeypatch.setattr(backend, "_try_dsv4_draft_route_quant", spy)
+            fused = forward()
+            monkeypatch.setattr(backend, "_try_dsv4_draft_route_quant", lambda *_: None)
+            separate = forward()
+    assert taken == [True]
+    torch.testing.assert_close(fused, separate, atol=0, rtol=0)
+
+
 # ============================================================================
 # MoE Multi-GPU Tests
 # ============================================================================
@@ -1722,9 +1927,8 @@ MULTI_GPU_TEST_PARAMS = generate_multi_gpu_test_params(
     seq_lens=[8] if IS_CI_MODE else SEQ_LENS,
     dtypes=DTYPES,
     backend_types=[
-        # Marlin gets focused ALLGATHER coverage below; the NVLink a2a
-        # strategies in COMM_METHODS require MNNVL fabric unavailable on
-        # the Hopper (SM90) nodes Marlin runs on.
+        # Marlin gets focused ALLGATHER coverage below instead of the
+        # COMM_METHODS grid.
         b
         for b in BACKEND_TYPES
         if b != MoeBackendType.MARLIN
@@ -1737,6 +1941,17 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
     quant_algo=QuantAlgo.NVFP4,
     parallel_modes=["DEP"] if IS_CI_MODE else ["DEP", "TEP"],
     comm_methods=["ALLGATHER"],
+)
+MULTI_GPU_TEST_PARAMS += generate_multi_gpu_test_params(
+    parallel_modes=["DEP"],
+    comm_methods=["ALLGATHER"],
+    swiglu_combos=[(1, 0, float("inf"))],
+    model_configs=[MoeModelConfig(8, 1, 512, 512)],
+    seq_lens=[8],
+    dtypes=[torch.bfloat16],
+    backend_types=[MoeBackendType.TRTLLM],
+    quant_algos=[QuantAlgo.W4A8_MXFP4_FP8],
+    routing_methods=[RenormalizeMoeRoutingMethod],
 )
 MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
     backend_type=MoeBackendType.MEGAMOE_DEEPGEMM,
@@ -1754,30 +1969,238 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
 )
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs to run this test")
-@pytest.mark.parametrize(
-    "parallel_mode,comm_method_type,dtype,moe_backend,quant_algo,seq_len,model_config,"
-    "routing_method_cls,swiglu_alpha,swiglu_beta,swiglu_limit",
-    MULTI_GPU_TEST_PARAMS,
+# ============================================================================
+# Pre-merge subset of the multi-GPU matrix
+# ============================================================================
+# MULTI_GPU_TEST_PARAMS runs post-merge. Pre-merge runs what only a multi-GPU
+# test can cover, each once across DGX H100 / B200 / B300; kernels, routing,
+# dtypes and shapes are covered by the single-GPU tests.
+#   comm:  DEP x each comm method, plus the backends with their own
+#          post-dispatch path (TRTLLM runs the kernel on precomputed top-k).
+#          DeepEP quantizes NVFP4 before dispatch. The DeepEP low-latency rows
+#          dispatch BF16: post-quant low-latency dispatch needs a hidden size
+#          that the CI-mode matrix does not run.
+#   shard: TTP x one case per quant-method family; the TP split lives in the
+#          quant method's weight and scale loaders, which backends share.
+#   fused: MegaMoE, whose kernels own the cross-rank exchange.
+# What Hopper can run is placed on DGX H100. DGX B300 keeps the backends with
+# SM103-specific kernels other than CUTLASS: CuteDSL NVFP4, TRTLLM
+# W4A8_NVFP4_FP8 (sm_103a cubins) and MegaMoE CuteDSL.
+_MULTI_GPU_ARGNAMES = (
+    "parallel_mode",
+    "comm_method_type",
+    "dtype",
+    "moe_backend",
+    "quant_algo",
+    "seq_len",
+    "model_config",
+    "routing_method_cls",
+    "swiglu_alpha",
+    "swiglu_beta",
+    "swiglu_limit",
 )
-@pytest.mark.threadleak(enabled=False)  # module-scoped MPIPoolExecutor persists by design
-def test_configurable_moe_multi_gpu(
-    parallel_mode,
-    comm_method_type,
-    dtype,
-    moe_backend,
-    quant_algo,
-    seq_len,
-    model_config,
-    routing_method_cls,
-    swiglu_alpha,
-    swiglu_beta,
-    swiglu_limit,
-    moe_multi_gpu_executor,
-):
+
+
+class _PremergeCase(NamedTuple):
+    """One matrix case that pre-merge runs; the case is bfloat16 at seq_len 8."""
+
+    tier: str
+    parallel_mode: str
+    comm: str | None  # None for TTP, where the comm method is not used.
+    backend: str
+    quant: str
+    model: str
+    routing: str = "Renormalize"
+    swiglu_alpha: float = 1
+
+
+class _PremergeProblem(NamedTuple):
+    """A listed case that the matrix does not generate exactly once on this node."""
+
+    case: _PremergeCase
+    sm_version: int
+    num_matches: int
+
+    def message(self) -> str:
+        """The failure message of the case's parameter."""
+        if self.num_matches:
+            return (
+                f"_MULTI_GPU_PREMERGE_CASES[{self.sm_version}] lists {self.case}, which matches "
+                f"{self.num_matches} test_configurable_moe_multi_gpu cases on SM{self.sm_version}; "
+                "make the row specific enough to pick one."
+            )
+        return (
+            f"_MULTI_GPU_PREMERGE_CASES[{self.sm_version}] lists {self.case}, but "
+            f"test_configurable_moe_multi_gpu generates no such case on SM{self.sm_version}. "
+            "A renamed case, a new skip rule or a matrix change can cause this; update "
+            "_MULTI_GPU_PREMERGE_CASES."
+        )
+
+
+_E60 = "e60_k4_h2048_i1408"
+_E8 = "e8_k1_h512_i512"
+_ONE_SIDED, _TWO_SIDED = "NVLINK_ONE_SIDED", "NVLINK_TWO_SIDED"
+_DEEPEP, _DEEPEP_LL = "DEEPEP", "DEEPEPLOWLATENCY"
+_NVLINK_COMM_METHODS = (_ONE_SIDED, _TWO_SIDED, _DEEPEP)
+_ROUTING_METHODS = {
+    "Renormalize": RenormalizeMoeRoutingMethod,
+    "DeepSeekV3": DeepSeekV3MoeRoutingMethod,
+}
+
+_MULTI_GPU_PREMERGE_CASES = {
+    90: [
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E60),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8", _E60),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8_BLOCK_SCALES", _E60),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E8),
+        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "W8A16", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "W8A16", _E60),
+        _PremergeCase("comm", "DEP", "ALLGATHER", "MARLIN", "NVFP4", _E60),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8", _E8),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8_BLOCK_SCALES", _E8),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "W8A16", _E8),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_AWQ", _E8),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A16_MXFP4", _E60),
+    ],
+    100: [
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "DEEPGEMM", "FP8_BLOCK_SCALES", _E60),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "NVFP4", _E60),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "NVFP4", _E8),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
+        _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A16_MXFP4", _E60, swiglu_alpha=1.702),
+        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "NVFP4", _E60),
+        _PremergeCase("comm", "DEP", _TWO_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
+        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "NVFP4", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "NVFP4", _E8),
+        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "W8A16", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "FP8", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "NVFP4", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP_LL, "TRTLLM", "W4A16_MXFP4", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTEDSL", "NVFP4", _E60),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "NVFP4", _E8),
+        _PremergeCase("shard", "TTP", None, "CUTEDSL", "NVFP4", _E8),
+        _PremergeCase("shard", "TTP", None, "TRTLLM", "NVFP4", _E8),
+        _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A8_NVFP4_FP8", _E8),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_MXFP4_MXFP8", _E60),
+        _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A16_MXFP4", _E60),
+        _PremergeCase("shard", "TTP", None, "CUTLASS", "MXFP8", _E8),
+        _PremergeCase(
+            "fused",
+            "DEP",
+            MEGAMOE_IGNORE_COMM_METHOD,
+            "MEGAMOE_DEEPGEMM",
+            "W4A8_MXFP4_MXFP8",
+            _E8,
+            "DeepSeekV3",
+        ),
+        _PremergeCase(
+            "fused",
+            "DEP",
+            MEGAMOE_IGNORE_COMM_METHOD,
+            "MEGAMOE_CUTEDSL",
+            "NVFP4",
+            _E8,
+            "DeepSeekV3",
+        ),
+        _PremergeCase(
+            "fused",
+            "DEP",
+            MEGAMOE_IGNORE_COMM_METHOD,
+            "MEGAMOE_CUTEDSL",
+            "NVFP4",
+            _E60,
+            "DeepSeekV3",
+        ),
+    ],
+    103: [
+        _PremergeCase("comm", "DEP", _DEEPEP, "CUTEDSL", "NVFP4", _E60),
+        _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "W4A8_NVFP4_FP8", _E60),
+        _PremergeCase(
+            "fused",
+            "DEP",
+            MEGAMOE_IGNORE_COMM_METHOD,
+            "MEGAMOE_CUTEDSL",
+            "NVFP4",
+            _E8,
+            "DeepSeekV3",
+        ),
+    ],
+}
+
+
+def _matches_premerge_case(case: _PremergeCase, values: Sequence[object]) -> bool:
+    """Whether the MULTI_GPU_TEST_PARAMS entry with ``values`` is the case ``case`` names."""
+    params = dict(zip(_MULTI_GPU_ARGNAMES, values, strict=True))
+    return (
+        params["parallel_mode"] == case.parallel_mode
+        and (case.comm is None or params["comm_method_type"] == case.comm)
+        and params["dtype"] == torch.bfloat16
+        and params["moe_backend"] == MoeBackendType[case.backend].value
+        and params["quant_algo"] == QuantAlgo[case.quant]
+        and params["seq_len"] == 8
+        and str(params["model_config"]) == case.model
+        and params["routing_method_cls"] is _ROUTING_METHODS[case.routing]
+        and params["swiglu_alpha"] == case.swiglu_alpha
+    )
+
+
+def _premerge_case_skip_reason(case: _PremergeCase) -> str | None:
+    """Why this node cannot generate ``case``, or None if the matrix should have it here.
+
+    The matrix drops the NVLink and DeepEP comm methods on a node that does not report all
+    NVLink links up (``_get_comm_method_skip_reason``). TTP rows match any comm variant, so
+    on such a node they can lose every variant too.
+    """
+    if _is_mnnvl_supported():
+        return None
+    if case.comm is not None and case.comm not in _NVLINK_COMM_METHODS:
+        return None
+    return f"{case.comm or 'the comm methods'} need all NVLink links up, which this node does not report"
+
+
+def _premerge_multi_gpu_params(sm_version: int) -> list:
+    """The cases of _MULTI_GPU_PREMERGE_CASES for this SM, taken from MULTI_GPU_TEST_PARAMS.
+
+    A listed case that the matrix no longer generates becomes a failing parameter, unless
+    this node lacks the case's comm capability, which makes it a skipped one; a DEP row that
+    matches more than one case fails too. Skips raised while a case runs are still reported
+    as skips.
+    """
+    params = []
+    for case in _MULTI_GPU_PREMERGE_CASES.get(sm_version, []):
+        matches = [p for p in MULTI_GPU_TEST_PARAMS if _matches_premerge_case(case, p.values)]
+        name = f"{case.parallel_mode}-{case.comm}-{case.backend}-{case.quant}-{case.model}"
+        if matches and (case.comm is None or len(matches) == 1):
+            match = matches[0]
+            params.append(
+                pytest.param(match.values, id=f"tier={case.tier}-{match.id}", marks=match.marks)
+            )
+            continue
+        problem = _PremergeProblem(case, sm_version, len(matches))
+        skip_reason = None if matches else _premerge_case_skip_reason(case)
+        kind = "ambiguous" if matches else ("skipped" if skip_reason else "missing")
+        marks = [pytest.mark.skip(reason=skip_reason)] if skip_reason else []
+        params.append(pytest.param(problem, id=f"tier={case.tier}-{kind}-{name}", marks=marks))
+    return params
+
+
+def _run_configurable_moe_multi_gpu(
+    executor: MPIPoolExecutor,
+    parallel_mode: str,
+    comm_method_type: str,
+    dtype: torch.dtype,
+    moe_backend: str,
+    quant_algo: QuantAlgo | None,
+    seq_len: int,
+    model_config: MoeModelConfig,
+    routing_method_cls: type,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+) -> None:
+    """Run one ``test_configurable_moe_multi_gpu`` case on the four-rank ``executor``."""
     swiglu_gptoss_style = swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
     backend_type = MoeBackendType(moe_backend)
-    skip_trtllm_bf16_on_sm103(backend_type, quant_algo, dtype)
     ci_skip = should_skip_to_accelerate_ci(
         backend_type=backend_type,
         quant_algo=quant_algo,
@@ -1799,7 +2222,7 @@ def test_configurable_moe_multi_gpu(
     )
 
     # DeepSeekV3 routing requires float32 routing_logits for TRTLLM backend
-    # See: cpp/tensorrt_llm/thop/fp4BlockScaleMoe.cpp:70-72
+    # See: cpp/tensorrt_llm/thop/moe/trtllmGen/fp4BlockScaleMoe.cpp:70-72
     dtype_routing_logits = None
     if (
         moe_backend == MoeBackendType.TRTLLM.value
@@ -1809,7 +2232,7 @@ def test_configurable_moe_multi_gpu(
 
     world_size = 4
     _test_moe_multi_gpu(
-        moe_multi_gpu_executor,
+        executor,
         comm_method_type,
         moe_backend,
         quant_algo,
@@ -1824,6 +2247,209 @@ def test_configurable_moe_multi_gpu(
         swiglu_beta=swiglu_beta,
         swiglu_limit=swiglu_limit,
     )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs to run this test")
+@pytest.mark.parametrize(",".join(_MULTI_GPU_ARGNAMES), MULTI_GPU_TEST_PARAMS)
+@pytest.mark.threadleak(enabled=False)  # module-scoped MPIPoolExecutor persists by design
+def test_configurable_moe_multi_gpu(
+    parallel_mode,
+    comm_method_type,
+    dtype,
+    moe_backend,
+    quant_algo,
+    seq_len,
+    model_config,
+    routing_method_cls,
+    swiglu_alpha,
+    swiglu_beta,
+    swiglu_limit,
+    moe_multi_gpu_executor,
+) -> None:
+    _run_configurable_moe_multi_gpu(
+        moe_multi_gpu_executor,
+        parallel_mode,
+        comm_method_type,
+        dtype,
+        moe_backend,
+        quant_algo,
+        seq_len,
+        model_config,
+        routing_method_cls,
+        swiglu_alpha,
+        swiglu_beta,
+        swiglu_limit,
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs to run this test")
+@pytest.mark.parametrize("case", _premerge_multi_gpu_params(get_sm_version()))
+@pytest.mark.threadleak(enabled=False)  # module-scoped MPIPoolExecutor persists by design
+def test_moe_multi_gpu_premerge(
+    case: tuple | _PremergeProblem, moe_multi_gpu_executor: MPIPoolExecutor
+) -> None:
+    """The pre-merge cases of test_configurable_moe_multi_gpu, see _MULTI_GPU_PREMERGE_CASES."""
+    if isinstance(case, _PremergeProblem):
+        pytest.fail(case.message())
+    _run_configurable_moe_multi_gpu(moe_multi_gpu_executor, *case)
+
+
+# ============================================================================
+# unfinalized_combine_fn: numerical hook-vs-finalize check under a real comm
+# ============================================================================
+
+
+def _hook_vs_finalize_worker(mapping, model_config, seq_len):
+    try:
+        _hook_vs_finalize_worker_impl(mapping, model_config, seq_len)
+    except Exception:
+        traceback.print_exc()
+        raise
+
+
+def _hook_vs_finalize_worker_impl(mapping, model_config, seq_len):
+    """``do_finalize=False`` + registered hook must equal ``do_finalize=True``.
+
+    The hook re-implements the kernel's own finalize (gather the permuted rows
+    through ``expanded_idx_to_permuted_idx``, weight, sum; non-local slots are
+    ``-1`` and contribute zeros), so running it on the dispatched rows and
+    letting the combine reduce the finalized partials has to reproduce the
+    in-kernel finalize up to accumulation order.
+    """
+    num_experts = model_config.num_experts
+    top_k = model_config.top_k
+    hidden_size = model_config.hidden_size
+    intermediate_size = model_config.intermediate_size
+    dtype = torch.bfloat16
+
+    mapping.rank = mpi_rank()
+    all_rank_num_tokens = [seq_len] * mapping.world_size
+    torch.cuda.set_device(mapping.rank)
+
+    with torch.device(f"cuda:{mapping.rank}"):
+        # Per-rank inputs: attention DP ranks hold different tokens.
+        torch.manual_seed(mapping.rank)
+        torch.cuda.manual_seed(mapping.rank)
+
+        routing_method = RenormalizeMoeRoutingMethod(top_k=top_k)
+        x = torch.randn((seq_len, hidden_size), dtype=dtype, device="cuda")
+        router_logits = torch.randn((seq_len, num_experts), dtype=dtype, device="cuda")
+
+        quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+            QuantAlgo.NVFP4, x, MoeBackendType.TRTLLM
+        )
+        quantize_util = quantize_util_cls(
+            num_experts=num_experts,
+            dtype=dtype,
+            intermediate_size=intermediate_size,
+            hidden_size=hidden_size,
+            quant_config=quant_config,
+            bias=False,
+            swiglu_gptoss_style=False,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            swiglu_limit=None,
+            num_local_experts=num_experts // mapping.moe_ep_size,
+            activation_type=ActivationType.Swiglu,
+        )
+        quant_kwargs.pop("ref_cls", None)
+
+        model_cfg = _create_model_config(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            dtype=dtype,
+            mapping=mapping,
+            quant_config=quant_config,
+            moe_backend=MoeBackendType.TRTLLM.value,
+            enable_eplb=False,
+            num_slots=-1,
+            layer_updates_per_iter=-1,
+            max_num_tokens=max(256, seq_len),
+        )
+
+        def model_finalize(
+            *,
+            gemm2_output,
+            expanded_idx_to_permuted_idx,
+            token_selected_slots,
+            routing_weights,
+            num_tokens,
+        ):
+            del token_selected_slots  # an identity transform needs no expert id
+            rows = gemm2_output[..., :hidden_size].to(torch.float32)
+            idx = expanded_idx_to_permuted_idx.view(num_tokens, -1).to(torch.long)
+            weights = routing_weights.view(num_tokens, -1).to(torch.float32)
+            valid = idx >= 0
+            gathered = rows[idx.clamp(min=0)]
+            return (gathered * (weights * valid).unsqueeze(-1)).sum(dim=1)
+
+        with create_moe(
+            routing_method=routing_method,
+            reduce_results=False,  # the backend's unfinalized path asserts this
+            model_config=model_cfg,
+            weight_loading_mode=getattr(
+                quantize_util, "weight_loading_mode", MoEWeightLoadingMode.VANILLA
+            ),
+            unfinalized_combine_fn=model_finalize,
+        ) as fused_moe:
+            fused_moe.create_weights()
+            weights = quantize_util.create_weights(**quant_kwargs)
+            fused_moe.load_weights([weights])
+            fused_moe.post_load_weights()
+            fused_moe.cuda(f"cuda:{mapping.rank}")
+
+            assert fused_moe.comm is not None, (
+                "the point of this test is the finalize-before-combine path; "
+                "without a comm strategy it validates nothing"
+            )
+
+            with torch.inference_mode():
+                finalized = fused_moe.forward(
+                    x,
+                    router_logits,
+                    do_finalize=True,
+                    output_dtype=dtype,
+                    all_rank_num_tokens=all_rank_num_tokens,
+                )
+                hooked = fused_moe.forward(
+                    x,
+                    router_logits,
+                    do_finalize=False,
+                    output_dtype=dtype,
+                    all_rank_num_tokens=all_rank_num_tokens,
+                )
+            torch.cuda.synchronize()
+
+            assert hooked.shape == finalized.shape
+            # Same expert outputs on both passes; the two finalizes differ only
+            # in accumulation order and the hook's FP32 math vs the kernel's.
+            torch.testing.assert_close(hooked.float(), finalized.float(), rtol=5e-2, atol=5e-2)
+
+
+def _hook_vs_finalize_entry(comm_method_type, *worker_args):
+    os.environ["TRTLLM_FORCE_COMM_METHOD"] = comm_method_type
+    try:
+        return _hook_vs_finalize_worker(*worker_args)
+    finally:
+        _reset_moe_comm_state()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs to run this test")
+@pytest.mark.threadleak(enabled=False)  # module-scoped MPIPoolExecutor persists by design
+def test_unfinalized_combine_fn_matches_in_kernel_finalize_multi_gpu(moe_multi_gpu_executor):
+    if get_sm_version() < 100:
+        pytest.skip("TRTLLM-Gen NVFP4 (the backend that returns the triple) needs Blackwell")
+
+    world_size = 4
+    mapping = _create_mapping_for_parallel_mode(world_size, "DEP")
+    model_config = MoeModelConfig(8, 2, 512, 512)
+    results = moe_multi_gpu_executor.map(
+        _hook_vs_finalize_entry,
+        *zip(*[("ALLGATHER", mapping, model_config, 4)] * world_size),
+    )
+    for r in results:
+        assert r is None
 
 
 # ============================================================================
@@ -1852,22 +2478,21 @@ def _get_fused_moe_method_class(quant_algo, backend_type):
     backend_str = backend_type.value if hasattr(backend_type, "value") else str(backend_type)
 
     if quant_algo is None:
-        # Unquantized - only CUTLASS supports it
-        if backend_str == "CUTLASS":
-            return UnquantizedFusedMoEMethod
-        return None
+        # Unquantized: the CUTLASS method, or the TRTLLM-Gen BF16 method that
+        # keeps the experts in its shuffled BlockMajorK layout.
+        method_map = {
+            "CUTLASS": UnquantizedFusedMoEMethod,
+            "TRTLLM": BF16TRTLLMGenFusedMoEMethod,
+        }
+        return method_map.get(backend_str)
 
     # CUTLASS backend
-    # Mapping based on CutlassFusedMoE._get_quant_method() logic
+    # What each CUTLASS leaf's _get_quant_method() returns, for the formats
+    # this test sweeps.
     if backend_str == "CUTLASS":
-        DSFP8BlockScalesFusedMoEMethod = (
-            DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm
-            if get_sm_version() == 120
-            else DeepSeekFP8BlockScalesFusedMoEMethod
-        )
         method_map = {
             QuantAlgo.FP8: FP8QDQFusedMoEMethod,
-            QuantAlgo.FP8_BLOCK_SCALES: DSFP8BlockScalesFusedMoEMethod,
+            QuantAlgo.FP8_BLOCK_SCALES: DeepSeekFP8BlockScalesFusedMoEMethod,
             QuantAlgo.NVFP4: NVFP4CutlassFusedMoEMethod,
             # W4A8_AWQ uses is_int4_weight_only_per_group() -> WInt4AFP8FusedMoEMethod
             QuantAlgo.W4A8_AWQ: WInt4AFP8FusedMoEMethod,
@@ -2178,8 +2803,6 @@ def test_configurable_moe_multi_gpu_eplb(
     routing_method_cls,
     moe_multi_gpu_executor,
 ):
-    skip_trtllm_bf16_on_sm103(MoeBackendType(moe_backend), quant_algo, dtype)
-
     skip_if_insufficient_gpu_memory(
         model_config.num_experts,
         model_config.hidden_size,
