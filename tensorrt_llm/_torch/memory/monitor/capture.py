@@ -125,13 +125,23 @@ def read_torch(device_index: int, segments: list[dict] | None = None) -> TorchRe
     )
 
 
+def device_segments(segments: list[dict], device: int) -> tuple[list[dict], bool]:
+    """Select one device and flag segments whose ownership could not be established."""
+    missing_device = any("device" not in segment for segment in segments)
+    assume_current = missing_device and torch.cuda.device_count() == 1 and device == 0
+    fallback = device if assume_current else None
+    return [
+        s for s in segments if s.get("device", fallback) == device
+    ], missing_device and not assume_current
+
+
 def _segments(device_index: int) -> list[dict] | None:
     """This device's allocator segments, or ``None`` if they cannot be read."""
     try:
         segments = torch.cuda.memory._snapshot()["segments"]
     except (RuntimeError, KeyError):
         return None
-    return [s for s in segments if s.get("device", device_index) == device_index]
+    return device_segments(segments, device_index)[0]
 
 
 #: Labels attached during startup, by the category they report under.
@@ -235,6 +245,7 @@ def capture(
     advise: bool = True,
     startup_steps: bool = False,
     force: bool = False,
+    segments: list[dict] | None = None,
 ) -> MonitorCapture | None:
     """Collect a snapshot, or ``None`` when the monitor is disabled.
 
@@ -244,7 +255,9 @@ def capture(
 
     Every available provider is read and the startup tags and claimed
     modules are resolved. ``rank`` defaults to :func:`current_rank` and labels the report, so
-    interleaved logs from several ranks can be told apart.
+    interleaved logs from several ranks can be told apart. Supply ``segments``
+    already filtered to ``device_index`` to reuse a fault-time allocator
+    snapshot without reading the allocator again.
     """
     if rank is None:
         rank = settings.current_rank()
@@ -261,7 +274,8 @@ def capture(
     # release state is pinned for the same reason: sleep or wakeup on another
     # thread must not change it between the readings below.
     timestamp_ns = time.time_ns()
-    segments = _segments(device_index)
+    if segments is None:
+        segments = _segments(device_index)
     with released_tags_pinned():
         torch_reading = read_torch(device_index, segments)
         # One tag reading feeds the entries, check B and the stack breakdown;
