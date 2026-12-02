@@ -32,6 +32,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     SendTerminalOutcome,
     is_disagg_inflight_cancel_enabled,
 )
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm.bindings import LlmRequestState
 
@@ -470,10 +471,38 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
     def check_gen_transfer_complete(self) -> bool:
         return self._transceiver.check_gen_transfer_complete()
 
+    def reap_sync_receives(self) -> bool:
+        return self._transceiver.reap_sync_receives()
+
     def cancel_gen_logically(
-        self, req: LlmRequest, ready: "torch.cuda.Event | None" = None
-    ) -> bool:
-        return self._transceiver.cancel_gen_logically(req, ready)
+        self,
+        req: LlmRequest,
+        ready: "torch.cuda.Event | None" = None,
+        *,
+        prior_failure: bool = False,
+    ) -> ReceiveCancellation:
+        return self._transceiver.cancel_gen_logically(req, ready, prior_failure=prior_failure)
+
+    def has_cancelling_gen_pages(self) -> bool:
+        return self._transceiver.has_cancelling_gen_pages()
+
+    def supports_group_receive_cancellation(self) -> bool:
+        return self._transceiver.supports_group_receive_cancellation()
+
+    def supports_no_context_gen_cancellation(self, req: LlmRequest) -> bool:
+        return self._transceiver.supports_no_context_gen_cancellation(req)
+
+    def take_receive_cancellation_intents(self) -> dict[int, bool]:
+        return self._transceiver.take_receive_cancellation_intents()
+
+    def wake_gen_cancellation_poll(self) -> None:
+        self._transceiver.wake_gen_cancellation_poll()
+
+    def has_pending_gen_cancellation_vote(self) -> bool:
+        return self._transceiver.has_pending_gen_cancellation_vote()
+
+    def closed_gen_admission_ids(self) -> frozenset[int]:
+        return self._transceiver.closed_gen_admission_ids()
 
     def cancel_request(self, req: LlmRequest) -> bool:
         """Delegate cancellation and settle only proven terminal

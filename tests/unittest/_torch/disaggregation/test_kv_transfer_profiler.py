@@ -38,6 +38,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
 )
 from tensorrt_llm._torch.disaggregation.native.retirement import RetirementWatchdog
 from tensorrt_llm._torch.disaggregation.native.transfer import KVSendTask, TaskStatus, TxSession
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
@@ -65,12 +66,14 @@ def _request(
         prompt_len=128,
         state=None,
         py_kv_send_session_retired=False,
+        py_kv_receive_cancel_disposition=None,
     )
 
 
 def _v2_owner() -> KvCacheTransceiverV2:
     """Skip transport construction while preserving outcome-observation state."""
     owner = object.__new__(KvCacheTransceiverV2)
+    owner._init_receive_cancellation_state()
     owner._profile_send_outcomes = {}
     owner._profile_send_observers = set()
     owner._profile_send_failures = set()
@@ -360,9 +363,12 @@ def test_v2_logical_cancellation_preserves_fence_and_pending_observation(
         assert caught.value is error
         assert not owner._cancelled_receive_fences and not owner._recv_reqs
     else:
-        assert wrapper.cancel_gen_logically(req, ready) is (outcome == "accepted")
-        assert owner._cancelled_receive_fences[17][0] is ready
-        assert owner._cancelled_receive_fences[17][1] is retirement
+        failed = outcome == "failed"
+        expected = ReceiveCancellation.FAILED if failed else ReceiveCancellation.CANCELLED
+        assert wrapper.cancel_gen_logically(req, ready, prior_failure=failed) is expected
+        fence = owner._cancelled_receive_fences[17][req.py_request_id]
+        assert fence.events == [ready]
+        assert fence.owner is retirement
         assert owner._recv_reqs[17] is req
         assert retained == [(req, "cancelled receive admission")]
         assert wrapper.has_inflight_transfer(req)
@@ -835,6 +841,7 @@ def test_v2_poll_failure_settles_only_already_retired_receive(
     for req in (first, second):
         wrapper.request_and_receive_async(req)
         req.set_kv_cache_size = Mock()
+        req.set_kv_cache_transfer_local_size = Mock()
         session = Mock(
             status=SessionStatus.TRANSFERRED,
             transfer_end_time=None,
@@ -1288,6 +1295,29 @@ def test_all_resource_capabilities_are_delegated(
     req.context_current_position = req.prompt_len
     wrapper.commit_blocks_for_reuse(req)
     assert backend.call_log[-2:] == ["prepare_context_requests:[17]", "commit_blocks_for_reuse:17"]
+
+
+def test_receive_cancellation_progress_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve the owner's admission, pending-vote and poll-wakeup decisions."""
+    backend = Mock(spec=KvCacheTransceiver)
+    wrapper = _wrap(backend, monkeypatch)
+    req = _request()
+    backend.supports_no_context_gen_cancellation.return_value = True
+    assert wrapper.supports_no_context_gen_cancellation(req) is True
+    backend.supports_no_context_gen_cancellation.assert_called_once_with(req)
+    for name, value in (
+        ("reap_sync_receives", True),
+        ("has_cancelling_gen_pages", True),
+        ("supports_group_receive_cancellation", True),
+        ("has_pending_gen_cancellation_vote", True),
+        ("take_receive_cancellation_intents", {17: True}),
+        ("closed_gen_admission_ids", frozenset({17})),
+        ("wake_gen_cancellation_poll", None),
+    ):
+        method = getattr(backend, name)
+        method.return_value = value
+        assert getattr(wrapper, name)() is value
+        method.assert_called_once_with()
 
 
 def test_wrapper_overrides_every_public_transceiver_method(
