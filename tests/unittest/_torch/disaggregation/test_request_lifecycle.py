@@ -245,6 +245,33 @@ def test_pp_consensus_does_not_override_a_remaining_owner(owner: str) -> None:
     assert request.py_request_pp_termination_agreed
 
 
+def test_pp_recompute_requires_new_termination_consensus() -> None:
+    executor, mocks = _executor()
+    request = _request()
+    executor.active_requests = [request]
+    handler = executor._disagg_pp_termination_handler = Mock()
+    batch = ScheduledRequests()
+    batch.recompute_paused_requests = [request]
+
+    executor._terminate_recompute_paused_requests(batch)
+    handler.terminate.assert_called_once_with(request)
+    executor._on_disagg_pp_termination(request)
+
+    assert not request.py_request_pp_termination_agreed
+    assert not request.py_request_resources_released
+    assert not request.py_request_terminated
+    assert not request.py_request_termination_requested
+    assert not executor._pending_recompute_pause_ids
+    mocks.resource_manager.free_resources.assert_called_once_with(request)
+
+    executor._terminate_request(request)
+    assert handler.terminate.call_count == 2
+    mocks.resource_manager.free_resources.assert_called_once_with(request)
+    executor._on_disagg_pp_termination(request)
+    assert mocks.resource_manager.free_resources.call_count == 2
+    assert request.py_request_terminated
+
+
 def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
     mailboxes = [[], []]
     sends = []
