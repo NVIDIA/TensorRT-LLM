@@ -7582,7 +7582,7 @@ class PyExecutor:
             return False
         if not self.kv_cache_manager.try_complete_preemption(request):
             return False
-        if getattr(request, "py_request_termination_requested", False) is True:
+        if request.py_request_termination_requested:
             self._terminate_request(request)
             return True
         # The same teardown an immediate recompute pause does. Pausing alone
@@ -14215,9 +14215,8 @@ class PyExecutor:
                                       background=True)
 
     def _has_pending_response(self, request: LlmRequest) -> bool:
-        return any(
-            req_id == request.py_request_id
-            for req_id, _ in getattr(self, "_pending_transfer_responses", ()))
+        return any(req_id == request.py_request_id
+                   for req_id, _ in self._pending_transfer_responses)
 
     def _can_release_request(self, request: LlmRequest) -> bool:
         """Whether execution owners permit teardown; PP consensus is separate.
@@ -14241,7 +14240,7 @@ class PyExecutor:
         return True
 
     def _terminate_request(self, request: LlmRequest) -> None:
-        if getattr(request, "py_request_terminated", False) is True:
+        if request.py_request_terminated:
             return
         request.py_request_termination_requested = True
         if self.disagg.defer_gen_termination(request) is True:
@@ -14266,15 +14265,14 @@ class PyExecutor:
         # but the dummy ID is reused every iteration).
         if (self._disagg_pp_termination_handler is not None
                 and not request.is_dummy_request
-                and getattr(request, "py_request_pp_termination_agreed",
-                            False) is not True):
+                and not request.py_request_pp_termination_agreed):
             self._disagg_pp_termination_handler.terminate(request)
         else:
             self._do_terminate_request(request)
 
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
-        if getattr(request, "py_request_resources_released", False) is True:
+        if request.py_request_resources_released:
             return
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
@@ -14307,7 +14305,7 @@ class PyExecutor:
         request.py_request_resources_released = True
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
-        if getattr(request, "py_request_terminated", False) is True:
+        if request.py_request_terminated:
             return
         if not self._can_release_request(request):
             self._terminate_request(request)
