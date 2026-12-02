@@ -8,6 +8,8 @@
 - the paged FP4 decode scores and the prefill scores must be bitwise a PyTorch decode of the packed rows scored
   with czie's roundings (data chosen so every dot is exact in FP32);
 - the row-parallel split must reproduce the single-rank result once the ranks' rows are concatenated.
+- the compacted-candidate prefill scores (czie idea 742) must carry the dense scores' bits at every candidate
+  column and -inf elsewhere, and the consumer prefill route must select the same set.
 """
 
 import pytest
@@ -17,6 +19,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_
     reference as ref,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops.indexer import (  # noqa: E501
+    cand,
     rowpar,
     scores,
     select,
@@ -237,4 +240,79 @@ def test_prefill_shared_select_bitwise(candidates):
     assert rowpar.prefill_shared_select(q_data.view(torch.int8), q_scale, weights, k_data=k_codes.view(torch.int8),
                                         k_scale=k_scale, logical_positions=shared.expand(n, -1), visible=visible,
                                         out=out, candidate_columns=columns) is not None
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
+
+
+# --- compacted-candidate prefill scores (czie 217fcdc4 idea 742, ops/indexer/cand.py) ------------------------------
+
+
+def _need_cand():
+    _need_native()
+    if cand.native_op() is None:
+        pytest.skip("this installation does not carry dsv41_index_scores_cand")
+
+
+@_needs_sm120
+@pytest.mark.parametrize("keys", [4100, 6000])
+def test_prefill_candidate_scores_bitwise(keys):
+    """Candidate columns carry the dense reference's bits (unbacked / invisible ones -inf), every other column -inf;
+    a partial last 8-key block (4100) and out-of-range candidate entries included."""
+    _need_cand()
+    gen = _gen(11)
+    n = 37
+    q_data, q_scale = _rows(gen, n, _HEADS)
+    k_codes, k_scale_bytes = _rows(gen, keys)
+    k_scale = k_scale_bytes.view(torch.int32)
+    weights = _weights(gen, n)
+    shared = torch.arange(keys, device="cuda")
+    shared[torch.randperm(keys, generator=gen)[:150].cuda()] = -1
+    visible = torch.sort(torch.randint(1, keys + 1, (n,), generator=gen)).values.cuda()
+    s_want, _ = ref.prefill_shared(q_data, q_scale, weights, k_codes, k_scale, shared, visible, _TOP_K)
+    columns = _sorted_positions(gen, n, 1024, keys)
+    columns[0, -1] = keys + 3  # out of range: ignored
+    got = cand.prefill_candidate_scores(q_data.view(torch.int8), q_scale, weights, k_codes.view(torch.int8), k_scale,
+                                        visible, columns, shared.expand(n, -1), min_keys=0)
+    assert got is not None
+    member = torch.zeros((n, keys + 8), dtype=torch.bool, device="cuda")
+    cols = columns.long()
+    member.scatter_(1, torch.where((cols >= 0) & (cols < keys), cols, keys), torch.ones_like(cols, dtype=torch.bool))
+    want = s_want.masked_fill(~member[:, :keys], float("-inf"))
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@_needs_sm120
+def test_prefill_shared_select_candidate_route_matches_dense():
+    """From CAND_MIN_KEYS columns the consumer prefill takes the compacted kernel; the selection equals the dense
+    scores' gather bit for bit."""
+    _need_cand()
+    gen = _gen(12)
+    n, keys = 8, cand.CAND_MIN_KEYS + 100
+    q_data, q_scale = _rows(gen, n, _HEADS)
+    k_codes, k_scale_bytes = _rows(gen, keys)
+    k_scale = k_scale_bytes.view(torch.int32)
+    weights = _weights(gen, n)
+    shared = torch.arange(keys, device="cuda")
+    visible = torch.full((n,), keys, dtype=torch.int64, device="cuda")
+    visible[1] = 9000
+    columns = _sorted_positions(gen, n, 16384, keys)
+    dense = scores.prefill_scores(q_data.view(torch.int8), q_scale, weights, k_codes.view(torch.int8), k_scale,
+                                  visible, shared.expand(n, -1))
+    picked = dense.gather(1, columns.long().clamp(0, keys - 1)).masked_fill(columns < 0, float("-inf"))
+    want = ref.select(picked, _TOP_K, columns)
+    calls = []
+    original = cand.prefill_candidate_scores
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(result is not None)
+        return result
+
+    out = torch.full((n, _TOP_K), 7, dtype=torch.int32, device="cuda")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cand, "prefill_candidate_scores", spy)
+        assert rowpar.prefill_shared_select(q_data.view(torch.int8), q_scale, weights,
+                                            k_data=k_codes.view(torch.int8), k_scale=k_scale,
+                                            logical_positions=shared.expand(n, -1), visible=visible, out=out,
+                                            candidate_columns=columns) is not None
+    assert calls == [True]
     torch.testing.assert_close(out, want, rtol=0, atol=0)

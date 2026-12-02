@@ -5,7 +5,10 @@ promoted-FP32 BF16 split-K GEMM plus a fused epilogue, and the decode fold of th
 
 Adapted from cz-inference-engine 04989526 recipes/deepseek_v41/kernels/ffn.py:259-421 (_gate_gemm_kernel,
 _gate_splitk_kernel, GATE_GEMM_CONFIGS, gate_bf16; fast_ops gate 'bf16_f32out') and kernels/gate_route.py
-(_gate_route_kernel without FOLD_GEMM, as served: DSV41_GATE_FOLD = "8,16,32,128", fer_warps).
+(_gate_route_kernel without FOLD_GEMM, as served: DSV41_GATE_FOLD = "8,16,32,128", fer_warps). The GEMM's wave-tail
+split (_gate_gemm_tail_kernel, M > 1536, non-PDL) is czie main 217fcdc4's (landing 415, idea 711); it is bitwise the
+plain launch. This target calls gate_bf16 only from the decode hook (9..128 rows), so the split is reachable only by a
+direct call (tests, a future prefill A/B): prefill routes through DeepseekV4Gate.forward (dsv3_router_gemm_op).
 
 gate_bf16(x, w, bias, topk, route_scale) -> (weights [T, k] FP32, indices [T, k] int64):
   * _gate_gemm: x [T, D] BF16 @ w [E, D]^T BF16 on tensor cores; each BK-wide tl.dot starts from zero and is
@@ -70,6 +73,51 @@ def _gate_gemm_kernel(x_ptr, w_ptr, p_ptr, M, N: tl.constexpr, K: tl.constexpr, 
         bp += BK
     out = p_ptr + (ps.to(tl.int64) * M + rm[:, None]) * N + rn[None, :]
     tl.store(out, acc, mask=am & bm)
+
+
+@triton.jit
+def _gate_tile(x_ptr, w_ptr, p_ptr, M, row0, pn, ps, N: tl.constexpr, K: tl.constexpr, K_SPLIT: tl.constexpr,
+               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    # _gate_gemm_kernel's per-tile body for rows row0 .. row0 + BM - 1 (same loads, same BK-step tl.dot + _add_rn chain)
+    rm = row0 + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    k0 = ps.to(tl.int64) * K_SPLIT
+    ap = x_ptr + rm[:, None].to(tl.int64) * K + k0 + rk[None, :]
+    bp = w_ptr + rn[None, :].to(tl.int64) * K + k0 + rk[:, None]
+    am, bm = rm[:, None] < M, rn[None, :] < N
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in range(0, K_SPLIT, BK):
+        a = tl.load(ap, mask=am, other=0.0)
+        b = tl.load(bp, mask=bm, other=0.0)
+        acc = _add_rn(acc, tl.dot(a, b))
+        ap += BK
+        bp += BK
+    out = p_ptr + (ps.to(tl.int64) * M + rm[:, None]) * N + rn[None, :]
+    tl.store(out, acc, mask=am & bm)
+
+
+@triton.jit
+def _gate_gemm_tail_kernel(x_ptr, w_ptr, p_ptr, M, N_MAIN, NMB, NNB, N: tl.constexpr, K: tl.constexpr,
+                           K_SPLIT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                           TBM: tl.constexpr):
+    """_gate_gemm_kernel's (BM, BN, split) units in its launch order (pm fastest, then pn, then ps) on a 1-D grid:
+    units u < N_MAIN (a whole number of waves of SMs) run as BM x BN tiles; each remaining unit is cut into
+    BM // TBM row pieces of TBM x BN, so the last partial wave is spread over many SMs. Every element keeps
+    the same K chain (BK-step tl.dot from 0 + _add_rn in k order), so the partials are bitwise the plain launch's."""
+    pid = tl.program_id(0)
+    if pid < N_MAIN:
+        pm = pid % NMB
+        pn = (pid // NMB) % NNB
+        ps = pid // (NMB * NNB)
+        _gate_tile(x_ptr, w_ptr, p_ptr, M, pm * BM, pn, ps, N, K, K_SPLIT, BM, BN, BK)
+    else:
+        q = pid - N_MAIN
+        u = N_MAIN + q // (BM // TBM)
+        pm = u % NMB
+        pn = (u // NMB) % NNB
+        ps = u // (NMB * NNB)
+        _gate_tile(x_ptr, w_ptr, p_ptr, M, pm * BM + (q % (BM // TBM)) * TBM, pn, ps, N, K, K_SPLIT, TBM, BN, BK)
 
 
 @triton.jit
@@ -246,6 +294,21 @@ GATE_GEMM_CONFIGS = ((16, (16, 32, 128, 10, 4, 3)), (32, (16, 16, 64, 10, 2, 4))
 # Captured decode T served by the fold (engine DSV41_GATE_FOLD "8,16,32,128" = pdl.TABLE's buckets).
 GATE_FOLD_T = (8, 128)
 MAX_EXPERTS = 512       # one program holds a token's scores (BLOCK_E lanes)
+# Wave-tail split (czie landing 415, idea 711, gate_retune_s0.md): for M > GATE_TAIL_MIN_M on non-PDL launches, when
+# the (BM, BN, split) units fill an even number >= 2 of whole SM waves plus a remainder, the remainder units run as
+# GATE_TAIL_BM-row pieces (czie pair: -2.5 .. -12% per gate call at 2048 .. 8314 rows). M <= 1536 and every captured
+# decode launch keep the plain grid (below 1536 the last bucket's grid is < 2 waves: the host math is skipped).
+GATE_TAIL_BM = 32
+GATE_TAIL_MIN_M = 1536
+_SMS: dict = {}
+
+
+def _sm_count(dev) -> int:
+    i = dev.index if dev.index is not None else torch.cuda.current_device()
+    s = _SMS.get(i)
+    if s is None:
+        s = _SMS[i] = torch.cuda.get_device_properties(i).multi_processor_count
+    return s
 
 
 def gate_gemm_config(m: int):
@@ -274,11 +337,25 @@ def supported(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, topk: int) -
     return all(k % (c[3] * c[2]) == 0 and c[3] > 1 for _, c in GATE_GEMM_CONFIGS)
 
 
-def _partials(x, w, cfg, trigger: bool) -> torch.Tensor:
+def _partials(x, w, cfg, trigger: bool, tail: bool = True) -> torch.Tensor:
+    """FP32 split-K partials [SPLIT, M, N]. tail=False forces the plain grid (the bitwise check)."""
     m, k = x.shape
     n = w.shape[0]
     bm, bn, bk, split, warps, stages = cfg
     p = torch.empty(split, m, n, dtype=torch.float32, device=x.device)
+    if tail and m > GATE_TAIL_MIN_M and not trigger and GATE_TAIL_BM and bm > GATE_TAIL_BM:
+        nmb, nnb = triton.cdiv(m, bm), triton.cdiv(n, bn)
+        units = nmb * nnb * split
+        sms = _sm_count(x.device)
+        waves = units // sms
+        n_main = waves * sms
+        # only when the whole waves pair up (the cfg runs 2 CTAs per SM): then the leftover units would run as a
+        # nearly empty extra round; with an odd count the last round already has a free slot per SM
+        if n_main < units and waves >= 2 and waves % 2 == 0:
+            grid = n_main + (units - n_main) * (bm // GATE_TAIL_BM)
+            _gate_gemm_tail_kernel[(grid,)](x, w, p, m, n_main, nmb, nnb, N=n, K=k, K_SPLIT=k // split, BM=bm,
+                                            BN=bn, BK=bk, TBM=GATE_TAIL_BM, num_warps=warps, num_stages=stages)
+            return p
     _gate_gemm_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn), split)](
         x, w, p, m, N=n, K=k, K_SPLIT=k // split, BM=bm, BN=bn, BK=bk, num_warps=warps, num_stages=stages,
         **({"PDL_TRIGGER": True} if trigger else {}))

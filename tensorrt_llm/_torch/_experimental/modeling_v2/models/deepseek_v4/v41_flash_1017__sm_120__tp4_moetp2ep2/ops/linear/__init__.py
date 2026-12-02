@@ -17,6 +17,8 @@ Modules (see INTEGRATION.md for the call sites):
   linear_bf16_smallm  M <= 16 BF16 split-K for the indexer weights_proj / wk shapes.
   mm_arms             32 < M <= 128 and prefill FlashInfer mm_mxfp8 arms (cuDNN / CUTLASS tactic / race-fixed b12x).
   b12x_mxfp8_fixed    sha-checked patch-on-load of FlashInfer's b12x MXFP8 kernel (stage-release race fix).
+  mxfp8_ws            persistent warp-specialized MXFP8 GEMM (native czie_mxfp8_ws_mm, czie landing 430) for the
+                      prefill Engram WKV at M 2049..2112 (api.engram_wkv_prefill); fakes: its meta registration.
   quant, mx_kstep,    shared Triton helpers (DeepSeek act_quant semantics, dot_scaled k-step, rmsnorm / swiglu
   elementwise, pdl    with fused FP8 swizzled-scale epilogues, PDL launch switches).
   (L2 prefetch)       the one implementation is ops/prefetch/l2_prefetch.py (tables, experts, KV rows).

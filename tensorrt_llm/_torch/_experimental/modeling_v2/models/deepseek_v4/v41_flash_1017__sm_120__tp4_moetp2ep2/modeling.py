@@ -453,7 +453,11 @@ class DeepseekV41Engram(Engram):
     def _project_kv(self, embeddings: torch.Tensor) -> torch.Tensor:
         if self._kv_shard_ready(embeddings.shape[0]):
             return self._sharded_kv_proj(embeddings)
-        return self.kv_proj(embeddings)
+        # czie mxfp8_ws (ops/linear/INTEGRATION.md): the replicated WKV at prefill M 2049..2112; None keeps kv_proj.
+        from .ops.linear.api import engram_wkv_prefill
+
+        kv = engram_wkv_prefill(self.kv_proj, embeddings)
+        return kv if kv is not None else self.kv_proj(embeddings)
 
     def _combine_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Reassemble per-rank contributions into ``[T, H * D]``.

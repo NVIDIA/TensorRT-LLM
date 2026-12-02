@@ -8,7 +8,8 @@ plain-torch reference, mirroring czie's tests/deepseek_v41/check_ops.py MoE chec
 * every bucket (small / mid / large / xlarge) is within REL_L2_MAX of the reference (summation order only);
 * the native kernels are bitwise the Triton tiles (czie's "on == off" checks), runs are repeat-bitwise, the chunked
   w2 + reduce is bitwise the one-launch pair, and row-slice views of a fused w3_w1 stack (this target's weights)
-  give bitwise the result of contiguous w1 / w3 stacks.
+  give bitwise the result of contiguous w1 / w3 stacks;
+* ``route_device``'s 2-launch counting sort (czie landing 410) gives every output torch.equal the sort path's.
 """
 
 from types import SimpleNamespace
@@ -232,6 +233,19 @@ def test_native_kernels_are_bitwise_triton(bucket):
     n_pairs = int(((idx >= _E0) & (idx < _E0 + _E)).sum())  # rows past n_pairs are never written
     assert torch.equal(hq_n[:n_pairs].view(torch.uint8), hq_t[:n_pairs].view(torch.uint8))
     assert torch.equal(hs_n[:n_pairs], hs_t[:n_pairs])
+
+
+@_needs_sm120
+@pytest.mark.parametrize("t, e0, pb", [(1, _E0, None), (343, _E0, None), (343, 0, 256), (8222, _E0, None)])
+def test_route_device_count_is_bitwise_sort(t, e0, pb):
+    """czie route_count_check: all nine outputs equal (pb 256: several placement blocks at a small T)."""
+    mx = _mx()
+    _, wts, idx = _inputs(t, seed=7)
+    for ids in (idx, idx.long()):
+        ref = mx.route_device(ids, wts, e0, _E, 16, 32, count=False)
+        got = mx.route_device_count(ids, wts, e0, _E, 16, 32, pb=pb)
+        for i, (a, b) in enumerate(zip(got, ref)):
+            assert (a == b) if isinstance(a, int) else torch.equal(a, b), i
 
 
 @_needs_sm120

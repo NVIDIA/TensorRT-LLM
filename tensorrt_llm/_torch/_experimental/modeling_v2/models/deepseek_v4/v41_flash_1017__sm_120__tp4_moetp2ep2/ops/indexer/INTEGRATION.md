@@ -7,9 +7,11 @@ The source is cz-inference-engine `recipes/deepseek_v41`:
 - `model.py`: `indexer_decode` (2654-2745), `_rowpar_decode_rows`, `indexer_rowpar` (2945-2972), `_index_topk`, `select_candidate_blocks`;
 - `fast_ops.py`: `_index_paged_kernel` / `_index_scores_kernel` with `PACKED`;
 - `kernels/fp4_rows.py`: `fp4_rows_tile`;
-- `kernels/index_select.cu` / `.py`.
+- `kernels/index_select.cu` / `.py`;
+- from czie 217fcdc4 (idea 742, landing 404): `kernels/index_cand.cu` / `.py` and `model.py` `_prefill_scores`
+  (see "Candidate prefill scoring" below).
 
-Nothing here is wired in yet. Every entry point returns `None` when its gate fails, and then nothing has been launched or published.
+The entry points are wired through `CSA2Params.indexer_override` (PORTING_CZIE.md, Wiring). Every entry point returns `None` when its gate fails, and then nothing has been launched or published.
 
 ## Files
 
@@ -17,13 +19,15 @@ Nothing here is wired in yet. Every entry point returns `None` when its gate fai
 |---|---|
 | `csrc/dsv41IndexSelect.{h,cu}`, `csrc/dsv41IndexSelectOp.cpp` | `native_ops.dsv41_index_select(score, out, lens=None, positions=None, pos_row0=0, cluster=1, threads=512, pdl=False)`: czie's served v3 kernel (coarse pick, 512/1024 threads, 1/2/4/8-CTA clusters, PDL twin) plus its v1 global re-read kernel |
 | `ops/indexer/scores.py` | Triton kernels. `paged_decode_scores`: in-place reads of the native index pages. `prefill_scores`: reads a gathered prefix. `unpack_index_rows` |
+| `csrc/dsv41IndexCand.{h,cu}`, `csrc/dsv41IndexCandOp.cpp` | `native_ops.dsv41_index_scores_cand(q, k_data, k_scale, w, mask, out, nbc=512)`: czie's compacted-candidate prefill scorer (v2: 16-B staging, prmt sign-replicate decode, bf16x2 epilogue) over TensorRT-LLM's gathered prefix layout |
 | `ops/indexer/select.py` | launch plan, gate, `index_select`, `warmup` |
+| `ops/indexer/cand.py` | `prefill_candidate_scores` (gate `CAND_MIN_KEYS = 28672`, heads 8/16/32), `candidate_mask` |
 | `ops/indexer/rowpar.py` | the entry points `rowpar_decode_select`, `prefill_shared_select` and `warmup_decode` |
 | `ops/indexer/reference.py` | PyTorch references used by the tests |
-| `ops/indexer/fakes.py` | fake for `dsv41_index_select`. `select.native_op()` imports it only when the op exists. `fake_ops.py` is untouched |
+| `ops/indexer/fakes.py` | fakes for `dsv41_index_select` and (when the library defines it) `dsv41_index_scores_cand`. Imported by `select.native_op()` / `cand.native_op()` and by `fake_ops.py` once `dsv41_index_select` exists |
 | `tests/.../test_modeling_v2_dsv41_flash_indexer.py` | GPU-only tests against the references |
 
-Build: the family CMake globs `*.cu` / `*.cpp` (`ARCHS 120f`). The select uses integer arithmetic only, so it needs no `--use_fast_math` and no `set_source_files_properties` entry. czie built it with `-O3 -use_fast_math`; that changes nothing in this kernel. The kernels need sm_90+ features (clusters, DSMEM, `griddepcontrol`) and are guarded on `__CUDA_ARCH__ >= 900`.
+Build: the family CMake globs `*.cu` / `*.cpp` (`ARCHS 120f`). The select uses integer arithmetic only, so it needs no `--use_fast_math` and no `set_source_files_properties` entry. czie built it with `-O3 -use_fast_math`; that changes nothing in this kernel. The kernels need sm_90+ features (clusters, DSMEM, `griddepcontrol`) and are guarded on `__CUDA_ARCH__ >= 900`. The candidate scorer (czie built it with `-O3`, no fast math) uses explicit RN intrinsics (`__fadd_rn`, `cvt.rn`, `mul.rn.bf16x2`), so it needs no compile flag either; `mul.rn.bf16x2` is the sm_90+ feature it is guarded for. It is a plain `<<<>>>` launch with at most 28 KiB of dynamic shared memory (no attribute call, no PDL).
 
 ## What maps to what
 
@@ -159,6 +163,41 @@ This covers:
 
 The per-query candidate gathers (`candidate_tile`, at most 16 queries per tile) keep the stock path.
 
+### Candidate prefill scoring (czie 217fcdc4, idea 742)
+
+At a dense candidate consumer (`load_dense`: prefill, not graph mode, no hook, int candidates wider than top-k;
+on SM120 DeepGEMM's sparse candidate logits are off, so this is the consumers' prefill route) `prefill_shared_select`
+used to score the whole prefix and gather each row's candidate columns. From `cand.CAND_MIN_KEYS = 28672` prefix
+columns it now calls `cand.prefill_candidate_scores` first:
+1. `candidate_mask`: bool [n, C] (rows padded to 8 bytes): the row's candidate columns that are backed
+   (`logical_positions >= 0`) and visible (`< visible[r]`). Out-of-range / -1 entries fall into a spare column.
+2. `dsv41_index_scores_cand`: per row, 8-key blocks with no mask bit are written -inf without being read; the
+   others are decoded and multiplied (czie's swap-AB mma.sync kernel), masked-off columns inside a live block -inf.
+3. The gather and the select are unchanged.
+
+The layouts map without a cache change. czie's index keys are 68-B rows (64 code bytes then 4 scale bytes, pitch
+68 or 80). Here the gathered prefix (`gather_owner_index_keys`) is `[C, 64]` codes plus int32 `[C]` scale words. The
+kernel stages each row's codes with four 16-B `cp.async` and its scale word with one 4-B `cp.async` into the same
+80-B shared row czie used, so the decode, MMA and epilogue are czie's code unchanged. The candidate blocks are
+`candidate_block_size = 8` positions aligned to multiples of 8, the kernel's block, so a row's live blocks are
+exactly its 2048 candidate blocks (density 16384 / C).
+
+Gate: `candidate_columns` given, no `score_hook`, C >= 28672, heads 8/16/32, the op in the library, Triton (the
+queries are decoded to BF16 by the same `_unpack` launch `prefill_scores` uses). Otherwise the dense
+`prefill_scores` runs as before. czie serves it from `c_end >= 28672` (`DSV41_IDX_PREFILL_CAND`, default on); its
+stage-0 table (job 4996, H 32): 0.70x the dense Triton kernel at C 34816 for m 512..2048 (density 0.47);
+1.2-1.4x at C 4096 / 17408 (density 0.75-0.94); crossover near C 24k. The dense kernel there is this port's
+`prefill_scores` (same arithmetic and config). The mask costs four small launches and n * C bytes (n <= 512 rows
+per tile: 16 MiB at C 32k), which czie's figures do not include. Not measured here.
+
+Numerics: **exact** against the path it replaces. Every gathered column carries `prefill_scores`' bits; the
+columns the gather never reads are -inf instead of their scores. The kernel multiplies by BF16 weights: this
+target's FP32 index weights are `bf16(projection) * 2^-6` (`_index_weight_scale = 128^-0.5 * 32^-0.5`), so the cast
+is exact, and the product of two BF16 values rounded once to BF16 equals the Triton kernel's FP32 product rounded
+to BF16. If the weight scale ever stops being a power of two, that cast becomes a rounding: gate it off then.
+The dot is an FP32 mma chain over K in ascending k16 steps, as `tl.dot`; both equal the exact sum whenever it fits
+FP32 (czie checked its kernel bitwise against the Triton one on every case of its stage 0).
+
 The prefill row split is TRT-LLM's own: `_run_csa2_chunks` splits prefill queries over the TP ranks and all-gathers from `indexer_q_split_threshold` queries on (`sparse_metadata_params.q_split_threshold`, default 8192). czie splits every prefill sequence (`DSV41_INDEXER_ROWPAR`). Matching that is a config change: lower the threshold. It is not code in this target.
 
 ## All-gather
@@ -186,7 +225,8 @@ Precision class: **precision** (moved roundings), czie's served arithmetic.
 - The candidate source publishes block maxima of the BF16 scores, as czie's `select_candidate_blocks` does.
 - Bitwise guarantees, enforced by the tests:
   - the select equals the radix rule (ATen's top-k set) on every launch class;
-  - decode and prefill scores equal a PyTorch decode of the packed rows with czie's roundings whenever each dot's exact sum fits FP32. Products are exact; the tests use scales of 2^-2 to 2^2.
+  - decode and prefill scores equal a PyTorch decode of the packed rows with czie's roundings whenever each dot's exact sum fits FP32. Products are exact; the tests use scales of 2^-2 to 2^2;
+  - the candidate prefill scores equal that reference at every valid candidate column and are -inf elsewhere, and the consumer prefill route at C >= 28672 selects what the dense scores' gather selects.
 - Row parallelism itself changes no bit here. Every rank already scores all 32 heads, and the split only partitions rows. czie's own rounding difference was against its head-split MP=1 indexer, which does not exist in this target.
 - UE8M0 byte 0 decodes to scale 0.0 here (czie) and to 2^-127 in `quantization.unpack_rows`. The CSA2 writers never emit byte 0 (the amax is clamped at 6 * 2^-126).
 - NaN scores (not produced by finite inputs) rank first under the radix map. `finalize_selection_` would drop them.
@@ -196,6 +236,24 @@ Precision class: **precision** (moved roundings), czie's served arithmetic.
 - The PDL trigger inside czie's paged scores kernel (idea 641 A1) and the select-to-all-gather PDL edge (A2). Only the select's PDL twin is here.
 - czie's mask-gated dense candidate scoring over `c_max` columns. It is replaced by scoring the published candidate positions, which selects the same set over fewer columns.
 - The side-stream indexer (`CZ_IDX_SIDE`: indexer on a second stream joined before the attention): engine step composition.
+  czie 217fcdc4 (idea 741, landing 437) made it `auto`: mode 2 at T = 8, mode 1 elsewhere. Mode 2 forks only the
+  compressor at x, before `wq_a`, at the KV sources and runs the indexer q-prep, scores, select and all-gather on
+  the main stream after the join. `attention/csa2_module.py` already schedules it this way at every M:
+  `_prepare_start` is recorded before `_project_inputs`, the aux stream (`AuxStreamType.MlaCompressor`, on in graph
+  capture through `with_multi_stream(True)`) runs `_prepare_auxiliary` (the compressor, `index_wk` and
+  `index_weights_proj`), and the main stream joins after the index-q projection, before the backend's cache writes
+  and the indexer. Mode 1 (the indexer scores, select and all-gather on the side, beside `wq_b` and the prologue)
+  would move `sparse_attn_indexer` out of the backend's forward, ahead of the cache writes it follows. That is a
+  backend change, not a scheduling edit in `csa2_module.py`. Mode 2's index-only variant (`CZ_IDX_SIDE_IO=q`,
+  q-prep on the side) has nothing to move here: `index_wq_b` is fused into the `wq_b||index_wq_b` GEMM. Stream
+  placement changes no value (same kernels, same inputs), so there is no numerics change either way.
+- `dsv41.compress_pool_slots` (czie 217fcdc4, landing 421: the decode compressor's two FP32 state gathers, ratio-2
+  softmax pool and BF16 cast in one Triton launch). It fuses czie's own compressor chain. TensorRT-LLM's
+  `CSA2Compressor` already runs the state store, the pool and the BF16 latent write in one native launch
+  (`compressor_prefill_reduction`, paged FP32 state with its own page tables, online softmax) for prefill and
+  decode, so the launches it removes do not exist here. Porting the kernel would mean re-addressing TensorRT-LLM's
+  paged state, and would replace that kernel's softmax arithmetic with torch's (a numerics change against this
+  target). Not applicable.
 - The row split of the index-query projection. czie runs `wq_b`, RoPE and qdq on its m rows only; here `index_wq_b` is fused into the `wq_b||index_wq_b` GEMM on all rows, and at decode that GEMM is weight-bound.
 - czie's v2 (non-coarse) select, its warp-aggregated pass 1 and `ISEL_TIMING`, none of which were served. Neither was `decode_index.py`: the CSA2 QuantizeScatter kernel already writes the rows.
 - Wider select clusters (4 / 8 CTAs) for slices past the 88 KiB budget are new here and unmeasured. czie fell back to its v1 global kernel. Prefill decodes the queries to BF16 in a separate launch before scoring, and the decode kernel decodes them in-kernel. Neither layout has been benchmarked against DeepGEMM on this target. The launch configurations are czie's sweeps (decode BC 64 / 2 warps; prefill BM 32 / BN 128 / 4 warps, integer decode).

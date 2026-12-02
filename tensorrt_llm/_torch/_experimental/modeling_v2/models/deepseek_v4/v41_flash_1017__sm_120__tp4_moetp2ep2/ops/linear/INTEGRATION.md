@@ -10,6 +10,11 @@ swiglu, `quant_kernels.py`; shared `kernels/pdl.py`, `kernels/l2_prefetch.py`). 
 engine's shipped value; no environment variable is read. Nothing outside `ops/linear/` was edited: the snippets
 below are for the integrator.
 
+Later czie landings ported on top (sources at czie main `217fcdc4`): **439** (idea 178 stage B, the BM = 32 split-K fold
+at `FOLD_LIN32`, see "CUDA graphs") and **430** (idea 761, the persistent MXFP8 GEMM `mxfp8_ws` on the prefill Engram
+WKV, see "Prefill: mxfp8_ws"). The one call site added outside `ops/linear/` is `modeling.py`
+`DeepseekV41Engram._project_kv` (below); `ops/moe/shared_tp.swiglu_slice` got landing 439's one-line fold gate.
+
 Target graph buckets: 1, 2, 4, 8, 16, 32, 128.
 
 | M | inputs (wq_a, q_norm, wq_b, index_wq_b, wkv) | output (wo_a, wo_b) | shared expert | indexer BF16 |
@@ -37,6 +42,7 @@ A/B at M 5..8 in TRT-LLM's own chain bench.
 * `build_shared_expert(gated_mlp) -> SharedExpertProjection | None`; `__call__(x) -> unscaled output | None`
 * `linear_bf16_decode(x, weight) -> BF16 | None` (indexer `weights_proj` [32, 5120] and `wk` [128, 512], M 9..16)
 * `linear_fp8(x, Fp8Weight) -> BF16 | None`, `mm_codes(xq, xs, Fp8Weight)` (generic)
+* `engram_wkv_prefill(kv_proj, x) -> BF16 | None` (prefill Engram WKV on `mxfp8_ws`, M 2049..2112; wired)
 
 Gates: SM120; BF16 2-D activations; M in [9, 128]; the shapes the split-K kernel serves (N % 32, K % 64, raw scales
 [N/32, K/32]); plain RMSNorm for q_norm; grouped 128x128 FP8 wo_a with power-of-two scales and interleaved RoPE;
@@ -257,7 +263,13 @@ wo_a 8, gate_up 11.25, down 5.6 KiB); shared-expert swizzled scales +540 KiB (ga
   main stream, the CSA2 aux stream and the shared-expert stream never share counters, and a captured row is never
   an eager row. Every folded launch leaves its counters at 0 (no memset node). Graphs captured on the same stream
   share that stream's row: their replays must not overlap (TRT-LLM replays one graph at a time). The fold is used at
-  BM 16 (M <= 16) only; BM 32 and the mid range use a second reduce launch. `counters_all_zero()` is a check helper.
+  BM 16 (M <= 16), and at BM 32 (M 17..32) for the (N, K) in `linear_fp8_smallm.FOLD_LIN32` (czie landing 439, idea 178
+  stage B, `STAGEB = True` = the engine's shipped `DSV41_LSM_STAGEB=1`): only the shared expert's w1 / w3 rank slice
+  (576, 5120), i.e. `ops/moe/shared_tp.swiglu_slice`'s dual swiglu fold, one launch instead of 2 GEMMs +
+  `reduce_swiglu` (engine job 5196, graph: -1.32 us at M = 32, -2.07 us at M = 17; bitwise the two-launch path at
+  every site). `FOLD_MAX_BM` stays 16 (wo_a and the MoE paths read it); the reduce + rmsnorm never folds at BM 32.
+  wq_b, index wq_b, wo_b and engram wkv lost at BM 32 and keep the second launch. Every other BM 32 and mid-range
+  call uses a second reduce launch. `counters_all_zero()` is a check helper.
 * PDL: the split-K GEMVs and their reduce epilogues launch with `launch_pdl=True` (Triton 3.8 here) and execute
   `griddepcontrol.wait` as their first activation access in every CTA; only weights / scales are L2-prefetched before
   it. They trigger dependents right after the wait (engine `CZIE_PDL_EARLY=1`, shipped; `pdl.EARLY = False` restores
@@ -273,6 +285,49 @@ wo_a 8, gate_up 11.25, down 5.6 KiB); shared-expert swizzled scales +540 KiB (ga
   bucket eagerly before capturing it, which records the row count; during a capture an entry point serves only row
   counts it ran eagerly, and `mm_arms.mm` returns None for an unresolved signature (the caller's GEMM runs).
   The race-fixed b12x kernels JIT-compile per tile on first use: they are only reached from warmed signatures.
+
+## Prefill: mxfp8_ws on the Engram WKV (czie landing 430)
+
+`mxfp8_ws.py` + native op `czie_mxfp8_ws_mm` (`csrc/czieMxfp8Ws{.h,.cu,Op.cpp}`, device code czie's line for line):
+a persistent, warp-specialized dense MXFP8 GEMM (BM 128 x BN 128 x BK 128, 3-stage TMA ring, one CTA per SM, m16
+sub-tiles past M skipped). czie serves it at `MXFP8_WS_ARMS` (constant here) on its burst-DP own-row M only:
+
+| (N, K) | M | czie S0 (job 5171), us CUTLASS t4/t5 -> ws, M 2048 / 2079 | reached in this target? |
+|---|---|---|---|
+| full wq_b (32768, 1280) | 2049..2112 | 266.2 -> 269.0 / 279.9 -> 263.9 | no: TP4 wq_b is this rank's (8192, 1280); full heads only under burst DP (not ported) |
+| shared w1 / w3 (2304, 5120) | 2048..2112 | 88.1 -> 85.3 / 89.4 -> 85.3 | no: the shared expert here is an FP8 128x128 block-scale GatedMLP (1x128 act quant), not an MXFP8 GEMM |
+| wq_a (1280, 5120) | 2048..2112 | 47.8 -> 44.7 / 48.5 -> 45.1 | no: prefill runs the fused wq_a\|\|wkv (1792, 5120), unmeasured |
+| engram wkv (25600, 6144) | 2049..2112 | 897 -> 893 / 963 -> 935 (-2.8%) | **yes**: `EngramFp8Projection` is replicated, native MXFP8, M = the step's tokens |
+
+wo_b and the shared w2 lose at this tile and were never served. czie measured nothing outside M 2048..2112; TensorRT-LLM's
+non-DP prefill reaches that range when one 2k-token prompt chunk runs with up to 64 decode rows (larger steps, e.g.
+4 x 2k chunks at max_num_tokens 8192, stay on the existing GEMM). Its step-level gain in czie: -0.2..-0.3% of a
+burst-DP step with riders (4 sites); expect less here (1 site, 2 Engram layers).
+
+Call site (wired), `modeling.py` `DeepseekV41Engram._project_kv`, after the TP-sharded small-M branch:
+
+```python
+        from .ops.linear.api import engram_wkv_prefill
+
+        kv = engram_wkv_prefill(self.kv_proj, embeddings)
+        return kv if kv is not None else self.kv_proj(embeddings)
+```
+
+Gate (`api.engram_wkv_prefill`, all host-side, identical on every rank): `mxfp8_ws.ON`, BF16 input, `mxfp8_ws.arm(M, N,
+K)` lists the shape, not capturing, SM120, the library carries the op, `kv_proj` is on `MXFP8LinearMethod`'s compiled
+path (`use_cutlass`), bias-free, BF16 output, and its 1x32 scales are 32-row uniform (raw 32x32 recovered exactly by
+`weights.from_mxfp8`; checked once, else cached None). The activation is quantized by the Linear's own
+`mxfp8_quantize(x, True)`, so only the GEMM changes.
+
+* Numerics: exact against FlashInfer mm_mxfp8's CUTLASS / b12x arms (one FP32 chain in ascending K = 32 block-scaled
+  MMAs, BF16 RNE; czie: torch.equal the CUTLASS arm). If FlashInfer's autotuner picked cuDNN for the Linear, the
+  products are the same and only the K order may differ (reordered).
+* Memory: raw scales 150 KiB per Engram layer (built on the first eligible eager call and cached on `kv_proj` as
+  `_czie_mxfp8_ws_weight`; reset that attribute after an in-place weight reload). Tensor maps are host structs passed
+  by value: 0 device bytes. No warmup: the kernel is AOT-built (czie's `warm_mxfp8_ws` paid its JIT build).
+* Not served: TBO and burst DP (engine-level, not ported); multi-problem launches (in the kernel, untimed in czie).
+* To widen: measure TRT-LLM's own prefill shapes first, i.e. wq_a||wkv (1792, 5120), wq_b (8192, 1280), index wq_b
+  (4096, 1280) and engram wkv at other M % 128 != 0, against `flashinfer_mm_mxfp8` at the step sizes it serves.
 
 ## FlashInfer version
 
@@ -309,6 +364,8 @@ path removes b12x from the attention and shared-expert GEMMs at M 9..32.
   shared expert: x and the swiglu output quantized at 1x32 instead of 1x128. Same number of quantization steps (no
   added quantization), finer blocks; the weights are TRT-LLM's live 128x128-requantized bytes either way.
 * wkv, wo_b: plain BF16 outputs (the engine's kv_prologue and FP32 widen epilogues are not used here).
+* BM 32 fold (landing 439): bitwise the two-launch path (same partials, same index-order sum, one BF16 rounding).
+* `mxfp8_ws` (landing 430): exact vs the CUTLASS / b12x MXFP8 arms (see "Prefill: mxfp8_ws").
 
 ## Not ported (and why)
 
@@ -330,4 +387,7 @@ path removes b12x from the attention and shared-expert GEMMs at M 9..32.
 (SM120-skipped except the CPU scale-layout tests): activation codes bitwise act_quant; split-K rel_l2 <= 1e-3 vs the
 exact-product reference at every TP4 shape and M in (9, 16, 17, 32), DEBUG codes, fold == two-launch, counters 0;
 epilogues bitwise; wo_a T in (9, 16, 32, 33, 128); BF16 indexer GEMVs; FlashInfer arms (skipped when no arm runs);
-the b12x version gate; CUDA-graph replays bitwise eager. Not run here (no GPU on the porting host).
+the b12x version gate; CUDA-graph replays bitwise eager; landing 439's BM 32 fold bitwise the two-launch path at
+(576, 5120), M 17 / 32; landing 430's arm table (CPU) and `mxfp8_ws` vs the exact-product reference, repeat bitwise,
+strided output, torch.equal the CUTLASS PREFILL_ARMS arm (engram wkv M 2079, wq_a M 2049 / 2112). Not run here (no GPU
+on the porting host).

@@ -400,9 +400,41 @@ def _num_sms(dev) -> int:
 # must not run concurrently with each other (TRT-LLM replays one decode graph at a time on its stream).
 FOLD = True
 # BM = 16 tiles only (M <= 16): the fold beats GEMM + reduce node at every TP4 shape in graph replay (engine job
-# 1281); at BM = 32 its last-CTA tail costs more than the reduce node it removes (+0.2..1.3 us/call).
+# 1281); at BM = 32 its last-CTA tail costs more than the reduce node it removes (+0.2..1.3 us/call), except at the
+# FOLD_LIN32 shapes below.
 FOLD_MAX_BM = 16
 FOLD_RR = 16  # rows per chunk of the last CTA's reduce loop
+# ---- engine idea 178 stage B (czie landing 439, 0a72a432): the linears-only BM = 32 fold ----------------------------
+# FOLD_MAX_BM stays 16 (wo_a_smallm and the MoE paths read it). With STAGEB on, the linears here and in linear_epi
+# (plain / widen / dual swiglu; never the reduce + rmsnorm, which needs the whole row) also fold at BM = 32 for the
+# (N, K) in FOLD_LIN32: the last-arriving split CTA of a tile sums p[0..S-1] in index order (acc = p[0]; acc += p[i])
+# as _splitk_reduce_kernel / reduce_widen / reduce_swiglu do, so the output is bitwise the two-launch path (engine
+# experiments/czeo/lsm_stageb_dev.py, job 5196: bitwise at every site). FOLD_LIN32_RR: the last CTA's rows per chunk
+# at BM = 32 (absent: FOLD_RR).
+# Served set (job 5196; graph, synthetic weights; fold - (GEMM + reduce) us/call at M = 32 | M = 17, cold rotated
+# copies / hot): the shared expert's w1 / w3 rank slice (576, 5120) (ops/moe/shared_tp.swiglu_slice) dual swiglu fold
+# RR16 -1.32 / -1.37 | -2.07 / -1.91 (one launch instead of 2 GEMMs + reduce_swiglu). Not served: wq_b (8192, 1280)
+# +0.15 / -0.40 | +0.10 / -0.32; indexer wq_b (1024, 1280) +0.56 / +0.40; wo_b widen (5120, 2048) +1.93 / +2.45;
+# engram wkv (25600, 6144) +0.23 / +0.25 (RR32 no better).
+STAGEB = True  # engine DSV41_LSM_STAGEB=1 (shipped); False = the M <= 16 fold only, byte for byte
+FOLD_LIN32: frozenset = frozenset({(576, 5120)})
+FOLD_LIN32_RR: dict[tuple, int] = {}
+
+
+def fold_bm_ok(bm: int, n: int, k: int) -> bool:
+    """The linears' fold rule: BM <= FOLD_MAX_BM, or stage B's BM = 32 shapes."""
+    if bm <= FOLD_MAX_BM:
+        return True
+    return STAGEB and bm == 32 and (n, k) in FOLD_LIN32
+
+
+def fold_rr(bm: int, n: int, k: int) -> int:
+    """Rows per chunk of the folded reduce loop for a (BM, N, K) launch."""
+    if bm <= FOLD_MAX_BM:
+        return min(FOLD_RR, bm)
+    return min(FOLD_LIN32_RR.get((n, k), FOLD_RR), bm)
+
+
 _CNT_TILES = _common_counters._TILES  # one untagged row: largest folded tile count at M <= 32 (engram wkv N/32 = 800)
 _counters = _common_counters.counters  # (device, n_tiles, tag): tagged users (linear_bf16_smallm) get their own rows
 counters_all_zero = _common_counters.counters_all_zero
@@ -487,7 +519,7 @@ def linear_fp8_smallm(
         part = torch.empty((split, m, n), device=x2.device, dtype=torch.float32)
     qd, ed = debug if debug is not None else (out, out)
     cnt = None
-    if split > 1 and not partials and FOLD and bm <= FOLD_MAX_BM and grid[0] * grid[2] <= _CNT_TILES:
+    if split > 1 and not partials and FOLD and fold_bm_ok(bm, n, k) and grid[0] * grid[2] <= _CNT_TILES:
         cnt = _counters(x2.device)
     fold = cnt is not None
     _lin_fp8_splitk_kernel[grid](
@@ -511,7 +543,7 @@ def linear_fp8_smallm(
         DEBUG=debug is not None,
         FOLD=fold,
         SPLIT=split if fold else 1,
-        RR=min(FOLD_RR, bm) if fold else 16,
+        RR=fold_rr(bm, n, k) if fold else 16,
         **({"MX": True, "PROMOTE": mx == 2} if mx else {}),
         **(pdl_kwargs("linear_fp8_smallm", (n, k, bm)) if (n, k) not in NO_PDL_NK else {}),
         num_warps=warps,

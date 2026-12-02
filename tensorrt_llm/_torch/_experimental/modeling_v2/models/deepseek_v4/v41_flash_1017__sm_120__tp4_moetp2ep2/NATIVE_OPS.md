@@ -52,6 +52,8 @@ library built before these sources still loads and serves.
 | `czie_moe_mx_w2_chunk` | `(Tensor hq, Tensor hs, Tensor tiles, int n_tiles, Tensor w2, Tensor s2, Tensor(a!) out, int nb0, int nbc) -> ()` | same (czie `moe_fp4_native_w2.cu`) | same |
 | `czie_moe_mx_prepare` | `(Tensor w1, Tensor w3, Tensor w2) -> ()` (builds the layer's TMA descriptors) | same | same |
 | `dsv41_index_select` | `(Tensor score, Tensor(a!) out, Tensor? lens=None, Tensor? positions=None, int pos_row0=0, int cluster=1, int threads=512, bool pdl=False) -> ()` | `csrc/dsv41IndexSelect*.{h,cu,cpp}` (czie `index_select.cu`) | `ops/indexer/select.py` |
+| `dsv41_index_scores_cand` | `(Tensor q, Tensor k_data, Tensor k_scale, Tensor w, Tensor mask, Tensor(a!) out, int nbc=512) -> ()` | `csrc/dsv41IndexCand*.{h,cu,cpp}` (czie 217fcdc4 `index_cand.cu`, idea 742) | `ops/indexer/cand.py` (fake in `ops/indexer/fakes.py`, registered when the library defines the op) |
+| `czie_mxfp8_ws_mm` | `(Tensor[] xq, Tensor[] xs, Tensor[] w, Tensor[] s, Tensor(a!)[] out, int bn, int bk, int stages, int epi, int ctas) -> ()` | `csrc/czieMxfp8Ws*.{h,cu,cpp}` (czie 217fcdc4 `mxfp8_ws.cu`, idea 761 / landing 430; tensor maps host-encoded, passed by value) | `ops/linear/mxfp8_ws.py` via `api.engram_wkv_prefill` (fake in `ops/linear/fakes.py`, registered when the library defines the op) |
 
 Build notes: no CMake change (the `*.cu *.cpp` glob picks them up). Never add `ipcComm*.cu` or
 `czieMoeMxPrefill.cu` to the `--use_fast_math` list: their bitwise claims need IEEE FP32 (the MoE file stops the

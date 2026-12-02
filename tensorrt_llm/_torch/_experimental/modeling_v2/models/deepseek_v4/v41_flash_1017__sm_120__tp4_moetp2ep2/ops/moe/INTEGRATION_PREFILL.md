@@ -3,7 +3,7 @@
 
 # Routed MoE, prefill / mixed steps (czie `fp4_grouped_mx`)
 
-Port of cz-inference-engine main 04989526 `recipes/deepseek_v41/kernels/moe_fp4_mx.py` (`_mx_device`) with its
+Port of cz-inference-engine main 04989526 (routing: main 217fcdc4, landing 410) `recipes/deepseek_v41/kernels/moe_fp4_mx.py` (`_mx_device`) with its
 native kernels `moe_fp4_native_ws.cu` and `moe_fp4_native_w2.cu`, the device routing and pair reduce of
 `moe_fp4.py`, `quant_kernels.quant_act` and `ffn._swiglu_math`. It replaces CUTLASS `fused_moe`
 (`TrtllmCutlassW4a8Mxfp4Mxfp8Impl`) for calls with `T * top_k > 2048` (T >= 342 at top-6), the range czie's
@@ -14,7 +14,7 @@ native kernels `moe_fp4_native_ws.cu` and `moe_fp4_native_w2.cu`, the device rou
 | File | What |
 |---|---|
 | `ops/moe/weights_raw_scales.py` | Shared with the decode port: weight views + ONE raw (unswizzled) UE8M0 scale copy per layer |
-| `ops/moe/prefill_mx.py` | Triton: `quant_act`, `route_device`, grouped block-scaled GEMMs (plain / TMA / chunked), pair reduces, buckets, `moe_prefill_mx` (= czie `_mx_device`), plain-torch reference |
+| `ops/moe/prefill_mx.py` | Triton: `quant_act`, `route_device` (2-launch counting sort, czie landing 410), grouped block-scaled GEMMs (plain / TMA / chunked), pair reduces, buckets, `moe_prefill_mx` (= czie `_mx_device`), plain-torch reference |
 | `ops/moe/prefill_native.py` | Python wrappers of the native ops (`w13_native_ws`, `w2_chunk`, `prepare_maps`, `available`) |
 | `ops/moe/prefill.py` | Entry points and gates (`routed_moe_prefill`, `routed_moe_prefill_routed`, `prepare_routed_moe_prefill`, `warmup_routed_moe_prefill`) |
 | `ops/moe/prefill_fakes.py` | Fakes of the three native ops |
@@ -49,6 +49,16 @@ Served plan at this target's shapes (D 5120, I 1152 per rank, 384 routed experts
 | 1280 .. 3071 | mid | Triton TMA BM32 BN64 BK256 | Triton TMA + A-TMA BM32 BN128 BK128 in 5 column chunks |
 | 3072 .. 6143 | large | native WS (BM64, BN64, 3 stages, 4 epilogue warps) | native BN128 in 5 chunks |
 | >= 6144 | xlarge | native WS | native BN128 in 10 chunks |
+
+## Device routing (czie main 217fcdc4, landing 410)
+
+`route_device` runs czie's 2-launch counting sort (`route_device_count`, idea 685; czie `DSV41_ROUTE_COUNT` on =
+`prefill_mx.ROUTE_COUNT = True`): per-block key histograms over 4096-pair blocks, then one launch that writes the tile
+tables and n_pairs and places each block's pairs (tl.sort of key * PB + lane). KTOP / BM13 / BM2 are runtime
+arguments, so one compile serves every bucket. Every output is torch.equal the key + `torch.sort` + tiles + scatter
+path, which stays as `route_device(..., count=False)` for the check (`test_route_device_count_is_bitwise_sort`).
+Class: exact. czie pair: about -19 us per `_mx_device` call at 4096..8314 rows (routing 17 -> 2 launches, ~0.8 % of
+the call). `warmup_routed_moe_prefill` compiles it with the rest.
 
 ## Weight preparation
 
@@ -212,7 +222,7 @@ Same classes as czie (*exact* / *reordered* / *precision*, `PORTING_CZIE.md`):
   cannot happen; czie GSM8K 194 vs 195). Bitwise czie `moe_experts_fp4_mx(...).to(bf16)` on the same half stacks.
 - Within the port, bitwise: native w13 == Triton w13 (czie ideas 420 / 714 / 725), native w2 chunks == Triton chunks
   (623 / 736), chunked w2 + reduce == one launch + one reduce (413 / 672), xlarge BN128 == large BN256, fused-stack
-  views == contiguous stacks. All are deterministic (no atomics) and repeat-bitwise.
+  views == contiguous stacks, counting-sort routing == sort routing (685). All are deterministic (no atomics) and repeat-bitwise.
 - Unit tests: `REL_L2_MAX = 1e-3` against a plain-torch reference with FP64 GEMMs, the bitwise identities above, raw
   scales vs `block_scale_interleave`, `quant_act` bitwise `qdq_fp8`, and exact E2M1 -> E4M3 widening.
 
@@ -229,8 +239,7 @@ Same classes as czie (*exact* / *reordered* / *precision*, `PORTING_CZIE.md`):
 - czie's burst-DP packed MoE input (`_mx_device(xqs=)`, idea 669): this target has no burst-DP.
 - The `y_dtype=float32` routed output (czie FP32 combine): TRT-LLM's MoE all-reduce runs in BF16, so this path stores
   BF16 (czie's `moe_experts_bf16` grouped side).
-- `route_device` here is czie's prefill route (six launches incl. `torch.sort`). The decode port has its own one-launch
-  route; they are not merged.
+- The decode port's one-launch route (`route.py`) and the prefill `route_device` are not merged.
 
 ## Risks
 

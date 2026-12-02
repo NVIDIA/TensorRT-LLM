@@ -161,8 +161,9 @@ def swiglu_slice(x: torch.Tensor, w1: torch.Tensor, s1: torch.Tensor, w3: torch.
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
     m = x2.shape[0]
     cfg = override or W13_CFG.get(_bm(m))
-    h = _epi.fold_swiglu(x2, w1, s1, w3, s3, limit, override=cfg) if m <= _lsm.FOLD_MAX_BM else None
-    if h is not None:      # M <= 16: one dual launch on the two row views (bitwise the three below)
+    h = (_epi.fold_swiglu(x2, w1, s1, w3, s3, limit, override=cfg)
+         if _lsm.fold_bm_ok(_bm(m), w1.shape[0], x2.shape[1]) else None)
+    if h is not None:      # M <= 32 here (stage B, czie 439): one dual launch on the row views (bitwise the 3 below)
         return h
     r1 = _lsm.linear_fp8_smallm(x2, w1, s1, override=cfg, partials=True)
     r3 = _lsm.linear_fp8_smallm(x2, w3, s3, override=cfg, partials=True)

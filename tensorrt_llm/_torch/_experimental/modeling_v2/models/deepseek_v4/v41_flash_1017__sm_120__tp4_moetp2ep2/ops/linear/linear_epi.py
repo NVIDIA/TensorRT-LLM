@@ -190,10 +190,10 @@ def reduce_widen(part: torch.Tensor, k: int | None = None) -> torch.Tensor:
 
 def _fold_cfg(x2: torch.Tensor, n: int, override):
     """linear_fp8_smallm's cached pick() for (M, N, K, override), or None when its split-K reduce cannot fold into
-    the GEMM (split 1, BM > FOLD_MAX_BM, FOLD off)."""
+    the GEMM (split 1, FOLD off, BM > FOLD_MAX_BM outside stage B's BM = 32 shapes: _lsm.fold_bm_ok)."""
     m, k = x2.shape
     c = _lsm.config(m, n, k, x2.device, override)
-    if not (_lsm.FOLD and c[3] > 1 and c[0] <= _lsm.FOLD_MAX_BM and m > 0):
+    if not (_lsm.FOLD and c[3] > 1 and _lsm.fold_bm_ok(c[0], n, k) and m > 0):
         return None
     return c
 
@@ -223,7 +223,7 @@ def _launch(x2, w, s, part, out, cnt, c, n, grid=None, **kw):
         DEBUG=False,
         FOLD=True,
         SPLIT=split,
-        RR=min(_lsm.FOLD_RR, bm),
+        RR=_lsm.fold_rr(bm, n, k),
         **({"MX": True, "PROMOTE": mx == 2} if mx else {}),
         **(_lsm.pdl_kwargs("linear_fp8_smallm", (n, k, bm)) if (n, k) not in _lsm.NO_PDL_NK else {}),
         **kw,
@@ -306,9 +306,10 @@ def linear_fp8_rmsnorm(
 def linear_fp8_swiglu(
     x2: torch.Tensor, w1: torch.Tensor, s1: torch.Tensor, w3: torch.Tensor, s3: torch.Tensor, limit
 ) -> torch.Tensor:
-    """swiglu(linear_fp8_smallm(x2, w1), linear_fp8_smallm(x2, w3)): at M <= 16 one dual launch (fold_swiglu), else
-    two partial GEMMs + one reduce_swiglu; bitwise the unfused chain either way."""
-    if x2.shape[0] <= _lsm.FOLD_MAX_BM:
+    """swiglu(linear_fp8_smallm(x2, w1), linear_fp8_smallm(x2, w3)): one dual launch (fold_swiglu) where the fold
+    applies (M <= 16; M <= 32 at stage B's FOLD_LIN32 shapes), else two partial GEMMs + one reduce_swiglu; bitwise the
+    unfused chain either way."""
+    if _lsm.fold_bm_ok(_lsm._bm(x2.shape[0]), w1.shape[0], x2.shape[1]):
         h = fold_swiglu(x2, w1, s1, w3, s3, limit)
         if h is not None:
             return h
@@ -318,8 +319,8 @@ def linear_fp8_swiglu(
 
 
 def linear_fp8_widen(x2: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """linear_fp8_smallm(x2, w, s).float() (fold at M <= 16, else partials + reduce_widen), bitwise."""
-    if x2.shape[0] <= _lsm.FOLD_MAX_BM:
+    """linear_fp8_smallm(x2, w, s).float() (folded where _lsm.fold_bm_ok, else partials + reduce_widen), bitwise."""
+    if _lsm.fold_bm_ok(_lsm._bm(x2.shape[0]), w.shape[0], x2.shape[1]):
         y = fold_widen(x2, w, s)
         if y is not None:
             return y

@@ -8,7 +8,8 @@ Adapted from cz-inference-engine 04989526 recipes/deepseek_v41/kernels/moe_fp4_d
 kernels/moe_fp4_mx.py (_w_tile, the epilogue). Engine knobs fixed at their shipped values: prefetch off
 (CZIE_PERSIST_PREFETCH=0), resident programs per SM from the compiled kernel (CZIE_PERSIST_CPS=0), hs rows
 padded to 128 bytes with plain loads (cg False), w2 item = 2 x the plan's BN (w2nb 2), no diagnostics mode, no
-maxnreg, TMA weight tiles on captured launches at T <= 32 (CZIE_PERSIST_TMA=1, TMA_MAX_T 32).
+maxnreg, TMA weight tiles on captured launches at T <= 128 (CZIE_PERSIST_TMA=1; TMA_MAX_T 128 since czie main
+217fcdc4, landing 447 / idea 658: host policy only, kernel body unchanged).
 
 The kernel (G = SMs x resident programs per SM, each pulling tickets from an atomic counter):
   * tickets [0, n13): w13 items, pid = (tile * NB13 + nb) * SPLIT + s: g and u of one [BM, BN13] tile over the
@@ -58,7 +59,11 @@ HDR = 32          # control words before hready: [0] ticket, [1] exit counter
 _HDR = tl.constexpr(HDR)
 HSS = 128         # hs row stride in bytes (rows padded to whole 128-byte lines: plain loads are safe)
 W2NB = 2          # w2 item = W2NB x the plan's w2 BN (job 2418: BN2 128 beat 64 at every T; 256 spills)
-TMA_MAX_T = 32    # TMA weight tiles on captured launches at T <= 32 (idea 635); eager launches never
+# TMA weight tiles on captured launches at T <= TMA_MAX_T (idea 635); eager launches never (~25 us host per call to
+# encode). czie landing 447 (idea 658, persist_tma_t128_447.md) raised it from 32 to 128: the captured T = 33..128
+# bucket runs the same BM16 / BN64 / BK256 tiles (w2 BN128; SPLIT 2 at T <= 64, 1 at T = 128), bitwise the pointer
+# path. czie checks: 360 replays x 40 torch.equal main's persist and fp4_decode at T = 64 / 128.
+TMA_MAX_T = 128
 T_LO = 8          # fast_ops.moe_experts_auto: persist from T * top_k > PAIRS_MAX_PERSIST (47)
 T_HI = DECODE_MAX_PAIRS // 6
 

@@ -11,7 +11,8 @@ fp4_decode_persist, layout=half, dsv41.gate bf16_f32out) and experiments/czeo/pe
     into the router == route_decode_q, deferred reduce == reduce, pad rows == indices -1, add == y + add, counters
     left at zero; pairs: cvt decode / 8 warps == ALU decode / 4 warps;
   * route_decode_q: tile tables, positions, rows, weights and the activation quant bitwise a torch reference;
-  * router: index sets equal the reference except at near-ties, weights within FP32 rounding.
+  * router: index sets equal the reference except at near-ties, weights within FP32 rounding; the gate GEMM's
+    wave-tail split (czie landing 415) bitwise the plain grid.
 """
 
 import pytest
@@ -146,7 +147,7 @@ def test_routed_decode_matches_reference(t):
 
 
 @_needs_sm120
-@pytest.mark.parametrize("t", [8, 32, 128])
+@pytest.mark.parametrize("t", [8, 32, 64, 128])  # 64 / 128: captured TMA since czie landing 447 (TMA_MAX_T 128)
 def test_persist_bitwise_variants(t):
     from tensorrt_llm._torch._experimental.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2.ops.common import (  # noqa: E501
         counters,
@@ -280,3 +281,15 @@ def test_gate_route_fold_is_bitwise(t):
     y = moe.decode.routed_moe_decode(x, idx, wts, ex, routing=rd, capturing=True)
     assert torch.equal(y, moe.decode.routed_moe_decode(x, idx, wts, ex))
     assert moe.router.gate_route(x, w, bias, TOPK, 1.5, e0=E0, n_local=E_LOCAL) is None     # eager: not served
+
+
+@_needs_sm120
+@pytest.mark.parametrize("t", [1600, 2048, 8222])  # 1600: < 2 SM waves, plain grid (control)
+def test_router_wave_tail_is_bitwise(t):
+    moe = _moe()
+    R = moe.router
+    g = torch.Generator(device="cuda").manual_seed(600 + t)
+    x = torch.randn(t, H, generator=g, device="cuda").to(torch.bfloat16)
+    w = (torch.randn(384, H, generator=g, device="cuda") * 0.02).to(torch.bfloat16)
+    cfg = R.gate_gemm_config(t)
+    assert torch.equal(R._partials(x, w, cfg, False), R._partials(x, w, cfg, False, tail=False))

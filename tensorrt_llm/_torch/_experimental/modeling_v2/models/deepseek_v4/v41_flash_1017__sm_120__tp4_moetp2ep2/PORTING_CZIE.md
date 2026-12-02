@@ -6,14 +6,14 @@
 This target was tuned on TensorRT-LLM for c1/c2/c4. Most decode fast paths stop at M <= 8, and the
 CUDA graphs are captured at 1/2/4/8. The higher-concurrency work then moved to cz-inference-engine
 (czie), a small engine built for fast iteration. On the 32k-cached-prefix, 2k-unique, 256-output
-workload at TP4 on four RTX PRO 6000, czie main 04989526 serves:
+workload at TP4 on four RTX PRO 6000, czie main 217fcdc4 serves:
 
 | | c8 | c32 | c128 |
 |---|---|---|---|
-| TPOT (ms) | 9.57 | 20.2 | 48.2 |
-| TTFT (s) | 0.53 | 1.58 | 5.81 |
+| TPOT (ms) | 8.45 | 19.4 | 44.4 |
+| TTFT (s) | 0.49 | 1.45 | 5.52 |
 
-GSM8K-200 is 197/200.
+GSM8K-200 is 197/200. (The first port, from czie 04989526, served 9.57 / 20.2 / 48.2 ms TPOT.)
 
 This file records how that work comes back into this target. Kernels are grafted op by op behind
 gates that fall back to the existing path. czie's engine-level features (scheduler, admission,
@@ -23,8 +23,9 @@ Batch ranges: every TensorRT-LLM fast path at M <= 8 (the c1/c2/c4 tuning, the M
 The czie decode paths serve 9 <= M <= 128 (the 16 / 32 / 128 graphs); the czie prefill MoE serves
 T * top_k > 2048. Routed MoE calls of 129..341 rows keep CUTLASS `fused_moe`.
 
-The source is czie commit 04989526, the main of the c8/c32/c128 optimization run (`czeo-dsv41`) as of
-2026-12-01. Kernel provenance is in each ported file's header.
+The source is czie commit 217fcdc4, the final main of the c8/c32/c128 optimization run (`czeo-dsv41`,
+session 9, 2026-12-01). The first port took 04989526; the second pass added the kernel landings since
+then (see "Second pass"). Kernel provenance is in each ported file's header.
 
 ## What is ported, and where
 
@@ -130,6 +131,31 @@ class and are named in their area note.
 The row-parallel indexer's BF16 score chain (`ops/indexer`, czie's served scores) is also a precision-class
 change against this target's FP32 DeepGEMM logits; it is on for decode at 9..128 rows and for prefill tiles.
 
+## Second pass: czie landings 04989526..217fcdc4
+
+Session 9 of `czeo-dsv41` landed 13 branches after the first port (443 landed and was reverted). Kernel
+landings that reach this target:
+
+| czie branch | Change | Here | Serves | Numerics |
+|---|---|---|---|---|
+| 410 | Device routing as a 2-launch counting sort | `ops/moe/prefill_mx.py` `route_device_count` | prefill MoE (T * 6 > 2048) | exact |
+| 447 | Persistent decode MoE TMA weight tiles up to captured T = 128 (was 32) | `ops/moe/persist.py` `TMA_MAX_T` | decode 33..128 | exact |
+| 439 | BM = 32 split-K fold for the (576, 5120) shared-expert w1/w3 slice | `ops/linear/linear_fp8_smallm.py`, `linear_epi.py`, one line in `ops/moe/shared_tp.py` | shared expert at M 17..32 | exact |
+| 430 | Warp-specialized MXFP8 GEMM (`czie_mxfp8_ws_mm`) | `csrc/czieMxfp8Ws*`, `ops/linear/mxfp8_ws.py`, `api.engram_wkv_prefill` | Engram WKV (25600, 6144) at eager prefill M 2049..2112 only | exact vs the CUTLASS / b12x arms |
+| 404 | Compacted-candidate FP4 index scoring (`dsv41_index_scores_cand`) | `csrc/dsv41IndexCand*`, `ops/indexer/cand.py`, in `prefill_shared_select` | prefill indexer, prefix >= 28672 | exact (relies on the FP32 index weights being `bf16 * 2^-6`) |
+
+Ported, not wired: 415 (router GEMM wave-tail split, `ops/moe/router.py`). The ported router serves decode
+9..128 only; prefill routing is this target's `dsv3_router_gemm_op` / cuBLAS, and moving it to czie's kernel
+would change routing numerics. czie measured the split only against its own kernel.
+
+Not applicable:
+- **421 (fused decode compressor pool):** `CSA2Compressor` already writes state, pool and BF16 latent in one
+  native launch.
+- **437 (indexer side-stream mode):** `csa2_module.py` already forks the compressor before `wq_a` and runs the
+  indexer on main after the join, at every M and in graphs.
+
+Engine-level (listed below): 400, 419, 423, 435. 445 is a sparse-attention change (below).
+
 ## Not ported: different KV-cache layout
 
 **Sparse attention** (czie `sparse_attn_cluster.cu`, `sparse_attn_dsplit.cu`, Triton 1-pass and 3-launch).
@@ -139,6 +165,8 @@ change against this target's FP32 DeepGEMM logits; it is on for decode at 9..128
 - Grafting czie's kernels would mean either re-laying out the KV cache or rewriting their loads for
   the packed rows. The ideas worth carrying into Cake are the 10-CTA cluster with DSMEM reductions at
   bucket <= 12 and the warp-private D-split for prefill. Both stay future work.
+- Branch 445 (cluster sparse attention: L2 prefetch of the next call's KV rows before the PDL wait,
+  relaxed barrier arrive) is a change to those same kernels, so it stays with them.
 
 **Compressor fused writes** (`compress_decode.py`, `decode_index.py`). This target writes all rows in
 one CuTe `QuantizeScatterKernel`. czie's `compress_pool` itself has no fast implementation.
@@ -158,6 +186,7 @@ each would need TensorRT-LLM scheduler or executor work.
 | Prefix snapshots every 1024 tokens | `DSV41_PREFIX_BLOCK 1024` | Model-side restore of comp_kv / index-K / window rows | KV block reuse already covers this here |
 | Decode lookahead | `CZIE_PREPARE_AHEAD` | Launch graph N+1 from N's device tokens | Overlap scheduler covers part of this |
 | Last-layer pruning on eager steps | `DSV41_PRUNE_LAST` | Last layer's post-attention work only on sampled rows | A model hook on context steps |
+| Burst-DP follow-ups (branches 400, 419, 423, 435) | `DSV41_WO_A_PREFILL`, `DSV41_DP_GEMM_OVERLAP w`, `DSV41_BURST_DP_CE ag`, `DSV41_BURST_DP_CE_COMBINE 1d` | wo_a over all 8 groups on 2 side streams; independent FP8 GEMMs on side streams; MoE-input all-gather and combine as copy-engine pushes into IPC buffers. Burst steps 3-6 ms faster each. | Comes with burst-DP attention; 435's `boundary.py` / `moe_fp4_mx.py` changes are hooks only burst-DP sets |
 
 ## Serving at c8 / c32 / c128
 

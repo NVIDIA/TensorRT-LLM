@@ -9,6 +9,9 @@ Ported from cz-inference-engine main 04989526: ``recipes/deepseek_v41/kernels/mo
 Every setting is fixed at the value czie main serves (``DSV41_MX_CFG_V2``, ``DSV41_MX_FALLBACK_TILES``,
 ``DSV41_MX_W2_CHUNKS`` = {large 5, mid 5, xlarge 10}, ``DSV41_MX_NATIVE13`` + ``_WS`` + ``_WS_EPI`` mode 3,
 ``DSV41_MX_NATIVE2`` with buckets ("xlarge", "large")); the switches and their off arms are not ported.
+``route_device`` follows czie main 217fcdc4 (landing 410, idea 685, ``DSV41_ROUTE_COUNT`` on): a 2-launch counting
+sort (``route_device_count``, every output torch.equal the sort path's); the 6-launch ``torch.sort`` path is kept
+as ``count=False`` (czie's off arm, for the bitwise check).
 
 Pipeline (one call = one rank's routed experts, global expert ids e0 .. e0 + E - 1):
   1. ``route_device``: pairs (token, slot) of this rank's experts sorted by local expert (stable), BM-row tile
@@ -177,12 +180,132 @@ def _route_scatter_kernel(order_ptr, skey_ptr, w_ptr, pos_ptr, rows_ptr, wsel_pt
     tl.store(wsel_ptr + jj, tl.load(w_ptr + f, mask=m, other=0.0).to(tl.float32), mask=m)
 
 
-def route_device(indices: torch.Tensor, weights: torch.Tensor, e0: int, n_local: int, bm13: int, bm2: int):
-    """-> order, rows [P] int32, wsel [P] FP32, pos [P] int32, tiles13, max tiles13, tiles2, max tiles2,
-    n_pairs [1] int32 -- all on the device, no sync. indices: global expert ids [T, top_k] (any int dtype),
-    weights: route weights [T, top_k]."""
+# ---- czie landing 410 (idea 685, moe_fp4.py at 217fcdc4): the same routing as a 2-launch counting sort ----------
+
+# czie DSV41_ROUTE_COUNT (served default True): route_device runs route_device_count. False: the sort path below.
+ROUTE_COUNT = True
+ROUTE_PB = 4096  # flat pairs per histogram / placement block (czie: PB 1024 / 2048 / 4096 time the same)
+
+
+@triton.jit
+def _route_hist_kernel(idx_ptr, hist_ptr, P, e0, NL, NLP: tl.constexpr, PB: tl.constexpr):
+    """hist[b, k] = pairs of block b (PB flat pairs) with key k: local expert in [0, NL), NL for
+    another rank's expert, NL + 1 for the padding lanes p >= P (never placed)."""
+    b = tl.program_id(0)
+    p = b * PB + tl.arange(0, PB)
+    m = p < P
+    loc = (tl.load(idx_ptr + p, mask=m, other=0) - e0).to(tl.int32)
+    key = tl.where((loc >= 0) & (loc < NL), loc, NL)
+    key = tl.where(m, key, NL + 1)
+    tl.store(hist_ptr + b * NLP + tl.arange(0, NLP), tl.histogram(key, NLP))
+
+
+@triton.jit
+def _route_place_kernel(idx_ptr, w_ptr, hist_ptr, order_ptr, rows_ptr, wsel_ptr, pos_ptr, tiles_ptr, np_ptr,
+                        P, e0, NL, NB, MAXT13, MAXT2, NB13, NBT, KTOP, BM13, BM2,
+                        NLP: tl.constexpr, NBP: tl.constexpr, PB: tl.constexpr, TB: tl.constexpr):
+    """Programs [0, NBT): route_device's tile tables (_route_tiles_kernel's body, with the counts and starts from
+    the block histograms instead of a binary search; program 0 stores n_pairs). Programs NBT + b place block b's
+    pairs: torch.sort(key, stable=True) puts pair f of key k at start[k] + (pairs of key k in blocks < b) + (rank
+    of f among block b's key-k pairs), and tl.sort of the unique composite key * PB + lane gives that in-block
+    rank. Every sorted position < P is written (sentinel pairs included, after start[NL] = n_pairs), as
+    _route_scatter_kernel. KTOP / BM13 / BM2 are runtime values (fewer compiles across T and buckets)."""
+    pid = tl.program_id(0)
+    j = tl.arange(0, NLP)
+    r = tl.arange(0, NBP)
+    h = tl.load(hist_ptr + r[:, None] * NLP + j[None, :], mask=(r < NB)[:, None], other=0)
+    cnt = tl.sum(h, axis=0)
+    start = tl.cumsum(cnt, axis=0) - cnt
+    if pid < NBT:
+        cnt = tl.where(j < NL, cnt, 0)
+        if pid == 0:
+            tl.store(np_ptr, tl.sum(cnt, axis=0))
+        is13 = pid < NB13
+        bmt = tl.where(is13, BM13, BM2)
+        blk = tl.where(is13, pid, pid - NB13)
+        maxt = tl.where(is13, MAXT13, MAXT2)
+        base = tl.where(is13, 0, 3 * MAXT13)
+        nt = (cnt + bmt - 1) // bmt
+        tincl = tl.cumsum(nt, axis=0)
+        texcl = tincl - nt
+        total = tl.sum(nt, axis=0)
+        i = blk * TB + tl.arange(0, TB)
+        e = tl.sum((tincl[None, :] <= i[:, None]).to(tl.int32), axis=1)  # expert of tile i
+        sel = j[None, :] == e[:, None]
+        ts = tl.sum(tl.where(sel, texcl[None, :], 0), axis=1)
+        st = tl.sum(tl.where(sel, start[None, :], 0), axis=1)
+        ce = tl.sum(tl.where(sel, cnt[None, :], 0), axis=1)
+        r0 = st + (i - ts) * bmt
+        r1 = tl.minimum(r0 + bmt, st + ce)
+        ok = i < total
+        mt = i < maxt
+        tl.store(tiles_ptr + base + 3 * i, tl.where(ok, e, 0), mask=mt)
+        tl.store(tiles_ptr + base + 3 * i + 1, tl.where(ok, r0, 0), mask=mt)
+        tl.store(tiles_ptr + base + 3 * i + 2, tl.where(ok, r1, 0), mask=mt)
+    else:
+        b = pid - NBT
+        before = tl.sum(tl.where((r < b)[:, None], h, 0), axis=0)
+        hb = tl.sum(tl.where((r == b)[:, None], h, 0), axis=0)
+        off = start + before - (tl.cumsum(hb, axis=0) - hb)  # sorted position - in-block sorted lane
+        pp = tl.arange(0, PB)
+        p = b * PB + pp
+        m = p < P
+        loc = (tl.load(idx_ptr + p, mask=m, other=0) - e0).to(tl.int32)
+        key = tl.where((loc >= 0) & (loc < NL), loc, NL)
+        key = tl.where(m, key, NL + 1)
+        s = tl.sort(key * PB + pp)  # unique values: = the stable sort by key in block b
+        ks = s // PB
+        f = b * PB + s % PB  # flat pair at in-block sorted lane pp
+        jj = tl.gather(off, ks, 0) + pp  # its sorted position over all P pairs
+        live = f < P
+        tl.store(order_ptr + jj, f.to(tl.int64), mask=live)
+        tl.store(rows_ptr + jj, (f // KTOP).to(tl.int32), mask=live)
+        tl.store(wsel_ptr + jj, tl.load(w_ptr + f, mask=live, other=0.0).to(tl.float32), mask=live)
+        tl.store(pos_ptr + f, tl.where(ks < NL, jj, -1).to(tl.int32), mask=live)
+
+
+def route_device_count(indices: torch.Tensor, weights: torch.Tensor, e0: int, n_local: int, bm13: int, bm2: int,
+                       pb: int | None = None):
+    """route_device's outputs (every one torch.equal the sort path's) in 2 launches: per-block key histograms,
+    then one launch writing the tile tables, n_pairs and the placement (order, rows, wsel, pos)."""
     t, ktop = indices.shape
     p = t * ktop
+    dev = indices.device
+    pb = pb or ROUTE_PB
+    pb = min(pb, max(triton.next_power_of_2(p), 128))
+    nb = triton.cdiv(p, pb)
+    nlp = triton.next_power_of_2(n_local + 2)
+    hist = torch.empty(nb * nlp, dtype=torch.int32, device=dev)
+    idx = indices.reshape(-1).contiguous()
+    _route_hist_kernel[(nb,)](idx, hist, p, e0, n_local, NLP=nlp, PB=pb, num_warps=4)
+    mt13 = triton.cdiv(p, bm13) + n_local
+    mt2 = triton.cdiv(p, bm2) + n_local
+    tiles = torch.empty(3 * (mt13 + mt2), dtype=torch.int32, device=dev)
+    n_pairs = torch.empty(1, dtype=torch.int32, device=dev)
+    order = torch.empty(p, dtype=torch.int64, device=dev)
+    pos = torch.empty(p, dtype=torch.int32, device=dev)
+    rows = torch.empty(p, dtype=torch.int32, device=dev)
+    wsel = torch.empty(p, dtype=torch.float32, device=dev)
+    tb = 64
+    nb13 = triton.cdiv(mt13, tb)
+    nbt = nb13 + triton.cdiv(mt2, tb)
+    _route_place_kernel[(nbt + nb,)](
+        idx, weights.reshape(-1).contiguous(), hist, order, rows, wsel, pos, tiles, n_pairs,
+        p, e0, n_local, nb, mt13, mt2, nb13, nbt, ktop, bm13, bm2, NLP=nlp,
+        NBP=max(triton.next_power_of_2(nb), 16), PB=pb, TB=tb, num_warps=8)
+    return order, rows, wsel, pos, tiles[:3 * mt13], mt13, tiles[3 * mt13:], mt2, n_pairs
+
+
+def route_device(indices: torch.Tensor, weights: torch.Tensor, e0: int, n_local: int, bm13: int, bm2: int,
+                 count: bool | None = None):
+    """-> order, rows [P] int32, wsel [P] FP32, pos [P] int32, tiles13, max tiles13, tiles2, max tiles2,
+    n_pairs [1] int32 -- all on the device, no sync. indices: global expert ids [T, top_k] (any int dtype),
+    weights: route weights [T, top_k]. count (None: ROUTE_COUNT): route_device_count's 2 launches; False: the
+    key + torch.sort + tiles + scatter path (6 launches incl. the sort; every output torch.equal)."""
+    t, ktop = indices.shape
+    p = t * ktop
+    if (ROUTE_COUNT if count is None else count) and p > 0:
+        return route_device_count(indices, weights, e0, n_local, bm13, bm2)
     dev = indices.device
     idx = indices.reshape(-1).contiguous()
     key = torch.empty(p, dtype=torch.int32, device=dev)
@@ -820,6 +943,7 @@ __all__ = [
     "mx_w2_chunked",
     "quant_act",
     "route_device",
+    "route_device_count",
     "tile_fallback",
     "w2_chunk_plan",
 ]

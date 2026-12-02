@@ -24,6 +24,7 @@ from typing import Callable, Optional
 
 import torch
 
+from . import cand as _cand
 from . import scores as _scores
 from . import select as _select
 
@@ -170,7 +171,8 @@ def prefill_shared_select(
     ``score_hook(scores_fp32 [n, C])``: the candidate source's publication (masked scores, as the stock path
     hands it). ``candidate_columns`` (int32/int64 [n, cw], ascending, -1 tail): candidate consumers on the dense
     prefix (``_select_candidate_columns``): the prefix is scored once and each row selects among its candidate
-    columns.
+    columns. From ``cand.CAND_MIN_KEYS`` prefix columns (and without a hook) only the candidate blocks are scored
+    (``cand.prefill_candidate_scores``, czie idea 742); the selection is the same bit for bit.
     """
     if not q_data.is_cuda or not sm120(q_data.device) or out.dtype != torch.int32 or out.dim() != 2:
         return None
@@ -187,7 +189,14 @@ def prefill_shared_select(
         return None
     if _select.native_op() is None or not _scores.triton_available():
         return None
-    scores = _scores.prefill_scores(q_data, q_scale, weights, k_data, k_scale, visible, logical_positions)
+    scores = None
+    if candidate_columns is not None and score_hook is None:
+        # czie idea 742: from CAND_MIN_KEYS prefix columns, score only each row's candidate blocks (the gathered
+        # columns carry the dense kernel's bits; the rest are -inf and never read). None below the bound.
+        scores = _cand.prefill_candidate_scores(q_data, q_scale, weights, k_data, k_scale, visible,
+                                                candidate_columns, logical_positions)
+    if scores is None:
+        scores = _scores.prefill_scores(q_data, q_scale, weights, k_data, k_scale, visible, logical_positions)
     if scores is None:
         return None
     if score_hook is not None:

@@ -325,3 +325,65 @@ def test_graph_replay_bitwise_eager(m):
         torch.cuda.synchronize()
         assert all(torch.equal(a, b) for a, b in zip(outs, eager))
     assert lsm.counters_all_zero()
+
+
+# ---- czie landing 439: the BM = 32 split-K fold at FOLD_LIN32 (shared-expert w1 / w3 rank slice) ------------------
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [17, 32])
+def test_stageb_fold_bitwise_two_launch(m):
+    lsm, epi, el = _mod("linear_fp8_smallm"), _mod("linear_epi"), _mod("elementwise")
+    n, k = 576, 5120
+    assert lsm.fold_bm_ok(32, n, k) and not lsm.fold_bm_ok(32, 1280, 5120) and lsm.fold_bm_ok(16, 1280, 5120)
+    w1, s1 = _weight(n, k, "cuda", 21)
+    w3, s3 = _weight(n, k, "cuda", 22)
+    x = _act(m, k, "cuda", m)
+    y = lsm.linear_fp8_smallm(x, w1, s1)  # folded (BM 32, split > 1)
+    h = epi.linear_fp8_swiglu(x, w1, s1, w3, s3, 10.0)  # one dual launch
+    lsm.STAGEB = False
+    try:
+        y2 = lsm.linear_fp8_smallm(x, w1, s1)  # GEMM + _splitk_reduce_kernel
+        h2 = epi.linear_fp8_swiglu(x, w1, s1, w3, s3, 10.0)  # 2 GEMMs + reduce_swiglu
+    finally:
+        lsm.STAGEB = True
+    assert torch.equal(y, y2) and torch.equal(h, h2)
+    assert torch.equal(h, el.swiglu(y2, lsm.linear_fp8_smallm(x, w3, s3), 10.0))
+    assert lsm.counters_all_zero()
+
+
+# ---- czie landing 430: persistent MXFP8 GEMM (mxfp8_ws) at prefill M ---------------------------------------------
+
+
+def test_mxfp8_ws_arm_table():
+    ws = _mod("mxfp8_ws")
+    for n, k in ((25600, 6144), (32768, 1280)):
+        assert ws.arm(2048, n, k) is None and ws.arm(2113, n, k) is None
+        assert ws.arm(2049, n, k) == ws.arm(2112, n, k) == ws.WS_CFG
+    assert ws.arm(2048, 1280, 5120) == ws.WS_CFG  # wq_a / shared w1 rows start at 2048
+    assert ws.arm(2079, 1792, 5120) is None  # TRT-LLM's fused wq_a||wkv: not measured, not served
+    assert ws.arm(2079, 5120, 2048) is None  # wo_b loses
+
+
+@_needs_sm120
+@pytest.mark.parametrize("n,k,m", [(25600, 6144, 2079), (1280, 5120, 2049), (1280, 5120, 2112)])
+def test_mxfp8_ws_bitwise_cutlass_arm(n, k, m):
+    ws, qm, w_mod = _mod("mxfp8_ws"), _mod("quant"), _mod("weights")
+    if not ws.available():
+        pytest.skip("library built without csrc/czieMxfp8Ws*")
+    w, s32 = _weight(n, k, "cuda", n + k + 7)
+    x = _act(m, k, "cuda", m)
+    xq, xs = qm.quant_act(x, swizzle=True)
+    y = ws.mm(xq, xs, w, s32)
+    assert torch.equal(y, ws.mm(xq, xs, w, s32))
+    assert _rel_l2(y, _ref_linear(x, w, s32)) <= REL_L2_MAX
+    out = torch.zeros(m, n + 128, dtype=torch.bfloat16, device="cuda")  # strided out view, czie's check
+    ws.mm(xq, xs, w, s32, out=out[:, :n])
+    assert torch.equal(out[:, :n], y) and not out[:, n:].any()
+    import importlib.util
+
+    arms = _mod("mm_arms")
+    has_fi = importlib.util.find_spec("flashinfer") is not None
+    ref = arms.mm(xq, xs, w, w_mod.swizzled_from_raw32(s32, n)) if has_fi and arms.large_arm(m, n, k) else None
+    if ref is not None:  # czie job 5171: torch.equal the CUTLASS PREFILL_ARMS arm
+        assert torch.equal(y, ref)

@@ -22,6 +22,8 @@ LowMWOProjection / fp8_shared_decode / small_n_gemv), which were tuned in TRT-LL
         M 33..128: x quantized once for w1 / w3, swiglu's launch writes w2's codes, GEMMs on their arms.
   linear_bf16_decode(x, weight) -> BF16 | None     M 9..16 at (32, 5120) / (128, 512) (indexer weights_proj / wk)
   linear_fp8(x, lin) -> BF16 | None                 generic: split-K at M 9..32, quant + arm at 33..128
+  engram_wkv_prefill(kv_proj, x) -> BF16 | None     prefill: the Engram WKV [25600, 6144] on the persistent MXFP8
+                                                    GEMM (mxfp8_ws) at the M of mxfp8_ws.MXFP8_WS_ARMS (2049..2112)
 
 CUDA graphs: every builder warms (compiles Triton variants for the M classes, resolves the M = 128 FlashInfer arms,
 allocates the split-K counter pool) eagerly; while capturing, an entry point accepts only row counts it already ran
@@ -37,6 +39,7 @@ from . import linear_bf16_smallm as _lbs
 from . import linear_epi as _epi
 from . import linear_fp8_smallm as _lsm
 from . import mm_arms as _arms
+from . import mxfp8_ws as _ws
 from . import wo_a_smallm as _woa
 from .elementwise import rmsnorm_fp8_swz, swiglu_fp8_swz
 from .quant import quant_act
@@ -397,3 +400,69 @@ def linear_bf16_decode(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | 
     if not _capturing():
         _BF16_SEEN.add(key)
     return out
+
+
+# ---- prefill: the Engram WKV on the persistent MXFP8 GEMM (mxfp8_ws, czie landing 430) ------------------------------
+
+_WS_WEIGHT_ATTR = "_czie_mxfp8_ws_weight"  # kv_proj attribute: Fp8Weight (raw 32x32 scales) or None (not eligible)
+
+
+def _ws_weight(kv_proj) -> Fp8Weight | None:
+    """kv_proj's E4M3 weight with raw 32x32 scales recovered from its live swizzled 1x32 scales (cached on the
+    module; built on the first eligible eager call, 150 KiB at [25600, 6144]), or None when the Linear is not on
+    the compiled MXFP8 path (its dequant reference path would not be bitwise this GEMM)."""
+    if hasattr(kv_proj, _WS_WEIGHT_ATTR):
+        return getattr(kv_proj, _WS_WEIGHT_ATTR)
+    lin = None
+    try:
+        from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
+
+        method = getattr(kv_proj, "quant_method", None)
+        weight = getattr(kv_proj, "weight", None)
+        scale = getattr(kv_proj, "weight_scale", None)
+        if (
+            isinstance(method, MXFP8LinearMethod)
+            and getattr(method, "use_cutlass", False)
+            and getattr(kv_proj, "bias", None) is None
+            and getattr(kv_proj, "dtype", None) == torch.bfloat16
+            and weight is not None
+            and scale is not None
+            and scale.dim() == 1
+        ):
+            lin = from_mxfp8(weight, scale)
+    except Exception as e:  # noqa: BLE001  (not 32x32 block-scaled, unexpected layout: keep the Linear)
+        try:
+            from tensorrt_llm.logger import logger
+
+            logger.warning_once(f"dsv41 ops.linear mxfp8_ws engram wkv unavailable ({e!r})", key="dsv41_linear_ws")
+        except Exception:  # noqa: BLE001
+            pass
+        lin = None
+    setattr(kv_proj, _WS_WEIGHT_ATTR, lin)
+    return lin
+
+
+def engram_wkv_prefill(kv_proj, x: torch.Tensor) -> torch.Tensor | None:
+    """kv_proj(x) for the replicated Engram WKV (EngramFp8Projection, native MXFP8 [N, K]) on mxfp8_ws where
+    MXFP8_WS_ARMS lists (M, N, K) (engram wkv: M 2049..2112), else None (the caller runs kv_proj).
+
+    The activation is quantized by the Linear's own op (mxfp8_quantize(x, True)), so only the GEMM changes: exact
+    against FlashInfer mm_mxfp8's CUTLASS / b12x arms (one FP32 chain in ascending K, BF16 RNE). Eager only (prefill
+    rows are never captured); no collective; a static function of (M, N, K), so every TP rank takes the same branch."""
+    if not _ws.ON or x.dtype != torch.bfloat16 or x.dim() < 2:
+        return None
+    weight = getattr(kv_proj, "weight", None)
+    if weight is None or weight.dim() != 2 or x.shape[-1] != weight.shape[1]:
+        return None
+    x2 = x.reshape(-1, x.shape[-1])
+    n, k = weight.shape
+    if _ws.arm(x2.shape[0], n, k) is None or _capturing() or not _sm120() or not _ws.available():
+        return None
+    lin = _ws_weight(kv_proj)
+    if lin is None or lin.weight.data_ptr() != weight.data_ptr():
+        return None
+    xq, xs = torch.ops.trtllm.mxfp8_quantize(x2.contiguous(), True)
+    out = _ws.mm_served(xq, xs, lin.weight, lin.scale32)
+    if out is None:
+        return None
+    return out.view(*x.shape[:-1], n)

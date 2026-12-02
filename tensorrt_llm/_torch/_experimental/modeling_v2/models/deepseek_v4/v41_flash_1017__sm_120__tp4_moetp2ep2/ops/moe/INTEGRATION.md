@@ -3,7 +3,7 @@
 
 # Decode routed MoE, router and shared-expert TP split: integration
 
-Port of the cz-inference-engine (czie) DeepSeek-V4.1 decode MoE at engine main 04989526: the router
+Port of the cz-inference-engine (czie) DeepSeek-V4.1 decode MoE at engine main 04989526 (plus landings 415 / 447 from main 217fcdc4, below): the router
 (`gate 'bf16_f32out'`, the gate-route fold), the routed experts at decode sizes (`moe_experts 'auto'`:
 `pairs` for T * 6 <= 47, `fp4_decode_persist` for 48 .. 2048 pairs) and the shared expert split over the four TP
 ranks (`shared_tp`). Nothing is wired in yet; this note gives the hooks. Prefill-size routed MoE (T * 6 > 2048)
@@ -28,10 +28,26 @@ Tests: `tests/unittest/_torch/modeling_v2/models/deepseek_v4/v41_flash_1017__sm_
 Local checks done: `py_compile` on every file. Nothing has run on a GPU.
 
 Engine switches are module constants at the shipped values (cited in each file): `CZIE_MOE_PERSIST=1`,
-`CZIE_MOE_PAIRS_MAX=47`, `CZIE_PERSIST_PREFETCH=0`, `CZIE_PERSIST_CPS=0`, `CZIE_PERSIST_TMA=1` (TMA_MAX_T 32),
+`CZIE_MOE_PAIRS_MAX=47`, `CZIE_PERSIST_PREFETCH=0`, `CZIE_PERSIST_CPS=0`, `CZIE_PERSIST_TMA=1` (TMA_MAX_T 128),
 `DSV41_MOE_PAD_MASK=on`, `DSV41_GATE_FOLD=8,16,32,128`, `CZIE_PDL=1` / `_TRIGGER=1` / `_MOE=1`, `CZIE_PDL_OFF`
 empty, `DSV41_MOE_PR_FOLD=auto` (band 8..8, see "Not ported"). Nothing in this package reads the environment;
 PDL is a parameter (`enable_pdl`) the caller reads once.
+
+### Later czie landings (main 217fcdc4)
+
+| Landing | czie change | Here | Served range | Class |
+|---|---|---|---|---|
+| 447 (idea 658) | persist TMA weight tiles at captured T <= 128 (`TMA_MAX_T` 32 -> 128, host policy only) | `persist.TMA_MAX_T = 128` | captured persist calls at 33..128 rows (the 128 graph; padded 33..64 sizes too) | exact (bitwise the pointer path) |
+| 415 (idea 711) | router GEMM wave-tail split (`_gate_gemm_tail_kernel`) | `router._partials` | gate_bf16 at M > 1536, non-PDL, even >= 2 whole SM waves; no caller here (see below) | exact |
+| 410 (idea 685) | `route_device` as a 2-launch counting sort | `prefill_mx.route_device_count` (INTEGRATION_PREFILL.md) | prefill MoE, T * 6 > 2048 | exact |
+
+czie's 447 pair: T = 128 -0.65 / -0.81 % (about 3 us per layer, ~0.13 ms per c128 decode step), T = 64 -0.45 %,
+T = 32 unchanged. 415 is ported for parity only: this target's prefill router is `DeepseekV4Gate.forward`
+(`dsv3_router_gemm_op`, a cuBLAS GEMM above 16 rows) + the routing method, and `gate_bf16` runs only from the decode
+hook (9..128 rows). No prefill hook was added: it would change prefill routing from TensorRT-LLM's to czie's
+(precision class, possible tie-break differences in the selected experts), and czie measured the split only against
+its own kernel (47..153 us per call at 2048..8314 rows), never against cuBLAS. Decide it with a GPU A/B (gate_bf16
+vs `dsv3_router_gemm_op` + `routing_method.apply` at 2k..8k rows) and GSM8K, not blind.
 
 ## Entry points
 
@@ -314,9 +330,10 @@ by checking a flag there if the A/B says otherwise.
   between two MoE layers: any of them launched with the programmatic attribute must execute
   `griddepcontrol.wait` in every CTA before it completes; that keeps persist(i) ordered before persist(i + 1),
   which reads the control words persist(i)'s last program reset.
-* **TMA.** On captured launches at T <= 32 the persistent kernel reads the FP4 weight tiles through host
-  `TensorDescriptor`s (encoded at capture, replayed by value; ~25 us host per eager call, so eager calls never use
-  it). Bitwise the pointer path.
+* **TMA.** On captured launches at T <= 128 (`TMA_MAX_T`; czie landing 447, was 32) the persistent kernel reads the
+  FP4 weight tiles through host `TensorDescriptor`s (encoded at capture, replayed by value; ~25 us host per eager
+  call, so eager calls never use it). Bitwise the pointer path. `decode.warmup(capturing=True)` compiles the TMA
+  variant at every graph size, so the 128 graph needs nothing new.
 * Shapes and allocations depend on T only; no host syncs on the decode path.
 
 ## Not ported

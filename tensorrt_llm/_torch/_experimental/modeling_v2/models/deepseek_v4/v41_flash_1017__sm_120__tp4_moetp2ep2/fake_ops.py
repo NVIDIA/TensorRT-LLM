@@ -97,3 +97,5 @@ if _has_ops("czie_moe_mx_w13", "czie_moe_mx_w2_chunk", "czie_moe_mx_prepare"):
     from .ops.moe import prefill_fakes as _moe_prefill_fakes  # noqa: F401,E402  (czie_moe_mx_* fakes)
 if _has_ops("dsv41_index_select"):
     from .ops.indexer import fakes as _indexer_fakes  # noqa: F401,E402  (dsv41_index_select fake)
+if _has_ops("czie_mxfp8_ws_mm"):
+    from .ops.linear import fakes as _linear_fakes  # noqa: F401,E402  (czie_mxfp8_ws_mm fake)
