@@ -10,7 +10,9 @@ family or a ModelCore. This file only says what merged code has to satisfy.
 
 Modeling V2 holds model implementations written for specific deployments. Its
 goals are performance, flexibility and isolation between models. The rules follow
-the layers of the code: five code layers and two kinds of tests.
+the layers of the code: five code layers (routing, ModelCore, Target, op and
+kernel) and two kinds of tests (unit tests and accuracy tests). The README's
+[Code layout](README.md#code-layout) shows where each layer lives.
 
 ## When the rules apply
 
@@ -91,38 +93,9 @@ Some things are never allowed, with or without a comment:
 - Importing code from a sibling ModelCore or from another family. CI selects
   tests by directory, and the existing checks fail on such an import.
 
-## The layers
-
-A deployment uses the five code layers below, from loading the model to
-computing each step. Unit tests mainly check ops. Accuracy tests check a whole
-deployment. The last column gives only the main rule of each layer. The sections
-after the table give all of them.
-
-| Layer | Code | What it does | Main rule |
-|---|---|---|---|
-| Routing | `_router_index.py`, `models/<family>/routing.py` | Runs once when the model is loaded. Picks the ModelCore that serves the deployment, or says why none does. | A deployment that a ModelCore does not support is declined at routing. |
-| ModelCore | `<model_core>/modeling.py`, `weights.py` | One complete model implementation: says which deployments it serves, loads and shards the weights, prepares the state each step uses, connects to the runtime, and picks a Target on each step. | Which kernel runs, which path each row count takes and what each switch is set to are fixed once at load. |
-| Target | `PrefillTarget`, `DecodeTarget` in `modeling.py` | The whole forward pass of one kind of step. | One Target per kind of step. Its `forward` calls the step's modules and ops in execution order. |
-| Op | `ops/`, `catalog/` | Wraps one kernel call and states its reference and the input configurations it was verified on. | Every op has a reference in plain PyTorch, `CELLS`, and a test that compares the two. |
-| Kernel | `kernels/`, `csrc/` | Computes on the GPU. | Identical kernel and op code exists once in a family. Copies that stay separate say why. |
-| Unit tests | `tests/unittest/_torch/modeling_v2/` | On the GPU, compare each op with its reference. On the CPU, check routing and the contracts between layers. | One test per op, over all of its `CELLS`. |
-| Accuracy tests | `tests/integration/defs/accuracy/modeling_v2/` | Load a whole model and check the accuracy and the acceptance length of a deployment. | List the features to verify, then cover them with as few deployments as possible. |
-
-`ops/`, `kernels/` and `csrc/` can exist both in a family and in a ModelCore:
-
-```text
-modeling_v2/
-├── _router_index.py            # routing: the part every family shares
-├── catalog/<category>/         # ops used by several families
-└── models/<family>/
-    ├── routing.py              # routing: this family's route()
-    ├── ops/ kernels/ csrc/     # ops and kernels shared by the family's ModelCores
-    └── <model_core>/
-        ├── modeling.py weights.py   # ModelCore and Targets
-        └── ops/ kernels/ csrc/      # ops and kernels only this ModelCore uses
-```
-
 ## Routing
+
+**Code.** `_router_index.py` and `models/<family>/routing.py`.
 
 **Purpose.** Before any weight is loaded, routing settles which ModelCore serves
 the deployment. For a deployment that no ModelCore serves, the outcome is
@@ -165,6 +138,8 @@ user does not meet the problem halfway through loading or while serving.
   the slow path is in use, which defeats the purpose of this layer.
 
 ## ModelCore
+
+**Code.** `models/<family>/<model_core>/`, usually `modeling.py` and `weights.py`.
 
 **Purpose.** A ModelCore is one complete model implementation and the unit of
 isolation: a change to one ModelCore does not affect another. Every choice is
@@ -222,6 +197,8 @@ known in advance, and a performance test takes the same path as serving.
 
 ## Target
 
+**Code.** The Target classes of a ModelCore, such as `PrefillTarget` and `DecodeTarget`.
+
 **Purpose.** The whole computation of one kind of step is in one place, written
 in execution order. A person or an agent who reads `forward` and the modules it
 calls knows which kernels the step runs, and can find what to fuse or replace.
@@ -268,6 +245,8 @@ Optimizing one kind of step does not affect another.
   op, and every other choice is made at load.
 
 ## Op
+
+**Code.** `ops/` in a family or a ModelCore, and `catalog/`.
 
 **Purpose.** There are two. First, every kernel call has an explicit contract:
 what it computes, which inputs it must not get, and which input configurations
@@ -324,6 +303,8 @@ this layer.
 - An op that handles several quantization formats through a parameter.
 
 ## Kernel
+
+**Code.** `kernels/` and `csrc/` in a family or a ModelCore.
 
 **Purpose.** Performance comes mostly from kernels, so a kernel can be written
 for one deployment, or copied for one deployment and then changed. What has to
@@ -400,6 +381,8 @@ and needs no `MV2-EXCEPTION` comment. The cases seen so far:
 
 ## Unit tests
 
+**Code.** `tests/unittest/_torch/modeling_v2/`.
+
 **Purpose.** Unit tests prove that every op computes the right result on its
 `CELLS`, and they notice when the result changes after a kernel or the hardware
 is replaced. Op tests occupy a GPU, so they test this one thing.
@@ -448,6 +431,8 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
 - The same test file placed in the test directories of several ModelCores.
 
 ## Accuracy tests
+
+**Code.** `tests/integration/defs/accuracy/modeling_v2/`.
 
 **Purpose.** Accuracy tests prove that the accuracy and the acceptance length of
 a whole deployment have not regressed. They are the most expensive tests: every
