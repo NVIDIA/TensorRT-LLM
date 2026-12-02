@@ -314,62 +314,18 @@ def test_transceiver_veto_reason(registered, cross_node, allow, expected):
 
 
 @pytest.mark.parametrize(
-    "resized, peer_endpoint, rejected",
-    [
-        (True, "tcp://10.0.0.2:5000", True),
-        (True, "tcp://10.0.0.1:6000", False),
-        (True, "", False),
-        (False, "tcp://10.0.0.2:5000", False),
-    ],
-    ids=["resized_other_host", "resized_same_host", "resized_unknown_host", "not_resized"],
+    "peer_endpoint, other_host",
+    [("tcp://10.0.0.2:5000", True), ("tcp://10.0.0.1:6000", False), ("", False)],
+    ids=["other_host", "same_host", "unknown_host"],
 )
-def test_generation_rejects_context_peer_resized_on_another_host(resized, peer_endpoint, rejected):
-    """A generation peer on another host rejects a context server that has rebalanced.
-
-    Unless the context server allows it (allow_cross_node_disagg); the rejection
-    takes the PeerIncompatibleError path.
-    """
+def test_registrar_is_on_another_host(peer_endpoint, other_host):
     reg = object.__new__(PeerRegistrar)
     reg._ri = types.SimpleNamespace(self_endpoint="tcp://10.0.0.1:5000")
-    peer = types.SimpleNamespace(
-        self_endpoint=peer_endpoint, kv_pool_resized_intra_node_only=resized
-    )
-    if rejected:
-        with pytest.raises(ValueError, match="allow_cross_node_disagg"):
-            reg.validate_resized_peer_host(peer)
-    else:
-        reg.validate_resized_peer_host(peer)
-
-
-def test_rank_info_resized_flag_wire_shape():
-    """The resized flag travels only once set.
-
-    A server that has not resized sends the same RankInfo as before.
-    """
-    from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
-
-    ri = RankInfo(
-        instance_name="ctx",
-        instance_rank=0,
-        tp_size=1,
-        tp_rank=0,
-        pp_size=1,
-        pp_rank=0,
-        layer_num_per_pp=[1],
-        sender_endpoints=[],
-        self_endpoint="tcp://10.0.0.1:5000",
-        transfer_engine_info=b"",
-    )
-    import msgpack
-
-    assert "kv_pool_resized_intra_node_only" not in msgpack.unpackb(ri.to_bytes())
-    assert not RankInfo.from_bytes(ri.to_bytes()).kv_pool_resized_intra_node_only
-    ri.kv_pool_resized_intra_node_only = True
-    assert RankInfo.from_bytes(ri.to_bytes()).kv_pool_resized_intra_node_only
+    assert reg.is_on_another_host(types.SimpleNamespace(self_endpoint=peer_endpoint)) is other_host
 
 
 @pytest.mark.parametrize("allow", [False, True])
-def test_resize_publishes_intra_node_only_unless_allowed(allow):
+def test_resize_passes_intra_node_only_unless_allowed(allow):
     x = object.__new__(KvCacheTransceiverV2)
     ends = []
     x._transfer_worker = types.SimpleNamespace(
@@ -381,6 +337,85 @@ def test_resize_publishes_intra_node_only_unless_allowed(allow):
     x.kv_pool_rebalance_veto_reason(allow_cross_node=allow)
     x.end_kv_pool_resize()
     assert ends == [not allow]
+
+
+def _sender(refuse, peers):
+    """A Sender stand-in whose registrar knows ``peers``: rank -> endpoint."""
+    reg = object.__new__(PeerRegistrar)
+    reg._ri = types.SimpleNamespace(self_endpoint="tcp://10.0.0.1:5000")
+    reg._peer_ri_cache = {
+        reg._unique_key("gen", rank): types.SimpleNamespace(self_endpoint=endpoint)
+        for rank, endpoint in peers.items()
+    }
+    s = object.__new__(transfer.Sender)
+    s._registrar = reg
+    s._refuse_cross_host_peers = refuse
+    s.failed, s.dispatched = [], []
+    s._send_failed_task_result_to_receiver = lambda task, info: s.failed.append(info.instance_rank)
+    s._dispatch_task_to_peer = lambda task, info: s.dispatched.append(info.instance_rank)
+    return s
+
+
+def _info(rank):
+    return types.SimpleNamespace(instance_name="gen", instance_rank=rank)
+
+
+_PEERS = {0: "tcp://10.0.0.1:6000", 1: "tcp://10.0.0.2:6000"}  # same host, other host
+
+
+@pytest.mark.parametrize(
+    "refuse, rank, refused",
+    [(True, 1, True), (True, 0, False), (True, 2, False), (False, 1, False)],
+    ids=["other_host", "same_host", "unregistered", "not_resized"],
+)
+def test_sender_refuses_cross_host_peer_after_resize(refuse, rank, refused):
+    reason = _sender(refuse, _PEERS)._cross_host_refusal(_info(rank))
+    assert (reason is not None) is refused
+    if refused:
+        assert "allow_cross_node_disagg" in reason
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_dispatch_refuses_whole_request_for_cross_host_peer(refuse):
+    """No peer is written once one is refused, and every peer gets a failed result."""
+    s = _sender(refuse, _PEERS)
+    snapshot = {rank: _info(rank) for rank in _PEERS}
+    if refuse:
+        with pytest.raises(ValueError, match="another host"):
+            transfer.Sender.dispatch_task(s, object(), snapshot)
+        assert (s.failed, s.dispatched) == ([0, 1], [])
+    else:
+        transfer.Sender.dispatch_task(s, object(), snapshot)
+        assert (s.failed, s.dispatched) == ([], [0, 1])
+
+
+@pytest.mark.parametrize(
+    "new_slots, adjust_ok, intra_node_only, marked",
+    [
+        ((90, 30), True, True, True),
+        ((90, 30), False, True, False),
+        ((40, 30), True, True, False),
+        ((90, 30), True, False, False),
+    ],
+    ids=["resized", "adjust_failed", "unchanged", "cross_node_allowed"],
+)
+def test_resize_marks_sender_only_when_layout_changed(
+    monkeypatch, new_slots, adjust_ok, intra_node_only, marked
+):
+    mgr = _Manager((40, 30))
+    w = _worker(monkeypatch, mgr)
+    w._sender = types.SimpleNamespace(_refuse_cross_host_peers=False)
+    mgr.impl.planned_slot_counts = list(new_slots)
+    w.begin_kv_pool_resize()
+    if adjust_ok:
+        mgr.num_slots = list(new_slots)
+        mgr._sync()
+    w.end_kv_pool_resize(intra_node_only=intra_node_only)
+    assert w._sender._refuse_cross_host_peers is marked
+    # Sticky: a later resize that changes nothing does not clear it.
+    w.begin_kv_pool_resize()
+    w.end_kv_pool_resize(intra_node_only=intra_node_only)
+    assert w._sender._refuse_cross_host_peers is marked
 
 
 # ---------------------------------------------------------------------------

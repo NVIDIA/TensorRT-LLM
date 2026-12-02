@@ -6385,8 +6385,9 @@ class KvPoolRebalanceConfig(StrictBaseModel):
         "Disaggregated context servers: keep rebalancing after a KV transfer peer is "
         "found on another node. Rebalancing there is validated for intra-node "
         "transfers only, so by default it is switched off on every rank once a peer "
-        "on another host registers, and once this server has rebalanced, generation "
-        "peers on other hosts reject it (their requests to it fail).")
+        "on another host registers, and once a rebalance has resized this server's "
+        "pools, it sends no KV to generation peers on other hosts (their requests to "
+        "it fail).")
 
 
 # Donors publish host memory in chunks of this many bytes (remote_donor.py).

@@ -190,30 +190,17 @@ class PeerRegistrar:
         """
         return self._has_cross_node_peer
 
-    def validate_resized_peer_host(self, peer_ri: RankInfo) -> None:
-        """Reject a context peer on another host that has resized its KV pools.
+    def is_on_another_host(self, peer_ri: RankInfo) -> bool:
+        """Whether the peer's messenger endpoint names another host than this rank's.
 
-        A resize unmaps and remaps pool tails, and only intra-node transfers are
-        validated across that; a peer that registers after it would write from
-        registrations made on remapped memory. The context server sets the flag
-        unless ``kv_pool_rebalance_config.allow_cross_node_disagg`` allows it.
+        False when either endpoint is unset.
         """
-        if not peer_ri.kv_pool_resized_intra_node_only:
-            return
         self_host = _endpoint_host(self._ri.self_endpoint)
         peer_host = _endpoint_host(peer_ri.self_endpoint)
-        if self_host is not None and peer_host is not None and self_host != peer_host:
-            raise ValueError(
-                f"it is on another host ({peer_host}) and has rebalanced its KV pools, which is "
-                "validated for intra-node transfers only (set "
-                "kv_cache_config.kv_pool_rebalance_config.allow_cross_node_disagg on the context "
-                "server to allow it)"
-            )
+        return self_host is not None and peer_host is not None and self_host != peer_host
 
     def _note_peer_host(self, peer_ri: RankInfo) -> None:
-        self_host = _endpoint_host(self._ri.self_endpoint)
-        peer_host = _endpoint_host(peer_ri.self_endpoint)
-        if self_host is not None and peer_host is not None and self_host != peer_host:
+        if self.is_on_another_host(peer_ri):
             self._has_cross_node_peer = True
 
     def _unique_key(self, name: str, rank: int) -> str:
