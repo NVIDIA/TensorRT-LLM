@@ -694,6 +694,7 @@ void launchHelixAllToAllImpl(HelixAllToAllParams const& params, cudaStream_t str
 
 int computeHelixMaxChannelCount(int cpSize, int smCount)
 {
+    TLLM_CHECK_WITH_INFO(cpSize > 0, "cpSize must be positive, got %d", cpSize);
     if (smCount == 0)
     {
         int deviceId = 0;
@@ -704,24 +705,20 @@ int computeHelixMaxChannelCount(int cpSize, int smCount)
     int blockCountPerChannel = ceil_div(cpSize, MAX_GROUP_COUNT_PER_BLOCK);
     blockCountPerChannel *= 2; // for send and recv
 
-    int preferredChannel = smCount / blockCountPerChannel;
+    int const preferredChannel = smCount / blockCountPerChannel;
     return std::max(preferredChannel, 1); // at least one channel
 }
 
 size_t computeHelixWorkspaceSizePerRank(int cpSize)
 {
-    static int maxChannelCount = 0;
-    if (maxChannelCount == 0)
-    {
-        maxChannelCount = computeHelixMaxChannelCount(cpSize);
-    }
+    int const maxChannelCount = computeHelixMaxChannelCount(cpSize);
 
     // FIFO buffers: cpSize * channelCount pairs
-    size_t fifoSize = static_cast<size_t>(HELIX_FIFO_TOTAL_BYTES) * cpSize * maxChannelCount;
+    size_t const fifoSize = static_cast<size_t>(HELIX_FIFO_TOTAL_BYTES) * cpSize * maxChannelCount;
 
     // Sender and receiver FIFO info structures
-    size_t senderInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
-    size_t receiverInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
+    size_t const senderInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
+    size_t const receiverInfoSize = sizeof(HelixFifoInfo) * cpSize * maxChannelCount;
 
     return fifoSize + senderInfoSize + receiverInfoSize;
 }
