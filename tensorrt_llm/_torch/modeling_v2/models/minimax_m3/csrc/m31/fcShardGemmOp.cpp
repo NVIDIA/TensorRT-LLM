@@ -19,7 +19,9 @@
 // caller-given algo config (ALGO_ID, TILE_ID, SPLITK_NUM, REDUCTION_SCHEME, CTA_SWIZZLING, CUSTOM_OPTION, STAGES_ID,
 // INNER_SHAPE_ID, CLUSTER_SHAPE_ID). Pinning a column shard of the DSpark drafter's fc to the algo cuBLASLt picks for
 // the full fc makes every output column the same sum of the same K-split partials as the full GEMM, so the shard is
-// bit for bit the matching columns of torch.nn.functional.linear(x, w_full).
+// bit for bit the matching columns of torch.nn.functional.linear(x, w_full). minimax_m31_fc_heuristic_cfgs lists the
+// configs cuBLASLt's heuristic ranks for the full fc at a row count, so the caller can pin the one the full fc takes on
+// this GPU and cuBLASLt instead of a fixed one.
 
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 #include "tensorrt_llm/modeling_v2/common/torchLibrary.h"
@@ -45,6 +47,14 @@ void checkLt(cublasStatus_t st, char const* what)
 {
     TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "minimax_m31_fc_shard_gemm: ", what, " failed with cuBLAS status ",
         static_cast<int>(st));
+}
+
+//! A config the caller asked for that cuBLASLt declines (or that needs too much workspace): the Python selector moves
+//! on to the next candidate on this message, while every other failure propagates.
+void checkCfg(cublasStatus_t st, char const* what)
+{
+    TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "minimax_m31_fc_shard_gemm: config rejected: ", what,
+        " failed with cuBLAS status ", static_cast<int>(st));
 }
 
 struct DeviceState
@@ -97,10 +107,19 @@ struct Layouts
 };
 
 template <typename T>
+int64_t getCfg(cublasLtMatmulAlgo_t const& algo, cublasLtMatmulAlgoConfigAttributes_t attr, char const* what)
+{
+    T v{};
+    size_t written = 0;
+    checkLt(cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &v, sizeof(v), &written), what);
+    return static_cast<int64_t>(v);
+}
+
+template <typename T>
 void setCfg(cublasLtMatmulAlgo_t& algo, cublasLtMatmulAlgoConfigAttributes_t attr, int64_t value, char const* what)
 {
     T const v = static_cast<T>(value);
-    checkLt(cublasLtMatmulAlgoConfigSetAttribute(&algo, attr, &v, sizeof(v)), what);
+    checkCfg(cublasLtMatmulAlgoConfigSetAttribute(&algo, attr, &v, sizeof(v)), what);
 }
 
 } // namespace
@@ -136,8 +155,8 @@ at::Tensor minimaxM31FcShardGemm(at::Tensor const& x, at::Tensor const& w, std::
     if (it == st.algos.end())
     {
         cublasLtMatmulAlgo_t algo;
-        checkLt(cublasLtMatmulAlgoInit(st.handle, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
-                    CUDA_R_16BF, static_cast<int>(cfg[0]), &algo),
+        checkCfg(cublasLtMatmulAlgoInit(st.handle, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
+                     CUDA_R_16BF, CUDA_R_16BF, static_cast<int>(cfg[0]), &algo),
             "cublasLtMatmulAlgoInit");
         setCfg<uint32_t>(algo, CUBLASLT_ALGO_CONFIG_TILE_ID, cfg[1], "TILE_ID");
         setCfg<uint32_t>(algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, cfg[2], "SPLITK_NUM");
@@ -148,10 +167,10 @@ at::Tensor minimaxM31FcShardGemm(at::Tensor const& x, at::Tensor const& w, std::
         setCfg<uint16_t>(algo, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, cfg[7], "INNER_SHAPE_ID");
         setCfg<uint16_t>(algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cfg[8], "CLUSTER_SHAPE_ID");
         cublasLtMatmulHeuristicResult_t result{};
-        checkLt(cublasLtMatmulAlgoCheck(st.handle, st.desc, lay.a, lay.b, lay.c, lay.c, &algo, &result),
+        checkCfg(cublasLtMatmulAlgoCheck(st.handle, st.desc, lay.a, lay.b, lay.c, lay.c, &algo, &result),
             "cublasLtMatmulAlgoCheck");
         TORCH_CHECK(result.workspaceSize <= static_cast<size_t>(kWorkspaceBytes),
-            "minimax_m31_fc_shard_gemm: the pinned algo needs more workspace than ", kWorkspaceBytes);
+            "minimax_m31_fc_shard_gemm: config rejected: the algo needs more workspace than ", kWorkspaceBytes);
         it = st.algos.emplace(key, algo).first;
     }
     float const alpha = 1.0f;
@@ -163,6 +182,57 @@ at::Tensor minimaxM31FcShardGemm(at::Tensor const& x, at::Tensor const& w, std::
     return y;
 }
 
+//! w: the full bf16 weight [N, K] (its device and shape only); rows: M. Returns up to max_count configs (9 values
+//! each, flattened, in the order above), cuBLASLt's heuristic ranking for y[M, N] = x[M, K] @ w^T with this op's
+//! descriptor and workspace, best first. Empty when cuBLASLt returns none.
+std::vector<int64_t> minimaxM31FcHeuristicCfgs(at::Tensor const& w, int64_t rows, int64_t maxCount)
+{
+    TORCH_CHECK(w.is_cuda() && w.dim() == 2 && w.scalar_type() == at::kBFloat16,
+        "minimax_m31_fc_heuristic_cfgs: w must be a 2-D bf16 CUDA tensor");
+    TORCH_CHECK(rows > 0 && maxCount > 0 && maxCount <= 256,
+        "minimax_m31_fc_heuristic_cfgs: rows must be positive and max_count in [1, 256]");
+    c10::cuda::CUDAGuard guard(w.device());
+    std::lock_guard<std::mutex> lock(gMutex);
+    auto& st = stateFor(w.device());
+    Layouts lay(w.size(0), rows, w.size(1));
+    cublasLtMatmulPreference_t pref{nullptr};
+    checkLt(cublasLtMatmulPreferenceCreate(&pref), "cublasLtMatmulPreferenceCreate");
+    std::vector<cublasLtMatmulHeuristicResult_t> results(static_cast<size_t>(maxCount));
+    int returned = 0;
+    uint64_t const workspace = static_cast<uint64_t>(kWorkspaceBytes);
+    cublasStatus_t st1 = cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace));
+    cublasStatus_t st2 = st1 == CUBLAS_STATUS_SUCCESS ? cublasLtMatmulAlgoGetHeuristic(st.handle, st.desc, lay.a, lay.b,
+                             lay.c, lay.c, pref, static_cast<int>(maxCount), results.data(), &returned)
+                                                      : st1;
+    cublasLtMatmulPreferenceDestroy(pref);
+    checkLt(st1, "max workspace preference");
+    if (st2 == CUBLAS_STATUS_NOT_SUPPORTED)
+    {
+        return {};
+    }
+    checkLt(st2, "cublasLtMatmulAlgoGetHeuristic");
+    std::vector<int64_t> out;
+    for (int i = 0; i < returned; ++i)
+    {
+        auto const& r = results[static_cast<size_t>(i)];
+        if (r.state != CUBLAS_STATUS_SUCCESS || r.workspaceSize > static_cast<size_t>(kWorkspaceBytes))
+        {
+            continue;
+        }
+        out.push_back(getCfg<int32_t>(r.algo, CUBLASLT_ALGO_CONFIG_ID, "ID"));
+        out.push_back(getCfg<uint32_t>(r.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, "TILE_ID"));
+        out.push_back(getCfg<uint32_t>(r.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, "SPLITK_NUM"));
+        out.push_back(getCfg<uint32_t>(r.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, "REDUCTION_SCHEME"));
+        out.push_back(getCfg<uint32_t>(r.algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, "CTA_SWIZZLING"));
+        out.push_back(getCfg<uint32_t>(r.algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, "CUSTOM_OPTION"));
+        out.push_back(getCfg<uint32_t>(r.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, "STAGES_ID"));
+        out.push_back(getCfg<uint16_t>(r.algo, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, "INNER_SHAPE_ID"));
+        out.push_back(getCfg<uint16_t>(r.algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, "CLUSTER_SHAPE_ID"));
+    }
+    return out;
+}
+
 } // namespace torch_ext
 
 TRTLLM_MV2_NAMESPACE_END
@@ -170,9 +240,11 @@ TRTLLM_MV2_NAMESPACE_END
 TRTLLM_MV2_LIBRARY_FRAGMENT(m)
 {
     m.def("minimax_m31_fc_shard_gemm(Tensor x, Tensor w, int[] cfg) -> Tensor");
+    m.def("minimax_m31_fc_heuristic_cfgs(Tensor w, int rows, int max_count) -> int[]");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("minimax_m31_fc_shard_gemm", &TRTLLM_MV2_NS::torch_ext::minimaxM31FcShardGemm);
+    m.impl("minimax_m31_fc_heuristic_cfgs", &TRTLLM_MV2_NS::torch_ext::minimaxM31FcHeuristicCfgs);
 }
