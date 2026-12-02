@@ -685,6 +685,30 @@ class TestOpenAIChatIntegration:
         # A non-strict tool's parameters are free-form and may be left open.
         assert postproc.tool_parser_grammar_constrained is constrained
 
+    @pytest.mark.parametrize(
+        ("additional_properties", "constrained"), [(False, True), (True, False)]
+    )
+    def test_named_tool_choice_free_form_fallback_is_not_constrained(
+        self, required_chat_client, additional_properties, constrained
+    ):
+        client, server, rendered = required_chat_client
+        body = self.required_body()
+        body["tools"][0]["function"]["parameters"] = {
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "additionalProperties": additional_properties,
+        }
+        body["tool_choice"] = {"type": "function", "function": {"name": "ping"}}
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        assert rendered["generation"]["sampling_params"].guided_decoding is not None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        # The XML grammar cannot express additionalProperties, so the call's
+        # parameters are free-form and the last one may be left open.
+        assert postproc.tool_parser_grammar_constrained is constrained
+
     @pytest.mark.parametrize("backend", [None, "llguidance", "xgrammar"])
     def test_named_tool_choice_needs_xgrammar(self, required_chat_client, backend):
         client, server, rendered = required_chat_client

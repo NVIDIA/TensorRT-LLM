@@ -2221,6 +2221,21 @@ class TestQwen3CoderStrictAndForcedTools:
         fmt = Qwen3CoderToolParser().build_strict_structural_tag_format(tools)
         assert fmt["tags"][0]["content"]["type"] == "any_text"
 
+    def test_grammar_closes_parameters_only_for_schema_grammars(self):
+        # A free-form fallback may leave the last parameter open, so its calls
+        # must not be extracted as grammar-constrained.
+        free = ChatCompletionToolsParam(type="function",
+                                        function=FunctionDefinition(
+                                            name="f",
+                                            parameters={
+                                                "type": "object",
+                                                "additionalProperties": True
+                                            }))
+        parser = Qwen3CoderToolParser()
+        assert parser.grammar_closes_parameters(self._tools(strict=False))
+        assert not parser.grammar_closes_parameters([free])
+        assert not parser.grammar_closes_parameters(self._tools() + [free])
+
     def test_strict_unsafe_tool_name_returns_none(self):
         tools = [
             ChatCompletionToolsParam(type="function",
