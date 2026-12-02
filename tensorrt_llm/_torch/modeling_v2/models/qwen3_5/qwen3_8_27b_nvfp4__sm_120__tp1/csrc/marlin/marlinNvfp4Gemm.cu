@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+// Part of the target's copy of TensorRT-LLM's Marlin NVFP4 GEMM (cpp/tensorrt_llm/kernels/marlin/
+// marlin_nvfp4_gemm.cu): the dense dispatch with this target's decode launch tables. See marlinNvfp4Template.h
+// for what the copy changes and why it is separate.
+
 #ifndef MARLIN_NAMESPACE_NAME
 #define MARLIN_NAMESPACE_NAME marlin
 #endif

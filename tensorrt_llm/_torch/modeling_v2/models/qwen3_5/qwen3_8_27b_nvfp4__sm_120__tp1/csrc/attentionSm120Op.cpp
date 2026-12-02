@@ -200,6 +200,7 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
     int64_t const numSeqs = host_context_lengths.size(0);
     // FORCE_DETERMINISTIC / FORCE_ATTENTION_KERNEL_DETERMINISTIC, as the stock attention op honors them: no work split
     // sized by the batch (single-block XQA decode, so no shared-prefix pass, and no last q-tile split in prefill).
+    // Read once per process (getEnvForceDeterministicAttention caches the value on first use), not per step.
     bool const deterministic = tensorrt_llm::common::getEnvForceDeterministicAttention();
     int64_t const numGenerations = numSeqs - num_contexts;
     int64_t const numGenTokens = numTokens - num_ctx_tokens;
@@ -388,7 +389,7 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
             : kernels::xqaSm120MultiBlockCount(static_cast<uint32_t>(batch), static_cast<uint32_t>(maxKv), sms);
         x.sharedPrefixMinBatch = deterministic ? 0U : static_cast<uint32_t>(shared_prefix_min_batch);
         x.multiProcessorCount = sms;
-        x.enablePdl = tensorrt_llm::common::getEnvEnablePDL();
+        x.enablePdl = tensorrt_llm::common::getEnvEnablePDL(); // read once per process (std::call_once)
         kernels::xqaSm120Decode(x, stream);
     }
 }

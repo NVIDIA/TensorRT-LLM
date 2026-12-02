@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
 from ._gemma_add_rmsnorm_nvfp4 import gemma_fused_add_rmsnorm_nvfp4_cute
-from .flashinfer_gemma_fused_add_rmsnorm import flashinfer_gemma_fused_add_rmsnorm
+from .gemma_add_rmsnorm import gemma_add_rmsnorm
 
 #: The checkpoint's residual stream: hidden 5120, `rms_norm_eps` 1e-6.
 _CKPT = dict(hidden=5120, eps=1e-6)
@@ -117,10 +116,12 @@ class GemmaAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Writes `residual` in place; returns `(fp4, sf, residual)`."""
+        """Writes `residual` in place; returns `(fp4, sf, residual)`. `pdl`: launch with PDL
+        (the engine's `TRTLLM_ENABLE_PDL`, read once at load)."""
         fp4, sf = gemma_fused_add_rmsnorm_nvfp4_cute(
-            x, residual, weight, global_scale, eps, enable_pdl=get_env_enable_pdl()
+            x, residual, weight, global_scale, eps, enable_pdl=pdl
         )
         return fp4, sf, residual
 
@@ -131,11 +132,12 @@ class GemmaAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`(fp4, sf, residual_out)`: the stock gemma add+norm's fp32 reference rounded once
-        to BF16, then `fp4_quantize`'s native-torch NVFP4 with swizzled scales. Neither input
-        is mutated."""
-        y, h = flashinfer_gemma_fused_add_rmsnorm.reference(x, residual, weight, eps)
+        """`(fp4, sf, residual_out)`: the gemma add+norm's fp32 reference rounded once to
+        BF16, then `fp4_quantize`'s native-torch NVFP4 with swizzled scales. Neither input
+        is mutated; `pdl` is ignored."""
+        y, h = gemma_add_rmsnorm.reference(x, residual, weight, eps, False)
         packed, sf = fp4_quantize.reference(y, global_scale, 16, False, True)
         return packed, sf, h
 
@@ -146,6 +148,7 @@ class GemmaAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> None:
         # The epilogue loads global_scale[0] and nothing else, so a per-row scale is
         # silently applied as its first element to every row.

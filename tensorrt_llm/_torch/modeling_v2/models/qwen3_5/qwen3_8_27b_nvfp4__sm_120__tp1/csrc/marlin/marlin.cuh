@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 
+// Part of the target's copy of TensorRT-LLM's Marlin NVFP4 GEMM (cpp/tensorrt_llm/kernels/marlin/marlin.cuh):
+// wrapped in the target's namespace, with a full_k argument. See marlinNvfp4Template.h.
+
 // Internal device-side header for the Marlin NVFP4 kernels.
 
 #pragma once

@@ -1662,6 +1662,10 @@ def run(
     total_checkpoints = 1
 
     workspace_size = get_device_sm_count(q.device) * 128
+    # MV2-EXCEPTION(op): FlashInfer's named per-device buffer, allocated on first use and
+    # reused. It holds the TMA descriptors this launch writes before its kernel reads
+    # them, so nothing in it carries from one call to the next (two streams must not run
+    # the op at once, as the entry's note says).
     tensormaps_t = _get_cache_buf("gdn_prefill_tensormaps", workspace_size, q.device)
 
     stream_val = torch.cuda.current_stream().cuda_stream

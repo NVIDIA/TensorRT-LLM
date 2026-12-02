@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple, Tuple
 import torch
 
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
 
@@ -33,6 +34,9 @@ _TEXT_SHAPE = (64, 5120, 17408, 24, 4, 256, 16, 48, 128, 128, 4, 4, 248320)
 # The recurrent-state pool the target reads and writes: int16 row codes with one fp32
 # scale per row, in an int8-typed pool (`kv_cache_config.mamba_ssm_cache_dtype="int8"`).
 _SSM_STATE_DTYPES = (torch.int8,)
+
+# Elements per NVFP4 scale block that the target's weights and kernels read.
+_NVFP4_GROUP_SIZE = 16
 
 # Which quantization each module group of the MIXED_PRECISION export carries.
 _MODULE_ALGOS = (
@@ -85,6 +89,12 @@ def _check_runtime(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
         )
     if llm_args.lora_config is not None:
         raise NoTarget("LoRA is configured; the target implements no LoRA")
+    if (llm_args.max_beam_width or 1) > 1:
+        raise NoTarget(
+            f"max_beam_width={llm_args.max_beam_width}; the target implements no beam search"
+        )
+    if model_config.mapping.enable_attention_dp:
+        raise NoTarget("enable_attention_dp; the target is one tp1 rank without attention DP")
     transceiver = llm_args.cache_transceiver_config
     if transceiver is not None and transceiver.backend is not None:
         raise NoTarget(
@@ -154,6 +164,38 @@ def _mixed_precision_recipe(model_config: ModelConfig) -> bool:
     return seen == {QuantAlgo.FP8, QuantAlgo.NVFP4}
 
 
+def _check_nvfp4_group_size(model_config: ModelConfig) -> None:
+    """The NVFP4 modules' scale blocks are 16 elements wide: weights.py and every NVFP4
+    kernel of the target read one E4M3 scale per 16 values."""
+    for name, cfg in (model_config.quant_config_dict or {}).items():
+        if getattr(cfg, "quant_algo", None) != QuantAlgo.NVFP4:
+            continue
+        group_size = nvfp4_scaling_vector_size(cfg)
+        if group_size != _NVFP4_GROUP_SIZE:
+            raise NoTarget(
+                f"{name} is NVFP4 with group_size={group_size}; the target reads "
+                f"{_NVFP4_GROUP_SIZE}-element NVFP4 scale blocks"
+            )
+
+
+def _check_text_config(text) -> None:
+    """What the target's constructor asserts about the text config beyond its shape."""
+    if getattr(text, "tie_word_embeddings", True):
+        raise NoTarget("tie_word_embeddings; the target loads its own NVFP4 lm_head")
+    if getattr(text, "attention_bias", True):
+        raise NoTarget(
+            f"attention_bias={getattr(text, 'attention_bias', None)}; the target's q/k/v/o "
+            "projections carry no bias"
+        )
+    hidden_act = getattr(text, "hidden_act", None)
+    if hidden_act != "silu":
+        raise NoTarget(f"hidden_act={hidden_act!r}; the target's MLP is SwiGLU over a silu gate")
+    if not getattr(text, "attn_output_gate", True):
+        raise NoTarget(
+            "attn_output_gate=False; the target's attention applies the sigmoid output gate"
+        )
+
+
 def _check_rope(text) -> None:
     """Unscaled interleaved mRoPE over ``2 * sum(mrope_section)`` rotary dims: the table the
     target builds (`RopeParams.from_config` would apply a scaling factor to it).
@@ -196,8 +238,12 @@ def _check_layer_pattern(text) -> None:
         "full_attention" if i % interval == interval - 1 else "linear_attention"
         for i in range(text.num_hidden_layers)
     ]
-    layer_types = list(getattr(text, "layer_types", None) or expected)
-    if layer_types != expected:
+    layer_types = getattr(text, "layer_types", None)
+    if layer_types is None:
+        raise NoTarget(
+            "the text config declares no layer_types; the target builds its layers from it"
+        )
+    if list(layer_types) != expected:
         raise NoTarget(
             "layer_types is not one full-attention layer per "
             f"{interval} layers ending on full attention"
@@ -251,7 +297,9 @@ def route(
     ):
         # Decline before the import: importing the target loads its native library.
         _check_layer_pattern(text)
+        _check_text_config(text)
         _check_rope(text)
+        _check_nvfp4_group_size(model_config)
         _check_runtime(model_config, llm_args)
         _check_engine(kv_cache_quant_algo, engine_choices(model_config, llm_args))
 

@@ -67,9 +67,6 @@ class FusedSigmoidMulInplace(OpWrapper):
     the 3-D gate view of the interleaved `[T, 14336]` qkv projection at 1 and 32
     tokens.
 
-    CUDA-graph replay is certified for the qkv view at 32 tokens (the replay reads
-    the operands' contents at replay time).
-
     Not certified: 0 tokens, more than 32 tokens, a 2-D gate, a strided
     `attention_output`, a gate dtype other than `attention_output.dtype`,
     fp16/fp32 operands, other hidden sizes, torch.compile.

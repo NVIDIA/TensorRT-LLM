@@ -86,6 +86,17 @@ class W4a4Weight(NamedTuple):
     alpha: torch.Tensor
 
 
+class SwigluPermutedGateUp(NamedTuple):
+    """gate_up's NVFP4 weight with its rows in `gate_up_swiglu_row_permutation` order:
+    ``weight`` uint8 ``[2I, K/2]`` and ``weight_scale`` its swizzled E4M3 buffer, as
+    `permute_gate_up_for_swiglu_epilogue` returns them. The type carries the row order:
+    the SwiGLU-epilogue GEMM and the permuted SwiGLU kernel take this, not bare tensors,
+    because an unpermuted weight would silently pair the wrong gate and up columns."""
+
+    weight: torch.Tensor
+    weight_scale: torch.Tensor
+
+
 def fp8_to_nvfp4_values(w_fp8: torch.Tensor, weight_scale: torch.Tensor) -> Nvfp4Values:
     """NVFP4 decode values of an FP8 per-tensor weight ``W = w8 * s``.
 
@@ -220,11 +231,11 @@ def gate_up_swiglu_row_permutation(n: int) -> torch.Tensor:
 
 def permute_gate_up_for_swiglu_epilogue(
     weight: torch.Tensor, weight_sf: torch.Tensor, n: int, k: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> SwigluPermutedGateUp:
     """``(weight[perm], swizzle(unswizzle(weight_sf)[perm]))`` for the gate_up NVFP4
     weight ``[n, k/2]`` and its swizzled scales, ``perm`` =
     `gate_up_swiglu_row_permutation`. Returns new tensors (scales in ``weight_sf``'s
-    shape); the caller copies them over the loaded ones."""
+    shape)."""
     assert n % 128 == 0 and k % 128 == 0
     assert tuple(weight.shape) == (n, k // 2) and weight_sf.numel() == n * (k // _SF_VEC)
     perm = gate_up_swiglu_row_permutation(n).to(weight.device)
@@ -234,7 +245,7 @@ def permute_gate_up_for_swiglu_epilogue(
             weight_sf.view(1, n, k // _SF_VEC)
         ).view(n, k // _SF_VEC)
         new_sf = torch.ops.trtllm.block_scale_interleave(sf2d[perm].contiguous()).view_as(weight_sf)
-    return new_weight, new_sf
+    return SwigluPermutedGateUp(new_weight, new_sf)
 
 
 def lm_head_marlin(

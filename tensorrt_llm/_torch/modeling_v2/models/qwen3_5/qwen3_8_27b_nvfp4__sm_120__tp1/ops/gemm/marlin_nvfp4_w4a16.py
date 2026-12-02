@@ -16,11 +16,12 @@ The call selects two things the kernel cannot infer:
 * ``workspace_mode`` -- 0: split-K partial sums chained through the BF16 output, a
   persistent per-stream lock workspace, PDL launch; 2: the same with the split-K
   partials reduced in FP32, so every output is rounded to BF16 once;
-* ``launch_hint`` -- 0: the stock launch-shape dispatcher; 1: the Qwen3.8 launch
-  tables for (N, K) in {(16384, 5120), (14336, 5120), (5120, 6144)} on 188-SM parts
-  (rows <= 8 a full-K grid, rows 9-16 and 17-32 per-shape tables, the in-proj
-  shapes prefetching their first weight stages into L2 before the PDL wait). Any
-  other shape or SM count takes the stock dispatcher under either hint.
+* ``launch_hint`` -- 0: the stock launch-shape dispatcher; 1: the Qwen3.8 tuned
+  launches for (N, K) in {(16384, 5120), (14336, 5120), (5120, 6144)}: rows <= 8 a
+  full-K grid (the in-proj shapes where N/128 <= SMs, prefetching their first weight
+  stages into L2 before the PDL wait; out_proj on >= 160 SMs); rows 9-16 and 17-32
+  per-shape tables on exactly 188 SMs. Any other shape, or an SM count a launch does
+  not fit, takes the stock dispatcher.
 """
 
 from __future__ import annotations
@@ -59,21 +60,74 @@ class MarlinNvfp4W4a16(OpWrapper):
     # GEMV), attention qkv_proj (14336, 5120) at 3-64 (1-2 take the GEMV); mode 0 up to 16
     # rows, mode 2 above. The lm_head (248320, 5120) at rows 1-55, mode 0, stock launch.
     CELLS: tuple[Cell, ...] = (
-        _cell("qkvz M=4: first Marlin row, full-K grid, pre-wait prefetch", 16384, 5120, 4, 0, 1),
-        _cell("qkvz M=8: last full-K row", 16384, 5120, 8, 0, 1),
-        _cell("qkvz M=16: rows 9-16 table, last BF16-chain row", 16384, 5120, 16, 0, 1),
-        _cell("qkvz M=17: rows 17-32 table, FP32 reduce", 16384, 5120, 17, 2, 1),
+        _cell(
+            "qkvz M=4: first Marlin row; full-K grid with pre-wait prefetch where N/128 <= SMs",
+            16384,
+            5120,
+            4,
+            0,
+            1,
+        ),
+        _cell("qkvz M=8: last full-K row (N/128 <= SMs), stock elsewhere", 16384, 5120, 8, 0, 1),
+        _cell(
+            "qkvz M=16: rows 9-16 table on 188 SMs, stock elsewhere; last BF16-chain row",
+            16384,
+            5120,
+            16,
+            0,
+            1,
+        ),
+        _cell(
+            "qkvz M=17: rows 17-32 table on 188 SMs, stock elsewhere; FP32 reduce",
+            16384,
+            5120,
+            17,
+            2,
+            1,
+        ),
         _cell("qkvz M=32: the qkvz Marlin cap", 16384, 5120, 32, 2, 1),
         _cell("qkv M=3: first Marlin row of qkv_proj", 14336, 5120, 3, 0, 1),
-        _cell("qkv M=8: full-K grid, 112 CTAs", 14336, 5120, 8, 0, 1),
-        _cell("qkv M=16: rows 9-16 table", 14336, 5120, 16, 0, 1),
-        _cell("qkv M=17: rows 17-32 table, FP32 reduce", 14336, 5120, 17, 2, 1),
+        _cell(
+            "qkv M=8: full-K grid of 112 CTAs (N/128 <= SMs), stock elsewhere", 14336, 5120, 8, 0, 1
+        ),
+        _cell("qkv M=16: rows 9-16 table on 188 SMs, stock elsewhere", 14336, 5120, 16, 0, 1),
+        _cell(
+            "qkv M=17: rows 17-32 table on 188 SMs, stock elsewhere; FP32 reduce",
+            14336,
+            5120,
+            17,
+            2,
+            1,
+        ),
         _cell("qkv M=33: generic launch above the tables, FP32 reduce", 14336, 5120, 33, 2, 1),
         _cell("qkv M=64: the qkv Marlin cap", 14336, 5120, 64, 2, 1),
-        _cell("out_proj/o_proj M=4: exact full-K replay of the split-K chain", 5120, 6144, 4, 0, 1),
-        _cell("out_proj/o_proj M=8: last full-K row", 5120, 6144, 8, 0, 1),
-        _cell("out_proj/o_proj M=16: rows 9-16 table", 5120, 6144, 16, 0, 1),
-        _cell("out_proj/o_proj M=17: rows 17-32 table, FP32 reduce", 5120, 6144, 17, 2, 1),
+        _cell(
+            "out_proj/o_proj M=4: full-K replay of the split-K chain on >= 160 SMs",
+            5120,
+            6144,
+            4,
+            0,
+            1,
+        ),
+        _cell(
+            "out_proj/o_proj M=8: last full-K row (>= 160 SMs), stock elsewhere",
+            5120,
+            6144,
+            8,
+            0,
+            1,
+        ),
+        _cell(
+            "out_proj/o_proj M=16: rows 9-16 table on 188 SMs, stock elsewhere",
+            5120,
+            6144,
+            16,
+            0,
+            1,
+        ),
+        _cell(
+            "out_proj/o_proj M=17: rows 17-32 table on 188 SMs; FP32 reduce", 5120, 6144, 17, 2, 1
+        ),
         _cell("out_proj/o_proj M=32: the (5120, 6144) Marlin cap", 5120, 6144, 32, 2, 1),
         _cell("lm_head M=1: decode, stock launch", 248320, 5120, 1, 0, 0),
         _cell("lm_head M=55: last Marlin lm_head row", 248320, 5120, 55, 0, 0),
@@ -104,7 +158,9 @@ class MarlinNvfp4W4a16(OpWrapper):
     Hard limits
       M        the target calls rows <= 64 (FP8 copies) / <= 55 (lm_head); larger M
                runs further 64-row passes        not certified above 64
-      tables   only on 188-SM parts and the three (N, K) above; elsewhere stock
+      tables   rows 9-32 on exactly 188 SMs; full-K where N/128 <= SMs (in-proj) /
+               >= 160 SMs (out_proj); elsewhere stock, certified against the
+               reference on every SM count
     """
 
     def __call__(

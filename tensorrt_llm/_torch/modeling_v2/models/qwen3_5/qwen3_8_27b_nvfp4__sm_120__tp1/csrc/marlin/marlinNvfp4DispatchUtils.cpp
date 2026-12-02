@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+// Part of the target's copy of TensorRT-LLM's Marlin NVFP4 GEMM (cpp/tensorrt_llm/kernels/marlin/
+// marlin_nvfp4_dispatch_utils.cpp): the same code in the target's namespace, kept with the rest of the copy so
+// that the whole Marlin build of this target is one unit. See marlinNvfp4Template.h.
+
 #include "marlinNvfp4.h"
 
 TRTLLM_MV2_NAMESPACE_BEGIN

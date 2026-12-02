@@ -8,7 +8,13 @@ The FP8-copy cells use the decode recipe on FP8 weights with tiny rows (subnorma
 block scales) and zero blocks; the lm_head cells a random NVFP4 checkpoint repacked
 as stored. Beyond the cells: a PDL producer that writes the activation late under
 eager and graph replay (the in-proj launch tables prefetch weights before their
-wait), graph replay against eager with poisoned outputs, and the layout guard.
+wait), and the layout guards.
+
+Every cell runs on every SM count. `launch_hint=1` takes the tuned launches only where
+the GPU can hold them (marlinNvfp4Gemm.cu): rows 9-16 and 17-32 per-shape tables on
+exactly 188 SMs; the in-proj full-K launch (rows <= 8) and its pre-wait prefetch where
+N / 128 <= SMs; the out_proj full-K launch (rows <= 8) on at least 160 SMs. Elsewhere
+those rows take the stock dispatch, which must match the reference all the same.
 """
 
 import pytest
@@ -32,19 +38,6 @@ pytestmark = pytest.mark.skipif(
 
 DEV = "cuda"
 LM_HEAD = (248320, 5120)
-
-
-def _skip_without_decode_tables() -> None:
-    """The rows 9-16 and 17-32 decode launch tables (and their pre-wait L2 prefetch) apply
-    only on 188-SM SM120 GPUs (marlinNvfp4Gemm.cu get_m16_launch / get_m32_launch); on
-    another SM count those rows run the stock dispatcher, so a test of the tables would
-    pass without reaching them."""
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
-    if sms != 188:
-        pytest.skip(
-            f"the Marlin decode launch tables apply only on 188 SMs (this GPU has {sms}); "
-            "they are validated on the RTX PRO 6000"
-        )
 
 
 def _compare(out: torch.Tensor, ref: torch.Tensor, workspace_mode: int) -> None:
@@ -107,40 +100,40 @@ def _args(c: recipes.MarlinNvfp4Weight, x: torch.Tensor, mode: int, hint: int):
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
-    s = cell.spec
-    if s["launch_hint"] == 1 and 9 <= s["m"] <= 32:  # the rows 9-16 / 17-32 tables
-        _skip_without_decode_tables()  # before arming: an armed cell must run the op
     certifying(op)
+    s = cell.spec
     c = _copy(s["n"], s["k"])
     x = _x(s["m"], s["k"], seed_of(cell.why))
     args = _args(c, x, s["workspace_mode"], s["launch_hint"])
     out = op(*args)
     assert out.shape == (s["m"], s["n"])
     _compare(out, op.reference(*args), s["workspace_mode"])
-
-
-@pytest.mark.parametrize("m", [4, 8])
-def test_full_k_out_proj_is_bitwise_the_split_k_launch(m) -> None:
-    """At n=5120, k=6144 and up to 8 rows `launch_hint=1` runs one CTA per column that
-    replays the split-K launch's BF16 reduction chain: the stock launch's bits."""
-    c = _copy(5120, 6144)
-    x = _x(m, 6144, seed=6144 + m)
-    tuned = op(*_args(c, x, 0, 1))
-    stock = op(*_args(c, x, 0, 0))
-    assert torch.equal(tuned.view(torch.int16), stock.view(torch.int16))
+    if (s["n"], s["k"], s["launch_hint"]) == (5120, 6144, 1) and s["m"] <= 8:
+        # The out_proj full-K launch (>= 160 SMs) replays the split-K launch's BF16
+        # reduction chain: the stock launch's bits (on fewer SMs both are the stock launch).
+        stock = op(*_args(c, x, s["workspace_mode"], 0))
+        assert torch.equal(out.view(torch.int16), stock.view(torch.int16))
 
 
 @pytest.mark.parametrize(
     "n,k,m,mode",
     [(16384, 5120, 8, 0), (14336, 5120, 16, 0), (14336, 5120, 32, 2), (5120, 6144, 8, 0)],
-    ids=["qkvz-fullk", "qkv-m16", "qkv-m32", "out_proj-fullk"],
+    ids=[
+        "qkvz-m8-fullk-ge128sm",
+        "qkv-m16-table-188sm",
+        "qkv-m32-table-188sm",
+        "out_proj-m8-fullk-ge160sm",
+    ],
 )
 def test_input_written_late_by_a_pdl_producer(n, k, m, mode) -> None:
     """The in-proj launches of `launch_hint=1` stream weights into L2 before
     `griddepcontrol.wait`. A producer that releases its dependents at once and writes
-    `x` 30 us later must still be waited for: a read before the wait sees the NaN fill."""
-    if m > 8:
-        _skip_without_decode_tables()
+    `x` 30 us later must still be waited for: a read before the wait sees the NaN fill.
+    Each id names the SM count its tuned launch needs (the in-proj full-K launch N / 128,
+    so 128 SMs for qkvz; the tables exactly 188; the out_proj full-K launch 160); on
+    another GPU the same call takes the stock PDL launch, which must wait just the same."""
+    # MV2-EXCEPTION(unit-test): PDL ordering race; needs a capture around this kernel to
+    # provoke a late producer; the ModelCore graph test does not reliably hit it
     c = _copy(n, k)
     src = _x(m, k, seed=n + m)
     want = op(*_args(c, src, mode, 1)).clone()
@@ -159,28 +152,6 @@ def test_input_written_late_by_a_pdl_producer(n, k, m, mode) -> None:
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, want)
-
-
-def test_graph_replay_matches_eager() -> None:
-    """Two decode copies back to back in one graph (the persistent lock workspace is
-    shared per stream): every replay, with a new activation and poisoned outputs,
-    equals eager."""
-    _skip_without_decode_tables()  # 9 rows: the rows 9-16 table launches
-    a, b = _copy(16384, 5120), _copy(14336, 5120)
-    x = _x(9, 5120, seed=3)
-
-    def step():
-        return op(*_args(a, x, 0, 1)), op(*_args(b, x, 0, 1))
-
-    graph, outs = capture(step)
-    for trial in range(3):
-        x.copy_(_x(9, 5120, seed=100 + trial))
-        for o in outs:
-            o.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        want = step()
-        assert all(torch.equal(o, w) for o, w in zip(outs, want))
 
 
 def test_guard_refuses_a_strided_activation() -> None:

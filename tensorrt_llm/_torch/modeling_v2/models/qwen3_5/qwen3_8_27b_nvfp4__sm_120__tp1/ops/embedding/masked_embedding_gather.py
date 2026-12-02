@@ -54,9 +54,9 @@ class MaskedEmbeddingGather(OpWrapper):
 
     Preconditions: integer ids on the table's device; a 2-D table with unit column
     stride. Loud: CPU tensors (Triton refuses the pointer), a 1-D table (IndexError
-    before launch). `is_valid` covers what the kernel takes silently: float ids
-    (truncated to an index), a strided 1-D id view (flattened as a view and read as
-    if dense), a table with a column stride.
+    before launch). Strided ids are accepted (the launcher copies them dense). `is_valid`
+    covers what the kernel takes silently: float ids (truncated to an index), a table
+    with a column stride.
 
     Numerics: a gather; bitwise the Embedding module's masked `F.embedding` chain for
     an unsharded table (`pre_comm_embedding_ops` at TP1).
@@ -80,10 +80,6 @@ class MaskedEmbeddingGather(OpWrapper):
         assert not input_ids.dtype.is_floating_point, (
             f"input_ids must be an integer tensor; got {input_ids.dtype}, which the kernel "
             "truncates to an index"
-        )
-        assert input_ids.is_contiguous(), (
-            "input_ids must be contiguous; a strided 1-D view is flattened as a view and "
-            "read as if it were dense"
         )
         assert weight.stride(-1) == 1, (
             f"the table's hidden dim must be contiguous; got stride {weight.stride(-1)}, "

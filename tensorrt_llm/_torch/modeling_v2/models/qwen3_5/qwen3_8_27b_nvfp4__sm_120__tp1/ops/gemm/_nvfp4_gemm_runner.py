@@ -33,11 +33,9 @@ their power-of-two floor.
 looks the tactic up in the AutoTuner's profiling cache with the call's shapes and
 ``tune_rows`` in place of the row count -- the cache key ``choose_one`` would have
 built for the unsliced call -- and runs the runner with it. Inside tuning the call
-tunes as itself, as every other call does. The kept rows are bitwise those of the
-unsliced call only for tactics whose kernel does not depend on M (``cutlass``,
-``fi_cutlass``, ``cuda_core``); a ``cublaslt`` tactic is a position in the heuristic list
-of the exact (M, N, K), so at the sliced M it names another algorithm (or the default)
-and the rows match within the GEMM's rounding, not bitwise.
+tunes as itself, as every other call does. A ``cublaslt`` tactic is a position in the
+heuristic list of the exact (M, N, K), so at the sliced M it names another algorithm (or
+the default); every tactic computes the same product within the GEMM's rounding.
 """
 
 from __future__ import annotations
@@ -156,32 +154,47 @@ def _sm_count(device_index: int) -> int:
 
 
 class _FlashInferSm120:
-    """FlashInfer's SM120 CUTLASS FP4 GEMM module, built once per process."""
+    """FlashInfer's SM120 CUTLASS FP4 GEMM module, built once per process by `build`."""
 
     module = None
-    failed = False
     workspace: dict = {}
 
     @classmethod
-    def get(cls):
-        if cls.module is None and not cls.failed:
+    def build(cls):
+        """Build and load the module (a JIT build on the first call; a no-op after it).
+
+        The target calls this at load; tuning calls it too, so an op test that tunes needs
+        no setup. Raises when the module cannot be built: its tactics are then unavailable
+        at rows where they are the only candidates, and the deployment is not served
+        without them."""
+        if cls.module is None:
             try:
                 from flashinfer.jit.gemm.core import gen_gemm_sm120_module_cutlass_fp4
 
                 cls.module = gen_gemm_sm120_module_cutlass_fp4().build_and_load()
-            except Exception as e:  # noqa: BLE001 - the other candidates still serve
-                cls.failed = True
-                logger.warning(f"FlashInfer SM120 CUTLASS NVFP4 GEMM unavailable: {e}")
+            except Exception as e:
+                raise RuntimeError(
+                    "the qwen3_5 modeling_v2 target needs FlashInfer's SM120 CUTLASS NVFP4 "
+                    f"GEMM, which did not build ({e}); run with modeling_v2='off'"
+                ) from e
         return cls.module
 
     @classmethod
     def get_workspace(cls, device: torch.device) -> torch.Tensor:
-        # The data-parallel schedulers need no workspace; the FFI signature takes one.
+        # MV2-EXCEPTION(op): allocated once per device on first use. The data-parallel
+        # schedulers offered here read and write none of it (the FFI signature takes a
+        # workspace), so it carries nothing from one call to the next.
         ws = cls.workspace.get(device)
         if ws is None:
             ws = torch.empty(1 << 20, dtype=torch.uint8, device=device)
             cls.workspace[device] = ws
         return ws
+
+
+def build_flashinfer_gemm() -> None:
+    """Build FlashInfer's SM120 GEMM before the first step; raises with the reason if it
+    cannot be built."""
+    _FlashInferSm120.build()
 
 
 def fi_cutlass_offered(
@@ -198,9 +211,7 @@ def fi_cutlass_offered(
     if n < 1024 or n % 128 != 0 or k % 256 != 0:
         return False
     tiles = ((n + 127) // 128) * ((m + 127) // 128)
-    if 2 * tiles > _sm_count(act_fp4.device.index):
-        return False
-    return _FlashInferSm120.get() is not None
+    return 2 * tiles <= _sm_count(act_fp4.device.index)
 
 
 class Nvfp4GemmSm120Runner(TunableRunner):
@@ -218,6 +229,7 @@ class Nvfp4GemmSm120Runner(TunableRunner):
     ) -> List[Tuple[str, int]]:
         act_fp4, weight, act_sf, weight_scale, alpha = inputs
         if fi_cutlass_offered(act_fp4, weight, self.output_dtype):
+            _FlashInferSm120.build()
             return [("fi_cutlass", t) for t in FI_TACTICS]
         tactics: List[Tuple[str, int]] = []
         if (
@@ -238,10 +250,6 @@ class Nvfp4GemmSm120Runner(TunableRunner):
         if tactic == -1:
             tactic = ("cutlass", -1)
         backend, sub_tactic = tactic
-        if backend == "fi_cutlass" and _FlashInferSm120.get() is None:
-            # A tactic cached by an earlier process whose FlashInfer module built; this one
-            # did not, so the stock CUTLASS kernel serves the call.
-            backend, sub_tactic = "cutlass", -1
         if backend == "cutlass":
             return _cutlass(self.output_dtype).run_gemm(
                 act_fp4, weight, act_sf, weight_scale, alpha, 0, sub_tactic, None, None
@@ -258,7 +266,7 @@ class Nvfp4GemmSm120Runner(TunableRunner):
             out = torch.empty(
                 (act_fp4.shape[0], weight.shape[0]), dtype=self.output_dtype, device=act_fp4.device
             )
-            _FlashInferSm120.get().fp4_gemm(
+            _FlashInferSm120.module.fp4_gemm(
                 act_fp4.view(torch.uint8),
                 weight.view(torch.uint8),
                 act_sf.view(torch.uint8),
@@ -285,6 +293,11 @@ def lookup_tactic(runner: Nvfp4GemmSm120Runner, inputs: List[torch.Tensor], tune
     hit, _, tactic, _ = AutoTuner.get().profiling_cache.search_cache(
         CUSTOM_OP, [runner], tuple(shapes), TUNING_CONFIG
     )
+    # MV2-EXCEPTION(op): a miss falls back to the CUTLASS default config with a warning,
+    # as `choose_one` does for every other call. The engine's warm-up tunes every bucket
+    # up to max_num_tokens for each (N, K) the step runs, with the row slice off, so the
+    # unsliced row count a sliced call looks up is always cached after it; a miss means
+    # the warm-up's tuning did not run, and then no call of this GEMM is tuned.
     if not hit:
         logger.warning_once(
             f"[AutoTuner] {CUSTOM_OP} using the fallback tactic, due to cache miss on "
@@ -306,6 +319,9 @@ def run(
     runner = runner_for(output_dtype)
     inputs = [act_fp4, weight, act_sf, weight_scale, alpha]
     tuner = AutoTuner.get()
+    # MV2-EXCEPTION(op): the tuning flag is read per call; it is set only during the
+    # engine's warm-up tuning pass, before serving, so serving steps always take the
+    # same branch for the same row counts.
     if tune_rows == act_fp4.shape[0] or tuner.is_tuning_mode:
         _, tactic = tuner.choose_one(CUSTOM_OP, [runner], TUNING_CONFIG, inputs)
     else:

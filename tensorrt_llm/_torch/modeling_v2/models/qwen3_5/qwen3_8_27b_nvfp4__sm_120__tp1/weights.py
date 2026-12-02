@@ -36,7 +36,7 @@ lm_head for Marlin beside its checkpoint W4A4 tensors. It then drops the FP8 byt
 path reads: all of in_proj_qkvz, out_proj and o_proj, and the q/gate rows of qkv_proj
 (its K/V rows stay FP8 for the prefill-sized rows).
 
-`load(model, weights)` fills every declared parameter once and asserts coverage both
+`load(model, weights)` fills every declared parameter once and checks coverage both
 ways: every key is consumed or in the non-load set.
 """
 
@@ -171,7 +171,14 @@ def _shared_scalar(t: tuple[torch.Tensor, ...]) -> torch.Tensor:
     """One scalar both fused shards carry; the loader refuses shards that disagree."""
     first = t[0].to(f32)
     for other in t[1:]:
-        assert torch.allclose(first, other.to(f32)), f"fused shards disagree: {t}"
+        # MV2-EXCEPTION(routing): whether gate_proj and up_proj share their scales is known
+        # only from the checkpoint tensors, so the load fails here with the reason; there is
+        # no fallback to Modeling V1 at this point.
+        if not torch.allclose(first, other.to(f32)):
+            raise ValueError(
+                f"fused shards disagree: {t}; the target's fused gate_up GEMM takes one "
+                "input scale and one weight_scale_2 for both"
+            )
     return first.reshape([])
 
 
@@ -500,7 +507,7 @@ class Qwen3827BTp1Weights:
         return rows
 
     def load(self, model, weights) -> None:
-        """Fill every declared parameter and assert coverage in both directions."""
+        """Fill every declared parameter and check coverage in both directions."""
         core = model.model
         if getattr(core, "copies", None) is not None:
             raise RuntimeError(
@@ -513,11 +520,15 @@ class Qwen3827BTp1Weights:
             set(manifest) ^ set(core.w.keys()),
         )
         consumed: set = set()
+        # MV2-EXCEPTION(routing): the checkpoint's keys, tensor shapes and dtypes are known
+        # only once the weights are read, so a checkpoint that does not match the table
+        # fails the load here with the reason; there is no fallback to Modeling V1 now.
         for param_key, (keys, transform, multi) in manifest.items():
             param = core.w[param_key]
             dst = param.data
-            for key in keys:
-                assert key in weights, f"checkpoint key missing: {key}"
+            missing = [key for key in keys if key not in weights]
+            if missing:
+                raise ValueError(f"checkpoint keys missing: {missing}")
             src_all = tuple(
                 _materialize(weights[key]).to(dst.device, non_blocking=True) for key in keys
             )
@@ -526,29 +537,30 @@ class Qwen3827BTp1Weights:
             else:
                 assert len(src_all) == 1, "a multi-key weight needs a transform"
                 src = src_all[0]
-            assert tuple(dst.shape) == tuple(src.shape), (
-                param_key,
-                tuple(dst.shape),
-                tuple(src.shape),
-            )
-            assert src.dtype == dst.dtype, (param_key, src.dtype, dst.dtype)
+            if tuple(dst.shape) != tuple(src.shape) or src.dtype != dst.dtype:
+                raise ValueError(
+                    f"{param_key} from {keys}: the checkpoint gives {src.dtype} "
+                    f"{tuple(src.shape)}, the target reads {dst.dtype} {tuple(dst.shape)}"
+                )
             dst.copy_(src, non_blocking=True)
             consumed.update(keys)
         torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(weights)
-        assert leftover == expected, (
-            "checkpoint coverage: leftover keys are not exactly the MTP module and the "
-            f"vision tower; unexpected {sorted(leftover - expected)[:8]}, "
-            f"missed {sorted(expected - leftover)[:8]}"
-        )
+        if leftover != expected:
+            raise ValueError(
+                "checkpoint coverage: leftover keys are not exactly the MTP module and the "
+                f"vision tower; unexpected {sorted(leftover - expected)[:8]}, "
+                f"missed {sorted(expected - leftover)[:8]}"
+            )
 
     def derive(self, core) -> None:
         """Build the copies the forward runs on, then drop the FP8 bytes no path reads.
 
         Stored in `core.copies` (built after materialization, so they take device storage
         directly). Per FP8 projection: `<tag>_mw` (Marlin W4A16), `<tag>_gv`
-        (CUDA-core GEMV layout of the same NVFP4 values) and `<tag>_a4` (W4A4 copy).
+        (CUDA-core GEMV layout of the same NVFP4 values) and `<tag>_a4` (W4A4 copy). Per
+        layer `l<i>_gate_up`: the permuted gate_up (`SwigluPermutedGateUp`).
         """
         d = self.dims(core)
         w = core.w
@@ -568,11 +580,14 @@ class Qwen3827BTp1Weights:
             fp8_copies("qkv", i)
             fp8_copies("o", i)
         for i in range(d.num_layers):
-            pw, psf = recipes.permute_gate_up_for_swiglu_epilogue(
+            # The permuted weight replaces the loaded one; the forward reads it through the
+            # `SwigluPermutedGateUp` that states its row order.
+            gate_up = recipes.permute_gate_up_for_swiglu_epilogue(
                 w[f"l{i}_gate_up_w"].data, w[f"l{i}_gate_up_sf"].data, 2 * d.inter, d.hidden
             )
-            w[f"l{i}_gate_up_w"].data = pw
-            w[f"l{i}_gate_up_sf"].data = psf
+            w[f"l{i}_gate_up_w"].data = gate_up.weight
+            w[f"l{i}_gate_up_sf"].data = gate_up.weight_scale
+            derived[f"l{i}_gate_up"] = gate_up
         derived["lm_mw"] = recipes.lm_head_marlin(w["lm_w"].data, w["lm_sf"].data, w["lm_ws2"].data)
         derived["lm_a4"] = recipes.lm_head_w4a4(
             w["lm_w"].data, w["lm_sf"].data, w["lm_ws2"].data, w["lm_is"].data

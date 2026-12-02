@@ -20,7 +20,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
-from ..quantization._nvfp4_recipes import gate_up_swiglu_row_permutation
+from ..quantization._nvfp4_recipes import SwigluPermutedGateUp, gate_up_swiglu_row_permutation
 from ._silu_mul_nvfp4 import silu_mul_nvfp4_permuted as _launch
 
 _SF_VEC = 16
@@ -34,7 +34,11 @@ class SiluMulNvfp4Permuted(OpWrapper):
     """``fp4_quantize(bf16(silu(gate) * up), global_scale, 16)`` with swizzled scales,
     where ``[gate | up] = x[:, argsort(perm)]`` and ``perm`` =
     ``gate_up_swiglu_row_permutation(2d)``. ``x`` BF16 ``[M, 2d]``; returns ``(fp4 [M,
-    d/2] uint8, sf uint8 [ceil128(M) * ceil4(d/16)])``, padding rows of ``sf`` zero."""
+    d/2] uint8, sf uint8 [ceil128(M) * ceil4(d/16)])``, padding rows of ``sf`` zero.
+
+    ``gate_up`` is the permuted weight whose GEMM wrote ``x``: its type states that
+    ``x``'s columns are in the permuted order. The kernels do not read it. ``pdl``: allow
+    the base kernel's PDL launch (the engine's ``TRTLLM_ENABLE_PDL``, read once at load)."""
 
     ARCHS = frozenset({Arch.SM_120})
 
@@ -57,28 +61,36 @@ class SiluMulNvfp4Permuted(OpWrapper):
 
     Preconditions: `x` BF16 `[M, 2d]` with unit inner stride (any row stride), `d` a
     multiple of 64, columns in `gate_up_swiglu_row_permutation(2d)` order (a gate_up
-    computed on the permuted weight).
+    computed on the `SwigluPermutedGateUp` passed beside it).
 
     Numerics: exact -- bitwise `silu_and_mul` (Triton `a * sigmoid(a) * b`, BF16) then
     `fp4_quantize(.., global_scale, 16)` with swizzled scales on the unpermuted columns,
     both kernels. Against `reference` (torch's sigmoid) only the BF16 intermediate's
     last bit can differ, and with it a block's scale or a code.
 
-    PDL: the base kernel launches with PDL when TRTLLM_ENABLE_PDL is on and its grid
+    PDL: the base kernel launches with PDL when `pdl` is set and its grid
     (`(M + 1) x ceil(d / 512)` programs) is smaller than the SM count; it releases its
     dependents at once and waits before every access. The decode kernel has no PDL.
     """
 
     def __call__(
-        self, x: torch.Tensor, global_scale: torch.Tensor
+        self,
+        x: torch.Tensor,
+        gate_up: SwigluPermutedGateUp,
+        global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _launch(x, global_scale)
+        return _launch(x, global_scale, pdl)
 
     def reference(
-        self, x: torch.Tensor, global_scale: torch.Tensor
+        self,
+        x: torch.Tensor,
+        gate_up: SwigluPermutedGateUp,
+        global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Un-permute, ``bf16(gate * sigmoid(gate) * up)`` in fp32, `fp4_quantize`'s
-        native-torch NVFP4 with swizzled scales."""
+        native-torch NVFP4 with swizzled scales. `gate_up` and `pdl` are ignored."""
         n = x.shape[1]
         d = n // 2
         inv = torch.argsort(gate_up_swiglu_row_permutation(n).to(x.device))
@@ -87,7 +99,19 @@ class SiluMulNvfp4Permuted(OpWrapper):
         act = (gate * torch.sigmoid(gate) * up).to(torch.bfloat16)
         return fp4_quantize.reference(act, global_scale, _SF_VEC, False, True)
 
-    def is_valid(self, x: torch.Tensor, global_scale: torch.Tensor) -> None:
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        gate_up: SwigluPermutedGateUp,
+        global_scale: torch.Tensor,
+        pdl: bool = True,
+    ) -> None:
+        # The kernels read gate/up pairs at their permuted columns: a gate_up computed on an
+        # unpermuted weight pairs the wrong columns without complaint.
+        assert isinstance(gate_up, SwigluPermutedGateUp), (
+            "gate_up must be the SwigluPermutedGateUp whose GEMM wrote x"
+        )
+        assert gate_up.weight.shape[0] == x.shape[1], "x must be the output of gate_up's GEMM"
         # The kernels load global_scale[0] only.
         assert global_scale.numel() == 1, "global_scale must hold exactly one element"
         assert global_scale.dtype == torch.float32, "global_scale is read as fp32"

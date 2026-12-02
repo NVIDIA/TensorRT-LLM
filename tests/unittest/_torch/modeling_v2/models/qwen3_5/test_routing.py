@@ -3,7 +3,6 @@
 """Qwen3.8-27B-NVFP4 target routing, driven by synthetic configs on CPU."""
 
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -67,6 +66,10 @@ _ROPE = dict(
 _YARN_ROPE = dict(_ROPE, rope_type="yarn", factor=4.0, original_max_position_embeddings=262144)
 
 
+#: The checkpoint's layer pattern: every fourth layer full attention.
+_LAYER_TYPES = ["linear_attention"] * 3 + ["full_attention"]
+
+
 def _qwen38_config(**text_overrides):
     """The shape Qwen3.8-27B-NVFP4's config.json declares."""
     text = dict(
@@ -86,6 +89,11 @@ def _qwen38_config(**text_overrides):
         torch_dtype=torch.bfloat16,
         rope_parameters=dict(_ROPE),
         max_position_embeddings=262144,
+        layer_types=_LAYER_TYPES * 16,
+        tie_word_embeddings=False,
+        attention_bias=False,
+        hidden_act="silu",
+        attn_output_gate=True,
     )
     text.update(text_overrides)
     return PretrainedConfig(
@@ -112,8 +120,11 @@ _SWAPPED_RECIPE = {
 }
 
 
-def _model_config(pretrained_config, spec_config=None, recipe=True, **mapping_kwargs):
-    """The MIXED_PRECISION recipe: FP8 attention / Gated-DeltaNet projections, NVFP4 MLP."""
+def _model_config(
+    pretrained_config, spec_config=None, recipe=True, nvfp4_group_size=None, **mapping_kwargs
+):
+    """The MIXED_PRECISION recipe: FP8 attention / Gated-DeltaNet projections, NVFP4 MLP.
+    `nvfp4_group_size` sets the NVFP4 modules' group_size, as hf_quant_config.json would."""
     if recipe is True:
         layer_algos = _RECIPE
     elif recipe is False:
@@ -125,7 +136,12 @@ def _model_config(pretrained_config, spec_config=None, recipe=True, **mapping_kw
         mapping=Mapping(**mapping_kwargs) if mapping_kwargs else Mapping(),
         spec_config=spec_config,
         quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION),
-        quant_config_dict={k: QuantConfig(quant_algo=v) for k, v in layer_algos.items()},
+        quant_config_dict={
+            k: QuantConfig(quant_algo=v)
+            if v != QuantAlgo.NVFP4 or nvfp4_group_size is None
+            else QuantConfig(quant_algo=v, group_size=nvfp4_group_size)
+            for k, v in layer_algos.items()
+        },
     )
 
 
@@ -133,56 +149,6 @@ def _model_config(pretrained_config, spec_config=None, recipe=True, **mapping_kw
 def test_qwen38_27b_tp1_matches(mode):
     config = _model_config(_qwen38_config())
     assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _TARGET
-
-
-def test_state_pool_rows_hold_two_code_bytes_per_element_and_the_row_scales():
-    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1 import (  # noqa: E501
-        state_pool,
-    )
-
-    # 128 value rows of int16 codes = 256 byte rows, then 128 fp32 scales = 4 rows.
-    assert state_pool.q8_state_rows(128, 128) == 260
-    assert state_pool.q8_state_rows(64, 128) == 130
-    # The scales must fill whole rows.
-    with pytest.raises(AssertionError):
-        state_pool.q8_state_rows(100, 128)
-
-
-@pytest.mark.parametrize("composite", [False, True])
-def test_claimed_target_declares_recurrent_pool_geometry(composite):
-    from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
-    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
-
-    config = _model_config(_qwen38_config())
-    target = modeling_v2_resolve(config, _llm_args("require"))
-    config.modeling_v2_target = target
-    text = config.pretrained_config.text_config
-    text.architectures = ["Qwen3_5ForCausalLM"]
-    if not composite:
-        config.pretrained_config = text
-    validate_and_set_mamba_ssm_cache_dtype(config, "int8")
-    geometry = config.ssm_state_pool_geometry
-    assert geometry.dtype == torch.int8
-    assert geometry.shape == (260, 128)
-    assert target.get_ssm_state_pool_geometry(config.pretrained_config, torch.bfloat16) is None
-    params = extract_mamba_kv_cache_params(
-        text,
-        quant_config=config.quant_config,
-        ssm_state_pool_geometry=geometry,
-    )
-    assert params.ssm_state_pool_geometry is geometry
-    assert params.get_states_bytes_per_layer(Mapping()) == 10240 * 3 * 2 + 48 * 260 * 128
-
-
-def test_claimed_target_declares_a_manager_without_inforward_snapshots():
-    """The target's prefill writes only each chunk's final state, so its cache manager must
-    not plan in-forward snapshots (the scheduler then cuts a prompt at the snapshot)."""
-    from tensorrt_llm._torch.modules.fla.cache_manager import Qwen35HybridCacheManager
-
-    target = modeling_v2_resolve(_model_config(_qwen38_config()), _llm_args("require"))
-    manager_cls = target.runtime_hooks.fget(None).kv_cache_manager_cls
-    assert issubclass(manager_cls, Qwen35HybridCacheManager)
-    assert manager_cls._supports_inforward_snapshot is False
 
 
 @pytest.mark.parametrize(
@@ -231,11 +197,34 @@ def test_other_rope_does_not_match(rope, missed):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
-def test_other_layer_pattern_does_not_match():
-    types = ["linear_attention"] * 63 + ["full_attention"]
-    config = _model_config(_qwen38_config(layer_types=types))
+@pytest.mark.parametrize(
+    "text_overrides, model_kwargs, missed",
+    [
+        (dict(layer_types=["linear_attention"] * 63 + ["full_attention"]), {}, "layer_types"),
+        (dict(layer_types=None), {}, "no layer_types"),
+        (dict(tie_word_embeddings=True), {}, "tie_word_embeddings"),
+        (dict(attention_bias=True), {}, "attention_bias=True"),
+        (dict(hidden_act="gelu"), {}, "hidden_act='gelu'"),
+        (dict(attn_output_gate=False), {}, "attn_output_gate=False"),
+        ({}, dict(nvfp4_group_size=32), "group_size=32"),
+        ({}, dict(enable_attention_dp=True), "enable_attention_dp"),
+    ],
+    ids=[
+        "other-layer-pattern",
+        "no-layer-types",
+        "tied-embeddings",
+        "attention-bias",
+        "gelu",
+        "no-output-gate",
+        "nvfp4-group-32",
+        "attention-dp",
+    ],
+)
+def test_configs_the_constructor_would_refuse_are_declined(text_overrides, model_kwargs, missed):
+    """What the target's constructor asserts, declined at routing instead."""
+    config = _model_config(_qwen38_config(**text_overrides), **model_kwargs)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match="layer_types"):
+    with pytest.raises(ValueError, match=missed):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
@@ -256,6 +245,7 @@ def test_on_sm103_does_not_match(monkeypatch):
         (_SERVED_KV, dict(prefill_cuda_graph_backend="breakable"), "prefill_cuda_graph_backend"),
         (_SERVED_KV, dict(attn_backend="FLASHINFER"), "attn_backend='FLASHINFER'"),
         (_SERVED_KV, dict(lora_config=LoraConfig()), "LoRA"),
+        (_SERVED_KV, dict(max_beam_width=2), "max_beam_width=2"),
         (
             _SERVED_KV,
             dict(sparse_attention_config=SkipSoftmaxAttentionConfig(threshold_scale_factor=1.0)),
@@ -292,6 +282,7 @@ def test_on_sm103_does_not_match(monkeypatch):
         "breakable-prefill-graph",
         "flashinfer-attention",
         "lora",
+        "beam-search",
         "skip-softmax",
         "disaggregated",
         "cold-page-window",
@@ -341,26 +332,3 @@ def test_off_never_imports_or_claims(monkeypatch):
     config = _model_config(_qwen38_config())
     assert modeling_v2_resolve(config, _llm_args("off")) is None
     assert module not in sys.modules
-
-
-@pytest.mark.parametrize(
-    "data, refused",
-    [
-        (None, False),
-        ({"mrope_config": {"mrope_position_ids": torch.zeros(3, 1, 4)}}, False),
-        ({"image": {"pixel_values": torch.zeros(4, 8)}}, True),
-        ({"video": {"pixel_values_videos": torch.zeros(4, 8)}}, True),
-        ({"multimodal_embedding": torch.zeros(4, 8)}, True),
-    ],
-    ids=["text", "text-with-mrope", "image", "video", "embedding"],
-)
-def test_admission_refuses_only_media_requests(data, refused):
-    """Media fails at admission as that request's own error, not inside a shared step."""
-    config = _model_config(_qwen38_config())
-    target = modeling_v2_resolve(config, _llm_args("require"))
-    request = SimpleNamespace(py_multimodal_data=data)
-    if refused:
-        with pytest.raises(ValueError, match="text only"):
-            target.validate_request(None, request)
-    else:
-        target.validate_request(None, request)

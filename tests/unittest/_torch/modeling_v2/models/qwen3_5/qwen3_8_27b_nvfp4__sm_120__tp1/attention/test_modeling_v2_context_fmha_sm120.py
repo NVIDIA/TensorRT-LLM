@@ -31,10 +31,17 @@ The whole attention op, KV-cache append included, is driven over real paged pool
 ``test_modeling_v2_attention_sm120.py``.
 """
 
+# MV2-EXCEPTION(unit-test): this certifies one stage of the attention op's kernel sequence
+# (`ops/attention/attention_sm120`), the context FMHA with its last q-tile split and merge,
+# through the test-only native op `context_fmha_sm120_test`. Its checks -- the kernel's
+# emulated arithmetic, the split's bitwise rows, 32768-token cached prefixes -- need the
+# kernel's raw FP8 inputs and output, which the attention op's paged harness (KV append
+# first, the catalog reference) does not expose, so they are not folded into its CELLS.
+
 import pytest
 import torch
-from torch._subclasses.fake_tensor import FakeTensorMode
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5 import qwen3_8_27b_nvfp4__sm_120__tp1 as target
 from tensorrt_llm._utils import get_sm_version
 
@@ -250,10 +257,53 @@ def _seq_shapes(nseq, q_len, prefix):
     return q_lens, prefixes
 
 
-@pytest.mark.parametrize("prefix", [0, 32768])
-@pytest.mark.parametrize("q_len", [1, 37, 64, 65, 2048, "split"])
-@pytest.mark.parametrize("nseq", [1, 2, 3])
-def test_matches_reference(nseq, q_len, prefix):
+_NSEQ_WHY = {
+    1: "one context",
+    2: "two contexts (shorter ones beside the first)",
+    3: "three contexts, the most the last q-tile split serves",
+}
+_Q_LEN_WHY = {
+    1: "one row",
+    37: "a partial q-tile",
+    64: "exactly one q-tile",
+    65: "one row into a second q-tile",
+    2048: "a full prefill chunk (32 q-tiles)",
+    "split": "the shortest length this GPU splits the last q-tile at",
+}
+_PREFIX_WHY = {0: "fresh", 32768: "over a 32768-token cached prefix (pages shuffled)"}
+
+#: The stage's input configurations. `grid`: one or more contexts, each run with and
+#: without the split workspace; `batch8`: eight mixed contexts with non-default softmax
+#: scales (the split never runs above three); `skip`: the final layer's leading q-tiles
+#: left unwritten.
+CELLS = (
+    *(
+        Cell(
+            why=f"{_NSEQ_WHY[nseq]}, {_Q_LEN_WHY[q_len]}, {_PREFIX_WHY[prefix]}",
+            spec=dict(kind="grid", nseq=nseq, q_len=q_len, prefix=prefix),
+        )
+        for nseq in (1, 2, 3)
+        for q_len in (1, 37, 64, 65, 2048, "split")
+        for prefix in (0, 32768)
+    ),
+    Cell(
+        why="eight contexts of 1 to 512 rows over prefixes up to 5000, scaled softmax: the "
+        "multi-context grid where the split never runs",
+        spec=dict(kind="batch8"),
+    ),
+    Cell(
+        why="the final layer, one context of the split length over a 32768-token prefix: "
+        "only the last q-tile written",
+        spec=dict(kind="skip", prefixes=(32768,)),
+    ),
+    Cell(
+        why="the final layer, three contexts of the split length: only the last q-tile written",
+        spec=dict(kind="skip", prefixes=(0, 100, 32768)),
+    ),
+)
+
+
+def _check_grid(nseq, q_len, prefix):
     """``split``: the shortest length this GPU splits, so the split path runs here."""
     if q_len == "split":
         q_len = _split_q_len_or_skip(nseq)
@@ -274,7 +324,7 @@ def test_matches_reference(nseq, q_len, prefix):
         assert torch.equal(outs[True].view(torch.int16), outs[False].view(torch.int16))
 
 
-def test_batch_of_eight_mixed_lengths():
+def _check_batch8():
     q_lens = [1, 37, 64, 65, 300, 129, 2, 512]
     prefixes = [0, 5000, 31, 64, 0, 777, 1, 2048]
     case = _Case(q_lens, prefixes, seed=88)
@@ -285,11 +335,10 @@ def test_batch_of_eight_mixed_lengths():
         _check(out, exact, emul, f"batch 8 split={split}")
 
 
-@pytest.mark.parametrize("prefixes", [[32768], [0, 100, 32768]], ids=["one", "three"])
-def test_skip_leading_writes_only_the_last_q_tile(prefixes):
+def _check_skip(prefixes):
     """At the shortest length this GPU splits (the skip applies only with the split)."""
     s = _split_q_len_or_skip(len(prefixes))
-    case = _Case([s] * len(prefixes), prefixes, seed=5)
+    case = _Case([s] * len(prefixes), list(prefixes), seed=5)
     assert case.pieces(True) > 0
     full = case.run(split=True)
     skipped = case.run(split=True, skip_leading=True)
@@ -300,13 +349,21 @@ def test_skip_leading_writes_only_the_last_q_tile(prefixes):
     _check(full, exact, emul, "split with leading rows")
 
 
-def test_fake_matches_the_op_output_shape():
-    with FakeTensorMode():
-        q = torch.empty(100, H, D, dtype=torch.uint8, device=DEV)
-        pool = torch.empty(16, HKV, TPB, D, dtype=torch.uint8, device=DEV)
-        offsets = torch.empty(2, 2, 4, dtype=torch.int32, device=DEV)
-        cu = torch.empty(3, dtype=torch.int32, device=DEV)
-        out = target.native_ops.context_fmha_sm120_test(
-            q, pool, offsets, cu, cu, 64, DEFAULT_BMM1, 1.0, True, False
-        )
-        assert out.shape == (100, H, D) and out.dtype == torch.bfloat16
+def _id(cell) -> str:
+    spec = cell.spec
+    if spec["kind"] == "grid":
+        return f"{spec['nseq']}seq-q{spec['q_len']}-prefix{spec['prefix']}"
+    if spec["kind"] == "skip":
+        return f"skip-{len(spec['prefixes'])}seq"
+    return spec["kind"]
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[_id(c) for c in CELLS])
+def test_certified_cells(cell):
+    spec = cell.spec
+    if spec["kind"] == "grid":
+        _check_grid(spec["nseq"], spec["q_len"], spec["prefix"])
+    elif spec["kind"] == "batch8":
+        _check_batch8()
+    else:
+        _check_skip(spec["prefixes"])

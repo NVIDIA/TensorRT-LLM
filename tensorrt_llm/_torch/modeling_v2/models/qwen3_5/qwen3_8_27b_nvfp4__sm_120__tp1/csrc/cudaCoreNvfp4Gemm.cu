@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// The target's copy of TensorRT-LLM's cuda-core NVFP4 GEMM (kernels/weightOnlyBatchedGemv/
+// The target's copy of TensorRT-LLM's cuda-core NVFP4 GEMM (cpp/tensorrt_llm/kernels/cudaCoreGemm/
 // cudaCoreGemmNVFP4.cu), specialized to the calls it makes: BF16 output, no bias, activation scales
 // in the 128x4 swizzled layout read in place, weights streamed with L1 no-allocate loads, and the
 // first K step's weight loads issued before the PDL wait. The per-element math and the reduction

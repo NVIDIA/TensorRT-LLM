@@ -18,8 +18,9 @@ Two gates per cell:
    relative on `rstd`), which flips a bf16 rounding of `y` with probability ~2^-11 an
    element, ~1% of the blocks; at least 90% must agree.
 
-Then the properties: outputs drawn from a poisoned allocator, PDL behind a late
-producer of `x`, CUDA-graph replay, and the global-scale guard.
+On each cell too: both outputs drawn from a poisoned allocator (every byte written, SF
+padding rows included), and PDL behind a late producer of `x`. Then the global-scale
+guard.
 """
 
 import zlib
@@ -40,7 +41,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["../../../..", ".."]
-from _nvfp4_checks import capture, late_producer  # noqa: E402
+from _nvfp4_checks import late_producer  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 pytestmark = pytest.mark.skipif(
@@ -132,7 +133,21 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     ref = op.reference(x, z, weight, eps, gs)
     y_ref = gated_norm.reference(x, z, weight, eps, None, "silu")
 
-    fp4, sf = op(x, z, weight, eps, gs)
+    # Both outputs are handed out pre-filled with 0xAB, so a byte the kernel leaves
+    # unwritten fails gate 1.
+    empty, handed = torch.empty, []
+
+    def poisoned_empty(*args, **kwargs):
+        t = empty(*args, **kwargs)
+        if t.dtype == torch.uint8 and t.is_cuda:
+            t.fill_(0xAB)
+            handed.append(t)
+        return t
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch, "empty", poisoned_empty)
+        fp4, sf = op(x, z, weight, eps, gs)
+    assert any(t is fp4 for t in handed) and any(t is sf for t in handed), "outputs not poisoned"
 
     tokens = cell.spec["tokens"]
     assert torch.equal(x, before[0]) and torch.equal(z, before[1]), "inputs are read only"
@@ -145,62 +160,19 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     torch.testing.assert_close(y, y_ref)
     _check_against_reference(fp4, sf, y, ref, y_ref, gs)
 
-
-def test_outputs_from_poisoned_storage(monkeypatch) -> None:
-    """Every output byte is written, SF padding rows included: with both outputs handed
-    out pre-filled with 0xAB, they come back equal to the composition."""
-    x, z, weight, eps, gs = _build(op.CELLS[0].spec, seed=_seed("poison"))
-    _, want_fp4, want_sf = _composition(x, z, weight, eps, gs)
-    empty, handed = torch.empty, []
-
-    def poisoned_empty(*args, **kwargs):
-        t = empty(*args, **kwargs)
-        if t.dtype == torch.uint8 and t.is_cuda:
-            t.fill_(0xAB)
-            handed.append(t)
-        return t
-
-    monkeypatch.setattr(torch, "empty", poisoned_empty)
-    fp4, sf = op(x, z, weight, eps, gs)
-    monkeypatch.undo()
-    assert any(t is fp4 for t in handed) and any(t is sf for t in handed), "outputs not poisoned"
-    assert torch.equal(fp4, want_fp4) and torch.equal(sf, want_sf)
-
-
-def test_pdl_waits_for_a_late_producer() -> None:
-    """With PDL the kernel may start before its producer finishes; every load sits behind
-    `griddepcontrol.wait`. A producer that releases its dependents at once and writes `x`
-    only after spinning, into a NaN-filled buffer: the result equals the composition on
-    the final `x`."""
-    x, z, weight, eps, gs = _build(op.CELLS[0].spec, seed=_seed("pdl"))
-    _, want_fp4, want_sf = _composition(x, z, weight, eps, gs)
+    # PDL: the kernel may start before its producer finishes; every load sits behind
+    # `griddepcontrol.wait`. A producer that releases its dependents at once and writes `x`
+    # only after spinning 2 ms, into a NaN-filled buffer: the result equals the composition
+    # on the final `x`. Both kernels are compiled first (the call above and this warm-up),
+    # so the timed launch is a host dispatch of a few microseconds.
     late_x = torch.full_like(x, float("nan"))
-    # Compile both kernels first, so the timed launch is a host dispatch of a few
-    # microseconds and the producer, spinning 2 ms, is still running when the consumer
-    # launches.
     late_producer(x, late_x)
-    op(late_x, z, weight, eps, gs, True)
     torch.cuda.synchronize()
     late_x.fill_(float("nan"))
     late_producer(x, late_x, delay_us=2000)
     fp4, sf = op(late_x, z, weight, eps, gs, True)
     torch.cuda.synchronize()
-    assert torch.equal(fp4, want_fp4) and torch.equal(sf, want_sf)
-
-
-def test_cuda_graph_replay() -> None:
-    """The decode graph at 128 rows: replays with fresh `x` and `z` equal the composition."""
-    spec = op.CELLS[1].spec
-    x, z, weight, eps, gs = _build(spec, seed=_seed("graph"))
-    graph, (fp4, sf) = capture(lambda: op(x, z, weight, eps, gs))
-    for replay in range(3):
-        fresh_x, fresh_z, _, _, _ = _build(spec, seed=_seed(f"replay {replay}"))
-        _, want_fp4, want_sf = _composition(fresh_x, fresh_z, weight, eps, gs)
-        x.copy_(fresh_x)
-        z.copy_(fresh_z)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(fp4, want_fp4) and torch.equal(sf, want_sf), f"replay {replay}"
+    assert torch.equal(fp4, want_fp4) and torch.equal(sf, want_sf), "read x before the wait"
 
 
 def test_guard_refuses_a_per_token_global_scale() -> None:

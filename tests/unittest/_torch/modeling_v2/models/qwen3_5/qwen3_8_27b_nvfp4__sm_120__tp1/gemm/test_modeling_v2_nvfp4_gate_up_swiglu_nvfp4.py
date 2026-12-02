@@ -6,7 +6,7 @@ Cells against the reference (fp32 GEMM, torch's SiLU, native-torch NVFP4) in the
 of `_nvfp4_checks.assert_nvfp4_matches_reference`. The exactness claim on its own:
 bitwise the unfused path built from in-tree ops on the *unpermuted* weight -- the
 CUTLASS FP4 GEMM (BF16 out), `silu_and_mul`, `fp4_quantize` -- scale padding
-included; and the three tiles produce the same bytes.
+included, at a row count of each of the op's three tiles. Then the scale guard.
 """
 
 import pytest
@@ -53,16 +53,14 @@ def _weights():
         w = (torch.randn(N, K, generator=g, device=DEV) * K**-0.5).to(torch.bfloat16)
         w_global = (2688.0 / w.abs().amax().float()).reshape(1)
         w_fp4, w_sf = torch.ops.trtllm.fp4_quantize(w, w_global, 16, False, True)
-        w_perm, w_sf_perm = recipes.permute_gate_up_for_swiglu_epilogue(w_fp4, w_sf, N, K)
-        _WEIGHTS.update(
-            w_fp4=w_fp4, w_sf=w_sf, w_perm=w_perm, w_sf_perm=w_sf_perm, w_global=w_global
-        )
+        gate_up = recipes.permute_gate_up_for_swiglu_epilogue(w_fp4, w_sf, N, K)
+        _WEIGHTS.update(w_fp4=w_fp4, w_sf=w_sf, gate_up=gate_up, w_global=w_global)
     return _WEIGHTS
 
 
 def _operands(m: int, seed: int):
-    """``(act_fp4, weight, act_sf, weight_scale, alpha, out_scale)`` for the permuted
-    weight, and the unpermuted weight pair."""
+    """``(act_fp4, gate_up, act_sf, alpha, out_scale)`` for the permuted weight, and the
+    unpermuted weight pair."""
     wt = _weights()
     g = torch.Generator(device=DEV).manual_seed(seed)
     x = torch.randn(m, K, generator=g, device=DEV).to(torch.bfloat16)
@@ -71,7 +69,7 @@ def _operands(m: int, seed: int):
     alpha = (1.0 / (act_global * wt["w_global"])).reshape(1)
     # down_proj's activation global scale; the checkpoint's are 30-112.
     out_scale = torch.tensor([33.6 if seed % 2 else 112.0], dtype=torch.float32, device=DEV)
-    args = (act_fp4, wt["w_perm"], act_sf, wt["w_sf_perm"], alpha, out_scale)
+    args = (act_fp4, wt["gate_up"], act_sf, alpha, out_scale)
     return args, (wt["w_fp4"], wt["w_sf"])
 
 
@@ -80,23 +78,23 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     s = cell.spec
     args, _ = _operands(s["m"], seed_of(cell.why))
-    out = op(*args, s["tile"])
+    out = op(*args, s["m"])
     assert out[0].shape == (s["m"], D // 2) and out[0].dtype == torch.uint8
-    ref = op.reference(*args, s["tile"])
+    ref = op.reference(*args, s["m"])
     assert_nvfp4_matches_reference(out, ref, s["m"], D, max_sf_frac=MAX_SF_FRAC)
 
 
 @pytest.mark.parametrize(
-    "m,tile", [(41, 2), (129, 1), (448, 0)], ids=["m41-t2", "m129-t1", "m448-t0"]
+    "m", [41, 129, 448], ids=["m41-lower-half", "m129-128x128", "m448-256x128"]
 )
-def test_bitwise_the_unfused_path_on_the_unpermuted_weight(m, tile) -> None:
+def test_bitwise_the_unfused_path_on_the_unpermuted_weight(m) -> None:
     """The epilogue's whole contract: the CUTLASS FP4 GEMM's BF16 output of the weight
     as loaded, `silu_and_mul`, `fp4_quantize(.., out_scale, 16)` -- same FP4 bytes and
     the same full scale buffer, padding rows included."""
-    (act_fp4, _, act_sf, _, alpha, out_scale), (w_fp4, w_sf) = _operands(m, seed=m)
-    fp4, sf = op(
-        act_fp4, _weights()["w_perm"], act_sf, _weights()["w_sf_perm"], alpha, out_scale, tile
-    )
+    # MV2-EXCEPTION(unit-test): bit-identity with the unfused GEMM + silu_and_mul +
+    # fp4_quantize path is this op's contract, so it is checked bit for bit.
+    (act_fp4, gate_up, act_sf, alpha, out_scale), (w_fp4, w_sf) = _operands(m, seed=m)
+    fp4, sf = op(act_fp4, gate_up, act_sf, alpha, out_scale, m)
     runner = nvfp4_runner.runner_for(torch.bfloat16)
     h = runner([act_fp4, w_fp4, act_sf, w_sf, alpha], tactic=("cutlass", -1))
     want_fp4, want_sf = torch.ops.trtllm.fp4_quantize(
@@ -106,16 +104,8 @@ def test_bitwise_the_unfused_path_on_the_unpermuted_weight(m, tile) -> None:
     assert torch.equal(sf.view(torch.uint8), want_sf.view(torch.uint8))
 
 
-@pytest.mark.parametrize("m,tiles", [(64, (0, 1, 2)), (447, (0, 1))], ids=["m64", "m447"])
-def test_tiles_produce_the_same_bytes(m, tiles) -> None:
-    args, _ = _operands(m, seed=1000 + m)
-    outs = [op(*args, tile) for tile in tiles]
-    for fp4, sf in outs[1:]:
-        assert torch.equal(fp4, outs[0][0]) and torch.equal(sf, outs[0][1])
-
-
 def test_guard_refuses_a_per_token_alpha() -> None:
     args, _ = _operands(48, seed=2)
-    args = args[:4] + (args[4].repeat(48),) + args[5:]
+    args = args[:3] + (args[3].repeat(48),) + args[4:]
     with validating(op), pytest.raises(AssertionError, match="exactly one element"):
-        op(*args, 2)
+        op(*args, 48)

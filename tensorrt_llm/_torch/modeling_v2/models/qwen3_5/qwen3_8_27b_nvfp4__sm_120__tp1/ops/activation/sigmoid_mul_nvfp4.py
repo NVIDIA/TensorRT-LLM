@@ -41,7 +41,7 @@ class SigmoidMulNvfp4(OpWrapper):
     # (14336 wide, q and gate interleaved per head).
     CELLS: tuple[Cell, ...] = (
         _cell("T=33: first W4A4 o_proj row", 33),
-        _cell("T=64", 64),
+        _cell("T=64: decode at concurrency 64, a captured batch; half the SF tile padding", 64),
         _cell("T=128: no SF padding rows", 128),
         _cell("T=129: 127 SF padding rows", 129),
         _cell("T=2048: a prefill chunk", 2048),
@@ -58,27 +58,40 @@ class SigmoidMulNvfp4(OpWrapper):
     scales. Against `reference` (torch's sigmoid) only the BF16 product's last bit can
     differ, and with it a block's scale or a code.
 
-    PDL: launched with PDL when TRTLLM_ENABLE_PDL is on; every access after
+    PDL: launched with PDL when `pdl` is set (the engine's TRTLLM_ENABLE_PDL, read once at
+    load); every access after
     `griddepcontrol.wait`, dependents released after the stores.
     """
 
     def __call__(
-        self, attention_output: torch.Tensor, gate: torch.Tensor, global_scale: torch.Tensor
+        self,
+        attention_output: torch.Tensor,
+        gate: torch.Tensor,
+        global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _launch(attention_output, gate, global_scale)
+        return _launch(attention_output, gate, global_scale, pdl)
 
     def reference(
-        self, attention_output: torch.Tensor, gate: torch.Tensor, global_scale: torch.Tensor
+        self,
+        attention_output: torch.Tensor,
+        gate: torch.Tensor,
+        global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``bf16(attention * sigmoid(gate))`` in fp32 with torch's sigmoid, then
-        `fp4_quantize`'s native-torch NVFP4 with swizzled scales."""
+        `fp4_quantize`'s native-torch NVFP4 with swizzled scales. `pdl` is ignored."""
         t = attention_output.shape[0]
         g = gate.reshape(t, -1).float()
         r = (attention_output.float() * torch.sigmoid(g)).to(torch.bfloat16)
         return fp4_quantize.reference(r, global_scale, _SF_VEC, False, True)
 
     def is_valid(
-        self, attention_output: torch.Tensor, gate: torch.Tensor, global_scale: torch.Tensor
+        self,
+        attention_output: torch.Tensor,
+        gate: torch.Tensor,
+        global_scale: torch.Tensor,
+        pdl: bool = True,
     ) -> None:
         # The kernel addresses both operands by their strides with unit inner stride and
         # takes the gate's geometry from its shape; it checks none of it.

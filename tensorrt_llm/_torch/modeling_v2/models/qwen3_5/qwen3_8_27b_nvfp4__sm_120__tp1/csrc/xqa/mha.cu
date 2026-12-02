@@ -15,6 +15,14 @@
  * limitations under the License.
  */
 
+// The target's copy of TensorRT-LLM's cpp/kernels/xqa/mha.cu. Added for this target: the shared-prefix pass
+// (kernel_mha_prefix), the pipelined multi-block merge on SM120 (XQA_PIPELINED_MULTI_BLOCK_MERGE) and the K/V
+// prefetch before the PDL wait (XQA_PDL_EARLY_KV). Kept separate because these passes are tuned for this
+// target's one decode configuration (see ../xqaDecodeSm120.h); the stock file serves every XQA configuration.
+// Of the files in this directory only this one and utils.cuh differ from cpp/kernels/xqa; the others are
+// byte-identical copies, kept so the directory builds as one unit (mhaUtils.cuh and mha_components.cuh include
+// "utils.cuh" by quote and must find this one).
+
 #include "cuda_hint.cuh"
 #include "defines.h"
 #if !(IS_MLA)

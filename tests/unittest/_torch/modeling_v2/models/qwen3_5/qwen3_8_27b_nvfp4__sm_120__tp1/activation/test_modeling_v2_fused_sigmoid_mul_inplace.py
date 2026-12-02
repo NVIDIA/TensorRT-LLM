@@ -68,26 +68,3 @@ def test_metadata_misuse_raises() -> None:
     gate = torch.randn(4, 256, generator=g, device="cuda").to(torch.bfloat16)[:, ::2]
     with pytest.raises(AssertionError):
         op(attention_output, gate)
-
-
-def test_cuda_graph_replay_reads_the_operands_at_replay() -> None:
-    """The target runs the gate inside its decode graph: a replay must read the gate
-    view and the attention output as they are when it replays."""
-    spec = next(c.spec for c in op.CELLS if c.spec["gate"] == "qkv_view" and c.spec["tokens"] > 1)
-    out, gate_buffer, gate = _build(spec, seed=_seed("graph"))
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        op(out.clone(), gate)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(out, gate)
-    for seed in ("replay 1", "replay 2"):
-        fresh_out, fresh_buffer, _ = _build(spec, seed=_seed(seed))
-        out.copy_(fresh_out)
-        gate_buffer.copy_(fresh_buffer)
-        expected = op.reference(out, gate)
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(out, expected)

@@ -12,8 +12,8 @@ Each cell against the entry's float64 reference from the same dequantized states
 * every slot the call did not name -- the pad row's included -- bitwise unchanged; with
   `out` given, the step output's other rows too.
 
-Then the properties: CUDA-graph replay of three chained steps equal to eager and to
-itself, and the guards (shared slots, a bf16 pool).
+Token 0's q and k heads are scaled to norm ~1e-3 in every cell, which pins the model's
+epsilon form of the q/k L2 norm. Then the guards (shared slots, a bf16 pool).
 """
 
 import zlib
@@ -81,6 +81,12 @@ def _build(spec, seed):
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
+    # Token 0's q/k heads at norm ~1e-3: the model's `x / sqrt(sum x^2 + 1e-6)` and the
+    # `x / (sqrt(sum x^2) + 1e-6)` form differ by ~30% there, so every cell pins the form
+    # (the kernel used the second form until b15dcd6db, PR 22204 review).
+    for t in (args[0], args[1]):
+        head = t[0, 0].float()
+        t[0, 0] = (head * (1e-3 / head.norm(dim=-1, keepdim=True))).to(t.dtype)
     pool, out = args[7], args[9]
     pool_before = pool.clone()
     step_before = None if extras["step_out"] is None else extras["step_out"].clone()
@@ -105,57 +111,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     for s in extras["slots"]:
         if s >= 0:  # non-vacuity: every named slot moved
             assert not torch.equal(pool[s], pool_before[s]), s
-
-
-def test_small_norm_heads_use_the_model_epsilon_form() -> None:
-    """q/k heads with norm ~1e-3: the model's `x / sqrt(sum x^2 + 1e-6)` and the
-    `x / (sqrt(sum x^2) + 1e-6)` form differ by ~30% there, so this cell pins the form."""
-    args, extras = _build(dict(rows=2), seed=11)
-    q, k = args[0], args[1]
-    for t in (q, k):
-        head = t[0, 0].float()
-        t[0, 0] = (head * (1e-3 / head.norm(dim=-1, keepdim=True))).to(t.dtype)
-    ref_o, ref_pool = op.reference(*args)
-    o = op(*args)
-    torch.testing.assert_close(o, ref_o)
-    assert_q8_states_close(args[7], ref_pool, extras["slots"])
-
-
-def test_cuda_graph_replay_of_chained_steps() -> None:
-    """Three chained 4-row steps captured in one graph: every replay from the same pool
-    equals the eager chain bitwise (outputs and pool), and replays equal each other."""
-    gen = torch.Generator(device=DEV).manual_seed(5)
-    rows = 4
-    slots = scattered_slots(rows, 16, gen)
-    _, pool = q8_pool(16, "compact", slots, gen)
-    pristine = pool.clone()
-    steps = [decode_inputs(rows, gen) for _ in range(3)]
-    slot_t = torch.tensor(slots, dtype=torch.int32, device=DEV)
-
-    def chain():
-        return [
-            op(s["q"], s["k"], s["v"], s["a"], s["b"], s["A_log"], s["dt_bias"], pool, slot_t, None)
-            for s in steps
-        ]
-
-    eager = [o.clone() for o in chain()]
-    eager_pool = pool.clone()
-    pool.copy_(pristine)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        chain()
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outs = chain()
-    for replay in range(3):
-        pool.copy_(pristine)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(pool, eager_pool), f"pool after replay {replay}"
-        for i, (got, want) in enumerate(zip(outs, eager)):
-            assert torch.equal(got, want), f"step {i} output after replay {replay}"
 
 
 def test_guard_refuses_shared_slots() -> None:

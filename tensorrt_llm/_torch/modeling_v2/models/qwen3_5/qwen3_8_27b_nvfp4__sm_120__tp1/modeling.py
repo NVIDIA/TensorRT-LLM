@@ -35,9 +35,9 @@ wave, shared-prefix (cascade) pass from batch 8 with FP8 prefix math).
 
 **The final layer of a long prefill step** (eager, at least 2048 rows, some context rows)
 runs its output gate, o_proj, post-attention norm, MLP and final norm only on the rows the
-logits processor reads; every op on those rows routes and tunes as the full step. The rows
-are bitwise those of an unsliced step except where a W4A4 GEMM's tuned tactic is cuBLASLt,
-whose algorithm choice depends on the row count (see `ops/gemm/nvfp4_gemm_sm120`).
+logits processor reads; the GEMMs on those rows route and tune as the full step (see
+`ops/gemm/nvfp4_gemm_sm120`), and the rows match an unsliced step's within the GEMMs'
+rounding.
 
 Numerics relative to the built-in model: the FP8 projections run NVFP4 copies of their
 weights; attention reads an fp8 KV cache; the recurrent state is int16 rows; the context
@@ -60,7 +60,6 @@ from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
-from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.activation.fused_sigmoid_mul_inplace import (  # noqa: E501
     fused_sigmoid_mul_inplace,
@@ -87,16 +86,15 @@ from .ops.activation.silu_mul_nvfp4_permuted import silu_mul_nvfp4_permuted
 from .ops.attention.attention_sm120 import AttentionSm120Buffers, attention_sm120
 from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
 from .ops.embedding.masked_embedding_gather import masked_embedding_gather
+from .ops.gemm._nvfp4_gemm_runner import build_flashinfer_gemm
 from .ops.gemm.fp8_per_tensor_mm import fp8_per_tensor_mm
 from .ops.gemm.marlin_nvfp4_w4a16 import marlin_nvfp4_w4a16
 from .ops.gemm.nvfp4_gate_up_swiglu_nvfp4 import nvfp4_gate_up_swiglu_nvfp4
 from .ops.gemm.nvfp4_gemm_sm120 import nvfp4_gemm_sm120
 from .ops.gemm.nvfp4_w4a16_gemv import nvfp4_w4a16_gemv
 from .ops.gemm.nvfp4_w4a16_gemv_conv import nvfp4_w4a16_gemv_conv
-from .ops.gemm.small_n_bf16_gemv import small_n_bf16_gemv
-from .ops.norm.flashinfer_gemma_fused_add_rmsnorm import flashinfer_gemma_fused_add_rmsnorm
-from .ops.norm.gemma_add_rmsnorm_1row import gemma_add_rmsnorm_1row
-from .ops.norm.gemma_add_rmsnorm_early_trigger import gemma_add_rmsnorm_early_trigger
+from .ops.gemm.small_n_bf16_mm import small_n_bf16_mm
+from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
 from .ops.norm.gemma_add_rmsnorm_nvfp4 import gemma_add_rmsnorm_nvfp4
 from .ops.norm.rms_norm_gated_nvfp4 import rms_norm_gated_nvfp4
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
@@ -135,18 +133,12 @@ _MARLIN_LAUNCH_HINT = 1
 _GDN_CONV_FUSED_MAX_ROWS = 3
 #: The decode recurrence with the gated RMS norm folded in, rows [min, max].
 _T1_NORM_MIN_ROWS, _T1_NORM_MAX_ROWS = 5, 32
-#: in_proj_ba (N = 96) on the small-N GEMV up to here, cuBLAS above.
-_BA_GEMV_MAX_ROWS = 16
 #: Eager steps of at least this many rows run in_proj_ba on the aux stream beside qkvz.
 _BA_FORK_MIN_ROWS = 2048
-#: gate_up as the SwiGLU-epilogue GEMM from here; its tile by rows below.
+#: gate_up as the SwiGLU-epilogue GEMM from here.
 _SWIGLU_EPILOGUE_MIN_ROWS = 41
 #: The post-attention norm emits gate_up's NVFP4 input at these rows.
 _POST_NORM_NVFP4_ROWS = ((33, 112), (129, None))
-#: The one-row-per-CTA gemma add+RMSNorm at these rows.
-_ONE_ROW_NORM_ROWS = (16, 128)
-#: The next layer's input norm triggers its dependents early up to here.
-_EARLY_TRIGGER_MAX_ROWS = 32
 #: lm_head on its checkpoint W4A4 (FP32 logits) from here, Marlin W4A16 below.
 _LM_HEAD_W4A4_MIN_ROWS = 56
 #: The final layer runs everything after attention on the read rows only from here.
@@ -176,14 +168,6 @@ _MAMBA_FIELDS = (
 
 def _in_rows(rows: int, ranges) -> bool:
     return any(rows >= lo and (hi is None or rows <= hi) for lo, hi in ranges)
-
-
-def _swiglu_tile(rows: int) -> int:
-    """The SwiGLU-epilogue GEMM's tile: 128x128x256 over the lower half of M up to 64
-    rows (2), 128x128x256 up to 447 (1), 256x128x128 from 448 (0)."""
-    if rows <= 64:
-        return 2
-    return 1 if rows < 448 else 0
 
 
 def _step_args(md: TrtllmAttentionMetadata, num_contexts: int, num_ctx_tokens: int) -> dict:
@@ -284,7 +268,9 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         assert isinstance(rope, dict), rope
         self.mrope_section = tuple(rope["mrope_section"])
         assert rope.get("mrope_interleaved", False), "interleaved mRoPE"
-        partial = float(rope.get("partial_rotary_factor", cfg.partial_rotary_factor))
+        partial = float(
+            rope.get("partial_rotary_factor", getattr(cfg, "partial_rotary_factor", 1.0))
+        )
         self.rotary_dim = int(self.head_dim * partial)
         assert sum(self.mrope_section) * 2 == self.rotary_dim, (self.mrope_section, self.rotary_dim)
         self._rope_params = _rope_params(cfg)
@@ -310,12 +296,14 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         # in_proj_ba runs beside in_proj_qkvz on its own stream.
         self.aux_stream = torch.cuda.Stream()
         self.events = (torch.cuda.Event(), torch.cuda.Event())
+        # The engine's PDL switch (TRTLLM_ENABLE_PDL), read once here and passed to every op
+        # that launches with PDL; per-step code reads no environment variable.
+        self.pdl = get_env_enable_pdl()
 
         self._bound: _Bound | None = None
         self._binds = 0
         self._prefill: PrefillTarget | None = None
         self._decode: DecodeTarget | None = None
-        self._step_begun = False
         self._cos_sin: torch.Tensor | None = None
         self.kv_scale_orig_quant: torch.Tensor | None = None
         self.kv_scale_quant_orig: torch.Tensor | None = None
@@ -330,6 +318,10 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
             return
         self._derived = True
         _weights.MODEL_WEIGHTS.derive(self)
+        # MV2-EXCEPTION(routing): whether FlashInfer's SM120 GEMM JIT-builds is known only
+        # after the build, so it is built here, before the first step, and a failure fails
+        # the load with the reason; there is no fallback to Modeling V1 at this point.
+        build_flashinfer_gemm()
         device = self.w["embed"].device
         self._cos_sin = (
             self._rope_params.create_rope_const_params(interleave=False)[1]
@@ -442,10 +434,13 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         assert (input_ids is None) != (inputs_embeds is None), (
             "exactly one of input_ids and inputs_embeds"
         )
+        # MV2-EXCEPTION(modelcore): the KV cache manager is known only from the step's
+        # metadata, and the engine replaces it once (capacity estimation builds a throwaway
+        # one first); the views are taken once per manager and the identity test only
+        # notices the swap.
         if self._bound is None or attn_metadata.kv_cache_manager is not self._bound.cm:
             self._bind_cache_manager(attn_metadata)
         self._select_target(attn_metadata).prepare(attn_metadata, return_context_logits)
-        self._step_begun = True
 
     def forward(
         self,
@@ -455,8 +450,6 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         inputs_embeds=None,
         **kwargs,
     ):
-        assert self._step_begun, "the shell calls begin_step before every forward"
-        self._step_begun = False
         return self._select_target(attn_metadata).forward(
             attn_metadata,
             input_ids=input_ids,
@@ -484,6 +477,10 @@ def _project(core, tag: str, i: int, x: torch.Tensor, rows: int) -> torch.Tensor
     """One FP8-checkpoint projection over bf16 `x`, routed by the step's `rows`."""
     route = _PROJECTION_ROWS[tag]
     copies = core.copies
+    # MV2-EXCEPTION(target): the row boundaries are load-time constants. The three
+    # branches read different weight copies built at load (GEMV layout, Marlin layout, W4A4)
+    # and two numerics (W4A16 vs W4A4, whose activation is quantized first), so they are
+    # different op sequences and cannot be one op; each branch reads top to bottom.
     if rows <= route.gemv:
         g = copies[f"l{i}_{tag}_gv"]
         return nvfp4_w4a16_gemv(x, g.weight, g.weight_sf, g.global_scale)
@@ -495,6 +492,9 @@ def _project(core, tag: str, i: int, x: torch.Tensor, rows: int) -> torch.Tensor
 
 
 def _marlin(m, x: torch.Tensor, rows: int, launch_hint: int = _MARLIN_LAUNCH_HINT) -> torch.Tensor:
+    # MV2-EXCEPTION(target): the row boundary is a load-time constant, and the two modes
+    # differ in numerics (split-K partials chained through BF16 vs reduced in FP32), so the
+    # mode is part of what the step computes rather than a kernel pick inside the op.
     mode = 2 if rows >= _MARLIN_FP32_REDUCE_MIN_ROWS else 0
     return marlin_nvfp4_w4a16(
         x, m.weight, m.weight_scale, m.weight_global_scale, m.size_n, m.size_k, mode, launch_hint
@@ -509,6 +509,8 @@ def _qkv(core, i: int, x: torch.Tensor, rows: int) -> torch.Tensor:
     """The attention input projection. Above Marlin's cap it is the W4A4 copy over every
     row of the weight, with the K/V columns (the KV-cache inputs) recomputed in FP8 from
     the checkpoint's own K/V rows."""
+    # MV2-EXCEPTION(target): the row boundary is a load-time constant; above it the step
+    # runs one more op (the FP8 K/V GEMM) on another weight copy, a different op sequence.
     if rows <= _PROJECTION_ROWS["qkv"].marlin:
         return _project(core, "qkv", i, x, rows)
     w = core.w
@@ -521,27 +523,23 @@ def _qkv(core, i: int, x: torch.Tensor, rows: int) -> torch.Tensor:
 def _post_attention_norm(core, L: _Layer, x, residual, rows: int):
     """The post-attention gemma add+RMSNorm: `(h, residual)` where `h` is gate_up's input,
     NVFP4 `(fp4, sf)` where the norm's epilogue quantizes it, else bf16."""
+    # MV2-EXCEPTION(target): the row bands are load-time constants. In them the norm
+    # quantizes gate_up's input in its epilogue, which removes the separate quantize in
+    # `_mlp`: a different op sequence, so the choice cannot live in one op.
     if _in_rows(rows, _POST_NORM_NVFP4_ROWS):
         fp4, sf, residual = gemma_add_rmsnorm_nvfp4(
-            x, residual, L.post_norm, core.eps, core.w[f"l{L.i}_gate_up_is"]
+            x, residual, L.post_norm, core.eps, core.w[f"l{L.i}_gate_up_is"], core.pdl
         )
         return (fp4, sf), residual
-    if _in_rows(rows, (_ONE_ROW_NORM_ROWS,)):
-        return gemma_add_rmsnorm_1row(x, residual, L.post_norm, core.eps)
-    return flashinfer_gemma_fused_add_rmsnorm(x, residual, L.post_norm, core.eps)
+    return gemma_add_rmsnorm(x, residual, L.post_norm, core.eps, False, core.pdl)
 
 
-def _next_norm(core, L: _Layer, x, residual, rows: int):
-    """The next layer's input norm (or the final norm after the last layer). The final norm
-    routes by the rows it actually normalizes: on a row-sliced final layer, the read rows."""
-    if L.is_last:
-        rows = x.shape[0]
-    elif rows <= _EARLY_TRIGGER_MAX_ROWS:
-        return gemma_add_rmsnorm_early_trigger(x, residual, L.next_norm, core.eps)
-    lo = _ONE_ROW_NORM_ROWS[0] if L.is_last else _EARLY_TRIGGER_MAX_ROWS + 1
-    if lo <= rows <= _ONE_ROW_NORM_ROWS[1]:
-        return gemma_add_rmsnorm_1row(x, residual, L.next_norm, core.eps)
-    return flashinfer_gemma_fused_add_rmsnorm(x, residual, L.next_norm, core.eps)
+def _next_norm(core, L: _Layer, x, residual):
+    """The next layer's input norm, whose consumer (the next layer's input projections)
+    waits before it reads, or the final norm after the last layer, whose consumer does not.
+    The op picks its kernel by the rows it normalizes: on a row-sliced final layer, the
+    read rows."""
+    return gemma_add_rmsnorm(x, residual, L.next_norm, core.eps, not L.is_last, core.pdl)
 
 
 def _mlp(core, i: int, h, rows: int) -> torch.Tensor:
@@ -550,31 +548,32 @@ def _mlp(core, i: int, h, rows: int) -> torch.Tensor:
     NVFP4 input; below its threshold (and while the AutoTuner tunes, so gate_up's buckets
     get tuned) gate_up runs alone and the permuted SwiGLU kernel quantizes."""
     w = core.w
+    gu = core.copies[f"l{i}_gate_up"]
     if isinstance(h, tuple):
         xq, xsf = h
     else:
         xq, xsf = fp4_quantize(h, w[f"l{i}_gate_up_is"], _SF_VEC, False)
+    # MV2-EXCEPTION(target): the row boundary is a load-time constant; the SwiGLU-epilogue
+    # GEMM replaces the GEMM + SwiGLU-quantize pair, a different op sequence, so the choice
+    # cannot live in one op. Both branches read top to bottom.
+    # MV2-EXCEPTION(modelcore): the AutoTuner's tuning flag is read every step; it is set
+    # only during the engine's warm-up tuning pass, before serving (so the unfused gate_up
+    # GEMM gets its row buckets tuned), and every serving step sees it off.
     if rows >= _SWIGLU_EPILOGUE_MIN_ROWS and not AutoTuner.get().is_tuning_mode:
         dq, dsf = nvfp4_gate_up_swiglu_nvfp4(
-            xq,
-            w[f"l{i}_gate_up_w"],
-            xsf,
-            w[f"l{i}_gate_up_sf"],
-            w[f"l{i}_gate_up_alpha"],
-            w[f"l{i}_down_is"],
-            _swiglu_tile(rows),
+            xq, gu, xsf, w[f"l{i}_gate_up_alpha"], w[f"l{i}_down_is"], rows
         )
     else:
         gate_up = nvfp4_gemm_sm120(
             xq,
-            w[f"l{i}_gate_up_w"],
+            gu.weight,
             xsf,
-            w[f"l{i}_gate_up_sf"],
+            gu.weight_scale,
             w[f"l{i}_gate_up_alpha"],
             torch.bfloat16,
             rows,
         )
-        dq, dsf = silu_mul_nvfp4_permuted(gate_up, w[f"l{i}_down_is"])
+        dq, dsf = silu_mul_nvfp4_permuted(gate_up, gu, w[f"l{i}_down_is"], core.pdl)
     return nvfp4_gemm_sm120(
         dq, w[f"l{i}_down_w"], dsf, w[f"l{i}_down_sf"], w[f"l{i}_down_alpha"], torch.bfloat16, rows
     )
@@ -584,9 +583,12 @@ def _attention_out(core, L: _Layer, attn_out, gate, rows: int) -> torch.Tensor:
     """The sigmoid output gate and o_proj. Where o_proj takes its W4A4 copy, the gate
     kernel quantizes for it."""
     i = L.i
+    # MV2-EXCEPTION(target): the row boundary is a load-time constant; above it the gate
+    # quantizes o_proj's input in its epilogue for the W4A4 copy, a different op sequence
+    # on another weight copy, so the choice cannot live in one op.
     if rows > _PROJECTION_ROWS["o"].marlin:
         a4 = core.copies[f"l{i}_o_a4"]
-        fp4, sf = sigmoid_mul_nvfp4(attn_out, gate, a4.act_global)
+        fp4, sf = sigmoid_mul_nvfp4(attn_out, gate, a4.act_global, core.pdl)
         return _w4a4(a4, fp4, sf, rows, torch.bfloat16)
     fused_sigmoid_mul_inplace(attn_out, gate)
     return _project(core, "o", i, attn_out, rows)
@@ -597,22 +599,20 @@ def _gdn_out(core, i: int, o, z, rows: int) -> torch.Tensor:
     W4A4 copy, the norm quantizes for it."""
     w = core.w
     o = o.reshape(-1, core.head_v_dim)
+    # MV2-EXCEPTION(target): the row boundary is a load-time constant; above it the norm
+    # quantizes out_proj's input in its epilogue for the W4A4 copy, a different op sequence
+    # on another weight copy, so the choice cannot live in one op.
     if rows > _PROJECTION_ROWS["out"].marlin:
         a4 = core.copies[f"l{i}_out_a4"]
-        fp4, sf = rms_norm_gated_nvfp4(
-            o, z, w[f"l{i}_gnorm"], core.eps, a4.act_global, get_env_enable_pdl()
-        )
+        fp4, sf = rms_norm_gated_nvfp4(o, z, w[f"l{i}_gnorm"], core.eps, a4.act_global, core.pdl)
         return _w4a4(a4, fp4, sf, rows, torch.bfloat16)
     y = rms_norm_gated_token_major(o, z, w[f"l{i}_gnorm"], core.eps)
     return _project(core, "out", i, y.view(-1, core.value_dim), rows)
 
 
-def _ba(core, i: int, x: torch.Tensor, rows: int) -> torch.Tensor:
+def _ba(core, i: int, x: torch.Tensor) -> torch.Tensor:
     """in_proj_ba (`[b ; a]`, N = 96) over bf16 `x`."""
-    w = core.w[f"l{i}_ba_w"]
-    if rows <= _BA_GEMV_MAX_ROWS:
-        return small_n_bf16_gemv(x, w)
-    return cublas_mm(x, w.t())
+    return small_n_bf16_mm(x, core.w[f"l{i}_ba_w"])
 
 
 def _split_gdn(core, proj: torch.Tensor, ba: torch.Tensor):
@@ -671,6 +671,10 @@ class PrefillTarget:
         return _step_args(md, md.num_contexts, md.num_ctx_tokens)
 
     def prepare(self, md, return_context_logits: bool) -> None:
+        # MV2-EXCEPTION(target): a diagnostic check that runs only under the validate
+        # switch (TRTLLM_MODELING_V2_VALIDATE, read once at construction): on the first step
+        # it checks that the metadata fields the step reads still exist. The flag is
+        # cleared once and never set again.
         if self._contract_pending:
             try:
                 self.step_args(md)
@@ -711,6 +715,9 @@ class PrefillTarget:
             not return_context_logits
             and num_tokens >= _ROW_SLICE_MIN_ROWS
             and batch < num_tokens
+            # MV2-EXCEPTION(modelcore): the tuning flag is read every step; it is set only
+            # during the engine's warm-up tuning pass, before serving (which tunes the
+            # unsliced GEMMs), and every serving step sees it off.
             and not AutoTuner.get().is_tuning_mode
         ):
             # The rows the logits processor reads, in its order.
@@ -780,26 +787,20 @@ class PrefillTarget:
         w = core.w
         bound = core._bound
         conv, ssm = bound.conv[i], bound.ssm[i]
-        if rows >= _BA_FORK_MIN_ROWS and not torch.cuda.is_current_stream_capturing():
-            # in_proj_ba on the aux stream beside the W4A4 in_proj_qkvz, in
-            # maybe_execute_in_parallel's order.
+        if rows >= _BA_FORK_MIN_ROWS:
+            # in_proj_ba on the aux stream beside the W4A4 in_proj_qkvz (the same kernels as
+            # the branch below, overlapped), in maybe_execute_in_parallel's order.
             main_event, ba_event = core.events
             main_event.record()
             proj = _project(core, "qkvz", i, x, rows)
             with torch.cuda.stream(core.aux_stream):
                 main_event.wait()
-                ba = _ba(core, i, x, rows)
+                ba = _ba(core, i, x)
                 ba_event.record()
             ba_event.wait()
         else:
-            proj, ba = maybe_execute_in_parallel(
-                lambda: _project(core, "qkvz", i, x, rows),
-                lambda: _ba(core, i, x, rows),
-                core.events[0],
-                core.events[1],
-                core.aux_stream,
-                disable_on_compile=True,
-            )
+            proj = _project(core, "qkvz", i, x, rows)
+            ba = _ba(core, i, x)
         mixed_qkv, z, a, b = _split_gdn(core, proj, ba)
         P = step.num_prefill_tokens
         out = torch.empty(
@@ -864,7 +865,7 @@ class PrefillTarget:
                 x = self._gdn(L, x)
             h, residual = _post_attention_norm(core, L, x, residual, rows)
             x = _mlp(core, L.i, h, rows)
-            x, residual = _next_norm(core, L, x, residual, rows)
+            x, residual = _next_norm(core, L, x, residual)
         return x
 
 
@@ -886,6 +887,10 @@ class DecodeTarget:
         return _step_args(md, num_contexts=0, num_ctx_tokens=0)
 
     def prepare(self, md, return_context_logits: bool) -> None:
+        # MV2-EXCEPTION(target): a diagnostic check that runs only under the validate
+        # switch (TRTLLM_MODELING_V2_VALIDATE, read once at construction): on the first step
+        # it checks that the metadata fields the step reads still exist. The flag is
+        # cleared once and never set again.
         if self._contract_pending:
             try:
                 self.step_args(md)
@@ -935,6 +940,10 @@ class DecodeTarget:
         w = core.w
         bound = core._bound
         conv, ssm = bound.conv[i], bound.ssm[i]
+        # MV2-EXCEPTION(target): the row boundary is a load-time constant (and a constant
+        # of each captured decode graph). Up to it the GEMV runs the conv step in its
+        # epilogue; above it the projection and the conv update are two ops, a different
+        # op sequence, so the choice cannot live in one op.
         conv_fused = rows <= _GDN_CONV_FUSED_MAX_ROWS
         if conv_fused:
             g = core.copies[f"l{i}_qkvz_gv"]
@@ -958,7 +967,7 @@ class DecodeTarget:
 
         proj, ba = maybe_execute_in_parallel(
             qkvz,
-            lambda: _ba(core, i, x, rows),
+            lambda: _ba(core, i, x),
             core.events[0],
             core.events[1],
             core.aux_stream,
@@ -970,6 +979,10 @@ class DecodeTarget:
                 mixed_qkv, conv, w[f"l{i}_conv_w"], None, True, None, slots, _PAD_SLOT_ID
             )
         q, k, v = _qkv_views(core, mixed_qkv)
+        # MV2-EXCEPTION(target): the row band is a load-time constant. In it the recurrence
+        # applies the gated norm in its epilogue and out_proj takes its rows; outside it the
+        # recurrence and the norm (which may quantize for out_proj's W4A4 copy) are separate
+        # ops, a different op sequence, so the choice cannot live in one op.
         if _T1_NORM_MIN_ROWS <= rows <= _T1_NORM_MAX_ROWS:
             # The recurrence with the gated norm folded in; its bf16 rows feed out_proj's
             # Marlin copy.
@@ -1010,7 +1023,7 @@ class DecodeTarget:
                 x = self._gdn(L, x, slots, rows)
             h, residual = _post_attention_norm(core, L, x, residual, rows)
             x = _mlp(core, L.i, h, rows)
-            x, residual = _next_norm(core, L, x, residual, rows)
+            x, residual = _next_norm(core, L, x, residual)
         return x
 
 
@@ -1030,6 +1043,9 @@ class _LMHead(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         core = self._core[0]
         rows = hidden_states.shape[0]
+        # MV2-EXCEPTION(modelcore): the tuning flag is read every step; it is set only during
+        # the engine's warm-up tuning pass, before serving, and every serving step sees it
+        # off, so serving runs only the two branches below.
         if AutoTuner.get().is_tuning_mode:
             # Tune the W4A4 head's buckets up to 256 rows once, whatever this call reads.
             a4 = core.copies["lm_a4"]
@@ -1038,6 +1054,10 @@ class _LMHead(nn.Module):
             )
             pq, psf = fp4_quantize(probe, a4.act_global, _SF_VEC, False)
             _w4a4(a4, pq, psf, 256, torch.float32)
+        # MV2-EXCEPTION(target): the row boundary is a load-time constant; the branches read
+        # different weight copies with different numerics (the checkpoint's W4A4 with FP32
+        # logits after an activation quantize, or W4A16 Marlin with BF16 logits), so they
+        # are different op sequences and the choice cannot live in one op.
         if rows >= _LM_HEAD_W4A4_MIN_ROWS:
             a4 = core.copies["lm_a4"]
             xq, xsf = fp4_quantize(hidden_states, a4.act_global, _SF_VEC, False)

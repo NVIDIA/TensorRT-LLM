@@ -4,10 +4,10 @@
 
 Cells against the reference (the GEMV reference, then the conv in fp32 with torch's
 SiLU) in the band derived in `_compare`, on a conv pool with padding between slots
-(a strided view, as the cache manager hands it over). Beyond the cells, the
-exactness claim: bitwise the composition `nvfp4_w4a16_gemv` -> the in-tree
+(a strided view, as the cache manager hands it over). On each cell, the exactness
+claim too: bitwise the composition `nvfp4_w4a16_gemv` -> the in-tree
 `causal_conv1d_update`, output and whole pool (padding bytes and untouched slots
-included), over several stateful calls; and the slot guards.
+included), over several stateful calls. Then the slot guards.
 """
 
 import pytest
@@ -105,17 +105,12 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert out.shape == (s["m"], N)
     _compare(out, ref_out, pool, ref_pool, raw_before, raw, slots)
 
-
-@pytest.mark.parametrize("slots", [[3], [4, 1], [1, PAD, 3]], ids=["m1", "m2", "m3-pad"])
-def test_bitwise_the_gemv_then_conv_update(slots) -> None:
-    """Ten stateful calls; after each, output and the whole raw pool (padding and
-    untouched slots included) bitwise equal to the two-op path on its own pool."""
-    weight, weight_sf, gs, conv_weight, raw = _operands(seed=len(slots))
+    # The exactness claim: further stateful calls, each bitwise the two-op path on its own
+    # copy of the pool -- output and the whole raw pool, padding and untouched slots included.
     raw_two = raw.clone()
-    pool, pool_two = _pool(raw), _pool(raw_two)
-    idx = torch.tensor(slots, dtype=torch.int32, device=DEV)
+    pool_two = _pool(raw_two)
     for step in range(10):
-        x = _x(len(slots), seed=100 + step)
+        x = _x(s["m"], seed=seed_of(cell.why) + 100 + step)
         proj = nvfp4_w4a16_gemv(x, weight, weight_sf, gs)
         mixed = causal_conv1d_update(
             proj[:, :CONV_DIM],

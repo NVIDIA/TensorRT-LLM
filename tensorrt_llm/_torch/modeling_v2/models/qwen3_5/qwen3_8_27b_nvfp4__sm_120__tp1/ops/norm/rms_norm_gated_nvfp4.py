@@ -233,8 +233,7 @@ class RmsNormGatedNvfp4(OpWrapper):
     `1 / sqrt(var + eps)`), `y` rounded once to bf16; the quantize is
     `cvt_warp_fp16_to_fp4`'s (`rcp.approx.ftz`, non-ftz `mul.rn`, e4m3 / e2m1 RNE
     satfinite). FP4 and SF bytes bitwise equal to the registered
-    `torch.ops.trtllm.rms_norm_gated_token_major` (4 rows a program at every row count;
-    the catalog entry's own 8-row prefill launch from 32768 rows sums in another order)
+    `torch.ops.trtllm.rms_norm_gated_token_major` (4 rows a program at every row count)
     followed by `fp4_quantize`, padding included.
 
     Not checked by the op (is_valid covers it): the shape eligibility (N a power of two

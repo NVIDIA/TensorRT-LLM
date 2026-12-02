@@ -114,48 +114,23 @@ class TestModelingV2Qwen3827BNvfp4Sm120Tp1(LlmapiAccuracyTestHarness):
         chat_template_kwargs=dict(enable_thinking=False),
     )
 
-    # The engine settings the target serves: an fp8 KV pool and the int16-row recurrent state,
-    # with block reuse and a recurrent-state snapshot where the shared prefix ends.
-    KV_CACHE = KvCacheConfig(
-        dtype="fp8",
-        mamba_ssm_cache_dtype="int8",
-        enable_block_reuse=True,
-        free_gpu_memory_fraction=0.8,
-    )
+    # The engine settings the target serves; `_engine` adds the KV pool.
     ENGINE = dict(
         max_batch_size=128,
         max_num_tokens=8192,
         max_seq_len=36864,
         enable_chunked_prefill=True,
         enable_tokenization_cache=True,
-        kv_cache_config=KV_CACHE,
         cuda_graph_config=CudaGraphConfig(max_batch_size=128),
     )
 
-    def test_gsm8k(self):
-        with (
-            scoped_env_overrides(_VALIDATE) as rank_env,
-            LLM(
-                self.MODEL_PATH, **self.ENGINE, modeling_v2="require", env_overrides=rank_env
-            ) as llm,
-        ):
-            GSM8K(self.MODEL_NAME).evaluate(llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+    def _engine(self, offsets_from_end: list[int]) -> dict:
+        """The served engine with its KV pool.
 
-    @pytest.mark.parametrize(
-        "offsets_from_end",
-        [[], [2]],
-        ids=["snapshot_at_prefix", "and_two_before_end"],
-    )
-    def test_shared_prefix_retrieval(self, offsets_from_end):
-        """Every planted code is retrieved from one ~32K-token document.
-
-        48 questions are in flight at once after the prefix is cached. With a snapshot two
-        tokens before each prompt's end, the target's cache manager declares no in-forward
-        snapshot split, so the scheduler cuts each prompt there into two context steps; a
-        planned split would leave the decode state unwritten and the codes unretrieved.
+        An fp8 KV pool and the int16-row recurrent state, with block reuse and a
+        recurrent-state snapshot where the shared prefix ends and, optionally,
+        ``offsets_from_end`` tokens before each prompt's end.
         """
-        tokenizer = AutoTokenizer.from_pretrained(self.MODEL_PATH)
-        prompts = _shared_prefix_prompts(tokenizer)
         kv = KvCacheConfig(
             dtype="fp8",
             mamba_ssm_cache_dtype="int8",
@@ -166,28 +141,82 @@ class TestModelingV2Qwen3827BNvfp4Sm120Tp1(LlmapiAccuracyTestHarness):
                 additional_snapshot_offsets_from_end=offsets_from_end,
             ),
         )
-        engine = dict(self.ENGINE, kv_cache_config=kv)
+        return dict(self.ENGINE, kv_cache_config=kv)
+
+    def _shared_prefix_retrieval(self, llm) -> list[str]:
+        """Every planted code is retrieved from one ~32K-token document; the failures.
+
+        48 questions are in flight at once after the prefix is cached.
+        """
+        tokenizer = AutoTokenizer.from_pretrained(self.MODEL_PATH)
+        prompts = _shared_prefix_prompts(tokenizer)
         params = SamplingParams(max_tokens=_ANSWER_TOKENS, temperature=0)
-        with (
-            scoped_env_overrides({}) as rank_env,
-            LLM(self.MODEL_PATH, **engine, modeling_v2="require", env_overrides=rank_env) as llm,
-        ):
-            # Prime the shared prefix, then send every question at once.
-            llm.generate([prompts[0][0]], params)
-            outputs = llm.generate([prompt for prompt, _ in prompts], params)
+        # Prime the shared prefix, then send every question at once.
+        llm.generate([prompts[0][0]], params)
+        outputs = llm.generate([prompt for prompt, _ in prompts], params)
+        failures = []
         # The questions reuse the cached document: a hybrid model reuses KV blocks only
         # where it can restore the Gated-DeltaNet state, so a reuse or snapshot-restore
         # regression shows as no cached tokens. Measured: 32512 per request (the reuse
         # stops a 256-token tile short of the snapshot), and one request of the batch
         # reports none; allow that one.
         reused = sorted(o.cached_tokens for o in outputs)
-        assert reused[1] >= _PREFIX_TOKENS - 768, (
-            f"cached tokens per request {reused[:8]}...; expected the {_PREFIX_TOKENS}-token "
-            "shared document reused by every request but at most one"
-        )
+        if reused[1] < _PREFIX_TOKENS - 768:
+            failures.append(
+                f"cached tokens per request {reused[:8]}...; expected the {_PREFIX_TOKENS}-token "
+                "shared document reused by every request but at most one"
+            )
         missed = [
             (code, output.outputs[0].text)
             for (_, code), output in zip(prompts, outputs)
             if code not in output.outputs[0].text
         ]
-        assert not missed, f"{len(missed)} of {len(prompts)} codes not retrieved: {missed[:4]}"
+        if missed:
+            failures.append(f"{len(missed)} of {len(prompts)} codes not retrieved: {missed[:4]}")
+        return failures
+
+    def test_gsm8k_and_shared_prefix_retrieval(self):
+        """GSM8K, then shared-prefix retrieval, in one load of the served engine.
+
+        The engine takes a recurrent-state snapshot where the shared prefix ends, which no
+        GSM8K prompt reaches. Every failure is reported at the end.
+        """
+        failures = []
+        with (
+            scoped_env_overrides(_VALIDATE) as rank_env,
+            LLM(
+                self.MODEL_PATH,
+                **self._engine([]),
+                modeling_v2="require",
+                env_overrides=rank_env,
+            ) as llm,
+        ):
+            try:
+                GSM8K(self.MODEL_NAME).evaluate(
+                    llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS
+                )
+            except AssertionError as e:
+                failures.append(f"GSM8K: {e}")
+            failures += self._shared_prefix_retrieval(llm)
+        assert not failures, "\n".join(failures)
+
+    def test_shared_prefix_retrieval_two_before_end(self):
+        """Shared-prefix retrieval with a snapshot two tokens before each prompt's end.
+
+        The target's cache manager declares no in-forward snapshot split, so the scheduler
+        cuts each prompt there into two context steps; a planned split would leave the
+        decode state unwritten and the codes unretrieved.
+        """
+        # A separate deployment: the snapshot before the end changes how every prompt is
+        # scheduled (two context steps each), so it cannot share the GSM8K load.
+        with (
+            scoped_env_overrides({}) as rank_env,
+            LLM(
+                self.MODEL_PATH,
+                **self._engine([2]),
+                modeling_v2="require",
+                env_overrides=rank_env,
+            ) as llm,
+        ):
+            failures = self._shared_prefix_retrieval(llm)
+        assert not failures, "\n".join(failures)

@@ -21,7 +21,7 @@ Per cell:
    rare (~2^-11 an element), so the relative RMS stays far under 0.5 units; a wrong
    section, position or head is off by the values themselves.
 
-Then CUDA-graph replay with the position buffer rewritten in place.
+Step 1 is the op's contract: bitwise the in-tree op.
 """
 
 import zlib
@@ -135,6 +135,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     assert torch.equal(_bits(qkv), _bits(qkv_before)), "the projection is read only"
     assert qkv_out.shape == (qkv.shape[0], q_size + 2 * kv_size) and qkv_out.is_contiguous()
     # 1. Bitwise the in-tree op.
+    # MV2-EXCEPTION(unit-test): bit-identity with the in-tree fused q/k-norm RoPE gate op is
+    # this op's contract (the same arithmetic over a strided position view).
     assert torch.equal(_bits(qkv_out), _bits(want_qkv)), "qkv_out differs from the in-tree op"
     assert torch.equal(_bits(gate.contiguous()), _bits(want_gate)), "gate differs"
     # 2. The gate is a view: no copy, the g_i half of each interleaved head.
@@ -151,31 +153,3 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     assert_within_ulp(
         qkv_out[:, : q_size + kv_size], ref_qkv[:, : q_size + kv_size], element_ulp=6, rms_ulp=0.5
     )
-
-
-def test_cuda_graph_replay_reads_the_position_buffer_in_place() -> None:
-    """The decode graph captures the op on a slice of the runner's position buffer; each
-    replay must read the positions (and the projection) written into it since, with the
-    output poisoned in between."""
-    spec = next(c.spec for c in op.CELLS if c.spec["tokens"] == 32)
-    args, buffer = _build(spec, seed=_seed("graph"))
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        op(*args)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        qkv_out, gate = op(*args)
-
-    for replay in range(3):
-        fresh, fresh_buffer = _build(spec, seed=_seed(f"replay {replay}"))
-        for static, new in zip(args[:4], fresh[:4]):  # qkv, q/k weights, cos_sin
-            static.copy_(new)
-        buffer.copy_(fresh_buffer)
-        want_qkv, want_gate = _in_tree_op(args)
-        qkv_out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(_bits(qkv_out), _bits(want_qkv)), f"replay {replay}: qkv_out"
-        assert torch.equal(_bits(gate.contiguous()), _bits(want_gate)), f"replay {replay}: gate"

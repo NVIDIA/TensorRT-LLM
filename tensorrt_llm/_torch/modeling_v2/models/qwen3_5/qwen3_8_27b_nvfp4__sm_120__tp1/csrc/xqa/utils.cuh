@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+// The target's copy of TensorRT-LLM's cpp/kernels/xqa/utils.cuh. Differs in the e4m3 -> bf16 conversion: a
+// paired cvt.rn.bf16x2.e4m3x2 on the SM120 family targets (same values, two elements per instruction), and an
+// explicit e4m3x2 -> half2 conversion the toolchains this file builds with all accept. Kept separate with
+// mha.cu (see its header).
+
 #pragma once
 
 #include "cuda_hint.cuh"

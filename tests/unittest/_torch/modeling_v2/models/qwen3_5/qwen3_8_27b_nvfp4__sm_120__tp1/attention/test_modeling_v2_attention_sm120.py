@@ -6,15 +6,16 @@ The target's 16 attention layers run the op over the KV cache manager's paged fp
 The cases below drive it through the catalog attention test's paged harness
 (`test_modeling_v2_thop_attention._PagedAttnEnv`): a single-layer fp8 pool with explicit
 page tables, history written by earlier calls of the op itself, and the catalog entry's
-`reference` over the K/V the harness mirrored. `_AsTargetOp` stands in for the catalog
-entry's call (it maps the entry's keyword arguments onto the op), so each case is checked
-as a catalog cell is:
+`reference` over the K/V the harness mirrored (the op's own `reference` points here).
+`_AsTargetOp` stands in for the catalog entry's call (it maps the entry's keyword
+arguments onto the op, whose `is_valid` runs on every call), so each of the op's `CELLS`
+is checked as a catalog cell is:
 
 * against `thop_attention.reference` with e4m3 inputs: `_compare`, or past
   `FP8_ROW_MAX_MODEL_KEYS` keys `_compare_fp8_long_history`;
 * every sequence's cache pages hold its K/V, and no unwritten page was touched.
 
-The cases are the ones the target runs: decode with the one-wave multi-block cap,
+The cells are the ones the target runs: decode with the one-wave multi-block cap,
 decode batches of 8 with and without a shared prefix (the shared-prefix pass), fresh and
 chunked prefill contexts of 1 to 3 sequences (the last q-tile KV split), a mixed step,
 and the final layer's skipped leading q-tiles. Under FORCE_DETERMINISTIC the op runs
@@ -48,7 +49,6 @@ from _torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.attention.
     _split_q_len_or_skip,
 )
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell  # noqa: E402
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (  # noqa: E402,E501
     QM_FP8_KV_CACHE,
     STANDARD,
@@ -57,6 +57,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
     AttentionSm120Buffers,
     attention_sm120,
 )
+
+__extra_import_path__ = ["../../../.."]
+from _validating import validating  # noqa: E402
 
 #: The target's decode shared-prefix threshold (modeling._XQA_SHARED_PREFIX_MIN_BATCH).
 SHARED_PREFIX_MIN_BATCH = 8
@@ -131,7 +134,8 @@ class _AsTargetOp(type(harness.op)):
 
 #: Qwen3.8-27B's full-attention call on sm_120: GQA 24/4/256 over an fp8-e4m3 pool at
 #: the production kv scale 1.0, on the paged-context path. Pools sized for 2048-token
-#: histories and contexts; `max_blocks_per_seq` is a test-side page-table width.
+#: histories and contexts; `max_blocks_per_seq` is a test-side page-table width. Each of
+#: the op's cells adds its batch to this.
 _QWEN35 = dict(
     input_type=STANDARD,
     num_heads=24,
@@ -144,125 +148,6 @@ _QWEN35 = dict(
     num_blocks=256,
     max_num_requests=8,
     max_blocks_per_seq=96,
-)
-
-# `shared_prefix` tokens (whole pages) are one physical copy in every sequence's page
-# table, as block reuse leaves them.
-CELLS = (
-    Cell(
-        why="qwen3_5 decode batch 8, one sequence over 2047 keys: the one-wave multi-block "
-        "cap (11 blocks per sequence by the history rule, capped at 188 // (8 * 4) = 5), "
-        "two steps on one set of semaphores",
-        spec=dict(
-            _QWEN35,
-            cached=(2047, 300, 31, 128, 512, 7, 200, 96),
-            new=(1,) * 8,
-            num_contexts=0,
-            decode_steps=2,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 decode, 4 sequences over 1500 to 31 keys: multi-block per sequence, "
-        "two steps on one set of semaphores",
-        spec=dict(
-            _QWEN35,
-            cached=(1500, 900, 300, 31),
-            new=(1, 1, 1, 1),
-            num_contexts=0,
-            decode_steps=2,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 decode batch 8 sharing a 512-token prefix: the shared-prefix pass "
-        "over two 256-token tiles, then each sequence's own suffix",
-        spec=dict(
-            _QWEN35,
-            shared_prefix=512,
-            cached=(552, 612, 519, 576, 513, 712, 545, 640),
-            new=(1,) * 8,
-            num_contexts=0,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 decode batch 8 with nothing shared: the plain decode after the "
-        "shared-prefix scan",
-        spec=dict(
-            _QWEN35,
-            cached=(64, 300, 31, 128, 512, 7, 200, 96),
-            new=(1,) * 8,
-            num_contexts=0,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 prefill, one fresh 2048-row context: the target context FMHA",
-        spec=dict(
-            _QWEN35,
-            cached=(0,),
-            new=(2048,),
-            num_contexts=1,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 prefill, a 1024-row chunk over a 1024-token cached prefix",
-        spec=dict(
-            _QWEN35,
-            cached=(1024,),
-            new=(1024,),
-            num_contexts=1,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 prefill, three contexts of 1024, 1000 and 970 rows",
-        spec=dict(
-            _QWEN35,
-            cached=(0, 0, 0),
-            new=(1024, 1000, 970),
-            num_contexts=3,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 mixed step: a 700-row context ahead of two decode rows",
-        spec=dict(
-            _QWEN35,
-            cached=(0, 300, 200),
-            new=(700, 1, 1),
-            num_contexts=1,
-        ),
-    ),
-    # The skip cells' context lengths are the shortest this GPU splits (`split_short_by`:
-    # each context's rows short of that length), so the skip runs on every CI part.
-    Cell(
-        why="qwen3_5 last layer, one context of the split length: leading q-tiles skipped",
-        spec=dict(
-            _QWEN35,
-            cached=(0,),
-            split_short_by=(0,),
-            num_contexts=1,
-            skip_leading_q_tiles=True,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 last layer, three contexts ending in one q-tile: leading q-tiles skipped",
-        spec=dict(
-            _QWEN35,
-            cached=(0, 0, 0),
-            split_short_by=(0, 24, 54),
-            num_contexts=3,
-            skip_leading_q_tiles=True,
-        ),
-    ),
-    Cell(
-        why="qwen3_5 last layer, a mixed step: two contexts of the split length (the second "
-        "32 rows shorter over a cached 64) and a decode row, leading q-tiles skipped",
-        spec=dict(
-            _QWEN35,
-            cached=(0, 64, 300),
-            split_short_by=(0, 32),
-            decode_rows=1,
-            num_contexts=2,
-            skip_leading_q_tiles=True,
-        ),
-    ),
 )
 
 
@@ -297,7 +182,9 @@ def _share_prefix(env, rids, tokens) -> None:
         env.v_history[rid] = [v[:tokens]]
 
 
-@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:60] for c in CELLS])
+@pytest.mark.parametrize(
+    "cell", attention_sm120.CELLS, ids=[c.why[:60] for c in attention_sm120.CELLS]
+)
 def test_attention_sm120(cell, monkeypatch) -> None:
     """A first, unchecked context call fills each sequence's `cached` tokens (with
     `shared_prefix`, the first sequence's history first, then its leading pages become
@@ -306,7 +193,7 @@ def test_attention_sm120(cell, monkeypatch) -> None:
     `skip_leading_q_tiles` (at the shortest context length this GPU splits), the context
     rows before the batch's last q-tile must stay unwritten (the output starts as a
     sentinel) and are not compared."""
-    spec = cell.spec
+    spec = dict(_QWEN35, **cell.spec)
     _seed(cell)
     skip = spec.get("skip_leading_q_tiles", False)
     monkeypatch.setattr(harness, "op", _AsTargetOp())
@@ -345,40 +232,44 @@ def test_attention_sm120(cell, monkeypatch) -> None:
     monkeypatch.setattr(harness, "op", _AsTargetOp(skip_leading_q_tiles=skip))
     steps = spec.get("decode_steps", 1)
     assert steps == 1 or nc == 0, "repeated steps are decode steps"
-    for step in range(steps):
-        qkv = env.random_qkv(sum(new))
-        sentinel = torch.full(
-            (sum(new), spec["num_heads"] * spec["head_size"]), -7.0, dtype=qkv.dtype,
-            device=qkv.device,
-        )  # fmt: skip
-        out = env.call_op(
-            qkv,
-            list(new),
-            nc,
-            rids,
-            spec["mask_type"],
-            ctx_lens_override=[new[i] if i < nc else env.prompt_lens[i] for i in rids],
-            use_paged_context_fmha=True,
-            op_overrides=dict(output=sentinel),
-        )
-        out = sentinel
-        ref = _op_reference(env, qkv, list(new), rids, causal=True, e4m3=True)
-        defined = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
-        if skip:
-            assert _choose_num_pieces(nc, max(new[:nc])) > 0, "the skip runs only with the split"
-            first_kept = FMHA_Q_TILE * ((max(new[:nc]) + FMHA_Q_TILE - 1) // FMHA_Q_TILE - 1)
-            start = 0
-            for n in new[:nc]:
-                defined[start : start + min(first_kept, n)] = False
-                start += n
-            # The split ran: the rows it may skip were left as they were.
-            assert (out[~defined] == -7.0).all(), "a skipped leading q-tile row was written"
-        longest = max(c + n * (step + 1) for c, n in zip(cached, new))
-        compare = _compare_fp8_long_history if longest > FP8_ROW_MAX_MODEL_KEYS else _compare
-        compare(out[defined], ref[defined])
-        for rid in rids:
-            env.check_cache(rid)
-        env.check_unwritten_pool_zero()
+    # The op's guard runs on every checked call.
+    with validating(attention_sm120):
+        for step in range(steps):
+            qkv = env.random_qkv(sum(new))
+            sentinel = torch.full(
+                (sum(new), spec["num_heads"] * spec["head_size"]), -7.0, dtype=qkv.dtype,
+                device=qkv.device,
+            )  # fmt: skip
+            out = env.call_op(
+                qkv,
+                list(new),
+                nc,
+                rids,
+                spec["mask_type"],
+                ctx_lens_override=[new[i] if i < nc else env.prompt_lens[i] for i in rids],
+                use_paged_context_fmha=True,
+                op_overrides=dict(output=sentinel),
+            )
+            out = sentinel
+            ref = _op_reference(env, qkv, list(new), rids, causal=True, e4m3=True)
+            defined = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
+            if skip:
+                assert _choose_num_pieces(nc, max(new[:nc])) > 0, (
+                    "the skip runs only with the split"
+                )
+                first_kept = FMHA_Q_TILE * ((max(new[:nc]) + FMHA_Q_TILE - 1) // FMHA_Q_TILE - 1)
+                start = 0
+                for n in new[:nc]:
+                    defined[start : start + min(first_kept, n)] = False
+                    start += n
+                # The split ran: the rows it may skip were left as they were.
+                assert (out[~defined] == -7.0).all(), "a skipped leading q-tile row was written"
+            longest = max(c + n * (step + 1) for c, n in zip(cached, new))
+            compare = _compare_fp8_long_history if longest > FP8_ROW_MAX_MODEL_KEYS else _compare
+            compare(out[defined], ref[defined])
+            for rid in rids:
+                env.check_cache(rid)
+            env.check_unwritten_pool_zero()
 
 
 def _env(spec=_QWEN35) -> _PagedAttnEnv:

@@ -36,7 +36,7 @@ class Fp8PerTensorMm(OpWrapper):
     # 65 rows up to max_num_tokens.
     CELLS: tuple[Cell, ...] = (
         _cell("qkv K/V rows M=65: first row above the qkv Marlin cap", 65),
-        _cell("qkv K/V rows M=129", 129),
+        _cell("qkv K/V rows M=129: one row past a 128-row tile, a partial cuBLASLt tile", 129),
         _cell("qkv K/V rows M=2048: a prefill chunk", 2048),
         _cell("qkv K/V rows M=8192: max_num_tokens", 8192),
     )
@@ -60,6 +60,9 @@ class Fp8PerTensorMm(OpWrapper):
         input_scale: torch.Tensor,
         weight_scale: torch.Tensor,
     ) -> torch.Tensor:
+        # MV2-EXCEPTION(op): the static per-tensor quantize is a helper kernel that must
+        # run before the FP8 GEMM it feeds (cuBLASLt takes no BF16 activation); it has no
+        # use on its own, and the reference covers the pair.
         q, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
         return torch.ops.trtllm.cublas_scaled_mm(
             q,

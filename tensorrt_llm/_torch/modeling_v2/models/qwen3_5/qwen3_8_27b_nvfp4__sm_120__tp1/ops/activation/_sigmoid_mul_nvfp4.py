@@ -17,8 +17,6 @@ import torch
 import triton  # type: ignore[import]
 import triton.language as tl  # type: ignore[import]
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
 from ..quantization._nvfp4_triton import (
     _cvt_e2m1x8,
     _cvt_e4m3_bits,
@@ -119,10 +117,11 @@ def _sm_at_least_90(device_index: int) -> bool:
 
 
 def sigmoid_mul_nvfp4(
-    attention_output: torch.Tensor, gate: torch.Tensor, global_scale: torch.Tensor
+    attention_output: torch.Tensor, gate: torch.Tensor, global_scale: torch.Tensor, pdl: bool
 ):
     """``(fp4 [T, H/2] uint8, swizzled sf uint8)`` of ``attention_output * sigmoid(gate)``;
-    ``gate`` ``[T, H]`` or a ``[T, heads, head_dim]`` view with unit inner stride."""
+    ``gate`` ``[T, H]`` or a ``[T, heads, head_dim]`` view with unit inner stride; ``pdl``
+    allows the PDL launch."""
     num_tokens, hidden_size = attention_output.shape
     if gate.dim() == 3:
         head_dim = gate.shape[2]
@@ -142,7 +141,7 @@ def sigmoid_mul_nvfp4(
     if grid_rows == 0:
         return fp4, sf
     grid = (grid_rows, triton.cdiv(hidden_size, _BLOCK))
-    use_pdl = get_env_enable_pdl() and _sm_at_least_90(attention_output.device.index)
+    use_pdl = pdl and _sm_at_least_90(attention_output.device.index)
     _fused_sigmoid_mul_nvfp4_kernel[grid](
         fp4.view(torch.int32),
         sf,

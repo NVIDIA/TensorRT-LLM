@@ -14,10 +14,9 @@ the tuning configuration).
 
 ``tune_rows`` is the row count the tactic is chosen for. It is the call's own row
 count except in the final decoder layer of a long prefill step, which runs only the
-rows the logits read and takes the tactic the unsliced call would have taken. For a
-CUTLASS, FlashInfer or CUDA-core tactic that is the same kernel and summation order, so
-the rows it keeps are bitwise those of the unsliced run; a cuBLASLt tactic is tied to the
-exact row count, so its sliced rows match within the GEMM's rounding instead.
+rows the logits read and takes the tactic the unsliced call would have taken. Every
+tactic computes the same product within the GEMM's rounding; the sliced rows are checked
+against the reference like any other.
 """
 
 from __future__ import annotations
@@ -108,8 +107,8 @@ class Nvfp4GemmSm120(OpWrapper):
     only for BF16/FP16 output.
 
     Tuning: cold L2; mixed buckets {p+32 for p >= 2048, p-1 for p >= 4096}; rows 9-15
-    take the 16-row bucket (cuda_core runs at most 8 rows). FlashInfer's module is JIT-built once per process;
-    if it cannot be built the other candidates serve its rows (a warning is logged).
+    take the 16-row bucket (cuda_core runs at most 8 rows). FlashInfer's module is JIT-built once per process,
+    at load (`_nvfp4_gemm_runner.build_flashinfer_gemm`); a build failure fails the load.
 
     Hard limits
       M          1..8192 (max_num_tokens)            driven 1..8191

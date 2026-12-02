@@ -58,9 +58,10 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_120})
 
-    # spec: seqlens; route (the kernel `_fi_gdn_prefill.plan` picks on a 188-SM RTX PRO
-    # 6000); pool ("compact" | "coalesced"); zero_slot (sequence 0 starts from a zeroed,
-    # i.e. reset, slot). q/k unit-norm bf16, g log-space and beta fp32, as the one-pass
+    # spec: seqlens; route (documentation only: the kernel `_fi_gdn_prefill.plan` picks on
+    # a 188-SM RTX PRO 6000; nothing asserts it, and other SM counts may pick another);
+    # pool ("compact" | "coalesced"); zero_slot (sequence 0 starts from a zeroed, i.e.
+    # reset, slot). q/k unit-norm bf16, g log-space and beta fp32, as the one-pass
     # front end emits them; `out` the leading rows of a [1, T, 48, 128] step output.
     CELLS: tuple[Cell, ...] = (
         _cell("1 x 2048 context: V-split x2 (two CP chunks would not pay)", (2048,), "vsplit"),
@@ -95,8 +96,8 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     188 SMs) and the wave-aware gate agrees, `ceil(P / chunk_len) >= 3` with
     `chunk_len` the CP launch's own one-wave split of the P tokens (2048 tokens -> 2
     chunks of 1024: non-CP; 3072 -> 3 chunks: CP); otherwise non-CP, V-split x2 iff
-    `num_long_seqs * 48 * 2 <= SMs` (one sequence), else fully fused. V-split and fully
-    fused are bitwise equal; CP sums in another order.
+    `num_long_seqs * 48 * 2 <= SMs` (one sequence), else fully fused. The three sum in
+    different orders; each is checked against the reference.
 
     Pool contract: as `gdn_decode_t1` (int8-typed `[S, 48, 260, 128]`, 16-byte aligned
     slots, any slot stride). The gather / scatter address `slot * stride(0)` in int64.
@@ -130,6 +131,11 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
         q3 = q.squeeze(0).contiguous()
         k3 = k.squeeze(0).contiguous()
         v3 = v.squeeze(0).contiguous()
+        # MV2-EXCEPTION(op): besides the chunked recurrence this launches its helpers: the
+        # gate transform the kernel consumes (exp of the log-space g), the dequantize-gather
+        # of the slots' int16 states before it and the requantize-scatter of the final
+        # states after it. The kernel reads and writes fp32 states, so the int16 pool
+        # format needs these around every call; none has a use on its own.
         alpha = torch.exp(g.squeeze(0))
         beta2 = beta.squeeze(0).to(torch.float32)
         initial = q8_gather_dequant(pool, slots, v3.shape[2])

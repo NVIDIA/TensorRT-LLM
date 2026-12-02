@@ -5,8 +5,7 @@
 Cells against the exact-dequantization fp32 reference on decode copies built by the
 recipe (`fp8_to_nvfp4_values` + `gemv_layout`) from FP8 weights with outlier input
 channels, activations with outlier columns. Beyond the cells: a PDL producer that
-writes `x` late (weight loads are issued before the wait), graph replay against
-eager, and the alignment guard.
+writes `x` late (weight loads are issued before the wait), and the alignment guard.
 """
 
 import pytest
@@ -73,6 +72,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
 @pytest.mark.parametrize("n,k,m", [(5120, 6144, 1), (16384, 5120, 3)], ids=["out_proj-1", "qkvz-3"])
 def test_input_written_late_by_a_pdl_producer(n, k, m) -> None:
     """Weight and scale loads precede `griddepcontrol.wait`; `x` must not."""
+    # MV2-EXCEPTION(unit-test): PDL ordering race; needs a capture around this kernel to
+    # provoke a late producer; the ModelCore graph test does not reliably hit it
     c = _copy(n, k, seed=n)
     src = _x(m, k, seed=m)
     want = op(src, c.weight, c.weight_sf, c.global_scale).clone()
@@ -91,18 +92,6 @@ def test_input_written_late_by_a_pdl_producer(n, k, m) -> None:
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, want)
-
-
-def test_graph_replay_matches_eager() -> None:
-    c = _copy(5120, 6144, seed=1)
-    x = _x(3, 6144, seed=2)
-    graph, out = capture(lambda: op(x, c.weight, c.weight_sf, c.global_scale))
-    for trial in range(3):
-        x.copy_(_x(3, 6144, seed=10 + trial))
-        out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out, op(x, c.weight, c.weight_sf, c.global_scale))
 
 
 def test_guard_refuses_a_misaligned_activation() -> None:

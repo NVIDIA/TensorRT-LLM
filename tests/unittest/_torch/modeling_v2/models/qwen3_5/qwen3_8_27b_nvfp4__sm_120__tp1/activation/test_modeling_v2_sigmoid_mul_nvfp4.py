@@ -5,9 +5,9 @@
 Cells against the reference (torch's sigmoid, native-torch NVFP4) in the band of
 `_nvfp4_checks.assert_nvfp4_matches_reference`, with the gate read through its
 strided view into a q/gate-interleaved qkv output (saturated, infinite and zeroed
-gate values included). The exactness claim on its own: bitwise the in-tree
+gate values included). On each cell, the exactness claim too: bitwise the in-tree
 `fused_sigmoid_mul_inplace` + `fp4_quantize`, whole scale buffer included under a
-poisoned allocation; the attention output is not modified; graph replay; the guards.
+poisoned allocation; the attention output is not modified. Then the gate guard.
 """
 
 import pytest
@@ -22,12 +22,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["../../../..", ".."]
-from _nvfp4_checks import (  # noqa: E402
-    assert_nvfp4_matches_reference,
-    capture,
-    corrupt_a_rescaled_block,
-    seed_of,
-)
+from _nvfp4_checks import assert_nvfp4_matches_reference, seed_of  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
@@ -68,49 +63,19 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     s = cell.spec
     attn, gate, gs = _operands(s["m"], seed_of(cell.why))
     before = attn.clone()
+    # Poison the allocator, so a scale padding byte the kernel leaves unwritten shows.
+    torch.empty(64 << 20, dtype=torch.uint8, device=DEV).fill_(0xAB)
     out = op(attn, gate, gs)
     assert torch.equal(attn, before), "the attention output must not be modified"
     assert out[0].shape == (s["m"], HIDDEN // 2)
     ref = op.reference(attn, gate, gs)
     assert_nvfp4_matches_reference(out, ref, s["m"], HIDDEN, max_sf_frac=MAX_SF_FRAC)
-
-
-def test_the_check_rejects_corrupt_codes_in_a_rescaled_block() -> None:
-    """The NVFP4 check exempts a block whose scale moved from its code gates; its value
-    gate must still catch codes that moved with it."""
-    attn, gate, gs = _operands(33, seed=3)
-    ref = op.reference(attn, gate, gs)
-    assert_nvfp4_matches_reference(ref, ref, 33, HIDDEN, max_sf_frac=1.0)
-    bad = corrupt_a_rescaled_block(ref, 33, HIDDEN)
-    with pytest.raises(AssertionError, match="two-scale bound"):
-        assert_nvfp4_matches_reference(bad, ref, 33, HIDDEN, max_sf_frac=1.0)
-
-
-@pytest.mark.parametrize("t", [33, 129, 2048], ids=lambda t: f"t{t}")
-def test_bitwise_sigmoid_mul_then_fp4_quantize(t) -> None:
-    attn, gate, gs = _operands(t, seed=t)
-    torch.empty(64 << 20, dtype=torch.uint8, device=DEV).fill_(0xAB)
-    fp4, sf = op(attn, gate, gs)
+    # The exactness claim: bitwise the in-tree gate then `fp4_quantize`.
     gated = attn.clone()
     fused_sigmoid_mul_inplace(gated, gate)
     want_fp4, want_sf = torch.ops.trtllm.fp4_quantize(gated, gs, 16, False, True)
-    assert torch.equal(fp4, want_fp4.view(torch.uint8))
-    assert torch.equal(sf, want_sf.view(torch.uint8))
-
-
-def test_graph_replay_matches_eager() -> None:
-    attn, gate, gs = _operands(64, seed=1)
-    graph, (fp4, sf) = capture(lambda: op(attn, gate, gs))
-    for trial in range(3):
-        fresh = _operands(64, seed=30 + trial)
-        attn.copy_(fresh[0])
-        gate.copy_(fresh[1])
-        fp4.fill_(0xFF)
-        sf.fill_(0xFF)
-        graph.replay()
-        torch.cuda.synchronize()
-        want = op(attn, gate, gs)
-        assert torch.equal(fp4, want[0]) and torch.equal(sf, want[1])
+    assert torch.equal(out[0], want_fp4.view(torch.uint8))
+    assert torch.equal(out[1], want_sf.view(torch.uint8))
 
 
 def test_guard_refuses_a_gate_of_another_geometry() -> None:

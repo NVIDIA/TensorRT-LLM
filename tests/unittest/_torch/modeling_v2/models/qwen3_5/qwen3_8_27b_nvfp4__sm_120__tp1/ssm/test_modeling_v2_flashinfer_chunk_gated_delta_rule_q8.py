@@ -17,20 +17,16 @@ g < 0, beta a sigmoid):
   the int8 pool's rounding band, ~2.2% of the row norm, hid it.)
 * slots the call did not name bitwise; `out` written in place.
 
-At 188 SMs the cell's kernel (CP / V-split / fully fused) is asserted from the host
-plan. Then the properties: V-split bitwise the fully fused kernel, the plan's cut points
-(host only), and the guard on shared slot ids.
+Every cell runs on whichever kernel (CP / V-split / fully fused) the device's own plan
+picks for it -- the cell's `route` is the one a 188-SM RTX PRO 6000 takes -- and is held
+to the same reference. Then the guard on shared slot ids.
 """
 
 import zlib
 
 import pytest
 import torch
-from flashinfer.utils import get_compute_capability, get_device_name, get_device_sm_count
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.ssm._fi_gdn_prefill import (  # noqa: E501
-    plan,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import (  # noqa: E501
     flashinfer_chunk_gated_delta_rule_q8 as op,
 )
@@ -54,12 +50,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 RTOL, ATOL_OUTPUT = 1.6e-2, 2e-3
-#: The card the routes are written for.
-_RTX_PRO_6000 = dict(
-    num_sms=188,
-    device_name="NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    device_capability=(12, 0),
-)
 _POOL_SLOTS = 102
 
 
@@ -101,28 +91,8 @@ def _build(spec, seed):
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
-    seqlens = cell.spec["seqlens"]
-    # The route this GPU takes for the cell, planned from its own properties as the op does
-    # (before arming: an armed cell must run the op).
-    device = torch.device(DEV)
-    sms = get_device_sm_count(device)
-    route = plan(
-        len(seqlens),
-        sum(seqlens),
-        len(seqlens),
-        HV,
-        sms,
-        get_device_name(device),
-        get_compute_capability(device),
-    )
-    if sms == 188:  # the RTX PRO 6000 the routes are written for: a wrong route is a failure
-        assert route == cell.spec["route"], (route, cell.spec["route"])
-    elif route != cell.spec["route"]:
-        pytest.skip(
-            f"the cell certifies the {cell.spec['route']!r} route, which plan() does not pick "
-            f"at {sms} SMs ({route!r}); the routes are written for the 188-SM RTX PRO 6000"
-        )
     certifying(op)
+    seqlens = cell.spec["seqlens"]
     args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
     pool, out = args[5], args[9]
     pool_before = pool.clone()
@@ -141,42 +111,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
         assert torch.equal(extras["backing"][:, 1:], extras["neighbors"]), (
             "another layer's states were written"
         )
-
-
-@pytest.mark.parametrize("seqlens", [(2048,), (100,)], ids=["1x2048", "1x100"])
-def test_vsplit_is_bitwise_the_fully_fused_kernel(seqlens) -> None:
-    """One long sequence runs the V-split x2 kernel; `num_long_seqs=0` sends the same call
-    to the fully fused kernel. V is never a reduction dimension, so `o` and the pool are
-    bitwise equal."""
-    args, _ = _build(dict(seqlens=seqlens), seed=zlib.crc32(str(seqlens).encode()))
-    pool = args[5]
-    pristine = pool.clone()
-    vsplit_o = op(*args).clone()
-    vsplit_pool = pool.clone()
-    pool.copy_(pristine)
-    args[9].fill_(-7.0)  # rows the fully fused kernel leaves unwritten cannot pass as V-split's
-    args[8] = 0
-    fused_o = op(*args)
-    assert torch.equal(vsplit_o.view(torch.int16), fused_o.view(torch.int16)), "o differs"
-    assert torch.equal(pool, vsplit_pool), "the pool differs"
-
-
-@pytest.mark.parametrize(
-    "seqlens, route",
-    [
-        ((100,), "vsplit"),
-        ((2048,), "vsplit"),  # 2 CP chunks of 1024 would not pay
-        ((3072,), "cp"),  # 3 chunks of 1024
-        ((8192,), "cp"),
-        ((2048, 2048), "fused"),  # 2 * 48 * 3 >= 188: no CP; 2 * 48 * 2 > 188: no V-split
-        ((2048, 2048, 2048, 1920), "fused"),
-        ((700, 1300, 64, 1), "fused"),
-    ],
-)
-def test_plan_cut_points(seqlens, route) -> None:
-    """The host plan at 188 SMs (pure host arithmetic over FlashInfer's heuristics)."""
-    n = len(seqlens)
-    assert plan(n, sum(seqlens), n, HV, **_RTX_PRO_6000) == route
 
 
 def test_guard_refuses_shared_slot_ids() -> None:

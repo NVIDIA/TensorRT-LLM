@@ -229,12 +229,12 @@ def test_act_scale_is_the_reciprocal_and_alpha_the_product():
 def test_fused_shards_that_disagree_are_refused(which):
     a, b = torch.tensor(0.004), torch.tensor(0.008)
     if which == "input_scale":
-        with pytest.raises(AssertionError, match="fused shards disagree"):
+        with pytest.raises(ValueError, match="fused shards disagree"):
             WT._act_scale((a, b))
-        with pytest.raises(AssertionError, match="fused shards disagree"):
+        with pytest.raises(ValueError, match="fused shards disagree"):
             WT._alpha((a, b, a, a))
     else:
-        with pytest.raises(AssertionError, match="fused shards disagree"):
+        with pytest.raises(ValueError, match="fused shards disagree"):
             WT._alpha((a, a, a, b))
 
 
@@ -293,7 +293,7 @@ def _source(key: str, d: SimpleNamespace) -> torch.Tensor:
 
 
 def test_load_fills_every_parameter_and_covers_the_checkpoint(monkeypatch):
-    """`load` asserts each transformed source has its parameter's shape and dtype and that
+    """`load` checks each transformed source has its parameter's shape and dtype and that
     only the MTP and vision keys stay unread; then spot-check the stored values."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     table = WT.Qwen3827BTp1Weights()

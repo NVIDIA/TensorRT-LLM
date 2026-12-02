@@ -23,7 +23,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
     SF_VEC,
     e2m1_to_float,
     e4m3_to_float,
-    swizzle_sf,
     swizzled_sf_index,
     unpack_codes,
     unswizzle_sf,
@@ -106,20 +105,6 @@ def assert_nvfp4_matches_reference(
             "a block whose scale moved by one code dequantizes away from the reference: "
             f"{int((err > bound).sum())} elements past the two-scale bound"
         )
-
-
-def corrupt_a_rescaled_block(
-    ref: tuple[torch.Tensor, torch.Tensor], rows: int, cols: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``ref`` with block 0 of row 0 moved one E4M3 scale code and its codes' signs flipped:
-    an output the code gates exempt (its scale differs) that the value gate must reject."""
-    fp4, sf = ref[0].clone(), ref[1]
-    lin = unswizzle_sf(sf, rows, cols // SF_VEC).clone()
-    lin[0, 0] += 1
-    codes = unpack_codes(fp4)
-    codes[0, :SF_VEC] ^= 8
-    fp4 = (codes[:, 0::2] | (codes[:, 1::2] << 4)).to(torch.uint8)
-    return fp4, swizzle_sf(lin).view(sf.dtype).reshape(sf.shape)
 
 
 @triton.jit

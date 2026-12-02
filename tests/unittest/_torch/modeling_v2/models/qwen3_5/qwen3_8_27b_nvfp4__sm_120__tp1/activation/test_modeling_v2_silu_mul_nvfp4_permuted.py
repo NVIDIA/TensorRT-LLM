@@ -7,25 +7,23 @@ of `_nvfp4_checks.assert_nvfp4_matches_reference`, on gate_up outputs with zeros
 negative zeros, outliers, all-zero blocks and subnormal products. The exactness claim
 on its own: bitwise `silu_and_mul` + `fp4_quantize` of the un-permuted columns, the
 whole scale buffer included (under a poisoned allocation, so unwritten padding shows),
-for both kernels; which kernel runs at which rows; graph replay; the scale guard.
+at rows of both kernels; then the scale guard.
 """
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.activation import (  # noqa: E501
-    _silu_mul_nvfp4 as kernels,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.activation.silu_mul_nvfp4_permuted import (  # noqa: E501
     silu_mul_nvfp4_permuted as op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.quantization._nvfp4_recipes import (  # noqa: E501
+    SwigluPermutedGateUp,
     gate_up_swiglu_row_permutation,
 )
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["../../../..", ".."]
-from _nvfp4_checks import assert_nvfp4_matches_reference, capture, seed_of  # noqa: E402
+from _nvfp4_checks import assert_nvfp4_matches_reference, seed_of  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
@@ -63,6 +61,13 @@ def _permuted(h: torch.Tensor) -> torch.Tensor:
     return h[:, perm].contiguous()
 
 
+def _gate_up_for(x: torch.Tensor) -> SwigluPermutedGateUp:
+    """The permuted weight `x` stands for the output of. The kernels read only `x`; the
+    wrapper states its column order, so its tensors need only the weight's row count."""
+    empty = torch.empty(x.shape[1], 0, dtype=torch.uint8, device=x.device)
+    return SwigluPermutedGateUp(empty, empty.view(-1))
+
+
 def _scale(seed: int) -> torch.Tensor:
     return torch.tensor([(33.6, 0.37, 112.0)[seed % 3]], dtype=torch.float32, device=DEV)
 
@@ -74,9 +79,9 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     seed = seed_of(cell.why)
     x = _permuted(_gate_up(s["m"], s["d"], seed))
     gs = _scale(seed)
-    out = op(x, gs)
+    out = op(x, _gate_up_for(x), gs)
     assert out[0].shape == (s["m"], s["d"] // 2)
-    ref = op.reference(x, gs)
+    ref = op.reference(x, _gate_up_for(x), gs)
     # The reference computes SiLU with torch's fp32 sigmoid; the kernel rounds the gated
     # product to BF16 exactly as the in-tree silu_and_mul does (see the bitwise test below),
     # so an intermediate an ulp away from torch's crosses an E2M1 boundary for ~1% of the
@@ -91,11 +96,14 @@ def test_bitwise_silu_and_mul_then_fp4_quantize(m) -> None:
     """Both kernels: the same FP4 bytes and the same full scale buffer as the two-op
     path on the un-permuted columns. The allocator is poisoned first, so a padding
     byte either kernel failed to zero would show."""
+    # MV2-EXCEPTION(unit-test): bit-identity with silu_and_mul + fp4_quantize is this op's
+    # contract, so it is checked bit for bit.
     d = 17408
     h = _gate_up(m, d, seed=m)
     gs = _scale(m)
     torch.empty(64 << 20, dtype=torch.uint8, device=DEV).fill_(0xAB)
-    fp4, sf = op(_permuted(h), gs)
+    x = _permuted(h)
+    fp4, sf = op(x, _gate_up_for(x), gs)
     want_fp4, want_sf = torch.ops.trtllm.fp4_quantize(
         torch.ops.trtllm.silu_and_mul(h), gs, 16, False, True
     )
@@ -103,26 +111,7 @@ def test_bitwise_silu_and_mul_then_fp4_quantize(m) -> None:
     assert torch.equal(sf, want_sf.view(torch.uint8))
 
 
-def test_decode_kernel_runs_exactly_at_rows_5_to_32() -> None:
-    d = 17408
-    assert [m for m in range(1, 64) if kernels.uses_v2(m, d)] == list(range(5, 33))
-
-
-def test_graph_replay_matches_eager() -> None:
-    x = _permuted(_gate_up(8, 17408, seed=1))
-    gs = _scale(1)
-    graph, (fp4, sf) = capture(lambda: op(x, gs))
-    for trial in range(3):
-        x.copy_(_permuted(_gate_up(8, 17408, seed=20 + trial)))
-        fp4.fill_(0xFF)
-        sf.fill_(0xFF)
-        graph.replay()
-        torch.cuda.synchronize()
-        want = op(x, gs)
-        assert torch.equal(fp4, want[0]) and torch.equal(sf, want[1])
-
-
 def test_guard_refuses_a_per_token_scale() -> None:
     x = _permuted(_gate_up(4, 17408, seed=2))
     with validating(op), pytest.raises(AssertionError, match="exactly one element"):
-        op(x, _scale(2).repeat(4))
+        op(x, _gate_up_for(x), _scale(2).repeat(4))

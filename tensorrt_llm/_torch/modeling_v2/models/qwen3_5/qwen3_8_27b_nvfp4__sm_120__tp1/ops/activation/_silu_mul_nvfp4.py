@@ -33,8 +33,6 @@ import torch
 import triton  # type: ignore[import]
 import triton.language as tl  # type: ignore[import]
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
 from ..quantization._nvfp4_triton import (
     _cvt_e2m1x8,
     _cvt_e4m3_bits,
@@ -266,9 +264,9 @@ def uses_v2(m: int, d: int) -> bool:
     return V2_MIN_M <= m <= V2_MAX_M and d % 64 == 0
 
 
-def silu_mul_nvfp4_permuted(x: torch.Tensor, global_scale: torch.Tensor):
+def silu_mul_nvfp4_permuted(x: torch.Tensor, global_scale: torch.Tensor, pdl: bool):
     """``(fp4 [m, d/2] uint8, swizzled sf [ceil128(m) * ceil4(d/16) * 4] uint8)`` for a
-    permuted gate_up output ``x`` ``[m, 2d]``."""
+    permuted gate_up output ``x`` ``[m, 2d]``; ``pdl`` allows the base kernel's PDL launch."""
     assert x.dim() == 2 and x.stride(1) == 1
     m, n = x.shape
     assert n % 2 == 0
@@ -304,7 +302,7 @@ def silu_mul_nvfp4_permuted(x: torch.Tensor, global_scale: torch.Tensor):
     grid = (grid_rows, triton.cdiv(d, _BLOCK))
     # PDL only while the whole grid is resident at once (one wave), so early-launched
     # consumer CTAs never wait behind unscheduled ones.
-    use_pdl = get_env_enable_pdl() and grid[0] * grid[1] < _num_sms(x.device.index)
+    use_pdl = pdl and grid[0] * grid[1] < _num_sms(x.device.index)
     fused_silu_mul_nvfp4_permuted_kernel[grid](
         fp4.view(torch.int32),
         sf,

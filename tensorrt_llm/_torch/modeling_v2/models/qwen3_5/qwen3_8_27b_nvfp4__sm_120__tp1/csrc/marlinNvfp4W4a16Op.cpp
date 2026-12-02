@@ -39,6 +39,10 @@ namespace
 
 // Persistent zeroed lock workspace for the dense Marlin GEMM.
 //
+// MV2-EXCEPTION(op): allocated once per device on the first non-capturing call and kept.
+// It holds only split-K locks, which every call leaves at zero, so no state carries from
+// one call to the next; the per-stream slot keeps concurrent streams apart.
+//
 // The kernel leaves every lock it uses at 0 when it completes (use_atomic_add
 // is false: the last slice of each split-K reduction resets its lock in
 // barrier_release, and blocks_per_sm == 1 keeps locks_off < sms), so a buffer

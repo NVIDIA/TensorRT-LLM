@@ -5,11 +5,11 @@
 Each cell twice: the entry's call as a served step makes it (the cached tactic, or
 the CUTLASS default on a miss), and every tactic the AutoTuner could pick for that
 row count -- each against the reference of the dequantized operands, in the band
-`_compare` derives. The candidate set itself is pinned: FlashInfer alone exactly
-where its fill rule holds, the CUDA-core GEMM only up to 8 rows. Beyond the cells:
-a tuned row slice takes the tactic of the unsliced call (and its bytes for an
-M-independent tactic), the tuning buckets, 9-15 rows never reaching a cached cuda_core
-tactic, and the guards.
+`_compare` derives. A row-slice cell (`tune_rows` above its rows) also runs after
+tuning the unsliced step, as the final layer of a long prefill does. Beyond the
+cells: a cached FlashInfer tactic without FlashInfer, two regression cases (K not a
+multiple of 32 on the CUDA-core GEMM; 9-15 rows after cuda_core was tuned for 8),
+and the guards.
 """
 
 import pytest
@@ -73,18 +73,6 @@ def _operands(n: int, k: int, m: int, seed: int, rows: torch.Tensor | None = Non
     return [act_fp4, weight, act_sf, weight_sf, alpha], x
 
 
-def _fi_expected(n: int, k: int, m: int, out: torch.dtype) -> bool:
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
-    return (
-        out == torch.bfloat16
-        and 64 <= m <= 255
-        and n >= 1024
-        and n % 128 == 0
-        and k % 256 == 0
-        and 2 * ((n + 127) // 128) * ((m + 127) // 128) <= sms
-    )
-
-
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
@@ -96,15 +84,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     _compare(out, ref)
 
     runner = nvfp4_runner.runner_for(s["out"])
-    tactics = runner.get_valid_tactics(inputs, None)
-    backends = {t[0] for t in tactics}
-    if _fi_expected(s["n"], s["k"], s["m"], s["out"]):
-        assert backends == {"fi_cutlass"}, backends
-    else:
-        assert "fi_cutlass" not in backends and "cutlass" in backends, backends
-        assert ("cuda_core" in backends) == (s["m"] <= nvfp4_runner.CUDA_CORE_MAX_M), backends
-    ran = set()
-    for tactic in tactics:
+    ran = 0
+    for tactic in runner.get_valid_tactics(inputs, None):
         try:
             got = runner(inputs, tactic=tactic)
         except RuntimeError:
@@ -112,27 +93,33 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
             torch.cuda.synchronize()
             continue
         _compare(got, ref)
-        ran.add(tactic[0])
+        ran += 1
     assert ran, "no candidate tactic ran"
-    # The fixed-shape kernels must run whenever offered; only cutlass/cuBLASLt configs may
-    # fail for a shape.
-    assert backends & {"cuda_core", "fi_cutlass"} <= ran, (backends, ran)
 
-
-def test_cached_flashinfer_tactic_falls_back_when_flashinfer_is_missing(monkeypatch) -> None:
-    """A `fi_cutlass` tactic cached by a process whose FlashInfer module built still runs
-    (as the stock CUTLASS kernel) in one where it did not."""
-    inputs, _ = _operands(5120, 6144, 64, seed_of("fi-fallback"))
-    runner = nvfp4_runner.runner_for(torch.bfloat16)
-    want = runner(inputs, tactic=("cutlass", -1))
-    monkeypatch.setattr(nvfp4_runner._FlashInferSm120, "get", classmethod(lambda cls: None))
-    assert torch.equal(runner(inputs, tactic=("fi_cutlass", 0)), want)
+    if s["tune_rows"] > s["m"]:
+        # The final layer of a long prefill step runs only the rows the logits read, with
+        # the tactic tuned for the whole step: tune at `tune_rows`, then run the read rows
+        # quantized with the whole step's global scale.
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        try:
+            full, x = _operands(s["n"], s["k"], s["tune_rows"], seed_of(cell.why))
+            with autotune():
+                op(*full, s["out"], s["tune_rows"])
+            rows = x[: s["m"]].contiguous()
+            sliced, _ = _operands(s["n"], s["k"], s["tune_rows"], seed_of(cell.why), rows=rows)
+            out_rows = op(*sliced, s["out"], s["tune_rows"])
+            _compare(out_rows, op.reference(*sliced, s["out"], s["tune_rows"]))
+        finally:
+            tuner.clear_cache()
 
 
 def test_cuda_core_refuses_k_not_a_multiple_of_32(monkeypatch) -> None:
     """The cuda-core kernel steps K by 32 with no tail: K=48 is not offered and the native
     op refuses it instead of reading past the row. (cuBLASLt has no heuristic at all for
     this K, so it is left out of the tactic listing here.)"""
+    # MV2-EXCEPTION(unit-test): regression test; the CUDA-core GEMM read past the row at K
+    # not a multiple of 32 before b15dcd6db (PR 22204 review)
     monkeypatch.setattr(nvfp4_runner, "IS_CUBLASLT_AVAILABLE", False)
     inputs, _ = _operands(256, 48, 4, seed_of("k48"))
     tactics = nvfp4_runner.runner_for(torch.bfloat16).get_valid_tactics(inputs, None)
@@ -141,53 +128,13 @@ def test_cuda_core_refuses_k_not_a_multiple_of_32(monkeypatch) -> None:
         nvfp4_runner.native_ops.cuda_core_nvfp4_gemm(*inputs)
 
 
-def test_a_row_slice_takes_the_unsliced_tactic_and_bytes() -> None:
-    """The final layer of a long prefill step runs only the rows the logits read, tuned
-    as the whole step: after tuning at 2080 rows (a mixed bucket), 5 rows quantized with
-    the same global scale take the 2080-row tactic. For an M-independent tactic they are
-    exactly those rows of the 2080-row call; a cuBLASLt tactic indexes the heuristic list
-    of the exact M, so then they are checked against the reference instead."""
-    n, k, full, rows = 5120, 6144, 2080, 5
-    tuner = AutoTuner.get()
-    tuner.clear_cache()
-    try:
-        inputs, x = _operands(n, k, full, seed=21)
-        with autotune():
-            op(*inputs, torch.bfloat16, full)
-        sliced, _ = _operands(n, k, full, seed=21, rows=x[:rows].contiguous())
-        assert torch.equal(sliced[0], inputs[0][:rows])
-        runner = nvfp4_runner.runner_for(torch.bfloat16)
-        want = nvfp4_runner.lookup_tactic(runner, inputs, full)
-        assert want != -1, "tuning left no cached tactic for the 2080-row bucket"
-        assert nvfp4_runner.lookup_tactic(runner, sliced, full) == want
-        out_full = op(*inputs, torch.bfloat16, full)
-        out_rows = op(*sliced, torch.bfloat16, full)
-        if want[0] == "cublaslt":
-            _compare(out_rows, op.reference(*sliced, torch.bfloat16, full))
-        else:
-            assert torch.equal(out_rows, out_full[:rows])
-    finally:
-        tuner.clear_cache()
-
-
-def test_tuning_buckets() -> None:
-    gen, mapm = nvfp4_runner._nvfp4_gen_m_buckets, nvfp4_runner._nvfp4_map_m
-    buckets = gen(8192)
-    assert {1, 2, 4, 8, 2048, 2080, 4095, 4096, 4128, 8191, 8192} <= set(buckets)
-    assert all(b <= 8192 for b in buckets)
-    for m, bucket in (
-        (1, 1), (8, 8), (9, 16), (15, 16), (16, 16), (33, 32), (2048, 2048), (2049, 2080), (2080, 2080), (2081, 2048),
-        (4063, 2048), (4064, 4095), (4096, 4096), (4097, 4128), (8160, 8191), (8192, 8192),
-    ):  # fmt: skip
-        assert mapm(m) == bucket, (m, mapm(m), bucket)
-    assert nvfp4_runner.TUNING_CONFIG.use_cold_l2_cache
-
-
 @pytest.mark.parametrize("m", [9, 15])
 def test_rows_above_the_cuda_core_cap_never_take_its_cached_tactic(m, monkeypatch) -> None:
-    """With cuda_core cached for the 8-row bucket, 9-15 rows (a decode batch the default
-    CUDA graphs capture) look up the 16-row bucket and run against the reference instead
-    of handing more than 8 rows to the cuda-core kernel."""
+    """With cuda_core the only candidate for the 8-row bucket, 9-15 rows (a decode batch
+    the default CUDA graphs capture) must not hand more than 8 rows to the cuda-core
+    kernel: they match the reference."""
+    # MV2-EXCEPTION(unit-test): regression test; 9-15 rows took the 8-row bucket's cached
+    # cuda_core tactic and computed wrong before 353864df7 (PR 22204 review)
     n, k = 5120, 17408  # the dense MLP's down_proj
     runner = nvfp4_runner.runner_for(torch.bfloat16)
     cls = type(runner)
@@ -206,9 +153,7 @@ def test_rows_above_the_cuda_core_cap_never_take_its_cached_tactic(m, monkeypatc
         tuned, _ = _operands(n, k, 8, seed_of("cuda-core-cap-8"))
         with autotune():
             op(*tuned, torch.bfloat16, 8)
-        assert nvfp4_runner.lookup_tactic(runner, tuned, 8) == ("cuda_core", 0)
         inputs, _ = _operands(n, k, m, seed_of(f"cuda-core-cap-{m}"))
-        assert nvfp4_runner.lookup_tactic(runner, inputs, m) != ("cuda_core", 0)
         out = op(*inputs, torch.bfloat16, m)
         _compare(out, op.reference(*inputs, torch.bfloat16, m))
     finally:

@@ -17,8 +17,8 @@ Two gates per cell:
    rounding of `y` with probability ~2^-11 an element, ~1% of 16-element blocks; at
    least 90% of the blocks must agree.
 
-Then the properties: every output byte written (buffers pre-filled with 0xFF), CUDA-graph
-replay, and the per-row global-scale guard.
+On each cell too: every output byte written (the kernel's buffers pre-filled with 0xFF).
+Then the per-row global-scale guard.
 """
 
 import zlib
@@ -33,8 +33,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm._gemma_add_rmsnorm_nvfp4 import (  # noqa: E501
     gemma_fused_add_rmsnorm_nvfp4_cute,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm.flashinfer_gemma_fused_add_rmsnorm import (  # noqa: E501
-    flashinfer_gemma_fused_add_rmsnorm as stock,
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm.gemma_add_rmsnorm import (  # noqa: E501
+    gemma_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm.gemma_add_rmsnorm_nvfp4 import (  # noqa: E501
     gemma_add_rmsnorm_nvfp4 as op,
@@ -77,7 +77,8 @@ def _build(spec, seed):
 
 def _composition(x, residual, weight, eps, gs):
     """The in-tree pair this kernel replaces, on copies: `(y, residual_out, fp4, sf)`."""
-    y, h = stock(x.clone(), residual.clone(), weight, eps)
+    y, h = x.clone(), residual.clone()
+    torch.ops.trtllm.flashinfer_gemma_fused_add_rmsnorm(y, h, weight, eps)
     fp4, sf = torch.ops.trtllm.fp4_quantize(y, gs, 16, False, True)
     return y, h, fp4, sf
 
@@ -130,9 +131,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     x, residual, weight, eps, gs = _build(cell.spec, seed=_seed(cell.why))
     rows, hidden = x.shape
     x_before = x.clone()
+    residual_in = residual.clone()
     y, h, want_fp4, want_sf = _composition(x, residual, weight, eps, gs)
     ref_fp4, ref_sf, ref_residual = op.reference(x, residual, weight, eps, gs)
-    y_ref, _ = stock.reference(x, residual, weight, eps)
+    y_ref, _ = gemma_add_rmsnorm.reference(x, residual, weight, eps, False)
 
     fp4, sf, out_residual = op(x, residual, weight, eps, gs)
 
@@ -148,52 +150,14 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     assert torch.equal(residual.view(torch.int16), ref_residual.view(torch.int16))
     torch.testing.assert_close(y, y_ref)
     _check_against_reference(fp4, sf, y, (ref_fp4, ref_sf, y_ref), gs)
-
-
-@pytest.mark.parametrize("rows", [33, 129], ids=["33 rows", "129 rows"])
-def test_every_output_byte_is_written(rows) -> None:
-    """FP4 and SF buffers pre-filled with 0xFF come back equal to the composition: no byte,
-    SF padding rows included, is left to whatever the allocator held."""
-    spec = dict(op.CELLS[0].spec, rows=rows)
-    x, residual, weight, eps, gs = _build(spec, seed=_seed(f"poison {rows}"))
-    _, _, want_fp4, want_sf = _composition(x, residual, weight, eps, gs)
-    fp4 = torch.full_like(want_fp4, 0xFF)
-    sf = torch.full_like(want_sf, 0xFF)
-    residual_before = residual.clone()
-    with pytest.raises(AssertionError, match="padded scale layout"):
-        gemma_fused_add_rmsnorm_nvfp4_cute(
-            x, residual, weight, gs, eps, True, fp4_out=fp4, sf_out=sf[:-16]
-        )
-    assert torch.equal(residual, residual_before), "a refused call writes nothing"
-    gemma_fused_add_rmsnorm_nvfp4_cute(x, residual, weight, gs, eps, True, fp4_out=fp4, sf_out=sf)
-    assert torch.equal(fp4, want_fp4) and torch.equal(sf, want_sf)
-
-
-def test_cuda_graph_replay() -> None:
-    """The decode graph at 33 rows: replays with fresh inputs (and the residual rewritten
-    before each) equal the composition."""
-    spec = op.CELLS[0].spec
-    x, residual, weight, eps, gs = _build(spec, seed=_seed("graph"))
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        op(x, residual.clone(), weight, eps, gs)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fp4, sf, _ = op(x, residual, weight, eps, gs)
-
-    for replay in range(3):
-        fresh_x, fresh_residual, _, _, _ = _build(spec, seed=_seed(f"replay {replay}"))
-        _, want_h, want_fp4, want_sf = _composition(fresh_x, fresh_residual, weight, eps, gs)
-        x.copy_(fresh_x)
-        residual.copy_(fresh_residual)
-        fp4.fill_(0xFF)
-        sf.fill_(0xFF)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(residual.view(torch.int16), want_h.view(torch.int16))
-        assert torch.equal(fp4, want_fp4) and torch.equal(sf, want_sf), f"replay {replay}"
+    # Every output byte is written, SF padding rows included: the kernel's FP4 and SF
+    # buffers handed in pre-filled with 0xFF come back equal to the composition.
+    fp4_poisoned = torch.full_like(want_fp4, 0xFF)
+    sf_poisoned = torch.full_like(want_sf, 0xFF)
+    gemma_fused_add_rmsnorm_nvfp4_cute(
+        x, residual_in, weight, gs, eps, True, fp4_out=fp4_poisoned, sf_out=sf_poisoned
+    )
+    assert torch.equal(fp4_poisoned, want_fp4) and torch.equal(sf_poisoned, want_sf)
 
 
 def test_guard_refuses_a_per_row_global_scale() -> None:

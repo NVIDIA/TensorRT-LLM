@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 
+// Part of the target's copy of TensorRT-LLM's Marlin NVFP4 GEMM (cpp/tensorrt_llm/kernels/marlin/
+// marlin_nvfp4.h), with the target's launch_hint constants. See marlinNvfp4Template.h.
+
 // Host-side header for the Marlin NVFP4 W4A16 kernels.
 
 #pragma once

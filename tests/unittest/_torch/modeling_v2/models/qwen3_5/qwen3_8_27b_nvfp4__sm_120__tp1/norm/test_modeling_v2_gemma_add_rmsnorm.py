@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the qwen3.8-27b sm_120 tp1 gemma_add_rmsnorm_1row entry.
+"""GPU test for the qwen3.8-27b sm_120 tp1 gemma_add_rmsnorm entry.
 
-The kernel replays the stock kernel's row sum, so it is gated bitwise against the stock
-gemma add+norm on the same inputs, and against the fp32 reference in the stock norm's
-band (the residual bitwise, the output in torch's default bf16 band). Then CUDA-graph
-replay at the decode bucket the target captures, and the aliasing guard.
+The cells against the fp32 reference: the residual bitwise (both sides round one exact
+fp32 sum of two bf16 values once), the normalized output in torch's default bf16 band.
+Every cell is also bitwise the stock kernel on the same inputs, which is the op's claim for
+its 1-row and early-trigger kernels. Then the aliasing guard.
 """
 
 import zlib
@@ -13,11 +13,9 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm.flashinfer_gemma_fused_add_rmsnorm import (  # noqa: E501
-    flashinfer_gemma_fused_add_rmsnorm as stock,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm.gemma_add_rmsnorm_1row import (  # noqa: E501
-    gemma_add_rmsnorm_1row as op,
+import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.norm.gemma_add_rmsnorm import (  # noqa: E501
+    gemma_add_rmsnorm as op,
 )
 from tensorrt_llm._utils import get_sm_version
 
@@ -34,8 +32,10 @@ def _seed(text: str) -> int:
 
 
 def _build(spec, seed):
-    """`(x, residual, weight, eps)`: rows at magnitudes spread over e^[-6, 5], one zero and
-    one -0.0 16-column block per row, a weight with entries at exactly -1 and at x20."""
+    """`(x, residual, weight, eps)`: rows at magnitudes spread over e^[-6, 5] (the residual
+    stream grows across layers; the attention output does not), one all-zero 16-column
+    block and one all -0.0 block per row, and a weight with entries at exactly -1 (so
+    `1 + w == 0`) and at x20."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     rows, hidden = spec["rows"], spec["hidden"]
     scale = torch.empty(rows, 1, device="cuda").uniform_(-6.0, 5.0, generator=g).exp()
@@ -59,40 +59,19 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     x, residual, weight, eps = _build(cell.spec, seed=_seed(cell.why))
-    stock_x, stock_residual = stock(x.clone(), residual.clone(), weight, eps)
-    ref_x, ref_residual = op.reference(x, residual, weight, eps)
+    stock_x, stock_residual = x.clone(), residual.clone()
+    torch.ops.trtllm.flashinfer_gemma_fused_add_rmsnorm(stock_x, stock_residual, weight, eps)
+    ref_x, ref_residual = op.reference(x, residual, weight, eps, cell.spec["consumer_waits"])
 
-    out_x, out_residual = op(x, residual, weight, eps)
+    out_x, out_residual = op(x, residual, weight, eps, cell.spec["consumer_waits"])
 
     assert out_x is x and out_residual is residual, "the op writes in place"
+    # MV2-EXCEPTION(unit-test): bit-identity with the stock kernel is the op's contract for
+    # its 1-row and early-trigger kernels (they replay the stock arithmetic).
     assert torch.equal(_bits(x), _bits(stock_x)), "x differs from the stock kernel's"
     assert torch.equal(_bits(residual), _bits(stock_residual)), "residual differs from stock"
     assert torch.equal(_bits(residual), _bits(ref_residual))
     torch.testing.assert_close(x, ref_x)
-
-
-def test_cuda_graph_replay() -> None:
-    """The decode graph at 128 rows: replays with fresh inputs equal the stock kernel."""
-    spec = op.CELLS[-1].spec
-    x, residual, weight, eps = _build(spec, seed=_seed("graph"))
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        op(x.clone(), residual.clone(), weight, eps)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(x, residual, weight, eps)
-
-    for replay in range(3):
-        fresh_x, fresh_residual, _, _ = _build(spec, seed=_seed(f"replay {replay}"))
-        want_x, want_residual = stock(fresh_x.clone(), fresh_residual.clone(), weight, eps)
-        x.copy_(fresh_x)
-        residual.copy_(fresh_residual)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(_bits(x), _bits(want_x)), f"replay {replay}: x"
-        assert torch.equal(_bits(residual), _bits(want_residual)), f"replay {replay}: residual"
 
 
 def test_guard_refuses_aliased_buffers() -> None:
@@ -100,4 +79,4 @@ def test_guard_refuses_aliased_buffers() -> None:
     x, _, weight, eps = _build(op.CELLS[0].spec, seed=_seed("alias"))
     with pytest.raises(AssertionError, match="distinct buffers"):
         with validating(op):
-            op(x, x, weight, eps)
+            op(x, x, weight, eps, True)
