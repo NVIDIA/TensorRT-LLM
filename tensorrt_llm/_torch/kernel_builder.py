@@ -71,9 +71,27 @@ from .build_pool import (
     _resolve,
 )
 
-__all__ = ["BuildConfig", "BuildStrategy", "BuildTask", "DynamicSpec", "KernelBuilder"]
+__all__ = [
+    "BuildConfig",
+    "BuildStrategy",
+    "BuildTask",
+    "DynamicSpec",
+    "KernelBuilder",
+    "triton_cache_scope",
+]
 
 REHEARSAL_ENV = "TLLM_KERNEL_BUILDER_REHEARSAL"
+
+
+def triton_cache_scope() -> str:
+    """The ``BuildConfig.share_scope`` of Triton kernel builds: this host and the directory Triton
+    keeps compiled kernels in, from which a process loads the kernels another process compiled."""
+    cache_dir = os.environ.get("TRITON_CACHE_DIR")
+    if not cache_dir:
+        from triton.runtime.cache import default_cache_dir
+
+        cache_dir = default_cache_dir()
+    return f"{os.uname().nodename}:{os.path.realpath(cache_dir)}"
 
 
 class BuildTask(NamedTuple):

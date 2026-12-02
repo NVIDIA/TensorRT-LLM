@@ -49,7 +49,14 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.kernel_builder import BuildConfig, BuildTask, DynamicSpec, KernelBuilder
+from tensorrt_llm._torch.kernel_builder import (
+    BuildConfig,
+    BuildStrategy,
+    BuildTask,
+    DynamicSpec,
+    KernelBuilder,
+    triton_cache_scope,
+)
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 
 from .msa_utils import check_decode_span_shape
@@ -1092,6 +1099,9 @@ _TENSOR_FIELDS = (
     "seq_lens",
     "output",
 )
+# The tensors whose alignment the producers do not specialize on (do_not_specialize_on_alignment):
+# a step's rows of them may start anywhere.
+_ALIGNMENT_FREE_FIELDS = ("block_table", "seq_lens")
 # Every other field but sm_scale, which Triton does not specialize on.
 _SCALAR_FIELDS = tuple(
     name for name in _DecodeCall._fields if name not in _TENSOR_FIELDS and name != "sm_scale"
@@ -1252,7 +1262,9 @@ def _batch_operands(call: _DecodeCall, topk: _Operand, total_q: int, local_total
 def _list_builds(call: _DecodeCall, topk: _Operand, total_q: int, shapes) -> list:
     """One build per distinct kernel compile of the batches in ``shapes``, as the
     ``(key, BuildTask)`` pairs ``KernelBuilder.prebuild`` takes."""
-    operands = [getattr(call, name) for name in _TENSOR_FIELDS] + [topk]
+    operands = [
+        getattr(call, name) for name in _TENSOR_FIELDS if name not in _ALIGNMENT_FREE_FIELDS
+    ] + [topk]
     if any(op.value.data_ptr() % 16 for op in operands):
         # A build compiles for aligned tensors; this call would not use its kernels.
         return []
@@ -1284,11 +1296,18 @@ def _list_builds(call: _DecodeCall, topk: _Operand, total_q: int, shapes) -> lis
             as_dtypes, plan, local_total_q, batch_topk, o, lse
         ):
             name = _KERNEL_NAMES[kernel]
-            # The runtime arguments as Triton specializes them; the constexprs and
-            # launch options by value.
+            # The runtime arguments as Triton specializes them, those it does not as None
+            # (two batches whose only difference is one of them launch the same kernel);
+            # the constexprs and launch options by value.
+            params = getattr(getattr(kernel, "fn", None), "params", ())
             key = (
                 name,
-                tuple(_specialization(arg) for arg in args),
+                tuple(
+                    None
+                    if i < len(params) and getattr(params[i], "do_not_specialize", False)
+                    else _specialization(arg)
+                    for i, arg in enumerate(args)
+                ),
                 tuple(sorted((option, str(value)) for option, value in kwargs.items())),
             )
             if key not in builds:
@@ -1313,12 +1332,16 @@ def _queue_builds(
     local_batch = total_q // call.decode_query_len
     largest = max(local_batch, max_num_requests or local_batch)
     # The batch-dependent top-k stride is left out, and so is the batch itself.
-    operands = [getattr(call, name) for name in _TENSOR_FIELDS]
-    operands.append(_Operand(topk.value, topk.strides[1:]))
+    operands = [(name, getattr(call, name)) for name in _TENSOR_FIELDS]
+    operands.append(("topk", _Operand(topk.value, topk.strides[1:])))
     signature = (
         tuple(
-            (op.value.dtype, op.value.data_ptr() % 16 == 0, tuple(map(_specialization, op.strides)))
-            for op in operands
+            (
+                op.value.dtype,
+                name in _ALIGNMENT_FREE_FIELDS or op.value.data_ptr() % 16 == 0,
+                tuple(map(_specialization, op.strides)),
+            )
+            for name, op in operands
         ),
         tuple(str(getattr(call, name)) for name in _SCALAR_FIELDS),
     )
@@ -1327,8 +1350,14 @@ def _queue_builds(
         signature,
         BuildConfig(
             (DynamicSpec("local_batch", tuple(range(1, largest + 1))),),
-            # A compile takes seconds, allocates no GPU memory and may run beside others on
+            # The launch policy follows the request count, so a step with a count no warmup
+            # forward had would compile while serving: the memory-profiling warmup's first call
+            # builds the kernels of every count, the ranks that share Triton's cache splitting
+            # them. A compile takes seconds, allocates no GPU memory and may run beside others on
             # threads of this process: in a rehearsal they run on the pass's build threads.
+            strategy=BuildStrategy.SHARED,
+            share_scope=triton_cache_scope,
+            use_build_pool_in_warmup=True,
             use_build_pool_in_rehearsal=True,
             thread_safe=True,
         ),
@@ -1375,10 +1404,12 @@ def minimax_m3_sparse_attn_decode(
     num_topk_chunks overrides the split-K factor and exists for tests: the
     merged result must not depend on it.
 
-    In a KernelBuilder rehearsal, a call has the kernels that calls with its
-    other arguments launch compiled on the pass's build threads, for every
-    batch of up to max_num_requests requests (only its own without it), leaves
-    output zero and launches nothing.
+    With KernelBuilder active, the first call with a set of other arguments has
+    the kernels that calls with those arguments launch built, for every batch of
+    up to max_num_requests requests (only its own without it): in a rehearsal on
+    the pass's build threads, after which it leaves output zero and launches
+    nothing; in a warmup's build pass on the build pool's worker processes,
+    before it launches its own.
     """
     total_q, num_heads, head_dim = q.shape
     num_kv_heads = int(k_paged.shape[1])
@@ -1577,7 +1608,9 @@ def prewarm_sparse_attn_decode(
 
     The scratch tensors are 16-byte aligned, as a step's q, output and top-k
     slices are when their rows are multiples of 16 bytes (MiniMax-M3's are).
-    Runs once per argument layout in a process, never under CUDA-graph
+    Every call passes max_num_requests: with KernelBuilder active, the first
+    has every request count's kernels built at once and the others find them
+    built. Runs once per argument layout in a process, never under CUDA-graph
     capture; returns the number of calls made.
     """
     if torch.cuda.is_current_stream_capturing():
@@ -1628,6 +1661,7 @@ def prewarm_sparse_attn_decode(
             sm_scale=sm_scale,
             output=_zeroed_rows(output, total_q),
             decode_query_len=decode_query_len,
+            max_num_requests=max_num_requests,
             **scales,
         )
     _PREWARMED_LAYOUTS.add(layout)
