@@ -436,6 +436,49 @@ def test_subdirectory_ownership_and_delegation(tmp_path: Path, case: str) -> Non
         assert message in result.stderr
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_component_dependencies(tmp_path: Path, missing: bool) -> None:
+    if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++")):
+        pytest.skip("CMake, Ninja, and a C++ compiler are required")
+    module = _REPO_ROOT / "cpp/cmake/modules/modeling_v2.cmake"
+    (tmp_path / "component.cpp").write_text("int component() { return 7; }\n")
+    (tmp_path / "consumer.cpp").write_text(
+        "#ifndef COMPONENT_USAGE\n#error Missing component usage requirements\n#endif\n"
+        "int component(); int main() { return component() == 7 ? 0 : 1; }\n"
+    )
+    declaration = "" if missing else "add_library(tllm::kernel_example ALIAS component)"
+    (tmp_path / "CMakeLists.txt").write_text(
+        f'''cmake_minimum_required(VERSION 3.27)
+project(native_component LANGUAGES CXX)
+include("{module.as_posix()}")
+add_library(component STATIC component.cpp)
+target_compile_definitions(component INTERFACE COMPONENT_USAGE)
+{declaration}
+_modeling_v2_check_deps(tllm::kernel_example)
+add_library(unit OBJECT consumer.cpp)
+_modeling_v2_apply_compile_deps(unit tllm::kernel_example)
+_modeling_v2_link_libraries(libraries tllm::kernel_example)
+add_executable(consumer $<TARGET_OBJECTS:unit>)
+target_link_libraries(consumer PRIVATE ${{libraries}})
+'''
+    )
+    build_dir = tmp_path / "build"
+    result = subprocess.run(
+        ["cmake", "-S", str(tmp_path), "-B", str(build_dir), "-G", "Ninja"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if missing:
+        assert result.returncode
+        assert "unknown kernel component 'tllm::kernel_example'" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        subprocess.run(["cmake", "--build", str(build_dir)], check=True, timeout=30)
+        executable = "consumer.exe" if sys.platform == "win32" else "consumer"
+        subprocess.run([str(build_dir / executable)], check=True, timeout=30)
+
+
 def test_torch_family_product_reuses_dependency_graph(tmp_path: Path) -> None:
     if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++", "nm")):
         pytest.skip("CMake, Ninja, a C++ compiler, and nm are required")
@@ -481,3 +524,72 @@ target_link_libraries(consumer PRIVATE product)
     symbols = subprocess.check_output(["nm", "-C", str(product)], text=True, timeout=30)
     assert " T dependency()" in symbols
     assert " T backend()" not in symbols
+
+
+@pytest.mark.parametrize("modeling_first", [True, False])
+def test_visual_gen_component_dependencies(tmp_path: Path, modeling_first: bool) -> None:
+    if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++", "g++")):
+        pytest.skip("CMake, Ninja, a C++ compiler, and g++ are required")
+    scope = tmp_path / "vg/catalog/example/csrc"
+    scope.mkdir(parents=True)
+    (scope / "binding.cpp").write_text(
+        "#ifndef COMPONENT_USAGE\n#error Missing component compile requirements\n#endif\n"
+        "int component(); int value = component();\n"
+    )
+    (scope / "CMakeLists.txt").write_text(
+        """set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_CXX_COMPILER_ID Clang)
+set(CMAKE_CUDA_HOST_COMPILER /original/clang++)
+set(CMAKE_CUDA_FLAGS "-lineinfo -Xcompiler=-fclang-abi-compat=17 --use_fast_math")
+add_visual_gen_native(ARCHS 80 SOURCES binding.cpp
+  DEPS tllm::kernel_example cublas flashmla)
+find_program(expected_host NAMES g++ REQUIRED)
+if(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL expected_host)
+  message(FATAL_ERROR "CUDA host compiler override did not reach the caller")
+endif()
+if(NOT CMAKE_CUDA_FLAGS STREQUAL "-lineinfo  --use_fast_math")
+  message(FATAL_ERROR "CUDA flags override did not reach the caller")
+endif()
+_modeling_v2_host_compiler(next_host next_flags cublas)
+if(next_host OR NOT next_flags STREQUAL CMAKE_CUDA_FLAGS)
+  message(FATAL_ERROR "Later calls must inherit the directory's CUDA flags")
+endif()
+"""
+    )
+    modeling = tmp_path / "modeling"
+    modeling.mkdir()
+    (modeling / "CMakeLists.txt").write_text("include(modeling_v2)\n")
+    (tmp_path / "vg/CMakeLists.txt").write_text(
+        "include(visual_gen)\nadd_subdirectory(catalog/example/csrc)\n"
+    )
+    directories = ("modeling", "vg") if modeling_first else ("vg", "modeling")
+    (tmp_path / "component.cpp").write_text("int component() { return 7; }\n")
+    (tmp_path / "CMakeLists.txt").write_text(
+        f'''cmake_minimum_required(VERSION 3.27)
+project(visual_gen_component LANGUAGES CXX)
+list(APPEND CMAKE_MODULE_PATH "{(_REPO_ROOT / "cpp/cmake/modules").as_posix()}")
+set(CMAKE_CUDA_ARCHITECTURES_ORIG 80)
+set(visual_gen_source_dir "${{CMAKE_CURRENT_SOURCE_DIR}}/vg")
+set(visual_gen_binary_dir "${{CMAKE_CURRENT_BINARY_DIR}}/lib")
+set(PROJECT_SOURCE_DIR "{(_REPO_ROOT / "cpp").as_posix()}")
+set(SHARED_TARGET facade)
+add_library(facade INTERFACE)
+add_library(component STATIC component.cpp)
+set_property(TARGET component PROPERTY POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(component INTERFACE COMPONENT_USAGE)
+add_library(tllm::kernel_example ALIAS component)
+add_library(cublas_stub INTERFACE)
+set(CUBLAS_LIB cublas_stub)
+add_custom_target(visual_gen_libs)
+add_subdirectory({directories[0]})
+add_subdirectory({directories[1]})
+'''
+    )
+    build_dir = tmp_path / "build"
+    for command in (
+        ["cmake", "-S", str(tmp_path), "-B", str(build_dir), "-G", "Ninja"],
+        ["cmake", "--build", str(build_dir)],
+    ):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert list((build_dir / "lib").glob("libth_visual_gen_catalog.*"))
