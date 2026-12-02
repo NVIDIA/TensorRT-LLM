@@ -595,6 +595,52 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
         stream,
     )
     assert torch.all(argmax_tokens_from_keys(keys_nv) == 0)
+    # NVFP4 add-base also applies alpha=-1 before adding base: cols 0..31 get -2+0=-2, col 32 gets 0+1=1.
+    alpha_nv.fill_(-1.0)
+    base_nv = torch.zeros((nv_m, nv_n), dtype=torch.bfloat16, device=device)
+    base_nv[:, 32] = 1.0
+    gemm_nv_ab = Sm100BlockScaledPersistentDenseGemmKernel(
+        16, (128, 128), (1, 1), argmax_out=True, argmax_add_base=True, argmax_mslots=0
+    )
+    ptrs_nv_ab = (
+        ptr(a_nv, cutlass.Float4E2M1FN, 32),
+        ptr(b_nv, cutlass.Float4E2M1FN, 32),
+        ptr(sfa_nv, cutlass.Float8E4M3FN, 16),
+        ptr(sfb_nv, cutlass.Float8E4M3FN, 16),
+        ptr(base_nv, cutlass.BFloat16, 2),
+        ptr(keys_nv, cutlass.Int64, 8),
+    )
+    compiled_nv_ab = cute.compile(
+        gemm_nv_ab.wrapper_argmax_base,
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int64(base_nv.stride(0)),
+        cutlass.Int32(0),
+        1,
+        *ptrs_nv_ab,
+        alpha_nv_cute,
+        clusters_1,
+        stream,
+        options="--opt-level 2",
+    )
+    compiled_nv_ab(
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int64(base_nv.stride(0)),
+        cutlass.Int32(0),
+        *ptrs_nv_ab,
+        alpha_nv_cute,
+        stream,
+    )
+    assert torch.all(argmax_tokens_from_keys(keys_nv) == 32)
 
     # 6. Direct __call__ rejects q_fp8_tensor in argmax_out mode.
     gemm_reject = Sm100BlockScaledPersistentDenseGemmKernel(32, (128, 128), (1, 1), argmax_out=True)
