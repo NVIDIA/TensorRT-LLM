@@ -240,6 +240,12 @@ class ProcessPoolExecutorSession(MpiSession):
             process.kill()
         self.mpi_pool.shutdown(wait=False, cancel_futures=True)
 
+    def abandon(self):
+        # The engine is dead, so a worker may never return. Interpreter exit
+        # joins the pool's manager thread, which waits on that worker, so
+        # kill it rather than leave it behind.
+        self.abort()
+
 
 class ErrorResponse(NamedTuple):
     client_id: int
