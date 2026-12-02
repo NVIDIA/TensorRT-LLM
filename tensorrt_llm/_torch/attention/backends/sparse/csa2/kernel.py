@@ -8266,6 +8266,120 @@ def stage_selected_rows(
     bmm2 = metadata.mla_bmm2_scale if fp8 else placeholder
     logical_int64 = logical.dtype == torch.int64
     table_ptr, table_rows, table_cols, table_stride, page_size, max_positions = table_args
+
+    sm103_op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
+    token = (id(scratch), scratch.get("serial"))
+    reuse = has_main and not compact and metadata.__dict__.get("_csa2_staged_group") == token
+    page_size_int = int(page_size)
+    page_size_pow2 = page_size_int > 0 and (page_size_int & (page_size_int - 1)) == 0
+    sm103_stage_ok = (
+        sm103_op is not None
+        and bool(sm103_op())
+        and fp8
+        and has_main
+        and dedup
+        and not premapped
+        and int(count) > 0
+        and swa_width <= 128
+        and 0 < main_width <= 512
+        and int(capacity) >= 128
+        and int(swa_pool.shape[0]) < (1 << 30)
+        and int(main_pool.shape[0]) < (1 << 30)
+        and page_size_pow2
+        and swa_slots.stride(1) == 1
+        and logical.stride(1) == 1
+        and not logical_int64
+        and main_mapping is not None
+        and isinstance(main_mapping[0], torch.Tensor)
+        and main_mapping[0].is_cuda
+        and main_mapping[0].dtype == torch.int32
+        and main_mapping[0].stride(1) == 1
+        and tags.stride(1) == 1
+        and row_slots.stride(1) == 1
+        and metadata.prepared_indices.stride(1) == 1
+        and metadata.swa_pool.data_ptr() % 32 == 0
+        and metadata.extra_pool.data_ptr() % 32 == 0
+        and swa_pool.data_ptr() % 16 == 0
+        and swa_pool.stride(0) % 16 == 0
+        and main_pool.data_ptr() % 16 == 0
+        and main_pool.stride(0) % 16 == 0
+    )
+    if sm103_stage_ok:
+        need_compact = compact or (not reuse) or scratch.get("_csa2_sm103_cd_token") != token
+        staged = metadata._csa2_staged_scales
+        slot = metadata.__dict__.get("_csa2_staged_slot", 0)
+        metadata._csa2_staged_slot = 1 - slot
+        metadata._csa2_staged_group = token
+        use_pdl = _pdl()
+        early = bank_extra != 0
+        fixup_q = fixup_scale = None
+        if q_fixup is not None:
+            fixup_q, fixup_scale = q_fixup
+            _check(
+                fixup_q.dtype == torch.float8_e4m3fn
+                and fixup_q.is_contiguous()
+                and fixup_q.numel() % 16 == 0
+                and fixup_q.data_ptr() % 16 == 0
+                and fixup_q.device == device
+                and fixup_scale.dtype == torch.float32
+                and fixup_scale.device == device,
+                "CSA2 staged Q rescale needs a contiguous 16-byte aligned E4M3 Q and an FP32 scale",
+            )
+        if need_compact:
+            req_c = requests if requests.is_contiguous() else requests.contiguous()
+            vis_c = visible if visible.is_contiguous() else visible.contiguous()
+            torch.ops.trtllm.csa2_stage_compact_dedup_sm103(
+                swa_slots,
+                logical,
+                req_c,
+                vis_c,
+                main_mapping[0],
+                tags,
+                row_slots,
+                scratch["own_blocks"],
+                metadata.prepared_lens,
+                metadata.prepared_indices,
+                int(count),
+                int(swa_width),
+                int(main_width),
+                int(capacity),
+                int(swa_pool.shape[0]),
+                int(main_pool.shape[0]),
+                page_size_int,
+                int(max_positions),
+                int(bank_extra),
+                bool(use_pdl),
+            )
+            scratch["_csa2_sm103_cd_token"] = token
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            swa_pool,
+            main_pool,
+            swa_slots,
+            row_slots,
+            tags,
+            scratch["own_blocks"],
+            metadata.swa_pool,
+            metadata.extra_pool,
+            metadata.prepared_counter,
+            quant,
+            staged,
+            q_dequant,
+            dequant,
+            bmm1,
+            bmm2,
+            int(count),
+            int(swa_width),
+            int(capacity),
+            int(slot),
+            float(softmax_scale),
+            not need_compact,
+            bool(early),
+            bool(use_pdl),
+            fixup_q,
+            fixup_scale,
+        )
+        return
+
     if compact:
         _launch(
             ("stage_compact", fp8, has_main, premapped, device.index),

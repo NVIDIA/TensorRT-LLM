@@ -68,6 +68,9 @@ def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> boo
     )
 
 
+_PENDING_PRE_MQA_FUSED: list | None = None
+
+
 def split_row_logits_heads(
     next_n: int, heads: int, requests: int, width: int, top_k: int, publish_k: int
 ) -> int:
@@ -3444,36 +3447,57 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # group's derivation of this very forward (serials are unique per prepare).
         if scratch.get("holder") != (group, serial):
             # A capture always records its own refresh so replays follow the live page
-            # tables and visible lengths. The upstream CuTe dispatcher already fuses these
-            # integer outputs and records its launch directly in the decode CUDA graph.
-            self._fill_indexer_descriptors(
-                table,
-                self.csa2_token_requests[decode_start:decode_end],
-                self.csa2_visible_lengths[layer_idx][decode_start:decode_end],
-                context_requests,
-                pages_per_source_page,
-                # The arena fits the largest owner; consumers of this owner
-                # read at most max_positions columns.
-                active_blocks[:, :owner_pages],
-                active_context,
-                active_visible,
-                active_valid[:, :owner_pages],
-                None if active_masked is None else active_masked[:, :owner_pages],
-            )
-            if split_heads:
-                # A request's last row sees its whole context.
-                request_context.copy_(active_context.view(-1, next_n)[:, -1])
-            if scratch["schedule_serials"].get(schedule_key) != serial:
-                schedule.copy_(
-                    get_paged_mqa_logits_metadata(
-                        request_context.view(-1, 1)
-                        if split_heads
-                        else active_context.view(-1, next_n),
-                        native_page_size,
-                        torch.cuda.get_device_properties(device).multi_processor_count,
-                    )
+            # tables and visible lengths. On SM103, _fill_indexer_descriptors fuses
+            # descriptors, request_context, and DeepGEMM's schedule into one launch.
+            num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+            emit_sched = scratch["schedule_serials"].get(schedule_key) != serial
+            fused_state = [
+                request_context if split_heads else None,
+                schedule if emit_sched else None,
+                int(next_n),
+                num_sms,
+                bool(split_heads),
+                int(native_page_size),
+                False,
+            ]
+            global _PENDING_PRE_MQA_FUSED
+            prev_pending = _PENDING_PRE_MQA_FUSED
+            _PENDING_PRE_MQA_FUSED = fused_state
+            try:
+                self._fill_indexer_descriptors(
+                    table,
+                    self.csa2_token_requests[decode_start:decode_end],
+                    self.csa2_visible_lengths[layer_idx][decode_start:decode_end],
+                    context_requests,
+                    pages_per_source_page,
+                    # The arena fits the largest owner; consumers of this owner
+                    # read at most max_positions columns.
+                    active_blocks[:, :owner_pages],
+                    active_context,
+                    active_visible,
+                    active_valid[:, :owner_pages],
+                    None if active_masked is None else active_masked[:, :owner_pages],
                 )
-                scratch["schedule_serials"][schedule_key] = serial
+            finally:
+                _PENDING_PRE_MQA_FUSED = prev_pending
+            if fused_state[6]:
+                if emit_sched:
+                    scratch["schedule_serials"][schedule_key] = serial
+            else:
+                if split_heads:
+                    # A request's last row sees its whole context.
+                    request_context.copy_(active_context.view(-1, next_n)[:, -1])
+                if emit_sched:
+                    schedule.copy_(
+                        get_paged_mqa_logits_metadata(
+                            request_context.view(-1, 1)
+                            if split_heads
+                            else active_context.view(-1, next_n),
+                            native_page_size,
+                            num_sms,
+                        )
+                    )
+                    scratch["schedule_serials"][schedule_key] = serial
             scratch["holder"] = (group, serial)
         self.csa2_indexer_k_cache = manager.get_index_pages(owner)
         self.csa2_indexer_block_table = active_blocks
@@ -3639,7 +3663,78 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """
         request_count, source_pages = table.shape
         page_capacity = active_blocks.shape[1]
+        count = active_blocks.shape[0]
         device = table.device
+        fused = _PENDING_PRE_MQA_FUSED
+        request_context = fused[0] if fused is not None else None
+        schedule = fused[1] if fused is not None else None
+        next_n = fused[2] if fused is not None else 1
+        num_sms = fused[3] if fused is not None else 0
+        split_heads = fused[4] if fused is not None else False
+        native_page_size = fused[5] if fused is not None else 64
+        sm103_op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
+        if (
+            sm103_op is not None
+            and bool(sm103_op())
+            and table.is_cuda
+            and request_count > 0
+            and table.dtype == torch.int32
+            and table.stride(1) == 1
+            and native_page_size == 64
+            and count > 0
+            and next_n >= 1
+            and count % next_n == 0
+            and (count // next_n) <= 256
+            and (
+                schedule is None
+                or (
+                    0 < num_sms <= 255
+                    and schedule.is_cuda
+                    and schedule.dtype == torch.int32
+                    and schedule.is_contiguous()
+                    and schedule.numel() == (num_sms + 1) * 2
+                )
+            )
+            and (not split_heads or request_context is not None)
+        ):
+            from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+            tok_req = (
+                token_requests
+                if token_requests.dtype == torch.int64
+                else token_requests.to(torch.int64)
+            )
+            if not tok_req.is_contiguous():
+                tok_req = tok_req.contiguous()
+            dec_vis = (
+                decode_visible
+                if decode_visible.dtype == torch.int64
+                else decode_visible.to(torch.int64)
+            )
+            if not dec_vis.is_contiguous():
+                dec_vis = dec_vis.contiguous()
+            torch.ops.trtllm.csa2_pre_mqa_metadata_sm103(
+                table,
+                tok_req,
+                dec_vis,
+                int(context_requests),
+                int(pages_per_source_page),
+                active_blocks,
+                active_context.view(-1),
+                active_visible,
+                active_valid,
+                active_masked,
+                request_context if split_heads else None,
+                schedule,
+                int(next_n),
+                int(num_sms),
+                256,
+                bool(split_heads),
+                bool(get_env_enable_pdl()),
+            )
+            if fused is not None:
+                fused[6] = True
+            return
         if table.is_cuda and request_count > 0:
             from . import kernel
 

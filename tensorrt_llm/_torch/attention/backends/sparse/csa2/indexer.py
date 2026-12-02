@@ -713,6 +713,7 @@ class CSA2Indexer(Indexer):
         is_prefill: bool,
         radix_aux_indices: Optional[torch.Tensor] = None,
         radix_aux_logits: Optional[torch.Tensor] = None,
+        sparse_blocks: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Select over sparse candidate logits whose columns map to ``logical_positions``.
 
@@ -720,31 +721,51 @@ class CSA2Indexer(Indexer):
         bound the TopK. Decode rows that one radix-select CTA holds run it and the mapping in one
         launch (``select_mapped_consumer_topk_``), ties at the k-th score lowest column first;
         larger decode batches on SM100/SM103 rank groups of 8 columns first
-        (``sparse_logits_topk_``, the same selection).
+        (``sparse_logits_topk_blocks_`` / ``sparse_logits_topk_``, the same selection).
         """
         if (
             not is_prefill
             and self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX
             and output_indices.shape[1] == self.top_k.top_k
-            and logical_positions.is_contiguous()
             and output_indices.is_contiguous()
         ):
-            if self._consumer_block_topk(logits, output_indices.shape[1]):
+            if (
+                sparse_blocks is not None
+                and self.sparse_block == 8
+                and self._consumer_block_topk(logits, output_indices.shape[1])
+            ):
                 from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
-                    sparse_logits_topk_,
+                    sparse_logits_topk_blocks_,
+                    sparse_logits_topk_blocks_supported,
                 )
 
-                return sparse_logits_topk_(
-                    logits,
-                    valid_counts,
-                    logical_positions,
-                    output_indices,
-                    pdl=get_env_enable_pdl(),
-                )
-            if fused_consumer_topk_supported(logits, output_indices.shape[1]):
-                return select_mapped_consumer_topk_(
-                    logits, valid_counts, logical_positions, output_indices
-                )
+                if sparse_logits_topk_blocks_supported(
+                    logits, sparse_blocks, output_indices.shape[1], output_indices
+                ):
+                    return sparse_logits_topk_blocks_(
+                        logits,
+                        valid_counts,
+                        sparse_blocks,
+                        output_indices,
+                        pdl=get_env_enable_pdl(),
+                    )
+            if logical_positions.is_contiguous():
+                if self._consumer_block_topk(logits, output_indices.shape[1]):
+                    from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+                        sparse_logits_topk_,
+                    )
+
+                    return sparse_logits_topk_(
+                        logits,
+                        valid_counts,
+                        logical_positions,
+                        output_indices,
+                        pdl=get_env_enable_pdl(),
+                    )
+                if fused_consumer_topk_supported(logits, output_indices.shape[1]):
+                    return select_mapped_consumer_topk_(
+                        logits, valid_counts, logical_positions, output_indices
+                    )
         self.select_prepared_scores(
             logits,
             output_indices,
@@ -1045,6 +1066,11 @@ class CSA2Indexer(Indexer):
                     metadata.csa2_indexer_visible_lengths if block_max is not None else None
                 ),
             )
+        if not emission_kwargs and block_max is None and self.n_heads == 32:
+            full_out = self._full_logits(metadata, q_data.squeeze(1), weights, q_scale)
+            if full_out is not None:
+                metadata._csa2_last_logits_masked = True
+                return full_out
         table = (
             metadata.csa2_indexer_masked_block_table
             if page_mask
@@ -1061,6 +1087,53 @@ class CSA2Indexer(Indexer):
             q_scale.view(requests, next_n, -1),
             page_mask=page_mask,
         )
+
+    def _full_logits(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        q_data: torch.Tensor,
+        weights: torch.Tensor,
+        q_scale: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """SM103 fused decode paged MQA logits + page mask in one CuTe DSL launch."""
+        from .full_logits import full_logits_, full_logits_applies, full_logits_covers
+
+        rows = q_data.shape[0]
+        next_n = metadata.csa2_indexer_next_n
+        whole_batch = not getattr(metadata, "csa2_indexer_split_heads", 0) and not (
+            self.options.use_cute_dsl_paged_mqa_logits and IS_CUTLASS_DSL_AVAILABLE
+        )
+        width = metadata.csa2_indexer_max_seq_len
+        if width < 512 or not full_logits_covers(rows, next_n, self.n_heads, whole_batch):
+            return None
+        pages = metadata.csa2_indexer_k_cache
+        q_c = q_data.contiguous()
+        sf_q = q_scale.reshape(rows, self.n_heads).contiguous()
+        w_c = weights.contiguous()
+        if self.head_dim != 128 or not full_logits_applies(q_c, sf_q, w_c, pages):
+            return None
+        logits = torch.empty(
+            (rows, -(-width // 256) * 256), dtype=torch.float32, device=q_c.device
+        )[:, :width]
+        num_reqs = rows // next_n
+        bt = (
+            metadata.csa2_indexer_block_table[0]
+            if num_reqs == 1
+            else metadata.csa2_indexer_block_table.view(num_reqs, next_n, -1)[:, 0]
+        )
+        full_logits_(
+            q_c,
+            sf_q,
+            w_c,
+            pages,
+            bt,
+            metadata.csa2_indexer_context_lengths.reshape(-1),
+            logits,
+            visible=metadata.csa2_indexer_visible_lengths[:rows],
+            valid=metadata.csa2_indexer_valid_pages[:rows],
+            num_reqs=num_reqs,
+        )
+        return logits
 
     def _candidate_prefill_tile_size(self, candidate_width: int) -> int:
         """Query tile for sparse candidate scoring over a request's shared prefix.
@@ -1417,6 +1490,7 @@ class CSA2Indexer(Indexer):
                     is_prefill=False,
                     radix_aux_indices=metadata.csa2_indexer_radix_aux_indices,
                     radix_aux_logits=metadata.csa2_indexer_radix_aux_logits,
+                    sparse_blocks=sparse_blocks[decode_start:],
                 )
             else:
                 self._paged_decode(
@@ -1469,7 +1543,7 @@ class CSA2Indexer(Indexer):
     def prefetches_candidates(self, metadata: CSA2TrtllmMetadata, count: int) -> bool:
         """Whether ``prefetch_candidate_pages`` applies to ``count`` decode rows: a candidate
         consumer's attention-TP decode on SM100/SM103 within the fused select's row range."""
-        from .reindex_select import _FUSED_SELECT_MAX_ROWS
+        from .reindex_select import fused_select_max_rows
 
         layer = self.layout.layer(self.layer_idx)
         decode_start, native = self._native_decode(metadata, count)
@@ -1478,7 +1552,7 @@ class CSA2Indexer(Indexer):
             and self.sparse_block > 0
             and native
             and decode_start == 0
-            and count <= _FUSED_SELECT_MAX_ROWS
+            and count <= fused_select_max_rows()
             and self._tp_selection_chain(metadata)
             and metadata.csa2_candidate_blocks.get(layer.candidate_source) is not None
             and metadata.csa2_candidate_counts.get(layer.candidate_source) is not None
@@ -1761,6 +1835,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_prior_capacity[self.layer_idx],
             )
         page_mask = not emission_kwargs and self._deepgemm_page_mask(metadata)
+        metadata._csa2_last_logits_masked = False
         logits = self._paged_mqa_logits(
             metadata,
             q_data[decode_start:].unsqueeze(1),
@@ -1770,6 +1845,8 @@ class CSA2Indexer(Indexer):
             emission_kwargs=emission_kwargs,
             block_max=block_max,
         )
+        if getattr(metadata, "_csa2_last_logits_masked", False):
+            page_mask = True
         if logits.shape[1] == 0:
             output[decode_start:].fill_(-1)
             return

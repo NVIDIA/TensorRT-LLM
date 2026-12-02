@@ -724,6 +724,23 @@ def _consumer_kernel_class():
     return MappedRadixTopKKernel
 
 
+def _sm103_mapped_radix_available(scores: torch.Tensor, top_k: int) -> bool:
+    op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
+    if op is None or not op():
+        return False
+    if not (scores.is_cuda and scores.dim() == 2 and scores.dtype == torch.bfloat16):
+        return False
+    width = scores.shape[1]
+    return bool(
+        top_k == 512
+        and 0 < width <= 16384
+        and width % 8 == 0
+        and scores.stride(1) == 1
+        and scores.stride(0) % 8 == 0
+        and scores.data_ptr() % 16 == 0
+    )
+
+
 def fused_consumer_topk_supported(scores: torch.Tensor, top_k: int) -> bool:
     """Whether ``select_mapped_consumer_topk_`` runs these scores: aligned rows that one CTA of the
     radix-select holds, BF16 or FP16 up to one SM wave of rows and BF16 rows of at most 16K
@@ -734,6 +751,8 @@ def fused_consumer_topk_supported(scores: torch.Tensor, top_k: int) -> bool:
     rows, width = scores.shape
     if rows == 0 or width == 0 or width % 32 or width > _MAX_COLUMNS:
         return False
+    if _sm103_mapped_radix_available(scores, top_k):
+        return True
     if scores.dtype not in (torch.bfloat16, torch.float16):
         return False
     vector = 32 // scores.element_size()
@@ -785,6 +804,11 @@ def select_mapped_consumer_topk_(
     counts = counts.reshape(-1)
     if not counts.is_contiguous():
         counts = counts.contiguous()
+    if _sm103_mapped_radix_available(scores, top_k):
+        torch.ops.trtllm.csa2_mapped_radix_topk_sm103(
+            scores, counts, positions, output, bool(get_env_enable_pdl())
+        )
+        return output
     import cutlass
     import cutlass.cute as cute
 
