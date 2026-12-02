@@ -2006,6 +2006,8 @@ class _TorchLLM(BaseLLM):
             target_ranks: int | list[int] | None = None) -> list[Any]:
         """Execute an RPC call on all GPU workers. Currently, this is only supported for RayExecutor.
 
+        Ray sleep must use :meth:`release` for group-wide coordination.
+
         Args:
             method (str): The name of the worker method to execute.
             args (tuple[Any, ...]): Positional arguments to pass to the worker method. Defaults to ().
@@ -2070,8 +2072,8 @@ class _TorchLLM(BaseLLM):
         return normalized
 
     @set_api_status("prototype")
-    def get_memory_report(self) -> list[str]:
-        """Explain where the GPU workers' memory is going, as readable reports.
+    def get_memory_report(self) -> list[dict]:
+        """Explain where the GPU workers' memory is going, as JSON-compatible records.
 
         Each report splits one worker process's GPU memory by purpose (KV
         cache, weights, runtime buffers, CUDA graphs, communication buffers,
@@ -2085,19 +2087,20 @@ class _TorchLLM(BaseLLM):
         and every other rank is listed as not gathered.
 
         Returns:
-            list[str]: One entry per rank, rank 0 first: its report, or one
-            line saying why there is none (not gathered, not answered in
+            list[dict]: One record per rank, rank 0 first, with status and
+            byte counts, or a reason when unavailable (not gathered, not answered in
             time, or the report could not be built). With
             ``encode_only=True`` the encoder runs in this process, and the one
             entry is this process's report.
         """
         if self._encode_only:
-            from tensorrt_llm._torch.memory.monitor.triggers import report_now
+            from tensorrt_llm._torch.memory.monitor.triggers import (
+                report_now, unavailable_report)
 
-            report = report_now(tag="on_demand", force=True, save=False)
+            report = report_now(tag="on_demand", rank=0, force=True, save=False)
             return [
-                report or
-                "rank 0: the report could not be built; see this process's log"
+                report or unavailable_report(
+                    0, "the report could not be built; see this process's log")
             ]
         replies = self._collective_rpc("get_memory_report")
         return [
@@ -2110,7 +2113,7 @@ class _TorchLLM(BaseLLM):
 
         Returns:
             tensorrt_llm.llmapi.llm_args.RuntimeMemoryStatus: The reconciled
-            state reported by the runtime workers.
+            worker state, or the Ray driver's group gate during a transition.
         """
         self._check_runtime_memory_enabled()
         replies = self._collective_rpc("get_memory_status")
@@ -2144,7 +2147,17 @@ class _TorchLLM(BaseLLM):
         self._check_runtime_memory_enabled()
         normalized = self._normalize_runtime_memory_tags(
             tags, default_tags=_RUNTIME_MEMORY_TYPES)
-        self._collective_rpc("sleep", ([tag.value for tag in normalized], ))
+        sleep_tags = [tag.value for tag in normalized]
+        if self._orchestrator_type == "ray":
+            if self._encode_only:
+                raise RuntimeError(
+                    "release() is not available when encode_only=True.")
+            sleep = getattr(self._executor, "sleep", None)
+            if not callable(sleep):
+                raise ValueError("release() requires an active Ray executor.")
+            sleep(sleep_tags)
+        else:
+            self._collective_rpc("sleep", (sleep_tags, ))
 
     @set_api_status("prototype")
     def resume(

@@ -333,7 +333,7 @@ class TestMoeConfigPerLayerDynamicEplb:
                           MoePerLayerDynamicLoadBalancerConfig)
         assert config.backend == "MEGAMOE_CUTEDSL"
         assert config.load_balancer.auxiliary_sms == 4
-        assert config.load_balancer.helper_slot_mode == "per_layer_resident"
+        assert config.load_balancer.helper_slot_mode == "shared_banks"
 
     @pytest.mark.parametrize(
         "num_experts, message",
@@ -423,18 +423,71 @@ class TestMoeConfigPerLayerDynamicEplb:
                           "helper_slot_mode": "shared_banks",
                       })
 
-    def test_per_layer_dynamic_disables_decode_cuda_graph(self) -> None:
-        args = TorchLlmArgs(
-            model=llama_model_path,
-            moe_config={"load_balancer": self._per_layer_dynamic()})
+    @pytest.mark.parametrize("helper_slot_mode",
+                             ["per_layer_resident", "shared_banks"])
+    def test_per_layer_dynamic_disables_decode_cuda_graph(
+            self, helper_slot_mode: str) -> None:
+        args = TorchLlmArgs(model=llama_model_path,
+                            moe_config={
+                                "load_balancer":
+                                dict(self._per_layer_dynamic(),
+                                     helper_slot_mode=helper_slot_mode)
+                            })
+        assert args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.DISABLED
         assert args.cuda_graph_config is None
 
-    def test_per_layer_dynamic_rejects_prefill_cuda_graph(self) -> None:
-        with pytest.raises(ValidationError, match="prefill CUDA graphs"):
+    @pytest.mark.parametrize("prefill_options", [
+        {
+            "prefill_cuda_graph_backend": PrefillCudaGraphBackend.PIECEWISE
+        },
+        {
+            "torch_compile_config": {
+                "enable_piecewise_cuda_graph": True
+            }
+        },
+    ])
+    def test_per_layer_dynamic_rejects_piecewise_prefill(
+            self, prefill_options: dict) -> None:
+        with pytest.raises(ValidationError,
+                           match="piecewise prefill CUDA graphs"):
             TorchLlmArgs(
                 model=llama_model_path,
-                prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE,
-                moe_config={"load_balancer": self._per_layer_dynamic()})
+                moe_config={"load_balancer": self._per_layer_dynamic()},
+                **prefill_options)
+
+    @pytest.mark.parametrize(
+        ("tokens", "attention_dp", "helper_slot_mode", "valid"), [
+            ([8192], True, None, True),
+            (None, True, None, False),
+            ([], True, None, False),
+            ([4096], True, None, False),
+            ([4096, 8192], True, None, False),
+            ([8192, 8192], True, None, False),
+            ([8192], False, None, False),
+            ([8192], True, "shared_banks", True),
+        ])
+    def test_per_layer_dynamic_breakable_prefill(self, tokens: list[int] | None,
+                                                 attention_dp: bool,
+                                                 helper_slot_mode: str | None,
+                                                 valid: bool) -> None:
+        load_balancer = self._per_layer_dynamic()
+        if helper_slot_mode is not None:
+            load_balancer["helper_slot_mode"] = helper_slot_mode
+        options = dict(
+            model=llama_model_path,
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            prefill_capture_num_tokens=tokens,
+            enable_attention_dp=attention_dp,
+            moe_config={"load_balancer": load_balancer})
+        if not valid:
+            with pytest.raises(ValidationError,
+                               match="with breakable prefill requires"):
+                TorchLlmArgs(**options)
+            return
+        args = TorchLlmArgs(**options)
+        assert args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+        assert args.prefill_capture_num_tokens == tokens
+        assert args.cuda_graph_config is None
 
     def test_legacy_yaml_defaults_to_standard_mode(self,
                                                    tmp_path: Path) -> None:
@@ -7179,6 +7232,7 @@ class TestDSparkConfidenceScheduling:
             guided_decoding_backend=None,
             enable_lora=False,
             lora_config=None,
+            enable_locality_domains=False,
             sparse_attention_config=None,
             pipeline_parallel_size=1,
             context_parallel_size=1,
@@ -7186,12 +7240,11 @@ class TestDSparkConfidenceScheduling:
         values.update(overrides)
         return SimpleNamespace(**values)
 
-    def test_confidence_environment_rejects_standalone_dspark(self):
+    def test_confidence_environment_accepts_standalone_dspark(self):
+        # Whether the target is validated for it is the model loader's check.
         environment = self._environment(speculative_config=SimpleNamespace(
             draft_is_embedded_in_target=False))
-        with pytest.raises(ValueError,
-                           match="only the embedded DeepSeek-V4 draft"):
-            TorchLlmArgs._validate_dspark_confidence_environment(environment)
+        TorchLlmArgs._validate_dspark_confidence_environment(environment)
 
     @pytest.mark.parametrize(
         ("overrides", "message"),
@@ -7211,6 +7264,9 @@ class TestDSparkConfidenceScheduling:
             ({
                 "enable_lora": True
             }, "does not yet support LoRA"),
+            ({
+                "enable_locality_domains": True
+            }, "does not yet support locality domains"),
             ({
                 "pipeline_parallel_size": 2
             }, "does not yet support pipeline parallelism"),

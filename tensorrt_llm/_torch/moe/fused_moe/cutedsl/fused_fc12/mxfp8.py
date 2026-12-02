@@ -14,10 +14,12 @@
 # limitations under the License.
 """TrtllmCutedslFusedFc12Mxfp8Impl: ``trtllm.cutedsl.fused_fc12.mxfp8``.
 
-FC1+FC2-fused CuteDSL MXFP8 MoE backend for Rubin (SM107). One persistent kernel
-(``trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin``) does gather + FC1
-GEMM + SwiGLU + MXFP8 requant + FC2 GEMM + top-k finalize (scatter-add into
-``moe_output``): W8A8 e4m3 x e4m3 with UE8M0 1x32 block scales.
+FC1+FC2-fused CuteDSL MXFP8 MoE backend for Rubin (SM107) and Blackwell
+(SM100/SM103). One persistent kernel
+(``trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin``, or its SM100 port
+``..._blackwell``) does gather + FC1 GEMM + SwiGLU + MXFP8 requant + FC2 GEMM +
+top-k finalize (scatter-add into ``moe_output``): W8A8 e4m3 x e4m3 with UE8M0
+1x32 block scales.
 
 Its weights are the Cutlass MXFP8 layout plus a gate/up interleave of FC1
 (``MXFP8CuteDslFusedMoEMethod``). The kernel is a separate copy of the fused
@@ -25,6 +27,8 @@ FC12 kernel the NVFP4 leaf runs, so the two share no code here.
 """
 
 import torch
+
+from tensorrt_llm._utils import get_sm_version
 
 from .....autotuner import AutoTuner
 from .....cute_dsl_utils import MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS
@@ -87,11 +91,11 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             routing_scales_dtype=torch.float32,
             run_moe_requires_coresident_grid=True,
         ),
-        doc="Rubin (SM107) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent "
-        "CuTe DSL grouped GEMM.",
+        doc="Rubin (SM107) / Blackwell (SM100/SM103) MXFP8 fused FC1 + SwiGLU + FC2 + "
+        "finalize persistent CuTe DSL grouped GEMM.",
     )
 
-    sm_support = SmSupport(allowed=frozenset({107}))
+    sm_support = SmSupport(allowed=frozenset({100, 103, 107}))
     # The kernel writes a bfloat16 output.
     supported_dtypes = BF16_ONLY
 
@@ -130,7 +134,8 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
     # ------------------------------------------------------------------
     @classmethod
     def can_implement(cls, p: MoEProblem, d: MoEDeployment) -> MoEEligibility:
-        """MXFP8 on Rubin (SM107) with a CuTe DSL build that has the fused FC12 kernel."""
+        """MXFP8 on Rubin (SM107) or Blackwell (SM100/SM103), with a CuTe DSL build
+        that has the fused FC12 kernel for that architecture."""
         for verdict in (
             check_quant_matches_identity(cls, p),
             check_sm(cls, d),
@@ -189,19 +194,30 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
                 f"{cls.__name__} only has a fused-finalize FC2",
             )
 
-        # Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path.
-        for dep, needs in (
-            (MoEDep.CUTEDSL_RUBIN, "the Rubin helpers"),
-            (
-                MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN,
-                "the cutlass.memory / cutlass.tensor_utils submodules",
-            ),
-        ):
+        # Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path; the
+        # SM100 port needs the same submodules plus the Blackwell helpers.
+        if d.env.sm == 107:
+            deps = (
+                (MoEDep.CUTEDSL_RUBIN, "the Rubin helpers"),
+                (
+                    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN,
+                    "the cutlass.memory / cutlass.tensor_utils submodules",
+                ),
+            )
+        else:
+            deps = (
+                (
+                    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,
+                    "the cutlass.memory / cutlass.tensor_utils submodules and Blackwell helpers",
+                ),
+            )
+        for dep, needs in deps:
             if not d.env.has_dep(dep):
                 return _reject(
                     MoERejectReason.DEP_MISSING,
-                    f"{cls.__name__} requires a CuTe DSL build with {needs}; install "
-                    "the nvidia-cutlass-dsl version pinned in requirements.txt",
+                    f"{cls.__name__} on SM{d.env.sm} requires a CuTe DSL build with "
+                    f"{needs}; install the nvidia-cutlass-dsl version pinned in "
+                    "requirements.txt",
                 )
 
         return MoEEligibility.ok()
@@ -255,6 +271,9 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         self.tune_max_num_tokens = moe_tune_max_num_tokens(
             model_config, self.num_slots, routing_method.get_experts_per_token()
         )
+        # SM107 runs the Rubin kernel, SM100/SM103 its Blackwell port; both ops
+        # share the input contract.
+        self._sm_version = get_sm_version()
         self._init_output_memset_and_locality_domain(model_config)
         self._weights_created = False
         if not model_config.skip_create_weights_in_init:
@@ -300,9 +319,14 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         one E8M0 scale per 32 elements in linear order. ``can_implement``
         already requires ``hidden % 512 == 0``, so the hidden size needs no
         check here.
+
+        Only the Rubin kernel fuses the quantization into its reset launch;
+        the Blackwell op quantizes raw input in a separate launch, so on
+        SM100/SM103 the native quantizer is used directly.
         """
         return (
-            x.dtype in (torch.bfloat16, torch.float16)
+            self._sm_version == 107
+            and x.dtype in (torch.bfloat16, torch.float16)
             and x.dim() == 2
             and x.is_contiguous()
             and x.data_ptr() % 16 == 0
@@ -318,8 +342,10 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         are always produced in the linear layout, which is also what post-quant
         communication transports. With ``post_quant_comm=False`` (no
         communication, or after a pre-quant dispatch), a small enough input is
-        left raw: the op quantizes it in its workspace-reset launch, saving
-        the separate quantize launch.
+        left raw on Rubin (SM107): the op quantizes it in its workspace-reset
+        launch, saving the separate quantize launch. On Blackwell
+        (SM100/SM103) the input is always quantized here (see
+        ``_fuses_input_quant``).
 
         Args:
             x: ``[num_tokens, hidden_size]`` bfloat16 activations.
@@ -501,10 +527,11 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         # The fused finalize scatter-adds into moe_output, so the rows this
         # rank produces must be zero on entry. In the dense case (the same
         # condition under which moe_output_memset_inplace falls back to a full
-        # cudaMemsetAsync) the fused op clears the whole output inside its
-        # workspace reset launch, saving the memset launch. Alltoall with
+        # cudaMemsetAsync) the fused op clears the whole output itself: on
+        # SM107 inside its workspace reset launch, saving the memset launch;
+        # on SM100/SM103 with a full memset ahead of the kernel. Alltoall with
         # ep > top_k keeps the sparse row memset, and so does an output past
-        # the reset kernel's Int32 element count.
+        # the Rubin reset kernel's Int32 element count.
         zero_output_in_kernel = (
             not enable_alltoall or self.mapping.moe_ep_size <= effective_top_k
         ) and moe_output.numel() <= self._ZERO_OUTPUT_MAX_ELEMENTS
@@ -521,9 +548,14 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             )
 
         fc_alpha, fc1_norm_const = self._fused_fc12_constants(x.device)
+        fused_fc12_op = (
+            torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin
+            if self._sm_version == 107
+            else torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell
+        )
         # The block scales are stored int32-packed (4 UE8M0 per int32 along
         # K); the kernel reads them as a [E, N, K/32] byte matrix.
-        torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(
+        fused_fc12_op(
             input=x,
             fc1_weight=self.w3_w1_weight,
             input_scale=x_sf,
