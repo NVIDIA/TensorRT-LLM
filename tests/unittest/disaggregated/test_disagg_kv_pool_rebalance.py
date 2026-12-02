@@ -616,10 +616,28 @@ def test_resize_ends_before_other_errors_propagate():
 @pytest.mark.parametrize("agent_available", [True, False])
 def test_failed_agent_counts_as_inflight(agent_available):
     """The drain waits out NIXL agent recovery: it replaces the agent and its registrations."""
-    x = object.__new__(KvCacheTransceiverV2)
-    x._send_sessions, x._recv_sessions = {}, {}
+    x = _idle_transceiver()
     x._transfer_worker = types.SimpleNamespace(agent_available=agent_available)
     assert x.has_inflight_transfers() is not agent_available
+
+
+def _idle_transceiver():
+    x = object.__new__(KvCacheTransceiverV2)
+    x._send_sessions, x._recv_sessions = {}, {}
+    x._cancelled_receive_fences, x._cancelled_gen_receives = {}, {}
+    x._fatal_gen_admissions = {}
+    return x
+
+
+@pytest.mark.parametrize(
+    "attr", ["_cancelled_receive_fences", "_cancelled_gen_receives", "_fatal_gen_admissions"]
+)
+def test_cancelled_gen_receive_counts_as_inflight(attr):
+    """A cancelled receive's pages may still be written until its fence retires."""
+    x = _idle_transceiver()
+    assert not x.has_inflight_transfers()
+    setattr(x, attr, {7: object()})
+    assert x.has_inflight_transfers()
 
 
 @pytest.mark.parametrize("fail", [False, True])

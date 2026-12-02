@@ -1890,10 +1890,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return None
 
     def has_inflight_transfers(self) -> bool:
-        # A failed agent counts too: its recovery replaces the agent and re-registers every
-        # region, which a resize must not overlap. _agent_failed is set by the fence before
-        # recovery starts and cleared only by a completed one.
-        return bool(self._send_sessions or self._recv_sessions) or not self._local_agent_ready()
+        # A cancelled generation receive outlives its session: its fence and group vote stay
+        # until remote writes into its pages are proven over, and a resize must not move those
+        # pages first (check_gen_transfer_complete covers receive sessions, fences, votes and
+        # fatal admissions). A failed agent counts too: its recovery replaces the agent and
+        # re-registers every region, which a resize must not overlap. _agent_failed is set by
+        # the fence before recovery starts and cleared only by a completed one.
+        return (
+            bool(self._send_sessions)
+            or not self.check_gen_transfer_complete()
+            or not self._local_agent_ready()
+        )
 
     def has_gen_first_receives(self) -> bool:
         return any(
