@@ -574,6 +574,14 @@ class LinearMethodBase(ABC):
     # that would otherwise quantize one activation once above several Linears
     # (fused gate/up, shared q/k/v) must stand down for those.
     requires_unquantized_activation: ClassVar[bool] = False
+    # Checkpoint dtype of a weight that is already quantized for this method,
+    # and the weight scales such a weight must be loaded with. A method that
+    # lists no scale is not checked by process_weights_after_loading().
+    quantized_weight_dtype: ClassVar[Optional[torch.dtype]] = None
+    required_weight_scales: ClassVar[tuple[str, ...]] = ()
+    # Scales that a fused finalize reads from the staging of every shard, so a
+    # quantized weight of one shard needs them from all shards of the same load.
+    fused_staged_weight_scales: ClassVar[tuple[str, ...]] = ()
 
     @abstractmethod
     def create_weights(self, module: Linear, in_features: int,
@@ -656,6 +664,89 @@ class LinearMethodBase(ABC):
         """
         return None
 
+    def _record_loaded_weight_scales(
+            self,
+            module: Linear,
+            weights: List[Dict],
+            weight_scale_key: str = "weight_scale") -> None:
+        """Record, per shard, the quantized weight and the weight scales of one load call.
+
+        The record lives on the module from the first load call to the next
+        process_weights_after_loading() or pre_reload_weights(), so a weight
+        and its scales may arrive in separate partial loads.
+
+        Args:
+            module: Linear that ``weights`` is loaded into.
+            weights: One checkpoint dict per shard, in the order of the weight
+                mode's shard keys.
+            weight_scale_key: Checkpoint key that the loader reads
+                ``weight_scale`` from.
+        """
+        shard_keys = module.weights_loading_config.weight_mode.shard_keys or [
+            None
+        ]
+        record = getattr(module, "tmp_weight_scale_record", None)
+        if record is None:
+            record = {}
+            module.tmp_weight_scale_record = record
+        for shard_key, w in zip(shard_keys, weights):
+            loaded = record.setdefault(shard_key, set())
+            # A weight of another dtype is not quantized yet and has no scale.
+            if "weight" in w and getattr(w["weight"], "dtype",
+                                         None) == self.quantized_weight_dtype:
+                loaded.add("weight")
+            for name in self.required_weight_scales:
+                key = weight_scale_key if name == "weight_scale" else name
+                if key in w:
+                    loaded.add(name)
+
+    def _check_loaded_weight_scales(self, module: Linear) -> None:
+        """Raise if a quantized weight was loaded without a weight scale it needs.
+
+        Reads the record of _record_loaded_weight_scales() and clears it. A
+        module that holds no record, such as one whose parameters were filled
+        without load_weights(), passes.
+
+        Raises:
+            ValueError: A shard received a weight stored as
+                ``quantized_weight_dtype`` and not every scale of
+                ``required_weight_scales``. The message names each missing
+                scale and, for a fused layer, its shards.
+        """
+        record = getattr(module, "tmp_weight_scale_record", None)
+        if record is None:
+            return
+        delattr(module, "tmp_weight_scale_record")
+        weight_shards = [
+            shard_key for shard_key, loaded in record.items()
+            if "weight" in loaded
+        ]
+        if not weight_shards:
+            return
+        all_shards = module.weights_loading_config.weight_mode.shard_keys or [
+            None
+        ]
+        missing = []
+        for name in self.required_weight_scales:
+            shards = (all_shards if name in self.fused_staged_weight_scales else
+                      weight_shards)
+            absent = [
+                shard_key for shard_key in shards
+                if name not in record.get(shard_key, ())
+            ]
+            if absent == [None]:
+                missing.append(name)
+            elif absent:
+                missing.append(f"{name} for shard " +
+                               ", ".join(f"'{shard_key}'"
+                                         for shard_key in absent))
+        if missing:
+            raise ValueError(
+                f"{type(self).__name__} load is missing "
+                f"{' and '.join(missing)}: a weight stored as "
+                f"{self.quantized_weight_dtype} must be loaded with its weight "
+                f"scales")
+
     @abstractmethod
     def load_weights_vanilla(self,
                              module: Linear,
@@ -692,6 +783,7 @@ class LinearMethodBase(ABC):
         """
         Process quantization weights and scales after loading weights.
         """
+        self._check_loaded_weight_scales(module)
         weight_mode = module.weights_loading_config.weight_mode
         if weight_mode == WeightMode.VANILLA:
             self.process_weights_after_loading_vanilla(module)
@@ -726,6 +818,9 @@ class LinearMethodBase(ABC):
         """
         Pre-reload weights for the linear layer.
         """
+        # Nothing loaded before a reload counts for the loads after it.
+        if hasattr(module, "tmp_weight_scale_record"):
+            delattr(module, "tmp_weight_scale_record")
         for param_name, metadata in module.rebuild_tensor_metadata.items():
             # Extract meta tensor from metadata dict
             meta_tensor = metadata['meta']
@@ -926,6 +1021,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
 class FP8QDQLinearMethod(UnquantizedLinearMethod):
 
     supports_nccl_symmetric_memory_window_output: ClassVar[bool] = True
+    quantized_weight_dtype: ClassVar[Optional[
+        torch.dtype]] = torch.float8_e4m3fn
+    required_weight_scales: ClassVar[tuple[str, ...]] = ("weight_scale", )
+    # rescale_fused_weights() reads tmp_weight_scales of every shard.
+    fused_staged_weight_scales: ClassVar[tuple[str, ...]] = ("weight_scale", )
 
     def get_static_input_scale(self, module: Linear) -> Optional[torch.Tensor]:
         if module.input_scale is not None and not module.force_dynamic_quantization:
@@ -1121,6 +1221,7 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
                              allow_partial_loading: bool = False) -> None:
         super().load_weights_vanilla(
             module, weights, allow_partial_loading=allow_partial_loading)
+        self._record_loaded_weight_scales(module, weights)
         input_scale, weight_scale = self.load_weight_scales(weights)
         if input_scale:
             copy_weight(module.input_scale, input_scale[None])
@@ -1150,6 +1251,7 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
         # Parent class handles weight loading
         super().load_weights_fused_qkv_linear(
             module, weights, allow_partial_loading=allow_partial_loading)
+        self._record_loaded_weight_scales(module, weights)
         weight_mode = module.weights_loading_config.weight_mode
         if not hasattr(module, "tmp_input_scales"):
             module.tmp_input_scales = torch.empty(
@@ -1290,6 +1392,7 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
         # Parent class handles weight loading
         super().load_weights_fused_gate_up_linear(
             module, weights, allow_partial_loading=allow_partial_loading)
+        self._record_loaded_weight_scales(module, weights)
         weight_mode = module.weights_loading_config.weight_mode
         if not hasattr(module, "tmp_input_scales"):
             module.tmp_input_scales = torch.empty(
@@ -1363,6 +1466,9 @@ class W8A16FP8LinearMethod(FP8QDQLinearMethod):
 class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
 
     supports_nccl_symmetric_memory_window_output: ClassVar[bool] = True
+    quantized_weight_dtype: ClassVar[Optional[
+        torch.dtype]] = torch.float8_e4m3fn
+    required_weight_scales: ClassVar[tuple[str, ...]] = ("weight_scale", )
 
     # When True, use tunable_fp8_per_token_quant (AutoTuner selects TRT-LLM vs
     # vectorized kernel). Visual gen pipelines set this to True before model
@@ -1459,6 +1565,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
         super().load_weights_vanilla(
             module, weights, allow_partial_loading=allow_partial_loading)
         scale_name = self._get_scale_name(weights)
+        self._record_loaded_weight_scales(module, weights, scale_name)
         if scale_name in weights[0]:
             weight_scale = module.load_shard(weights[0], scale_name)
             # compressed-tensors stores per-channel weight scales as [out, 1];
@@ -1479,6 +1586,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
             module, weights, allow_partial_loading=allow_partial_loading)
 
         scale_name = self._get_scale_name(weights)
+        self._record_loaded_weight_scales(module, weights, scale_name)
         q_scale = module.load_shard(weights[0], scale_name, name='q')
         k_scale = module.load_shard(weights[1], scale_name, name='k')
         v_scale = module.load_shard(weights[2], scale_name, name='v')
@@ -1504,6 +1612,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
             module, weights, allow_partial_loading=allow_partial_loading)
 
         scale_name = self._get_scale_name(weights)
+        self._record_loaded_weight_scales(module, weights, scale_name)
         gate_scale = module.load_shard(weights[0], scale_name, name='gate')
         up_scale = module.load_shard(weights[1], scale_name, name='up')
 
@@ -1524,6 +1633,9 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
 
     # fp8_block_scaling_gemm does not support writing into an NCCL window buffer.
     supports_nccl_symmetric_memory_window_output: ClassVar[bool] = False
+    quantized_weight_dtype: ClassVar[Optional[
+        torch.dtype]] = torch.float8_e4m3fn
+    required_weight_scales: ClassVar[tuple[str, ...]] = ("weight_scale", )
 
     def get_tp_alignment(self, tp_mode, quant_config=None):
         return 128
@@ -1734,6 +1846,7 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             module, weights, allow_partial_loading=allow_partial_loading)
 
         scale_name = self._get_scale_name(weights)
+        self._record_loaded_weight_scales(module, weights, scale_name)
         if scale_name in weights[0]:
             full_weight_scale = weights[0][scale_name]
             # modelopt fp8_pb_wo can have 2 extra singleton dimensions
@@ -1774,6 +1887,7 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             module, weights, allow_partial_loading=allow_partial_loading)
 
         scale_name = self._get_scale_name(weights)
+        self._record_loaded_weight_scales(module, weights, scale_name)
         # modelopt fp8_pb_wo can have 2 extra singleton dimensions
         full_scales = [
             w[scale_name] if scale_name in w else None for w in weights[:3]
@@ -1805,6 +1919,7 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             module, weights, allow_partial_loading=allow_partial_loading)
 
         scale_name = self._get_scale_name(weights)
+        self._record_loaded_weight_scales(module, weights, scale_name)
         full_scales = [
             w[scale_name] if scale_name in w else None for w in weights[:2]
         ]
@@ -1919,6 +2034,12 @@ class NVFP4LinearMethod(LinearMethodBase):
     # hardware-bound to 16; the weight-only subclass widens this.
     supported_scaling_vector_sizes: ClassVar[tuple[int, ...]] = (
         fp4_utils.NVFP4_SF_VEC_SIZE, )
+    quantized_weight_dtype: ClassVar[Optional[
+        torch.dtype]] = fp4_utils.float4_e2m1x2
+    required_weight_scales: ClassVar[tuple[str, ...]] = ("weight_scale",
+                                                         "weight_scale_2")
+    # The fused finalizes read tmp_nvfp4_weight_scales of every shard.
+    fused_staged_weight_scales: ClassVar[tuple[str, ...]] = ("weight_scale", )
 
     # Temporary workaround which will be resolved by TRTLLM-11958
     # When True, use tunable_fp4_quantize (AutoTuner selects TRTLLM vs
@@ -2161,6 +2282,7 @@ class NVFP4LinearMethod(LinearMethodBase):
                        None for vanilla (single weight).
         """
         device = torch.device("cuda")
+        self._record_loaded_weight_scales(module, weights)
 
         scale_span = (module.scaling_vector_size
                       if module.tp_mode == TensorParallelMode.ROW else 1)
@@ -2234,6 +2356,10 @@ class NVFP4LinearMethod(LinearMethodBase):
         # Compute scaling factor and alpha required by GEMM kernels
         # For dynamic activation quantization, input_scale may be None (computed at runtime)
         if input_scale is not None:
+            if weight_scale_2 is None:
+                raise ValueError(
+                    f"{type(self).__name__} load is missing weight_scale_2: "
+                    f"alpha is computed from input_scale and weight_scale_2")
             alpha = input_scale.float() * weight_scale_2.float()
             # modelopt ckpt stores amax/(448*6), convert to (448*6)/amax
             input_scale = 1.0 / input_scale
@@ -2243,6 +2369,27 @@ class NVFP4LinearMethod(LinearMethodBase):
 
         return input_scale, weight_scale_2.float(
         ) if weight_scale_2 is not None else None, alpha
+
+    def _staged_fused_weight_scales(self, module: Linear) -> List[torch.Tensor]:
+        """The staged block scales of a fused layer, one per shard, in shard order.
+
+        Raises:
+            ValueError: A shard has no staged ``weight_scale``.
+        """
+        shard_keys = module.weights_loading_config.weight_mode.shard_keys
+        missing = [
+            shard_key for shard_key in shard_keys
+            if shard_key not in module.tmp_nvfp4_weight_scales
+        ]
+        if missing:
+            raise ValueError(
+                f"{type(self).__name__} fused load is missing weight_scale "
+                f"for shard " + ", ".join(f"'{shard_key}'"
+                                          for shard_key in missing))
+        return [
+            module.tmp_nvfp4_weight_scales[shard_key]
+            for shard_key in shard_keys
+        ]
 
     def _cleanup_nvfp4_tmp_attrs(self,
                                  module: Linear,
@@ -2353,11 +2500,7 @@ class NVFP4LinearMethod(LinearMethodBase):
             return
 
         # Cat + interleave per-shard weight_scales
-        weight_mode = module.weights_loading_config.weight_mode
-        ordered_scales = [
-            module.tmp_nvfp4_weight_scales[key]
-            for key in weight_mode.shard_keys
-        ]
+        ordered_scales = self._staged_fused_weight_scales(module)
         weight_scale = torch.cat(ordered_scales, 0)
         weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
         copy_weight(module.weight_scale, weight_scale)
@@ -2430,11 +2573,7 @@ class NVFP4LinearMethod(LinearMethodBase):
             return
 
         # Cat + interleave per-shard weight_scales
-        weight_mode = module.weights_loading_config.weight_mode
-        ordered_scales = [
-            module.tmp_nvfp4_weight_scales[key]
-            for key in weight_mode.shard_keys
-        ]
+        ordered_scales = self._staged_fused_weight_scales(module)
         weight_scale = torch.cat(ordered_scales, 0)
         weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
         copy_weight(module.weight_scale, weight_scale)
