@@ -1418,7 +1418,7 @@ def fused_fp4_mla_decode_ctm(
         tma_format=cuda_tma.TensorMapDataFormat.B4X16,
     )
     tma_sfb_desc = tma_vsf_stage_desc
-    # TRTLLM_K3_ULL2_MLA_DEC_PDL: launched as a programmatic dependent (the launch attribute is
+    # pdl_wait: launched as a programmatic dependent (the launch attribute is
     # only passed then).
     pdl_launch = {}
     if cutlass.const_expr(pdl_wait):
