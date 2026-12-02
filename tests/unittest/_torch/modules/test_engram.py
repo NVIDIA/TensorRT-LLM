@@ -172,10 +172,14 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
         with monkeypatch.context() as gate_patch:
             gate_patch.setattr(engram_functional._engram_gate_kernel, "run", launch)
             gate_module.warmup_kernels()
-        assert [call.kwargs["PRECOMPUTED_WEIGHT"] for call in launch.call_args_list] == [
-            False,
-            torch.cuda.get_device_capability() in ((10, 3), (10, 7)),
-        ]
+        if engram_functional._engram_sm103_supported():
+            # On SM103, the precomputed-weight call dispatches to engram_gate_sm103 instead of Triton.
+            assert [call.kwargs["PRECOMPUTED_WEIGHT"] for call in launch.call_args_list] == [False]
+        else:
+            assert [call.kwargs["PRECOMPUTED_WEIGHT"] for call in launch.call_args_list] == [
+                False,
+                torch.cuda.get_device_capability() in ((10, 3), (10, 7)),
+            ]
         gate_hidden = torch.randn(3, 4, 5120, dtype=torch.bfloat16, device="cuda")
         gate_kv = torch.randn(3, 25600, dtype=torch.bfloat16, device="cuda")
         expected_gate = _reference_v41_engram_gate(
@@ -864,3 +868,162 @@ def test_v41_wkv_shards_match_replicated_columns(monkeypatch: pytest.MonkeyPatch
         method.mark_flashinfer_autotuned()
     with flashinfer_mxfp8_decode_graph_capture():
         check()
+
+
+def _unswizzle_sf_128x4(sf_flat: torch.Tensor, rows: int, sf_cols: int) -> torch.Tensor:
+    """Inverse of Blackwell 128x4 scale-factor swizzle for MXFP8 verification."""
+    padded = ((rows + 127) // 128) * 128
+    out = torch.empty((padded, sf_cols), dtype=torch.uint8, device=sf_flat.device)
+    r = torch.arange(padded, device=sf_flat.device)[:, None]
+    b = torch.arange(sf_cols, device=sf_flat.device)[None, :]
+    off = (
+        (r >> 7) * (sf_cols * 128) + (b >> 2) * 512 + (r & 31) * 16 + ((r & 127) >> 5) * 4 + (b & 3)
+    )
+    out.copy_(sf_flat[off])
+    return out
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="SM103 Engram kernel test requires CUDA")
+@pytest.mark.parametrize("has_post", [False, True], ids=["no_post", "with_post"])
+@pytest.mark.parametrize(
+    "batch_size,valid_rows,use_mask",
+    [
+        pytest.param(0, 0, False, id="empty"),
+        pytest.param(1, 1, False, id="single_row"),
+        pytest.param(13, 5, False, id="mixed_step_partial"),
+        pytest.param(13, 0, False, id="mixed_step_zero_valid"),
+        pytest.param(17, 17, True, id="multimodal_mask"),
+        pytest.param(129, 129, False, id="cross_128_sf_tile"),
+    ],
+)
+@torch.no_grad()
+def test_sm103_engram_fused_gate_collapse_norm(
+    has_post: bool, batch_size: int, valid_rows: int, use_mask: bool
+) -> None:
+    """Verify 1-ahead fused EngramGate + mHC Collapse + RMSNorm (+ MXFP8) across mixed-step and boundary shapes."""
+    if not engram_functional._engram_sm103_supported():
+        pytest.skip("SM103 Engram kernels require SM103")
+
+    torch.manual_seed(2026)
+    hc, dim = 4, 5120
+    engram_eps, norm_eps = 1e-5, 1e-6
+
+    hidden_in = torch.randn((batch_size, hc, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+    x_prev = (
+        torch.randn((batch_size, dim), dtype=torch.bfloat16, device="cuda") * 0.5
+        if has_post
+        else None
+    )
+    post_mix = (
+        torch.randn((batch_size, hc), dtype=torch.float32, device="cuda") * 0.3
+        if has_post
+        else None
+    )
+    comb_mix = (
+        torch.randn((batch_size, hc, hc), dtype=torch.float32, device="cuda") * 0.25
+        if has_post
+        else None
+    )
+    kv = (
+        torch.randn((valid_rows, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda") * 0.5
+        if valid_rows > 0
+        else None
+    )
+    q_w = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda")
+    k_w = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda")
+    gnp = (q_w.float() * k_w.float()).contiguous()
+    pre_mix = torch.softmax(torch.randn((batch_size, hc), dtype=torch.float32, device="cuda"), -1)
+    norm_weight = torch.randn((dim,), dtype=torch.bfloat16, device="cuda")
+    token_mask = (
+        (torch.arange(batch_size, device="cuda") % 3 != 0).to(torch.uint8) if use_mask else None
+    )
+
+    res_out = torch.empty_like(hidden_in)
+    y_bf16 = torch.empty((batch_size, dim), dtype=torch.bfloat16, device="cuda")
+    padded_m = ((batch_size + 127) // 128) * 128
+    y_fp8 = torch.empty((batch_size, dim), dtype=torch.float8_e4m3fn, device="cuda")
+    y_sf = torch.full((padded_m * (dim // 32),), 0xAB, dtype=torch.uint8, device="cuda")
+
+    torch.ops.trtllm.engram_fused_gate_collapse_norm(
+        x_prev,
+        hidden_in,
+        post_mix,
+        comb_mix.reshape(batch_size, 16) if comb_mix is not None else None,
+        kv,
+        gnp,
+        pre_mix,
+        norm_weight,
+        res_out,
+        y_bf16,
+        y_fp8,
+        y_sf,
+        token_mask,
+        engram_eps,
+        norm_eps,
+        valid_rows,
+    )
+    if batch_size == 0:
+        return
+
+    # Reference computation in exact FP32 (avoid TF32 einsum/matmul) matching
+    # mHC post -> Engram gate -> mHC collapse -> RMSNorm.
+    if has_post:
+        h_ref = (
+            post_mix[:, :, None] * x_prev.float()[:, None, :]
+            + (comb_mix[:, :, :, None] * hidden_in.float()[:, :, None, :]).sum(dim=1)
+        ).to(torch.bfloat16)
+    else:
+        h_ref = hidden_in.clone()
+
+    if valid_rows > 0:
+        gated = _reference_v41_engram_gate(
+            h_ref[:valid_rows], kv, q_w, k_w, engram_eps, add_residual=True
+        )
+        if token_mask is not None:
+            gated = torch.where(
+                token_mask[:valid_rows, None, None].bool(), gated, h_ref[:valid_rows]
+            )
+        h_ref[:valid_rows] = gated
+
+    torch.testing.assert_close(res_out, h_ref, rtol=8e-3, atol=2e-3)
+
+    collapsed = (pre_mix[:, :, None] * h_ref.float()).sum(dim=1).to(torch.bfloat16)
+    rstd = torch.rsqrt(collapsed.float().square().mean(dim=-1, keepdim=True) + norm_eps)
+    expected_y = (collapsed.float() * rstd * norm_weight.float()).to(torch.bfloat16)
+    torch.testing.assert_close(y_bf16, expected_y, rtol=1.6e-2, atol=2e-3)
+
+    # Verify MXFP8 dequantization parity and zeroed scale-factor padding rows.
+    sf_unswizzled = _unswizzle_sf_128x4(y_sf, batch_size, dim // 32)
+    if padded_m > batch_size:
+        assert torch.all(sf_unswizzled[batch_size:] == 0)
+    scales = torch.exp2(sf_unswizzled[:batch_size].float() - 127.0).repeat_interleave(32, dim=1)
+    dequant = y_fp8.float() * scales
+    torch.testing.assert_close(dequant, y_bf16.float(), rtol=0.15, atol=0.05)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Fallback test requires CUDA")
+@torch.no_grad()
+def test_sm103_engram_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When SM103 support is absent, engram_gate and adp_exchange fail closed cleanly."""
+    from tensorrt_llm._torch.modules.engram import adp_exchange
+
+    assert adp_exchange.engine_capacity(2048) == 2048
+    assert adp_exchange.engine_capacity(2049) is None
+
+    monkeypatch.setattr(engram_functional, "_engram_sm103_supported", lambda: False)
+    monkeypatch.setattr(adp_exchange, "_sm103_cuda_supported", lambda: False)
+    assert not adp_exchange._supports_sm103_fast_exchange(4, 256, 32)
+
+    torch.manual_seed(99)
+    hidden = torch.randn((4, 4, 5120), dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn((4, 5 * 5120), dtype=torch.bfloat16, device="cuda")
+    q_w = torch.randn((4, 5120), dtype=torch.bfloat16, device="cuda")
+    k_w = torch.randn((4, 5120), dtype=torch.bfloat16, device="cuda")
+    prod = (q_w.float() * k_w.float()).contiguous()
+
+    expected = _reference_v41_engram_gate(hidden, kv, q_w, k_w, 1e-5, add_residual=True)
+    actual = engram_functional.engram_gate(
+        hidden, kv, q_w, k_w, 1e-5, add_residual=True, norm_weight_product=prod
+    )
+    torch.testing.assert_close(actual, expected, rtol=8e-3, atol=2e-6)

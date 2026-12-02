@@ -1628,3 +1628,293 @@ def test_attention_dp_encoder_pass_graph(parallel_moe_executor: MPIPoolExecutor 
         return
     results = [parallel_moe_executor.submit(_run_encoder_pass_graph) for _ in range(2)]
     assert all(result.result() is None for result in results)
+
+
+@torch.inference_mode()
+def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
+    import os
+
+    from tensorrt_llm._torch.distributed import allgather, ep2_ctx_p2p
+    from tensorrt_llm._torch.modules.engram import ShardedFp8MultiHeadEmbedding
+
+    rank = tensorrt_llm.mpi_rank()
+    local_comm = MPI.COMM_WORLD.Split_type(MPI.COMM_TYPE_SHARED)
+    local_rank = local_comm.Get_rank()
+    local_comm.Free()
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+
+    mapping = Mapping(
+        world_size=2,
+        rank=rank,
+        tp_size=2,
+        enable_attention_dp=True,
+        gpus_per_node=max(2, torch.cuda.device_count()),
+    )
+
+    saved_env = os.environ.get("TRTLLM_ENGRAM_EP2_P2P")
+    try:
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+
+        # 1. Cross-rank config inconsistency assertion must raise RuntimeError at startup.
+        os.environ["TRTLLM_ENGRAM_EP2_P2P"] = "1" if rank == 0 else "0"
+        with pytest.raises(RuntimeError, match="Inconsistent TRTLLM_ENGRAM_EP2_P2P"):
+            ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+
+        # 2. Explicit disable via TRTLLM_ENGRAM_EP2_P2P=0 cleanly falls back to NCCL.
+        os.environ["TRTLLM_ENGRAM_EP2_P2P"] = "0"
+        assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is False
+        sample = torch.arange(16, dtype=torch.int64, device=device).view(4, 4)
+        assert (
+            ep2_ctx_p2p.ep2_allgather_dim0_p2p(
+                sample, mapping, [4, 4], "disabled_test", 1024 * 1024
+            )
+            is None
+        )
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+
+        # 3. Simulated single-rank hardware/SM103 unavailability fails closed on BOTH ranks.
+        os.environ["TRTLLM_ENGRAM_EP2_P2P"] = "1"
+        with patch.object(ep2_ctx_p2p, "_local_nvlink_p2p_capable", return_value=(rank == 0)):
+            assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is False
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+
+        # 4. Default-ON probe on real 2xGB300 NVLink-5 cluster.
+        capable = ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
+        if not capable:
+            return True
+
+        # 5. EP=2 NVLink-5 P2P AllGather vs NCCL allgather: 100% bitwise exact across shapes.
+        ag_cases = [
+            ([3000, 3000], 24),
+            ([2500, 4100], 24),
+            ([0, 3000], 24),
+            ([3000, 0], 24),
+        ]
+        for step, (sizes, cols) in enumerate(ag_cases):
+            gen = torch.Generator(device="cpu").manual_seed(100 + step * 10 + rank)
+            local_t = torch.randint(
+                0, 100000, (sizes[rank], cols), dtype=torch.int64, generator=gen
+            ).to(device)
+            expected = allgather(local_t, mapping, dim=0, sizes=sizes)
+            actual = ep2_ctx_p2p.ep2_allgather_dim0_p2p(
+                local_t, mapping, sizes, "engram_hash_ag_test", 16 * 1024 * 1024
+            )
+            assert actual is not None
+            assert torch.equal(actual, expected), f"EP2 P2P AllGather mismatch for sizes={sizes}"
+
+        # 6. Fused EngramLookupDirectP2P vs packed lookup + NCCL alltoallv_tokens (MXFP4 & MXFP8)
+        #    plus M476 multi-stream decoupled-epoch stress (64 steps across 2-slot & 16-slot rings).
+        num_heads = 24
+        dim = 256
+        buckets = [64 + (h * 17) % 61 for h in range(num_heads)]
+        total_tbl_rows = sum(buckets)
+        for mxfp4 in (True, False):
+            gen = torch.Generator().manual_seed(777 if mxfp4 else 778)
+            if mxfp4:
+                w = torch.randint(
+                    0, 256, (total_tbl_rows, dim // 2), dtype=torch.uint8, generator=gen
+                )
+            else:
+                w = (torch.randn(total_tbl_rows, dim, generator=gen) * 0.25).to(torch.float8_e4m3fn)
+            sc = torch.randint(
+                120, 134, (total_tbl_rows, dim // 32), dtype=torch.uint8, generator=gen
+            )
+            with torch.device(device):
+                table = ShardedFp8MultiHeadEmbedding(
+                    list_of_N=buckets,
+                    D=dim,
+                    block_size=32,
+                    dtype=torch.bfloat16,
+                    tp_size=2,
+                    tp_rank=rank,
+                    mxfp4=mxfp4,
+                )
+            table.load_weights([{"weight": w, "scale": sc.view(torch.float8_e8m0fnu)}])
+
+            side_stream = torch.cuda.Stream(device=device)
+            done_ev = torch.cuda.Event()
+            patterns = [(2500, 3100), (0, 2600), (2600, 0), (2049, 2049)]
+            for idx_step, (r0, r1) in enumerate(patterns):
+                g_ids = torch.Generator().manual_seed(900 + idx_step)
+                full_ids = torch.cat(
+                    [
+                        torch.randint(0, n, (r0 + r1, 1), dtype=torch.int64, generator=g_ids)
+                        for n in buckets
+                    ],
+                    dim=1,
+                ).to(device)
+                # Reference: forward_packed + NCCL alltoallv_tokens
+                packed_ref = table.empty_packed(r0 + r1, device)
+                table.forward_packed(full_ids, None, out=packed_ref)
+                expected_rows = torch.ops.trtllm.alltoallv_tokens(
+                    packed_ref, [r0, r1], list(mapping.tp_group), rank
+                )
+
+                # Under test: fused direct P2P on side stream + decoupled wait/release
+                main_stream = torch.cuda.current_stream()
+                side_stream.wait_stream(main_stream)
+                with torch.cuda.stream(side_stream):
+                    info = ep2_ctx_p2p.ep2_engram_direct_lookup_launch(
+                        table,
+                        full_ids,
+                        (r0, r1),
+                        mapping,
+                        max_ctas=32,
+                        min_tokens=2048,
+                        max_tokens=4096,
+                    )
+                    assert info is not None
+                    done_ev.record()
+                main_stream.wait_event(done_ev)
+                actual_rows = ep2_ctx_p2p.ep2_engram_direct_wait(info, device, auto_ack=False)
+                actual_copy = actual_rows.clone()
+                ep2_ctx_p2p.ep2_engram_direct_release(info, device)
+                torch.cuda.synchronize()
+                assert torch.equal(actual_copy, expected_rows), (
+                    f"Direct P2P mismatch mxfp4={mxfp4} sizes={(r0, r1)}"
+                )
+
+            # M476 stress: 64 rapid back-to-back steps with cross-rank workload jitter.
+            if mxfp4:
+                g_ids = torch.Generator().manual_seed(1234)
+                stress_ids = torch.cat(
+                    [
+                        torch.randint(0, n, (4200, 1), dtype=torch.int64, generator=g_ids)
+                        for n in buckets
+                    ],
+                    dim=1,
+                ).to(device)
+                packed_ref = table.empty_packed(4200, device)
+                table.forward_packed(stress_ids, None, out=packed_ref)
+                expected_stress = torch.ops.trtllm.alltoallv_tokens(
+                    packed_ref, [2100, 2100], list(mapping.tp_group), rank
+                )
+                for step in range(64):
+                    main_stream = torch.cuda.current_stream()
+                    side_stream.wait_stream(main_stream)
+                    with torch.cuda.stream(side_stream):
+                        info = ep2_ctx_p2p.ep2_engram_direct_lookup_launch(
+                            table,
+                            stress_ids,
+                            (2100, 2100),
+                            mapping,
+                            max_ctas=32,
+                            min_tokens=2048,
+                            max_tokens=4096,
+                        )
+                        assert info is not None
+                        done_ev.record()
+                    main_stream.wait_event(done_ev)
+                    got = ep2_ctx_p2p.ep2_engram_direct_wait(info, device, auto_ack=False)
+                    if step in (0, 15, 16, 31, 32, 63):
+                        snap = got.clone()
+                    else:
+                        snap = None
+                    # Consume on side stream and release on side stream (exact production order).
+                    side_stream.wait_stream(main_stream)
+                    with torch.cuda.stream(side_stream):
+                        ep2_ctx_p2p.ep2_engram_direct_release(info, device)
+                    if snap is not None:
+                        torch.cuda.synchronize()
+                        assert torch.equal(snap, expected_stress), (
+                            f"M476 stress mismatch step={step}"
+                        )
+                torch.cuda.synchronize()
+
+        # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (zero_copy + owned + CG).
+        exchange = adp_exchange.EngramAdpExchange.create(
+            mapping,
+            group_start=0,
+            group_size=2,
+            capacity=2048,
+            heads=num_heads,
+            dim=256,
+            num_layers=2,
+            block_size=32,
+        )
+        assert exchange is not None and exchange._use_sm103_cuda
+        assert exchange.takes([2048, 2048])
+        assert not exchange.takes([2049, 1])
+
+        gen = torch.Generator().manual_seed(555)
+        w4 = torch.randint(0, 256, (total_tbl_rows, 128), dtype=torch.uint8, generator=gen)
+        sc4 = torch.randint(120, 134, (total_tbl_rows, 8), dtype=torch.uint8, generator=gen)
+        with torch.device(device):
+            tbl_adp = ShardedFp8MultiHeadEmbedding(
+                list_of_N=buckets,
+                D=256,
+                block_size=32,
+                dtype=torch.bfloat16,
+                tp_size=2,
+                tp_rank=rank,
+                mxfp4=True,
+            )
+            tbl_full = ShardedFp8MultiHeadEmbedding(
+                list_of_N=buckets,
+                D=256,
+                block_size=32,
+                dtype=torch.bfloat16,
+                tp_size=1,
+                tp_rank=0,
+                mxfp4=True,
+            )
+        ckpt4 = {"weight": w4, "scale": sc4.view(torch.float8_e8m0fnu)}
+        tbl_adp.load_weights([ckpt4])
+        tbl_full.load_weights([ckpt4])
+
+        adp_counts = [512, 1024]
+        g_adp = torch.Generator().manual_seed(800 + rank)
+        h_layers = [
+            torch.cat(
+                [
+                    torch.randint(0, n, (adp_counts[rank], 1), dtype=torch.int64, generator=g_adp)
+                    for n in buckets
+                ],
+                dim=1,
+            ).to(device)
+            for _ in range(2)
+        ]
+        rnd = exchange.exchange_hashes(h_layers, adp_counts)
+        for li in range(2):
+            exchange.push(rnd, li, tbl_adp)
+        for li in range(2):
+            got_owned = exchange.receive(rnd, li, zero_copy=False)
+            got_zc = exchange.receive(rnd, li, zero_copy=True)
+            ref_dense = tbl_full(h_layers[li]).flatten(start_dim=-2)
+            torch.cuda.synchronize()
+            assert torch.equal(got_owned.view(torch.int16), ref_dense.view(torch.int16))
+            assert torch.equal(got_zc.view(torch.int16), ref_dense.view(torch.int16))
+
+        del exchange
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+        gc.collect()
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.Barrier()
+        return True
+    finally:
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+        if saved_env is None:
+            os.environ.pop("TRTLLM_ENGRAM_EP2_P2P", None)
+        else:
+            os.environ["TRTLLM_ENGRAM_EP2_P2P"] = saved_env
+        gc.collect()
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.Barrier()
+
+
+@skip_pre_blackwell
+def test_ep2_engram_p2p_and_adp_v256() -> None:
+    """Verify EP=2 NVLink-5 P2P bitwise exactness vs NCCL, M476 deadlock freedom,
+    startup cross-rank consistency, NCCL fallback, and SM103 256-bit ADP exchange at cap=2048."""
+    external_world = tensorrt_llm.mpi_world_size()
+    if external_world > 1:
+        if external_world != 2:
+            pytest.skip(f"MPI launch has {external_world} ranks, test requires 2")
+        assert _run_ep2_p2p_and_adp_v256_rank()
+        return
+    if torch.cuda.device_count() < 2:
+        pytest.skip("need 2 local GPUs or an external 2-rank MPI launch")
+    with MPIPoolExecutor(max_workers=2) as executor:
+        assert all(executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)))
