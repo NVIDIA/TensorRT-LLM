@@ -14,6 +14,7 @@ bitwise the one-copy identity placement's; after the last one the counters stop.
 """
 
 import functools
+import math
 import pickle
 import sys
 import weakref
@@ -448,7 +449,7 @@ def _check_controller_lifecycle_contracts(moe) -> None:
             ema = ctrl._tracker._ema
             if ema is None:
                 ema_problem = "tracker has no EMA after two rounds"
-            elif abs(float(ema[0, 0]) - expected_ema) >= 1e-9:
+            elif not math.isclose(float(ema[0, 0]), expected_ema, rel_tol=0.0, abs_tol=1e-9):
                 ema_problem = f"ema={float(ema[0, 0])} != {expected_ema}"
         _assert_on_all_ranks(ema_problem)
 
@@ -494,31 +495,54 @@ def _check_controller_lifecycle_contracts(moe) -> None:
     )
 
     # Real 4x load shift on counted steps reopens all ranks together.
+    reopen_step = -1
     for step in range(15, 21):
         ra.on_step(step)
         if ra.frozen:
             ra.set_live_rows(reqs_with_gens(40 if step % 2 == 0 else 100), draft_len=0)
         else:
+            reopen_step = step
             break
+    orig_window = max(d_ra.readapt_min_window_steps, 3 * s_ra.interval_steps)
+    expected_orig_deadline = reopen_step + orig_window
     _assert_on_all_ranks(
         None
-        if (not ra.frozen and ra._readapt_count == 1 and ra._readapt_deadline is not None)
+        if (
+            not ra.frozen
+            and ra._readapt_count == 1
+            and ra._readapt_deadline == expected_orig_deadline
+        )
         else "failed to reopen all ranks on real load shift"
     )
 
-    # Executor restart during open readapt window preserves a bounded rebased deadline,
-    # and a repeated reset before the next step is idempotent even with start_step > 0.
+    # Executor restart during open readapt window rebases the remaining unrun steps from
+    # start_step, and a repeated reset before the next step is idempotent even with start_step > 0.
+    expected_rebased_deadline = s_ra.start_step + max(
+        1, expected_orig_deadline - max(s_ra.start_step, reopen_step + 1)
+    )
     ra.reset_schedule()
-    deadline = ra._readapt_deadline
+    first_deadline = ra._readapt_deadline
     ra.reset_schedule()
     _assert_on_all_ranks(
         None
-        if (not ra.frozen and deadline is not None and ra._readapt_deadline == deadline)
-        else "reset_schedule dropped or extended active readapt deadline"
+        if (
+            not ra.frozen
+            and first_deadline == expected_rebased_deadline
+            and ra._readapt_deadline == expected_rebased_deadline
+        )
+        else (
+            f"reset_schedule deadline mismatch: first={first_deadline}, "
+            f"second={ra._readapt_deadline}, expected={expected_rebased_deadline}"
+        )
     )
-    assert deadline is not None
-    for step in range(deadline + 1):
+    for step in range(expected_rebased_deadline):
         ra.on_step(step)
+    _assert_on_all_ranks(
+        None
+        if not ra.frozen
+        else f"controller froze early before rebased deadline {expected_rebased_deadline}"
+    )
+    ra.on_step(expected_rebased_deadline)
     _assert_on_all_ranks(
         None
         if (ra.frozen and not ra.active)
@@ -526,7 +550,7 @@ def _check_controller_lifecycle_contracts(moe) -> None:
     )
 
     # Further shifts after reaching max_readapts=1 must never reopen again.
-    for step in range(deadline + 1, deadline + 12):
+    for step in range(expected_rebased_deadline + 1, expected_rebased_deadline + 12):
         ra.on_step(step)
         ra.set_live_rows(reqs_with_gens(80), draft_len=0)
     _assert_on_all_ranks(
@@ -739,6 +763,9 @@ def test_count_routing_early_exit_mask_and_cuda_graph(rows: int, live_bound: int
     bound = torch.tensor([row_offset + live_bound], dtype=torch.int32, device=device)
     mask = torch.zeros(row_offset + rows, dtype=torch.int8, device=device)
     mask[row_offset : row_offset + rows : 2] = 1
+    # Keep both live_bound - 1 and live_bound unmasked so the bound alone separates them.
+    mask[row_offset + live_bound - 1] = 1
+    mask[row_offset + live_bound] = 1
     counters = mwp.RouteCounters(
         hist=hist, flag=flag, bound=bound, mask=mask, row_offset=row_offset
     )
