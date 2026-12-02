@@ -24,7 +24,6 @@ pytestmark = [
 _RESULT_TAG = "[ulp]"
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; tp4 all-reduce cells vs the reference
 # Spawns 4 rank processes over the visible devices; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 def test_m3_allreduce_op_matrix() -> None:

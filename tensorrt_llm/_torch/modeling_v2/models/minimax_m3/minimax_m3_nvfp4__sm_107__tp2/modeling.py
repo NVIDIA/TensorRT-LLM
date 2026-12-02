@@ -1091,13 +1091,6 @@ if _VALUE_DUMP:
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def _mxfp8_linear(
-    core, x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, mode: MxMode
-) -> torch.Tensor:
-    """One MXFP8 projection on the engine-tuned path: MXFP8 quantize + GEMM, backend per ``mode``."""
-    return _modeling_support._mxfp8_linear(_SUPPORT_TARGET, core, x, w, s, mode)
-
-
 _PINNED_RUNNERS: dict = PINNED_RUNNERS  # shared with ops/gemm/m3_projection's pinned calls
 
 
@@ -1144,33 +1137,23 @@ def _gemv_variants(n: int, k: int, push: Optional[str], world: int):
 
 
 def _linear(core, x: torch.Tensor, wk: str, sk: str, push: Optional[tuple] = None) -> torch.Tensor:
-    """One MXFP8 projection ``x @ w[wk]^T``. Off decode CUDA graphs: the engine-tuned MXFP8 quantize + GEMM. On a decode
-    graph ``m3_projection`` picks the kernel, given the engine's MXFP8 GEMM flags at this call (``_mx_mode``) and the
-    producer's MXFP8 hand-off of ``x`` (``m3_prequant.SLOT``, taken here: every take clears the slot). ``push`` (decode
-    graphs only) is the boundary all-reduce exchange the projection's GEMV writes its rows into; one that does not
-    raises."""
-    w, s = core.w[wk], core.w[sk]
+    """One MXFP8 projection ``x @ w[wk]^T`` (``m3_projection``, which picks the kernel): the engine's MXFP8 GEMM flags
+    at this call (``_mx_mode``: whether the step is a decode CUDA-graph capture, and the engine-tuned backend) and, on a
+    decode graph, the producer's MXFP8 hand-off of ``x`` (``m3_prequant.SLOT``, taken here: every take clears the
+    slot). ``push`` (decode graphs only) is the boundary all-reduce exchange the projection's GEMV writes its rows into;
+    one that does not raises."""
     x = x.contiguous()
     mode = _mx_mode(core.mxfp8)
-    # MV2-EXCEPTION(target): not a choice by shape: the engine's execution mode (a decode CUDA-graph capture or not,
-    # fixed per capture) picks the engine-tuned quantize + GEMM or the decode kernels for the same product. Its place is
-    # the m3_projection op (as in sm_103 tp4); the family's CPU trace test (test_prefill_fullgraph.py, outside this
-    # ModelCore) stubs _mxfp8_linear here, so the move waits on that test.
-    if not mode.decode_graph:
-        if push is not None:
-            raise FastPathUnavailable(
-                "a projection off decode graphs cannot push into a boundary all-reduce"
-            )
-        return _mxfp8_linear(core, x, w, s, mode)
-    prequant = m3_prequant.SLOT.take(x)
+    prequant = m3_prequant.SLOT.take(x) if mode.decode_graph else None
     xq, xsf = prequant if prequant is not None else (None, None)
     return m3_projection(
         x,
         xq,
         xsf,
-        w,
-        s,
+        core.w[wk],
+        core.w[sk],
         core.mx_alpha,
+        mode.decode_graph,
         mode.tuned_quantize_gemm,
         mode.autotune,
         mode.flashinfer,
@@ -2620,10 +2603,9 @@ class PrefillTarget:
         """The MoE of layer ``i`` and the boundary into the next layer's input norm, by the step's rows."""
         core = self.core
         rows = h.shape[0]
-        # MV2-EXCEPTION(target): not a kernel choice for one computation: a compiled trace (the engine's execution mode,
-        # fixed per capture) cannot branch on the step's rows, so it runs one op sequence for every row count (the
-        # routed and shared experts beside each other, then the boundary collective, which takes the built-in all-reduce
-        # in a trace); the row-count op sequences below are eager steps'.
+        # Execution mode (fixed per capture): a compiled trace cannot branch on the step's rows, so it runs one op
+        # sequence for every row count (the routed and shared experts beside each other, then the boundary collective,
+        # which takes the built-in all-reduce in a trace); the row-count op sequences below are eager steps'.
         if is_torch_compiling():
             shared, routed = self._moe_parallel(i, h)
             return self._boundary(shared.add_(routed), None, residual, norm_w)
@@ -2727,11 +2709,10 @@ class PrefillTarget:
             PDL,
             core.router_tc_cluster16,
         )
-        # MV2-EXCEPTION(target): not a kernel choice: the same routed-expert runner calls, launched through the family's
-        # custom op (prefill_ops.prefill_routed_experts) in a compiled trace of a chunking MoE (moe_max_num_tokens below
-        # max_num_tokens, fixed at load), so the trace neither unrolls the chunks nor guards on their count, and
-        # directly otherwise. The chunk loop is several runner calls on two streams (orchestration, not an op) and the
-        # custom op is the family's.
+        # Execution mode (fixed per capture): in a compiled trace of a chunking MoE (moe_max_num_tokens below
+        # max_num_tokens, fixed at load) the same routed-expert runner calls go through the family's custom op
+        # (prefill_ops.prefill_routed_experts), so the trace neither unrolls the chunks nor guards on their count;
+        # otherwise they run directly. The chunk loop is several runner calls on two streams, not one op.
         if x_sf is None and is_torch_compiling() and core.moe_max_num_tokens < core.max_num_tokens:
             return prefill_routed_experts(x, logits, self._core_key, i)
         # Step input (rows): a bf16-routed step past moe_max_num_tokens runs the experts in chunks, each quantizing its
@@ -2761,10 +2742,10 @@ class PrefillTarget:
         output = packed.new_empty(
             (packed.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16
         )
-        # MV2-EXCEPTION(target): not a kernel choice: the engine's execution mode (fixed per capture) picks how the same
-        # producer + MSA backend kernels are launched: the family's piecewise-boundary custom op (prefill_ops) in a
-        # compiled trace, its eager break at every replay of a breakable capture (the live rows are a host value), a
-        # direct call otherwise. The attention boundary is several kernels (orchestration, not an op).
+        # Execution mode (fixed per capture): it picks how the same producer + MSA backend kernels are launched: through
+        # the family's piecewise-boundary custom op (prefill_ops) in a compiled trace, through its eager break at every
+        # replay of a breakable capture (the live rows are a host value), directly otherwise. The attention boundary is
+        # several kernels, not one op.
         if is_torch_compiling():
             prefill_attention(
                 packed, position_ids, None, None, None, None, output, self._core_key, i
@@ -2804,10 +2785,9 @@ class PrefillTarget:
                 core, i, idx_qk, position_ids, step["msa_idx_k_cache"], step["msa_out_cache_loc"]
             )
 
-        # MV2-EXCEPTION(target): not a kernel choice: the execution mode changes the stream layout and the hand-off: a
-        # compiled trace runs the QKV and the index branch on one stream and hands the bf16 index projection to the
-        # attention custom op (which writes the index cache), an eager step runs them on two streams and writes the
-        # index cache before attention.
+        # Execution mode (fixed per capture): it changes the stream layout and the hand-off. A compiled trace runs the
+        # QKV and the index branch on one stream and hands the bf16 index projection to the attention custom op (which
+        # writes the index cache); an eager step runs them on two streams and writes the index cache before attention.
         if is_torch_compiling():
             q, k, v = _main()
             idx_qk = m3_bf16_linear(hidden, core.w[f"l{i}_idx_w"])
@@ -2834,10 +2814,10 @@ class PrefillTarget:
         selection, the FMHA over the context rows and any generation rows beside them)."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
-        # MV2-EXCEPTION(target): not a kernel choice: the engine's execution mode (fixed per capture) picks how the same
-        # MSA backend kernels (and, unfused, the index-K write) are launched: the family's piecewise-boundary custom op
-        # (prefill_ops) in a compiled trace, its eager break at every replay of a breakable capture (the live rows are a
-        # host value), a direct call otherwise. The attention boundary is several kernels (orchestration, not an op).
+        # Execution mode (fixed per capture): it picks how the same MSA backend kernels (and, unfused, the index-K
+        # write) are launched: through the family's piecewise-boundary custom op (prefill_ops) in a compiled trace,
+        # through its eager break at every replay of a breakable capture (the live rows are a host value), directly
+        # otherwise. The attention boundary is several kernels, not one op.
         if is_torch_compiling():
             prefill_attention(None, position_ids, q, k, v, idx_qk, output, self._core_key, i)
         elif is_in_breakable_cuda_graph():

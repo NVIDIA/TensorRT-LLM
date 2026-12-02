@@ -34,7 +34,7 @@ CUDA-graph capture, the identity block selection). Everything a kernel needs bey
 (``DecodeHandles``: the boundary all-reduce workspace and its push targets, the engines, the attention workspaces);
 a step only looks it up. Kernel choices by shape live in the ops: ``m3_projection`` (the MXFP8 projection, by (N,
 K), rows and the hand-off), ``m3_router_fp4`` (by rows), ``m3_select_top16`` (by KV blocks). The boundary collective
-by rows is the one row-count kernel choice left in the targets (``MV2-EXCEPTION``).
+picks its kernel by rows against the plan fixed at load (``DecodeHandles.boundary``).
 
 The rows each decode kernel covers (``FAST_PATHS``) are paired with the entry whose ``CELLS`` certify them. Inside
 ``m3_projection`` a GEMV that declines rows its path covers raises ``ProjectionDeclined`` under

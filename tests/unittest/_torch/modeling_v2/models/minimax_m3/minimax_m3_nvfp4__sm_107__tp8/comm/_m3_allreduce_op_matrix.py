@@ -330,7 +330,7 @@ def _run_matrix() -> None:
                 # residual sum (that sum's BF16 rounding moves each element and the RMS by 2**-9). A strategy may
                 # round every partial sum of the cross-rank reduction to BF16 (NCCL's ring does, at each of its
                 # WORLD - 1 hops): half an ulp each at the partial's magnitude, which sum_i |x_i| bounds (cancelling
-                # partials make the total itself far smaller: a VR200 run measured up to 320 ulps at
+                # partials make the total itself far smaller: one run measured up to 320 ulps at
                 # the total's magnitude under NCCL at 4 ranks); then FlashInfer adds the residual in FP32 and rounds
                 # once (half an output ulp, at most one ulp at that scale).
                 partial_scale = sum(x.double().abs() for x in xs)

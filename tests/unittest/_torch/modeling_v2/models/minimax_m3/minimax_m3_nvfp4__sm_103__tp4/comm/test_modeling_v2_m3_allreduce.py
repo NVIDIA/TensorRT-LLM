@@ -20,8 +20,9 @@ _RESULT_TAG = "[ulp]"
 
 
 # Spawns 4 rank processes over the visible devices; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; m3_allreduce's cells at 4 ranks, and the
-# draft loop's all-reduce + RMSNorm boundaries under every all-reduce strategy, against an fp64 reference
+# Besides m3_allreduce's cells at 4 ranks against its reference (the op's reference test):
+# MV2-EXCEPTION(unit-test): behavior of two ops across ranks, which no op's reference test covers: the draft loop's
+# boundary (m3_allreduce, then the fused add + RMSNorm) under every all-reduce strategy, against an fp64 reference
 @pytest.mark.no_xdist
 def test_m3_allreduce_op_matrix() -> None:
     out = _rank_job.run("m3_allreduce")

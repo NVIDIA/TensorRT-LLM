@@ -5,9 +5,10 @@ targets, and for the native producer ``mv2_minimax_m3::minimax_m31_swiglu_oai_mx
 on SWQ's rows (tp2 17..32 at width 1536, tp8 9..16 at width 384).
 
 SWQ is the shared expert's SwiGLU-OAI written directly as the down projection's MXFP8 activation; its reference is
-``silu_and_mul`` + ``mxfp8_quantize(h, True)``. On a scale-code-0 block the stock pair publishes inf / NaN and SWQ
-writes data quantized with the exact reciprocal 2^127. The tests compare the dequantized MXFP8 values with the
-reference's within one E4M3 code (derived at ``_assert_mxfp8_close``).
+``silu_and_mul`` + ``mxfp8_quantize(h, True)``, except on a scale-code-0 block, where the stock pair publishes inf /
+NaN and SWQ (and its reference) writes data quantized with the exact reciprocal 2^127; the ``code0`` cells plant such
+blocks. The tests compare the dequantized MXFP8 values with the reference's within one E4M3 code (derived at
+``_assert_mxfp8_close``).
 """
 
 import zlib
@@ -36,11 +37,10 @@ for _tp, _cells in op.CELLS_BY_TP.items():
     CELLS += [(_tp, c) for c in _cells if all(c.spec != s.spec for _, s in CELLS)]
 
 # The native producer's shapes: the tp2 (1536) and tp8 (384) shared widths, at the rows the targets call it on and
-# at the 128-row scale-tile edge.
-NATIVE_SHAPES = [(rows, inter) for inter in (384, 1536) for rows in (1, 9, 16, 17, 32, 128, 129)]
-
-# Rows with planted scale-code-0 blocks, at each target's width.
-CODE0_SHAPES = [(9, 384), (32, 384), (17, 1536), (32, 1536)]
+# at the 128-row scale-tile edge, on random inputs; and SWQ's scale-code-0 cells, on their planted inputs.
+NATIVE_CASES = [
+    (rows, inter, False) for inter in (384, 1536) for rows in (1, 9, 16, 17, 32, 128, 129)
+] + [(c.spec["m"], c.spec["inter"], True) for _, c in CELLS if c.spec.get("code0")]
 
 
 def _inputs(rows, inter, seed, scale, edges):
@@ -52,6 +52,30 @@ def _inputs(rows, inter, seed, scale, edges):
         x[2] = 0.0
         x[3] = -0.0
     return x.to(torch.bfloat16).contiguous()
+
+
+def _code0_inputs(m, inter):
+    """Random [m, 2 * inter] with five planted blocks per row at and around scale code 0 (amax / 448 <= 2^-127)."""
+    nb = inter // 32
+    g = torch.Generator(device="cuda").manual_seed(151 + m)
+    gate = torch.randn(m, inter, generator=g, device="cuda")
+    up = torch.randn(m, inter, generator=g, device="cuda")
+    pattern = torch.tensor([1.0, -0.75, 0.5, -0.25, 0.375, 0.0, -1.0, 0.625] * 4, device="cuda")
+    for r in range(m):
+        for j, c in enumerate([2.0**-130, 2.0**-127, 448 * 2.0**-128, 448 * 2.0**-127, 2.0**-118]):
+            blk = (r * 5 + j * 2) % nb  # 5 distinct blocks per row at either width
+            gate[r, blk * 32 : (blk + 1) * 32] = pattern * (2 * c)
+            up[r, blk * 32 : (blk + 1) * 32] = pattern * (2 * c)
+    return torch.cat([gate, up], 1).to(torch.bfloat16)
+
+
+def _code0_blocks(x, m, nb):
+    """[m, nb]: the blocks whose stock scale code is 0 while their amax is not (where SWQ's data differs from the
+    stock pair's); asserts the planted inputs reach at least one."""
+    _, rsf, h = _stock_pair(x)
+    code0 = (_scale_bytes(rsf, m, nb) == 0) & (h.float().view(m, nb, 32).abs().amax(-1) != 0)
+    assert bool(code0.any()), "the planted blocks reach scale code 0"
+    return code0
 
 
 def _native(x, finite_code0):
@@ -118,75 +142,51 @@ def _assert_mxfp8_close(q, sf, rq, rsf, m, nb, what, blocks=None) -> None:
 
 @pytest.mark.parametrize("tp,cell", CELLS, ids=[f"tp{tp}-{c.why[:44]}" for tp, c in CELLS])
 def test_certified_cells(tp, cell) -> None:
-    """Every target's cells, on random inputs with a gate row past the clamp, a zero row and a -0.0 row."""
+    """Every target's cells, on random inputs with a gate row past the clamp, a zero row and a -0.0 row, or (``code0``)
+    with planted blocks at and around scale code 0."""
     m, inter = cell.spec["m"], cell.spec["inter"]
-    x = _inputs(m, inter, zlib.crc32(cell.why.encode()) % 2**31, 4.0, edges=True)
+    code0 = cell.spec.get("code0", False)
+    if code0:
+        x = _code0_inputs(m, inter)
+        _code0_blocks(x, m, inter // 32)
+    else:
+        x = _inputs(m, inter, zlib.crc32(cell.why.encode()) % 2**31, 4.0, edges=True)
     with validating(op):
         q, sf = op(x, *OAI)
     rq, rsf = op.reference(x, *OAI)
     assert q.dtype == torch.float8_e4m3fn
+    if code0:
+        assert bool(torch.isfinite(q.float()).all()), "SWQ is finite everywhere"
     # Tolerance: one E4M3 code at the reference's block scale, the scale code within one (derived at
-    # _assert_mxfp8_close).
+    # _assert_mxfp8_close); on a code-0 block the reference's codes are RN-e4m3(h * 2^127) of the stock h.
     _assert_mxfp8_close(q, sf, rq, rsf, m, inter // 32, f"tp{tp} {cell.why[:40]}")
 
 
-@pytest.mark.parametrize("rows,inter", NATIVE_SHAPES)
-def test_native_producer(rows, inter) -> None:
-    """The native producer, in both modes, against SWQ's reference at the rows the targets call it on."""
-    x = _inputs(rows, inter, rows * 131 + inter, 4.0, edges=True)
+@pytest.mark.parametrize("rows,inter,code0", NATIVE_CASES)
+def test_native_producer(rows, inter, code0) -> None:
+    """The native producer, in both modes, against SWQ's reference at the rows the targets call it on. On SWQ's
+    scale-code-0 cells, finite_code0 writes SWQ's (finite) data; without it, the stock pair's on every block but code 0,
+    where it writes (signed) zero data."""
+    nb = inter // 32
+    if code0:
+        x = _code0_inputs(rows, inter)
+        blocks = _code0_blocks(x, rows, nb)
+    else:
+        x = _inputs(rows, inter, rows * 131 + inter, 4.0, edges=True)
+        blocks = torch.zeros(rows, nb, dtype=torch.bool, device="cuda")
     rq, rsf = op.reference(x, *OAI)
     for finite_code0 in (True, False):
         q, sf = _native(x, finite_code0)
+        what = f"finite_code0={finite_code0} {rows}x{inter}"
+        if finite_code0:
+            assert bool(torch.isfinite(q.float()).all()), f"{what}: finite everywhere"
         # Tolerance: one E4M3 code at the reference's block scale, the scale code within one (derived at
-        # _assert_mxfp8_close); these inputs reach no scale-code-0 block, where the two modes differ.
+        # _assert_mxfp8_close); the two modes differ only on code-0 blocks (none on the random inputs).
         _assert_mxfp8_close(
-            q, sf, rq, rsf, rows, inter // 32, f"finite_code0={finite_code0} {rows}x{inter}"
+            q, sf, rq, rsf, rows, nb, what, blocks=None if finite_code0 else ~blocks
         )
-
-
-# MV2-EXCEPTION(unit-test): regression test; scale-code-0 blocks (amax / 448 <= 2^-127), which the stock
-# silu_and_mul + mxfp8_quantize pair publishes as inf / NaN, are kept finite by SWQ and the native producer (#22261)
-@pytest.mark.parametrize("m,inter", CODE0_SHAPES)
-def test_scale_code0_blocks(m, inter) -> None:
-    """Planted blocks at and around scale code 0: SWQ keeps the stock scale code, writes data quantized with the exact
-    reciprocal 2^127 and is the stock pair on every other block; so is the native producer with finite_code0, and
-    without it the stock pair (zero data on code 0)."""
-    nb = inter // 32
-    g = torch.Generator(device="cuda").manual_seed(151 + m)
-    gate = torch.randn(m, inter, generator=g, device="cuda")
-    up = torch.randn(m, inter, generator=g, device="cuda")
-    pattern = torch.tensor([1.0, -0.75, 0.5, -0.25, 0.375, 0.0, -1.0, 0.625] * 4, device="cuda")
-    for r in range(m):
-        for j, c in enumerate([2.0**-130, 2.0**-127, 448 * 2.0**-128, 448 * 2.0**-127, 2.0**-118]):
-            blk = (r * 5 + j * 2) % nb  # 5 distinct blocks per row at either width
-            gate[r, blk * 32 : (blk + 1) * 32] = pattern * (2 * c)
-            up[r, blk * 32 : (blk + 1) * 32] = pattern * (2 * c)
-    x = torch.cat([gate, up], 1).to(torch.bfloat16)
-
-    rq, rsf, h = _stock_pair(x)
-    h = h.float()
-    rbyte = _scale_bytes(rsf, m, nb)
-    code0 = (rbyte == 0) & (h.view(m, nb, 32).abs().amax(-1) != 0)
-    assert bool(code0.any()), "the planted blocks reach scale code 0"
-    # On a code-0 block the expected data is RN-e4m3(h * 2^127), the exact reciprocal of the scale 2^-127.
-    want = rq.float().view(m, nb, 32).clone()
-    want[code0] = (h.view(m, nb, 32) * 2.0**127).to(torch.float8_e4m3fn).float()[code0]
-    expected = want.to(torch.float8_e4m3fn).view(m, nb * 32)
-
-    q, sf = op(x, *OAI)
-    assert bool(torch.isfinite(q.float()).all()), "SWQ is finite everywhere"
-    # Tolerance: one E4M3 code at the reference's block scale, the scale code within one (derived at
-    # _assert_mxfp8_close); on the code-0 blocks the expected codes are RN-e4m3(h * 2^127) of the stock h.
-    _assert_mxfp8_close(q, sf, expected, rsf, m, nb, "SWQ")
-
-    # The native producer with finite_code0 is held to the same expectation; without it, to the stock pair on
-    # every block but code 0, where it writes (signed) zero data.
-    nq, nsf = _native(x, True)
-    assert bool(torch.isfinite(nq.float()).all()), "native finite_code0 is finite everywhere"
-    _assert_mxfp8_close(nq, nsf, expected, rsf, m, nb, "native finite_code0")
-    q0, sf0 = _native(x, False)
-    _assert_mxfp8_close(q0, sf0, rq, rsf, m, nb, "native stock mode", blocks=~code0)
-    # Tolerance: exact; stock mode writes a constant (signed) zero on code-0 blocks.
-    assert bool(((q0.view(U8).view(m, nb, 32)[code0] & 0x7F) == 0).all()), (
-        "stock mode: code-0 data is (signed) zero"
-    )
+        if not finite_code0:
+            # Tolerance: exact; stock mode writes a constant (signed) zero on code-0 blocks.
+            assert bool(((q.view(U8).view(rows, nb, 32)[blocks] & 0x7F) == 0).all()), (
+                f"{what}: code-0 data is (signed) zero"
+            )

@@ -28,8 +28,6 @@ def _rank_job():
 
 
 # Spawns two rank processes over the visible devices; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behaviour that is no single rank's: m31_tp2ctx_boundary_norm's cells against its
-# reference over both ranks' inputs (2 ranks)
 @pytest.mark.no_xdist
 def test_op_matrix() -> None:
     _rank_job().run("m31_tp2ctx_boundary_norm", 2)

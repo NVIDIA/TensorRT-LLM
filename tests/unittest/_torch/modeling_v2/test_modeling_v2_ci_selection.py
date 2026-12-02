@@ -392,6 +392,10 @@ _NO_CI_STAGE = {
         "has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
     (
+        "unittest/_torch/modeling_v2/models/minimax_m3/ops/dspark/"
+        "test_modeling_v2_m31_dspark_comm.py"
+    ): ("2 or 4 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"),
+    (
         "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/moe/"
         "test_modeling_v2_m31_vr_tp4_hoist.py"
     ): (

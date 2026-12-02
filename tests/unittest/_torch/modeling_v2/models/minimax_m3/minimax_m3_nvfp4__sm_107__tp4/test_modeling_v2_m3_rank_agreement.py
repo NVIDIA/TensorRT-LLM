@@ -135,7 +135,7 @@ def _core(fail: bool) -> SimpleNamespace:
     return core
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; a failed engine build drops it on every rank
+# An engine build that fails on one rank is dropped on every rank.
 @pytest.mark.parametrize("fail", [(False, False), (False, True), (True, False), (True, True)])
 def test_engine_build_agreed_across_ranks(two_rank_comm, fail):
     cores = [_core(f) for f in fail]

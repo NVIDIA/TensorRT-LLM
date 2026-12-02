@@ -1,21 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU certification matrix for ``m3_mc_allreduce_norm`` and ``m3_mc_finalize_allreduce_norm``, at the job's ranks.
+"""GPU certification matrix for ``ops/comm/m3_mc_allreduce_norm_sm103`` and ``m3_mc_finalize_allreduce_norm_sm103``,
+the multicast all-reduce + RMSNorm entries of the sm_103 tp4 and tp8 targets, at the job's ranks.
 
 Its own launcher, as the catalog's collective matrices are: run plainly it spawns
 one rank process per device in CUDA_VISIBLE_DEVICES and kills them all on the
 first failure or on the deadline. A rank whose peers never push polls forever,
 so the deadline is what keeps a broken exchange from wedging the calling run.
 
-    CUDA_VISIBLE_DEVICES=0,1,2,3 python _m3_mc_allreduce_norm_op_matrix.py
+    CUDA_VISIBLE_DEVICES=0,1,2,3 python _m3_mc_allreduce_norm_sm103_op_matrix.py
 
-World size: one rank per visible device, 2, 4 or 8. The tp8 target runs these
-entries at 8 ranks over two GB300 trays, which one node cannot form; the world
-size is a runtime argument of the kernel and no cell's spec names one, so the
-cells are certified at the world size of the job (``_rank_job.WORLD_SIZES``).
+World size: one rank per visible device, 2, 4 or 8 (``WORLD_SIZES``). The tp4
+target runs these entries at 4 ranks, the tp8 target at 8 ranks over two GB300
+trays, which one node cannot form; the world size is a runtime argument of the
+kernel and no cell's spec names one, so the cells are certified at the world
+size of the job.
 
-Each rank builds the three multicast workspaces (8 / 16 / 48 tokens) the target
-builds, over the torch.distributed group (the non-MPI path of
+Each rank builds the three multicast workspaces (8 / 16 / 48 tokens) the targets
+build, over the torch.distributed group (the non-MPI path of
 ``_make_mnnvl_mcast_buffer``). Every rank can regenerate every rank's inputs from
 the shared seed convention, which is what keeps each reference arithmetic rather
 than a second collective. Producer pushes (``prepushed`` 2 / 3) are emulated by
@@ -25,7 +27,7 @@ the flags select, which is exactly what the producing kernels store.
 Not a pytest module, despite the ``check_*`` bodies: they are one fixed sequence
 inside a single multi-rank job whose workspace state (call parities) carries from
 one to the next. The collected entry point is
-``test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py``.
+``test_modeling_v2_m3_mc_allreduce_norm_sm103.py``.
 """
 
 import os
@@ -55,7 +57,7 @@ allreduce_entry: Any = None
 finalize_entry: Any = None
 ar_module: Any = None
 validating: Any = None
-#: World sizes the matrix runs at (one node): see ``_rank_job.WORLD_SIZES``.
+#: World sizes the matrix runs at (one node).
 WORLD_SIZES = (2, 4, 8)
 RANK = 0
 WORLD = 1
@@ -365,9 +367,9 @@ def check_finalize_cells() -> None:
 
 
 def check_the_target_wrappers_select_bucket_and_options() -> None:
-    """The target's own wrappers (bucket by token count, option table) on top of the entries, every token count of
-    the 8-token bucket plus one of each larger bucket, and the finalize wrapper; the MXFP8 publication is the
-    prequant slot's business and is left off."""
+    """The targets' wrappers in ``ops/m3_mc_allreduce`` (bucket by token count, option table) on top of the entries,
+    every token count of the 8-token bucket plus one of each larger bucket, and the finalize wrapper; the MXFP8
+    publication is the prequant slot's business and is left off."""
     buckets = ar_module.McBuckets([WORKSPACES[b] for b in BUCKETS])
     for m in (*range(1, 9), 11, 40):
         seed = 3000 + m
@@ -588,8 +590,8 @@ def _run_one_rank() -> int:
 
     allreduce_entry, finalize_entry, ar_module = _plain, _finalize, _ar
     # Spawned by file path, not collected by pytest: reach the sibling helper the plain way (confined to the
-    # rank processes). <target>/ops/comm -> tests/unittest/_torch/modeling_v2.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
+    # rank processes). minimax_m3/ops/comm -> tests/unittest/_torch/modeling_v2.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
     from _validating import validating as _validating_cm
 
     validating = _validating_cm

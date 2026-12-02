@@ -78,9 +78,9 @@ def _probabilities(logits: torch.Tensor, temperatures: torch.Tensor, top_p: floa
     return result
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the sampled verification across 2/4/8 ranks
-# (shard sampling, exchange, strict acceptance) against a full-vocabulary CPU oracle, eager and replayed from a CUDA
-# graph on live offsets
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the sampled verification across the eight
+# TP8 ranks (shard sampling, exchange, strict acceptance; the module skips at any other MPI world size) against a
+# full-vocabulary CPU oracle, eager and replayed from a CUDA graph on live offsets
 @pytest.mark.parametrize("nreq", (1, 2))
 @pytest.mark.parametrize("top_p", (0.5, 0.95))
 @pytest.mark.parametrize("graph_mode", (False, True), ids=("eager", "graph"))

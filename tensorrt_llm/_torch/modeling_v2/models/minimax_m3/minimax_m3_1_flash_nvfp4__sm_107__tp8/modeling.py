@@ -120,7 +120,6 @@ from tensorrt_llm._torch.modules.linear import (
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
-from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 from tensorrt_llm._torch.speculative import SpecMetadata
@@ -1203,9 +1202,10 @@ def _producer_fused(core, i: int, manager, msa_idx_k_cache, out_cache_loc) -> bo
     fused = core.producer_fused.get(i)
     if fused is not None:
         return fused
-    # MV2-EXCEPTION(modelcore): the KV and index-K caches exist only once the engine has built its KV cache manager,
-    # after the load; their layout is checked and the producer decided here, once, at the layer's first step (an eager
-    # warmup step), and no later step checks them again.
+    # The KV and index-K caches exist only once the engine has built its KV cache manager, after the load; their
+    # layout is checked and the producer decided here, once, at the layer's first step, and no later step checks
+    # them again. Every step of every kind reaches this for every sparse layer, and the engine's first steps are
+    # its warmup's, so the choice is made in the warmup.
     covered = _producer_covered(core)
     buffers = manager.get_buffers(i, kv_layout="HND")
     index_k_cache = msa_idx_k_cache(i)
@@ -2511,13 +2511,6 @@ class PrefillTarget:
         capture,
     ):
         core = self.core
-        if is_in_breakable_cuda_graph():
-            # MV2-EXCEPTION(target): a configuration guard, not a choice: the deployment check does not decline
-            # piecewise (breakable) prefill CUDA graphs yet (``deployment.py`` is family code); this raises instead of
-            # running a wrong graph split. Moves to routing with the family's deployment check.
-            raise RuntimeError(
-                "this MiniMax-M3 target does not run under piecewise (breakable) prefill CUDA graphs"
-            )
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
         hidden = (
@@ -2861,13 +2854,6 @@ class DecodeTarget:
         """A generation step wider than ``DECODE_STEP_MAX`` rows (or carrying embeddings / 2-D ids): every layer in its
         generic form."""
         core = self.core
-        if is_in_breakable_cuda_graph():
-            # MV2-EXCEPTION(target): a configuration guard, not a choice: the deployment check does not decline
-            # piecewise (breakable) CUDA graphs yet (``deployment.py`` is family code); this raises instead of running
-            # a wrong graph split. Moves to routing with the family's deployment check.
-            raise RuntimeError(
-                "this MiniMax-M3 target does not run under piecewise (breakable) CUDA graphs"
-            )
         hidden = (
             m3_embedding(input_ids, core.w["embed"]) if inputs_embeds is None else inputs_embeds
         )

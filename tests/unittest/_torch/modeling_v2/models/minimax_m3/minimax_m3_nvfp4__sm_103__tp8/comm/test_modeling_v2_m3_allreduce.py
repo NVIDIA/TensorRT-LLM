@@ -25,8 +25,10 @@ _RESULT_TAG = "[ulp]"
 
 
 # Spawns one rank process per device of the world size; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; m3_allreduce cells at the job's ranks
-# (and the draft boundary against an fp64 reference under every single-node strategy)
+# Besides m3_allreduce's cells at each world size against its reference (the op's reference test):
+# MV2-EXCEPTION(unit-test): behavior of two ops across ranks, which no op's reference test covers: the draft loop's
+# boundary (m3_allreduce, then the fused add + RMSNorm) under every single-node all-reduce strategy, against an fp64
+# reference
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world_size", _rank_job.WORLD_SIZES, ids=lambda w: f"world{w}")
 def test_m3_allreduce_op_matrix(world_size) -> None:

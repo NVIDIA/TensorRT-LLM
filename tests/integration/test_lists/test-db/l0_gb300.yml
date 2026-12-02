@@ -26,6 +26,7 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/attention/test_modeling_v2_m3_msa_kv_update_sm103.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/attention/test_modeling_v2_m3_qkv_insert_sm103.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/attention/test_modeling_v2_m3_select_blocks_sm103.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/attention/test_modeling_v2_m3_select_long_sm103.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/attention/test_modeling_v2_m3_select_top16_sm103.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/attention/test_modeling_v2_m3_msa_attention.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/embedding/test_modeling_v2_m3_embedding_sm103.py --import-mode=importlib
@@ -39,6 +40,8 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_force_vec_sm103.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_slot_scatter_sm103.py --import-mode=importlib
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_m3_step_gather_sm103.py --import-mode=importlib
+  - unittest/_torch/modeling_v2/models/minimax_m3/msa/test_minimax_m3_prefill_select.py::test_tile_select_matches_stock_causal_chunk
+  - unittest/_torch/modeling_v2/models/minimax_m3/msa/test_minimax_m3_prefill_select.py::test_tile_select_matches_stock_forcing
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/attention
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/gemm

@@ -120,8 +120,8 @@ def _core(fail: bool, world: int = 2) -> SimpleNamespace:
     return core
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; an engine build failing on some TP ranks drops
-# that engine on every rank and fails the load on every rank (2 and 8 ranks simulated with threads)
+# An engine build failing on some TP ranks drops that engine on every rank and fails the load on every rank (2 and 8
+# ranks simulated with threads).
 @pytest.mark.parametrize(
     "world,failing",
     [(2, ()), (2, (1,)), (8, ()), (8, (5,)), (8, (0, 7))],

@@ -146,24 +146,27 @@ _ACCURACY_ROOT = "accuracy/modeling_v2"
 _PKG_MODULE = PACKAGE
 _M3_UNIT_ROOT = f"{_UNIT_ROOT}/models/minimax_m3"
 _M3_OPS_SOURCE_ROOT = f"{_MV2_SRC_PREFIXES[0]}models/minimax_m3/ops"
-_M3_SM103_MOE_TESTS = {
-    f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/moe/test_modeling_v2_m3_{name}.py"
-    for tp in (4, 8)
-    for name in ("moe_engine", "router_gemv", "router_gemv_fp4", "router_tc")
-} | {f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_103__tp4/ops/moe/test_modeling_v2_m3_moe16_engine.py"}
-_EXTRA_SOURCE_UNIT_TESTS = {
-    # Target multicast tests share the family allreduce contract.
-    f"{_M3_OPS_SOURCE_ROOT}/comm/m3_allreduce.py": {
-        f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/comm/test_modeling_v2_m3_{name}.py"
+_M3_SM103_MOE_TESTS = (
+    {
+        f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/moe/test_modeling_v2_m3_moe_engine.py"
         for tp in (4, 8)
-        for name in ("mc_allreduce_norm_op_matrix",)
+    }
+    | {f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_103__tp4/ops/moe/test_modeling_v2_m3_moe16_engine.py"}
+    | {
+        f"{_M3_UNIT_ROOT}/ops/moe/test_modeling_v2_m3_{name}_sm103.py"
+        for name in ("router", "router_fp4")
+    }
+)
+_EXTRA_SOURCE_UNIT_TESTS = {
+    # The sm_103 multicast tests share the family allreduce contract.
+    f"{_M3_OPS_SOURCE_ROOT}/comm/m3_allreduce.py": {
+        f"{_M3_UNIT_ROOT}/ops/comm/test_modeling_v2_m3_mc_allreduce_norm_sm103.py"
     },
     # FP4 routing also protects the target engine checks that consume its operands.
     f"{_M3_OPS_SOURCE_ROOT}/moe/m3_router_gemv_fp4_sm103.py": _M3_SM103_MOE_TESTS
     | {
         f"{_M3_UNIT_ROOT}/minimax_m3_nvfp4__sm_107__tp4/{directory}/test_modeling_v2_m3_{name}.py"
         for directory, name in (
-            ("ops/m3_moe", "moe_flat_gate_tp4"),
             ("ops/moe", "moe16_engine"),
             ("ops/moe", "moe_engine"),
         )

@@ -972,8 +972,9 @@ class DecodeHandles:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The fused score + select's (scratch, zeroed arrival counters) for the engine's worst-case block count."""
         # MV2-EXCEPTION(modelcore): ``max_tiles`` is the KV cache manager's worst-case block count, known only at the
-        # first decode step; that step (an eager warmup step, before any capture) makes the buffers, every later step
-        # and capture only looks them up, and they never change.
+        # first decode step; that step makes the buffers, every later step and capture only looks them up, and they
+        # never change. The first decode step can be a serving step: with a guided decoder and no CUDA graphs, the
+        # warmup runs no generation step. A first need inside a capture raises.
         found = _fused_score_select_kernel.buffers(device, max_tiles)
         if found is None:
             raise RuntimeError(

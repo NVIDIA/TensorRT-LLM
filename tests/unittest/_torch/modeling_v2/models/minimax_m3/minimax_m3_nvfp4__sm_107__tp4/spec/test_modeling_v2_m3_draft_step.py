@@ -8,19 +8,14 @@ logits, their first maximum, against the peers' keys) or provably undecidable un
 """
 
 import warnings
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
-    m3_draft_step as draft_step_kernels,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.spec.m3_draft_step import (  # noqa: E501
     DRAFT_LEN,
     MAX_TOKENS,
     bf16_fragments,
-    from_fragments,
     head_weight,
     shard_logits,
 )
@@ -301,29 +296,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             assert int(out_keys[r]) in pushed[r].tolist(), (
                 f"row {r}: a peer won with a key it did not push"
             )
-
-
-# ------------------------------------------------------------------ the head weight's packing and coding
-
-
-# MV2-EXCEPTION(unit-test): bit identity with bf16_fragments and with the source weight is this op's contract: it
-# does no floating point arithmetic (prepare_head reorders the BF16 head shard into the kernel's fragments)
-def test_prepare_head_builds_the_bf16_fragments() -> None:
-    """The BF16 fragments round-trip, and prepare_head builds them with the rank's first global id at any K, also for a
-    shard whose 12-bit coding would decode losslessly (K 1024): the fused draft loop streams the BF16 fragments."""
-    g = gen(seed_of("fragments"))
-    w = randn((64, 96), g)
-    wf = bf16_fragments(w)
-    assert wf.shape == (4, 6, 256)
-    assert torch.equal(from_fragments(wf), w)
-    prepared = draft_step_kernels.prepare_head(SimpleNamespace(weight=w, bias=None), 3)
-    assert torch.equal(prepared.wf, wf) and prepared.vocab_offset == 3 * 64 and prepared.weight is w
-
-    g = gen(seed_of("prepare bf16"))
-    w = randn((4096, 1024), g, 0.02)
-    prepared = draft_step_kernels.prepare_head(SimpleNamespace(weight=w, bias=None), 2)
-    assert torch.equal(prepared.wf, bf16_fragments(w)) and prepared.vocab_offset == 2 * 4096
-    assert prepared.weight is w
 
 
 def _rows_past_x(args):

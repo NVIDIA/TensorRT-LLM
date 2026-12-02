@@ -68,8 +68,6 @@ def _rank_job():
 
 
 # Spawns one rank process per device of the entry's world; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single rank's op call; the boundary collective's cells
-# of every entry, both kernels, against the group reference
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("entry,sm,world", [e[1:] for e in _ENTRIES], ids=[e[0] for e in _ENTRIES])
 def test_m3_boundary_allreduce_norm_sm107_op_matrix(entry, sm, world, monkeypatch) -> None:

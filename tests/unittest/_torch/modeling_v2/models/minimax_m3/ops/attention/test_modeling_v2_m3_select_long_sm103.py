@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_select_long entry (top-16 MSA block selection for long decode rows)."""
+"""GPU test for ops/attention/m3_select_long_sm103 (top-16 MSA block selection for long decode rows), the family op
+the MiniMax-M3 sm_103 tp4 and tp8 targets both run on the same ``CELLS``."""
 
 import contextlib
 import zlib
@@ -21,7 +22,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_select_l
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402, F401 — needs the path declared above
 
-assert torch.cuda.is_available(), "m3_select_long requires a CUDA device"
+if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+    pytest.skip("the sm_103 targets run on SM103 only", allow_module_level=True)
 
 # Valid-block counts that land a row on each of the kernel's paths: <= 16 (all picked), the 2-, 4- and 9-key
 # widths, past the row (clamped), and zero (a CUDA-graph padding row).
@@ -114,25 +116,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert torch.equal(out[~mass_tie], in_tree[~mass_tie]), (
         "selected blocks differ from the in-tree minimax_m3_select_blocks"
     )
-
-
-@pytest.mark.parametrize(
-    "use_pdl, early_trigger", [(True, False), (True, True)], ids=["pdl", "pdl+early"]
-)
-def test_the_target_launches_select_the_same(use_pdl, early_trigger) -> None:
-    """The cells run without PDL; the target launches with PDL and, for few rows, the early dependents trigger.
-    Neither may change the selection."""
-    spec = op.CELLS[2].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=1)
-    launched = torch.empty_like(out)
-    op(scores, nvb, launched, init_blocks, local_blocks, use_pdl, early_trigger)
-    # Tolerance: exact, as in test_certified_cells (an index selection, no floating point arithmetic).
-    ref = op.reference(scores, nvb, out, init_blocks, local_blocks, False)
-    assert torch.equal(launched, ref)
+    # The launches the target makes (``ops/long_select``): PDL, and the early trigger that releases the dependent
+    # grid right after the select's own wait. Both change only when kernels may launch, so the same blocks.
+    for use_pdl, early_trigger in ((True, False), (True, True)):
+        launched = torch.empty_like(out)
+        op(scores, nvb, launched, init_blocks, local_blocks, use_pdl, early_trigger)
+        # Tolerance: exact, as above (an index selection, no floating point arithmetic).
+        assert torch.equal(launched, ref), (use_pdl, early_trigger)
 
 
 def _row_past_its_width():
-    """The kernel holds a row of at most 9216 blocks."""
     scores = torch.zeros(1, 9217, 1, device="cuda")
     nvb = torch.ones(1, dtype=torch.int32, device="cuda")
     out = torch.empty(1, 1, TOPK, dtype=torch.int32, device="cuda")
@@ -155,20 +148,20 @@ def _out_aliasing_scores():
     return scores, nvb, aliased, init_blocks, local_blocks, False
 
 
-# (inputs, error, message): without the refusal each would select wrong blocks or overrun the kernel's row.
-_REFUSED = (
-    (_row_past_its_width, RuntimeError, "at most 9216"),
-    (_negative_forcing, AssertionError, "non-negative"),
-    (_out_aliasing_scores, AssertionError, "alias"),
-)
-
-
 @pytest.mark.parametrize(
-    "build, error, match", _REFUSED, ids=[b.__name__[1:] for b, _, _ in _REFUSED]
+    "build,validate,exc,match",
+    [
+        # The kernel stages one row of at most 9216 blocks.
+        (_row_past_its_width, False, RuntimeError, "at most 9216"),
+        # A negative forced-block count shifts the forced ranges.
+        (_negative_forcing, True, AssertionError, "non-negative"),
+        # The selection written into the scores it is still reading.
+        (_out_aliasing_scores, True, AssertionError, "alias"),
+    ],
+    ids=["row_past_width", "negative_forcing", "out_aliasing_scores"],
 )
-def test_guard_refuses(build, error, match) -> None:
-    """``is_valid``'s refusals (AssertionError, under ``validating``) and the op's own (RuntimeError)."""
+def test_guard_refuses_inputs_the_kernel_misreads(build, validate, exc, match) -> None:
     args = build()
-    check = validating(op) if error is AssertionError else contextlib.nullcontext()
-    with pytest.raises(error, match=match), check:
-        op(*args)
+    with pytest.raises(exc, match=match):
+        with validating(op) if validate else contextlib.nullcontext():
+            op(*args)

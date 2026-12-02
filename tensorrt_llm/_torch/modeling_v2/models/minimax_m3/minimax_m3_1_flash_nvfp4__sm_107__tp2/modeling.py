@@ -4474,10 +4474,10 @@ def _prefill_attention_boundary(
 _prefill_attention_eager = eager_on_graph(_prefill_attention_boundary)
 
 
-# The prefill / mixed-step target's helpers as the start commit has them. PrefillTarget keeps the start commit's
-# structure: its rewrite (straight-line _layer, the MoE finalize and SwiGLU-OAI through their ops) made the greedy
-# tokens of a DSpark chat-GSM8K probe (mixed context + generation steps) differ between two loads of the same code,
-# while this form reproduces the start commit's tokens in three loads (the m31-tp2 rewrite's report, section 3).
+# The prefill / mixed-step target's helpers in their earlier form. PrefillTarget keeps that structure: a rewrite
+# (straight-line _layer, the MoE finalize and SwiGLU-OAI through their ops) made the greedy tokens of a DSpark
+# chat-GSM8K probe (mixed context + generation steps) differ between two loads of the same code, while this form gives
+# the earlier form's tokens in three loads.
 GENERIC_MC_AR_MAX_TOKENS = 0  # capacity: fixed: off at TP2 (the built-in all-reduce)
 GENERIC_MC_AR_FOLDED_MAX_TOKENS = 0  # capacity: fixed: off at TP2 (the built-in all-reduce)
 # The dense layers' swigluoai activation as the C++ op (ops/gemm/m3_dense_swiglu): the prefill target's fallback past

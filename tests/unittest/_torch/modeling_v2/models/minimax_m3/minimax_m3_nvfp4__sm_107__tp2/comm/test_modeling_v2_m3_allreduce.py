@@ -25,8 +25,6 @@ _RESULT_TAG = "[ulp]"
 
 
 # Spawns 2 rank processes over the visible devices; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single rank's op call; m3_allreduce's tp2 cells at 2
-# ranks against the entry's reference (the group's sum); a single rank has nothing to reduce
 @pytest.mark.no_xdist
 def test_m3_allreduce_op_matrix() -> None:
     out = _rank_job.run("m3_allreduce")

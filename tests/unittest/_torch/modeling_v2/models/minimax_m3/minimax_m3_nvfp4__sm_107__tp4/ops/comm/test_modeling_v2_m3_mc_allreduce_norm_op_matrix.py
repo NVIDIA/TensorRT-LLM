@@ -19,7 +19,8 @@ if not torch.cuda.is_available():
     pytest.skip("m3_mc_allreduce_norm requires CUDA devices", allow_module_level=True)
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; multicast AR + RMSNorm cells, graph, guards
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the target's bucket / option wrappers, the
+# exchange parities across CUDA-graph replays, and the is_valid guards
 # Spawns 4 rank processes over the visible devices; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 def test_m3_mc_allreduce_norm_op_matrix() -> None:

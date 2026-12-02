@@ -82,8 +82,7 @@ def _plan_k_tiles(max_kv_len: int) -> int:
 # --------------------------------------------------------------------------------------------- per_token_valid_blocks
 
 
-# MV2-EXCEPTION(unit-test): bit identity with the torch expansion it replaced is this function's contract: it does no
-# floating point arithmetic (integer per-token block counts)
+# Integer per-token block counts: the NumPy expansion equals the torch expansion it replaced exactly.
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("with_offset", [True, False])

@@ -22,16 +22,15 @@ l0_gb300_multi_gpus:
   - accuracy/test_disaggregated_serving.py::TestMiniMaxM31Flash::test_kv_cache_offload_block_reuse[kv_dtype=nvfp4]
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/comm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/comm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/comm
-  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/comm
   # The CUDA graph test of the sm_103 tp4 ModelCore (rule 6: one per ModelCore): two loads of the checkpoint.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_sm103_tp4_cuda_graph.py --import-mode=importlib TIMEOUT (60)
   # The family comm ops' 4-rank matrices (all-gather cast, DSpark Markov chain and its LL exchange); the sm_107-only
   # m31_allreduce case skips here. The boundary collective's sm_103 entry at 4 ranks; its sm_107 entries' file is in
-  # _NO_CI_STAGE.
+  # _NO_CI_STAGE. The sm_103 multicast all-reduce + RMSNorm entries at 2 and 4 ranks (world 8 skips on a tray).
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/comm/test_modeling_v2_m31_ops_comm_op_matrix.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/comm/test_modeling_v2_m3_boundary_allreduce_norm.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/comm/test_modeling_v2_m3_mc_allreduce_norm_sm103.py
   # One ordered sequence in one job: the cases share module-global rank state.
   - unittest/_torch/modeling_v2/comm
   # Kimi K3.1 multi-rank unit tests (gpu2 / gpu4, an MPI pool each) of the sm_103 targets and the family's ops and

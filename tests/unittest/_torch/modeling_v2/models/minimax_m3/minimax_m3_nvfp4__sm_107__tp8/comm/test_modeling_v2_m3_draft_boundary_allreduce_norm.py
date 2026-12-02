@@ -91,8 +91,7 @@ def workspace():
     return m3_mc_allreduce.get_workspace(mapping, 6144)
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior (a collective): its reference takes every rank's input, so the cells
-# run on the TP group itself; CI has no multi-GPU sm_107 stage for it (_NO_CI_STAGE, this target's comm/)
+# The op's reference takes every rank's input, so the cells run on the TP group itself (one MPI rank per GPU).
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
 def test_certified_cells(cell, workspace) -> None:
     rank = mpi_rank()

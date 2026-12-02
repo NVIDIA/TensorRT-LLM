@@ -30,9 +30,11 @@ if not torch.cuda.is_available():
     pytest.skip("m3_mc_allreduce_norm requires CUDA devices", allow_module_level=True)
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; both multicast all-reduce + RMSNorm entries'
-# CELLS against their reference across ranks, the target's bucket wrappers, CUDA-graph replays on fresh inputs (the
-# per-CTA exchange parity must advance across replays), and the guards
+# Besides both multicast all-reduce + RMSNorm entries' CELLS against their reference across ranks (the op's reference
+# test):
+# MV2-EXCEPTION(unit-test): behavior across ranks that no op's reference test covers: CUDA-graph replays on fresh inputs
+# (the per-CTA exchange parity must advance across replays on every rank), the Eagle3 capture norm written in the
+# boundary, the target's bucket wrappers and the guards
 # Spawns one rank process per device of the world size; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world_size", _rank_job.WORLD_SIZES, ids=lambda w: f"world{w}")

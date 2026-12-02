@@ -6,7 +6,8 @@ split-KV decode at the recipe the target pins per (query rows per request, reque
 Every cell runs against the fp32 reference (q rounded to E4M3 first, as the kernel runs it); on the hand-off cells
 the merge's MXFP8 copy, dequantized, is held to the BF16 output within half an E4M3 code. The K/V pages are read
 through the strided views of a flat sub-page pool, as the KV cache manager hands them out. Every recipe also runs at
-the tile-edge and past-the-policy KV lengths the cells do not reach, with both split-KV reducers.
+the KV lengths on the plan's split-KV tile edges and past the policy length (its ``boundaries`` cell), with both
+split-KV reducers.
 """
 
 import zlib
@@ -124,6 +125,9 @@ def test_certified_cells(cell, subpages, certifying) -> None:  # noqa: F811
             what="mxfp8 hand-off",
         )
     m3_prequant.SLOT.clear()
+    if spec.get("boundaries"):
+        failures = _boundary_failures(spec, recipe, subpages)
+        assert not failures, failures
 
 
 def _tile_edge_kv_lens(plan, qlen: int):
@@ -136,41 +140,30 @@ def _tile_edge_kv_lens(plan, qlen: int):
     return [k * tile + d for k in tiles for d in range(-1, qlen)]
 
 
-# MV2-EXCEPTION(unit-test): regression test; [1300, 1281] x 4 rows computed NaN in a GSM8K decode step (#20623)
-@pytest.mark.parametrize("qlen,nreq", sorted(dispatch.FULLCTX_DECODE_RECIPES))
-def test_boundary_kv_lengths(qlen, nreq) -> None:
-    """Every recipe the target pins, against the fp32 reference with both split-KV reducers, at the KV lengths the
-    cells do not reach.
-
-    Tile edges: a row whose keys end before its Q CTA's causal union does has trailing splits holding none of its keys
-    (log2-LSE -inf); both reducers must leave them out. [1300, 1281] at 4 query rows is the batch a GSM8K decode step
-    first hit (NaN rows from exp2(-inf - -inf)).
-
-    Past the policy length: the plans are compiled for MAX_KV_LEN of K/V with PrimTS's policy sized at 1 << 20
-    (POLICY_KV_LEN): caches just past the policy length (the AgentX bound is 1 << 20 plus the speculative rows) and
-    well past it stay exact."""
+def _boundary_failures(spec, recipe, subpages: int) -> list:
+    """A ``boundaries`` cell's batches, each against the reference with both split-KV reducers (finite and within the
+    band): the cell's own, each query row in turn ending its keys on a KV tile edge of the plan (``_tile_edge_kv_lens``)
+    and caches past the policy length. The plans are compiled for MAX_KV_LEN of K/V with PrimTS's policy sized at
+    1 << 20 (POLICY_KV_LEN): caches just past the policy length (the AgentX bound is 1 << 20 plus the speculative rows)
+    and well past it stay exact."""
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (  # noqa: E501
         m3_fullctx_decode as kernel,
     )
 
-    recipe = dispatch.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
+    qlen, nreq = spec["qlen"], len(spec["kv_lens"])
     reducers = (True, False) if kernel.has_own_reducer() else (False,)
     kernel.prebuild(
         torch.device("cuda"), {(qlen, nreq): recipe}, MAX_KV_LEN, False, get_env_enable_pdl()
     )
     lens = _tile_edge_kv_lens(kernel.plan_for(torch.device("cuda"), qlen, nreq, False), qlen)
-    batches = (
-        [([n], sum([n])) for n in lens]
-        if nreq == 1
-        else [([a, b], a + b) for a, b in zip(lens, lens[::-1])]
-    )
-    batches.append(([1300, 1281][:nreq], sum([1300, 1281][:nreq])))
+    batches = [[n] for n in lens] if nreq == 1 else [[a, b] for a, b in zip(lens, lens[::-1])]
+    batches.append(list(spec["kv_lens"]))
     past = [(1 << 20) + 1, (1 << 20) + 8] + ([1_500_001] if nreq == 1 else [])
-    batches += [([n] * nreq if nreq == 1 else [n, (1 << 20) - 3], 13) for n in past]
+    batches += [[n] if nreq == 1 else [n, (1 << 20) - 3] for n in past]
     failures = []
-    for kv_lens, seed in batches:
-        q, manager, block_table, seq_lens = _inputs(kv_lens, qlen, seed, 2)
+    for kv_lens in batches:
+        q, manager, block_table, seq_lens = _inputs(kv_lens, qlen, sum(kv_lens), subpages)
         out = torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
         args = (q, manager, 0, block_table, seq_lens, SM_SCALE, out, qlen, recipe)
         ref = op.reference(*args)
@@ -182,7 +175,7 @@ def test_boundary_kv_lengths(qlen, nreq) -> None:
                 got, ref, rtol=FP8_TOL, atol=FP8_TOL
             ):
                 failures.append((kv_lens, "bf16-merge" if own else "primts-reducer"))
-    assert not failures, failures
+    return failures
 
 
 def _swizzled_scale_offsets(rows: int, width: int) -> torch.Tensor:

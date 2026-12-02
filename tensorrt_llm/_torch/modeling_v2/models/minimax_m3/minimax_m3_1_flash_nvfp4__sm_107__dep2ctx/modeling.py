@@ -1154,7 +1154,8 @@ class MiniMaxM3MoE(nn.Module):
         """DEP2CTX_MOE_RUNNER_CACHE: enable the CuTe DSL routed experts' runner cache on the first eager routed-experts
         call (the weights and the backend's quant state exist by then; __init__ runs before create_weights)."""
         # MV2-EXCEPTION(modelcore): decided at the first eager call, once the backend's quant state exists, and kept;
-        # no later call checks again (the flag is cleared).
+        # no later call checks again (the flag is cleared). That call can be a serving step: with a guided decoder,
+        # the autotuner off and a compiled prefill, the warmup runs no eager routed-experts call.
         if self._moe_runner_cache_pending and not (
             is_torch_compiling() or torch.compiler.is_compiling()
         ):
@@ -1481,11 +1482,14 @@ def _ctx_qkv_fused_cfg(rows: int) -> Dict[str, Any]:
 
 def _ctx_qkv_fused_runner(num_heads_q: int, num_heads_kv: int, num_heads_index: int, rows: int):
     """The compiled fused QKV runner for one per-rank head geometry and tile config. The first take for a geometry
-    compiles every config in _CTX_QKV_FUSED_CFGS (eager, outside capture: the warmup's first long step)."""
+    compiles every config in _CTX_QKV_FUSED_CFGS (eager, outside capture and the autotuner pass)."""
     geometry = (num_heads_q, num_heads_kv, num_heads_index)
     cfg = _ctx_qkv_fused_cfg(rows)
     key = geometry + (tuple(sorted(cfg.items())),)
     runner = _CTX_QKV_FUSED_RUNNERS.get(key)
+    # MV2-EXCEPTION(modelcore): the CuTe DSL runners compile for the per-rank head geometry at the first eager step
+    # above _CTX_QKV_FUSED_MIN_ROWS outside the autotuner pass, once per process; no later step builds them again.
+    # That step can be a serving step: the warmup's long steps can run compiled or inside the autotuner pass.
     if runner is None:
         from ..kernels.qkv_fusion.kernel import M3QkvFusedRunner
 
@@ -2101,6 +2105,9 @@ def _mxfp8_cublaslt_gemm(
         return None
     key = (n, k, band[0], band[1])
     ready = _MXFP8_CUBLASLT_STATE.get(key)
+    # MV2-EXCEPTION(modelcore): a band's self-check needs this module's loaded weights on the device and runs at the
+    # band's first eager use, once per (N, K, band); later steps read the stored verdict. The warmup's eager steps
+    # reach only the bands of their own row counts, so a band's first use can be a serving step.
     if ready is None:
         if get_sm_version() != 107 or module.dtype != torch.bfloat16:
             why = "not sm_107 bf16"
@@ -2975,7 +2982,8 @@ class MiniMaxM3Attention(Attention):
         manager, cache slots or positions) decides nothing and takes the unfused path, as the producer declines it."""
         # MV2-EXCEPTION(modelcore): the cache layout exists only once the engine allocated the caches, after the load
         # (this V1-shaped layer has no cache-manager bind); it is decided once, at the layer's first eager step with
-        # the caches, and no later step checks it again (a re-allocation keeps the layout).
+        # the caches, and no later step checks it again (a re-allocation keeps the layout). That step can be a serving
+        # step: with a guided decoder, the autotuner off and a compiled prefill, the warmup runs no eager step.
         if self._producer_takes_caches is None:
             if (
                 getattr(attn_metadata, "kv_cache_manager", None) is None
@@ -4351,11 +4359,10 @@ def _sparse_attention(
     if not attn.enable_fused_qkv_index_projection:
         qkv = _unfused_qkv(attn, position_ids, hidden_states, attn_metadata, None, None)
     else:
-        # MV2-EXCEPTION(target): under a breakable prefill capture (and a compiled trace the fused producer custom op
-        # does not serve) the layer is laid out around the graph break: the projection runs in the captured segment
-        # and the producer + attention core in the eager break (one custom op over both). That changes where ops run
-        # relative to the graph, not which kernel computes them, so it is not an op's choice; the execution mode is
-        # fixed per capture / trace.
+        # Execution mode (fixed per capture / trace): under a breakable prefill capture (and a compiled trace the fused
+        # producer custom op does not serve) the layer is laid out around the graph break: the projection runs in the
+        # captured segment and the producer + attention core in the eager break (one custom op over both). That changes
+        # where ops run relative to the graph, not which kernel computes them.
         if _graph_break_layout(attn):
             return _sparse_attention_graph_break(attn, position_ids, hidden_states)
         qkv = _sparse_qkv_producer(attn, position_ids, hidden_states, attn_metadata)

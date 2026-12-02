@@ -1049,15 +1049,8 @@ if _VALUE_DUMP:
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Projections: the MXFP8 projection (``m3_projection`` on decode graphs) and its hand-offs
+# Projections: the MXFP8 projection (``m3_projection``) and its hand-offs
 # --------------------------------------------------------------------------------------------------------------------
-
-
-def _mxfp8_linear(
-    core, x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, mode: MxMode
-) -> torch.Tensor:
-    """One MXFP8 projection on the engine-tuned path: MXFP8 quantize + GEMM, backend per ``mode``."""
-    return _modeling_support._mxfp8_linear(_SUPPORT_TARGET, core, x, w, s, mode)
 
 
 def _gemv_variants(n: int, k: int, push: Optional[str], world: int):
@@ -1116,29 +1109,24 @@ def _precompile_cfg(
 
 
 def _linear(core, x: torch.Tensor, wk: str, sk: str, push: Optional[tuple] = None) -> torch.Tensor:
-    """One MXFP8 projection ``x @ w[wk]^T``: outside decode CUDA graphs the engine-tuned MXFP8 quantize + GEMM;
-    inside them ``m3_projection``, which picks the kernel from the projection's (N, K), the rows and the activation's
-    MXFP8 hand-off (``m3_prequant.SLOT``, taken here from the producer that published it: the MoE boundary for the
-    next QKV, the attention merge for the o_proj). ``push`` (an ``m3_mx_gemv`` ``ar`` tuple, armed by the decode layer
-    on a decode graph only) is the boundary all-reduce exchange the GEMV writes its rows into."""
-    w, s = core.w[wk], core.w[sk]
+    """One MXFP8 projection ``x @ w[wk]^T`` (``m3_projection``, which picks the kernel: outside decode CUDA graphs the
+    engine-tuned MXFP8 quantize + GEMM; inside them from the projection's (N, K), the rows and the activation's MXFP8
+    hand-off), given the engine's MXFP8 GEMM flags at this call (``_mx_mode``) and, on a decode graph, the hand-off
+    (``m3_prequant.SLOT``, taken here from the producer that published it: the MoE boundary for the next QKV, the
+    attention merge for the o_proj). ``push`` (an ``m3_mx_gemv`` ``ar`` tuple, armed by the decode layer on a decode
+    graph only) is the boundary all-reduce exchange the GEMV writes its rows into."""
     x = x.contiguous()
     mode = _mx_mode(core.mxfp8)
-    # MV2-EXCEPTION(target): not a choice by shape: the engine's execution mode (a decode CUDA-graph capture or not,
-    # fixed per capture) picks the engine-tuned quantize + GEMM or the decode kernels for the same product. Its place is
-    # the m3_projection op (as in sm_103 tp4); the family's CPU trace test (test_prefill_fullgraph.py, outside this
-    # ModelCore) stubs _mxfp8_linear here, so the move waits on that test.
-    if not mode.decode_graph:
-        return _mxfp8_linear(core, x, w, s, mode)
-    prequant = m3_prequant.SLOT.take(x)
+    prequant = m3_prequant.SLOT.take(x) if mode.decode_graph else None
     act, act_scale = (None, None) if prequant is None else prequant
     return m3_projection(
         x,
         act,
         act_scale,
-        w,
-        s,
+        core.w[wk],
+        core.w[sk],
         core.mx_alpha,
+        mode.decode_graph,
         mode.tuned_quantize_gemm,
         mode.autotune,
         mode.flashinfer,
@@ -2582,11 +2570,10 @@ class PrefillTarget:
         (chunked)."""
         core = self.core
         router_logits = m3_fp32_linear(h, core.w[f"l{i}_router"])
-        # MV2-EXCEPTION(target): not a kernel choice: the same routed-expert runner calls, launched through the family's
-        # custom op (prefill_ops.prefill_routed_experts) in a compiled trace of a chunking MoE (moe_max_num_tokens below
-        # max_num_tokens, fixed at load), so the trace neither unrolls the chunks nor guards on their count, and
-        # directly otherwise. The chunk loop is several runner calls on two streams (orchestration, not an op) and the
-        # custom op is the family's.
+        # Execution mode (fixed per capture): in a compiled trace of a chunking MoE (moe_max_num_tokens below
+        # max_num_tokens, fixed at load) the same routed-expert runner calls go through the family's custom op
+        # (prefill_ops.prefill_routed_experts), so the trace neither unrolls the chunks nor guards on their count;
+        # otherwise they run directly. The chunk loop is several runner calls on two streams, not one op.
         if is_torch_compiling() and core.moe_max_num_tokens < core.max_num_tokens:
             return prefill_routed_experts(h, router_logits, self._core_key, i)
         return _run_routed_chunks(core, i, h, router_logits)
@@ -2608,10 +2595,9 @@ class PrefillTarget:
         if not core.fused_projection:  # model structure: separate QKV and index projections
             return self._unfused_sparse_attention(i, position_ids, hidden, step), False
         packed = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
-        # MV2-EXCEPTION(target): not a kernel choice: the engine's execution mode (fixed per capture) picks how the same
-        # producer + MSA backend kernels are launched: the family's piecewise-boundary custom op (prefill_ops) in a
-        # compiled trace, a direct call otherwise. The attention boundary is several kernels (orchestration, not an
-        # op).
+        # Execution mode (fixed per capture): it picks how the same producer + MSA backend kernels are launched: through
+        # the family's piecewise-boundary custom op (prefill_ops) in a compiled trace, directly otherwise. The attention
+        # boundary is several kernels, not one op.
         if is_torch_compiling():
             output = packed.new_empty(
                 (packed.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16
@@ -2664,10 +2650,9 @@ class PrefillTarget:
                 core, i, idx_qk, position_ids, step["msa_idx_k_cache"], step["msa_out_cache_loc"]
             )
 
-        # MV2-EXCEPTION(target): not a kernel choice: the execution mode changes the stream layout and the hand-off: a
-        # compiled trace runs the QKV and the index branch on one stream and hands the bf16 index projection to the
-        # attention custom op (which writes the index cache), an eager step runs them on two streams and writes the
-        # index cache before attention.
+        # Execution mode (fixed per capture): it changes the stream layout and the hand-off. A compiled trace runs the
+        # QKV and the index branch on one stream and hands the bf16 index projection to the attention custom op (which
+        # writes the index cache); an eager step runs them on two streams and writes the index cache before attention.
         if is_torch_compiling():
             q, k, v = _main()
             idx_qk = m3_bf16_linear(hidden, core.w[f"l{i}_idx_w"])
@@ -2694,10 +2679,9 @@ class PrefillTarget:
         selection, the FMHA over the context rows and any generation rows beside them)."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
-        # MV2-EXCEPTION(target): not a kernel choice: the engine's execution mode (fixed per capture) picks how the same
-        # MSA backend kernels (and, unfused, the index-K write) are launched: the family's piecewise-boundary custom op
-        # (prefill_ops) in a compiled trace, a direct call otherwise. The attention boundary is several kernels
-        # (orchestration, not an op).
+        # Execution mode (fixed per capture): it picks how the same MSA backend kernels (and, unfused, the index-K
+        # write) are launched: through the family's piecewise-boundary custom op (prefill_ops) in a compiled trace,
+        # directly otherwise. The attention boundary is several kernels, not one op.
         if is_torch_compiling():
             prefill_attention(None, position_ids, q, k, v, idx_qk, output, self._core_key, i)
             return output

@@ -548,8 +548,6 @@ def _prefill_tile_select(
 #   default: on (the variable unset or "0": the vLLM ranker serves every decode select it takes);
 #   when to turn it off ("1"): to compare against the exact select, e.g. when bisecting an accuracy or acceptance
 #     change on the M3.1 dep path, or when the vLLM ranker's 16-bit ties are suspected.
-# MV2-EXCEPTION(modelcore): lossy decode top-16 select (vLLM parity ranker on 16-bit quantized scores) instead of the
-# exact minimax_m3_select_blocks; kept as an off-switch by the model owner. Read once, at import.
 DEP_VLLM_TOPK = os.environ.get("TRTLLM_M31_DISABLE_DEP_VLLM_TOPK", "0") != "1"
 # The op's bounds (kDepVllmTopkMaxColumns = the vendored select's m3_max_n() in the DEP build, kDepVllmTopkMaxRows).
 DEP_VLLM_TOPK_MAX_BLOCKS = 9217

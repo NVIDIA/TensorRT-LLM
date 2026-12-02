@@ -21,8 +21,9 @@ if not torch.cuda.is_available():
 
 
 # Spawns 2 rank processes over the visible devices; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single rank's op call; the multicast all-reduce + norm
-# entries' cells at 2 ranks against their references (the group's sum), and the exchange's parity across graph replays
+# Besides the multicast all-reduce + norm entries' cells at 2 ranks against their references (the op's reference test):
+# MV2-EXCEPTION(unit-test): behavior across ranks that no op's reference test covers: the exchange's parity across graph
+# replays on both ranks, the gate that sees a missing rank, the target's bucket wrappers and the guards
 @pytest.mark.no_xdist
 def test_m3_mc_allreduce_norm_op_matrix() -> None:
     _rank_job.run("m3_mc_allreduce_norm", directory=Path(__file__).resolve().parent)

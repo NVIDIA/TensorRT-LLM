@@ -27,8 +27,6 @@ def _restore_modes():
     modeling.reset_logged()
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; every launch keeps the cluster barrier bit
-# (the barrier orders the ranks' multicast writes)
 @pytest.mark.parametrize("finalize", [False, True])
 @pytest.mark.parametrize("bucket", [8, 16, 32, 48])
 def test_ar_opts_keep_cluster_barrier_bit(monkeypatch, bucket, finalize):
@@ -124,9 +122,8 @@ def _prebuild(core) -> str:
     return "built"
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; a build that fails on one rank fails the
-# load on every rank at the same engine (the decode layer takes the engines without a fallback, so no rank may serve
-# with an engine another rank lacks)
+# A build that fails on one rank fails the load on every rank at the same engine: the decode layer takes the engines
+# without a fallback, so no rank may serve with an engine another rank lacks.
 @pytest.mark.parametrize(
     "world,failing",
     [(2, ()), (2, (1,)), (8, ()), (8, (5,)), (8, (0, 7))],

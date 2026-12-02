@@ -52,8 +52,6 @@ def _env(world: int) -> dict:
 
 
 # Spawns `world` rank processes over the visible devices; under xdist workers would fight for them.
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single-rank op; each collective against its reference
-# over every rank's inputs
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("entry", ["m31_draft_allreduce", "m31_verify_logits_gather"])

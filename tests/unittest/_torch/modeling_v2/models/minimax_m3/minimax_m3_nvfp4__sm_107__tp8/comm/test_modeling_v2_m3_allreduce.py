@@ -27,9 +27,10 @@ pytestmark = pytest.mark.skipif(
 _RESULT_TAG = "[ulp]"
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; m3_allreduce's CELLS against its reference
-# across ranks, and the fused draft loop's boundaries (all-reduce, then fused add + RMSNorm) against an fp64 reference
-# under every single-node strategy
+# Besides m3_allreduce's CELLS against its reference across ranks (the op's reference test):
+# MV2-EXCEPTION(unit-test): behavior of two ops across ranks, which no op's reference test covers: the fused draft
+# loop's boundaries (m3_allreduce, then the fused add + RMSNorm) against an fp64 reference under every single-node
+# strategy
 # Spawns one rank process per device of the world size; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 @pytest.mark.parametrize("world_size", _rank_job.WORLD_SIZES, ids=lambda w: f"world{w}")

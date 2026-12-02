@@ -289,8 +289,7 @@ def route(
     # The same checkpoint on 2 Rubin GPUs (sm107), at any batch size (decode rows 1..192).
     if m3 and compute_capability == _SM_RUBIN and parallel == "tp2":
         deployment.check_minimax_m3_nvfp4__sm_107__tp2(model_config, llm_args)
-        # MV2-EXCEPTION(routing): rejects a stale variable of a removed target before loading; it selects nothing,
-        # so the computation does not change.
+        # Rejects a stale variable of a removed target before loading; it selects nothing.
         stale = [knob for knob in _REMOVED_TP2_KNOBS if knob in os.environ]
         if stale:
             raise ValueError(

@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 
-// MV2-EXCEPTION(kernel): csrc/m3/sm107Tp8SparseDecodeLc8m.cu is a later copy of this kernel (an e2m1 extract
-// path, __launch_bounds__(kThreads, 1), operand device checks; the same op name in the family namespace) that the
+// csrc/m3/sm107Tp8SparseDecodeLc8m.cu is a later copy of this kernel (an e2m1 extract path,
+// __launch_bounds__(kThreads, 1), operand device checks; the same op name in the family namespace) that the
 // MiniMax-M3.1 TP8 target calls. This target keeps the code it was validated with, moved here unchanged from
 // cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp8/; merging it onto the family copy changes this target's compiled
 // kernel, so it waits for a kernel-sequence and accuracy check on sm_107 TP8.

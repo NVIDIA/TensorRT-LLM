@@ -201,7 +201,7 @@ def test_topk_fold_is_the_reduce_then_the_boundary(rows, kind, pdl):
     # sum differs from the reference's only in order (at most 9 roundings, < 16 * 2**-24 of the sum of the magnitudes
     # ``terms``), which can move its BF16 rounding by one ulp (<= 2**-7 of |reduced|); the fold may round the routed
     # sum to BF16 before adding the shared row, as the stock megamoe_topk_reduce_shared_add it replaces does (one ulp
-    # of |routed|: a VR200 run measured up to 1.1e-3 past the bound without this term); the residual
+    # of |routed|: one run measured up to 1.1e-3 past the bound without this term); the residual
     # add then rounds once more (one ulp of |want|). 2**-133 is one BF16 subnormal step: a flush to zero of a
     # subnormal sum (up to 2**-126) fails.
     finite = torch.isfinite(want)

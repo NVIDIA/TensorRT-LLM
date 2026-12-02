@@ -1610,13 +1610,14 @@ def _ctx_qkv_fused_cfg(rows: int) -> Dict[str, Any]:
 
 def _ctx_qkv_fused_runner(num_heads_q: int, num_heads_kv: int, num_heads_index: int, rows: int):
     """The compiled fused QKV runner for one per-rank head geometry and tile config. The first take for a geometry
-    compiles every config in _CTX_QKV_FUSED_CFGS (eager, outside capture: the warmup's first long step)."""
+    compiles every config in _CTX_QKV_FUSED_CFGS (eager, outside capture and the autotuner pass)."""
     geometry = (num_heads_q, num_heads_kv, num_heads_index)
     cfg = _ctx_qkv_fused_cfg(rows)
     key = geometry + (tuple(sorted(cfg.items())),)
     runner = _CTX_QKV_FUSED_RUNNERS.get(key)
-    # MV2-EXCEPTION(modelcore): the CuTe DSL runners compile for the per-rank head geometry of the first long eager
-    # step (the warmup's), once per process; no later step builds them again.
+    # MV2-EXCEPTION(modelcore): the CuTe DSL runners compile for the per-rank head geometry at the first eager step
+    # above _CTX_QKV_FUSED_MIN_ROWS outside the autotuner pass, once per process; no later step builds them again.
+    # That step can be a serving step: the warmup's long steps can run compiled or inside the autotuner pass.
     if runner is None:
         from ..kernels.qkv_fusion.kernel import M3QkvFusedRunner
 
@@ -1945,7 +1946,8 @@ def _mxfp8_cublaslt_gemm(
     key = (n, k, band[0], band[1])
     ready = _MXFP8_CUBLASLT_STATE.get(key)
     # MV2-EXCEPTION(modelcore): a band's self-check needs this module's loaded weights on the device and runs at the
-    # band's first eager use (the warmup's), once per (N, K, band); later steps read the stored verdict.
+    # band's first eager use, once per (N, K, band); later steps read the stored verdict. The warmup's eager steps
+    # reach only the bands of their own row counts, so a band's first use can be a serving step.
     if ready is None:
         if get_sm_version() != 107 or module.dtype != torch.bfloat16:
             why = "not sm_107 bf16"

@@ -40,8 +40,8 @@ TestModelingV2MiniMaxM3Nvfp4Sm107Tp8::test_eagle3_gsm8k_and_acceptance:
 TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp2::test_dspark_gsm8k:
   ref_al: 4.65161
   min_al: 4.55161
-# tp2ctx (2 GPUs): measured 4.632160 on 2 VR200, minus 0.10. A second run measured 4.656325; the lower value is
-# registered.
+# tp2ctx (2 GPUs): measured 4.632160 on 2 VR200, minus 0.10.
+# A second run measured 4.656325; the lower value is registered.
 TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx::test_dspark_gsm8k:
   ref_al: 4.63216
   min_al: 4.53216
@@ -58,7 +58,8 @@ TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep::test_dspark_gsm8k:
 TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp4::test_dspark_gsm8k:
   ref_al: 4.645746
   min_al: 4.545746
-# dep2ctx (attention DP): measured 4.630189 on 2 VR200, minus 0.10. A second run measured 4.802752: rank 0's share of the requests varies between runs.
+# dep2ctx (attention DP): measured 4.630189 on 2 VR200, minus 0.10.
+# A second run measured 4.802752: rank 0's share of the requests varies between runs.
 TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_dspark_gsm8k:
   ref_al: 4.630189
   min_al: 4.530189

@@ -283,23 +283,21 @@ def repository_rule() -> tuple[ModelingV2Rule, YAMLIndex, dict[str, Stage]]:
 
 def _m3_companion_tests() -> tuple[set[str], set[str], set[str]]:
     root = "unittest/_torch/modeling_v2/models/minimax_m3"
-    comm = {
-        f"{root}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/comm/test_modeling_v2_m3_{name}.py"
-        for tp in (4, 8)
-        for name in ("mc_allreduce_norm_op_matrix",)
-    }
-    moe = {
-        f"{root}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/moe/test_modeling_v2_m3_{name}.py"
-        for tp in (4, 8)
-        for name in ("moe_engine", "router_gemv", "router_gemv_fp4", "router_tc")
-    } | {f"{root}/minimax_m3_nvfp4__sm_103__tp4/ops/moe/test_modeling_v2_m3_moe16_engine.py"}
+    comm = {f"{root}/ops/comm/test_modeling_v2_m3_mc_allreduce_norm_sm103.py"}
+    moe = (
+        {
+            f"{root}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/moe/test_modeling_v2_m3_moe_engine.py"
+            for tp in (4, 8)
+        }
+        | {f"{root}/minimax_m3_nvfp4__sm_103__tp4/ops/moe/test_modeling_v2_m3_moe16_engine.py"}
+        | {
+            f"{root}/ops/moe/test_modeling_v2_m3_{name}_sm103.py"
+            for name in ("router", "router_fp4")
+        }
+    )
     fp4 = {
-        f"{root}/minimax_m3_nvfp4__sm_107__tp4/{directory}/test_modeling_v2_m3_{name}.py"
-        for directory, name in (
-            ("ops/m3_moe", "moe_flat_gate_tp4"),
-            ("ops/moe", "moe16_engine"),
-            ("ops/moe", "moe_engine"),
-        )
+        f"{root}/minimax_m3_nvfp4__sm_107__tp4/ops/moe/test_modeling_v2_m3_{name}.py"
+        for name in ("moe16_engine", "moe_engine")
     }
     return comm, moe, fp4
 
@@ -342,8 +340,8 @@ def _test_stages(
     [
         "comm/m3_allreduce.py",
         "moe/m3_router_gemv.py",
-        "moe/m3_router_gemv_fp4.py",
-        "moe/m3_router_tc.py",
+        "moe/m3_router_gemv_fp4_sm103.py",
+        "moe/m3_router_tc_sm103.py",
     ],
 )
 def test_m3_family_sources_keep_companion_configurations(
@@ -358,7 +356,7 @@ def test_m3_family_sources_keep_companion_configurations(
         }
     else:
         expected = {path: {"GB300-4_GPUs-PyTorch-1"} for path in moe}
-        if relative == "moe/m3_router_gemv_fp4.py":
+        if relative == "moe/m3_router_gemv_fp4_sm103.py":
             expected.update({path: {"GR100-PyTorch-Post-Merge-1"} for path in fp4})
     for path, expected_stages in expected.items():
         assert expected_stages <= _test_stages(result, index, stages, path), path

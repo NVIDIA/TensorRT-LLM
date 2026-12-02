@@ -81,8 +81,8 @@ class GraphStepCase:
     steps: int = 8
     llm_args: dict[str, Any] = field(default_factory=dict)
     #: Load the eager deployment a second time to measure the load-to-load spread. Off where three loads of the
-    #: checkpoint in one process do not fit (the M3.1-Flash ModelCores ran out of memory at the third load on
-    #: VR200); the tolerance then has no load-to-load term.
+    #: checkpoint in one process do not fit (the M3.1-Flash ModelCores ran out of memory at the third load); the
+    #: tolerance then has no load-to-load term.
     reload_eager: bool = True
 
 
@@ -170,7 +170,7 @@ def run_graph_step_test(case: GraphStepCase) -> None:
     model_dir = f"{llm_models_root()}/{case.checkpoint}"
     prompts = PROMPTS[: case.requests]
     # The model loads need the GPUs' memory: in a session that ran op tests first, this process's caching allocator
-    # may still hold much of it (one VR200 run: 145 GiB of a 278 GiB GPU, and the M3.1 tp2 load ran out).
+    # may still hold much of it (once 145 GiB of a 278 GiB GPU, and the M3.1 tp2 load ran out).
     gc.collect()
     torch.cuda.empty_cache()
     # One request at a time is a batch the graph load did not capture (it captures ``batch`` > 1 only), so it runs

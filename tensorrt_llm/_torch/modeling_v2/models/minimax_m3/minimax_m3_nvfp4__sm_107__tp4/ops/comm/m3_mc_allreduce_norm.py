@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 
@@ -19,6 +19,38 @@ from ....ops.comm.reference import boundary as boundary
 from ....ops.comm.reference import mxfp8_rows as mxfp8_rows
 from ....ops.comm.reference import sf_written as sf_written
 from ....ops.comm.reference import swizzle_sf as swizzle_sf
+
+# (rows' kind, rows, bucket, opts, residual scale, quant) of the capture-epilogue cells, on every kernel a boundary
+# runs: the 8-CTA cluster kernel in the stock oneshot order (options 39 / 47: plain calls up to 8 rows, x and x + x2,
+# prepushed 2) and the row kernel (options 7 / 15 and the carveout instance 71 / 79 on the 8-token bucket, 12 rows on
+# the 16-token bucket, 32 rows on the 48-token bucket, prepushed 2). Kind "x2" adds the second addend, "prepushed" is
+# prepushed 2.
+_CAPTURE_CASES = (
+    ("x", 1, 8, 39, 1.0, False),
+    ("x", 1, 8, 47, 1.0, True),
+    ("x2", 4, 8, 39, 1e3, False),
+    ("x2", 4, 8, 47, 1e3, True),
+    ("x", 8, 8, 39, 1e-3, False),
+    ("x", 8, 8, 47, 1e-3, True),
+    ("prepushed", 4, 8, 39, 1.0, False),
+    ("x", 1, 8, 7, 1.0, False),
+    ("x2", 4, 8, 15, 1e3, True),
+    ("x", 8, 8, 7 | 64, 1e-3, False),
+    ("x2", 3, 8, 15 | 64, 1.0, False),
+    ("prepushed", 8, 8, 7, 1e-3, False),
+    ("x", 12, 16, 15, 1.0, True),
+    ("x2", 12, 16, 15 | 64, 1e3, False),
+    ("x", 32, 48, 15, 1e-3, False),
+)
+
+
+def capture_norm(updated: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """The Eagle3 capture the boundary writes into ``cap_out``: the drafter's fc_norm of the updated residual, the RMS
+    statistic and the normalization in float64 and rounded to BF16 once."""
+    u = updated.double()
+    return (u * torch.rsqrt(u.pow(2).mean(-1, keepdim=True) + eps) * weight.double()).to(
+        torch.bfloat16
+    )
 
 
 class M3McAllreduceNorm(McAllreduceNormReference):
@@ -143,6 +175,28 @@ class M3McAllreduceNorm(McAllreduceNormReference):
             for pre in (0, 2)
             for m in range(1, 9)
         ),
+        # The Eagle3 capture epilogue (``cap_out``: ``capture_norm`` of the updated residual, written into a strided
+        # [M, H] block of a [rows, 3H] capture buffer) at every case of ``_CAPTURE_CASES``, the fc_norm eps 1e-6 and
+        # 1e-5 alternating; each case also without ``cap_out``.
+        *(
+            Cell(
+                why=f"capture epilogue {'on' if cap else 'off'}, opts {opts}, {m} rows ({kind}) in bucket {maxt}, "
+                f"scale {scale:g}",
+                spec=dict(
+                    m=m,
+                    maxt=maxt,
+                    opts=opts,
+                    x2=kind == "x2",
+                    quant=quant,
+                    prepushed=2 if kind == "prepushed" else 0,
+                    scale=scale,
+                    cap=cap,
+                    cap_eps=(1e-6, 1e-5)[i % 2],
+                ),
+            )
+            for i, (kind, m, maxt, opts, scale, quant) in enumerate(_CAPTURE_CASES)
+            for cap in (False, True)
+        ),
     )
 
     note = """
@@ -154,7 +208,29 @@ class M3McAllreduceNorm(McAllreduceNormReference):
     `normed` is gated to one BF16 rounding step: the kernel's RMS statistic is a warp / cluster tree of FP32 sums
     and its `rsqrtf` is approximate, so a row whose scaled value lands next to a BF16 midpoint can round either
     way. `updated` and the MXFP8 copy of the op's own `normed` are bit-exact.
+
+    The capture written into `cap_out` is gated to two BF16 steps of `capture_norm` of the op's own `updated`: the
+    same FP32 RMS tree and approximate `rsqrtf`, and the normalized row may be rounded to BF16 before the weight.
     """
+
+    def reference(
+        self,
+        per_rank_x: Sequence[torch.Tensor],
+        per_rank_x2: Optional[Sequence[torch.Tensor]],
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        eps: float,
+        quant: bool,
+        drafter: bool = False,
+        cap_w: Optional[torch.Tensor] = None,
+        cap_eps: float = 0.0,
+    ) -> tuple[torch.Tensor, ...]:
+        """The family boundary (``McAllreduceNormReference.reference``); with ``cap_w`` (a call with ``cap_out``) the
+        outputs end with the capture the op writes into ``cap_out``, ``capture_norm`` of the updated residual."""
+        outs = super().reference(per_rank_x, per_rank_x2, residual, norm_w, eps, quant, drafter)
+        if cap_w is None:
+            return outs
+        return (*outs, capture_norm(outs[1], cap_w, cap_eps))
 
     def __call__(
         self,

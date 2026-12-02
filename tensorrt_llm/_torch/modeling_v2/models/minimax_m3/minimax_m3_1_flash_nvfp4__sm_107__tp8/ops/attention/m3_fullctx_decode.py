@@ -28,6 +28,22 @@ HEAD_DIM = kernel.HEAD_DIM
 MAX_KV_LEN = 1 << 21
 
 
+# One cell per recipe (query rows per request, requests) at the KV lengths where a split's range ends. A row whose keys
+# end before its Q CTA's causal union does has trailing splits holding none of its keys (log2-LSE -inf), which both
+# split-KV reducers must leave out. The cell's own batch is the GSM8K decode batch [1300, 1281] (its first ``requests``
+# lengths), where such rows came out NaN at 4 query rows (found and fixed in #20623). With ``boundaries`` the test
+# also runs, with both reducers, each query row in turn ending its keys on a KV tile edge of the plan (the tile is
+# known once the plan is built) and caches past PrimTS's 1 << 20 policy length.
+_BOUNDARY_CELLS: tuple[Cell, ...] = tuple(
+    Cell(
+        why=f"split-KV boundaries at {qlen} x {requests} (rows x requests): the GSM8K batch [1300, 1281] (NaN rows "
+        "with no key in a trailing split, found and fixed in #20623), the plan's KV tile edges, lengths past 1 << 20",
+        spec=dict(kv_lens=(1300, 1281)[:requests], qlen=qlen, boundaries=True),
+    )
+    for qlen, requests in ((4, 1), (1, 1), (4, 2), (1, 2))
+)
+
+
 class M3FullCtxDecode(OpWrapper):
     """Decode attention of every query row over its request's full causal context in the paged FP8 pool, written
     into ``output`` (BF16 [T, heads, head_dim]) in place.
@@ -60,6 +76,7 @@ class M3FullCtxDecode(OpWrapper):
             why="one request verifying 1 + 3 rows over a short (4.1k) context: most splits are empty",
             spec=dict(kv_lens=(4104,), qlen=4),
         ),
+        *_BOUNDARY_CELLS,
     )
 
     note = """

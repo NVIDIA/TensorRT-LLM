@@ -152,9 +152,19 @@ def test_prefill_fullgraph_keeps_token_rows_dynamic(
         assert positions.shape[-1] == projected.shape[0]
         return _write_index_cache(projected, cache_for_layer(layer), slots[: projected.shape[0]])
 
-    monkeypatch.setattr(
-        modeling, "_mxfp8_linear", lambda core, hidden, weight, scale, mode: hidden @ weight.t()
-    )
+    if modeling is tp8:
+        monkeypatch.setattr(
+            modeling, "_mxfp8_linear", lambda core, hidden, weight, scale, mode: hidden @ weight.t()
+        )
+    else:
+        # tp2 and tp4 call their m3_projection op on every step; a prefill trace takes its engine-tuned path.
+        def projection(
+            hidden, prequant, prequant_scale, weight, scale, alpha, decode_graph, *flags
+        ):
+            assert not decode_graph and prequant is None
+            return hidden @ weight.t()
+
+        monkeypatch.setattr(modeling, "m3_projection", projection)
     monkeypatch.setattr(modeling, "m3_msa_attention", attention)
     monkeypatch.setattr(modeling, "_qk_norm_rope", lambda core, layer, qkv, *args: qkv)
     if modeling in (tp2, tp8) and not sparse:

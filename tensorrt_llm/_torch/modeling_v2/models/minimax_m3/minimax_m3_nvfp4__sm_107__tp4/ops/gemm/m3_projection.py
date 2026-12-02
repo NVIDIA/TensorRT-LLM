@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""This target's MXFP8 projection ``y = x @ W^T`` (bf16 out) on a decode CUDA graph, the kernel picked by the
-projection's (N, K), the rows and whether the activation arrives already quantized to MXFP8 (and, for the rows no
-GEMV serves, by the engine's MXFP8 GEMM flags)."""
+"""This target's MXFP8 projection ``y = x @ W^T`` (bf16 out): outside decode CUDA graphs the engine-tuned quantize +
+GEMM; on a decode graph the kernel picked by the projection's (N, K), the rows and whether the activation arrives
+already quantized to MXFP8 (and, for the rows no GEMV serves, by the engine's MXFP8 GEMM flags)."""
 
 from __future__ import annotations
 
@@ -100,6 +100,8 @@ MX_GEMV_BF16_PATH = "m3_mx_gemv_bf16"
 PREQUANT_GEMM_PATH = "flashinfer_mxfp8_gemm"
 #: The MXFP8 quantize (tuned backend) and FlashInfer's CuTe DSL GEMM: every row the decode kernels do not serve.
 GENERIC_GEMM_PATH = "mxfp8_gemm"
+#: Outside decode CUDA graphs: the engine-tuned MXFP8 quantize + GEMM.
+ENGINE_PATH = "m3_mxfp8_linear"
 
 
 def linear_path(n: int, k: int, num_tokens: int, prequant: bool) -> str:
@@ -152,12 +154,13 @@ def _no_push(out: torch.Tensor, push: Optional[tuple]) -> torch.Tensor:
 
 
 class M3Projection(OpWrapper):
-    """``bf16 [M, N] = x [M, K] @ W [N, K]^T`` on a decode CUDA graph, with an MXFP8 weight (E4M3 + swizzled UE8M0
-    scales); every path the same arithmetic: the activation's MXFP8 form (the producer's hand-off ``prequant_data`` /
-    ``prequant_scale``, or a quantization by the same block rule) times the weight, accumulated in fp32, rounded to
-    bf16 once.
+    """``bf16 [M, N] = x [M, K] @ W [N, K]^T`` with an MXFP8 weight (E4M3 + swizzled UE8M0 scales); every path the
+    same arithmetic: the activation's MXFP8 form (the producer's hand-off ``prequant_data`` / ``prequant_scale``, or
+    a quantization by the same block rule) times the weight, accumulated in fp32, rounded to bf16 once.
 
-    Paths (``linear_path``): on a hand-off, the tcgen05 GEMV (``m3_mx_gemv``, at this target's (split, ring) override
+    Paths: outside decode CUDA graphs (``decode_graph`` False: an eager step or a compiled prefill trace) the
+    engine-tuned quantize + GEMM (``m3_mxfp8_linear``, backend by the engine's flags). On a decode graph
+    (``linear_path``): on a hand-off, the tcgen05 GEMV (``m3_mx_gemv``, at this target's (split, ring) override
     up to ``GEMV_QKV_CFG_MAX_ROWS`` rows: ``mx_gemv_cfg``) on the rows it serves, else the MXFP8 GEMM on it; on a bf16
     activation, the GEMV quantizing it in its prologue (``m3_mx_gemv_bf16``) on its rows, else the quantize + GEMM. The
     GEMM of the last two is MX-TAC's pinned CuTe DSL pair (``m3_mxfp8_pinned_quantize`` / ``m3_mxfp8_pinned_gemm`` at
@@ -165,13 +168,24 @@ class M3Projection(OpWrapper):
     GEMM (``autotune``) on a hand-off or the engine-tuned quantize + GEMM (``m3_mxfp8_linear``). A GEMV that declines
     rows it covers raises under ``require``; otherwise the next kernel of the chain runs.
 
-    ``push`` (an ``m3_mx_gemv`` ``ar`` tuple) makes the GEMV also write its rows into a boundary all-reduce exchange; a
-    call that was asked to push and did not raises (the all-reduce would wait for the rows).
+    ``push`` (decode graphs only: an ``m3_mx_gemv`` ``ar`` tuple) makes the GEMV also write its rows into a boundary
+    all-reduce exchange; a call that was asked to push and did not raises (the all-reduce would wait for the rows).
     """
 
     ARCHS = frozenset({Arch.SM_107})
 
+    # A cell without ``graph`` runs on a decode graph (``decode_graph`` True).
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="an eager step: the engine-tuned quantize + GEMM, one row of the o_proj",
+            spec=dict(path=ENGINE_PATH, nk="O_PROJ", m=1, prequant=False, tuned=False, graph=False),
+        ),
+        Cell(
+            why="an eager prefill-sized step on the five-way QKV: the engine-tuned path",
+            spec=dict(
+                path=ENGINE_PATH, nk="QKV_SPARSE", m=64, prequant=False, tuned=False, graph=False
+            ),
+        ),
         Cell(
             why="one decode token's sparse QKV on the MoE boundary's MXFP8 hand-off: the GEMV at its split-8 override",
             spec=dict(path=MX_GEMV_PATH, nk="QKV_SPARSE", m=1, prequant=True, tuned=False),
@@ -227,6 +241,7 @@ class M3Projection(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         alpha: torch.Tensor,
+        decode_graph: bool,
         tuned_quantize_gemm: bool,
         autotune: bool,
         flashinfer: bool,
@@ -235,6 +250,19 @@ class M3Projection(OpWrapper):
         require: bool,
         push: Optional[tuple] = None,
     ) -> torch.Tensor:
+        if not decode_graph:
+            out = m3_mxfp8_linear(
+                x,
+                weight,
+                weight_scale,
+                alpha,
+                torch.bfloat16,
+                tuned_quantize_gemm,
+                autotune,
+                flashinfer,
+                native_tuning,
+            )
+            return _no_push(out, push)
         rows = x.shape[0]
         n, k = weight.shape
         if prequant_data is None and x.dtype != torch.bfloat16:
@@ -302,6 +330,7 @@ class M3Projection(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         alpha: torch.Tensor,
+        decode_graph: bool,
         tuned_quantize_gemm: bool,
         autotune: bool,
         flashinfer: bool,
@@ -327,6 +356,7 @@ class M3Projection(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         alpha: torch.Tensor,
+        decode_graph: bool,
         tuned_quantize_gemm: bool,
         autotune: bool,
         flashinfer: bool,
@@ -338,6 +368,9 @@ class M3Projection(OpWrapper):
         assert x.is_contiguous(), "x must be contiguous (the GEMV prologue reads it densely)"
         assert (prequant_data is None) == (prequant_scale is None), (
             "the hand-off is data and scales together"
+        )
+        assert push is None or decode_graph, (
+            "a push into the boundary all-reduce exists on decode graphs only"
         )
 
 

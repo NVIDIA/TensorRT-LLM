@@ -27,8 +27,10 @@ _RESULT_TAG = "[ulp]"
 _FAMILY_COMM = Path(__file__).resolve().parents[2] / "ops" / "comm"
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the 4-rank drafter boundary (multicast or
-# built-in, per row count and strategy) vs an fp64 reference of stock Eagle3's
+# Besides the op's world-4 CELLS against its reference (the op's reference test):
+# MV2-EXCEPTION(unit-test): behavior across ranks of the target's drafter plan, which no op's reference test covers: the
+# 4-rank drafter boundary as the target builds it (multicast or built-in, per row count and strategy), against an fp64
+# reference of stock Eagle3's
 # Spawns 4 rank processes over the visible devices; under xdist workers would fight for them.
 @pytest.mark.no_xdist
 def test_m3_draft_ar_norm_is_stock_eagle3() -> None:

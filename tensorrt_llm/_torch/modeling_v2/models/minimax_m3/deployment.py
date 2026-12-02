@@ -507,9 +507,9 @@ def check_minimax_m3_1_flash_nvfp4__sm_107__tp2(
     )
 
 
-def _m31_tp4_eager_or_plain_prefill(llm_args: TorchLlmArgs) -> List[str]:
-    """No breakable prefill CUDA graphs: the tp4 ModelCore's prefill and wide decode steps have no eager attention
-    boundary for a graph break (the engine lets a text model through to the capture)."""
+def _m31_eager_or_plain_prefill(llm_args: TorchLlmArgs) -> List[str]:
+    """No breakable prefill CUDA graphs: the tp4 and tp8 ModelCores' prefill and wide decode steps have no eager
+    attention boundary for a graph break (the engine lets a text model through to the capture)."""
     from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 
     backend = getattr(llm_args, "prefill_cuda_graph_backend", PrefillCudaGraphBackend.DISABLED)
@@ -529,7 +529,7 @@ def check_minimax_m3_1_flash_nvfp4__sm_107__tp4(
             *msa_runtime(model_config, llm_args),
             *dspark_or_none(model_config, llm_args, generation_worker=True),
             *engine_defaults(),
-            *_m31_tp4_eager_or_plain_prefill(llm_args),
+            *_m31_eager_or_plain_prefill(llm_args),
         ],
     )
 
@@ -545,6 +545,7 @@ def check_minimax_m3_1_flash_nvfp4__sm_107__tp8(
             *msa_runtime(model_config, llm_args),
             *dspark_or_none(model_config, llm_args, generation_worker=True),
             *engine_defaults(),
+            *_m31_eager_or_plain_prefill(llm_args),
         ],
     )
 

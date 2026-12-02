@@ -326,25 +326,22 @@ def test_shared_fp4_helper_keeps_modeling_v2_family_consumers(
 
 
 @pytest.mark.parametrize(
-    ("tp_size", "helper", "select_sh_take"),
+    ("tp_size", "helper"),
     [
-        pytest.param(2, "_m3_moe_operands.py", True, id="tp2-operands"),
-        pytest.param(2, "_local_test_utils.py", False, id="tp2-local-helper"),
-        pytest.param(4, "_m3_moe_operands.py", False, id="tp4-operands"),
-        pytest.param(8, "_m3_moe_operands.py", False, id="tp8-operands"),
+        pytest.param(2, "_m3_moe_operands.py", id="tp2-operands"),
+        pytest.param(2, "_local_test_utils.py", id="tp2-local-helper"),
+        pytest.param(4, "_m3_moe_operands.py", id="tp4-operands"),
+        pytest.param(8, "_m3_moe_operands.py", id="tp8-operands"),
     ],
 )
-def test_m3_tp2_operands_keep_sibling_sh_take_consumer(
-    tmp_path: Path, tp_size: int, helper: str, select_sh_take: bool
-) -> None:
+def test_m3_moe_helpers_select_their_moe_tests(tmp_path: Path, tp_size: int, helper: str) -> None:
     targets = "unittest/_torch/modeling_v2/models/minimax_m3"
     ops = f"{targets}/minimax_m3_nvfp4__sm_107__tp{tp_size}/ops"
-    sh_take_dir = f"{targets}/minimax_m3_nvfp4__sm_107__tp2/ops/m3_moe"
     moe_tests = {f"{ops}/moe/test_modeling_v2_m3_moe_engine.py"}
     if tp_size == 2:
         moe_tests.add(f"{ops}/moe/test_modeling_v2_m3_moe_epoch_wrap.py")
     comm_test = f"{ops}/comm/test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py"
-    entries = sorted(moe_tests | {sh_take_dir, comm_test})
+    entries = sorted(moe_tests | {comm_test})
     test_db_dir = tmp_path / "test-db"
     test_db_dir.mkdir()
     (test_db_dir / "l0_gr100.yml").write_text(
@@ -369,21 +366,16 @@ def test_m3_tp2_operands_keep_sibling_sh_take_consumer(
     assert result is not None
     assert result.scope == "testdefonly"
     assert result.affected_stages == {"GR100-PyTorch-Post-Merge-1"}
-    expected = moe_tests | ({sh_take_dir} if select_sh_take else set())
-    assert _selected_entries(result) == {("l0_gr100", 0): expected}
+    assert _selected_entries(result) == {("l0_gr100", 0): moe_tests}
 
 
 @pytest.mark.parametrize("tp_size", [4, 8])
-@pytest.mark.parametrize(
-    ("helper", "select_moved_consumer"),
-    [("_rank_job.py", True), ("_local_test_utils.py", False)],
-)
-def test_m3_rank_helper_keeps_collective_launcher_consumer(
-    tmp_path: Path, tp_size: int, helper: str, select_moved_consumer: bool
+@pytest.mark.parametrize("helper", ["_rank_job.py", "_local_test_utils.py"])
+def test_m3_rank_helper_selects_its_comm_directory(
+    tmp_path: Path, tp_size: int, helper: str
 ) -> None:
     target = f"unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp{tp_size}"
     comm_dir = f"{target}/comm"
-    moved_comm_dir = f"{target}/ops/comm"
     unrelated_test = f"{target}/ops/moe/test_modeling_v2_m3_moe_engine.py"
     test_db_dir = tmp_path / "test-db"
     test_db_dir.mkdir()
@@ -391,7 +383,7 @@ def test_m3_rank_helper_keeps_collective_launcher_consumer(
         "l0_gb300_multi_gpus:\n- condition:\n"
         "    ranges:\n      system_gpu_count:\n        gte: 4\n        lte: 4\n"
         "    terms:\n      stage: post_merge\n  tests:\n"
-        f"  - {comm_dir}\n  - {moved_comm_dir}\n  - {unrelated_test}\n",
+        f"  - {comm_dir}\n  - {unrelated_test}\n",
         encoding="utf-8",
     )
     (test_db_dir / "l0_other.yml").write_text(
@@ -428,10 +420,7 @@ def test_m3_rank_helper_keeps_collective_launcher_consumer(
     assert result is not None
     assert result.scope == "testdefonly"
     assert result.affected_stages == expected_stages
-    expected = {comm_dir: {comm_dir}}
-    if select_moved_consumer:
-        expected[moved_comm_dir] = {moved_comm_dir}
-    assert result.block_filters == {("l0_gb300_multi_gpus", 0): expected}
+    assert result.block_filters == {("l0_gb300_multi_gpus", 0): {comm_dir: {comm_dir}}}
 
 
 def test_scope_start_line_includes_decorators() -> None:
@@ -751,15 +740,11 @@ _COHORT_M3_MOE_FILES = {
     2: (
         "ops/moe/test_modeling_v2_m3_moe_engine.py",
         "ops/moe/test_modeling_v2_m3_moe_epoch_wrap.py",
-        "ops/m3_moe/test_modeling_v2_m3_moe_flat_gate.py",
-        "ops/m3_moe/test_modeling_v2_m3_moe_sh_take.py",
-        "ops/moe/test_modeling_v2_m3_moe_triton_finalize.py",
         "ops/moe/test_modeling_v2_m3_moe_finalize_rows.py",
     ),
     4: (
         "ops/moe/test_modeling_v2_m3_moe_engine.py",
         "ops/moe/test_modeling_v2_m3_moe16_engine.py",
-        "ops/m3_moe/test_modeling_v2_m3_moe_flat_gate_tp4.py",
     ),
     8: ("ops/moe/test_modeling_v2_m3_moe_engine.py",),
 }
@@ -803,14 +788,8 @@ def _m3_target(tp_size: int, sm: int = 107) -> str:
     return f"{_COHORT_M3}/minimax_m3_nvfp4__sm_{sm}__tp{tp_size}"
 
 
-def _m3_router_test(tp_size: int) -> str:
-    return f"{_COHORT_M3}/minimax_m3_nvfp4__sm_107__tp{tp_size}/ops/moe/test_modeling_v2_m3_router_tc.py"
-
-
 def _m3_moe_cohort(tp_size: int) -> set[str]:
-    return {f"{_m3_target(tp_size)}/{name}" for name in _COHORT_M3_MOE_FILES[tp_size]} | {
-        _m3_router_test(tp_size)
-    }
+    return {f"{_m3_target(tp_size)}/{name}" for name in _COHORT_M3_MOE_FILES[tp_size]}
 
 
 def test_modeling_v2_cohort_k3_helper_keeps_target_checks(tmp_path: Path) -> None:
@@ -882,22 +861,17 @@ def test_modeling_v2_cohort_glm_keeps_stage_specific_gemm_scope(
         "comm/_rank_job.py",
         pytest.param("comm/_m3_allreduce_op_matrix.py", id="sibling-allreduce-helper"),
         pytest.param("comm/test_modeling_v2_m3_allreduce.py", id="sibling-allreduce-test"),
-        "ops/comm/_m3_mc_allreduce_norm_op_matrix.py",
-        "ops/comm/test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py",
     ],
 )
-def test_modeling_v2_cohort_sm103_collectives_keep_both_directories(
+def test_modeling_v2_cohort_sm103_collectives_keep_their_directory(
     tmp_path: Path, tp_size: int, relative: str
 ) -> None:
     target = _m3_target(tp_size, sm=103)
-    expected = {f"{target}/comm", f"{target}/ops/comm"}
+    expected = {f"{target}/comm"}
     other_target = _m3_target(8 if tp_size == 4 else 4, sm=103)
     rule = _make_cohort_rule(
         tmp_path,
-        {
-            "l0_gb300_multi_gpus": expected
-            | {f"{target}/ops/moe", f"{other_target}/comm", f"{other_target}/ops/comm"}
-        },
+        {"l0_gb300_multi_gpus": expected | {f"{target}/ops/moe", f"{other_target}/comm"}},
         frozenset({"l0_gb300_multi_gpus"}),
     )
     result = rule.apply(PRInputs(changed_files=[f"tests/{target}/{relative}"], diffs={}))
@@ -944,8 +918,6 @@ def test_modeling_v2_cohort_sm107_moe_keeps_siblings_without_comm(
                 if relative
                 in {
                     "comm/_m3_allreduce_op_matrix.py",
-                    "comm/_m3_capture_in_boundary_op_matrix.py",
-                    "comm/_m3_draft_ar_norm_op_matrix.py",
                     "comm/_sampled_accept_tp8.py",
                 }
                 else ""
@@ -1205,7 +1177,7 @@ def test_modeling_v2_cohort_real_tp2_moe_keeps_only_moe_group(
     )
     assert result is not None
     entries = _entries_by_stem(result)
-    assert {f"{target}/ops/moe", f"{target}/ops/m3_moe"} <= entries["l0_gr100"]
+    assert f"{target}/ops/moe" in entries["l0_gr100"]
     assert not any(path.startswith(f"{target}/ops/comm") for path in entries["l0_gr100"])
     assert "GR100-PyTorch-Post-Merge-1" in result.affected_stages
 

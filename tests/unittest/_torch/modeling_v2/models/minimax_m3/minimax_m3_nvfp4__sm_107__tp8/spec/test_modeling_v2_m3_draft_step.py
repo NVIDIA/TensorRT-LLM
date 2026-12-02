@@ -2,23 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_draft_step entry (one fused greedy draft pass: the BF16 draft head as BF16 fragments, the
 cross-rank argmax and the draft loop's bookkeeping) over its cells: the bookkeeping exact, each row's token the one the
-BF16 head logits decide (the per-row rule below), and the BF16 fragment packing.
+BF16 head logits decide (the per-row rule below). The fragment packing is tested on the host in the family
+``ops/spec/test_modeling_v2_m3_draft_head_fragments.py``.
 """
 
 import warnings
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops import (  # noqa: E501
-    m3_draft_step as draft_step_kernels,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops.spec.m3_draft_step import (  # noqa: E501
     DRAFT_LEN,
     MAX_TOKENS,
     bf16_fragments,
-    from_fragments,
     head_weight,
     max_tile_pieces,
     shard_logits,
@@ -303,20 +299,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             assert int(out_keys[r]) in pushed[r].tolist(), (
                 f"row {r}: a peer won with a key it did not push"
             )
-
-
-# MV2-EXCEPTION(unit-test): bit identity with the BF16 head through from_fragments is the packing's contract: it does
-# no floating point arithmetic (bf16_fragments reorders the BF16 weights into fragments; from_fragments, which the
-# reference reads the head through, and prepare_head's fragments are the same reorder)
-def test_fragments_round_trip() -> None:
-    g = gen(seed_of("fragments"))
-    w = randn((64, 96), g)
-    wf = bf16_fragments(w)
-    assert wf.shape == (4, 6, 256)
-    assert torch.equal(from_fragments(wf), w)
-    head = SimpleNamespace(weight=w, bias=None)
-    prepared = draft_step_kernels.prepare_head(head, 3)  # the BF16 fragments
-    assert torch.equal(prepared.wf, wf) and prepared.vocab_offset == 3 * 64 and prepared.weight is w
 
 
 @pytest.mark.parametrize(

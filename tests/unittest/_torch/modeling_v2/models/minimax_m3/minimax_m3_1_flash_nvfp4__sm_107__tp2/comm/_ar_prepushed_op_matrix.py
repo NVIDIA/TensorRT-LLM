@@ -124,7 +124,7 @@ def _check(name: str, got, parts, residual, norm_w, steps: int, bad: Dict[str, s
       The two ranks' fp32 sum commutes; the reference adds the residual in fp32 and rounds once (half a step). A
       kernel that rounds the cross-rank sum to bf16 first adds half a step at the sum's magnitude, which can exceed
       every operand's (two operands add), then rounds the result (half a step): 1.5 steps apart, so 2 on the bf16 grid
-      (``steps`` = 1 for the pushed inputs, which are exact bf16 values; a VR200 run measured exactly
+      (``steps`` = 1 for the pushed inputs, which are exact bf16 values; one run measured exactly
       2 steps where the band was 1); 3 for GEMM producers, whose rows are each within one bf16 ulp of the float64 GEMM
       (an fp32 accumulation of exact MXFP8 products, rounded once), plus that one.
     - normed: one bf16 ulp (2^-7 relative) of the float64 norm of the op's own updated rows: the kernel's fp32

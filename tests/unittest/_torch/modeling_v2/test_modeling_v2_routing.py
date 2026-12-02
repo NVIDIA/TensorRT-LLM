@@ -2410,21 +2410,23 @@ def test_minimax_m3_1_dep_declines_a_vocab_sharded_head(_m31_route):
         _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
+@pytest.mark.parametrize("topology", ["tp4", "tp8"])
 @pytest.mark.parametrize("backend", ["disabled", "breakable"])
-def test_minimax_m3_1_tp4_declines_breakable_prefill_graphs(_m31_route, backend):
-    """The tp4 ModelCore has no eager attention boundary for a breakable prefill graph's break: declined before load
-    (its targets raised at the first captured step before); without prefill graphs it keeps the deployment."""
+def test_minimax_m3_1_tp4_tp8_decline_breakable_prefill_graphs(_m31_route, topology, backend):
+    """The tp4 and tp8 ModelCores have no eager attention boundary for a breakable prefill graph's break: declined
+    before load (their targets raised at the first captured step before); without prefill graphs each keeps the
+    deployment."""
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 
-    config = _m31_model_config("tp4")
+    config = _m31_model_config(topology)
     args = _llm_args(
         "auto", kv_cache_config=dict(dtype="nvfp4"), prefill_cuda_graph_backend=backend
     )
     if backend != "breakable":
-        assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS["tp4"][1]
+        assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS[topology][1]
         return
     with pytest.raises(
-        NoTarget, match="breakable prefill CUDA graphs.*minimax_m3_1_flash_nvfp4__sm_107__tp4"
+        NoTarget, match=f"breakable prefill CUDA graphs.*{_M31_TARGETS[topology][0]}"
     ):
         _m31_route.route(config, args, (10, 7))
 

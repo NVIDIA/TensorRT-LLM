@@ -384,11 +384,12 @@ def test_lc8_identity_route_reads_its_own_lengths_not_the_table(
     )
 
 
-# MV2-EXCEPTION(unit-test): regression test; an identity step whose LC8 call read q before its grid wait (no
-# identity_step) computed wrong in 783877 (named in the docstring)
+# MV2-EXCEPTION(unit-test): regression test; an identity step whose LC8 call read q before its grid wait (the route
+# did not pass identity_step) computed wrong, found and fixed in #20623. The fault is in how the route calls the op
+# (its kwargs, spied here), not in an input, so it is not a cell.
 @pytest.mark.parametrize("requests", [1, 2])
 def test_lc8_identity_step_reads_q_after_the_wait(requests, monkeypatch) -> None:
-    """An identity step has no select, so the LC8 must read q after its grid wait (783877: a route that skipped it
+    """An identity step has no select, so the LC8 must read q after its grid wait (#20623: a route that skipped it
     read q before the producer wrote it): the op gets identity and identity_step on every identity step, and the rows
     of two calls in a row are in the band of the float64 reference."""
     lens = tuple(_EDGE_LENS[(requests * 3 + k) % len(_EDGE_LENS)] for k in range(requests))

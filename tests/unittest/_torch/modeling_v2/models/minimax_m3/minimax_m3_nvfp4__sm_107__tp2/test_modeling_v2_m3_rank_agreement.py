@@ -104,7 +104,6 @@ def two_rank_comm(monkeypatch):
     return comm
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; no collective at 1 rank or ADP
 def test_tp_agree_single_rank_and_adp_take_no_collective(monkeypatch):
     monkeypatch.setattr(mc, "_tp_comm", mock.Mock(side_effect=AssertionError("no collective")))
     assert mc.tp_agree(_mapping(1), True) is True
@@ -129,7 +128,7 @@ def _core(fail: bool) -> SimpleNamespace:
     return core
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; a failed build drops it on all ranks
+# A build that fails on one rank is dropped on every rank.
 @pytest.mark.parametrize("fail", [(False, False), (False, True), (True, False)])
 def test_engine_build_agreed_across_ranks(two_rank_comm, fail):
     cores = [_core(f) for f in fail]

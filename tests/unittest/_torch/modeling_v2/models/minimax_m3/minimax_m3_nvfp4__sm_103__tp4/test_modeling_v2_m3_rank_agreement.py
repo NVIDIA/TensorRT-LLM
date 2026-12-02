@@ -124,9 +124,8 @@ def _prebuild(core) -> str:
     return "built"
 
 
-# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; a build that fails on one rank fails the
-# load on every rank at the same engine (the decode layer takes the engines without a fallback, so no rank may serve
-# with an engine another rank lacks)
+# A build that fails on one rank fails the load on every rank at the same engine: the decode layer takes the engines
+# without a fallback, so no rank may serve with an engine another rank lacks.
 @pytest.mark.parametrize("fail", [(False, False), (False, True), (True, False), (True, True)])
 def test_engine_build_agreed_across_ranks(two_rank_comm, fail):
     cores = [_core(f) for f in fail]

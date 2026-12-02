@@ -17,6 +17,11 @@ than a second collective. Producer pushes (``prepushed`` 2 / 3) are emulated by
 storing the canonicalized rows through the multicast mapping at the call parity
 the flags select, which is exactly what the producing kernels store.
 
+A capture cell (``cap``) also passes ``cap_out``, a strided [M, H] block of a
+[rows, 3H] capture buffer: the capture is held within two BF16 steps of the
+reference's ``capture_norm`` of the op's own updated residual, and every other
+byte of the buffer is left untouched.
+
 Not a pytest module, despite the ``check_*`` bodies: they are one fixed sequence
 inside a single 4-rank job whose workspace state (call parities) carries from
 one to the next. The collected entry point is
@@ -70,8 +75,8 @@ def _rows(seed: int, rank: int, m: int, scale: float = 1.0) -> torch.Tensor:
     return (torch.randn(m, HIDDEN, generator=g, device="cuda") * scale).to(torch.bfloat16)
 
 
-def _residual(seed: int, m: int) -> torch.Tensor:
-    return _rows(seed + 7, -1, m, 4.0)
+def _residual(seed: int, m: int, scale: float = 1.0) -> torch.Tensor:
+    return _rows(seed + 7, -1, m, 4.0 * scale)
 
 
 def _norm_w(seed: int) -> torch.Tensor:
@@ -234,6 +239,26 @@ def _assert_quant(outs, m: int, where: str) -> None:
     )
 
 
+def _assert_capture(
+    got: torch.Tensor, updated: torch.Tensor, weight: torch.Tensor, eps: float, where: str
+) -> None:
+    """The capture against the reference's capture (``capture_norm``) of the op's own updated residual, which
+    ``_assert_updated`` holds to the reference (as ``_assert_quant`` takes the op's own normed rows).
+
+    Tolerance: two BF16 steps at max(|got|, |ref|): the kernel's RMS statistic is an fp32 tree of partial sums with an
+    approximate rsqrt (~1e-6 relative on the scaled value, one step at most where that crosses a rounding midpoint),
+    and it may round the normalized row to BF16 before the weight (chunk_norm's rounding; half a step at |x * rstd|,
+    at most one step at the output with |w| ~ 1 +- 0.25 drawn here). A wrong row, statistic or weight moves most
+    elements by many steps."""
+    ref = allreduce_entry.capture_norm(updated, weight, eps)
+    o, r = got.float(), ref.float()
+    bound = 2 * _bf16_step(torch.maximum(o.abs(), r.abs()))
+    diff = (o - r).abs()
+    assert bool((diff <= bound).all()), (
+        f"{where}: capture max diff {diff.max().item()} beyond two BF16 steps"
+    )
+
+
 def _check_outputs(outs, ref, m: int, quant: bool, where: str, residual: torch.Tensor) -> None:
     assert len(outs) == (4 if quant else 2), (where, len(outs))
     _assert_updated(outs[1], ref[1], residual, f"{where} updated residual")
@@ -245,7 +270,9 @@ def _check_outputs(outs, ref, m: int, quant: bool, where: str, residual: torch.T
 # ---------------------------------------------------------------- calls
 
 
-def _call_plain(ws, x, x2, residual, norm_w, quant, prepushed, opts):
+def _call_plain(
+    ws, x, x2, residual, norm_w, quant, prepushed, opts, cap=None, cap_w=None, cap_eps=0.0
+):
     return allreduce_entry.m3_mc_allreduce_norm(
         x,
         x2,
@@ -263,27 +290,44 @@ def _call_plain(ws, x, x2, residual, norm_w, quant, prepushed, opts):
         quant,
         prepushed,
         opts,
+        cap,
+        cap_w,
+        cap_eps,
     )
 
 
 def _plain_case(spec: Dict[str, Any], seed: int, where: str) -> None:
     m, maxt, quant, prepushed = spec["m"], spec["maxt"], spec["quant"], spec["prepushed"]
+    scale = spec.get("scale", 1.0)
     ws = WORKSPACES[maxt]
-    xs = [_rows(seed, r, m) for r in range(WORLD)]
-    x2s = [_rows(seed + 3, r, m) for r in range(WORLD)] if spec["x2"] else None
-    residual, norm_w = _residual(seed, m), _norm_w(seed)
+    xs = [_rows(seed, r, m, scale) for r in range(WORLD)]
+    x2s = [_rows(seed + 3, r, m, scale) for r in range(WORLD)] if spec["x2"] else None
+    residual, norm_w = _residual(seed, m, scale), _norm_w(seed)
     x, x2 = xs[RANK], (None if x2s is None else x2s[RANK])
+    # A capture cell writes into a strided [M, H] block of a [rows, 3H] capture buffer; every other byte of the
+    # buffer keeps its fill.
+    buf, cap, cap_w, cap_eps = None, None, None, spec.get("cap_eps", 0.0)
+    if spec.get("cap"):
+        buf = torch.full((m + 3, 3 * HIDDEN), 7.0, dtype=torch.bfloat16, device="cuda")
+        cap, cap_w = buf[:m, HIDDEN : 2 * HIDDEN], _norm_w(seed + 101)
     if prepushed >= 2:
         _push(ws, x, 0)
     if prepushed == 3:
         _push(ws, x2, 1)
     with validating(allreduce_entry.m3_mc_allreduce_norm):
-        outs = _call_plain(ws, x, x2, residual, norm_w, quant, prepushed, spec["opts"])
+        outs = _call_plain(
+            ws, x, x2, residual, norm_w, quant, prepushed, spec["opts"], cap, cap_w, cap_eps
+        )
     torch.cuda.synchronize()
     ref = allreduce_entry.m3_mc_allreduce_norm.reference(
-        xs, x2s, residual, norm_w, EPS, quant, spec.get("drafter", False)
+        xs, x2s, residual, norm_w, EPS, quant, spec.get("drafter", False), cap_w, cap_eps
     )
     _check_outputs(outs, ref, m, quant, where, residual)
+    if cap is not None:
+        _assert_capture(cap, outs[1], cap_w, cap_eps, where)
+        untouched = buf.clone()
+        untouched[:m, HIDDEN : 2 * HIDDEN] = 7.0
+        assert bool((untouched == 7.0).all()), f"{where}: bytes outside the capture block changed"
     dist.barrier()
 
 
