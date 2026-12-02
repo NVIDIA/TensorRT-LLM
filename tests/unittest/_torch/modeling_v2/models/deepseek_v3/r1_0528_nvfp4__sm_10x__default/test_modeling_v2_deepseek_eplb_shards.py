@@ -19,13 +19,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_modeling_v2_deepseek_default_shards import (
-    _TINY,
     _WS1,
     _assert_slot_scales_are_the_expert_products,
     _Checkpoint,
     _default_core,
     _layout_id,
     _mapping,
+    _ranks,
+    _tiny,
     _tiny_keys,
 )
 from torch import nn
@@ -43,7 +44,33 @@ from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 pytestmark = pytest.mark.cpu_only
 
+
+@pytest.fixture(autouse=True)
+def _one_torch_thread():
+    """These checks run many small tensor ops: one torch thread a process keeps them from
+    contending with the other test processes of a shared CPU node."""
+    saved = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(saved)
+
+
 _EPLB_LAYOUTS = sorted(routing._EPLB_LAYOUTS)
+
+
+def _load_cases() -> list:
+    """The (layout, mtp) cases of the load checks. Up to dep8 every layout with and without
+    the MTP layer; at wide EP, dep16 (the first alltoall layout) and dep36 (the EPLB-only
+    one) with the MTP layer, which loads the trunk's layers as well. Dep32 splits its slots
+    the way dep36 does, and every layout's slot windows are checked above."""
+    cases = []
+    for layout in _EPLB_LAYOUTS:
+        ws = layout[0]
+        if ws <= 8:
+            cases += [pytest.param(layout, False, id=f"{_layout_id(layout)}-no_mtp")]
+        if ws <= 8 or ws in (16, 36):
+            cases += [pytest.param(layout, True, id=f"{_layout_id(layout)}-mtp")]
+    return cases
 
 
 def _placement(layer: int, num_experts: int, ep_size: int, spare: int) -> list[int]:
@@ -93,7 +120,7 @@ def test_eplb_slots_hold_the_placed_experts(layout):
     """Rank r holds slots [r * S, (r + 1) * S) of every routed layer, S = num_slots / ep,
     and each slot the expert the placement puts there; together the ranks hold every
     expert of every layer, the MTP layer's included."""
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     ep = layout[3]
     held: dict = {}
     for rank in range(layout[0]):
@@ -113,8 +140,7 @@ def test_eplb_slots_hold_the_placed_experts(layout):
     assert all(experts == set(range(cfg.n_routed_experts)) for experts in held.values())
 
 
-@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
-@pytest.mark.parametrize("layout", _EPLB_LAYOUTS, ids=_layout_id)
+@pytest.mark.parametrize("layout, mtp", _load_cases())
 def test_eplb_load_fills_every_slot_with_its_expert(layout, mtp, monkeypatch):
     """`load` under static EPLB: coverage holds both ways, a rank reads each expert's
     tensors once per slot that holds it and no expert it does not hold, and every slot
@@ -122,11 +148,11 @@ def test_eplb_load_fills_every_slot_with_its_expert(layout, mtp, monkeypatch):
     expert."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     keys = _tiny_keys(cfg)
     oracle = _default_core(_WS1, 0, cfg, mtp)
     oracle.manifest = D.MODEL_WEIGHTS.manifest(oracle)
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core, assignments = _eplb_core(layout, rank, cfg, mtp)
         d = core.dims
         core.w = D.MODEL_WEIGHTS.declare(d)
@@ -187,8 +213,7 @@ class _Hosting:
                 assert self.copies[(name, e)].shape == slot_weight.shape[1:], (name, e)
 
 
-@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
-@pytest.mark.parametrize("layout", _EPLB_LAYOUTS, ids=_layout_id)
+@pytest.mark.parametrize("layout, mtp", _load_cases())
 def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch):
     """`load` under online EPLB, with the ranks on one node: each rank hands each routed
     layer's balancer handle every slot weight of its share of the experts -- each one what
@@ -196,12 +221,12 @@ def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch
     more, whether or not a slot already did, and coverage still holds both ways."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     keys = _tiny_keys(cfg)
     oracle = _default_core(_WS1, 0, cfg, mtp)
     oracle.manifest = D.MODEL_WEIGHTS.manifest(oracle)
     experts, ranks = cfg.n_routed_experts, layout[0]
-    for rank in range(ranks):
+    for rank in _ranks(ranks):
         core, assignments = _eplb_core(layout, rank, cfg, mtp, updates=2)
         d = core.dims
         assert d.eplb == "online"
@@ -334,15 +359,16 @@ def test_the_shell_hands_every_layer_back_when_the_worker_raises():
 @pytest.mark.parametrize(
     "counts, rows, want",
     [
-        ([3, 5, 0, 5], 5, _DpRows(0, ((0, 3), (5, 10), (10, 10), (15, 20)))),
-        ([3, 5, 0, 5], 3, _DpRows(2, ((0, 3), (5, 10), (10, 10), (15, 20)))),
-        ([3, 5, 0, 5], 0, _DpRows(5, ((0, 3), (5, 10), (10, 10), (15, 20)))),
-        ([4, 4, 4, 4], 4, _DpRows(0, None)),
+        ([3, 5, 0, 5], 5, _DpRows(0, ((0, 3), (5, 10), (10, 10), (15, 20)), (3, 5, 0, 5))),
+        ([3, 5, 0, 5], 3, _DpRows(2, ((0, 3), (5, 10), (10, 10), (15, 20)), (3, 5, 0, 5))),
+        ([3, 5, 0, 5], 0, _DpRows(5, ((0, 3), (5, 10), (10, 10), (15, 20)), (3, 5, 0, 5))),
+        ([4, 4, 4, 4], 4, _DpRows(0, None, (4, 4, 4, 4))),
     ],
     ids=["largest", "smaller", "empty", "equal"],
 )
 def test_dp_rows_pad_to_the_largest_rank_and_name_the_token_rows(counts, rows, want):
     """Each rank pads its block to the largest count, and the gathered rows that are tokens
     are each rank's first `count` rows of its block; with equal counts nothing is padded and
-    every gathered row is a token. A wrong range would skew the online EPLB statistic."""
+    every gathered row is a token. A wrong range would skew the online EPLB statistic. Every
+    rank's count stays with them, for the alltoall's rounds."""
     assert _DpRows.of(counts, rows) == want
