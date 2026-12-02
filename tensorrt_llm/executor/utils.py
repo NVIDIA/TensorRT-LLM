@@ -230,8 +230,15 @@ class ProcessPoolExecutorSession(MpiSession):
         ]
         return [future.result() for future in futures]
 
-    def shutdown(self):
-        self.mpi_pool.shutdown(wait=True)
+    def shutdown(self, wait=True):
+        self.mpi_pool.shutdown(wait=wait)
+
+    def abort(self):
+        # The counterpart of MPI_Abort: kill the workers rather than wait for
+        # them, then drop the work they never started.
+        for process in list((self.mpi_pool._processes or {}).values()):
+            process.kill()
+        self.mpi_pool.shutdown(wait=False, cancel_futures=True)
 
 
 class ErrorResponse(NamedTuple):

@@ -18,12 +18,15 @@ Builds with ENABLE_MULTI_DEVICE=OFF have no mpi4py, so the default single-GPU
 path must not reach MpiPoolSession (NameError: MPIPoolExecutor, #20647).
 """
 
+import multiprocessing
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import tensorrt_llm.executor.executor as executor_module
 from tensorrt_llm.executor.executor import GenerationExecutor
+from tensorrt_llm.executor.utils import ProcessPoolExecutorSession
 
 
 @pytest.fixture
@@ -77,3 +80,29 @@ def test_multi_device_build_keeps_the_mpi_pool_path(monkeypatch, created):
 
     # mpi_session=None makes the proxy create its own MpiPoolSession.
     assert calls == [("ipc", None, False)]
+
+
+def test_process_pool_session_runs_and_shuts_down():
+    """The session create() falls back to must be constructible (#20647)."""
+    session = ProcessPoolExecutorSession(
+        n_workers=1, mp_context=multiprocessing.get_context("spawn")
+    )
+    try:
+        assert session.submit_sync(abs, -3) == [3]
+    finally:
+        session.shutdown(wait=True)
+
+
+def test_process_pool_session_abort_kills_its_workers():
+    session = ProcessPoolExecutorSession(
+        n_workers=1, mp_context=multiprocessing.get_context("spawn")
+    )
+    session.submit_sync(abs, -1)
+    workers = list(session.mpi_pool._processes.values())
+    session.submit(time.sleep, 60)
+
+    session.abort()
+
+    for worker in workers:
+        worker.join(timeout=30)
+        assert not worker.is_alive()
