@@ -1306,7 +1306,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                                     if g_idx >= bound:
                                         counted = Int32(0)
                                 if const_expr(self.has_count_mask):
-                                    if g_idx < count_rows_len:
+                                    if g_idx >= Int32(0) and g_idx < count_rows_len:
                                         if _ld_global_nc_i8(count_rows_ptr + Int64(g_idx)) == Int32(
                                             0
                                         ):
@@ -1449,6 +1449,17 @@ def supports_fused_router_quant(
     )
 
 
+def _is_stream_capturing(device: Optional[torch.device] = None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 def _get_v4_compiled(
     hidden_size: int,
     num_experts: int,
@@ -1465,6 +1476,8 @@ def _get_v4_compiled(
     has_count_mask: bool,
     has_unrouted: bool,
     use_pdl: bool,
+    *,
+    device: Optional[torch.device] = None,
 ):
     key = (
         hidden_size,
@@ -1485,7 +1498,7 @@ def _get_v4_compiled(
     )
     fn = _V4_COMPILED_CACHE.get(key)
     if fn is None:
-        if torch.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(device):
             return None
         kern = DSv4FusedRouterGemmQuantRouteV4Kernel(
             hidden_size=hidden_size,
@@ -1570,7 +1583,7 @@ def prewarm(
     device: Optional[torch.device] = None,
 ) -> bool:
     """Compile the SM103 fused router+quant specialization ahead of CUDA graph capture."""
-    if _sm_version(device) != 103 or torch.cuda.is_current_stream_capturing():
+    if _sm_version(device) != 103 or _is_stream_capturing(device):
         return False
     return (
         _get_v4_compiled(
@@ -1589,6 +1602,7 @@ def prewarm(
             has_count_mask,
             has_unrouted,
             use_pdl,
+            device=device,
         )
         is not None
     )
@@ -1720,6 +1734,8 @@ def fused_router_gemm_quant_route(
     if has_count and (
         count_flag is None
         or count_bound is None
+        or count_row_offset < 0
+        or count_row_offset + m > 0x7FFFFFFF
         or count_hist.device != dev
         or count_hist.shape != (e,)
         or count_hist.dtype != torch.int32
@@ -1736,7 +1752,10 @@ def fused_router_gemm_quant_route(
         return False
     has_count_mask = has_count and (count_rows is not None)
     if has_count_mask and (
-        count_rows.device != dev or count_rows.dtype != torch.int8 or not count_rows.is_contiguous()
+        count_rows.device != dev
+        or count_rows.ndim != 1
+        or count_rows.dtype != torch.int8
+        or not count_rows.is_contiguous()
     ):
         return False
     has_unrouted = unrouted_u8 is not None
@@ -1764,6 +1783,7 @@ def fused_router_gemm_quant_route(
         has_count_mask,
         has_unrouted,
         use_pdl,
+        device=dev,
     )
     if fn is None:
         return False

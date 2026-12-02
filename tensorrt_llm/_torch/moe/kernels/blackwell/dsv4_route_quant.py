@@ -1293,6 +1293,19 @@ def _routing_tables(
     return torch.empty((len(tiles), 5, width), dtype=torch.int32, device=device)
 
 
+@functools.lru_cache(maxsize=None)
+def _device_sm_version(device_index: int) -> int:
+    prop = torch.cuda.get_device_properties(device_index)
+    return prop.major * 10 + prop.minor
+
+
+def _cuda_sm_version(device: torch.device) -> int:
+    if not torch.cuda.is_available() or device.type != "cuda":
+        return -1
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    return _device_sm_version(device_index)
+
+
 def _is_same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return True when ``a`` and ``b`` refer to the exact same logical tensor view."""
     return (
@@ -1354,29 +1367,31 @@ def dsv4_route_nvfp4_quant(
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
-    from .dsv4_fused_router_quant import (
-        DeferredRouterGemm,
-        _sm_version,
-        fused_router_gemm_quant_route,
-    )
+    deferred_router = None
+    fused_router_fn = None
+    if isinstance(router_logits, RouterLogitPartials):
+        # Lazy-import SM103 fused router module only for RouterLogitPartials/DeferredRouterGemm so
+        # plain tensor logits keep zero extra transitive import dependencies.
+        from .dsv4_fused_router_quant import DeferredRouterGemm, fused_router_gemm_quant_route
 
-    deferred_router: Optional[DeferredRouterGemm] = None
-    if isinstance(router_logits, DeferredRouterGemm):
-        deferred_router = router_logits
-        if deferred_router.x.shape[0] != x.shape[0]:
-            raise ValueError(
-                f"DeferredRouterGemm row count {deferred_router.x.shape[0]} "
-                f"does not match x row count {x.shape[0]}"
-            )
-        num_tokens = deferred_router.x.shape[0]
-        num_experts = deferred_router.weight.shape[0]
-        logits, splits = None, 1
-    else:
-        logits, splits = router_logits, 1
-        if isinstance(router_logits, RouterLogitPartials):
+        if isinstance(router_logits, DeferredRouterGemm):
+            deferred_router = router_logits
+            fused_router_fn = fused_router_gemm_quant_route
+            if deferred_router.x.shape[0] != x.shape[0]:
+                raise ValueError(
+                    f"DeferredRouterGemm row count {deferred_router.x.shape[0]} "
+                    f"does not match x row count {x.shape[0]}"
+                )
+            num_tokens = deferred_router.x.shape[0]
+            num_experts = deferred_router.weight.shape[0]
+            logits, splits = None, 1
+        else:
             logits, splits = router_logits.parts, router_logits.parts.shape[0]
             if logits.stride(1) != logits.shape[2]:
                 raise ValueError("router logit partials need each row contiguous over the experts")
+            num_tokens, num_experts = logits.shape[-2:]
+    else:
+        logits, splits = router_logits, 1
         num_tokens, num_experts = logits.shape[-2:]
     hidden_size = x.shape[1]
     device = x.device
@@ -1438,7 +1453,8 @@ def dsv4_route_nvfp4_quant(
             num_tokens > 0
             and not with_routing_tables
             and _is_same_tensor_view(deferred_router.x, x)
-            and fused_router_gemm_quant_route(
+            and fused_router_fn is not None
+            and fused_router_fn(
                 x,
                 deferred_router.weight,
                 selection_bias,
@@ -1518,7 +1534,9 @@ def dsv4_route_nvfp4_quant(
             mxfp8 is not None,
             replicas,
             num_local=num_local,
-            pdl=bool(TRTLLM_ENABLE_PDL) and not with_routing_tables and _sm_version(device) == 103,
+            pdl=bool(TRTLLM_ENABLE_PDL)
+            and not with_routing_tables
+            and _cuda_sm_version(device) == 103,
             cta_scoring=_cta_scoring(num_tokens, num_experts),
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),

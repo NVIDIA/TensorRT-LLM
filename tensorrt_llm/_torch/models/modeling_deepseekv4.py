@@ -1624,7 +1624,16 @@ class DeepseekV4Gate(nn.Module):
             hidden_states, self.weight, small_m=self.small_m_logit_partials
         ):
             return router_partials.router_logit_partials(hidden_states, self.weight)
-        if partials and not self.is_hashed and IS_CUTLASS_DSL_AVAILABLE:
+        if (
+            partials
+            and not self.is_hashed
+            and IS_CUTLASS_DSL_AVAILABLE
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and hidden_states.shape[0] >= 8192
+            and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+        ):
             from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
                 DeferredRouterGemm,
                 supports_fused_router_quant,
