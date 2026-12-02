@@ -373,6 +373,44 @@ def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_resc
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "options,expected_indices",
+    [
+        ({"fps": 2}, [0, 5, 10, 15]),
+        ({"fps": 2, "do_sample_frames": False}, list(range(20))),
+        ({"fps": 2, "do_sample_frames": None}, list(range(20))),
+    ],
+    ids=["fps-target", "explicit-false", "explicit-null"],
+)
+def test_full_predecoded_video_sampling(options: dict, expected_indices: list[int]) -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        image_token="<|image|>",
+        video_token="<|video|>",
+        video_processor=SimpleNamespace(fps=1.0, max_duration=0, max_frames=2048),
+        return_value={"input_ids": torch.tensor([[1, 2]])},
+    )
+    frames = [torch.full((3, 1, 1), i, dtype=torch.uint8) for i in range(20)]
+    clip = VideoData(frames, {"fps": 10.0, "duration": 2.0})
+    processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": {"video": [clip]},
+            "mm_processor_kwargs": {"videos_kwargs": options},
+        },
+        SamplingParams(),
+    )
+    kwargs = processor._processor.call_args.kwargs
+    assert kwargs["videos_kwargs"]["do_sample_frames"] is False
+    assert kwargs["videos_kwargs"]["video_metadata"][0]["frames_indices"] == expected_indices
+    assert [frame[0, 0, 0].item() for frame in kwargs["videos"][0]] == expected_indices
+
+
 @pytest.fixture
 def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")

@@ -97,6 +97,7 @@ from tensorrt_llm.inputs.multimodal import (  # noqa: E402
     MultimodalItemMetadata,
     MultimodalParams,
     MultimodalRuntimeData,
+    find_mm_token_lengths,
 )
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig  # noqa: E402
 from tensorrt_llm.mapping import Mapping  # noqa: E402
@@ -441,10 +442,17 @@ def test_gemma4_video_prompt_uses_source_times(
     assert processor.select_video_frames(fps_component, {}, 240, 30.0, 10) == list(
         range(0, 240, 30)
     )
+    with pytest.raises(ValueError, match="requires source fps or duration"):
+        processor.select_video_frames(fps_component, {}, 240, None, 10)
     frames = [Image.new("RGB", (96, 48))] * len(indices)
     video = VideoData(frames, {"fps": 10.0, "total_num_frames": 120, "frames_indices": indices})
     processor.call_with_text_prompt(
-        {"prompt": "<|video|>", "multi_modal_data": {"video": [video]}}, None
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": {"video": [video]},
+            "mm_processor_kwargs": {"num_frames": 2},
+        },
+        None,
     )
     assert processor._tokenizer.call_args.args[0].split()[::2] == [
         "00:00",
@@ -452,6 +460,34 @@ def test_gemma4_video_prompt_uses_source_times(
         "00:06",
         "00:09",
     ]
+
+
+@pytest.mark.cpu_only
+def test_gemma4_full_predecoded_video_uses_selected_frame_count() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+    frames = [Image.new("RGB", (96, 48))] * 20
+    media = {"video": [VideoData(frames, {"fps": 2.0})]}
+    _, output = processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": media,
+            "mm_processor_kwargs": {"num_frames": 4},
+        },
+        None,
+    )
+    data = output["multimodal_data"]
+    video = data["video"]
+    assert video["num_frames"] == [4]
+    assert len(video["pixel_values"]) == len(video["image_position_ids"]) == 4
+    prompt = processor._tokenizer.call_args.args[0]
+    assert prompt.split()[::2] == ["00:00", "00:02", "00:05", "00:07"]
+    assert find_mm_token_lengths(media, processor, multimodal_data=data) == {
+        "video": [prompt.count("<|video|>")]
+    }
 
 
 @pytest.mark.cpu_only

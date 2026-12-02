@@ -198,7 +198,7 @@ async def _preprocess(monkeypatch, store_flag):
 
     captured = {}
 
-    def fake_parse(messages, model_config, multimodal_server_config=None):
+    def fake_parse(messages, model_config, multimodal_server_config=None, *, processor=None):
         captured["messages"] = list(messages)
 
         async def mm():
