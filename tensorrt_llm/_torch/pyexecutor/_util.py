@@ -6173,8 +6173,11 @@ def instantiate_sampler(
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
-            sampler.bind_model_logprobs_check(
-                lambda: model_target_logprobs_unsupported_reason(engine.model))
+            # Answered once, here: a closure over the engine would keep the model's weights reachable from
+            # the sampler after the executor shuts down.
+            logprobs_reason = model_target_logprobs_unsupported_reason(
+                engine.model)
+            sampler.bind_model_logprobs_check(lambda: logprobs_reason)
             if runtime_hooks.spec_step_fold is not None:
                 sampler.bind_spec_step_fold(runtime_hooks.spec_step_fold)
             sampler.d2h_side_stream_copies = runtime_hooks.sampler_d2h_side_stream

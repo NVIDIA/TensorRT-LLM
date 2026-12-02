@@ -97,6 +97,12 @@ UNSUPPORTED_LOGPROBS_DISAGGREGATED_MSG = (
     "token's logprob is not handed from the context to the generation side. Drop logprobs from the "
     "request, or serve it aggregated."
 )
+UNSUPPORTED_LOGPROBS_GUIDED_MSG = (
+    "logprobs are not supported together with guided decoding in one-model speculative decoding: the grammar "
+    "mask is applied to the target logits in place before they are scored, so the scores would describe the "
+    "masked distribution rather than the model's. Drop logprobs, drop guided decoding, or disable "
+    "speculative decoding."
+)
 UNSUPPORTED_PROCESSED_LOGPROBS_MSG = (
     "logprobs_mode='processed' with one-model speculative decoding supports temperature only: it needs "
     "a sampled request (temperature > 0) without top_k, top_p, min_p, penalties, embedding_bias or "
@@ -308,6 +314,7 @@ def _logprobs_rejection_reason(
     processed: bool,
     sampled_temperature_only: bool,
     has_penalty_or_edits: bool,
+    guided: bool,
     deploy_reason: Optional[str],
 ) -> Optional[str]:
     """Why a request for generation logprobs cannot be served, or None. Shared by the early admission check
@@ -318,6 +325,8 @@ def _logprobs_rejection_reason(
         return deploy_reason
     if num_logprobs != 0 or not simple_format:
         return UNSUPPORTED_LOGPROBS_FORMAT_MSG
+    if guided:
+        return UNSUPPORTED_LOGPROBS_GUIDED_MSG
     if processed and not (sampled_temperature_only and not has_penalty_or_edits):
         return UNSUPPORTED_PROCESSED_LOGPROBS_MSG
     return None
@@ -365,6 +374,7 @@ def one_model_sampling_rejection_reason(
             or bool(sampling_params.bad or sampling_params.bad_token_ids)
             or sampling_params.embedding_bias is not None
         ),
+        guided=sampling_params.guided_decoding is not None,
         deploy_reason=target_logprobs_unsupported,
     )
     if reason is not None:
@@ -431,6 +441,9 @@ class SampleStateTensorsSpec(SampleStateTensors):
     stores_ready: Optional[torch.cuda.Event] = None
     # The forward's outputs the stores are updated from (a decode-only step's, with stores_ready).
     rows: Optional[StepOutputRows] = None
+    # Ids of the requests that asked for logprobs in a step whose forward published no scores (the sampler
+    # cannot score the step). It rides on the host tensors so every pipeline stage ends the same requests.
+    unscored_request_ids: Optional[list[int]] = None
 
 
 @dataclass(kw_only=True)
@@ -446,9 +459,6 @@ class SampleStateSpec(SampleState):
     # instead would see the NEXT step's buffer, which update_requests itself
     # installs.
     draft_lens: Optional[list[int]] = None
-    # Ids of the requests that asked for logprobs in a step whose forward published no scores (the sampler
-    # cannot score the step); update_requests ends them instead of returning a silently empty list.
-    unscored_request_ids: Optional[list[int]] = None
 
 
 class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
@@ -514,6 +524,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 sampled_temperature_only=params.is_temperature_only,
                 has_penalty_or_edits=has_occurrence_penalty(request)
                 or logit_edits.request_has_logit_edits(request),
+                guided=request.py_guided_decoding_params is not None,
                 deploy_reason=self._target_logprobs_unsupported or self._model_logprobs_reason(),
             )
             if reason is not None:
@@ -840,7 +851,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
     def bind_model_logprobs_check(self, check: Callable[[], Optional[str]]) -> None:
         """Let the model say whether it can score its speculative step (``model_target_logprobs_unsupported_reason``).
-        Asked per request, because a worker's answer can depend on state it only has after loading."""
+        The check is called for each admitted request, so it should return a stored answer and hold no
+        reference to the model."""
         self._model_logprobs_check = check
 
     def _model_logprobs_reason(self) -> Optional[str]:
@@ -899,7 +911,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         target_logprobs = (
             state.host.log_probs.tolist() if state.host.log_probs is not None else None
         )
-        unscored = set(state.unscored_request_ids or ())
+        unscored = set(state.host.unscored_request_ids or ())
         for req_idx, req in enumerate(state.requests):
             if req.state == LlmRequestState.GENERATION_COMPLETE:
                 continue
@@ -1190,8 +1202,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             o_verify_lens, forward_stored_rows, store_copies_done
         )
         # [rows, width] scores ride on the host tensors, which every pipeline stage receives.
-        host_tensors.log_probs, unscored_request_ids = self._copy_target_logprobs_to_host(
-            outputs, sampling_requests, num_skip
+        host_tensors.log_probs, host_tensors.unscored_request_ids = (
+            self._copy_target_logprobs_to_host(outputs, sampling_requests, num_skip)
         )
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)
 
@@ -1206,5 +1218,4 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             sampler_event=sampler_event,
             runtime_draft_len=runtime_draft_len,
             draft_lens=draft_lens,
-            unscored_request_ids=unscored_request_ids,
         )

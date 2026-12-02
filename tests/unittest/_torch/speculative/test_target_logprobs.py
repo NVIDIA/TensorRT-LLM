@@ -300,3 +300,14 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay(vocab):
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(scores.cpu().double(), reference(values), atol=2e-4, rtol=1e-5)
+
+
+def test_an_empty_batch_scores_nothing_on_every_path():
+    tokens = torch.zeros(0, 3, dtype=torch.int32, device="cuda")
+    lens = torch.zeros(0, dtype=torch.int32, device="cuda")
+    divisors = torch.zeros(0, device="cuda")
+    logits = torch.zeros(0, 16, device="cuda")
+    kwargs = dict(num_contexts=0, width=3)
+    assert target_logprobs(logits, tokens, lens, divisors, **kwargs).shape == (0, 3)
+    stats = shard_stats(logits, tokens, lens, divisors, col_base=0, vocab_size=16, **kwargs)
+    assert combine_shard_stats(stats, divisors, 0, 3).shape == (0, 3)

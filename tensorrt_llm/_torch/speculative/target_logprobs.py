@@ -335,6 +335,8 @@ def shard_stats(
     """
     programs = new_tokens_lens.shape[0] * width
     stats = torch.empty((programs, 3), dtype=torch.float32, device=local_logits.device)
+    if programs == 0:
+        return stats
     valid_cols = max(0, min(local_logits.shape[1], vocab_size - col_base))
     _shard_stats_kernel[(programs,)](
         stats,
@@ -361,6 +363,8 @@ def combine_shard_stats(
 
     Returns ``[B, width]`` fp32, zero for skipped requests and positions past ``new_tokens_lens``.
     """
+    if batch * width == 0:
+        return torch.zeros((batch, width), dtype=torch.float32, device=gathered.device)
     ranks = gathered.view(-1, batch * width, 3)
     row_max, row_sum, logit = ranks[..., 0], ranks[..., 1], ranks[..., 2]
     inv_t = (1.0 / divisors[:batch]).clamp(max=_FLT_MAX).repeat_interleave(width)

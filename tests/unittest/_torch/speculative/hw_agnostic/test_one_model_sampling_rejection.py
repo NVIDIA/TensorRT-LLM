@@ -255,6 +255,7 @@ def _executor_request(**sampling_config_overrides) -> types.SimpleNamespace:
         py_return_context_logits=False,
         py_return_generation_logits=False,
         py_return_log_probs=False,
+        py_guided_decoding_params=None,
         py_min_length=None,
         py_bad_words=None,
         py_no_repeat_ngram_size=None,

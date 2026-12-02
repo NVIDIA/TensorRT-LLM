@@ -1345,13 +1345,13 @@ class SpecMetadata:
                     or self.is_all_temperature_only)
 
     def prepare_logprob_buffers(self) -> None:
-        """Allocate the per-request divisors of the target-logprob kernel. Idempotent.
+        """Allocate the per-request divisors of the target-logprob kernel. Idempotent; a no-op without a GPU.
 
         Allocated before any graph is captured, so every captured variant that can score its tokens reads one
         stable address (see ``populate_sampling_params_for_one_model``).
         """
-        if (self.request_logprob_divisors is None
-                and self.max_num_requests > 0):
+        if (self.request_logprob_divisors is None and self.max_num_requests > 0
+                and torch.cuda.is_available()):
             self.request_logprob_divisors = torch.zeros(self.max_num_requests,
                                                         dtype=torch.float32,
                                                         device='cuda')
@@ -2374,8 +2374,16 @@ class SpecWorkerBase(nn.Module, ABC):
             # gathers it for any logits post-processor.
             outputs['logits_vocab_shard'] = True
         if isinstance(outputs, dict):
-            publish_target_logprobs(outputs, kwargs.get("logits"),
-                                    spec_metadata, num_contexts)
+            logits = kwargs.get("logits")
+            gathered = outputs.get("logits")
+            if (isinstance(gathered, torch.Tensor)
+                    and not isinstance(logits, torch.Tensor)
+                    and not outputs.get("logits_vocab_shard")):
+                # The worker already gathered the shards into dense logits: score those rather than
+                # all-gathering the shards a second time.
+                logits = gathered
+            publish_target_logprobs(outputs, logits, spec_metadata,
+                                    num_contexts)
         return outputs
 
     @abstractmethod

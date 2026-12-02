@@ -7,10 +7,12 @@ from types import SimpleNamespace
 import pytest
 
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
+    UNSUPPORTED_LOGPROBS_GUIDED_MSG,
     _is_sampled_temperature_only,
+    one_model_sampling_rejection_reason,
     target_logprobs_unsupported_reason,
 )
-from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
 
 @pytest.mark.cpu_only
@@ -42,3 +44,12 @@ def test_confidence_scheduling_refuses_logprobs_at_admission():
 )
 def test_sampled_temperature_only(kwargs, expected):
     assert _is_sampled_temperature_only(SamplingParams(**kwargs)) is expected
+
+
+@pytest.mark.cpu_only
+def test_guided_decoding_refuses_logprobs_at_admission():
+    """The grammar mask edits the target logits in place before they are scored."""
+    guided = GuidedDecodingParams(json_object=True)
+    with_logprobs = SamplingParams(logprobs=0, logprobs_simple_format=True, guided_decoding=guided)
+    assert one_model_sampling_rejection_reason(with_logprobs) == UNSUPPORTED_LOGPROBS_GUIDED_MSG
+    assert one_model_sampling_rejection_reason(SamplingParams(guided_decoding=guided)) is None

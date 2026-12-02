@@ -116,6 +116,7 @@ def test_a_step_without_scores_ends_only_the_requests_that_asked():
         new_tokens=new_tokens,
         new_tokens_lens=new_tokens_lens,
         next_draft_tokens=torch.zeros(SLOTS, DRAFT_LEN, dtype=torch.int32),
+        unscored_request_ids=unscored,
     )
     sampler.update_requests(
         SampleStateSpec(
@@ -125,7 +126,6 @@ def test_a_step_without_scores_ends_only_the_requests_that_asked():
             sampler_event=SimpleNamespace(synchronize=lambda: None),
             runtime_draft_len=DRAFT_LEN,
             draft_lens=[DRAFT_LEN] * 2,
-            unscored_request_ids=unscored,
         )
     )
     assert asking.state == LlmRequestState.GENERATION_COMPLETE
