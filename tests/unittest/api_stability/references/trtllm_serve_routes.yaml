@@ -178,8 +178,6 @@ configs:
     - POST /start_profile _MsgspecRoute
     - POST /stop_profile _MsgspecRoute
     - GET /server_info _MsgspecRoute
-    - POST /v1/systemone _MsgspecRoute
-    - POST /v1/decisions _MsgspecRoute
   llm_gpt_oss_harmony_disabled:
     kind: openai_server
     routes:
@@ -595,8 +593,6 @@ configs:
     - GET /version _MsgspecRoute
     - GET /v1/models _MsgspecRoute
     - POST /v1/embeddings _MsgspecRoute
-    - POST /v1/systemone _MsgspecRoute
-    - POST /v1/decisions _MsgspecRoute
   embedding_runtime_control:
     kind: openai_server
     error: 'ValueError: Runtime control endpoints are not supported for embedding servers'

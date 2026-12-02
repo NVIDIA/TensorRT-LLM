@@ -247,7 +247,7 @@ class _MsgspecRoute(KvHintsRoute):
 
     def get_route_handler(self):
         if self.path in ("/v1/systemone", "/v1/decisions"):
-            # Public decision schemas validate the original, uncompressed JSON body.
+            # Each decision protocol reads its own JSON body and formats its own errors.
             return decision_route_handler(self)
         return super().get_route_handler()
 
