@@ -30,7 +30,7 @@ from typing import Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.logger import logger
 
 THROWAWAY_TOPK_ENV = "TRTLLM_THROWAWAY_TOPK"
@@ -259,20 +259,25 @@ class ThrowawayPrefillTopK:
         self._kb_ring_ev: Optional[list[Optional[torch.cuda.Event]]] = None
 
     def _ensure_meta_ring(self) -> None:
-        if self._qb_ring_cpu is not None:
+        if self._qb_ring_cpu is not None and self._kb_ring_cpu is not None:
             return
         max_qb = (self.max_chunk_size + 7) // 8
         max_kb = (self.num_keys + 255) // 256
-        self._qb_ring_cpu = [
-            torch.empty((max_qb, 6), dtype=torch.int32, pin_memory=True)
+        pin = prefer_pinned()
+        qb_ring_cpu = [
+            torch.empty((max_qb, 6), dtype=torch.int32, pin_memory=pin)
             for _ in range(self._ring_slots)
         ]
-        self._qb_ring_ev = [None] * self._ring_slots
-        self._kb_ring_cpu = [
-            torch.empty((max_kb, 2), dtype=torch.int32, pin_memory=True)
+        qb_ring_ev: list[Optional[torch.cuda.Event]] = [None] * self._ring_slots
+        kb_ring_cpu = [
+            torch.empty((max_kb, 2), dtype=torch.int32, pin_memory=pin)
             for _ in range(self._kb_ring_slots)
         ]
-        self._kb_ring_ev = [None] * self._kb_ring_slots
+        kb_ring_ev: list[Optional[torch.cuda.Event]] = [None] * self._kb_ring_slots
+        self._qb_ring_cpu = qb_ring_cpu
+        self._qb_ring_ev = qb_ring_ev
+        self._kb_ring_cpu = kb_ring_cpu
+        self._kb_ring_ev = kb_ring_ev
 
     @property
     def compress_ratio(self) -> int:
@@ -410,13 +415,11 @@ class ThrowawayPrefillTopK:
         slot: int,
         cols: int,
     ) -> torch.Tensor:
-        import numpy as np
-
         num_rows = len(rows)
         ev = ring_ev[slot]
         if ev is not None and not ev.query():
             ev.synchronize()
-        arr = torch.from_numpy(np.asarray(rows, dtype=np.int32))
+        arr = torch.tensor(rows, dtype=torch.int32)
         cpu_buf = ring_cpu[slot][:num_rows]
         cpu_buf.copy_(arr)
         gpu_buf = torch.empty((num_rows, cols), dtype=torch.int32, device=self._device)
@@ -444,6 +447,8 @@ class ThrowawayPrefillTopK:
         items = []
         q_src = 0
         for qs, pr, pw, k_off in pieces_with_koff:
+            if pr == 0:
+                continue
             if pr <= max_q:
                 items.append((q_src, qs, pr, pw, k_off))
             else:
@@ -581,6 +586,36 @@ class ThrowawayPrefillTopK:
             return False
         if not pieces_with_koff:
             return True
+        if any(qs < 0 or pr < 0 or pw < 0 or k_off < 0 for qs, pr, pw, k_off in pieces_with_koff):
+            raise ValueError("pieces_with_koff entries must be nonnegative")
+        total_rows = sum(pr for _, pr, _, _ in pieces_with_koff)
+        if tuple(out.shape) != (total_rows, self._index_topk) or out.dtype != torch.int32:
+            raise ValueError("out must be int32 [sum(pr), index_topk]")
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
+        if total_rows == 0:
+            return True
+        if q_scale is None:
+            raise ValueError("MXFP4 queries require q_scale")
+        num_q = q.shape[0]
+        if total_rows > num_q or weights.shape[0] < total_rows:
+            raise ValueError("pieces_with_koff rows exceed q/weights rows")
+        if q.ndim != 3 or q.shape[1] != self._n_heads or q.shape[2] != _HEAD_DIM // 2:
+            raise ValueError("q shape does not match MXFP4 runner geometry")
+        if weights.ndim != 2 or weights.shape[1] != self._n_heads:
+            raise ValueError("weights shape does not match runner geometry")
+        q_scale_bytes = q_scale.numel() * q_scale.element_size()
+        if q_scale_bytes != num_q * self._n_heads * 4:
+            raise ValueError("q_scale size does not match q rows and heads")
+        k_scale_bytes = k_scale.numel() * k_scale.element_size()
+        if k_scale_bytes % 4 != 0:
+            raise ValueError("k_scale byte length must be a multiple of 4")
+        k_scale_rows = k_scale_bytes // 4
+        if any(
+            k_off + pw > k.shape[0] or k_off + pw > k_scale_rows
+            for _, _, pw, k_off in pieces_with_koff
+        ):
+            raise ValueError("pieces_with_koff key ranges exceed k/k_scale rows")
         if any(
             max(256, ((pw + 255) // 256) * 256) > self.num_keys for _, _, pw, _ in pieces_with_koff
         ):
@@ -588,9 +623,6 @@ class ThrowawayPrefillTopK:
         if not self._pool_prepared:
             if not self.warmup():
                 return False
-        num_q = q.shape[0]
-        if q_scale is None:
-            raise ValueError("MXFP4 queries require q_scale")
         if weights.dtype != torch.float32:
             weights = weights.float()
         q_u8 = q.view(torch.uint8)

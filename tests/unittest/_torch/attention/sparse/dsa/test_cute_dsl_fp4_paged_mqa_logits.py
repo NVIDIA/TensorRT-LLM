@@ -1115,10 +1115,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_bitwise_exact(phys_block_kv):
     kv_flat = kv_fused.reshape(num_total_blocks, -1)
     aligned_max_ctx = align(max_model_len, 256)
 
-    def _run_kernel(use_pdl: bool) -> torch.Tensor:
-        out_buf = torch.zeros(
-            (batch_size * next_n, aligned_max_ctx), dtype=torch.bfloat16, device=device
-        )[:, :max_model_len]
+    def _compile_kernel(use_pdl: bool):
         kernel = FP4MQALogitsKernel(
             block_kv=128,
             phys_block_kv=phys_block_kv,
@@ -1166,7 +1163,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_bitwise_exact(phys_block_kv):
             cutlass.Int32, (num_sms + 1, 2), stride_order=(1, 0), assumed_align=4
         )
         fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        compiled = cute.compile(
+        return cute.compile(
             kernel,
             kv_fake,
             q_fake,
@@ -1181,6 +1178,11 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_bitwise_exact(phys_block_kv):
             fake_stream,
             options="--enable-tvm-ffi",
         )
+
+    def _run_compiled(compiled) -> torch.Tensor:
+        out_buf = torch.zeros(
+            (batch_size * next_n, aligned_max_ctx), dtype=torch.bfloat16, device=device
+        )[:, :max_model_len]
         compiled(
             kv_flat,
             q_3d,
@@ -1196,8 +1198,10 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_bitwise_exact(phys_block_kv):
         torch.cuda.synchronize()
         return out_buf.clone()
 
-    logits_pdl = _run_kernel(use_pdl=True)
-    logits_no_pdl = _run_kernel(use_pdl=False)
+    compiled_pdl = _compile_kernel(use_pdl=True)
+    compiled_no_pdl = _compile_kernel(use_pdl=False)
+    logits_pdl = _run_compiled(compiled_pdl)
+    logits_no_pdl = _run_compiled(compiled_no_pdl)
     positions = torch.arange(max_model_len, device=device).unsqueeze(0)
     rows = torch.arange(batch_size * next_n, device=device)
     limits = (context_lens[rows // next_n] - next_n + rows % next_n).unsqueeze(1)
@@ -1219,6 +1223,75 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_bitwise_exact(phys_block_kv):
     )
     torch.cuda.synchronize()
     assert torch.equal(logits_op[valid], logits_pdl[valid])
+
+    # Exercise producer->consumer PDL ordering on the same stream with no intervening sync.
+    from tensorrt_llm._torch.kernels.blackwell.utils import griddepcontrol_wait
+
+    @cute.kernel
+    def _pdl_copy_kernel(src: cute.Tensor, dst: cute.Tensor, n_cols: cutlass.Int32):
+        row = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        griddepcontrol_wait()
+        for col in cutlass.range(tid, n_cols, 256):
+            dst[row, col] = src[row, col]
+
+    @cute.jit
+    def _pdl_copy_launch(
+        src: cute.Tensor,
+        dst: cute.Tensor,
+        n_rows: cutlass.Int32,
+        n_cols: cutlass.Int32,
+        stream,
+    ):
+        _pdl_copy_kernel(src, dst, n_cols).launch(
+            grid=(n_rows, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True
+        )
+
+    num_rows = batch_size * next_n
+    src_fake = cute.runtime.make_fake_tensor(
+        cutlass.BFloat16,
+        (cute.sym_int(), cute.sym_int()),
+        stride=(cute.sym_int64(), 1),
+        assumed_align=16,
+    )
+    dst_fake = cute.runtime.make_fake_tensor(
+        cutlass.BFloat16,
+        (cute.sym_int(), cute.sym_int()),
+        stride=(cute.sym_int64(), 1),
+        assumed_align=16,
+    )
+    consumer = cute.compile(
+        _pdl_copy_launch,
+        src_fake,
+        dst_fake,
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
+
+    pdl_out = torch.full(
+        (num_rows, aligned_max_ctx), float("nan"), dtype=torch.bfloat16, device=device
+    )[:, :max_model_len]
+    consumer_out = torch.full_like(pdl_out, float("nan"))
+    for _ in range(3):
+        pdl_out.fill_(float("nan"))
+        consumer_out.fill_(float("nan"))
+        compiled_pdl(
+            kv_flat,
+            q_3d,
+            sf_q_2d,
+            w_2d,
+            pdl_out,
+            block_table,
+            context_lens,
+            schedule_meta,
+            num_total_blocks,
+            batch_size,
+        )
+        consumer(pdl_out, consumer_out, num_rows, max_model_len)
+        torch.cuda.synchronize()
+        assert torch.equal(consumer_out[valid], logits_no_pdl[valid])
 
 
 # ---------------------------------------------------------------------------
