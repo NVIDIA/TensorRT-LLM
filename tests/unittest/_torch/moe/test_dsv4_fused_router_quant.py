@@ -654,3 +654,67 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
     assert len(frq._V4_COMPILED_CACHE) == 0
     for g, w in zip(got_cap[:4], want_fb[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch):
+    """DeepseekV4Gate.forward emits DeferredRouterGemm for eligible SM103 batches and runs V4."""
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4Gate
+
+    num_tokens = frq.FUSED_ROUTER_MIN_ROWS
+    x, weight, bias, global_scale = _make_inputs(num_tokens, seed=53)
+    gate = DeepseekV4Gate(
+        hidden_size=HIDDEN_SIZE,
+        num_experts=NUM_EXPERTS,
+        top_k=TOP_K,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=ROUTED_SCALING_FACTOR,
+        is_hashed=False,
+        dtype=torch.bfloat16,
+    ).to("cuda")
+    gate.weight.copy_(weight)
+    assert gate.e_score_correction_bias is not None
+    gate.e_score_correction_bias.copy_(bias)
+
+    # Eligible SM103 prefill with partials=True defers GEMM; partials=False and small M do not.
+    deferred = gate(x, partials=True)
+    assert isinstance(deferred, frq.DeferredRouterGemm)
+    eager_logits = gate(x, partials=False)
+    assert isinstance(eager_logits, torch.Tensor)
+    small_logits = gate(x[:4096].contiguous(), partials=True)
+    assert isinstance(small_logits, torch.Tensor)
+
+    # Slicing as FusedCommMoEScheduler does preserves the view and executes FusedRouterV4.
+    calls = []
+    orig_fused = frq.fused_router_gemm_quant_route
+
+    def _spy(*args, **kwargs):
+        ran = orig_fused(*args, **kwargs)
+        calls.append(ran)
+        return ran
+
+    monkeypatch.setattr(frq, "fused_router_gemm_quant_route", _spy)
+    got_ids, got_w, got_fp4, got_sf, _ = dsv4_route_nvfp4_quant(
+        deferred[:num_tokens],
+        gate.e_score_correction_bias,
+        x[:num_tokens],
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+    )
+    assert calls == [True]
+
+    ref_ids, ref_w, ref_fp4, ref_sf, _ = dsv4_route_nvfp4_quant(
+        eager_logits,
+        gate.e_score_correction_bias,
+        x,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+    )
+    torch.testing.assert_close(got_fp4, ref_fp4, atol=0, rtol=0)
+    torch.testing.assert_close(got_sf, ref_sf, atol=0, rtol=0)
+    _assert_routing_close(got_ids, got_w, ref_ids, ref_w, torch.float32)

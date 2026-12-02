@@ -61,6 +61,7 @@ from ..attention.mla import MLA
 from ..custom_ops import router_logit_partials as router_partials
 from ..custom_ops.router_logit_partials import RouterLogitPartials
 from ..custom_ops.torch_custom_ops import router_gemm_autotuned
+from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ..distributed import (
     AllReduce,
     AllReduceFusionOp,
@@ -1612,8 +1613,9 @@ class DeepseekV4Gate(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, partials: bool = False
     ) -> Union[torch.Tensor, RouterLogitPartials]:
-        """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that sums
-        them) mid-size token counts get K-chunk partials instead, without a split-K reduce launch."""
+        """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that
+        accepts ``RouterLogitPartials``) mid-size token counts get K-chunk partials and eligible
+        SM103 large batches defer the router GEMM into the fused route+quant kernel."""
         if hidden_states.shape[0] == 0:
             # An empty attention-DP peer still joins expert communication, but
             # the router's cuBLAS fallback does not accept an empty GEMM.
@@ -1622,6 +1624,14 @@ class DeepseekV4Gate(nn.Module):
             hidden_states, self.weight, small_m=self.small_m_logit_partials
         ):
             return router_partials.router_logit_partials(hidden_states, self.weight)
+        if partials and not self.is_hashed and IS_CUTLASS_DSL_AVAILABLE:
+            from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
+                DeferredRouterGemm,
+                supports_fused_router_quant,
+            )
+
+            if supports_fused_router_quant(hidden_states, self.weight):
+                return DeferredRouterGemm(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
     def load_weights(self, weights: List[Dict]):
