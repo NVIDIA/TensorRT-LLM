@@ -51,6 +51,7 @@ from ....accuracy_core import (
     compute_acceptance_length,
 )
 from ..._env import scoped_env_overrides
+from ._mtp3_gate import assert_gsm8k_identity_vs_mtp3_delta
 
 # The targets assert their own SM at construction: certification is per GPU
 # architecture, and a receipt from another one says nothing here.
@@ -200,18 +201,21 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
     def test_gsm8k_identity_vs_mtp3(self, mocker, parallel):
         """The gate on MTP not moving the answers.
 
-        Rejection sampling holds the emitted distribution to the target
-        model's, so the two scores should differ only by sampling noise.
+        GSM8K decodes greedily (``temperature=0``) and ``MTPDecodingConfig``
+        defaults to ``use_rejection_sampling=False``, so MTP-Eagle runs strict
+        top-1 acceptance rather than rejection sampling; the two scores should
+        differ only by run-to-run noise.
 
         Both legs assert accuracy against the registered reference as they
         run -- this test is therefore an identity gate at its layout as well
         as the comparison.
 
-        Both measurements are taken **in this one test** on purpose. The same
-        identity forward measured 94.7688 and 95.0720 on consecutive days --
-        0.30 apart, on bit-identical code -- so a delta against a score
-        recorded in some earlier session carries that session's variance into
-        the judgement. Paired, the variance is common to both and cancels.
+        Both measurements are taken **in this one test** on purpose: the two
+        legs then share the build and the node. They do not share their
+        noise. Each score still moves between runs and the two scores are
+        uncorrelated on dep4/GB300, so the dep4 GB300 limit is sized from the
+        measured spread of the delta itself (``MTP3_DEP4_GB300_DELTA_LIMIT``)
+        while other layouts and GPUs keep ``MTP3_DELTA_LIMIT``.
         """
         mocker.patch.dict(GSM8K.EVALUATE_KWARGS, _SCORES_FILTER)
         task = GSM8K(self.MODEL_NAME)
@@ -238,14 +242,7 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         ):
             mtp3 = task.evaluate(llm)
 
-        delta = mtp3 - identity
-        print(f"[modeling_v2] gsm8k identity={identity:.4f} mtp3={mtp3:.4f} delta={delta:+.4f}")
-        # 2 sigma at the ~0.6 stderr this benchmark reports at n=1319.
-        assert abs(delta) < 1.2, (
-            f"MTP moved gsm8k by {delta:+.4f} (identity={identity:.4f}, "
-            f"mtp3={mtp3:.4f}); rejection sampling should have held the "
-            f"distribution, so this is not sampling noise"
-        )
+        assert_gsm8k_identity_vs_mtp3_delta(identity, mtp3, parallel)
 
     @skip_not_sm10x
     @pytest.mark.parametrize("parallel", _MTP_LAYOUTS)
