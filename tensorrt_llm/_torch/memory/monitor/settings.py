@@ -127,6 +127,7 @@ MIN_PERIODIC_INTERVAL_S = 1.0
 #: Minimum seconds between two out-of-memory reports when none is configured.
 DEFAULT_OOM_INTERVAL_S = 60.0
 #: The ``memory_monitor_config`` field each variable stands for.
+OOM_SNAPSHOT_VAR = "TLLM_MEM_MONITOR_OOM_SNAPSHOT"
 _FIELDS: dict[str, str] = {
     ENV_VAR: "mode",
     RANK_ENV_VAR: "ranks",
@@ -191,7 +192,7 @@ def _environment_value(var: str, raw: str, world_size: int | None) -> object:
             return str(_MODE_VALUES[text])
         _warn_environment(var, raw, "is not one of 0, oom, 1 (or off, full); ignored")
         return _INVALID
-    if var == STACKS_ENV_VAR:
+    if var in (STACKS_ENV_VAR, OOM_SNAPSHOT_VAR):
         if text in _ON_VALUES | _OFF_VALUES:
             return text in _ON_VALUES
         _warn_environment(var, raw, "is not 0 or 1; ignored")
@@ -408,9 +409,9 @@ def mode() -> Mode:
       produced on their own.
     * ``oom`` (the default, also when unset) -- a report when the executor's
       own error handling sees an out-of-memory error: a failed request, a
-      crashed executor loop or a failed wakeup. Nothing is recorded during
-      startup or serving and no process-wide hook is installed; the report
-      has every row but no startup-step breakdown and no comparison with
+      crashed executor loop or a failed wakeup. The PyTorch observer records allocator failures
+      after startup when snapshots are enabled; the report
+      includes component rows for a matching snapshot, without comparison with
       warmup, which need recording during startup.
     * ``1`` (also ``full``, ``on``, ``true``, ``yes``) -- full: also records
       startup, reports when it completes, reports out-of-memory errors seen
@@ -453,6 +454,14 @@ def full_mode(rank: int | None = None) -> bool:
 def oom_reports_enabled(rank: int | None = None) -> bool:
     """Whether out-of-memory errors are reported: the default and full modes."""
     return mode() != OFF and rank_selected(rank)
+
+
+def oom_snapshot_enabled() -> bool:
+    raw = _environment(OOM_SNAPSHOT_VAR)
+    if raw is None:
+        return True
+    value = _environment_value(OOM_SNAPSHOT_VAR, raw, None)
+    return value is not False
 
 
 def stacks_requested() -> bool:

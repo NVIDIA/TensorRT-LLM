@@ -156,7 +156,9 @@ def _signal_handoff():
     type=str,
     default="mooncake_master",
     show_default=True,
-    help="The master executable to run, looked up on PATH.",
+    help="The master executable to run, looked up on PATH. It "
+    "ships with the Mooncake runtime that "
+    "docker/common/install_mooncake.sh installs.",
 )
 @click.option(
     "--timeout",

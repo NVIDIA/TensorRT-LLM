@@ -570,7 +570,7 @@ methods:
     status: prototype
   get_memory_report:
     parameters: {}
-    return_annotation: list[str]
+    return_annotation: list[dict]
     status: prototype
   get_memory_status:
     parameters: {}

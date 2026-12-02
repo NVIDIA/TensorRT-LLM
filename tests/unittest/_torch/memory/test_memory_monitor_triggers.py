@@ -205,7 +205,9 @@ def armed(monkeypatch):
 
     def reset():
         monkeypatch.setattr(mod, "_last_report_at", None)
-        monkeypatch.setattr(mod, "_last_failed_allocation", None)
+        monkeypatch.setattr(mod, "_last_notice_at", None)
+        monkeypatch.setattr(mod, "_overflow_until", 0.0)
+        monkeypatch.setattr(mod, "_recent_failures", {})
         emitted.clear()
 
     reset()
@@ -223,7 +225,7 @@ def _oom(mod):
 
 
 @pytest.mark.cpu_only
-def test_torch_observer_only_records(armed):
+def test_torch_observer_only_records(armed, monkeypatch):
     mod, clock, emitted, reset = armed
 
     # A caller that catches the OOM and falls back must not cause a report.
@@ -245,6 +247,39 @@ def test_torch_observer_only_records(armed):
     clock[0] += 3600.0
     mod.notify_error(_TORCH_OOM)
     assert "could not allocate" not in emitted[0]["headline"]
+
+    # Neither error may consume an ambiguous snapshot, even after the first lookup.
+    reset()
+    _oom(mod)
+    _oom(mod)
+    assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is None
+    assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is None
+    # Repeated identical probes remain ambiguous without hiding a different fatal OOM.
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "memory_allocated", lambda _: pytest.fail("redundant OOM read"))
+        _oom(mod)
+    mod._on_out_of_memory(0, 2 << 30, 80 << 30, 0)
+    assert (
+        mod._failed_allocation_of(mod._armed, _TORCH_OOM.replace("1.00 GiB", "2.00 GiB"))
+        is not None
+    )
+    reset()
+    _oom(mod)
+    mod._on_out_of_memory(0, (1 << 30) + 512, 80 << 30, 0)
+    assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is None
+    clock[0] += mod._FAILED_ALLOCATION_WINDOW_S + 1
+    _oom(mod)
+    assert mod._failed_allocation_of(mod._armed, _TORCH_OOM) is not None
+
+    # Overflowing the bounded failure buffer withholds attribution until the evicted entry expires.
+    reset()
+    for i in range(1, mod._MAX_RECENT_FAILURES + 2):
+        clock[0] += 1.0
+        mod._on_out_of_memory(0, i << 30, 80 << 30, 0)
+    ninth = _TORCH_OOM.replace("1.00 GiB", f"{mod._MAX_RECENT_FAILURES + 1}.00 GiB")
+    assert mod._failed_allocation_of(mod._armed, ninth) is None
+    clock[0] += mod._FAILED_ALLOCATION_WINDOW_S - mod._MAX_RECENT_FAILURES + 1
+    assert mod._failed_allocation_of(mod._armed, ninth) is not None
 
 
 @pytest.mark.cpu_only
@@ -334,6 +369,22 @@ def test_oom_reports_are_rate_limited(armed, monkeypatch):
         clock[0] += 1.0
     # A retry loop must not bury the first report under identical copies.
     assert len(emitted) == 1, "repeated OOMs within the interval"
+
+    mod._report_oom("matched", armed=mod._armed, incident="retained snapshot", has_capture=True)
+    assert emitted[-1]["incident"] == "retained snapshot", "a notice must not delay a capture"
+
+    reset()
+    mod._report_oom("matched", armed=mod._armed, incident="first capture", has_capture=True)
+    mod._report_oom("matched", armed=mod._armed, incident="second capture", has_capture=True)
+    assert len(emitted) == 1, "a capture within the interval"
+    mod.notify_error(_TORCH_OOM)
+    assert len(emitted) == 1, "a notice after a produced capture"
+
+    reset()
+    monkeypatch.setattr(mod, "_report_in_flight", True)
+    mod._report_oom("matched", armed=mod._armed, incident="in flight", has_capture=True)
+    assert emitted == [], "a capture while a report is in flight"
+    monkeypatch.setattr(mod, "_report_in_flight", False)
 
     # A once-per-process budget would leave an OOM hours into serving
     # unreported because something earlier used it up.
@@ -499,13 +550,13 @@ def test_oom_handlers_never_get_in_the_way(armed, monkeypatch):
     monkeypatch.setattr(mod, "_armed", None)
     _oom(mod)
     mod.notify_error(_TORCH_OOM)
-    assert emitted == [] and mod._last_failed_allocation is None, "inert when not armed"
+    assert emitted == [] and not mod._recent_failures, "inert when not armed"
 
     monkeypatch.setattr(mod, "_armed", armed_state)
     with suspend_reporting():
         _oom(mod)
         mod.notify_error(_TORCH_OOM)
-    assert emitted == [] and mod._last_failed_allocation is None, "inert while suspended"
+    assert emitted == [] and not mod._recent_failures, "inert while suspended"
 
     def explode(**kwargs):
         raise RuntimeError("reporting failed")
@@ -552,7 +603,7 @@ def test_report_files_have_safe_names(monkeypatch, tmp_path):
     monkeypatch.setenv(mod.DIR_VAR, str(tmp_path))
     path = mod._save("text", "warmup/before_warmup", rank=1)
     assert path is not None and os.path.dirname(path) == str(tmp_path)
-    assert path.endswith("_warmup_before_warmup.txt")
+    assert path.endswith("_warmup_before_warmup.log")
     assert "Z-" in os.path.basename(path), "named in UTC"
 
 
@@ -568,9 +619,9 @@ def test_report_files_are_private_and_periodic_ones_are_capped(monkeypatch, tmp_
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700, "only the owner may list it"
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, "only the owner may read it"
 
-    periodic = [mod._save(f"periodic {i}", "periodic", rank=0) for i in range(5)]
-    mod._save("other rank", "periodic", rank=1)
-    kept = sorted(p.name for p in directory.glob("memory_rank0_*_periodic.txt"))
+    periodic = [mod._save({"sequence": i}, "periodic", rank=0) for i in range(5)]
+    mod._save({"rank": 1}, "periodic", rank=1)
+    kept = sorted(p.name for p in directory.glob("memory_rank0_*_periodic.jsonl"))
     assert kept == sorted(os.path.basename(p) for p in periodic[-3:]), "the newest three"
     assert len(list(directory.glob("memory_rank1_*"))) == 1, "another rank's are its own"
     assert os.path.exists(path), "reports other than periodic ones are kept"
@@ -590,8 +641,8 @@ def test_periodic_files_are_kept_in_the_order_they_were_written(monkeypatch, tmp
         return f"20261101T{next(hours)}0000Z"
 
     monkeypatch.setattr(mod.time, "strftime", strftime)
-    written = [mod._save(f"periodic {i}", "periodic", rank=0) for i in range(6)]
-    kept = {p.name for p in tmp_path.glob("*_periodic.txt")}
+    written = [mod._save({"sequence": i}, "periodic", rank=0) for i in range(6)]
+    kept = {p.name for p in tmp_path.glob("*_periodic.jsonl")}
     assert kept == {os.path.basename(p) for p in written[-3:]}, "the newest three written"
 
 
@@ -606,11 +657,14 @@ def test_an_unwritable_report_directory_warns_once_and_never_raises(monkeypatch,
     assert mod._save("text", "startup", rank=0) is None
     assert mod._save("text", "startup", rank=0) is None
     settings.reset()
+    monkeypatch.setenv(mod.DIR_VAR, str(tmp_path))
+    assert mod._save({"bad": object()}, "periodic", rank=0) is None
+    assert not list(tmp_path.iterdir())
     blocker = tmp_path / "file"
     blocker.write_text("")
     monkeypatch.setenv(mod.DIR_VAR, str(blocker / "sub"))
     assert mod._save("text", "startup", rank=0) is None
-    assert len(warnings) == 2 and all("cannot be written to" in w for w in warnings)
+    assert len(warnings) == 3 and all("cannot be written to" in w for w in warnings)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -752,21 +806,28 @@ def test_baseline_is_taken_when_startup_completes(monkeypatch):
     monkeypatch.setattr(tagging, "tagging_supported", lambda: False)
     startup.clear()
     try:
-        # A half-built executor is not a state to measure growth from.
-        with pytest.raises(RuntimeError):
-            with tagging.startup_window():
-                raise RuntimeError("load failed")
-        assert startup.baseline() is None
-        assert "since warmup" not in report_now(tag="later"), "after a failed startup"
-
         texts = []
         real = triggers.report_now
         monkeypatch.setattr(
             triggers, "report_now", lambda **kw: texts.append(real(**kw)) or texts[-1]
         )
+        # A half-built executor is not a state to measure growth from.
+        with pytest.raises(RuntimeError):
+            with tagging.startup_window():
+                startup.record_failed_stage("kv_cache", 123456789)
+                raise RuntimeError("load failed")
+        failed = texts.pop()["failed_stage"]
+        assert (failed["stage"], failed["free_before"], failed["free_after"]) == (
+            "kv_cache",
+            123456789,
+            None,
+        )
+        assert startup.baseline() is None
+        assert "since warmup" not in report_now(tag="later"), "after a failed startup"
+
         with tagging.startup_window():
             pass
-        assert texts and "since warmup" not in texts[0], "the startup report itself"
+        assert texts[0]["tag"] == "startup_complete" and texts[0]["baseline_bytes"] is None
 
         held = torch.empty(512 * MB, dtype=torch.uint8, device="cuda")
         try:
@@ -780,7 +841,7 @@ def test_baseline_is_taken_when_startup_completes(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_the_default_mode_installs_no_process_wide_hook(monkeypatch):
+def test_the_default_mode_only_attaches_the_allocator_observer(monkeypatch):
     import logging
 
     import tensorrt_llm._torch.memory.monitor.triggers as trig
@@ -796,7 +857,7 @@ def test_the_default_mode_installs_no_process_wide_hook(monkeypatch):
 
     assert install_oom_reporter(rank=0, device=0)  # the default mode, oom
     assert trig._log_filter not in logger.python_logger.filters
-    assert threading.excepthook is excepthook and attaches == []
+    assert threading.excepthook is excepthook and attaches == [trig._on_out_of_memory]
     # A logged error is not reported; the executor's own error handling is.
     logger.python_logger.handle(
         logging.LogRecord("TRT-LLM", logging.ERROR, __file__, 1, _TORCH_OOM, None, None)

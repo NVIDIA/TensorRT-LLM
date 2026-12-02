@@ -35,6 +35,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     _is_disagg_context_server,
     create_kda_replay_state,
     get_kda_replay_num_spec,
+    validate_kda_replay_sleep,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import (
@@ -50,6 +51,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import get_pp_layers
+from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -184,6 +186,11 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
     def use_kda_mtp_replay(self) -> bool:
         return isinstance(self._kda_replay, KDAMtpReplayState)
 
+    @override
+    def validate_sleep_config(self, mode: RestoreMode) -> None:
+        validate_kda_replay_sleep(self._kda_replay)
+        super().validate_sleep_config(mode)
+
     @property
     @override
     def commits_every_generation_step(self) -> bool:
@@ -269,6 +276,12 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             # The replay buffers share the recurrent-state slots.
             return [self._request_id_to_state_index[rid] for rid in request_ids]
         return region.request_indices(request_ids)
+
+    @override
+    def _restore_memory_bindings(self) -> None:
+        super()._restore_memory_bindings()
+        if self._kda_replay_region is not None and self.local_num_mamba_layers:
+            self._kda_replay_region.restore_indices(self.kv_cache_map)
 
     @override
     def _reset_context_mamba_slots(self, num_contexts: int) -> None:

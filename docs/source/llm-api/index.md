@@ -133,7 +133,7 @@ The `py_executor` property contains the timed scopes in `create_py_executor()`, 
 | `speculative_decoding_resource_manager_creation_seconds` | Construct the speculative-decoding resource manager. |
 | `speculative_drafter_creation_seconds` | Construct the speculative drafter. |
 | `initial_py_executor_creation_seconds_for_kv_cache_estimation` | Construct the temporary PyExecutor for KV cache capacity estimation, which includes the initial model engine warmup. |
-| `kv_cache_capacity_configuration_seconds` | Determine final KV cache capacity from the temporary executor and available memory. |
+| `kv_cache_capacity_configuration_seconds` | Profile an eligible multimodal encoder before temporary executor allocation, then determine final KV cache capacity from the temporary executor and available memory. Includes both profiling phases when the encoder probe runs. |
 | `final_kv_cache_creation_seconds` | Construct the final KV cache retained for serving. |
 | `final_py_executor_creation_seconds` | Using the final KV cache, construct the final PyExecutor retained for serving, which includes the final model engine warmup. |
 | `worker_start_seconds` | Start the final PyExecutor worker. |

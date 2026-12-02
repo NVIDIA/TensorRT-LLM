@@ -24,7 +24,13 @@ import pytest
 import torch
 import torch.nn as nn
 from cosmos3_fixtures import bare_resolver
+from test_common.visual_gen_quantization import (
+    ToyDiT,
+    assert_quantization_routes,
+    observe_quantization_paths,
+)
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_cosmos3 as pipeline_module
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import transfer as transfer_module
 from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
@@ -51,7 +57,14 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
 )
 from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer
+from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+    fixed_quant_config,
+)
 from tensorrt_llm.media.decoding import VideoStreamInfo
+from tensorrt_llm.visual_gen.args import AttentionConfig, LinearQuantConfig, QuantAttentionConfig
 from tensorrt_llm.visual_gen.params import MediaRef, VisualGenParams
 
 pytestmark = pytest.mark.cosmos3
@@ -146,6 +159,7 @@ class StubTransformer(nn.Module):
     def __init__(self):
         super().__init__()
         self.device = torch.device("cpu")
+        self.model_config = DiffusionModelConfig(attention_metadata_state={})
         self.cached_kv = None
         self.cached_freqs_gen = None
         self.cached_real_text_lens = None
@@ -263,6 +277,8 @@ def _make_pipeline(sampling=None):
     pipeline.vae_scale_factor_temporal = 4
     pipeline._guidance_scale = None
     pipeline._num_timesteps = None
+    pipeline._is_warmup = False
+    pipeline._profiler = VisualGenProfiler()
     # Stub VAE encode: temporal subsample stands in for compression.
     pipeline._encode_video_tensor = lambda video: video[:, :, :: pipeline.vae_scale_factor_temporal]
     return pipeline
@@ -715,6 +731,31 @@ class TestTransferControlPayloads:
 # =============================================================================
 
 
+def _make_step_ignore_pipeline(linear_steps=(1,), attention_steps=(2,)):
+    pipeline = _make_pipeline()
+    config = DiffusionModelConfig(
+        component_name="transformer",
+        quant_config=LinearQuantConfig(quant_algo="FP8", ignore_steps=list(linear_steps)),
+        dynamic_weight_quant=True,
+        attention=AttentionConfig(
+            backend="CUTEDSL",
+            quant_attention_config=QuantAttentionConfig(
+                qk_dtype="nvfp4", v_dtype="fp8", ignore_steps=list(attention_steps)
+            ),
+        ),
+    )
+    schedule = TransformerQuantSchedule.from_config(config)
+    dispatcher = TransformerQuantDispatcher(schedule)
+    for ignored in (False, True):
+        model = StubTransformer()
+        model.model_config = fixed_quant_config(config, ignored)
+        dispatcher.add(ignored, model)
+    pipeline.transformer = dispatcher.select(None)
+    pipeline._transformer_quant_dispatchers = nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+    return pipeline, dispatcher
+
+
 class TestDiffuseTransferCFG:
     def _run(self, pipeline, *, timesteps, guidance_scale, control_guidance, **overrides):
         latents = torch.zeros(1, 2, 1, 1, 1)
@@ -831,6 +872,81 @@ class TestDiffuseTransferCFG:
             [2],
             [1],
         ]
+
+    @pytest.mark.cpu_only
+    def test_step_ignore_routes_and_isolates_branch_caches(self, monkeypatch):
+        pipeline, dispatcher = _make_step_ignore_pipeline()
+        inputs = torch.ones(1, 4, 128, dtype=torch.bfloat16)
+        cache_inputs, cache_outputs = [], []
+        for _, model in dispatcher.models():
+            model.dit = ToyDiT(block_count=1, model_config=model.model_config)
+
+            def record_forward(*, model=model, forward=model.forward, **kwargs):
+                trace.step = model.model_config.attention_metadata_state["denoise_step"][0]
+                cache_inputs.append(model.cached_kv)
+                model.dit(inputs)
+                output = forward(**kwargs)
+                cache_outputs.append(model.cached_kv)
+                return output
+
+            monkeypatch.setattr(model, "forward", record_forward)
+
+        expected = {
+            (step, f"dit.blocks.0.{component}", component): "bf16"
+            if step == ignored
+            else "quantized"
+            for component, ignored in (("linear", 1), ("attention", 2))
+            for step in range(4)
+        }
+        with observe_quantization_paths(dispatcher) as trace:
+            for _ in range(2):
+                trace.reset()
+                cache_inputs.clear()
+                cache_outputs.clear()
+                self._run(
+                    pipeline,
+                    timesteps=[900, 600, 300, 100],
+                    guidance_scale=3.0,
+                    control_guidance=1.5,
+                )
+                assert_quantization_routes(trace, expected)
+                assert len(trace.events) == 4 * 3 * 2
+                assert len(cache_inputs) == 12
+                assert all(cache is None for cache in cache_inputs[:9])
+                assert all(cache_inputs[9 + branch] is cache_outputs[branch] for branch in range(3))
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("out_of_range", [True, False], ids=["out-of-range", "forward-error"])
+    def test_step_ignore_validates_and_clears_state(self, monkeypatch, out_of_range):
+        pipeline, dispatcher = _make_step_ignore_pipeline(
+            linear_steps=(4,) if out_of_range else (1,), attention_steps=(1,)
+        )
+        if out_of_range:
+            error_type, message = ValueError, "out-of-range"
+        else:
+            bf16 = dispatcher.select(1)
+            forward = bf16.forward
+
+            def fail_forward(**kwargs):
+                forward(**kwargs)
+                raise RuntimeError("transfer forward failed")
+
+            monkeypatch.setattr(bf16, "forward", fail_forward)
+            error_type, message = RuntimeError, "transfer forward failed"
+
+        with pytest.raises(error_type, match=message):
+            self._run(
+                pipeline, timesteps=[900, 600, 300, 100], guidance_scale=3.0, control_guidance=1.5
+            )
+        assert pipeline.transformer is dispatcher.select(None)
+        for _, model in dispatcher.models():
+            state = model.model_config.attention_metadata_state
+            assert state["denoise_step"] is None
+            assert state["attention_quant_ignored"] is False
+            assert model.cached_kv is None
+            assert model.cached_freqs_gen is None
+            if out_of_range:
+                assert not model.calls
 
 
 # =============================================================================

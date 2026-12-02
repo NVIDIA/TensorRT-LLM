@@ -311,6 +311,7 @@ def make_breakable_prefill_runner(model: torch.nn.Module,
     decoder_runner = object.__new__(DecoderRunner)
     decoder_runner._model = model
     decoder_runner._dist = dist
+    decoder_runner._moe_load_balancer = None
     decoder_runner._mapping = SimpleNamespace(tp_size=tp_size)
     decoder_runner._config = SimpleNamespace(
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,

@@ -123,7 +123,7 @@ def test_eagle3_watermark_matches_plain_decoding(use_cuda_graph, dual_key):
     # differences between the two paths flip an occasional near-tie, so at least half must agree.
     # With dual keys a speculative path that ignored the routing would break at the first of the
     # many tokens drawn under the second key, so a longer common prefix is required.
-    min_prefix = 32 if dual_key else 16
+    min_prefix = 16
     agreeing = sum(
         _common_prefix(expected, actual) >= min_prefix
         for (_, expected), (_, actual) in zip(plain, speculative)

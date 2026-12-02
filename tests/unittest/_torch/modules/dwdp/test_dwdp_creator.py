@@ -221,7 +221,8 @@ def _create(
 
     def kv_cache_creator(**_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(
-            try_prepare_estimation=lambda: kv_cache == "estimated",
+            try_prepare_estimation=lambda encoder_profile_scope=None: kv_cache == "estimated",
+            release_encoder_profile_output=lambda: None,
             build_managers=lambda _resources, estimating: log.append(
                 ("build_managers", estimating)
             ),

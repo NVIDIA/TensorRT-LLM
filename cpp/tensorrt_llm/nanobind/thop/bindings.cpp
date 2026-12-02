@@ -21,13 +21,14 @@
 #include <nanobind/stl/set.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
+#include <optional>
 #include <tensorrt_llm/common/cudaUtils.h>
 #include <tensorrt_llm/common/tllmDataType.h>
-#include <tensorrt_llm/kernels/fmhaDispatcher.h>
 #include <tensorrt_llm/kernels/helixAllToAll.h>
 #include <tensorrt_llm/thop/attentionOp.h>
 #include <tensorrt_llm/thop/moe/communication/moeAlltoAllMeta.h>
 #include <tensorrt_llm/thop/outputTensor.h>
+#include <tensorrt_llm/thop/phasedFmha.h>
 #include <tensorrt_llm/thop/trtllmGenFusedOps.h>
 #include <torch/extension.h>
 #include <utility>
@@ -70,9 +71,9 @@ bool fusedContextFmhaKernelExists(
     case tensorrt_llm::DataType::kFP4:
         // Only the trtllm-gen kernel set has E2M1-KV context kernels. The
         // FMHA-v2 runner used everywhere else asserts that Q and KV precision
-        // match, so answer "no" wherever FmhaDispatcher would pick FMHA-v2
+        // match, so answer "no" wherever the attention op would pick FMHA-v2
         // instead of tripping that assertion inside a diagnostic query. This
-        // mirrors the dispatcher's trtllm-gen selection: SM100 family, and
+        // mirrors the op's trtllm-gen selection: SM100 family, and
         // head size 72 excluded (trtllm-gen has no kernel for it).
         if (!tensorrt_llm::common::isSM100Family() || headSize == 72)
         {
@@ -114,7 +115,12 @@ bool fusedContextFmhaKernelExists(
     params.scaleAlibi = false;
     params.saveSoftmax = false;
 
-    return tensorrt_llm::kernels::FmhaDispatcher(params).isSupported();
+    // The library the attention op picks: trtllm-gen on the SM100 family except head size 72, fmha_v2 otherwise.
+    if (tensorrt_llm::common::isSM100Family() && headSize != 72)
+    {
+        return torch_ext::TrtllmGenFmha<torch_ext::MHA>::isContextSupported(params);
+    }
+    return torch_ext::FmhaV2Fmha<torch_ext::MHA>::isContextSupported(params);
 }
 
 // Readers for the cached native parameters, as the measured prototype spelled them.
@@ -153,28 +159,30 @@ void prepare(torch_ext::FmhaParams& params, nb::handle source)
     params.num_requests = params.meta.is_cross ? params.batch_size : params.num_requests;
 }
 
-// Each phase entry builds the native parameters for this call on the stack, so every
-// tensor reference is released when the call returns, on success or on a throw.
-void runContext(nb::handle source)
+/// Calls \p fn with the native parameters of this call, with the GIL released and the query's
+/// device current. The parameters live on the stack, so every tensor reference is released
+/// when the call returns, on success or on a throw.
+template <typename Fn>
+auto callFmha(nb::handle source, Fn&& fn)
 {
     torch_ext::FmhaParams params{};
     prepare(params, source);
-    auto const key = torch_ext::AttentionBase::getCacheKey(params);
 
     nb::gil_scoped_release const gil;
     c10::cuda::CUDAGuard const device(params.getQueryInput().device());
-    torch_ext::AttentionBase::getCached(key)->runContext(params);
+    return fn(params);
 }
 
-void runGeneration(nb::handle source)
+template <auto Fn>
+bool bindIsSupported(nb::handle source, bool isGen)
 {
-    torch_ext::FmhaParams params{};
-    prepare(params, source);
-    auto const key = torch_ext::AttentionBase::getCacheKey(params);
+    return callFmha(source, [isGen](torch_ext::FmhaParams& p) { return Fn(p, isGen); });
+}
 
-    nb::gil_scoped_release const gil;
-    c10::cuda::CUDAGuard const device(params.getQueryInput().device());
-    torch_ext::AttentionBase::getCached(key)->runGeneration(params);
+template <auto Fn>
+void bindRun(nb::handle source)
+{
+    callFmha(source, [](torch_ext::FmhaParams& p) { Fn(p); });
 }
 
 } // namespace
@@ -193,11 +201,47 @@ void initBindings(nb::module_& m)
         m.attr(kv.first) = kv.second;
     }
 
-    m.def("run_context", &runContext, nb::arg("params"),
-        "Phased attention context pass. Reads the Python FmhaParams into native parameters, resolves the op "
-        "for the layer's configuration from a per-thread cache (building it outside CUDA graph capture on "
-        "first use), and launches.");
-    m.def("run_generation", &runGeneration, nb::arg("params"), "Phased attention generation pass, MLA or not.");
+    // Aggregated native fallback entry points (single nanobind call + C++ library selection).
+    m.def("fallback_is_supported", &bindIsSupported<&torch_ext::fallbackIsSupported>, nb::arg("params"),
+        nb::arg("is_gen"), "Whether any native FMHA library serves this phase call.");
+    m.def("run_context", &bindRun<&torch_ext::fallbackRunContext>, nb::arg("params"),
+        "Phased attention context pass on the first native FMHA library that serves it.");
+    m.def("run_generation", &bindRun<&torch_ext::fallbackRunGeneration>, nb::arg("params"),
+        "Phased attention generation pass on the first native FMHA library that serves it.");
+
+    // One set of entry points per FMHA library. Each reads the Python FmhaParams into native
+    // parameters and resolves the op for the layer's configuration from a per-thread cache,
+    // building it outside CUDA graph capture on first use. `*_is_supported` prepares the call
+    // without launching; `*_run_*` launches the phase on that library.
+    m.def("trtllm_gen_is_supported", &bindIsSupported<&torch_ext::trtllmGenIsSupported>, nb::arg("params"),
+        nb::arg("is_gen"), "Whether the trtllm-gen kernels serve this phase call.");
+    m.def("trtllm_gen_run_context", &bindRun<&torch_ext::trtllmGenRunContext>, nb::arg("params"),
+        "Context phase on the trtllm-gen kernels.");
+    m.def("trtllm_gen_run_generation", &bindRun<&torch_ext::trtllmGenRunGeneration>, nb::arg("params"),
+        "Generation phase on the trtllm-gen kernels.");
+    m.def("fmha_v2_is_supported", &bindIsSupported<&torch_ext::fmhaV2IsSupported>, nb::arg("params"), nb::arg("is_gen"),
+        "Whether the fmha_v2 kernels serve this phase call.");
+    m.def("fmha_v2_run_context", &bindRun<&torch_ext::fmhaV2RunContext>, nb::arg("params"),
+        "Context phase on the fmha_v2 kernels.");
+    m.def("fmha_v2_run_generation", &bindRun<&torch_ext::fmhaV2RunGeneration>, nb::arg("params"),
+        "MLA generation phase on the fmha_v2 kernels.");
+    m.def("xqa_is_supported", &bindIsSupported<&torch_ext::xqaIsSupported>, nb::arg("params"), nb::arg("is_gen"),
+        "Whether the XQA entry point serves this phase call: on the XQA kernels, or on MMHA for an MHA "
+        "generation call.");
+    m.def("xqa_run_generation", &bindRun<&torch_ext::xqaRunGeneration>, nb::arg("params"),
+        "Generation phase on the XQA kernels, or on MMHA for an MHA call when XQA has no perf gain or declines it.");
+    m.def("flash_mla_is_supported", &bindIsSupported<&torch_ext::flashMlaIsSupported>, nb::arg("params"),
+        nb::arg("is_gen"), "Whether the FlashMLA kernels serve this phase call.");
+    m.def("flash_mla_run_generation", &bindRun<&torch_ext::flashMlaRunGeneration>, nb::arg("params"),
+        "MLA generation phase on the FlashMLA kernels.");
+    m.def("mmha_is_supported", &bindIsSupported<&torch_ext::mmhaIsSupported>, nb::arg("params"), nb::arg("is_gen"),
+        "Whether masked multi-head attention serves this phase call.");
+    m.def("mmha_run_generation", &bindRun<&torch_ext::mmhaRunGeneration>, nb::arg("params"),
+        "Generation phase on masked multi-head attention.");
+    m.def("unfused_is_supported", &bindIsSupported<&torch_ext::unfusedIsSupported>, nb::arg("params"),
+        nb::arg("is_gen"), "Whether unfused attention serves this phase call.");
+    m.def("unfused_run_context", &bindRun<&torch_ext::unfusedRunContext>, nb::arg("params"),
+        "Context phase on unfused attention over cuBLAS.");
 
     m.def(
         "get_helix_workspace_size_per_rank",

@@ -19,11 +19,12 @@ FA4 (``CombinedFmha``); the whole forward is compared with the VanillaAttention 
 reference, and the KV cache is checked to hold every new token (``run_backend``).
 """
 
+from typing import cast
+
 import pytest
 import torch
 from backend_case import BackendCase, _tolerances, generate_inputs, run_backend
 
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
     FlashAttn4GenerationFmha,
 )
@@ -31,7 +32,8 @@ from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_kernels import (
     fa4_arch_supported,
     fa4_forward,
 )
-from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
+from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIB_GROUPS, FMHA_LIBS
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
@@ -67,34 +69,26 @@ def _case(num_heads, num_kv_heads, q_len, *, gen_lens=None):
 
 @pytest.fixture
 def spies(monkeypatch):
-    """Record FA4 generation calls, the input type of every whole-batch regular-op call, and
-    every phase the regular op ran."""
-    calls = {"fa4_rows": [], "fallback": [], "fallback_phases": []}
+    """Record FA4 generation calls and every phase the regular (native) libraries ran."""
+    calls = {"fa4_rows": [], "regular_phases": []}
     run_generation = FlashAttn4GenerationFmha.run_generation
-    fallback_forward = FallbackFmha.forward
-    fallback_context = FallbackFmha.run_context
-    fallback_generation = FallbackFmha.run_generation
 
     def fa4_spy(self, params):
         calls["fa4_rows"].append((params.batch_size, params.num_tokens, params.seq_offset))
         return run_generation(self, params)
 
-    def fallback_spy(self, q, k, v, metadata, forward_args):
-        calls["fallback"].append(forward_args.attention_input_type)
-        return fallback_forward(self, q, k, v, metadata, forward_args)
+    def phase_spy(phase, run):
+        def spy(self, params):
+            calls["regular_phases"].append(phase)
+            return run(self, params)
 
-    def fallback_context_spy(self, params):
-        calls["fallback_phases"].append("context")
-        return fallback_context(self, params)
-
-    def fallback_generation_spy(self, params):
-        calls["fallback_phases"].append("generation")
-        return fallback_generation(self, params)
+        return spy
 
     monkeypatch.setattr(FlashAttn4GenerationFmha, "run_generation", fa4_spy)
-    monkeypatch.setattr(FallbackFmha, "forward", fallback_spy)
-    monkeypatch.setattr(FallbackFmha, "run_context", fallback_context_spy)
-    monkeypatch.setattr(FallbackFmha, "run_generation", fallback_generation_spy)
+    for name in FMHA_LIB_GROUPS["fallback"]:
+        cls = cast(type[PhasedFmha], FMHA_LIBS[name])
+        monkeypatch.setattr(cls, "run_context", phase_spy("context", cls.run_context))
+        monkeypatch.setattr(cls, "run_generation", phase_spy("generation", cls.run_generation))
     return calls
 
 
@@ -138,7 +132,7 @@ def test_mixed_batch_generation_rows_on_fa4_match_dense(
     num_generations = case.num_seqs - num_contexts
     # FA4 served exactly the generation rows; the regular op ran only its context phase.
     assert spies["fa4_rows"] == [(num_generations, num_generations * q_len, num_contexts)]
-    assert spies["fallback"] == [] and spies["fallback_phases"] == ["context"]
+    assert spies["regular_phases"] == ["context"]
     torch.testing.assert_close(out.float(), golden.float(), atol=atol, rtol=rtol)
 
 
@@ -149,7 +143,7 @@ def test_mixed_batch_without_fa4_keeps_the_regular_op(q_len, spies, monkeypatch)
     case = _case(28, 4, q_len)
     golden, out, atol, rtol = _run(case, monkeypatch, _REGULAR_ONLY)
     assert spies["fa4_rows"] == []
-    assert spies["fallback"] == [AttentionInputType.mixed]
+    assert spies["regular_phases"] == ["context", "generation"]
     torch.testing.assert_close(out.float(), golden.float(), atol=atol, rtol=rtol)
 
 
@@ -167,7 +161,7 @@ def test_mixed_batch_with_ragged_generation_rows_stays_on_the_regular_op(spies, 
     inputs = generate_inputs(case, seed=7)
     run_backend(case, "TRTLLM", inputs, kv_dtype=torch.bfloat16, fuse_rope=True, kv_layout="HND")
     assert spies["fa4_rows"] == []
-    assert spies["fallback"] == [AttentionInputType.mixed]
+    assert spies["regular_phases"] == ["context", "generation"]
 
 
 @pytest.mark.parametrize("min_kv, uses_fa4", [(None, False), ("90", True), ("100", False)])
@@ -192,9 +186,8 @@ def test_mixed_batch_kv_length_gate(min_kv, uses_fa4, spies, monkeypatch):
         case, "TRTLLM", inputs, kv_dtype=torch.bfloat16, fuse_rope=True, kv_layout="HND"
     )
     if uses_fa4:
-        assert spies["fa4_rows"] and spies["fallback"] == []
-        assert spies["fallback_phases"] == ["context"]
+        assert spies["fa4_rows"] and spies["regular_phases"] == ["context"]
         atol, rtol = _tolerances(case, torch.bfloat16)
         torch.testing.assert_close(out.float(), golden.float(), atol=atol, rtol=rtol)
     else:
-        assert spies["fa4_rows"] == [] and spies["fallback"] == [AttentionInputType.mixed]
+        assert spies["fa4_rows"] == [] and spies["regular_phases"] == ["context", "generation"]

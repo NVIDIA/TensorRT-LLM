@@ -427,7 +427,8 @@ def _auto_install_media_deps(llm_venv):
             "You may need to install opencv-python-headless manually, or set "
             "TRTLLM_AUTO_INSTALL_MEDIA_DEPS=1 to auto-install.")
         return
-    llm_venv.run_cmd(["-m", "pip", "install", "opencv-python-headless"])
+    llm_venv.run_cmd(["-m", "pip", "install", "opencv-python-headless"],
+                     timeout=240)
 
 
 def remove_file(fn):

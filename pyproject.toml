@@ -868,6 +868,7 @@ project-excludes = [
     "tensorrt_llm/_torch/attention/kernels/**",
     "tensorrt_llm/_torch/attention/backends/prims_ts/kernels/**",
     "tensorrt_llm/_torch/modeling_v2/**",
+    "tests/unittest/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
 search-path = ["."]
@@ -939,6 +940,8 @@ ignore-missing-imports = [
 [tool.pyrefly.errors]
 parse-error = "error"
 missing-import = "error"
+missing-module-attribute = "error"
+missing-attribute = "error"
 unknown-name = "error"
 unbound-name = "error"
 bad-argument-count = "error"

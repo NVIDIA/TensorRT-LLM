@@ -474,6 +474,24 @@ def test_runner_captures_break_graphs_only_in_capture_break_graphs():
     torch.testing.assert_close(result, torch.full((8, 4), 15.0, device="cuda"))
     assert calls["eager"] == eager_calls
 
+
+def test_current_stream_runner_captures_break_graphs_without_a_bound_stream():
+    """A current-stream runner has no capture stream before its first bucket or after clear()."""
+    body = nn.Identity()
+    runner = BreakableCUDAGraphRunner(body, capture_on_current_stream=True)
+    value = torch.ones((8, 4), device="cuda")
+    streams = []
+
+    def engine_forward():
+        streams.append(torch.cuda.current_stream())
+        return body(value)
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        runner.capture_break_graphs(engine_forward)
+    assert streams == [stream]
+    assert runner.state == BreakableCUDAGraphRunnerState.IDLE and runner.num_break_graphs == 0
+
     runner.clear()
     assert runner.num_break_graphs == 0 and runner._break_graph_pool is None
 
@@ -592,6 +610,7 @@ def test_runner_refreshes_pre_capture_state_through_a_model_wrapper():
     model = Wrapper()
     decoder_runner = object.__new__(DecoderRunner)
     decoder_runner._model = model
+    decoder_runner._moe_load_balancer = None
     decoder_runner._config = SimpleNamespace(
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
         prefill_cuda_graph_num_tokens=[4],

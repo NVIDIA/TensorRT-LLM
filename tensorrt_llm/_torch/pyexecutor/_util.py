@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import dataclasses
 import functools
 import os
-from contextlib import ExitStack
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
+from contextlib import (AbstractContextManager, ExitStack, contextmanager,
+                        nullcontext)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
+                    Optional, Sequence, Union)
 
 import torch
 from torch.utils._pytree import tree_flatten
@@ -72,6 +75,7 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
 from ..speculative.spec_sampler_base import SpecSampler
+from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            extract_mamba_kv_cache_params,
@@ -82,7 +86,8 @@ from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import is_multimodal, use_mrope
+from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
+                                use_mrope)
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
@@ -226,9 +231,7 @@ def _non_hybrid_kv_cache_manager_cls(model_config: ModelConfig,
 
 
 def kv_cache_manager_v2_incompatible_features(
-        max_beam_width: Optional[int],
-        *,
-        enable_sleep: bool = False) -> List[str]:
+        max_beam_width: Optional[int]) -> List[str]:
     """Runtime features a V2 manager cannot serve.
 
     ``KvCacheCreator._validate_or_fallback_kv_cache_manager_v2`` demotes a plain
@@ -244,26 +247,11 @@ def kv_cache_manager_v2_incompatible_features(
     """
     # The C++ backend supports beam search. Model-specific restrictions are
     # validated by KvCacheCreator before constructing the manager.
-    # V2's native allocations are not tracked by release_with_tag.
-    return ["SleepConfig"] if enable_sleep else []
-
-
-def _sparse_attn_has_v1_kv_cache_manager(
-        sparse_attn_config: SparseAttentionConfig) -> bool:
-    """Whether a sparse algorithm also has a V1 KV cache manager to select."""
-    try:
-        manager_cls = get_sparse_attn_kv_cache_manager(
-            sparse_attn_config, use_kv_cache_manager_v2=False)
-    except ValueError:
-        # The algorithm has no manager for V1.
-        return False
-    return not issubclass(manager_cls, KVCacheManagerV2)
+    return []
 
 
 def resolved_kv_cache_manager_is_v2(kv_cache_config: KvCacheConfig,
-                                    max_beam_width: Optional[int],
-                                    *,
-                                    enable_sleep: bool = False) -> bool:
+                                    max_beam_width: Optional[int]) -> bool:
     """Whether the executor will actually hold a V2 manager.
 
     ``use_kv_cache_manager_v2`` is a request, not the outcome: model loading has
@@ -272,8 +260,7 @@ def resolved_kv_cache_manager_is_v2(kv_cache_config: KvCacheConfig,
     a pool from the request would leave V2 geometry on a V1 executor.
     """
     return (kv_cache_config.use_kv_cache_manager_v2 is True
-            and not kv_cache_manager_v2_incompatible_features(
-                max_beam_width, enable_sleep=enable_sleep))
+            and not kv_cache_manager_v2_incompatible_features(max_beam_width))
 
 
 def _resolve_disagg_transceiver_route(
@@ -427,6 +414,15 @@ def get_kv_cache_manager_cls(
             raise ValueError("Mamba additional snapshot offsets require "
                              "use_kv_cache_manager_v2=True; V1 supports only "
                              "periodic_snapshot_interval.")
+
+        # A confidence-scheduled CUDA graph pads with a second dummy request.
+        # Only the V2 hybrid managers reserve a recurrent-state slot for it; a
+        # V1 manager would give it a real request's state block.
+        if not use_v2 and getattr(model_config.spec_config,
+                                  "enable_confidence_scheduling", False):
+            raise ValueError("DSpark confidence scheduling with hybrid Mamba / "
+                             "linear-attention models requires "
+                             "kv_cache_config.use_kv_cache_manager_v2=True.")
 
         if config_utils.is_glm5_next(config):
             # glm5_next indexer state is a V2 extra buffer: reject any knob
@@ -1239,6 +1235,27 @@ def _fit_draft_pool_ratio(
         draft_kv_config.pool_ratio = [1.0]
 
 
+def _mm_encoder_profile_capacity(
+        max_tokens_per_item: dict[str, int], max_num_tokens: int,
+        batch_size: int) -> tuple[int, int, dict[str, int]]:
+    """Return the token and item caps plus the dummy counts that realize the token cap."""
+    for modality, cost in max_tokens_per_item.items():
+        if not modality:
+            raise ValueError("Multimodal modality name cannot be empty")
+        if cost <= 0:
+            raise ValueError(
+                f"Multimodal encoder token counts must be positive; got {cost} for {modality}"
+            )
+    largest, modality = max(((cost, modality)
+                             for modality, cost in max_tokens_per_item.items()
+                             if cost <= max_num_tokens),
+                            default=(0, ""))
+    if not largest:
+        return max_num_tokens, batch_size, {}
+    count = min(batch_size, max_num_tokens // largest)
+    return count * largest, batch_size, {modality: count}
+
+
 class KvCacheCreator:
     """Groups together logic related to KV cache construction."""
 
@@ -1252,6 +1269,8 @@ class KvCacheCreator:
     # it to both constructors; the managers must not re-derive it.
     _joint_kv_cache_reuse = False
     _gen_preemption_headroom: int = 0
+    _encoder_profile_output: Optional[torch.Tensor] = None
+    _encoder_transient_bytes: int = 0
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -1307,7 +1326,6 @@ class KvCacheCreator:
         self._mla_chunked_profile_length: int | None = None
         # Prompt length of the fresh-prefill dummies the profiling forward runs.
         self._profiled_prompt_len = 0
-        self._dummy_encoder_inputs: List[MultimodalParams] = []
         self._profiling_stage_data = profiling_stage_data
         self._is_disagg = is_disagg
         self._cache_transceiver_config = llm_args.cache_transceiver_config
@@ -1445,8 +1463,7 @@ class KvCacheCreator:
                        and quant_config is not None
                        and quant_config.quant_mode.has_fp4_kv_cache())
             incompat = kv_cache_manager_v2_incompatible_features(
-                self._max_beam_width,
-                enable_sleep=self._llm_args.sleep_config is not None)
+                self._max_beam_width)
             # Sparse attention with its own KV cache manager: ModelEngine only
             # forwards cache_indirection when the metadata type is exactly
             # TrtllmAttentionMetadata, and these algorithms' backends use a
@@ -1469,22 +1486,12 @@ class KvCacheCreator:
                 # that support both managers, fallback would ignore the user's
                 # explicit manager selection.
                 if uses_sparse_kv_cache_manager:
-                    # Sleep mode is the one feature here that the V1 managers
-                    # serve, so name V1 for the algorithms that have one.
-                    v1_hint = ""
-                    if (incompat == ["SleepConfig"]
-                            and _sparse_attn_has_v1_kv_cache_manager(
-                                sparse_attn_config)):
-                        v1_hint = (
-                            ", or set "
-                            "kv_cache_config.use_kv_cache_manager_v2=False to "
-                            "use this algorithm's V1 KV cache manager")
                     raise NotImplementedError(
                         f"KVCacheManagerV2 for sparse-attention models "
                         f"(algorithm={sparse_attn_config.algorithm!r}) is not "
                         f"supported with "
                         f"{incompat_str}. Disable the incompatible features to "
-                        f"run sparse-attention models{v1_hint}.")
+                        f"run sparse-attention models.")
                 if _has_variable_kv_cache_geometry(model_config):
                     raise NotImplementedError(
                         f"Variable per-layer KV geometry requires KVCacheManagerV2, "
@@ -1887,114 +1894,99 @@ class KvCacheCreator:
             requests = requests * self._mapping.tp_size
         return requests
 
-    def _create_dummy_encoder_inputs(self) -> List[MultimodalParams]:
-        """Build one processed MM encoder batch at its scheduling limits."""
+    def _create_dummy_encoder_inputs(
+            self) -> tuple[list[MultimodalParams], int, int] | None:
+        """Build one processed MM encoder batch and return its token and item limits."""
         model = self._model_engine.model
         mm_config = getattr(self._llm_args, "multimodal_config", None)
         explicit = mm_config is not None and mm_config.encoder_data_parallel_size is not None
         if explicit:
             model = getattr(model, "_orig_mod", model)
         if not isinstance(model, MultimodalModelMixin):
-            return []
+            return None
         if isinstance(
                 self._profiling_stage_data,
                 dict) and not self._profiling_stage_data.get("enable_mm_reqs"):
-            return []
+            return None
         if explicit:
             if _active_encoder_layout(model) is None:
-                return []
+                return None
         elif self._llm_args.disable_mm_encoder or (hasattr(
                 model, "mm_encoder") and model.mm_encoder is None):
-            return []
+            return None
 
         input_processor = self._model_engine.input_processor
         encoder_max_num_tokens = self._model_engine.encoder_max_num_tokens
         if encoder_max_num_tokens is None or encoder_max_num_tokens <= 0:
-            return []
+            return None
 
         try:
             max_tokens_per_item = input_processor.get_mm_max_tokens_per_item(
                 max_num_encoder_tokens=encoder_max_num_tokens)
-            for modality, num_tokens in max_tokens_per_item.items():
-                if not modality:
-                    raise ValueError("Multimodal modality name cannot be empty")
-                if num_tokens <= 0:
-                    raise ValueError(
-                        "Multimodal encoder token counts must be positive; "
-                        f"got {num_tokens} for {modality}")
-            max_tokens_per_item = {
-                modality: num_tokens
-                for modality, num_tokens in max_tokens_per_item.items()
-                if num_tokens <= encoder_max_num_tokens
-            }
-            if not max_tokens_per_item:
-                return []
-
-            modality, num_tokens_per_item = max(
-                max_tokens_per_item.items(),
-                key=lambda item: (item[1], item[0]),
-            )
-            num_items = min(
-                self._model_engine.encoder_batch_size,
-                encoder_max_num_tokens // num_tokens_per_item,
-            )
+            token_cap, item_cap, counts = _mm_encoder_profile_capacity(
+                max_tokens_per_item, encoder_max_num_tokens,
+                self._model_engine.encoder_batch_size)
+            if not counts:
+                return None
             mm_data = input_processor.get_dummy_mm_data(
                 max_num_encoder_tokens=encoder_max_num_tokens,
-                mm_counts={modality: num_items},
+                mm_counts=counts,
                 dtype=model.dtype,
             )
         except NotImplementedError:
             logger.info("Multimodal memory profiling skipped: "
                         f"{type(input_processor).__name__} does not implement "
                         "get_dummy_mm_data().")
-            return []
+            return None
         if not mm_data:
-            return []
+            return None
         if not isinstance(mm_data, dict):
             raise ValueError(
                 "get_dummy_mm_data() must return a multimodal_data "
                 "dictionary")
-        return [MultimodalParams(multimodal_data=mm_data)]
+        return [MultimodalParams(multimodal_data=mm_data)], token_cap, item_cap
 
-    def _encode_dummy_inputs(self) -> Optional[torch.Tensor]:
+    def _encode_dummy_inputs(
+        self,
+        encoder_profile_scope: Callable[
+            [], AbstractContextManager[None]] = nullcontext,
+    ) -> Optional[torch.Tensor]:
         """Run the full-budget MM encoder and retain equivalent store output."""
-        if not self._dummy_encoder_inputs:
+        profile = self._create_dummy_encoder_inputs()
+        if profile is None:
             return None
+        encoder_inputs, token_cap, item_cap = profile
 
-        encoder_inputs = self._dummy_encoder_inputs
         model = self._model_engine.model
         model = getattr(model, "_orig_mod", model)
-        try:
-            with torch.inference_mode():
-                for encoder_input in encoder_inputs:
-                    encoder_input.to_device(
-                        "multimodal_data",
-                        "cuda",
-                        pin_memory=prefer_pinned(),
-                        target_keywords=getattr(model,
-                                                "multimodal_data_device_paths",
-                                                None),
-                    )
-                # The clone is retained only for memory accounting; no tensor
-                # data is consumed after this profiling forward returns.
-                with discard_nccl_window_tensor_outputs(encoder_inputs):
-                    # A shared encoder TP pass holds the gathered inputs of a
-                    # group, up to one step, beside this rank's own inputs.
-                    # Hold a second copy during the forward to count it.
-                    gathered_inputs = [
-                        leaf.clone() for leaf in tree_flatten(
-                            [p.multimodal_data for p in encoder_inputs])[0]
-                        if isinstance(leaf, torch.Tensor) and leaf.is_cuda
-                    ] if getattr(self._model_engine,
-                                 "mm_encoder_collective_required",
-                                 False) else ()
-                    output = _run_encoder_on_replica(model, encoder_inputs)
-                    del gathered_inputs
-                    # The runtime store owns detached copies rather than views
-                    # of an encoder batch. Reproduce that allocation boundary.
-                    return output.detach().clone()
-        finally:
-            self._dummy_encoder_inputs = []
+        with encoder_profile_scope(), torch.inference_mode():
+            for encoder_input in encoder_inputs:
+                encoder_input.to_device(
+                    "multimodal_data",
+                    "cuda",
+                    pin_memory=prefer_pinned(),
+                    target_keywords=getattr(model,
+                                            "multimodal_data_device_paths",
+                                            None),
+                )
+            # The clone is retained only for memory accounting; no tensor
+            # data is consumed after this profiling forward returns.
+            with discard_nccl_window_tensor_outputs(encoder_inputs):
+                # A shared encoder TP pass holds the gathered inputs of a
+                # group, up to one step, beside this rank's own inputs.
+                # Hold a second copy during the forward to count it.
+                gathered_inputs = [
+                    leaf.clone() for leaf in tree_flatten(
+                        [p.multimodal_data for p in encoder_inputs])[0]
+                    if isinstance(leaf, torch.Tensor) and leaf.is_cuda
+                ] if getattr(self._model_engine,
+                             "mm_encoder_collective_required", False) else ()
+                _set_mm_encoder_capacity(model, token_cap, item_cap)
+                output = _run_encoder_on_replica(model, encoder_inputs)
+                del gathered_inputs
+                # The runtime store owns detached copies rather than views
+                # of an encoder batch. Reproduce that allocation boundary.
+                return output.detach().clone()
 
     def _get_multimodal_encoder_memory_reserve(self,
                                                profiled_output_bytes: int = 0
@@ -2071,7 +2063,6 @@ class KvCacheCreator:
         if self._dummy_reqs is None:
             self._dummy_reqs = self._create_dummy_context_requests(
                 max(1, self._net_max_seq_len - 1))
-            self._dummy_encoder_inputs = self._create_dummy_encoder_inputs()
         for req in self._dummy_reqs:
             num_req_tokens = len(req.input_token_ids) + num_extra_tokens_per_seq
             # Requests cannot share KV cache blocks. Round up to nearest integer multiple of block size.
@@ -2155,12 +2146,24 @@ class KvCacheCreator:
             self._tokens_per_block * self._tokens_per_block)
         return min(max_num_tokens_for_estimation, max_num_tokens_in_memory)
 
-    def try_prepare_estimation(self) -> bool:
-        """Prepare for possible KV cache capacity estimation.
+    def release_encoder_profile_output(self) -> None:
+        """Drop the retained encoder output when profiling or startup ends."""
+        self._encoder_profile_output = None
 
-        This updates `kv_cache_config` and returns a boolean indicating whether KV cache
-        estimation is to be performend.
+    def try_prepare_estimation(
+        self,
+        encoder_profile_scope: Callable[
+            [], AbstractContextManager[None]] = nullcontext,
+    ) -> bool:
+        """Prepare the temporary KV cache budget and profile an eligible encoder.
+
+        The encoder runs before temporary executor allocation, resets CUDA peak
+        statistics, and retains its output until capacity configuration or startup
+        cleanup. The scope factory is entered only when the encoder probe runs.
+        Return whether temporary-executor capacity estimation is required.
         """
+        self.release_encoder_profile_output()
+        self._encoder_transient_bytes = 0
         if self._skip_est:
             return False
 
@@ -2210,6 +2213,27 @@ class KvCacheCreator:
             # before budgeting, then restore it in configure_kv_cache_capacity().
             self._kv_cache_config.pool_ratio = None
             estimate_max_tokens = self._get_token_num_for_estimation()
+
+            @contextmanager
+            def profile_encoder_scope() -> Iterator[None]:
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+                with encoder_profile_scope():
+                    yield
+
+            # Keep the output live for the later text-only run; the temporary
+            # KV cache must not coexist with the full-budget encoder forward.
+            self._encoder_profile_output = self._encode_dummy_inputs(
+                encoder_profile_scope=profile_encoder_scope)
+            if self._encoder_profile_output is not None:
+                torch.cuda.empty_cache()
+                encoder_stats = torch.cuda.memory_stats()
+                self._encoder_transient_bytes = (
+                    encoder_stats["allocated_bytes.all.peak"] -
+                    encoder_stats["allocated_bytes.all.current"])
+                logger.info(
+                    "Multimodal encoder transient memory during profiling: "
+                    f"{self._encoder_transient_bytes / GB:.2f} GiB")
             max_tokens = min(
                 estimate_max_tokens, self._kv_cache_config.max_tokens
             ) if self._kv_cache_config.max_tokens is not None else estimate_max_tokens
@@ -2307,23 +2331,22 @@ class KvCacheCreator:
         end, total_gpu_memory = torch.cuda.mem_get_info()
         total_used_bytes = total_gpu_memory - end
         model_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        encoder_profile_output = (self._encoder_profile_output
+                                  if py_executor is not None
+                                  and not self._skip_est else None)
+        profiled_output_bytes = (encoder_profile_output.numel() *
+                                 encoder_profile_output.element_size()
+                                 if encoder_profile_output is not None else 0)
+        model_weights_bytes = model_bytes - profiled_output_bytes
         logger.info(
-            f"Memory used after loading model weights (inside torch) in memory usage profiling: {model_bytes / (GB):.2f} GiB"
+            f"Memory used after loading model weights (inside torch) in memory usage profiling: {model_weights_bytes / (GB):.2f} GiB"
         )
         logger.info(
             f"Memory used after loading model weights (outside torch) in memory usage profiling: {((total_used_bytes - model_bytes) if total_used_bytes > model_bytes else 0) / (GB):.2f} GiB"
         )
 
-        profiled_output_bytes = 0
-
         if py_executor is not None and not self._skip_est:
-            # Run the MM encoder at its independent token budget, then keep the
-            # equivalent runtime-owned embeddings resident while the text-only
-            # LLM dummy fills max_num_tokens.
-            encoder_profile_output = self._encode_dummy_inputs()
-            if encoder_profile_output is not None:
-                profiled_output_bytes = (encoder_profile_output.numel() *
-                                         encoder_profile_output.element_size())
+            self.release_encoder_profile_output()
             py_executor.set_gather_responses(True)
             origin_iter_stats = py_executor.enable_iter_perf_stats
             py_executor.enable_iter_perf_stats = False
@@ -2344,8 +2367,11 @@ class KvCacheCreator:
                         if response.has_error():
                             raise RuntimeError(response.error_msg)
 
-                torch_peak_memory = torch.cuda.memory_stats(
-                )["allocated_bytes.all.peak"]
+                # The encoder transient and text-only activations do not
+                # coexist; model_bytes already includes the retained output.
+                torch_peak_memory = max(
+                    torch.cuda.memory_stats()["allocated_bytes.all.peak"],
+                    model_bytes + self._encoder_transient_bytes)
 
                 # Release before measuring current usage so the retained
                 # embeddings count toward the peak but not the steady state.
@@ -2380,7 +2406,7 @@ class KvCacheCreator:
                 py_executor.set_gather_responses(False)
 
             total_used_bytes = total_gpu_memory - end
-            activation_bytes = torch_peak_memory - model_bytes
+            activation_bytes = torch_peak_memory - model_weights_bytes
             extra_cost = max(total_used_bytes - torch_used_bytes, 0)
             peak_memory = torch_peak_memory + extra_cost
             logger.info(
@@ -4851,6 +4877,14 @@ def _create_kv_cache_manager(
             "Cold-page quantization requires the resolved KV cache manager "
             f"to be KVCacheManagerV2; selected {kv_cache_manager_cls.__name__}")
 
+    def construct_manager(*args: Any,
+                          **kwargs: Any) -> KVCacheManager | KVCacheManagerV2:
+        """Preserve auxiliary allocations only for the selected native V2 manager."""
+        with (preserve_contents()
+              if issubclass(kv_cache_manager_cls, KVCacheManagerV2) else
+              contextlib.nullcontext()):
+            return kv_cache_manager_cls(*args, **kwargs)
+
     if (estimating_kv_cache
             and issubclass(kv_cache_manager_cls, KVCacheManagerV2)
             and kv_cache_config.pool_ratio is None
@@ -5100,7 +5134,7 @@ def _create_kv_cache_manager(
                                     None)
         if extra_init_kwargs is not None:
             kda_extra_kwargs.update(extra_init_kwargs(_model_config))
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             # mamba (KDA) cache parameters
             mamba_params.state_size,
             mamba_params.conv_kernel,
@@ -5144,7 +5178,7 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
             num_layers=num_hidden_layers,
@@ -5214,7 +5248,7 @@ def _create_kv_cache_manager(
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
             # The manager tells its draft layers apart by the model's layer count.
             mamba_manager_extra_kwargs["pretrained_config"] = config
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             # mamba cache parameters
             mamba_params.state_size,
             mamba_params.conv_kernel,
@@ -5295,7 +5329,7 @@ def _create_kv_cache_manager(
                 mamba_manager_extra_kwargs["inforward_snapshot_min_main"] = int(
                     getattr(model_engine.model, "inforward_snapshot_min_main",
                             0) or 0)
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             # mamba cache parameters
             mamba_params.state_size,
             mamba_params.conv_kernel,
@@ -5343,7 +5377,7 @@ def _create_kv_cache_manager(
         effective_head_dim = (
             max(head_dim) if isinstance(head_dim, list)
             and kv_cache_manager_cls.__name__ == "KVCacheManager" else head_dim)
-        kv_cache_manager = kv_cache_manager_cls(
+        kv_cache_manager = construct_manager(
             kv_cache_config,
             kv_cache_type,
             num_layers=num_hidden_layers,
@@ -5393,6 +5427,11 @@ def validate_kv_cache_compression_compatibility(
             raise UnsupportedError(
                 "NVFP4 cold-page quantization requires an SM100-family device "
                 "(SM100, SM103 or SM107).")
+        if config.quant == "turboquant" and get_sm_version() < 80:
+            raise UnsupportedError(
+                "TurboQuant cold-page quantization requires a device with "
+                "compute capability 8.0 or newer: its Triton kernels use "
+                "tensor-core tl.dot.")
     elif config.algorithm == "triattention" and not is_sm_100f():
         raise UnsupportedError(
             "TriAttention requires an SM100-family device (SM100 or SM103).")
@@ -5439,12 +5478,39 @@ def create_kv_cache_compression_manager(
             "KV-cache compression does not support HELIX context parallelism.")
 
     if config.algorithm == "quantization_for_cold_page":
-        if config.quant != "nvfp4":
+        if config.quant not in ("nvfp4", "turboquant"):
             raise NotImplementedError(
                 f"Unsupported cold-page quantization format {config.quant!r}")
         quant_config = model_engine.model.model_config.quant_config
-        if (quant_config is not None and getattr(
-                quant_config, "kv_cache_quant_algo", None) == QuantAlgo.NVFP4):
+        active_kv_is_nvfp4 = (quant_config is not None and getattr(
+            quant_config, "kv_cache_quant_algo", None) == QuantAlgo.NVFP4)
+        if config.quant == "turboquant":
+            if active_kv_is_nvfp4:
+                raise ValueError(
+                    "TurboQuant cold pages decode to an FP16, BF16, or FP8 "
+                    "active KV cache, but the active KV cache uses NVFP4. Use "
+                    "an FP16, BF16, or FP8 KV cache, or remove "
+                    "kv_cache_compression_config.")
+            validate_kv_cache_compression_compatibility(
+                config, kv_cache_config, model_engine.spec_config)
+            active_kv_is_fp8 = getattr(
+                kv_cache_config, "dtype",
+                "auto") == "fp8" or (quant_config is not None and getattr(
+                    quant_config, "kv_cache_quant_algo", None) == QuantAlgo.FP8)
+            if active_kv_is_fp8 and get_sm_version() < 89:
+                # Triton's FP8 (e4m3) loads and stores need SM89.
+                raise UnsupportedError(
+                    "TurboQuant cold pages of an FP8 KV cache require a device "
+                    "with compute capability 8.9 or newer; use an FP16 or BF16 "
+                    "KV cache on this device.")
+            # The TurboQuant codec imports Triton; keep executor startup lazy.
+            from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import \
+                TurboQuantColdPageQuantizationCompression
+
+            model_config = model_engine.model.model_config
+            return TurboQuantColdPageQuantizationCompression(
+                config, pretrained_config=model_config.pretrained_config)
+        if active_kv_is_nvfp4:
             logger.info(
                 "Skipping cold-page NVFP4 quantization because the active KV "
                 "cache already uses NVFP4; KVCM will migrate it losslessly.")
@@ -5999,10 +6065,11 @@ def create_py_executor_resources(
         if encoder_cache is None:
             raise RuntimeError(
                 "MM encoder item scheduling requires its unified output cache")
+        encoder_caps = model_engine.model.model_config.extra_attrs
         scheduler = scheduler_cls(
             scheduler,
-            max_batch_size=model_engine.encoder_batch_size,
-            max_num_tokens=model_engine.encoder_max_num_tokens,
+            max_batch_size=encoder_caps["encoder_batch_size"],
+            max_num_tokens=encoder_caps["encoder_max_num_tokens"],
             encoder_cache=encoder_cache,
             get_item_cache_keys=model_engine.get_mm_encoder_item_cache_keys,
             bytes_per_encoder_embedding=(

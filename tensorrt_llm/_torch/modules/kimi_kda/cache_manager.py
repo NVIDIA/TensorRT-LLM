@@ -40,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
+from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -1363,6 +1364,14 @@ def kda_mtp_replay_unsupported_reason(
     return None
 
 
+def validate_kda_replay_sleep(state: KDAReplayState | None) -> None:
+    """Reject KV sleep only when the fused MTP replay state is in use."""
+    if isinstance(state, KDAMtpReplayState):
+        raise ValueError(
+            "KV_CACHE sleep does not support KDA MTP replay. Exclude KV_CACHE from the release."
+        )
+
+
 def uses_kda_mtp_replay(model: torch.nn.Module) -> bool:
     """Whether ``model``'s KDA layers can verify drafts with the KDA MTP replay kernels.
 
@@ -1784,6 +1793,11 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     def use_kda_mtp_replay(self) -> bool:
         return isinstance(self._kda_replay, KDAMtpReplayState)
 
+    @override
+    def validate_sleep_config(self, mode: RestoreMode) -> None:
+        validate_kda_replay_sleep(self._kda_replay)
+        super().validate_sleep_config(mode)
+
     @property
     @override
     def commits_every_generation_step(self) -> bool:
@@ -1887,6 +1901,12 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             # The replay buffers share the recurrent-state slots.
             return [self._request_id_to_state_index[rid] for rid in request_ids]
         return region.request_indices(request_ids)
+
+    @override
+    def _restore_memory_bindings(self) -> None:
+        super()._restore_memory_bindings()
+        if self._kda_replay_region is not None and self.local_num_mamba_layers:
+            self._kda_replay_region.restore_indices(self.kv_cache_map)
 
     @override
     def _reset_context_mamba_slots(self, num_contexts: int) -> None:
@@ -2299,5 +2319,6 @@ __all__ = [
     "resolve_kimi_ssm_cache_dtype",
     "select_kda_replay_state",
     "uses_kda_mtp_replay",
+    "validate_kda_replay_sleep",
     "validate_kimi_state_cache_dtype",
 ]

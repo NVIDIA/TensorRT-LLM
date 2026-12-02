@@ -29,7 +29,7 @@ import tensorrt_llm._torch.attention.backends.prims_ts as prims_ts_package
 import tensorrt_llm._torch.attention.backends.prims_ts.context as prims_context_module
 import tensorrt_llm._torch.attention.backends.prims_ts.decode as prims_decode_module
 import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as prims_mla_module
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
@@ -1232,7 +1232,8 @@ def test_unsupported_cutlass_compiler_excludes_prims_ts_from_fmha_selection(
         if fmha_cls.is_available(_Attention())
     ]
 
-    assert available_classes == [FallbackFmha]
+    assert available_classes
+    assert all(fmha_cls in NATIVE_FMHA_LIBS for fmha_cls in available_classes)
     target_version.assert_called_once_with(min_version="13.3")
 
 
@@ -2936,6 +2937,7 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
         tokens_per_block=32,
     )
     workspace = torch.empty(0, dtype=torch.uint8)
+    q = forward_args = None
     for index, (batch, query_width) in enumerate(((2, 1), (2, 6), (4, 8), (2, 1))):
         metadata.num_generations = batch
         metadata.max_num_requests = 4 * (index + 1)
@@ -2956,6 +2958,7 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
     assert all(call.kwargs["validate"] is False for call in workspace_size.call_args_list)
     assert all(call.kwargs["cp_world"] == 1 for call in workspace_size.call_args_list)
     assert all(call.kwargs["cp_interleave_size"] == 1 for call in workspace_size.call_args_list)
+    assert q is not None and forward_args is not None
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     fmha.prepare_workspace(q, None, None, metadata, forward_args, workspace)
     assert workspace_size.call_count == 3

@@ -45,6 +45,8 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
     ``py_request_id`` and a writable ``state`` attribute.
     """
 
+    kv_transfer_poll_interval_ms = 1000
+
     def __init__(
         self,
         kv_transfer_timeout_ms: Optional[int] = None,

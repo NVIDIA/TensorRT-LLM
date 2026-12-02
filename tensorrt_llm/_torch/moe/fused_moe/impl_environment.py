@@ -44,6 +44,9 @@ class MoEDep(str, Enum):
     #: ``cutlass.tensor_utils`` submodules the Rubin MXFP8 fused FC12 kernel
     #: needs; older Rubin builds miscompile its MXFP8 path.
     CUTEDSL_MXFP8_FUSED_FC12_RUBIN = "cutedsl_mxfp8_fused_fc12_rubin"
+    #: The installed CuTe DSL ships those submodules and the Blackwell helpers
+    #: the SM100/SM103 port of that kernel needs.
+    CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL = "cutedsl_mxfp8_fused_fc12_blackwell"
     #: Locality-domain execution is usable here: SM107, driver support, and
     #: ``DISABLE_LOCALITY_DOMAINS`` unset.
     LOCALITY_DOMAIN = "locality_domain"
@@ -116,6 +119,21 @@ def _probe_cutedsl_mxfp8_fused_fc12_rubin() -> Tuple[bool, str]:
     )
 
 
+def _probe_cutedsl_mxfp8_fused_fc12_blackwell() -> Tuple[bool, str]:
+    # As for Rubin: the op module clears the flag if the kernel import fails.
+    # Read the module attributes, which that import may update.
+    from ... import cute_dsl_utils
+    from ...custom_ops import cute_dsl_custom_ops  # noqa: F401
+
+    if cute_dsl_utils.IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+        return True, ""
+    return (
+        False,
+        cute_dsl_utils.MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON
+        or "CuTe DSL (nvidia-cutlass-dsl) is unavailable",
+    )
+
+
 def _probe_locality_domain() -> Tuple[bool, str]:
     from ...locality_domain_utils import is_locality_domain_enabled
 
@@ -140,6 +158,7 @@ _DEP_PROBES: Dict[MoEDep, DepProbe] = {
     MoEDep.MEGAMOE_CUTEDSL_OP: _probe_megamoe_cutedsl_op,
     MoEDep.CUTEDSL_RUBIN: _probe_cutedsl_rubin,
     MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN: _probe_cutedsl_mxfp8_fused_fc12_rubin,
+    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL: _probe_cutedsl_mxfp8_fused_fc12_blackwell,
     MoEDep.LOCALITY_DOMAIN: _probe_locality_domain,
 }
 

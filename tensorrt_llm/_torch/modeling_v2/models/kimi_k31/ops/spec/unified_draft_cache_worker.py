@@ -12,8 +12,8 @@ With a unified draft cache the drafter's context lives in the KV cache manager's
 * before each forward (eager, capture or replay), binds newly resident requests to slots and restores their draft
   histories without rewinding overlapping iterations, then decodes the requests' draft block tables
   (``prepare_managed_draft_cache``, ``_refresh_ctx_block_tables``);
-* after each step, queues the histories on the manager, which publishes them once the step's forward is done
-  (``snapshot_managed_draft_history``);
+* after each step, publishes context-chunk histories on the host and queues the device histories for publication
+  once the forward is done (``snapshot_managed_draft_history``);
 * keeps, per slot, the history position offset past the context length capped at ``_max_ctx``: the absolute position
   of a request's next draft entry is its slot's length plus that offset. The engine's slot assignment, length
   advance and rollback, context store (``_drop_overflowing_chunk``, ``_after_context_chunk``) and fused
@@ -71,6 +71,8 @@ class UnifiedDraftCacheWorkerMixin:
         self._managed_request_ids = ()
         self._managed_snapshot_slots: Optional[torch.Tensor] = None
         self._ctx_block_counts_host: Optional[list[int]] = None
+        # Per-forward context histories, cleared at prepare and consumed at snapshot.
+        self._context_histories: dict[int, StandaloneDraftHistory] = {}
         # The position offsets a context store records, uploaded once after it.
         self._context_position_offsets: dict[int, int] = {}
 
@@ -234,23 +236,31 @@ class UnifiedDraftCacheWorkerMixin:
     def _drop_overflowing_chunk(
         self, req_id: int, slot: int, chunk_end: int, ctx_len_updates: dict
     ) -> bool:
-        """With a unified draft cache a chunk its history cannot hold is dropped: the slot is emptied and the request
-        keeps it, at the absolute position ``chunk_end``, so later chunks stay aligned. The engine's otherwise."""
+        """Drop an overflowing unified-cache chunk and record its empty history at ``chunk_end``.
+
+        The request keeps its slot and absolute position so later chunks stay aligned.
+        With other caches, defer to the engine.
+        """
         if not self._has_unified_draft_cache():
             return super()._drop_overflowing_chunk(req_id, slot, chunk_end, ctx_len_updates)
         ctx_len_updates[slot] = 0
         self._req_ctx_pos.pop(req_id, None)
         self._context_position_offsets[slot] = chunk_end
         self._managed_cache_bindings[req_id] = self._ctx_kv_manager.kv_cache_map[req_id]
+        self._context_histories[req_id] = StandaloneDraftHistory(0, chunk_end)
         return True
 
     def _after_context_chunk(self, req_id: int, slot: int, end: int) -> None:
-        """With a unified draft cache, the slot's position offset after the chunk and the request's binding."""
+        """Record the stored chunk's history, slot position offset, and cache binding."""
         if not self._has_unified_draft_cache():
             super()._after_context_chunk(req_id, slot, end)
             return
-        self._context_position_offsets[slot] = self._req_ctx_pos[req_id] - end
+        position = self._req_ctx_pos[req_id]
+        self._context_position_offsets[slot] = position - end
         self._managed_cache_bindings[req_id] = self._ctx_kv_manager.kv_cache_map[req_id]
+        window = self._ctx_kv_manager.draft_window_size
+        length = end if window is None else min(end, window)
+        self._context_histories[req_id] = StandaloneDraftHistory(length, position)
 
     def _prepare_paged_latent_gen_inputs(
         self,
@@ -460,6 +470,7 @@ class UnifiedDraftCacheWorkerMixin:
         if not _has_standalone_draft_cache(manager):
             return
         self._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata, manager)
+        self._context_histories.clear()
         restore_rows = self._prepare_managed_history(spec_metadata.request_ids)
         self._refresh_ctx_block_tables(
             attn_metadata, attn_metadata.num_seqs, spec_metadata.request_ids
@@ -467,9 +478,19 @@ class UnifiedDraftCacheWorkerMixin:
         self._gather_managed_context(spec_metadata.request_ids, restore_rows)
 
     def snapshot_managed_draft_history(self) -> None:
-        """Queue this forward's draft histories on the manager, which publishes them once the forward is done."""
+        """Publish context histories and queue this forward's device readback on the manager."""
         if not self._has_unified_draft_cache() or not self._managed_request_ids:
             return
+        # The executor can release pages before the queued readback is published.
+        # The next prepare must validate the remaining pages against the new context history.
+        if self._context_histories:
+            for request_id in self._managed_request_ids:
+                history = self._context_histories.get(request_id)
+                if history is not None:
+                    self._ctx_kv_manager.set_draft_history(
+                        request_id, history.valid_length, history.position
+                    )
+            self._context_histories.clear()
         # Preparation, forward, snapshot gathers and the next preparation run
         # on the execution stream, so its next upload cannot overtake this read.
         slots = self._managed_snapshot_slots[: len(self._managed_request_ids)]
