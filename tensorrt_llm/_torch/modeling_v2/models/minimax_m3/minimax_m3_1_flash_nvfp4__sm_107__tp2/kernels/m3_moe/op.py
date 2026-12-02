@@ -58,7 +58,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 from tensorrt_llm.logger import logger
 
 from ....kernels.m3_moe import M3_MOE_KERNEL_PATH
-from ...m31_switches import m31_disabled
 from .. import m3_report
 from . import small_decode_engine as m31_moesk
 
@@ -99,12 +98,11 @@ EARLY0_BY_M: Tuple[int, ...] = (1, 1, 1, 1, 1, 1, 1, 0)
 # trailing FC2 after the last hand-off otherwise ends the kernel 3-7 us after the rest; they stream no FC1 instead
 # (1.7 / 0.9 us/call faster at 4 / 8 tokens in the TP4 sweep; bit-identical outputs).
 HEAVY_FC2_ONLY_BY_M: Tuple[int, ...] = (0, 0, 0, 1, 0, 0, 0, 1)
-# HANDOFF (scheduling only; bit-identical outputs; kill switch TRTLLM_M31_DISABLE_MOE_HANDOFF, read at import) by token
-# count (see m3_moe_kernel.py): ``vpoll`` the FC2 B builders poll / assemble only the (slot, token) rows the routing
-# uses; ``epi_vskip`` the FC1 epilogue skips the requant and the split-unit partial exchange of unused pairs (tag-only
-# records); ``b2buf`` FC2 B buffers (0: 2; 3 lets the hand-off run a group further ahead); ``hvpf`` the CTAs with two
-# FC2 blocks (no FC1) L2-prefetch their FC2 weights after the routing; ``lag`` below.
-HANDOFF = not m31_disabled("MOE_HANDOFF")
+# HANDOFF (scheduling only; bit-identical outputs) by token count (see m3_moe_kernel.py): ``vpoll`` the FC2 B
+# builders poll / assemble only the (slot, token) rows the routing uses; ``epi_vskip`` the FC1 epilogue skips the
+# requant and the split-unit partial exchange of unused pairs (tag-only records); ``b2buf`` FC2 B buffers (0: 2; 3 lets
+# the hand-off run a group further ahead); ``hvpf`` the CTAs with two FC2 blocks (no FC1) L2-prefetch their FC2
+# weights after the routing; ``lag`` below.
 # Measured at 1 / 4 / 8 tokens only (SM107 microbench, chain of 8 calls, L2 flushed); on where it won. VPOLL is
 # slower at TP2 (cause not isolated) and b2buf 3 does not fit TP2's TMEM.
 VPOLL_BY_M: Tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 0)
@@ -128,8 +126,7 @@ HB_REPL_BY_M: Tuple[int, ...] = (
 )  # off at TP4 (0.2 us/call slower at 4 tokens)
 # Per-token-count overrides of the tables above: at 8 tokens the FC1 -> FC2 hand-off through tagged records instead of
 # the B image (as on the SM103 target, with bit-identical outputs;
-# MOE_CLK64_MR6C_READ; it also leaves warp 6 idle at 8 tokens). Kill switch ``TRTLLM_M31_DISABLE_MOE_M8CFG`` restores
-# the tables' values.
+# MOE_CLK64_MR6C_READ; it also leaves warp 6 idle at 8 tokens).
 M8_CFG_BY_M: Dict[int, Dict[str, int]] = {8: {"b2img": 0}}
 
 
@@ -161,8 +158,7 @@ def flat_applies(num_tokens: int) -> bool:
 
 # VRPOLL: 16 replicas instead of the kernel's 32 at 7 and 8 tokens (the K7 c1 rows): the exchange's tail CTAs poll
 # fewer lines. Bit-identical outputs. Microbench (SM107 TP8, CUDA graph, 57 calls): -0.25 us/call at 8 tokens, -0.24 at
-# 7. Kill switch TRTLLM_M31_DISABLE_MOE_EXCHANGE_16_REPLICAS, read at import.
-VRPOLL = not m31_disabled("MOE_EXCHANGE_16_REPLICAS")
+# 7.
 VRPOLL_LG_REPL = 16  # capacity: fixed: measured optimum (8 / 16 / 64 swept)
 VRPOLL_TOKENS = frozenset({7, 8})  # capacity: fixed: the measured rows
 # Byte-balanced FC1 ranges below one unit per CTA (:func:`_fine_ranges`) for groups too small to give every CTA a
@@ -171,16 +167,10 @@ FINE_PLAN = True
 # HALFPLAN: when every CTA's byte-balanced share of a group is the same and at most half a unit (the partial last FC1
 # group with SH20's 192 routed CTAs at 8 tokens), the fine ranges' boundaries sit on half units (S1 // 2 items), so a
 # split unit is halved (3 + 3) instead of extended to its end (1 + 5) and no CTA gets more than half a unit; other
-# groups keep their ranges. Bit-identical outputs (microbench: -0.18 us per call at m8 random). Kill switch
-# TRTLLM_M31_DISABLE_MOE_HALFPLAN, read at import.
-HALFPLAN = not m31_disabled("MOE_HALFPLAN")
+# groups keep their ranges. Bit-identical outputs (microbench: -0.18 us per call at m8 random).
 # m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag).
 M3_MOE_LAG = 2
 _SFA_K128_LOGGED: set = set()
-# SMALL_DECODE_MOE_ENGINE: the 8-row TP2 decode cell runs the canonical TP4 m3_moe engine with SFA_BULK + K128.
-# Kill switch TRTLLM_M31_DISABLE_SMALL_DECODE_MOE_ENGINE=1, read at import, restores the original TP2 engine at every
-# row; setting both TRTLLM_M31_DISABLE_MOE_SFA_BULK and _MOE_K128 does the same.
-_MOESK_KILLED = m31_disabled("SMALL_DECODE_MOE_ENGINE")
 _MOESK_LOGGED = [False]
 
 
@@ -366,7 +356,7 @@ def _fine_ranges(weights, total: int):
     s = 0
     acc = 0.0
     half = _S1 // 2
-    if HALFPLAN and n and max(weights) == min(weights) and total % half == 0 and total <= half * n:
+    if n and max(weights) == min(weights) and total % half == 0 and total <= half * n:
         _HALFPLAN_TAKEN[0] = True
         # equal shares of at most half a unit: boundaries on half units, so every CTA gets 0 or S1 // 2 items, every
         # split unit is halved and no range needs extending
@@ -503,10 +493,10 @@ class M3MoeState:
         num_ctas: Optional[int] = None,
         shared: bool = False,
         inter: int = INTER,
-        handoff: Optional[bool] = None,
+        handoff: bool = True,
     ):
         """``inter``: the routed intermediate per rank; this engine is built for INTER (768) only. ``handoff``: whether
-        the MOE_HANDOFF tables apply (None: HANDOFF, the kill switch; False: the plain m3_moe schedule)."""
+        the MOE_HANDOFF tables apply (False: the plain m3_moe schedule)."""
         if inter != INTER:
             raise ValueError(
                 f"m3_moe (TP4): routed intermediate {inter} per rank is not supported (only {INTER})"
@@ -545,18 +535,12 @@ class M3MoeState:
                 f"m3_moe runs at most {HIDDEN // 32} routed CTAs (one FC2 output block each), not {self.num_ctas}"
             )
         self.m = num_tokens
-        # Only K7 c1's eight-row cell has a TP2 timing win. Preserve the original
-        # TP2 implementation for other rows and when both feature kills are set.
-        self.moesk_active = (
-            num_tokens == 8
-            and not _MOESK_KILLED
-            and not (m31_disabled("MOE_SFA_BULK") and m31_disabled("MOE_K128"))
-        )
+        # Only K7 c1's eight-row cell has a TP2 timing win; the other rows keep the original TP2 implementation.
+        self.moesk_active = num_tokens == 8
         if self.moesk_active and not _MOESK_LOGGED[0]:
             _MOESK_LOGGED[0] = True
             logger.info(
-                "MiniMax-M3.1 TP2 MOESK engaged: tokens=8 runs the canonical TP4 m3_moe engine "
-                "(kill: TRTLLM_M31_DISABLE_SMALL_DECODE_MOE_ENGINE=1)"
+                "MiniMax-M3.1 TP2 MOESK engaged: tokens=8 runs the canonical TP4 m3_moe engine"
             )
         # The small-decode engine and the default engine run the same kernel file; small-decode builds also guard
         # the out store (out_store_guard below), as the TP4 target's builds of that kernel do.
@@ -566,7 +550,7 @@ class M3MoeState:
         _HALFPLAN_TAKEN[0] = False
         # One token: the trailing FC2s weigh nothing in the last phase's balance. Group 0's FC1 ranges are the same
         # for every distinct-expert count (early0).
-        self.handoff = handoff = HANDOFF if handoff is None else bool(handoff)
+        self.handoff = handoff = bool(handoff)
         lag = (LAG_BY_M[num_tokens - 1] if handoff else 0) or M3_MOE_LAG
         plan, nb_cap = make_phase_plan(
             self.num_ctas,
@@ -590,7 +574,7 @@ class M3MoeState:
             self.config["hb_repl"] = HB_REPL_BY_M[num_tokens - 1]
         if num_tokens <= LG_REPL_MAX_TOKENS:
             self.config["lg_repl"] = LG_REPL
-        elif VRPOLL and num_tokens in VRPOLL_TOKENS:
+        elif num_tokens in VRPOLL_TOKENS:
             self.config["lg_repl"] = VRPOLL_LG_REPL
             self.items.add("MOE_VRPOLL")
             from tensorrt_llm.logger import logger as _vrpoll_log
@@ -611,7 +595,7 @@ class M3MoeState:
         self.shared = shared
         # 18 KB ring stages (A scales by cp.async into the instruction layout) per token count, unless configured
         self.config["sfa_cp"] = SFA_CP_BY_M[num_tokens - 1]
-        m31_moesk.configure(self.config, m31_disabled, enabled=self.moesk_active)
+        m31_moesk.configure(self.config, enabled=self.moesk_active)
         if num_tokens not in _SFA_K128_LOGGED:
             _SFA_K128_LOGGED.add(num_tokens)
             logger.info(
@@ -659,7 +643,7 @@ class M3MoeState:
                 f"MiniMax-M3 MoE engine flat stack (TP2) off above {FLAT_MAX_TOKENS} tokens (per-m tables): "
                 f"tokens={num_tokens}"
             )
-        if num_tokens in M8_CFG_BY_M and not m31_disabled("MOE_M8CFG"):
+        if num_tokens in M8_CFG_BY_M:
             self.config.update(M8_CFG_BY_M[num_tokens])
             self.items.add("MOE_M8CFG")
         if _HALFPLAN_TAKEN[0]:

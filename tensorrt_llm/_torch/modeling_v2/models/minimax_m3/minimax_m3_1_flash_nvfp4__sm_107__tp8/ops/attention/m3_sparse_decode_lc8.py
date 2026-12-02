@@ -17,8 +17,6 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-from ...m31_switches import m31_disabled
-
 #: The TP8 geometry the kernel is compiled for: 8 query heads on one KV head.
 NUM_HEADS = 8
 HEAD_DIM = 128
@@ -30,8 +28,7 @@ SF_VEC = 16
 MX_BLOCK = 32
 WIDTH = NUM_HEADS * HEAD_DIM
 #: LC8_EXTRACT: the merge-once op dequantizes each K / V byte with fewer moves (one unpack per word, one byte permute
-#: per scale pair), the same values. Kill switch TRTLLM_M31_DISABLE_LC8_EXTRACT=1, passed as the op's extract argument.
-LC8_EXTRACT = not m31_disabled("LC8_EXTRACT")
+#: per scale pair), the same values (the op's extract argument).
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
@@ -296,14 +293,13 @@ class M3SparseDecodeLc8(OpWrapper):
         next_kv: Optional[tuple] = None,
         identity: bool = False,
         identity_step: bool = False,
-        one_div: bool = False,
     ) -> torch.Tensor:
         # merge_once: the family's copy of the op (csrc/m3/sm107Tp8SparseDecodeLc8m.cu), whose split-K merge forms the
         # 16 weights once per CTA (same values, same order: bitwise the image op's output), with LC8_EXTRACT.
         lc8 = (
             family_ops().minimax_m3_sm107_tp8_sparse_decode_lc8
             if merge_once
-            else torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8
+            else family_ops().minimax_m3_tp8_sparse_decode_lc8
         )
         # prefetch: up to two read-only tensors this target's op pulls into L2 (a hint; the image op takes none).
         # next_kv: (this layer's id buffer, the next sparse layer's, its K / V pools and block scales), target op only.
@@ -335,8 +331,7 @@ class M3SparseDecodeLc8(OpWrapper):
             *extra,
             **({"identity": True} if identity else {}),
             **({"identity_step": True} if identity_step else {}),
-            **({"one_div": True} if one_div else {}),
-            **({"extract": LC8_EXTRACT} if merge_once else {}),
+            **({"extract": True} if merge_once else {}),
         )
         return out
 
@@ -366,10 +361,9 @@ class M3SparseDecodeLc8(OpWrapper):
         next_kv: Optional[tuple] = None,
         identity: bool = False,
         identity_step: bool = False,
-        one_div: bool = False,
     ) -> torch.Tensor:
         """The BF16 ``out`` [T, 1024] the op is supposed to write: ``sparse_attention_reference`` in float64,
-        rounded once. ``linear_softmax``, ``use_pdl``, ``prewait`` and ``one_div`` do not change what is computed;
+        rounded once. ``linear_softmax``, ``use_pdl`` and ``prewait`` do not change what is computed;
         the hand-off buffers are checked separately with ``mxfp8_handoff_reference``. ``identity`` attends each token's
         first min(16, blocks) blocks (its own causal length), whatever ``topk`` holds.
         """
@@ -417,7 +411,6 @@ class M3SparseDecodeLc8(OpWrapper):
         next_kv: Optional[tuple] = None,
         identity: bool = False,
         identity_step: bool = False,
-        one_div: bool = False,
     ) -> None:
         """The inputs this op takes and answers wrongly (``m3_attn_lc8.lc8_applies`` is the target's form of the
         layout half).

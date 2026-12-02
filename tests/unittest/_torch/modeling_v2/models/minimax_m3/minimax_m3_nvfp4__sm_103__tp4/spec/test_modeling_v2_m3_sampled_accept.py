@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.spec.m3_sampled_accept import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_sampled_accept_sm103 import (  # noqa: E501
     m3_sampled_accept as op,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.spec.m3_sampled_accept_ws_words import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_sampled_accept_ws_words_sm103 import (  # noqa: E501
     m3_sampled_accept_ws_words as ws_words,
 )
 
@@ -97,6 +97,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             "a drawn token outside the nucleus"
         )
         acc = ref["accept"](drawn)
+        # Tolerance: exact; given the drawn tokens, the acceptance outputs are integers (a token-id prefix match and
+        # the row indices it selects): no floating point decides them.
         assert torch.equal(args[14], acc["accepted"])
         assert torch.equal(args[15], acc["num_accepted"])
         assert torch.equal(args[16], acc["gather_ids"])
@@ -151,17 +153,17 @@ def test_workspace_words(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert ws_words(world) == ws_words.reference(world)
 
 
-def test_guard_refuses_top_k_rows() -> None:
-    args = _case(op.CELLS[0].spec, 1)
-    top_ks = torch.full((args[0].shape[0],), 20, dtype=torch.int32, device="cuda")
-    with pytest.raises(AssertionError, match="top-k rows"):
+@pytest.mark.parametrize("bad", ["top_k_rows", "fp64_temperatures"])
+def test_guard_refuses(bad) -> None:
+    """The kernel samples temperature + top-p only, so top-k rows would be sampled without their cut; it reads the
+    sampling parameters as fp32 words, so fp64 ones would be misread."""
+    args = _case(op.CELLS[0].spec, 1 if bad == "top_k_rows" else 2)
+    kwargs, match = {}, "fp32 sampling parameters"
+    if bad == "top_k_rows":
+        kwargs["top_ks"] = torch.full((args[0].shape[0],), 20, dtype=torch.int32, device="cuda")
+        match = "top-k rows"
+    else:
+        args[2] = args[2].double()
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(*args, top_ks=top_ks)
-
-
-def test_guard_refuses_fp64_temperatures() -> None:
-    args = _case(op.CELLS[0].spec, 2)
-    args[2] = args[2].double()
-    with pytest.raises(AssertionError, match="fp32 sampling parameters"):
-        with validating(op):
-            op(*args)
+            op(*args, **kwargs)

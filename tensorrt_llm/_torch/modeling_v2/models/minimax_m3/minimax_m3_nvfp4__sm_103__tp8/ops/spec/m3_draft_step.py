@@ -11,8 +11,9 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-from .m3_shard_accept import exchange_tokens, local_argmax, make_keys
+from ....ops.spec.m3_shard_accept_sm103 import exchange_tokens, local_argmax, make_keys
 
 #: Requests (head rows) per pass, and exchange rows per call half of the workspace.
 MAX_TOKENS = 8
@@ -184,7 +185,7 @@ class M3DraftStep(OpWrapper):
         exc_w: Optional[torch.Tensor] = None,
         exp_base: int = 0,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_draft_step(
+        family_ops().minimax_m3_draft_step(
             x,
             x_rows,
             rows,

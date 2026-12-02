@@ -48,6 +48,7 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_packed_nvfp4_experts import (
     reciprocal_global_scale,
 )
@@ -108,8 +109,8 @@ def fused_projection(sparse_config) -> bool:
     """Whether the sparse layers run the five-way packed QKV + index projection.
 
     On by default: this target requires the MSA implementation and an FP8 indexer, which the packed projection needs.
-    An explicit ``fuse_qkv_index_projection`` in the deployment's sparse attention config wins, so setting it to False
-    is the kill switch (the QKV projection plus a separate MXFP8 index projection).
+    An explicit ``fuse_qkv_index_projection`` in the deployment's sparse attention config wins: False selects the QKV
+    projection plus a separate MXFP8 index projection.
     """
     if sparse_config is None:
         return False
@@ -726,10 +727,12 @@ class MiniMaxM31Weights:
         assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
         torch.cuda.synchronize()
         leftover = all_keys - consumed
-        assert leftover == expected, (
-            "checkpoint coverage: leftover keys are not exactly the unbuilt families (vision, MTP head); "
-            f"unexpected {sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
-        )
+        # MV2-EXCEPTION(routing): the tensors a checkpoint holds are known only once its weights are read.
+        if leftover != expected:
+            raise NoTarget(
+                "checkpoint coverage: leftover keys are not exactly the unbuilt families (vision, MTP head); "
+                f"unexpected {sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
+            )
 
 
 def _materialize(entry) -> torch.Tensor:
@@ -739,8 +742,11 @@ def _materialize(entry) -> torch.Tensor:
 
 def _fill(param, ckpt, index, transform, weights, d, consumed) -> None:
     keys = ckpt if isinstance(ckpt, tuple) else (ckpt,)
+    # MV2-EXCEPTION(routing): the tensors a checkpoint holds, and their shapes and dtypes, are known only once its
+    # weights are read; a checkpoint that differs from the one this target is written for declines here.
     for key in keys:
-        assert key in weights, f"checkpoint key missing: {key}"
+        if key not in weights:
+            raise NoTarget(f"checkpoint key missing: {key}")
     dst = param.data if index is None else param.data[index]
     d.dev = dst.device
     # Host tensors: a transform slices this rank's part on the host and moves only that to the device.
@@ -755,8 +761,10 @@ def _fill(param, ckpt, index, transform, weights, d, consumed) -> None:
     elif src.numel() == 1 and dst.numel() == 1:
         src = src.reshape(dst.shape)
     src = src.to(dst.device, non_blocking=True)
-    assert tuple(dst.shape) == tuple(src.shape), (ckpt, tuple(dst.shape), tuple(src.shape))
-    assert src.dtype == dst.dtype, (ckpt, src.dtype, dst.dtype)
+    if tuple(dst.shape) != tuple(src.shape) or src.dtype != dst.dtype:
+        raise NoTarget(
+            f"checkpoint {ckpt}: {tuple(src.shape)} {src.dtype}, the target reads {tuple(dst.shape)} {dst.dtype}"
+        )
     dst.copy_(src, non_blocking=True)
     consumed.update(keys)
     _release(weights, keys)
@@ -930,7 +938,9 @@ class MiniMaxM31DraftWeights:
         _fill(draft.lm_head.weight, "lm_head.weight", None, _col_w, weights, d, consumed)
         torch.cuda.synchronize()
         leftover = all_keys - consumed
-        assert leftover == expected, (
-            f"drafter checkpoint coverage: unexpected {sorted(leftover - expected)[:8]}, "
-            f"missed {sorted(expected - leftover)[:8]}"
-        )
+        # MV2-EXCEPTION(routing): the tensors a drafter checkpoint holds are known only once its weights are read.
+        if leftover != expected:
+            raise NoTarget(
+                f"drafter checkpoint coverage: unexpected {sorted(leftover - expected)[:8]}, "
+                f"missed {sorted(expected - leftover)[:8]}"
+            )

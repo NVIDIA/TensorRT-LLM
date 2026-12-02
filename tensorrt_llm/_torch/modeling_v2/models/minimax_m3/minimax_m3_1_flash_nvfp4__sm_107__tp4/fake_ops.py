@@ -76,7 +76,5 @@ def _qkv_front_fake(
 
 # The TP4 MoE-boundary post (kernels/hoist): writes out_res / out_norm / route / x4 in place.
 _in_place("minimax_m3_sm107tp4_hoist_post")
-# The fused drafter context store + advance + forward indices (dspark_tailfold TAILGLUE_A).
-_in_place("minimax_m31_tail_glue_a")
 torch.library.register_fake(f"{_NS}::minimax_m31_qkv_front")(_qkv_front_fake)
 _host_query("minimax_m31_qkv_front_max_clusters")

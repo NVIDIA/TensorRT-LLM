@@ -28,12 +28,15 @@ from typing import Optional
 
 import torch
 
-from . import m3_report
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
+
+from ...kernels import m3_report
 
 # The kernel is compiled into TensorRT-LLM (cpp/tensorrt_llm/kernels/minimaxM3/sampledAccept.cu) and called as
-# torch.ops.trtllm.minimax_m3_sampled_accept.
+# family_ops().minimax_m3_sampled_accept.
 MAX_ROWS = 48  # capacity: fixed: the kernel's built rows (decode steps)
-# The TP2 vocab shard limit of trtllm::minimax_m3_sm107tp2_sampled_accept (kMaxVs): 200064 / 2 = 100032 columns.
+# The TP2 vocab shard limit of mv2_minimax_m3_minimax_m3_nvfp4_sm_107_tp2::minimax_m3_sm107tp2_sampled_accept (kMaxVs):
+# 200064 / 2 = 100032 columns.
 MAX_VS = 100352  # capacity: fixed: the vocabulary shard bound at tp2
 
 
@@ -52,7 +55,9 @@ class SampledAcceptWorkspace:
     @classmethod
     def create(cls, mapping, device) -> "SampledAcceptWorkspace":
         words = int(
-            torch.ops.trtllm.minimax_m3_sm107tp2_sampled_accept_ws_words(max(mapping.tp_size, 1))
+            target_ops("minimax_m3_nvfp4__sm_107__tp2").minimax_m3_sm107tp2_sampled_accept_ws_words(
+                max(mapping.tp_size, 1)
+            )
         )
         if mapping.tp_size == 1:
             uc = torch.zeros(words, dtype=torch.int64, device=device)
@@ -141,16 +146,16 @@ def sampled_accept(
     offsets = offsets[:rows].long().contiguous()
     _launch(
         logits, vocab_offset, temperatures, top_ps, seeds, offsets, ws, draft_tokens, batch_idx,
-        accepted, num_accepted, gather_ids, force_total, next_new, force_vec, use_pdl, rows,
+        accepted, num_accepted, gather_ids, force_total, next_new, force_vec, use_pdl,
     )  # fmt: skip
     return accepted, num_accepted, gather_ids
 
 
 def _launch(
     logits, vocab_offset, temperatures, top_ps, seeds, offsets, ws, draft_tokens, batch_idx,
-    accepted, num_accepted, gather_ids, force_total, next_new, force_vec, use_pdl, rows,
+    accepted, num_accepted, gather_ids, force_total, next_new, force_vec, use_pdl,
 ) -> None:  # fmt: skip
-    torch.ops.trtllm.minimax_m3_sm107tp2_sampled_accept(
+    target_ops("minimax_m3_nvfp4__sm_107__tp2").minimax_m3_sm107tp2_sampled_accept(
         logits,
         int(vocab_offset),
         temperatures,
@@ -175,7 +180,7 @@ def _launch(
         bool(use_pdl),
         PREWAIT_PARAMS,
         EARLY_TRIGGER,
-        _ilp_walk(rows),
+        False,  # the one-token owner walk
     )
 
 
@@ -184,20 +189,3 @@ def _launch(
 # own wait; the same values).
 PREWAIT_PARAMS = True
 EARLY_TRIGGER = True
-# SA-PW: the owner walk takes its tokens 8 at a time (the same draw, tokens and Philox draws as the one-token walk,
-# bit for bit; -2.2..-2.5 us per call on Rubin TP2). Off in the TP2 deployment (frozen deploy value).
-ILP_WALK = False
-ILP_WALK_PATH = "m3_sampled_accept_ilp_walk"
-
-
-def _ilp_walk(rows: int) -> bool:
-    """ILP_WALK, logged once per row count as taken; off, one 'not taken' line (logged once)."""
-    if not ILP_WALK:
-        m3_report.uncovered(ILP_WALK_PATH, "the one-token owner walk (ILP_WALK off)")
-        return False
-    m3_report.taken(
-        ILP_WALK_PATH,
-        rows,
-        "the sampled verify's owner walk takes 8 tokens at a time",
-    )
-    return True

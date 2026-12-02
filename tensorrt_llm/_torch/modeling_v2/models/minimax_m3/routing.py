@@ -2,40 +2,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """Where a MiniMaxM3SparseForConditionalGeneration config lands. Read this file and you know.
 
-``route`` is one forward-reading decision: the facts that fix which code runs,
-compared against the deployments the targets below were written for. When none
-fits it raises ``NoTarget`` stating those facts. In ``auto`` the engine then
-uses the built-in MiniMax-M3 implementation; in ``require`` it raises that error.
+``route`` decides what holds for the whole family: which checkpoint this is (MiniMax-M3 NVFP4 or MiniMax-M3.1-Flash,
+from its text shape, RoPE base, sparse layout and quantization), the GPU architecture and the parallel layout. That
+picks one ModelCore; its ``check_<ModelCore>`` in ``deployment.py`` then declines, with every reason, the runtime,
+KV cache and speculation the ModelCore does not run. When nothing fits, ``route`` raises ``NoTarget`` stating what it
+saw and what the ModelCores serve. In ``auto`` the engine then uses the built-in MiniMax-M3 implementation; in
+``require`` it raises that error.
 
-The KV cache the engine runs with is part of the decision: the targets are
-written for an FP8 or NVFP4 main KV cache. The rest of their runtime (the MSA
-sparse attention implementation with an FP8 indexer) is an engine argument
-rather than a checkpoint fact, so the targets check it at construction
-(``_validate_runtime``).
+The checkpoint declares the vision-language wrapper, and the language model's shape lives in its ``text_config``, so
+that is what this tree reads. The ModelCores are text-only: they load no vision tower and refuse image input.
 
-The checkpoint declares the vision-language wrapper, and the language model's
-shape lives in its ``text_config``, so that is what this tree reads. The
-targets are text-only: they load no vision tower and refuse image input.
-
-MiniMax-M3.1-Flash has the same architecture class and text shape but another
-RoPE base, sparse attention on every layer and another quantization, so the
-MiniMax-M3 checks decline it. ``route`` then checks its own targets (sm107
-only, a standalone MiniMax DSpark drafter or no speculative decoding) before it
-raises; any other checkpoint keeps the MiniMax-M3 message.
-
+MiniMax-M3.1-Flash has the same architecture class and text shape but another RoPE base, sparse attention on every
+layer and another quantization, so the MiniMax-M3 checks decline it; any other checkpoint keeps the MiniMax-M3
+message.
 """
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from . import deployment
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -77,16 +67,22 @@ def _field(config: Any, name: str) -> Any:
     return getattr(config, name, None)
 
 
-def _layout_mismatch(text_config: Any) -> Optional[str]:
-    """Why the text model's RoPE base or sparse-attention layers are not the ones the targets build, or None."""
-    if text_config is None:
-        return None  # the shape check declines it
+def _rope_theta(text_config: Any) -> Any:
+    """The text model's RoPE base, from ``rope_theta`` or ``rope_parameters``."""
     theta = _field(text_config, "rope_theta")
     if theta is None:
         rope = _field(text_config, "rope_parameters") or {}
         theta = _field(
             rope.get("full_attention", rope) if isinstance(rope, dict) else rope, "rope_theta"
         )
+    return theta
+
+
+def _layout_mismatch(text_config: Any) -> Optional[str]:
+    """Why the text model's RoPE base or sparse-attention layers are not the ones the targets build, or None."""
+    if text_config is None:
+        return None  # the shape check declines it
+    theta = _rope_theta(text_config)
     sparse = _field(text_config, "sparse_attention_config")
     freq = None if sparse is None else _field(sparse, "sparse_attention_freq")
     # The built-in model reads use_sparse_attention=False as dense attention on every layer.
@@ -141,40 +137,13 @@ def _parallel(m) -> Optional[str]:
     return None
 
 
-def _eagle3_one_model_or_none(spec_config: Optional[Any]) -> bool:
-    """No speculation, or the one-model Eagle3 loop the target's worker extends."""
-    if spec_config is None:
-        return True
-    return (
-        isinstance(spec_config, EagleDecodingConfig)
-        and spec_config.spec_dec_mode.is_eagle3_one_model()
-    )
-
-
 # MiniMax-M3.1-Flash: the MiniMax-M3 text shape (``_SHAPE``) with a 1e7 RoPE base, sparse attention on every layer, and
-# MXFP8 dense projections with packed NVFP4 routed experts. Its speculative decoding is a standalone MiniMax DSpark
-# drafter with these target layers and geometry.
+# MXFP8 dense projections with packed NVFP4 routed experts.
 _M31_ROPE_THETA = 10_000_000
 _M31_SPARSE_ATTENTION_FREQ = (1,) * 60
 _M31_EXPERTS = ("NVFP4", "nvfp4-pack-quantized")
-_M31_DSPARK_ARCH = "DSparkMiniMaxDraftModel"
-_M31_DSPARK_GEOMETRY = dict(
-    hidden_size=6144, vocab_size=200064, num_key_value_heads=4, head_dim=128
-)
-_M31_DSPARK_TARGET_LAYERS = [3, 17, 31, 45, 59]
 # The attention-DP generation worker's sizes (DEP4 / DEP8 / DEP16).
 _M31_DEP_SIZES = (4, 8, 16)
-
-
-def _rope_theta(text_config: Any) -> Any:
-    """The text model's RoPE base, from ``rope_theta`` or ``rope_parameters``."""
-    theta = _field(text_config, "rope_theta")
-    if theta is None:
-        rope = _field(text_config, "rope_parameters") or {}
-        theta = _field(
-            rope.get("full_attention", rope) if isinstance(rope, dict) else rope, "rope_theta"
-        )
-    return theta
 
 
 def _m31_mismatch(
@@ -231,8 +200,7 @@ def _dep2ctx(m) -> bool:
 
 def _dep(m) -> bool:
     """The MiniMax-M3.1-Flash generation worker's DEP topology: one attention-DP group over every rank, with the routed
-    experts split over all of them by expert parallelism (DEP4 / DEP8 / DEP16). The DEP target checks the same at
-    construction."""
+    experts split over all of them by expert parallelism (DEP4 / DEP8 / DEP16)."""
     return bool(
         m.enable_attention_dp
         and m.world_size in _M31_DEP_SIZES
@@ -245,8 +213,7 @@ def _dep(m) -> bool:
 
 
 def _m31_topology(m) -> Optional[str]:
-    """Name the MiniMax-M3.1-Flash target topology, or None if no M3.1 target implements it (``_m31_refused``
-    checks the architecture)."""
+    """Name the MiniMax-M3.1-Flash target topology, or None if no M3.1 target implements it."""
     parallel = _parallel(m)
     if parallel in ("tp2", "tp4", "tp8"):
         return parallel
@@ -259,132 +226,15 @@ def _m31_topology(m) -> Optional[str]:
     return None
 
 
-def _m31_speculation_mismatch(spec_config: Optional[Any]) -> Optional[str]:
-    """Why the speculation is not one the M3.1 targets serve, or None when it is (none, or a standalone MiniMax DSpark
-    drafter). Read from the drafter checkpoint's ``config.json``."""
-    if spec_config is None:
-        return None
-    mode = spec_config.spec_dec_mode
-    if not (mode.use_one_engine() and mode.is_dspark()):
-        return f"speculative decoding {mode.name}, not standalone DSpark"
-    if getattr(spec_config, "draft_is_embedded_in_target", False):
-        return "a DSpark drafter embedded in the target checkpoint"
-    path = getattr(spec_config, "speculative_model", None)
-    if path is None:
-        return "no DSpark drafter checkpoint (speculative_model)"
-    try:
-        with open(Path(path) / "config.json") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError) as err:
-        return f"the DSpark drafter's config.json is not readable ({err})"
-    text = cfg.get("text_config") or {}
-
-    def field(name):
-        return text.get(name, cfg.get(name))
-
-    arches = cfg.get("architectures") or text.get("architectures") or []
-    if not arches or arches[0] != _M31_DSPARK_ARCH:
-        return f"drafter architecture {arches[:1]}, not {_M31_DSPARK_ARCH}"
-    if list(field("dspark_target_layer_ids") or []) != _M31_DSPARK_TARGET_LAYERS:
-        return f"drafter target layers {field('dspark_target_layer_ids')}, not {_M31_DSPARK_TARGET_LAYERS}"
-    for name, want in _M31_DSPARK_GEOMETRY.items():
-        if field(name) != want:
-            return f"drafter {name} {field(name)}, not {want}"
-    return None
-
-
-def _m31_drafter_window(spec_config: Any) -> Optional[int]:
-    """The DSpark drafter's attention window as its ``config.json`` declares it, or None for full attention.
-
-    A window from ``dflash_config`` (``use_swa`` with ``swa_window_size``) or from ``sliding_window`` (unless
-    ``use_sliding_window`` is false or ``layer_types`` names no sliding layer) counts.
-    """
-    path = getattr(spec_config, "speculative_model", None)
-    if path is None:
-        return None
-    try:
-        with open(Path(path) / "config.json") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        return None
-    text = cfg.get("text_config") or {}
-
-    def field(name):
-        return text.get(name, cfg.get(name))
-
-    def positive_int(value) -> bool:
-        return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-    dflash = field("dflash_config")
-    if (
-        isinstance(dflash, dict)
-        and dflash.get("use_swa")
-        and positive_int(dflash.get("swa_window_size"))
-    ):
-        return dflash["swa_window_size"]
-    window = field("sliding_window")
-    layer_types = field("layer_types")
-    if field("use_sliding_window") is False or not positive_int(window):
-        return None
-    if layer_types and not any("sliding" in str(layer_type).lower() for layer_type in layer_types):
-        return None
-    return window
-
-
-def _m31_disagg_generation(llm_args: TorchLlmArgs) -> bool:
-    """Whether this worker is a disaggregated generation worker: the generation role, or a KV cache transceiver
-    without the context role."""
-    role = os.environ.get("TRTLLM_DISAGG_ROLE", "").strip().lower()
-    if role.startswith(("generation", "gen")):
-        return True
-    return llm_args.cache_transceiver_config is not None and not role.startswith(("context", "ctx"))
-
-
-def _m31_refused(
-    llm_args: TorchLlmArgs,
-    compute_capability: Tuple[int, int],
-    topology: Optional[str],
-    kv_cache_quant_algo: Any,
-    spec_config: Optional[Any],
-) -> List[str]:
-    """What the MiniMax-M3.1-Flash targets do not run for this deployment of the M3.1 checkpoint; empty when one is
-    admitted (``topology`` names it)."""
-    from .runtime_hooks_compat import missing_defaults
-
-    refused = []
-    speculation_miss = _m31_speculation_mismatch(spec_config)
-    if speculation_miss is not None:
-        refused.append(speculation_miss)
-    if compute_capability != _SM_RUBIN:
-        refused.append("not sm107 (Rubin)")
-    if kv_cache_quant_algo not in (QuantAlgo.FP8, QuantAlgo.NVFP4):
-        refused.append("a KV cache other than FP8 or NVFP4")
-    if topology is None:
-        refused.append("a parallel layout no target runs")
-    if spec_config is not None and speculation_miss is None:
-        window = _m31_drafter_window(spec_config)
-        max_seq_len = getattr(llm_args, "max_seq_len", None)
-        windowed = window is not None and (max_seq_len is None or window < max_seq_len)
-        if (
-            windowed
-            and llm_args.enable_chunked_prefill
-            and llm_args.kv_cache_config.host_cache_size in (None, 0)
-        ):
-            refused.append(
-                f"a DSpark drafter with a {window}-token window, chunked prefill and no host KV cache, whose "
-                "separate draft pool needs a history-first resize this engine does not have"
-            )
-        if (
-            windowed
-            and topology in ("tp2", "tp4", "tp8", "dep")
-            and _m31_disagg_generation(llm_args)
-        ):
-            refused.append(
-                f"a disaggregated generation worker with a {window}-token DSpark draft window, which this engine "
-                "does not carry from the context worker"
-            )
-    refused.extend(missing_defaults())
-    return refused
+def _seen(mapping: Any, spec_config: Optional[Any], kv_cache_quant_algo: Any) -> str:
+    """The facts a refusal states: parallel layout, speculation and KV cache."""
+    return (
+        f"parallel ws={mapping.world_size} tp={mapping.tp_size} pp={mapping.pp_size} cp={mapping.cp_size} "
+        f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} "
+        f"attention_dp={mapping.enable_attention_dp}, speculative decoding "
+        f"{spec_config.spec_dec_mode.name if spec_config is not None else 'off'}"
+        f", KV cache {kv_cache_quant_algo or 'bf16'}"
+    )
 
 
 @routes("MiniMaxM3SparseForConditionalGeneration")
@@ -393,18 +243,14 @@ def route(
 ) -> type:
     """Return the target class for this deployment, or raise ``NoTarget`` saying why none fits.
 
-    Each target is imported where it is returned, so declining costs no import
+    Each target is imported where it is returned, after its check, so declining costs no import
     of modeling code.
     """
-    sparse = llm_args.sparse_attention_config or getattr(
-        model_config, "sparse_attention_config", None
-    )
+    sparse = deployment.sparse_config(model_config, llm_args)
     if sparse is not None and sparse.get_kv_cache_offload_config() is not None:
         raise NoTarget("MiniMax-M3 sparse KV offload requires the built-in MSA implementation")
     pretrained_config = model_config.pretrained_config
     mapping = model_config.mapping
-    spec_config = model_config.spec_config
-    kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     text_config = getattr(pretrained_config, "text_config", None)
     shape = (
         None
@@ -422,52 +268,28 @@ def route(
         )
     )
     quant_algo = _quant_algo(pretrained_config)
-    parallel = _parallel(mapping)
     layout_miss = _layout_mismatch(text_config)
-    speculation = _eagle3_one_model_or_none(spec_config)
-    kv_cache = kv_cache_quant_algo in (QuantAlgo.FP8, QuantAlgo.NVFP4)
+    m3 = shape == _SHAPE and layout_miss is None and quant_algo == QuantAlgo.MIXED_PRECISION
+    parallel = _parallel(mapping)
 
-    # MiniMax-M3 NVFP4 on 4 GB300s (sm103), tensor-parallel attention and
-    # experts, one-model Eagle3 or no speculative decoding.
-    if (
-        compute_capability == _SM
-        and shape == _SHAPE
-        and layout_miss is None
-        and quant_algo == QuantAlgo.MIXED_PRECISION
-        and parallel == "tp4"
-        and speculation
-        and kv_cache
-    ):
+    # MiniMax-M3 NVFP4 on 4 GB300s (sm103), tensor-parallel attention and experts.
+    if m3 and compute_capability == _SM and parallel == "tp4":
+        deployment.check_minimax_m3_nvfp4__sm_103__tp4(model_config, llm_args)
         from .minimax_m3_nvfp4__sm_103__tp4.modeling import ModelingV2MiniMaxM3Nvfp4Sm103Tp4
 
         return ModelingV2MiniMaxM3Nvfp4Sm103Tp4
 
-    # The same checkpoint on 8 GB300s over two trays (sm103), tensor-parallel
-    # attention and experts, one-model Eagle3 or no speculative decoding.
-    if (
-        compute_capability == _SM
-        and shape == _SHAPE
-        and layout_miss is None
-        and quant_algo == QuantAlgo.MIXED_PRECISION
-        and parallel == "tp8"
-        and speculation
-        and kv_cache
-    ):
+    # The same checkpoint on 8 GB300s over two trays (sm103).
+    if m3 and compute_capability == _SM and parallel == "tp8":
+        deployment.check_minimax_m3_nvfp4__sm_103__tp8(model_config, llm_args)
         from .minimax_m3_nvfp4__sm_103__tp8.modeling import ModelingV2MiniMaxM3Nvfp4Sm103Tp8
 
         return ModelingV2MiniMaxM3Nvfp4Sm103Tp8
 
-    # The same checkpoint on 2 Rubin GPUs (sm107), tensor-parallel attention and
-    # experts, one-model Eagle3 or no speculative decoding, at any batch size (decode rows 1..192).
-    if (
-        compute_capability == _SM_RUBIN
-        and shape == _SHAPE
-        and layout_miss is None
-        and quant_algo == QuantAlgo.MIXED_PRECISION
-        and parallel == "tp2"
-        and speculation
-        and kv_cache
-    ):
+    # The same checkpoint on 2 Rubin GPUs (sm107), at any batch size (decode rows 1..192).
+    if m3 and compute_capability == _SM_RUBIN and parallel == "tp2":
+        deployment.check_minimax_m3_nvfp4__sm_107__tp2(model_config, llm_args)
+        # Rejects a stale variable of a removed target before loading; it selects nothing.
         stale = [knob for knob in _REMOVED_TP2_KNOBS if knob in os.environ]
         if stale:
             raise ValueError(
@@ -478,32 +300,16 @@ def route(
 
         return ModelingV2MiniMaxM3Nvfp4Sm107Tp2
 
-    # The same checkpoint on 4 Rubin GPUs (sm107), tensor-parallel attention and
-    # experts, one-model Eagle3 or no speculative decoding.
-    if (
-        compute_capability == _SM_RUBIN
-        and shape == _SHAPE
-        and layout_miss is None
-        and quant_algo == QuantAlgo.MIXED_PRECISION
-        and parallel == "tp4"
-        and speculation
-        and kv_cache
-    ):
+    # The same checkpoint on 4 Rubin GPUs (sm107).
+    if m3 and compute_capability == _SM_RUBIN and parallel == "tp4":
+        deployment.check_minimax_m3_nvfp4__sm_107__tp4(model_config, llm_args)
         from .minimax_m3_nvfp4__sm_107__tp4.modeling import ModelingV2MiniMaxM3Nvfp4Sm107Tp4
 
         return ModelingV2MiniMaxM3Nvfp4Sm107Tp4
 
-    # The same checkpoint on 8 Rubin GPUs over two trays (sm107), tensor-parallel
-    # attention and experts, one-model Eagle3 or no speculative decoding.
-    if (
-        compute_capability == _SM_RUBIN
-        and shape == _SHAPE
-        and layout_miss is None
-        and quant_algo == QuantAlgo.MIXED_PRECISION
-        and parallel == "tp8"
-        and speculation
-        and kv_cache
-    ):
+    # The same checkpoint on 8 Rubin GPUs over two trays (sm107).
+    if m3 and compute_capability == _SM_RUBIN and parallel == "tp8":
+        deployment.check_minimax_m3_nvfp4__sm_107__tp8(model_config, llm_args)
         from .minimax_m3_nvfp4__sm_107__tp8.modeling import ModelingV2MiniMaxM3Nvfp4Sm107Tp8
 
         return ModelingV2MiniMaxM3Nvfp4Sm107Tp8
@@ -511,71 +317,69 @@ def route(
     # MiniMax-M3.1-Flash (the same architecture class and shape, another checkpoint) on Rubin GPUs (sm107): tp2 / tp4 /
     # tp8 with tensor-parallel attention and experts; the 2-rank context worker with EP2 experts and tensor-parallel
     # (tp2ctx) or attention-DP (dep2ctx) attention; the DEP4/8/16 generation worker (dep, built only when
-    # modeling_v2 is set). A standalone MiniMax DSpark drafter or no speculative decoding.
+    # modeling_v2 is set).
     if shape == _SHAPE and _m31_mismatch(pretrained_config, text_config, quant_algo) is None:
-        m31_topology = _m31_topology(mapping)
-        m31_refused = _m31_refused(
-            llm_args, compute_capability, m31_topology, kv_cache_quant_algo, spec_config
-        )
-        if not m31_refused and m31_topology == "tp2":
+        topology = _m31_topology(mapping)
+        refused = []
+        if compute_capability != _SM_RUBIN:
+            refused.append("not sm107 (Rubin)")
+        if topology is None:
+            refused.append("a parallel layout no target runs")
+        if not refused and topology == "tp2":
+            deployment.check_minimax_m3_1_flash_nvfp4__sm_107__tp2(model_config, llm_args)
             from .minimax_m3_1_flash_nvfp4__sm_107__tp2.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2,
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2
-        if not m31_refused and m31_topology == "tp4":
+        if not refused and topology == "tp4":
+            deployment.check_minimax_m3_1_flash_nvfp4__sm_107__tp4(model_config, llm_args)
             from .minimax_m3_1_flash_nvfp4__sm_107__tp4.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4,
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4
-        if not m31_refused and m31_topology == "tp8":
+        if not refused and topology == "tp8":
+            deployment.check_minimax_m3_1_flash_nvfp4__sm_107__tp8(model_config, llm_args)
             from .minimax_m3_1_flash_nvfp4__sm_107__tp8.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8,
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8
-        if not m31_refused and m31_topology == "tp2ctx":
+        if not refused and topology == "tp2ctx":
+            deployment.check_minimax_m3_1_flash_nvfp4__sm_107__tp2ctx(model_config, llm_args)
             from .minimax_m3_1_flash_nvfp4__sm_107__tp2ctx.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx,
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx
-        if not m31_refused and m31_topology == "dep2ctx":
+        if not refused and topology == "dep2ctx":
+            deployment.check_minimax_m3_1_flash_nvfp4__sm_107__dep2ctx(model_config, llm_args)
             from .minimax_m3_1_flash_nvfp4__sm_107__dep2ctx.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx,
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx
-        if not m31_refused and m31_topology == "dep":
+        if not refused and topology == "dep":
+            deployment.check_minimax_m3_1_flash_nvfp4__sm_107__dep(model_config, llm_args)
             from .minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
         raise NoTarget(
-            f"MiniMax-M3.1-Flash: {'; '.join(m31_refused)}; got compute capability {compute_capability}, parallel "
-            f"ws={mapping.world_size} tp={mapping.tp_size} pp={mapping.pp_size} cp={mapping.cp_size} "
-            f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} "
-            f"attention_dp={mapping.enable_attention_dp}, speculative decoding "
-            f"{spec_config.spec_dec_mode.name if spec_config is not None else 'off'}"
-            f", KV cache {kv_cache_quant_algo or 'bf16'}; the MiniMax-M3.1-Flash targets run on sm107 (Rubin) "
-            "with 2, 4 or 8 ranks of tensor-parallel attention and experts, 2 ranks of tensor-parallel or "
-            "attention-DP attention with EP2 experts (the context worker), or attention DP with expert "
-            "parallelism over 4, 8 or 16 ranks, with a standalone MiniMax DSpark drafter or no speculative "
-            "decoding, and an FP8 or NVFP4 KV cache"
+            f"MiniMax-M3.1-Flash: {'; '.join(refused)}; got compute capability {compute_capability}, "
+            f"{_seen(mapping, model_config.spec_config, engine_kv_cache_quant_algo(model_config, llm_args))}; "
+            "the MiniMax-M3.1-Flash targets run on sm107 (Rubin) with 2, 4 or 8 ranks of tensor-parallel attention "
+            "and experts, 2 ranks of tensor-parallel or attention-DP attention with EP2 experts (the context "
+            "worker), or attention DP with expert parallelism over 4, 8 or 16 ranks"
         )
 
     raise NoTarget(
         f"compute capability {compute_capability}, text_config shape {shape}"
         f"{f' ({layout_miss})' if layout_miss else ''}, "
-        f"quantization {quant_algo.name if quant_algo is not None else 'none'}, parallel "
-        f"ws={mapping.world_size} tp={mapping.tp_size} pp={mapping.pp_size} cp={mapping.cp_size} "
-        f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} "
-        f"attention_dp={mapping.enable_attention_dp}, speculative decoding "
-        f"{spec_config.spec_dec_mode.name if spec_config is not None else 'off'}"
-        f", KV cache {kv_cache_quant_algo or 'bf16'}; the "
+        f"quantization {quant_algo.name if quant_algo is not None else 'none'}, "
+        f"{_seen(mapping, model_config.spec_config, engine_kv_cache_quant_algo(model_config, llm_args))}; the "
         "minimax_m3 targets are the MiniMax-M3 NVFP4 checkpoint on sm103 (GB300) with 4 or 8 ranks, or on sm107 "
-        "(Rubin) with 2, 4 or 8 ranks, of tensor-parallel attention and experts, with one-model Eagle3 or no "
-        "speculative decoding, and an FP8 or NVFP4 KV cache"
+        "(Rubin) with 2, 4 or 8 ranks, of tensor-parallel attention and experts"
     )

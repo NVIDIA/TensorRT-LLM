@@ -39,12 +39,13 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cach
     fp8_e4m3_saturate,
 )
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_version
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.quantization.mode import QuantMode
 
-from . import m3_fullctx_decode as fullctx
+from ...kernels import m3_fullctx_decode as fullctx
 from . import m3_report
 
 # With PDL, the fused RoPE launch takes the maximum shared-memory carveout so the drafter decode's large-smem CTAs
@@ -208,7 +209,7 @@ class M3DrafterFullCtxFmha(FlashInferTrtllmGenFmha):
             device=attention_input.device,
         )
 
-        torch.ops.trtllm.minimax_m3_sm107tp4_drafter_rope_fp8_kv(
+        family_ops().minimax_m3_sm107tp4_drafter_rope_fp8_kv(
             attention_input,
             attn.rotary_cos_sin,
             params.sequence_lengths,

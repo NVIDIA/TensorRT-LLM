@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): differs from minimax_m3_nvfp4__sm_107__tp4/ops/m3_drafter_attn.py only in the TP width in the
+# drafter RoPE / FP8-KV op name and its error text; not merged because it runs this ModelCore's ops/m3_fullctx_decode (8
+# query heads per rank), which differs from the TP4 one.
 """The Eagle3 drafter layer's decode attention on Rubin: ``M3DrafterFullCtxFmha``.
 
 The drafter layer is a plain ``TrtllmAttention`` over its own FP8 paged cache (the full context, every draft pass).
@@ -44,6 +47,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate as fp8_e4m3_saturate,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention import (
     drafter as _drafter_shared,
 )
@@ -87,7 +91,7 @@ class M3DrafterFullCtxFmha(DrafterFullCtxBase):
     GEOMETRY_ERROR = "not the TP8 FP8 drafter geometry"
 
     def _launch_rope(self, *args) -> None:
-        torch.ops.trtllm.minimax_m3_sm107tp8_drafter_rope_fp8_kv(*args, ROPE_CARVEOUT)
+        family_ops().minimax_m3_sm107tp8_drafter_rope_fp8_kv(*args, ROPE_CARVEOUT)
 
     def __init__(
         self,

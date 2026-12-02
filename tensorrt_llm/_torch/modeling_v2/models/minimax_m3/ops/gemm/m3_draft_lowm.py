@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate: the M3.1 TP2 / TP4 drafters' low-M GEMM op runs the M3.1 split-K copy (kernels/m3_lowm_splitk); the
+# M3 TP4 op runs kernels/gemm/m3_lowm_splitk. The two kernel copies differ (see their headers), so the ops wrap
+# different kernels.
 """BF16 x BF16 -> BF16 low-M GEMM of the Eagle3 drafter's linears at fixed FlashInfer tactics (SM10x)."""
 
 from __future__ import annotations

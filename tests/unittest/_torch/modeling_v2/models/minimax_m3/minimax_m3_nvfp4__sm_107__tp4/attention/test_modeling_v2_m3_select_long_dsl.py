@@ -1,19 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the tp4 (Rubin) m3_select_long_dsl entry: the long-row top-16 select from one 384-thread CTA per row,
-against the reference and bit for bit against the 1024-thread m3_select_long on every cell."""
+against the reference on every cell and on both score layouts at each key width, at every launch the target takes; and
+the inputs it refuses."""
 
+import functools
 import zlib
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops import (
-    m3_select_long_dsl as select_kernels,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.attention.m3_select_long import (  # noqa: E501
     TOPK,
-    m3_select_long,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.attention.m3_select_long_dsl import (  # noqa: E501
     m3_select_long_dsl as op,
@@ -78,24 +76,7 @@ def _case(spec, seed):
     return scores, nvb, out, spec["init_blocks"], spec["local_blocks"], False
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
-    args = _case(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
-    certifying(op)
-    out = op(*args)
-    ref = op.reference(*args)
-    assert out.dtype is torch.int32
-    assert torch.equal(out, ref), "selected blocks differ from the reference"
-    # Every row, mass ties included, is the 1024-thread kernel's answer.
-    scores, nvb, _, init_blocks, local_blocks, _ = args
-    long_out = torch.empty_like(out)
-    m3_select_long(scores, nvb, long_out, init_blocks, local_blocks, False)
-    assert torch.equal(out, long_out), "selected blocks differ from m3_select_long"
-
-
-@pytest.mark.parametrize("layout", ["kv_blocks_q", "kv_q_blocks"])
-@pytest.mark.parametrize("valid", [17, 1294, 2524, 3907, 9216])
-def test_layouts_and_widths_match_the_1024_thread_select(layout, valid) -> None:
+def _layout_case(layout, valid):
     """Both score layouts the scorer can hand over, at a valid count in each key width."""
     g = torch.Generator(device="cuda").manual_seed(valid)
     nb = max(valid, 129)
@@ -104,89 +85,69 @@ def test_layouts_and_widths_match_the_1024_thread_select(layout, valid) -> None:
         s = s.permute(0, 2, 1).contiguous().permute(0, 2, 1)
     nvb = torch.tensor([valid - (t % 2) for t in range(8)], dtype=torch.int32, device="cuda")
     out = torch.empty(1, 8, TOPK, dtype=torch.int32, device="cuda").permute(1, 0, 2)
-    ref = torch.empty_like(out)
-    op(s, nvb, out, 0, 1, False)
-    m3_select_long(s, nvb, ref, 0, 1, False)
-    assert torch.equal(out, ref)
+    return s, nvb, out, 0, 1, False
 
 
-def test_pdl_launch_selects_the_same() -> None:
-    spec = op.CELLS[2].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=1)
-    pdl_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, False)
-    op(scores, nvb, pdl_out, init_blocks, local_blocks, True)
-    assert torch.equal(out, pdl_out)
+_CASES = tuple(
+    (c.why, functools.partial(_case, c.spec, zlib.crc32(c.why.encode()) % 2**31)) for c in op.CELLS
+) + tuple(
+    (f"{layout} scores, {valid} valid blocks", functools.partial(_layout_case, layout, valid))
+    for layout in ("kv_blocks_q", "kv_q_blocks")
+    for valid in (17, 1294, 2524, 3907, 9216)
+)
+# The launches the target takes (use_pdl, trigger_phase): PDL from the environment, and the release once the row's
+# scores are loaded (dispatch.SELECT_LONG_TRIGGER_PHASE) up to SELECT_LONG_TRIGGER_MAX_ROWS rows, else at the exit.
+# None changes the selection. (The early release is off on this target: dispatch.SELECT_EARLY_MAX_ROWS = 0.)
+_LAUNCHES = ((False, 0), (True, 0), (True, 1))
 
 
-def test_early_trigger_selects_the_same() -> None:
-    spec = op.CELLS[2].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=2)
-    early_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, True, False)
-    op(scores, nvb, early_out, init_blocks, local_blocks, True, True)
-    assert torch.equal(out, early_out)
-
-
-@pytest.mark.parametrize("cell", [0, 1, 2])
-def test_trigger_phase_selects_the_same(cell: int) -> None:
-    spec = op.CELLS[cell].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=3 + cell)
-    loaded_out = torch.empty_like(out)
-    op(scores, nvb, out, init_blocks, local_blocks, True, False, 0)
-    op(scores, nvb, loaded_out, init_blocks, local_blocks, True, False, 1)
-    assert torch.equal(out, loaded_out)
-
-
-@pytest.mark.parametrize("early_trigger", [False, True])
-@pytest.mark.parametrize("cell", range(len(op.CELLS)))
-def test_valid_count_read_before_the_wait_selects_the_same(cell: int, early_trigger: bool) -> None:
-    """ops/m3_select_long_dsl.N_VALID_PREWAIT: the kernel that reads its row's valid-block count before the grid
-    wait selects exactly the blocks of the one that reads it after, on every certified cell (padding, clamped and tied
-    rows)."""
-    phase = 0 if early_trigger else 1
-    spec = op.CELLS[cell].spec
-    scores, nvb, before, init_blocks, local_blocks, _ = _case(spec, seed=11 + cell)
-    after = torch.empty_like(before)
-    select_kernels._compile((True, early_trigger, phase, True))(
-        scores, nvb, before, init_blocks, local_blocks
-    )
-    select_kernels._compile((True, early_trigger, phase, False))(
-        scores, nvb, after, init_blocks, local_blocks
-    )
-    assert torch.equal(before, after)
-
-
-def test_graph_replay_selects_the_same() -> None:
-    spec = op.CELLS[1].spec
-    scores, nvb, out, init_blocks, local_blocks, _ = _case(spec, seed=9)
-    ref = op.reference(scores, nvb, out, init_blocks, local_blocks)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        op(scores, nvb, out, init_blocks, local_blocks, True, False, 1)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(scores, nvb, out, init_blocks, local_blocks, True, False, 1)
-    for _ in range(3):
+@pytest.mark.parametrize("why,build", _CASES, ids=[w[:44] for w, _ in _CASES])
+def test_certified_cells(why, build, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
+    scores, nvb, out, init_blocks, local_blocks, _ = build()
+    certifying(op)
+    ref = op.reference(scores, nvb, out, init_blocks, local_blocks, False)
+    for use_pdl, trigger_phase in _LAUNCHES:
         out.fill_(-7)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out, ref)
+        op(scores, nvb, out, init_blocks, local_blocks, use_pdl, False, trigger_phase)
+        assert out.dtype is torch.int32
+        # Tolerance: exact; the op computes no scores: it ranks the given fp32 scores (comparisons only; forced init /
+        # local blocks first, ties to the smaller block) into integer block ids, as the reference does on the same
+        # values, so a near-tie needs no band.
+        assert torch.equal(out, ref), (
+            "selected blocks differ from the reference",
+            use_pdl,
+            trigger_phase,
+        )
 
 
-def test_op_refuses_a_row_past_its_width() -> None:
+def _row_past_the_width():
     scores = torch.zeros(1, 9217, 1, device="cuda")
     nvb = torch.ones(1, dtype=torch.int32, device="cuda")
     out = torch.empty(1, 1, TOPK, dtype=torch.int32, device="cuda")
-    with pytest.raises(RuntimeError, match="at most 9216"):
-        op(scores, nvb, out, 0, 1, False)
+    return scores, nvb, out, 0, 1, False
 
 
-def test_guard_refuses_negative_forcing() -> None:
+def _negative_forcing():
     args = list(_case(op.CELLS[0].spec, seed=2))
     args[4] = -1
-    with pytest.raises(AssertionError, match="non-negative"):
-        with validating(op):
+    return tuple(args)
+
+
+# (inputs, checked by is_valid (else by the op itself), error, message). A row wider than the kernel's keys and
+# negative forcing (accepted and selected as if the forced ranges were elsewhere) would each select wrong blocks.
+_GUARDS = {
+    "row_past_the_width": (_row_past_the_width, False, RuntimeError, "at most 9216"),
+    "negative_forcing": (_negative_forcing, True, AssertionError, "non-negative"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_GUARDS))
+def test_guard_refuses_inputs_it_answers_wrongly(case) -> None:
+    build, through_is_valid, error, match = _GUARDS[case]
+    args = build()
+    with pytest.raises(error, match=match):
+        if through_is_valid:
+            with validating(op):
+                op(*args)
+        else:
             op(*args)

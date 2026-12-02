@@ -13,11 +13,14 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.embedding.decode_embe
     embedding_firstnorm_reference as _embedding_reference,
 )
 
-from ..embedding_firstnorm.op import DecodeEmbedding, m3_embed_norm
+from ....ops.embedding_firstnorm.op_sm107 import DecodeEmbedding, m3_embed_norm
 
-__all__ = ["DecodeEmbedding", "m3_embedding_firstnorm"]
+__all__ = ["DecodeEmbedding", "MAX_ROWS", "m3_embedding_firstnorm"]
 
 VOCAB = 200064  # MiniMax-M3's vocabulary; the decode table is the full (replicated) embedding
+# The row cap this target passes to the family host op (ops/embedding_firstnorm/op_sm107, default 8): the decode
+# layer's 1..8 rows and the batch-4 / batch-8 plans' 9..32 (one CTA per row).
+MAX_ROWS = 32  # capacity: fixed: the kernel's built rows (decode steps)
 
 
 class M3EmbeddingFirstnorm(OpWrapper):
@@ -76,7 +79,25 @@ class M3EmbeddingFirstnorm(OpWrapper):
         out: torch.Tensor,
         use_pdl: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        return m3_embed_norm(ids, table, weight, eps, raw, out, use_pdl)
+        return m3_embed_norm(ids, table, weight, eps, raw, out, use_pdl, MAX_ROWS)
+
+    def is_valid(
+        self,
+        ids: torch.Tensor,
+        table: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        raw: torch.Tensor,
+        out: torch.Tensor,
+        use_pdl: bool = True,
+    ) -> None:
+        """The kernel is compiled with ``assumed_align=16`` and moves 128-bit vectors, and the compile carries no
+        alignment check: a table, weight or output that does not start on a 16-byte boundary is read or written
+        misaligned (a fault or wrong rows)."""
+        for name, t in (("table", table), ("weight", weight), ("raw", raw), ("out", out)):
+            assert t.data_ptr() % 16 == 0, (
+                f"{name} must start on a 16-byte boundary (the kernel assumes it)"
+            )
 
     def reference(
         self,

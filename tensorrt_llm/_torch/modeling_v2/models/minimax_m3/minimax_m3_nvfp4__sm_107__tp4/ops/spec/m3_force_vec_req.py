@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.spec.m3_force_vec import (
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.m3_force_vec import (
     force_vec_req_kernel,
 )
 
@@ -20,7 +20,7 @@ class M3ForceVecReq(OpWrapper):
     64 are compiled at warmup).
 
     Only the forced-acceptance testing knob (``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`` with a fractional part)
-    runs it, with ``FORCE_AL_PER_REQUEST``.
+    runs it (``M3Eagle3Worker._m3_force_vec`` with the requests' KV lengths).
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -50,6 +50,23 @@ class M3ForceVecReq(OpWrapper):
             BLOCK=block,
         )
         return out
+
+    def is_valid(
+        self, pool, keys, out, batch_size, base_total, max_total, frac, key_stride, pool_mask, block
+    ) -> None:
+        """As ``M3ForceVec.is_valid``, and the request keys are read packed (``keys + slot``)."""
+        assert batch_size <= block, (
+            f"{batch_size} rows but one block of {block} slots: the rest are never written"
+        )
+        assert out.is_contiguous() and out.numel() >= batch_size, (
+            "out must hold batch_size packed rows"
+        )
+        assert keys.is_contiguous() and keys.numel() >= batch_size, (
+            "keys must hold batch_size packed keys"
+        )
+        assert pool.is_contiguous() and 0 <= pool_mask < pool.numel(), (
+            "pool_mask must index the packed pool"
+        )
 
     def reference(
         self, pool, keys, out, batch_size, base_total, max_total, frac, key_stride, pool_mask, block

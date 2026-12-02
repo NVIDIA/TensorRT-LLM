@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TP2CTX_GEN_FINALIZE: the TRTLLM-gen NVFP4 runner's unfinalized parts finalized with the shared expert's add by the
-native op equal, bit for bit, the runner's own finalize followed by shared_output.add_(routed_output); on the TEP2 CTX
-expert shard (64 local experts of 128, top-4, INTER 3072) with in-kernel MiniMax2 routing, at decode-to-prefill rows."""
+"""TP2CTX_GEN_FINALIZE: the TRTLLM-gen NVFP4 runner's unfinalized parts finalized with the shared expert's add
+(``modeling._gen_finalize``) against the runner's own finalize followed by shared_output.add_(routed_output), within
+BF16 rounding; on the TEP2 CTX expert shard (64 local experts of 128, top-4, INTER 3072) with in-kernel MiniMax2
+routing, at decode-to-prefill rows, into a new tensor and (TP2CTX_SP_ADDOUT) into the SP boundary's slot."""
 
 from types import SimpleNamespace
 
@@ -10,7 +11,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
-from tensorrt_llm._utils import get_sm_version
+
+__extra_import_path__ = ["../../.."]
+from _validating import assert_within_ulp  # noqa: E402 — needs the path declared above
 
 H, INTER, E, E_LOCAL, TOP_K = 6144, 3072, 128, 64, 4
 MINIMAX2_ROUTING = 5
@@ -18,9 +21,7 @@ ROUTED_SCALING = 2.0
 FC31_INPUT_SCALE = 448.0 * 6.0 / 8.0
 FC2_INPUT_SCALE = 448.0 * 6.0 / 24.0
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 107, reason="SM107 (Rubin) only"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 
 
 def _rand_e4m3(shape, gen):
@@ -79,72 +80,14 @@ def _moe(ex, x, logits, do_finalize):
     return out
 
 
-@pytest.mark.parametrize("rows", [37, 2560, 16384])
-def test_gen_finalize_bitwise(experts, rows):
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2ctx import (  # noqa: E501
-        modeling,
-    )
-
-    assert hasattr(family_ops(), "minimax_m31_moe_finalize"), (
-        "the family library lacks minimax_m31_moe_finalize"
-    )
-    gen = torch.Generator(device="cuda").manual_seed(rows)
-    x = torch.randn(rows, H, device="cuda", generator=gen).to(torch.bfloat16)
-    logits = torch.randn(rows, E, device="cuda", generator=gen).float()
-    shared = (0.5 * torch.randn(rows, H, device="cuda", generator=gen)).to(torch.bfloat16)
-    finalized = _moe(experts, x, logits, True)
-    finalized = finalized[0] if isinstance(finalized, (list, tuple)) else finalized
-    parts = _moe(experts, x, logits, False)
-    ref = shared.clone().add_(finalized)
-    got = modeling._gen_finalize(rows, parts, shared.clone())
-    assert got.dtype == torch.bfloat16 and got.shape == (rows, H)
-    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
-
-
-def _finalize_operands(rows, w_dtype, ld, drop, seed):
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    pairs = rows * TOP_K
-    fc2 = torch.randn(pairs, ld, device="cuda", generator=gen).to(torch.bfloat16)[:, :H]
-    weights = torch.rand(rows, TOP_K, device="cuda", generator=gen).to(w_dtype)
-    idx = torch.randperm(pairs, device="cuda", generator=gen).to(torch.int32).view(rows, TOP_K)
-    if drop:
-        idx[torch.rand(rows, TOP_K, device="cuda", generator=gen) < 0.2] = -1
-    shared = (0.5 * torch.randn(rows, H, device="cuda", generator=gen)).to(torch.bfloat16)
-    return fc2, weights, idx.contiguous(), shared
-
-
-@pytest.mark.parametrize("cfg", [-1, 7])
+# MV2-EXCEPTION(unit-test): ModelCore configuration test: the TEP2 CTX expert shard's runner parts (their layout and
+# MiniMax2 routing) through this target's _gen_finalize, against the runner's own finalize + shared add
 @pytest.mark.parametrize(
-    "rows,w_dtype,ld,drop,with_shared",
-    [
-        (37, torch.bfloat16, H, True, True),
-        (2560, torch.float32, H + 64, True, True),
-        (2560, torch.float32, H, False, False),
-    ],
+    "rows,into_slot",
+    [(37, False), (2560, False), (16384, False), (448, True), (16384, True)],
+    ids=["new-37", "new-2560", "new-16384", "slot-448", "slot-16384"],
 )
-def test_finalize_into_matches_native_op(cfg, rows, w_dtype, ld, drop, with_shared):
-    import tensorrt_llm._torch.custom_ops  # noqa: F401
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import (
-        m31_moe_finalize_out as fin,
-    )
-
-    assert hasattr(family_ops(), "minimax_m31_moe_finalize"), (
-        "the family library lacks minimax_m31_moe_finalize"
-    )
-    fc2, weights, idx, shared = _finalize_operands(rows, w_dtype, ld, drop, rows + cfg)
-    shared = shared if with_shared else None
-    ref = family_ops().minimax_m31_moe_finalize(fc2, weights, idx, shared, cfg)
-    out = torch.full((rows, H), float("nan"), dtype=torch.bfloat16, device="cuda")
-    assert fin.outside_contract(fc2, weights, idx, shared, out, cfg) is None
-    assert fin.finalize_into(fc2, weights, idx, shared, out, cfg), fin.failure(
-        0, w_dtype, TOP_K, with_shared, cfg
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
-
-
-@pytest.mark.parametrize("rows", [448, 16384])
-def test_gen_finalize_into_slot_bitwise(experts, rows):
+def test_gen_finalize_against_the_runner(experts, rows, into_slot):
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2ctx import (  # noqa: E501
         modeling,
     )
@@ -160,7 +103,16 @@ def test_gen_finalize_into_slot_bitwise(experts, rows):
     finalized = finalized[0] if isinstance(finalized, (list, tuple)) else finalized
     parts = _moe(experts, x, logits, False)
     ref = shared.clone().add_(finalized)
-    slot = torch.empty(rows, H, dtype=torch.bfloat16, device="cuda")
-    got = modeling._gen_finalize(rows, parts, shared.clone(), out=slot)
-    assert got.data_ptr() == slot.data_ptr()
-    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+    if into_slot:
+        slot = torch.empty(rows, H, dtype=torch.bfloat16, device="cuda")
+        got = modeling._gen_finalize(rows, parts, shared.clone(), out=slot)
+        # The slot kernel ran (a declined slot falls back to the native op's new tensor).
+        assert got.data_ptr() == slot.data_ptr()
+    else:
+        got = modeling._gen_finalize(rows, parts, shared.clone())
+    assert got.dtype == torch.bfloat16 and got.shape == (rows, H)
+    # Tolerance: element_ulp=4, rms_ulp=0.5 (units of 2^-8 of each row's largest magnitude): both sides sum the top-4
+    # weighted BF16 rows in fp32 (exact products), round to BF16, then add the shared row with a second BF16 rounding;
+    # a different fp32 order moves each sum by at most 4 * 2^-24 of the row scale, so each rounding by at most one ulp
+    # of the element (two units). A misread part (a wrong pair, weight or row) is a whole term.
+    assert_within_ulp(got, ref, element_ulp=4.0, rms_ulp=0.5)

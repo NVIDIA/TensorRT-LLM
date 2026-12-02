@@ -45,7 +45,7 @@ constexpr int kMaxDevices = 64;
 // .minnctapersm ignored" for (768, 2) on sm_107a), so two 768-thread ring CTAs never share an SM there, whatever the
 // registers (36-40 in the sm_100f cubin) or the shared memory (75.7 KB of 227 KB): the occupancy API reports one CTA
 // per SM. A deeper ring (4, 6 or 8 stages: 6 = the 2 x 3 rows the two-CTA design planned, 147 KB at hidden 6144) puts
-// more rows in flight per SM, when the per-block shared-memory opt-in holds it, with the maximum shared-memory
+// more rows in flight per SM, when the per-block shared-memory optin holds it, with the maximum shared-memory
 // carveout. The depth only moves where a row lands in shared memory (stage = consumed % stages, parity =
 // consumed / stages); the rows, their order per CTA, the grid and every arithmetic step are unchanged, so every output
 // is the three-stage launch's, bit for bit. Where the thread limit admits two CTAs per SM (sm_100 / sm_103: 2048
@@ -55,7 +55,7 @@ constexpr int kMaxDevices = 64;
 // measured no faster.
 constexpr int kCbnqL6DefaultStages = 3;
 // Static shared memory of the kernel (cuobjdump: 1152 bytes, the block-reduce scratch included) with headroom; the ring
-// depth steps down until dynamic + this bound fits the per-block opt-in.
+// depth steps down until dynamic + this bound fits the per-block optin.
 constexpr int kCbnqStaticSmemBound = 2048;
 // Shared memory the driver reserves per resident CTA (cudaDevAttrReservedSharedMemoryPerBlock on sm_10x).
 constexpr int kCbnqReservedSmemPerCta = 1024;
@@ -99,7 +99,7 @@ bool cbnqP2Supported(int hidden)
     return hidden % 512 == 0 && hidden / (kCbnqP2Chunks * kCbnqPacked) <= kCbnqP2MaxThreads;
 }
 
-//! SM count, compute-capability major, per-block shared-memory opt-in and (optionally) resident threads and shared
+//! SM count, compute-capability major, per-block shared-memory optin and (optionally) resident threads and shared
 //! memory per SM of the current device (cached per device).
 cudaError_t deviceShape(
     int* device, int* sms, int* major, int* smemMax, int* threadsPerSm = nullptr, int* smemPerSm = nullptr)
@@ -155,7 +155,7 @@ cudaError_t deviceShape(
 }
 
 //! The ring depth a one-chunk launch uses: `requested`, stepped down (8 -> 6 -> 4 -> 3) until the ring fits the
-//! per-block opt-in and the CTAs the thread limit admits per SM (at most kCbnqMinBlocks) still fit the SM's shared
+//! per-block optin and the CTAs the thread limit admits per SM (at most kCbnqMinBlocks) still fit the SM's shared
 //! memory, so the depth never lowers the resident CTAs. Three stages (the previous launch) are always taken.
 int cbnqLaunchStages(int requested, bool add, int hidden, int smemMax, int threadsPerSm, int smemPerSm)
 {
@@ -309,7 +309,7 @@ cudaError_t dispatchFlavor(
 
 //! CBNQ_P2: launch shape of one P2 flavor at ring depth kStages, then the launch itself unless `launch` is false.
 //! Sets `*declined` (and launches nothing) when the device does not hold kCbnqP2MinBlocks of these CTAs per SM (or
-//! the ring does not fit the per-block opt-in); the caller then takes another form. The occupancy is cached per
+//! the ring does not fit the per-block optin); the caller then takes another form. The occupancy is cached per
 //! (instantiation, device, hidden) as in runFlavor.
 template <int kStages, bool kAdd, bool kNorm, bool kMx, bool kF32, bool kFp4>
 cudaError_t runFlavorP2(CtxBoundaryNormQuantParams const& p, bool enablePdl, cudaStream_t stream, bool launch,
@@ -513,7 +513,7 @@ bool aligned16(void const* p)
 // CTA per SM (sm_107) and the hidden size splits into whole 32-chunk warps per half (cbnqP2Supported), the fold runs
 // ctxBoundaryTopkNormQuantDualKernel (ctxBoundaryTopkNormQuantDualSm107.cuh): the same CTA, grid and ring, two
 // hidden / 16-thread row groups with two chunks per thread, every output bit for bit the one-group fold's. The params'
-// dual = false (the CBNQ_TOPK_DUAL kill switch) keeps the one-group fold.
+// dual = false keeps the one-group fold.
 
 //! Whether the fold takes the dual-group form on this device and hidden size (with `enabled` the params' dual).
 bool cbnqTopkDualForm(bool enabled, int hidden, int threadsPerSm)
@@ -524,7 +524,7 @@ bool cbnqTopkDualForm(bool enabled, int hidden, int threadsPerSm)
 //! DEP2CTX_TOPK_FOLD: launch shape of one fold flavor (as runFlavor: CTAs per SM from the occupancy API with the
 //! ring's dynamic shared memory, cached per device and hidden size; the maximum shared-memory carveout, since one
 //! 768-thread CTA holds a ~218 KB ring), then the launch itself unless `launch` is false. The ring is kStages deep
-//! when it fits the per-block opt-in, else cudaErrorNotSupported.
+//! when it fits the per-block optin, else cudaErrorNotSupported.
 template <int kStages, bool kNorm, bool kDual>
 cudaError_t runTopkFlavor(CtxBoundaryTopkNormQuantParams const& p, bool enablePdl, cudaStream_t stream, bool launch,
     int* ctasPerSm, int* gridOut, int* smemOut)
@@ -666,35 +666,10 @@ cudaError_t invokeCtxBoundaryNormQuant(CtxBoundaryNormQuantParams const& params,
     return dispatch(params, cbnqLaunchChoice(params), enablePdl, stream, /*launch=*/true, nullptr, nullptr, nullptr);
 }
 
-cudaError_t ctxBoundaryNormQuantLaunchShape(
-    CtxBoundaryNormQuantParams const& params, int* ctasPerSm, int* grid, int* smemBytes)
-{
-    return dispatch(params, cbnqLaunchChoice(params), false, nullptr, /*launch=*/false, ctasPerSm, grid, smemBytes);
-}
-
-cudaError_t ctxBoundaryNormQuantLaunchForm(CtxBoundaryNormQuantParams const& params, int* chunksPerThread,
-    int* ctasPerSm, int* grid, int* smemBytes, int* stages)
-{
-    return dispatch(params, cbnqLaunchChoice(params), false, nullptr, /*launch=*/false, ctasPerSm, grid, smemBytes,
-        chunksPerThread, stages);
-}
-
 cudaError_t invokeCtxBoundaryTopkNormQuant(
     CtxBoundaryTopkNormQuantParams const& params, bool enablePdl, cudaStream_t stream)
 {
     return dispatchTopk(params, params.dual, enablePdl, stream, /*launch=*/true, nullptr, nullptr, nullptr);
-}
-
-cudaError_t ctxBoundaryTopkNormQuantLaunchShape(
-    CtxBoundaryTopkNormQuantParams const& params, int* ctasPerSm, int* grid, int* smemBytes)
-{
-    return dispatchTopk(params, params.dual, false, nullptr, /*launch=*/false, ctasPerSm, grid, smemBytes);
-}
-
-cudaError_t ctxBoundaryTopkNormQuantLaunchForm(
-    CtxBoundaryTopkNormQuantParams const& params, int* dual, int* ctasPerSm, int* grid, int* smemBytes)
-{
-    return dispatchTopk(params, params.dual, false, nullptr, /*launch=*/false, ctasPerSm, grid, smemBytes, dual);
 }
 
 } // namespace kernels::minimaxM31

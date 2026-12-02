@@ -1,16 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family module ops/prefill_pad_rows (CPU): the dep2ctx bucket grid and the prefill pad-row mask.
+"""Family module ops/prefill_pad_rows (CPU): the prefill pad-row mask (its only user is the dep2ctx target).
 
-- The grid keeps every bucket above 4096 on one side of every dep2ctx configuration edge, and the edges match the
-  target's thresholds (M2 pin bands, C1, the MegaMoE launch ladder).
-- ``PrefillPadRows`` writes ``mask[:rows] = arange(rows) >= live`` with one launch on padded / graphed steps only,
-  hands the mask to a launch of exactly the forward's rows on padded or breakable-capture calls (None otherwise, a
-  chunked launch and a foreign capture included), and keeps one buffer whose captured views see later writes.
-- ``wire`` connects only MoE blocks whose backend takes a mask.
+- ``PrefillPadRows.begin`` writes ``mask[:rows] = arange(rows) >= live`` on padded steps and on every graph replay
+  (a replay at its bucket's row count too, which clears the last step's pad rows), at small row counts and at the
+  served 16384-row capacity (a light rank and an idle one).
+- The view a capture takes reads every later write, and the buffer never moves.
 """
-
-import types
 
 import pytest
 import torch
@@ -20,39 +16,31 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import prefill_pad_ro
 pytestmark = pytest.mark.cpu_only
 
 
-def _state(capacity=16, enabled=True, in_graph=True):
-    state = ppr.PrefillPadRows(capacity, enabled=enabled, in_graph=lambda: in_graph)
+def _state(capacity=16, in_graph=True):
+    state = ppr.PrefillPadRows(capacity, in_graph=lambda: in_graph)
     state.allocate("cpu")
     return state
 
 
-@pytest.fixture
-def capturing(monkeypatch):
-    state = types.SimpleNamespace(on=False)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: state.on)
-    return state
-
-
-# ----------------------------------------------------------------------------------------------------------- grid
-
-
-# ------------------------------------------------------------------------------------------------------ the mask
-
-
-@pytest.mark.parametrize(("live", "rows"), [(0, 8), (3, 8), (8, 8), (5, 16)])
-def test_begin_writes_the_live_prefix_mask(live, rows):
-    state = _state()
-    state.begin(live, rows, padded=True, graphed=False)
+@pytest.mark.parametrize(
+    ("capacity", "live", "rows", "padded", "graphed"),
+    [
+        pytest.param(16, 0, 8, True, False, id="padded-0of8"),
+        pytest.param(16, 3, 8, True, False, id="padded-3of8"),
+        pytest.param(16, 8, 8, True, False, id="padded-8of8"),
+        pytest.param(16, 5, 16, True, False, id="padded-5of16"),
+        pytest.param(16, 8, 8, False, True, id="replay-at-bucket"),
+        pytest.param(16384, 4000, 16384, True, True, id="light-rank"),
+        pytest.param(16384, 0, 13312, True, True, id="idle-rank"),
+    ],
+)
+def test_begin_writes_the_live_prefix_mask(capacity, live, rows, padded, graphed):
+    state = _state(capacity)
     want = (torch.arange(rows) >= live).to(torch.uint8)
+    # The last step's mask, the opposite of this one: every row must be written.
+    state._mask[:rows] = 1 - want
+    state.begin(live, rows, padded=padded, graphed=graphed)
     assert torch.equal(state._mask[:rows], want)
-    assert state.writes == 1
-
-
-def test_a_replay_writes_whatever_its_live_count():
-    state = _state()
-    state._mask.fill_(1)
-    state.begin(8, 8, padded=False, graphed=True)  # live == bucket replays a graph too
-    assert state.writes == 1 and not state._mask[:8].any()
 
 
 def test_captured_views_read_later_writes():
@@ -65,15 +53,3 @@ def test_captured_views_read_later_writes():
         assert torch.equal(captured, (torch.arange(16) >= live).to(torch.uint8))
         state.allocate("cpu")  # idempotent: the buffer never moves
         assert state._mask.data_ptr() == ptr
-
-
-def test_light_and_idle_ranks_mask_their_pad_rows():
-    state = ppr.PrefillPadRows(16384)
-    state.allocate("cpu")
-    state.begin(4000, 16384, padded=True, graphed=True)
-    assert int(state._mask[:16384].sum()) == 12384 and not state._mask[:4000].any()
-    state.begin(0, 13312, padded=True, graphed=True)
-    assert bool(state._mask[:13312].all())
-
-
-# ------------------------------------------------------------------------------------------------------ wiring

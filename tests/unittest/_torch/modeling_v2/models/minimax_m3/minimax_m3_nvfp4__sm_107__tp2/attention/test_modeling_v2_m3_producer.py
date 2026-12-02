@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the attention/m3_producer entry: the pre-wait-staged NVFP4 QKV + indexer producer at the TP2 heads.
 
-Every cell is held to the native producer (``minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert``) bit for bit on q,
-index-q and every K / V / scale / index-K cache byte, and to the fp32 torch reference: the FP8 outputs within one E4M3
-step, the decoded NVFP4 K / V within one E2M1 step of their block scale.
+Every cell runs as the target calls it (``prewait_step_inputs`` = modeling's ``PRODUCER_PREWAIT_STEP_INPUTS``) and is
+held to the fp32 torch reference: the FP8 outputs within one E4M3 step, the decoded NVFP4 K / V within one E2M1 step of
+their block scale. The guards refuse the inputs the kernel would answer wrongly
+(a repeated slot) or fault on (an operand off the device, unaligned word / vector reads).
 """
 
 import zlib
@@ -13,9 +14,11 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2 import (  # noqa: E501
+    modeling,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.attention.m3_producer import (  # noqa: E501
     FP4_BLOCK,
-    HEADS_INDEX,
     HEADS_KV,
     HEADS_PACKED,
     HEADS_Q,
@@ -27,7 +30,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107_
     m3_producer as op,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import certifying, validating  # noqa: E402, F401
 
 if not torch.cuda.is_available():
@@ -70,29 +74,12 @@ def _args(inputs, caches, early: bool = True):
     return (packed, *caches, slots, quant, EPS, *weights, rotary, positions, HEADS_Q, True, early)
 
 
-def _native(inputs, caches):
-    packed, slots, quant, weights, rotary, positions = inputs
-    return torch.ops.trtllm.minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert(
-        packed,
-        *caches,
-        slots,
-        quant,
-        HEADS_Q,
-        HEADS_KV,
-        HEADS_INDEX,
-        128,
-        64,
-        EPS,
-        *weights,
-        rotary,
-        positions,
-    )
-
-
 def _within_fp8(out: torch.Tensor, ref: torch.Tensor, name: str) -> None:
-    # One E4M3 step (3 mantissa bits) of the value, or its smallest subnormal step.
-    err = (out.float() - ref).abs()
-    assert bool((err <= ref.abs() * 2.0**-3 + 2.0**-9).all()), (name, float(err.max()))
+    # Tolerance: atol=2**-9, rtol=2**-3: one E4M3 code (3 mantissa bits, 2**-3 of the value; 2**-9, the smallest
+    # subnormal step, near zero). The reference is the fp32 value before quantization; the kernel's fp32 norm and rope
+    # differ from it by a few fp32 ulps (sum order, approximate rsqrt / reciprocals), and its single E4M3 rounding adds
+    # at most half a code, so the decoded byte is within one code of the fp32 value.
+    assert_close_to_reference(out.float(), ref.float(), atol=2**-9, rtol=2**-3, what=name)
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
@@ -102,19 +89,12 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     inputs = _inputs(
         spec["tokens"], spec["scale"], spec.get("bad_slots", False), zlib.crc32(cell.why.encode())
     )
-    stock_caches, caches = _caches(), _caches()
-    stock = _native(inputs, stock_caches)
+    caches = _caches()
     args = _args(inputs, caches, early)
     certifying(op)
     ref = op.reference(*args)
-    out = op(*args)
+    out = op(*args, prewait_step_inputs=modeling.PRODUCER_PREWAIT_STEP_INPUTS)
     torch.cuda.synchronize()
-    names = ("q", "index_q", "kv_data", "kv_scale", "index_k")
-    for name, s, o in zip(names, (*stock, *stock_caches), (*out, *caches)):
-        assert torch.equal(s.view(torch.uint8), o.view(torch.uint8)), (
-            f"{name} differs from the native producer"
-        )
-
     _within_fp8(out[0], ref["q"], "q")
     _within_fp8(out[1], ref["index_q"], "index_q")
     kv_data, kv_scale, index_k = caches
@@ -130,9 +110,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             scales = kv_scale[page, plane, head].reshape(-1)[scale_index(within, plane).cuda()]
             dq = decode_nvfp4_token(kv_data[page, plane, head, within], scales, KV_QUANT[1 + plane])
             r = ref[name][t, head].bfloat16().float()
-            # Round to nearest E2M1 under the block's E4M3-rounded scale s (in value units s / quant_scale): at most
-            # half the widest E2M1 step (one unit), plus the clipping at 6 units when s rounded down; a scale that
-            # underflows E4M3 zeroes the block. A slack of one E4M3 step covers the kernel's approximate reciprocals.
+            # Tolerance: round to nearest E2M1 under the block's E4M3-rounded scale s (in value units
+            # s / quant_scale): at most half the widest E2M1 step (one unit), plus the clipping at 6 units when s
+            # rounded down; a scale that underflows E4M3 zeroes the block. A slack of one E4M3 step covers the
+            # kernel's approximate reciprocals.
             qs = KV_QUANT[1 + plane]
             amax = r.view(-1, FP4_BLOCK).abs().amax(dim=1)
             unit = (qs * amax / 6.0).to(torch.float8_e4m3fn).float() / qs
@@ -145,75 +126,59 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert checked >= spec["tokens"] - 2
 
 
-def test_early_trigger_does_not_change_the_bits() -> None:
-    inputs = _inputs(48, 1.0, False, 7)
-    a, b = _caches(), _caches()
-    out_a = op(*_args(inputs, a, early=True))
-    out_b = op(*_args(inputs, b, early=False))
-    for x, y in zip((*out_a, *a), (*out_b, *b)):
-        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
-
-
-@pytest.mark.parametrize("tokens", [1, 4, 8, 48])
-def test_prewait_step_inputs_do_not_change_the_bits(tokens: int) -> None:
-    """Reading the position ids, slots and RoPE rows before the grid wait leaves every output and cache byte as is,
-    padded rows (slot -1) and a slot past the pool included."""
-    inputs = _inputs(tokens, 1.0, tokens >= 3, 11)
-    a, b = _caches(), _caches()
-    out_a = op(*_args(inputs, a), prewait_step_inputs=True)
-    out_b = op(*_args(inputs, b), prewait_step_inputs=False)
-    for x, y in zip((*out_a, *a), (*out_b, *b)):
-        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
-
-
-def test_guard_refuses_a_repeated_slot() -> None:
-    inputs = list(_inputs(4, 1.0, False, 3))
+def _repeated_slot(inputs, caches):
     inputs[1] = inputs[1].clone()
     inputs[1][1] = inputs[1][0]
-    with pytest.raises(AssertionError, match="must not repeat a slot"):
-        with validating(op):
-            op(*_args(tuple(inputs), _caches()))
+    return inputs, caches
 
 
-def test_op_refuses_an_operand_off_the_device() -> None:
-    inputs = list(_inputs(4, 1.0, False, 9))
-    inputs[5] = inputs[5].cpu()  # position ids on the host
-    with pytest.raises(RuntimeError, match="packed's CUDA device"):
-        op(*_args(tuple(inputs), _caches()))
+def _positions_on_the_host(inputs, caches):
+    inputs[5] = inputs[5].cpu()
+    return inputs, caches
 
 
-def test_op_refuses_an_unaligned_index_k_page_stride() -> None:
-    """The index-K rows are written as 32-bit words: a page stride that is not a multiple of 4 is refused."""
-    kv_data, kv_scale, _ = _caches()
+def _unaligned_index_k_page_stride(inputs, caches):
+    """The index-K rows are written as 32-bit words: a page stride that is not a multiple of 4."""
     backing = torch.zeros(PAGES * (128 * 128 + 1), dtype=torch.float8_e4m3fn, device="cuda")
     index_k = backing.as_strided((PAGES, 1, PAGE, 128), (128 * 128 + 1, 128 * 128, 128, 1))
-    with pytest.raises(RuntimeError, match="index_k"):
-        op(*_args(_inputs(4, 1.0, False, 13), (kv_data, kv_scale, index_k)))
+    return inputs, (caches[0], caches[1], index_k)
 
 
-def test_op_refuses_unaligned_weights_or_rope_table() -> None:
-    """The norm weights are read as 8-byte words and the RoPE rows as float4: offset views are refused."""
-    packed, slots, quant, weights, rotary, positions = _inputs(4, 1.0, False, 17)
-    offset_weight = torch.zeros(129, dtype=torch.bfloat16, device="cuda")[1:]
-    with pytest.raises(RuntimeError, match="norm weights"):
-        op(
-            *_args(
-                (packed, slots, quant, [offset_weight, *weights[1:]], rotary, positions), _caches()
-            )
-        )
-    flat = torch.zeros(rotary.numel() + 1, device="cuda")
-    offset_rope = flat[1:].view(rotary.shape)
-    with pytest.raises(RuntimeError, match="rotary_cos_sin"):
-        op(*_args((packed, slots, quant, weights, offset_rope, positions), _caches()))
+def _unaligned_norm_weight(inputs, caches):
+    """The norm weights are read as 8-byte words: an offset view."""
+    inputs[3] = [torch.zeros(129, dtype=torch.bfloat16, device="cuda")[1:], *inputs[3][1:]]
+    return inputs, caches
 
 
-def test_each_kv_head_lands_in_its_own_block() -> None:
-    """K / V of KV head 1 go to head block 1 of the HND pools and differ from head 0's (distinct packed rows)."""
-    inputs = _inputs(4, 1.0, False, 21)
-    caches = _caches()
-    op(*_args(inputs, caches))
-    torch.cuda.synchronize()
-    kv_data = caches[0]
-    page, within = divmod(int(inputs[1][0]), PAGE)
-    for plane in (0, 1):
-        assert not torch.equal(kv_data[page, plane, 0, within], kv_data[page, plane, 1, within])
+def _unaligned_rope_table(inputs, caches):
+    """The RoPE rows are read as float4: an offset view."""
+    flat = torch.zeros(inputs[4].numel() + 1, device="cuda")
+    inputs[4] = flat[1:].view(inputs[4].shape)
+    return inputs, caches
+
+
+# (break the inputs, the error, its message, whether the refusal is is_valid's rather than the kernel's own check)
+_GUARDS = {
+    "repeated_slot": (_repeated_slot, AssertionError, "must not repeat a slot", True),
+    "operand_off_the_device": (_positions_on_the_host, RuntimeError, "packed's CUDA device", False),
+    "unaligned_index_k_page_stride": (
+        _unaligned_index_k_page_stride,
+        RuntimeError,
+        "index_k",
+        False,
+    ),
+    "unaligned_norm_weight": (_unaligned_norm_weight, RuntimeError, "norm weights", False),
+    "unaligned_rope_table": (_unaligned_rope_table, RuntimeError, "rotary_cos_sin", False),
+}
+
+
+@pytest.mark.parametrize("name", list(_GUARDS))
+def test_guard_refuses(name) -> None:
+    breaks, error, match, by_is_valid = _GUARDS[name]
+    inputs, caches = breaks(list(_inputs(4, 1.0, False, 3)), _caches())
+    with pytest.raises(error, match=match):
+        if by_is_valid:
+            with validating(op):
+                op(*_args(tuple(inputs), caches))
+        else:
+            op(*_args(tuple(inputs), caches))

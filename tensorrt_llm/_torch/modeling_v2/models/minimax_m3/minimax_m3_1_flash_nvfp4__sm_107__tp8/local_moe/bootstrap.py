@@ -3,9 +3,7 @@
 """Install the TP8 locality MoE state factory (LOCAL_MOE) and its INFO workspace receipt.
 
 Called at the end of the TP8 target's constructor, after every refusal check and before any engine state is built.
-It adds no traffic admission and no TP2 locality lifecycle. The constructor skips the call under the kill switch
-(TRTLLM_M31_DISABLE_LOCAL_MOE), which ``m31_local_moe_op.make_state`` also reads (it then builds the stock state and
-logs the off line).
+It adds no traffic admission and no TP2 locality lifecycle.
 """
 
 from . import m31_local_moe_op as local_module
@@ -23,7 +21,7 @@ def install_tp8(model, mapping):
         return
     stock = model.M3MoeState
 
-    # Only the 8-row decode call with the shared expert takes the variant; make_state owns the kill switch.
+    # Only the 8-row decode call with the shared expert takes the variant; make_state owns the choice.
     def make_state(device, num_tokens, num_ctas=None, shared=False, **kwargs):
         if shared and num_tokens == 8:
             return local_module.make_state(

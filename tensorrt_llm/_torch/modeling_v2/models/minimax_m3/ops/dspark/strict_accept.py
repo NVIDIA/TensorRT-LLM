@@ -474,6 +474,14 @@ class SpecKvRewind(OpWrapper):
         _spec_kv_rewind(num_accepted, kv_lens, rewind, int(nc), int(n))
         return rewind[:n]
 
+    def is_valid(self, num_accepted, kv_lens, rewind, nc: int, n: int) -> None:
+        """The kernel reads ``num_accepted[nc + i]`` and writes ``kv_lens[nc + i]`` for ``i < n`` with no bound
+        (``strict_accept_kernel``): a shorter tensor is read / written past its end."""
+        assert nc >= 0 and num_accepted.numel() >= nc + n and kv_lens.numel() >= nc + n, (
+            f"rows nc..nc+n ({nc}..{nc + n}) must lie in num_accepted ({num_accepted.numel()}) and kv_lens "
+            f"({kv_lens.numel()})"
+        )
+
     def reference(self, num_accepted, kv_lens, rewind, nc: int, n: int):
         """DFlashWorker._prepare_kv_for_draft_forward's two lines."""
         out = 1 - num_accepted[nc : nc + n]

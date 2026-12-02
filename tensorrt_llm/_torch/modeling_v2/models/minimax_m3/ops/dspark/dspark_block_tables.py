@@ -33,8 +33,6 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-from .dspark_ctx_advance import _GLUE_CPP_OFF, _glue_log
-
 _OP = "minimax_m31_dspark_refresh_block_tables"
 _MAX_WIDTH = 65534 * 2048  # the op's launch grid (dsparkBlockTables.h kDsparkRefreshMaxWidth)
 
@@ -50,9 +48,6 @@ def refresh_block_tables(
     """Decode this step's draft block offsets ``offsets[pool_idx, :num_seqs, 0]`` into ``tables[:num_seqs]`` and their
     non-placeholder counts into ``counts[:num_seqs]``, in one launch; returns False (nothing written) when the layout
     is not one the op reproduces or the op is not built, so the caller keeps the stock path."""
-    if _GLUE_CPP_OFF:
-        _glue_log(_OP, "killed (TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1)")
-        return False
     op = getattr(family_ops(), _OP, None)
     if (
         op is None

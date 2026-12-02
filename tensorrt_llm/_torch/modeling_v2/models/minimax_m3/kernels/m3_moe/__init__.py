@@ -12,9 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MiniMax-M3.1-Flash MoE kernels of the sm_107 TP2 and TP4 targets for low-batch decode (CuTe DSL): ``m3_moe`` for
-1..8 tokens and ``m3_moe16`` for 9..16 tokens. A target's ``kernels/m3_moe/op.py`` / ``op16.py`` loads a kernel file
-once per trace-time configuration (``M3_CONFIG``)."""
+"""MoE kernels for low-batch decode (CuTe DSL): ``m3_moe`` for 1..8 tokens and ``m3_moe16`` for 9..16 tokens.
+``m3_moe_kernel.py`` serves the MiniMax-M3.1-Flash sm_107 TP2 and TP4 targets; ``m3_moe16_kernel.py`` serves those and
+the MiniMax-M3 sm_103 and sm_107 TP4 targets (which leave its push-path keys out_skip, out_store_guard and prod_trigger
+at their default 0). A target's ``op.py`` / ``op16.py`` loads a kernel file once per trace-time configuration
+(``M3_CONFIG``)."""
 
 import os
 

@@ -13,7 +13,10 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-# torch.ops.trtllm MiniMax-M3 ops (kernels in kernels/minimaxM3/). The parent
-# defines th_common_attention.
+# torch.ops.trtllm MiniMax-M3 ops that shared code calls:
+# minimax_m3_fp8_indexer_qk_norm_rope (the Modeling V1 model),
+# minimax_m3_select_blocks (the MSA attention backend), and step_inputs_scatter
+# (pyexecutor; kernel in kernels/minimaxM3/). The Modeling V2 minimax_m3 family's
+# own ops are in its library. The parent defines th_common_attention.
 file(GLOB SRC_CPP CONFIGURE_DEPENDS *.cpp)
 target_sources(th_common_attention PRIVATE ${SRC_CPP})

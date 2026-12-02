@@ -15,13 +15,12 @@ Every seam replaces process plumbing, never arithmetic or launch order:
 5. ``route_warp_tp4_fc1_per_token_host.src_hash``: the reference pinned H9_HDR_HASH (the C++ copies are byte-identical,
    test-checked), so no source file is read.
 6. ``router_hoist_host._rank_world`` / ``fused_o_proj_tp4_host._rank``: this target's TP rank and world.
-7. ``fused_die_local_host._dev_b2lag``: by default (B2LAG, default ON) the measured HYB setting
-   (M3LL_DEV_MOE_B2LAG=1: b2buf 2, stages 6, lag 6), without an os.environ read. TRTLLM_M31_DISABLE_TP4WC_B2LAG=1
-   makes it return None, the reference shipped 5-8 row schedule (b2buf 1, stages 7, lag = fused_phase_lag).
+7. ``fused_die_local_host._dev_b2lag``: the measured HYB setting (B2LAG: b2buf 2, stages 6, lag 6) instead of the
+   reference shipped 5-8 row schedule (b2buf 1, stages 7, lag = fused_phase_lag).
 8. the fused engine host's ``_ENGINE_PATH``: the family's ``kernels/m3ll/moe_engine_kernel.py``, not a second copy.
 9. ``H9_RH_DEADLINE_NS``: the post's rx deadline is the hang cap (knob), not the reference 2 s.
-10. ``route_warp_tp4_host.ptrig_on``: False, the reference default (the o_proj's producer trigger after its push and
-    no end-of-CTA wait in the post), without the reference's os.environ read of its developer opt-in.
+
+The o_proj's producer trigger stays after its push and the post has no end-of-CTA wait (the reference default).
 """
 
 from __future__ import annotations
@@ -37,7 +36,6 @@ from typing import Dict, List
 import torch
 
 from ... import native_ops
-from ...m31_switches import m31_disabled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = f"{__package__}.tp4c1"  # the block package: tp4c1/ next to this file
@@ -55,14 +53,8 @@ HDR_HASH = (
 # The reference own hang cap (families/moe/_common.HANG_CAP_NS): 2^31 polls x 200 ns, the poll count our boundary
 # all-reduces trap at. The post's rx deadline defaults to it (the reference ships 2 s, which traps on a slow peer).
 HANG_CAP_NS = (1 << 31) * 200
-# The measured HYB engine schedule (M3LL_DEV_MOE_B2LAG=1 for every HIS / HYB arm).
+# The measured HYB engine schedule (B2LAG, every HIS / HYB arm; taken since the TP4 mcAllreduceNorm parity fix).
 B2LAG = {"b2buf": 2, "stages": 6, "lag": 6}
-
-
-# Read once at import, like every kill switch. B2LAG is default ON since the TP4 mcAllreduceNorm parity fix
-# seam 7 returns the measured HYB setting. TRTLLM_M31_DISABLE_TP4WC_B2LAG=1 restores the
-# reference's shipped schedule (no B2LAG).
-B2LAG_OFF = m31_disabled("TP4WC_B2LAG")
 EMPTY_WORD = -(2**31)  # kEmpty (allreduce_norm_quant.cuh:18 / lamport_allreduce_norm.cuh:28)
 KH = 6144
 CLUSTER_SZ = 8  # lamport ext kClusterSz (flags per row)
@@ -446,10 +438,7 @@ def install(mapping, comm, hang_cap_ns: int = HANG_CAP_NS):
         dl = importlib.import_module(
             ".tp4c1.kernels.moe.engine.fused_die_local_host", package=__package__
         )
-        dl._dev_b2lag = (
-            (lambda: None) if B2LAG_OFF else (lambda: dict(B2LAG))
-        )  # seam 7 (B2LAG kill switch)
-        dist_modules[1].ptrig_on = lambda: False  # seam 10
+        dl._dev_b2lag = lambda: dict(B2LAG)  # seam 7 (B2LAG)
         if not os.path.isfile(ENGINE_KERNEL):
             raise ImportError(f"m31 tp4 hoist: the family engine kernel {ENGINE_KERNEL} is missing")
         op = dl._op_dl()

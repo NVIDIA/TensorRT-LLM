@@ -13,7 +13,7 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-# Opt-in ahead-of-time build (BUILD_MSA_AOT=ON) of the MSA kernels (MiniMax
+# Optional ahead-of-time build (BUILD_MSA_AOT=ON) of the MSA kernels (MiniMax
 # sparse attention): the fmha_sm100 package (the msa dependency) and the BF16X
 # sparse prefill (the msa_vllm dependency), both fetched and patched by CMake.
 # By default each package compiles a module on first use; these rules compile

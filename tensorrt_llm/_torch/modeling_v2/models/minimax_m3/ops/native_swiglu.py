@@ -8,8 +8,8 @@ installed per MLP instance on ``_apply_activation``.
 ``install(mlps)`` wraps each GatedMLP that applies a bf16 SwiGLU-OAI through ``_apply_activation`` (SiLU activation,
 fused gate_up, constants (7, 1.702, 1), no FP8 down_proj input); others keep the stock activation. An installed MLP
 never runs the Triton kernel: an operand the op does not take (not a contiguous 2-D bf16 CUDA tensor, under
-torch.compile, the op not built) or ``TRTLLM_M31_DISABLE_NATIVE_SWIGLU=1`` (read at import) runs ``swiglu_oai_torch``,
-the same SwiGLU-OAI in torch ops (fp32, not bitwise the Triton kernel). A LoRA call keeps the stock activation.
+torch.compile, the op not built) runs ``swiglu_oai_torch``, the same SwiGLU-OAI in torch ops (fp32, not bitwise the
+Triton kernel). A LoRA call keeps the stock activation.
 """
 
 from __future__ import annotations
@@ -20,12 +20,10 @@ import torch
 import torch.nn.functional as F
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm.logger import logger
 
-NATIVE_SWIGLU = not m31_disabled("NATIVE_SWIGLU")
 LIMIT, ALPHA, BETA = 7.0, 1.702, 1.0
 _OPS: list = []
 _LOGGED: set = set()
@@ -55,8 +53,6 @@ def swiglu_oai_torch(gu: torch.Tensor) -> torch.Tensor:
 def outside_contract(gu: torch.Tensor) -> Optional[str]:
     """Why the op does not take ``gu``, or None: a contiguous 2-D bf16 CUDA [rows, 2d] with d even, outside
     torch.compile, on a build that carries the op."""
-    if not NATIVE_SWIGLU:
-        return "off (TRTLLM_M31_DISABLE_NATIVE_SWIGLU=1)"
     if torch.compiler.is_compiling():
         return "under torch.compile"
     if (
@@ -117,8 +113,6 @@ def install(mlps: Iterable) -> int:
 
 def engagement(count: int) -> str:
     """The log line's state for ``count`` wrapped MLPs."""
-    if not NATIVE_SWIGLU:
-        return f"off (TRTLLM_M31_DISABLE_NATIVE_SWIGLU=1); the torch SwiGLU-OAI on {count} MLPs"
     if swiglu_op() is None:
         return f"op not built; the torch SwiGLU-OAI on {count} MLPs"
     return f"row-grid CUDA SwiGLU-OAI with PDL on {count} MLPs"

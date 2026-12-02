@@ -35,6 +35,8 @@ def test_certified_cells(cell) -> None:
         ids[1::3] = -1
     with validating(op):
         out = op(ids, table)
+    # Tolerance: exact; the op does no floating point arithmetic (a gather of table rows, zero rows outside the
+    # table).
     assert torch.equal(out, op.reference(ids, table))
     if spec["pad"]:
         assert not out[1::3].any(), "padded ids must embed to zero rows"

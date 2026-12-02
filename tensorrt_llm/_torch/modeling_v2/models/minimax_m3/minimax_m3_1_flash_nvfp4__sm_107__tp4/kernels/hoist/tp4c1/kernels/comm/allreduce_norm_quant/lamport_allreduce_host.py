@@ -12,7 +12,10 @@ import torch.distributed as dist
 from ....runtime.knobs import KNOBS as _K
 from ....toolchain.paths import csrc_dir
 
-G3 = _K["G3_BUILD"]
+G3 = _K["G3_BUILD"]  # bound at load (g3_knobs: a node-local build root)
+ARCH = (
+    "100"  # the extension's -gencode arch and name (pr_ar_100: seams.no_jit answers it in-process)
+)
 if os.path.isdir(
     "/usr/local/cuda-13.5"
 ):  # tp4c1: nvcc / ninja children get these through an explicit env=
@@ -40,7 +43,7 @@ SRC = csrc_dir("comm", "allreduce_norm_quant")
 def build_pr(build_root):
     from torch.utils.cpp_extension import load
 
-    arch = _K.get("L7_ARCH", "100")
+    arch = ARCH
     flags = ["-O3", "-std=c++20", f"-gencode=arch=compute_{arch},code=sm_{arch}"]
     bdir = os.path.join(build_root, f"prar-{arch}")
     os.makedirs(bdir, exist_ok=True)
@@ -108,7 +111,6 @@ class LamportWorkspaces:
 
 def _ext():
     if "prext" not in _st:
-        _K.setdefault("L7_ARCH", "100")
         root = os.path.join(G3, "prport", "build-g7")
         if dist.get_rank() == 0:
             _st["prext"] = build_pr(root)

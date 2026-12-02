@@ -4,6 +4,8 @@
 # PyTorch oracle ported from vLLM (Apache-2.0), _reference_decode_index_score:
 # https://github.com/vllm-
 # project/vllm/blob/6f91edf96d3f3272945809c04702380053bff4de/tests/kernels/attention/test_minimax_m3.py#L188
+# Kept separate: it runs the index scorer copy in kernels/m3_index_score (the M3.1 targets'); the sm_103 tp4 op runs
+# the copy in ops/m3_index_score. Both are vendored from vLLM's index_decode_score and now differ (91% the same code).
 """The MSA index scorer of a sparse decode step: per (index head, query token, KV block) the causal max of Q . K over
 the block's 128 index-K positions, with the pre-wait schedule of ``kernels/m3_index_score``."""
 
@@ -31,6 +33,35 @@ def compiled_scorer(key: tuple):
     return IndexScoreRunner.kernel_cache[key]
 
 
+#: The cells the TP2 and TP4 targets both run (listed once; CELLS_BY_TP names it for each width).
+_CELLS_TP2_TP4: tuple[Cell, ...] = (
+    Cell(
+        why="one request verifying 1 + 3 rows over 20000 tokens: the early-issue kernel",
+        spec=dict(seq_lens=(20000,), qlen=4, early=True),
+    ),
+    Cell(
+        why="one request, one row, 65536 tokens: early issue, 512 blocks on 512 CTAs",
+        spec=dict(seq_lens=(65536,), qlen=1, early=True),
+    ),
+    Cell(
+        why="one request of 129 tokens: the early tiles of most CTAs lie past the length and are drained",
+        spec=dict(seq_lens=(129,), qlen=4, early=True),
+    ),
+    Cell(
+        why="one request longer than 512 blocks (the CTAs loop): early issue",
+        spec=dict(seq_lens=(70000,), qlen=4, early=True),
+    ),
+    Cell(
+        why="two requests: the prefetching kernel",
+        spec=dict(seq_lens=(20000, 3000), qlen=4, early=False),
+    ),
+    Cell(
+        why="eight requests of mixed lengths: the prefetching kernel",
+        spec=dict(seq_lens=(300, 1500, 2049, 4096, 5000, 7777, 8192, 33001), qlen=4, early=False),
+    ),
+)
+
+
 class M3IndexScore(OpWrapper):
     """``score[h, t, j]`` (fp32, a transposed view of the [heads, blocks, tokens] selector buffer) = the max over the
     positions ``p`` of block ``j`` of request ``b = t // qlen`` with ``p <= seq_lens[b] - qlen + t % qlen`` of
@@ -46,64 +77,13 @@ class M3IndexScore(OpWrapper):
 
     # The cells each Rubin target runs, by tensor-parallel size; ``CELLS`` is their union.
     CELLS_BY_TP: dict[int, tuple[Cell, ...]] = {
-        2: (
-            Cell(
-                why="one request verifying 1 + 3 rows over 20000 tokens: the early-issue kernel",
-                spec=dict(seq_lens=(20000,), qlen=4, early=True),
-            ),
-            Cell(
-                why="one request, one row, 65536 tokens: early issue, 512 blocks on 512 CTAs",
-                spec=dict(seq_lens=(65536,), qlen=1, early=True),
-            ),
-            Cell(
-                why="one request of 129 tokens: the early tiles of most CTAs lie past the length and are drained",
-                spec=dict(seq_lens=(129,), qlen=4, early=True),
-            ),
-            Cell(
-                why="one request longer than 512 blocks (the CTAs loop): early issue",
-                spec=dict(seq_lens=(70000,), qlen=4, early=True),
-            ),
-            Cell(
-                why="two requests: the prefetching kernel",
-                spec=dict(seq_lens=(20000, 3000), qlen=4, early=False),
-            ),
-            Cell(
-                why="eight requests of mixed lengths: the prefetching kernel",
-                spec=dict(
-                    seq_lens=(300, 1500, 2049, 4096, 5000, 7777, 8192, 33001), qlen=4, early=False
-                ),
-            ),
-        ),
-        4: (
-            Cell(
-                why="one request verifying 1 + 3 rows over 20000 tokens: the early-issue kernel",
-                spec=dict(seq_lens=(20000,), qlen=4, early=True),
-            ),
-            Cell(
-                why="one request, one row, 65536 tokens: early issue, 512 blocks on 512 CTAs",
-                spec=dict(seq_lens=(65536,), qlen=1, early=True),
-            ),
-            Cell(
-                why="one request of 129 tokens: the early tiles of most CTAs lie past the length and are drained",
-                spec=dict(seq_lens=(129,), qlen=4, early=True),
-            ),
-            Cell(
-                why="one request longer than 512 blocks (the CTAs loop): early issue",
-                spec=dict(seq_lens=(70000,), qlen=4, early=True),
-            ),
-            Cell(
-                why="two requests: the prefetching kernel",
-                spec=dict(seq_lens=(20000, 3000), qlen=4, early=False),
-            ),
-            Cell(
-                why="eight requests of mixed lengths: the prefetching kernel",
-                spec=dict(
-                    seq_lens=(300, 1500, 2049, 4096, 5000, 7777, 8192, 33001), qlen=4, early=False
-                ),
-            ),
-        ),
+        2: _CELLS_TP2_TP4,
+        4: _CELLS_TP2_TP4,
     }
-    CELLS: tuple[Cell, ...] = tuple(cell for cells in CELLS_BY_TP.values() for cell in cells)
+    # The union lists each distinct cell once (the widths in CELLS_BY_TP that share one tuple name it once).
+    CELLS: tuple[Cell, ...] = tuple(
+        {repr(cell): cell for cells in CELLS_BY_TP.values() for cell in cells}.values()
+    )
 
     note = """
     The products of FP8 (or BF16) values are exact in fp32 and the kernel sums 128 of them in its k-split order, so it

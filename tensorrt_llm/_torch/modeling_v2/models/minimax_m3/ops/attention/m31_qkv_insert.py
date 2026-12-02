@@ -91,6 +91,34 @@ class M3QkvInsert(OpWrapper):
             packed, kv_cache, index_k_cache, out_cache_loc, *common
         )
 
+    def is_valid(
+        self,
+        packed: torch.Tensor,
+        kv_cache: torch.Tensor,
+        kv_scale: Optional[torch.Tensor],
+        index_k_cache: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        kv_quant_scale: Optional[torch.Tensor],
+        num_heads: int,
+        num_kv_heads: int,
+        num_index_heads: int,
+        head_dim: int,
+        rotary_dim: int,
+        eps: float,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+        index_q_norm: torch.Tensor,
+        index_k_norm: torch.Tensor,
+        rotary_cos_sin: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> None:
+        """The producers read row ``position_ids[t]`` of ``rotary_cos_sin`` with no bound (the op checks only the
+        table's shape, ``thop/fusedQKNormRopeOp.cpp``): a position past the table's rows reads other memory as the
+        RoPE angle."""
+        assert bool(((position_ids >= 0) & (position_ids < rotary_cos_sin.shape[0])).all()), (
+            f"every position must index a row of the {rotary_cos_sin.shape[0]}-row cos/sin table"
+        )
+
     def reference(
         self,
         packed: torch.Tensor,

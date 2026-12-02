@@ -20,14 +20,12 @@ def _dep(ep):
     return dict(world_size=ep, tp_size=ep, moe_tp_size=1, moe_ep_size=ep, enable_attention_dp=True)
 
 
-@pytest.mark.parametrize("ep", [4, 8, 16])
-def test_attention_dp_with_experts_over_every_rank_is_dep(ep):
-    assert routing._m31_topology(Mapping(**_dep(ep))) == "dep"
-
-
 @pytest.mark.parametrize(
     "mapping_kwargs, topology",
     [
+        (_dep(4), "dep"),
+        (_dep(8), "dep"),
+        (_dep(16), "dep"),
         (
             dict(world_size=8, tp_size=8, moe_tp_size=2, moe_ep_size=4, enable_attention_dp=True),
             None,
@@ -56,7 +54,17 @@ def test_attention_dp_with_experts_over_every_rank_is_dep(ep):
         (dict(world_size=8, tp_size=8, moe_tp_size=1, moe_ep_size=8), None),
         (_dep(2), "dep2ctx"),
     ],
-    ids=["adp8_ep4_tp2", "adp8_tp8_ep1", "adp32_ep32", "adp8_ep8_pp2", "ep8_no_adp", "adp2_ep2"],
+    ids=[
+        "dep4",
+        "dep8",
+        "dep16",
+        "adp8_ep4_tp2",
+        "adp8_tp8_ep1",
+        "adp32_ep32",
+        "adp8_ep8_pp2",
+        "ep8_no_adp",
+        "adp2_ep2",
+    ],
 )
-def test_other_layouts_never_land_on_dep(mapping_kwargs, topology):
+def test_only_attention_dp_with_experts_over_every_rank_lands_on_dep(mapping_kwargs, topology):
     assert routing._m31_topology(Mapping(**mapping_kwargs)) == topology

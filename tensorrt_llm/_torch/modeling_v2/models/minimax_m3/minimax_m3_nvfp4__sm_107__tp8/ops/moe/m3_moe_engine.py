@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Kept separate from minimax_m3_nvfp4__sm_107__tp2/ops/moe/m3_moe_engine.py: it binds this ModelCore's MoE engine
+# (ops/m3_moe/op: the TP8 engine state, plan and expert shard); the TP2 copy binds its own.
 """MiniMax-M3's MoE layer for 1..8 decode tokens in one CuTe DSL launch (``m3_moe``, the sm_107 TP2 build: routed
 and shared expert width 1536 per rank): the router, the routed NVFP4 experts and the shared MXFP8 expert, on
 caller-owned state (an ``M3MoeState`` and one ``M3MoeLayer`` per MoE layer)."""

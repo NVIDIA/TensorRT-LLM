@@ -38,7 +38,7 @@
 // modifiers CuTe DSL's mul_packed_f32x2 / fma_packed_f32x2 (rnd "rn", ftz unset) emit per lane, so no compile flag
 // (--use_fast_math, -fmad) changes them; FP32 -> BF16 is cvt.rn (__float2bfloat16_rn), as the DSL's conversion.
 //
-// One stage is (K + 2) rows (72 KB at hidden 6144, K 4): only kCbnqStages = 3 stages fit the per-block opt-in, so this
+// One stage is (K + 2) rows (72 KB at hidden 6144, K 4): only kCbnqStages = 3 stages fit the per-block optin, so this
 // kernel runs one 768-thread CTA per SM (__launch_bounds__(768, 1)) at the base ring depth.
 
 constexpr int kCbnqTopk = 4;            // plane rows per token the fold reduces (MiniMax-M3.1 top-4)

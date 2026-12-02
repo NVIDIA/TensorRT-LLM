@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The DEP target's sampler glue kernels on a GPU, each bit for bit against the stock line it replaces.
+"""The DEP target's sampler glue kernels on a GPU, each against the stock PyTorch line it replaces (its reference):
+exactly where the glue does no floating point arithmetic, within one fp32 rounding for the widening add.
 
 * DEP_LOGITS_WIDEN: ``logits_widen.widen`` gives ``.float()`` of the lm_head output (the padded head's vocabulary slice
   and a contiguous input; bf16 and fp16; +-0, +-inf, subnormals and the extremes; a NaN stays a NaN).
@@ -20,11 +21,11 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     pad_fill,
 )
 from tensorrt_llm._torch.models.modeling_speculative import dspark_markov_step_bias
-from tensorrt_llm._utils import get_sm_version
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 107, reason="SM107 (Rubin) only"
-)
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 
 VOCAB, VPAD, RANK, K = 200064, 200192, 256, 7
 # A one-hot padding logit: finite in every logits dtype and large enough that softmax of the row is one-hot.
@@ -60,24 +61,26 @@ def _logits(rows, dtype, padded, gen):
     return buf[:, :VOCAB] if padded else buf
 
 
-@pytest.mark.parametrize("rows", [1, 128])
-@pytest.mark.parametrize("padded", [True, False], ids=["padded", "contiguous"])
+# (rows, padded, NaNs mixed in): the served row counts on both layouts, and a padded step with a NaN column and row.
+_WIDEN_CASES = [
+    pytest.param(rows, padded, False, id=f"{rows}rows-{'padded' if padded else 'contiguous'}")
+    for rows in (1, 128)
+    for padded in (True, False)
+] + [pytest.param(12, True, True, id="12rows-padded-nan")]
+
+
+@pytest.mark.parametrize("rows, padded, nan", _WIDEN_CASES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_widen_is_bitwise_float(rows, padded, dtype):
-    gen = torch.Generator(device="cuda").manual_seed(rows)
+def test_widen_is_bitwise_float(rows, padded, nan, dtype):
+    """``.float()`` bit for bit; a NaN stays a NaN (its payload is not compared)."""
+    # Tolerance: exact; the op does no floating point arithmetic (an exact BF16 / FP16 -> FP32 widening).
+    gen = torch.Generator(device="cuda").manual_seed(9 if nan else rows)
     logits = _logits(rows, dtype, padded, gen)
-    got = logits_widen.widen(logits)
-    assert got is not None and got.is_contiguous() and got.dtype == torch.float32
-    assert torch.equal(_bits(got), _bits(logits.float()))
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_a_nan_stays_a_nan(dtype):
-    gen = torch.Generator(device="cuda").manual_seed(9)
-    logits = _logits(12, dtype, True, gen)
-    logits[:, 23] = float("nan")
-    logits[4] = float("nan")
+    if nan:
+        logits[:, 23] = float("nan")
+        logits[4] = float("nan")
     got, want = logits_widen.widen(logits), logits.float()
+    assert got is not None and got.is_contiguous() and got.dtype == torch.float32
     assert torch.equal(torch.isnan(got), torch.isnan(want))
     keep = ~torch.isnan(want)
     assert torch.equal(got.view(torch.int32)[keep], want.view(torch.int32)[keep])
@@ -108,6 +111,7 @@ def test_the_fills_are_bitwise_the_stock_fills(dtype, rows, kind):
     gen = torch.Generator(device="cuda").manual_seed(rows)
     x = (torch.randn(rows, VOCAB, generator=gen, device="cuda") * 3.0).to(dtype)
     mask = _mask(rows, kind, gen)
+    # Tolerance: exact; the op does no floating point arithmetic (constant fills of the padding rows).
     for col0 in (ONEHOT, None):
         y = x.clone()
         assert pad_fill.pad_rows_fill(y, mask, 0.0, col0) is y
@@ -144,6 +148,8 @@ def test_step_bias_is_bitwise_the_stock_bias(rows, dtype):
     prev = _prev(rows, dtype, gen)
     got = GLUE.step_bias(prev, w1, w2)
     assert got is not None
+    # Tolerance: exact; the glue does no floating point arithmetic of its own (a gather of w1 rows by the previous
+    # tokens, zero rows for out-of-range ids); the F.linear after it is the reference's own call on the same bytes.
     assert torch.equal(_bits(got), _bits(dspark_markov_step_bias(prev, w1, w2)))
 
 
@@ -159,10 +165,6 @@ def _base(rows, strided, gen):
     return full[..., :VOCAB] if strided else full
 
 
-@pytest.mark.skipif(
-    not markov_glue.NATIVE_WIDEN_ADD,
-    reason="TRTLLM_M31_DISABLE_NATIVE_WIDEN_ADD=1 keeps the stock add",
-)
 @pytest.mark.parametrize("rows", [1, 128])
 @pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
@@ -177,7 +179,12 @@ def test_biased_logits_are_bitwise_the_stock_add(rows, strided, bias_dtype):
         got = GLUE.biased_logits(gen_logits, step, bias)
         assert got is not None and got.is_contiguous() and got.dtype == torch.float32
         want = gen_logits[:, step] + bias.to(gen_logits.dtype)
-        assert torch.equal(_bits(got), _bits(want))
+        # Tolerance: atol=0, rtol=2**-23 (one fp32 ulp): the widening is exact and each side rounds the exact sum once
+        # to fp32, so they differ by at most one ulp (none under IEEE round to nearest); infinities and NaNs must sit
+        # where the reference has them, +-0 compare equal.
+        assert_close_to_reference(
+            got, want, atol=0.0, rtol=2.0**-23, equal_nan=True, what=f"step {step}"
+        )
 
 
 @pytest.mark.parametrize("rows", [1, 128])
@@ -197,6 +204,7 @@ def test_store_probs_is_bitwise_the_stock_index_put(rows, dummies):
     probs = torch.rand(rows, VOCAB, generator=gen, device="cuda")
     if real < rows:
         probs[real:] = probs[real]
+    # Tolerance: exact; the op does no floating point arithmetic (a row copy of the proposals over the slot rows).
     for width in (VOCAB, VPAD):
         base = torch.rand(capacity + 1, K, width, generator=gen, device="cuda")
         for step in (0, K - 1):

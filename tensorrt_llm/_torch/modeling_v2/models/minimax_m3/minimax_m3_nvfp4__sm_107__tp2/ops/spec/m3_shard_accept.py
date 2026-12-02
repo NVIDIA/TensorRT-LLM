@@ -11,6 +11,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 from ....ops.spec.acceptance_reference import _LOW32 as _LOW32
 from ....ops.spec.acceptance_reference import exchange_tokens as exchange_tokens
@@ -64,7 +65,7 @@ class M3ShardAccept(OpWrapper):
             why="8 rows (2 requests) read from a row-strided view of a wider logits buffer, forced counts",
             spec=dict(nreq=2, draft_len=3, vs=100032, world=2, rank=0, force="vec", strided=True),
         ),
-        # W2 (WIDE_SPEC_TAIL): 13..48 requests (52..192 verify rows) as whole-request chunks of 12 (the 48-row
+        # W2 (the wide spec tail): 13..48 requests (52..192 verify rows) as whole-request chunks of 12 (the 48-row
         # geometry), each chunk a launch on its own rows; world 1 (the chunked exchange is the per-launch one above).
         *(
             Cell(
@@ -163,7 +164,7 @@ class M3ShardAccept(OpWrapper):
                 )  # fmt: skip
                 gather_ids[c0:c1] += c0 * k1
             return
-        torch.ops.trtllm.minimax_m3_shard_accept(
+        family_ops().minimax_m3_shard_accept(
             logits,
             vocab_offset,
             keys,

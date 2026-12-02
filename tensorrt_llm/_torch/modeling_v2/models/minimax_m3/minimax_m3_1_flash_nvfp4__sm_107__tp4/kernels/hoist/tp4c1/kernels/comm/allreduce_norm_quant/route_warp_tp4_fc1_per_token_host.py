@@ -25,8 +25,6 @@ HDRS = (
     "allreduce_norm_quant.cuh",
     "lamport_exchange.cuh",
 )
-QAT_MAX = 6.0 * 448.0
-NSH = 48  # shared-expert CTAs of the TP4 engine
 _st = {}
 
 
@@ -82,17 +80,12 @@ def install():
     else:
         e = _load()
     rx2 = int(_K.get("PRR_RX2", "1"))
-    pw = (
-        prr4.ptrig_on()
-    )  # DEV M3LL_DEV_OPROJ_PTRIG: the post waits at its end (PW 1) while the o_proj runs ptrig 1
     kw0 = lbh._kw
 
     def _kw(blk):
         kw = kw0(blk)
         if getattr(blk, "h9_prr", False):
             kw.update(prr=1, rx2=rx2)
-            if pw:
-                kw.update(pwait=1)
         if getattr(blk, "h9_pt", False):
             b = blk.h9_x4
             assert kw.get("x4_q") is not None and kw.get("prr") == 1, (
@@ -109,11 +102,6 @@ def install():
         _log.info(
             "route_warp_tp4_fc1_per_token: router_exchange ext = pt4_post_%s (%s)", hh, POST_DIR
         )
-        if pw:
-            print(
-                f"M3LL_DEV_OPROJ_PTRIG=1: lr4 pt4 post lbv3rp PW=1 (griddepcontrol.wait at CTA end; ext pt4_post_{hh})",
-                flush=True,
-            )
 
 
 def _pt_bufs(blk):
@@ -144,66 +132,21 @@ def make_post_pt(blk):
     install()
     from ...moe.engine import post_nvfp4_handoff as b1x4
 
-    b = _pt_bufs(blk)
+    _pt_bufs(blk)
     blk.h9_prr = True
     blk.h9_pt = True
-    fn = b1x4.make_post_rh_x4(blk)
-    if _K.get("PT4_POSTCHK") != "1":
-        return fn
-    done = []
-
-    def fn_chk():
-        fn()
-        if not done and not torch.cuda.is_current_stream_capturing():
-            done.append(1)
-            postchk(blk, b)
-
-    return fn_chk
+    return b1x4.make_post_rh_x4(blk)
 
 
-def postchk(blk, b):
-    """PT4_POSTCHK=1: x4 q / sf / s_t vs the torch row-quant emulation on the post's own normed2 (one-shot, eager), with
-    two red controls on the same comparator (s_t x (1 + 2^-8); static-scale-1 x4 bytes) that must mismatch."""
-    torch.cuda.synchronize()
-    t = blk.t
-    q, sf, st = qat_row_quant(blk.normed2[:t])
-    gq, gsf, gst = b.q[:t], b.sf[:t], b.pts[:t]
-    nq = int((gq != q).sum())
-    nsf = int((gsf != sf.view(torch.uint8)).sum())
-    nst = int((gst != st).sum())
-    red_st = int((gst != st * (1 + 2**-8)).sum())
-    import vllm._custom_ops as ops
-
-    q1, _ = ops.scaled_fp4_quant(
-        blk.normed2[:t].contiguous(), torch.ones(1, device="cuda"), is_sf_swizzled_layout=False
-    )
-    red_q = int((gq != q1.view(torch.uint8).reshape(t, -1)).sum())
-    reds = red_st == t and red_q > 0
-    st_ulp = float(((gst - st).abs() / (st.abs() * 2**-8)).max())
-    verdict = (
-        "PASS"
-        if nq == nsf == nst == 0
-        else "NEAR"
-        if st_ulp <= 1 and nq + nsf <= 0.001 * gq.numel()
-        else "FAIL"
-    )
-    ok = reds and verdict != "FAIL"
-    rank = int(_K.get("RANK", "0"))
-    _log.warning(
-        f"PT4 POSTCHK r{rank} L{blk.layer_idx}: q mism {nq}/{gq.numel()} sf mism {nsf}/{gsf.numel()} "
-        f"s_t mism {nst}/{t} (s_t {gst.tolist()} ref {st.tolist()}); red s_t*(1+2^-8) mism {red_st}/{t}, "
-        f"red static-x4 q mism {red_q} -> {verdict if ok else 'FAIL'} (s_t max {st_ulp:.2f} bf16 ulp; "
-        f"reds {'ok' if reds else 'VACUOUS'})"
-    )
-
-
-def _sht_pt_build():
+def _sht_pt_build(overlay: dict):
+    """The engine build: sh_trig and pt5 on the ext-route engine, then ``overlay`` (the block's engine keys, e.g. its
+    all-reduce push mode) over every build's config."""
     from ...moe.engine import router_hoist_host as hoist
 
     def b(blk, reg, cfg, **route):
         if int(cfg.get("ext_route", 0)):
-            red = int(_K.get("PT4_RED", "0"))
-            cfg = dict(cfg, sh_trig=1, pt5=1, **({"pt5_red": red} if red else {}))
+            cfg = dict(cfg, sh_trig=1, pt5=1)
+        cfg = {**cfg, **overlay}
         return hoist._c1_build(
             blk, reg, cfg, **route
         )  # resolved at call: moe4._patched's TP4 cfg merge applies
@@ -211,7 +154,7 @@ def _sht_pt_build():
     return b
 
 
-def _moe_pt(blk):
+def _moe_pt(blk, overlay: dict):
     from ...moe.engine import router_hoist_host as hoist
     from . import router_exchange as lbh
 
@@ -225,7 +168,7 @@ def _moe_pt(blk):
             f"pt4 L{blk.layer_idx}: the pt engine needs make_post_pt as this layer's boundary_post"
         )
     seen = []
-    build = _sht_pt_build()
+    build = _sht_pt_build(overlay)
 
     def build_x4(blk_, reg, cfg, **route):
         if int(cfg.get("ext_route", 0)) != 1:
@@ -281,11 +224,12 @@ def _moe_pt(blk):
 
 
 def make_moe_pt(blk):
-    """moe_experts: the TP4 engine with NSH shared-expert CTAs and engine cfg pt5=1 (reads this post's s_t)."""
+    """moe_experts: the TP4 engine (24 shared-expert CTAs at 5..8 rows) with engine cfg pt5=1 (reads this post's s_t)
+    and blk.engine_cfg_overlay over its config (set by the block builder; {} when absent)."""
     from ...moe.engine import fused_tp4_host as moe4
 
-    with moe4._patched(), moe4._nsh(NSH):
-        return _moe_pt(blk)
+    with moe4._patched():
+        return _moe_pt(blk, dict(getattr(blk, "engine_cfg_overlay", None) or {}))
 
 
 def prep_mw(mw):
@@ -303,50 +247,3 @@ def prep_mw(mw):
     mw.g2_alphas = (mw.g2_alphas / 16.0).contiguous()
     mw.pt5_fc2 = 16.0
     return mw
-
-
-_CONST = {}
-
-
-def _consts(dev):
-    k = str(dev)
-    if k not in _CONST:
-        _CONST[k] = (
-            torch.tensor(QAT_MAX, device=dev),
-            torch.tensor(6.0, device=dev),
-            torch.ones((), device=dev),
-        )
-    return _CONST[k]
-
-
-def qat_row_quant(x):
-    """Torch reference of the per-token NVFP4 row quantizer (IEEE divisions where the kernel uses div.full /
-    rcp.approx): bf16 [t, H] -> (u8 [t, H/2], e4m3 [t, H/16], fp32 s_t [t])."""
-    cmax, c6, one = _consts(x.device)
-    x = x.float()
-    t, h = x.shape
-    amax = x.abs().amax(-1).clamp_min(1e-12)
-    s_t = torch.div(amax, cmax).bfloat16().float()
-    enc = torch.div(torch.full_like(amax, QAT_MAX), amax)
-    xn = (x * enc[:, None]).bfloat16().float()
-    blocks = xn.view(t, h // 16, 16)
-    sixth = torch.div(one, c6)
-    sf = (blocks.abs().amax(-1) * sixth).to(torch.float8_e4m3fn)
-    inv = torch.div(torch.ones_like(sf, dtype=torch.float32), sf.float())
-    sc = blocks * inv.masked_fill(sf.float() == 0, 0.0)[..., None]
-    mag = sc.abs()
-    code = sum(
-        ((mag > th) if strict else (mag >= th)).to(torch.uint8)
-        for th, strict in (
-            (0.25, True),
-            (0.75, False),
-            (1.25, True),
-            (1.75, False),
-            (2.5, True),
-            (3.5, False),
-            (5.0, True),
-        )
-    )
-    code = code | (torch.signbit(sc).to(torch.uint8) << 3)
-    code = code.view(t, h // 2, 2)
-    return code[..., 0] | (code[..., 1] << 4), sf.view(t, -1), s_t

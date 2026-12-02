@@ -1,19 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of the ``m3_mc_finalize_allreduce_norm`` entry that need no collective.
+"""The ``m3_mc_finalize_allreduce_norm`` entry's reference partial, checked without a collective.
 
 Its cells are certified, with ``m3_mc_allreduce_norm``'s (one kernel, one exchange protocol), by the 4-rank matrix
 ``_m3_mc_allreduce_norm_op_matrix.py`` that ``test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py`` runs.
 """
 
-import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.comm.m3_mc_finalize_allreduce_norm import (  # noqa: E501
     finalize_partial,
-)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.comm.m3_mc_finalize_allreduce_norm import (  # noqa: E501
-    m3_mc_finalize_allreduce_norm as op,
 )
 
 
@@ -27,22 +23,7 @@ def test_finalize_partial_rounds_the_routed_sum_before_the_shared_expert() -> No
     shared = torch.full((1, 8), -1.0, dtype=torch.bfloat16)
     out = finalize_partial(fc2, perm, scales, shared)
     routed = finalize_partial(fc2, perm, scales, None)
+    # Tolerance: exact; a test of the reference's rounding point on values chosen exactly representable: the two
+    # orders give 0 and 0.00390625, so only the stock order passes.
     assert torch.equal(out, shared.clone().add_(routed))
     assert torch.equal(out, torch.zeros(1, 8, dtype=torch.bfloat16))
-
-
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
-def test_each_cells_partial_is_the_stock_finalize_then_shared_add(cell) -> None:
-    """Per cell shape (rows, top-k, dropped slots), every rank's partial in the entry's reference is the stock MoE's:
-    the finalized routed rows rounded to BF16, then ``shared.add_(routed)``. The 4-rank matrix drives the cells on the
-    GPU against this reference."""
-    spec = cell.spec
-    g = torch.Generator().manual_seed(spec["m"] * 31 + spec["dropped"])
-    m, topk, hidden = spec["m"], spec["topk"], 64
-    fc2 = torch.randn(m * topk, hidden, generator=g).to(torch.bfloat16)
-    perm = torch.randperm(m * topk, generator=g).view(m, topk).to(torch.int32)
-    perm.view(-1)[: spec["dropped"]] = -1
-    scales = torch.rand(m, topk, generator=g)
-    shared = torch.randn(m, hidden, generator=g).to(torch.bfloat16)
-    routed = finalize_partial(fc2, perm, scales, None)
-    assert torch.equal(finalize_partial(fc2, perm, scales, shared), shared.clone().add_(routed))

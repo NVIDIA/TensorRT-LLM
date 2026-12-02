@@ -20,7 +20,7 @@ kernel, the fused route-quant and the fallback staging take it too.
   MoE block hands ``mask[:rows]`` to its backend (``hand_over``) when the launch has exactly this forward's rows and the
   step is padded or being captured; under capture the kernels bake the view's pointer and read each replay's mask.
 
-Eager steps that are not padded hand None (as before). The target owns the switches.
+Eager steps that are not padded hand None. The target decides at load whether to build one.
 No new kernel: the writer is one ``torch.ge`` launch; the masking is the existing route-stage kernel.
 """
 
@@ -82,12 +82,11 @@ class PrefillPadRows:
     def __init__(
         self,
         capacity: int,
-        enabled: bool = True,
         tag: str = "PREFILL_PAD_ROWS",
         in_graph: Callable[[], bool] = lambda: False,
     ):
         self.capacity = int(capacity)
-        self.enabled = bool(enabled) and self.capacity > 0
+        self.enabled = self.capacity > 0
         self.tag = tag
         # Whether the current call is inside a breakable graph capture or replay (is_in_breakable_cuda_graph). Only
         # such a capture takes the mask: another capture (a decode graph) records no mask write before its reads.

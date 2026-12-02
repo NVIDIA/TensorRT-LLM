@@ -4,9 +4,9 @@
 
 A routed projection is the reference MXFP8 product (``trtllm::mxfp8_quantize`` of the rows, dequantized, times the
 exactly recovered MXFP8 weight, in fp32) up to the GEMM's accumulation order and one BF16 rounding, and differs from
-the BF16 GEMM by the MXFP8 activation alone (rel-L2 inside a band); the routed MLP is the same reference with the
-SwiGLU (``silu_and_mul`` constants) quantized; graph replay is the eager output bit for bit; rows outside the band and
-TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1 are the BF16 path bit for bit.
+the BF16 GEMM by the MXFP8 activation alone (rel-L2 inside a band); the routed MLP (``swiglu_mxfp8`` feeding the down
+GEMM) is the same reference with the SwiGLU (``silu_and_mul`` constants) quantized. At the band's edge row counts
+(33 and 128).
 """
 
 import types
@@ -127,14 +127,9 @@ def drafter():
     return draft, stock, gen
 
 
-@pytest.fixture
-def on(monkeypatch):
-    monkeypatch.setattr(drafter_mxfp8, "DEP_MXDRAFT", True)
-
-
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("kind", ["qkv_proj", "o_proj", "gate_up_proj", "down_proj"])
-def test_routed_projection_is_the_mxfp8_reference(drafter, on, kind, rows):
+def test_routed_projection_is_the_mxfp8_reference(drafter, kind, rows):
     draft, stock, gen = drafter
     drafter_mxfp8.install(draft)
     layer, ref_layer = draft.model.layers[0], stock.model.layers[0]
@@ -154,7 +149,7 @@ def test_routed_projection_is_the_mxfp8_reference(drafter, on, kind, rows):
 
 
 @pytest.mark.parametrize("rows", ROWS)
-def test_routed_mlp_is_the_mxfp8_reference(drafter, on, rows):
+def test_routed_mlp_is_the_mxfp8_reference(drafter, rows):
     draft, stock, gen = drafter
     drafter_mxfp8.install(draft)
     mlp, ref_mlp = draft.model.layers[0].mlp, stock.model.layers[0].mlp

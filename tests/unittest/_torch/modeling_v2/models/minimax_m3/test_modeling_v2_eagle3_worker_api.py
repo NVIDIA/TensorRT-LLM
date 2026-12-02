@@ -21,8 +21,33 @@ pytestmark = pytest.mark.cpu_only
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "tensorrt_llm").is_dir())
 MODEL_ROOT = ROOT / "tensorrt_llm/_torch/modeling_v2/models/minimax_m3"
 PARENT_PATH = ROOT / "tensorrt_llm/_torch/speculative/eagle3.py"
-MODEL_PATHS = sorted(MODEL_ROOT.glob("minimax_m3_nvfp4__*/modeling.py"))
-assert MODEL_PATHS, f"No MiniMax-M3 NVFP4 modeling.py files found under {MODEL_ROOT}"
+ALL_MODEL_PATHS = sorted(MODEL_ROOT.glob("minimax_m3_nvfp4__*/modeling.py"))
+assert ALL_MODEL_PATHS, f"No MiniMax-M3 NVFP4 modeling.py files found under {MODEL_ROOT}"
+
+
+def _worker_method(path: Path, name: str):
+    tree = ast.parse(path.read_text())
+    cls = next(
+        (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "M3Eagle3Worker"), None
+    )
+    return next(
+        (n for n in (cls.body if cls else ()) if isinstance(n, ast.FunctionDef) and n.name == name),
+        None,
+    )
+
+
+def _has_external_branch(path: Path) -> bool:
+    forward = _worker_method(path, "_forward_impl")
+    return forward is not None and any(
+        isinstance(n, ast.If) and ast.unparse(n.test) == "self._uses_external_shared_target_kv"
+        for n in ast.walk(forward)
+    )
+
+
+# A target whose worker picks the fused or the in-tree draft loop in its own _forward_impl (no _forward_draft_loop
+# override), or has no external shared-KV branch (routing admits no shared draft KV for it), is outside these tests.
+MODEL_PATHS = [p for p in ALL_MODEL_PATHS if _worker_method(p, "_forward_draft_loop") is not None]
+EXTERNAL_PATHS = [p for p in MODEL_PATHS if _has_external_branch(p)]
 
 
 def _dispatch(class_node):
@@ -108,7 +133,7 @@ def test_dispatch_matches_current_parent_signature_and_return_contract(path: Pat
         assert all(worker.parent_arguments[name] is value for name, value in arguments.items())
 
 
-@pytest.mark.parametrize("path", [PARENT_PATH, *MODEL_PATHS], ids=lambda path: path.parent.name)
+@pytest.mark.parametrize("path", [PARENT_PATH, *EXTERNAL_PATHS], ids=lambda path: path.parent.name)
 def test_external_shared_kv_keeps_the_parent_tensor_return_contract(path: Path):
     """Verify external shared-KV drafting returns tokens without a next-input buffer."""
 
@@ -150,7 +175,7 @@ def test_external_shared_kv_keeps_the_parent_tensor_return_contract(path: Path):
     assert namespace["next_new_tokens"] is None
 
 
-@pytest.mark.parametrize("path", MODEL_PATHS, ids=lambda path: path.parent.name)
+@pytest.mark.parametrize("path", EXTERNAL_PATHS, ids=lambda path: path.parent.name)
 @pytest.mark.parametrize("mode", ["fallback", "fallback_buffer", "fused", "external"])
 def test_forward_preserves_draft_arguments_and_token_buffers(path: Path, mode: str) -> None:
     """Exercise the caller, dispatch, and buffer selection without unrelated forward globals."""

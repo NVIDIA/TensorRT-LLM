@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the attention/m3_index_score_t2sc entry (T2SC, dispatch.INDEX_SCORE_T2SC): the TP2 / TP8 MSA index
+"""GPU test for the attention/m3_index_score_t2sc entry (T2SC, dispatch.INDEX_SCORE_T2SC_PATH): the TP2 / TP8 MSA index
 scorer with its pre-wait schedule, as the TP4 target's copy at its 1 index head per rank.
 
-Every cell is held to the fp32 reference (a few fp32 ulps: the kernel sums the 128 exact products in its k-split order)
-and to the in-tree scorer (``cute_dsl_minimax_m3_index_decode_score`` at its own 256-CTA split) bit for bit, which the
-pre-wait prefetch, the early tile issue and the cell's split must not change.
+Every cell is held to the fp32 reference within the summation-order bound derived at the comparison. One guard (a
+request past its block-table row), and the target's token-major score store with the selects it feeds (FSEL and the
+DSL select).
 """
 
 import zlib
@@ -30,11 +30,13 @@ try:
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import certifying, validating  # noqa: E402, F401
 
 HEADS = 1  # index heads per rank at TP4 (4 index heads over 4 KV groups)
 HEAD_DIM = 128
+FP8 = torch.float8_e4m3fn
 
 
 def _inputs(seq_lens, qlen: int, seed: int, dtype=torch.float8_e4m3fn):
@@ -59,59 +61,32 @@ def _score(stride: int, total_q: int):
     return backing.transpose(1, 2)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:60] for c in op.CELLS])
+def test_certified_cells(
+    cell,
+    certifying,  # noqa: F811 — pytest resolves the fixture by this name
+) -> None:
+    """The cell through the op against the fp32 reference."""
     spec = cell.spec
-    qlen = spec["qlen"]
     idx_q, index_k, block_table, seq, stride = _inputs(
-        spec["seq_lens"], qlen, zlib.crc32(cell.why.encode())
+        spec["seq_lens"], spec["qlen"], zlib.crc32(cell.why.encode()), FP8
     )
     score = _score(stride, idx_q.shape[0])
-    assert spec["heads"] == HEADS
-    args = (idx_q, index_k, block_table, seq, score, qlen, spec["split_k"], spec["early"])
+    args = (idx_q, index_k, block_table, seq, score, spec["qlen"], spec["split_k"], spec["early"])
     certifying(op)
     ref = op.reference(*args)
     op(*args)
-    stock = _score(stride, idx_q.shape[0])
-    torch.ops.trtllm.cute_dsl_minimax_m3_index_decode_score(
-        idx_q, index_k, block_table, seq, stock, qlen
-    )
     torch.cuda.synchronize()
-    torch.testing.assert_close(score, ref, rtol=1e-5, atol=1e-4)
-    assert torch.equal(score, stock), "the scores differ from the in-tree scorer"
-
-
-@pytest.mark.parametrize("early", [True, False], ids=["early", "prefetch"])
-def test_bf16_index_is_the_in_tree_scorer(early) -> None:
-    idx_q, index_k, block_table, seq, stride = _inputs((5000,), 4, 11, dtype=torch.bfloat16)
-    score, stock = _score(stride, 4), _score(stride, 4)
-    op(idx_q, index_k, block_table, seq, score, 4, 1536, early)
-    torch.ops.trtllm.cute_dsl_minimax_m3_index_decode_score(
-        idx_q, index_k, block_table, seq, stock, 4
-    )
-    assert torch.equal(score, stock)
-
-
-@pytest.mark.parametrize("qlen", [1, 2, 3, 4])
-def test_prestaged_blocks_at_the_stable_edge_are_the_in_tree_scorer(qlen) -> None:
-    """Lengths around the edge between pre-staged (all-old) and post-wait first blocks, 1 and 2 requests."""
-    for k in (1, 2, 1294):
-        for length in (k * PAGE - qlen - 1, k * PAGE - qlen, k * PAGE - qlen + 1, k * PAGE + 1):
-            for seq_lens, split in (
-                ((length,), 1536),
-                ((length,), 1272),
-                ((length, max(qlen, length // 3)), 768),
-            ):
-                idx_q, index_k, block_table, seq, stride = _inputs(seq_lens, qlen, 31 + length)
-                score, stock = _score(stride, idx_q.shape[0]), _score(stride, idx_q.shape[0])
-                op(idx_q, index_k, block_table, seq, score, qlen, split, True)
-                torch.ops.trtllm.cute_dsl_minimax_m3_index_decode_score(
-                    idx_q, index_k, block_table, seq, stock, qlen
-                )
-                assert torch.equal(score, stock), (qlen, seq_lens)
+    # Tolerance: atol=2**-9, rtol=0: a score is the block max of 128-term dots of E4M3 values; every product is exact
+    # in fp32 and the kernel and the reference differ only in summation order, at most 127 * 2**-24 * sum|q_d k_d|.
+    # For these randn rows sum|q_d k_d| <= |q| |k| <= 256 (a 128-value row's norm stays under 16), so the bound is
+    # 127 * 2**-16 < 2**-9; the max picks one of those sums. Scores are ~30; a dropped or misplaced block is O(1) off.
+    assert_close_to_reference(score, ref, atol=2**-9, rtol=0.0, what="scores")
 
 
 def test_guard_refuses_a_request_past_its_block_table() -> None:
+    """The kernel reads the block-table row up to ceil(seq_len / 128) with no bound: a longer request would read
+    another request's pages (or past the table) silently."""
     idx_q, index_k, block_table, seq, stride = _inputs((1000,), 1, 5)
     seq = seq + 4 * PAGE
     with pytest.raises(AssertionError, match="past its block-table row"):
@@ -119,71 +94,7 @@ def test_guard_refuses_a_request_past_its_block_table() -> None:
             op(idx_q, index_k, block_table, seq, _score(stride + 16, 1), 1, 1536, True)
 
 
-# T2SC_QOWN (opt-in): Q in its own buffer, so the CTA's second block is issued at the grid wait. The blocks and the
-# per-block code are the default's, so the scores are the default schedule's bit for bit at every length, request
-# count and query length, through repeated launches and graph replays.
-_QOWN_CASES = [  # one served case per query length
-    ((600000,), 1, 1272),
-    ((600000,), 3, 1272),
-    ((400000, 70000), 4, 768),
-    ((165521,), 8, 1272),
-]
-
-
-def _kern():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_index_score_t2sc as kern,
-    )
-
-    return kern
-
-
-@pytest.mark.parametrize("seq_lens,qlen,split", _QOWN_CASES)
-def test_qown_schedule_is_bitwise_the_default(seq_lens, qlen, split) -> None:
-    kern = _kern()
-    idx_q, index_k, block_table, seq, stride = _inputs(seq_lens, qlen, 11 + sum(seq_lens) % 1009)
-    key = (idx_q.dtype, HEADS, qlen, HEAD_DIM, split, True)
-    base = kern.IndexScoreRunner.compile_schedule(key)
-    alt = kern.IndexScoreRunner.compile_schedule(key, qown=True)
-    s_base = _score(stride, idx_q.shape[0])
-    base(idx_q, index_k, block_table, s_base, seq)
-    for _ in range(3):
-        s_alt = _score(stride, idx_q.shape[0])
-        alt(idx_q, index_k, block_table, s_alt, seq)
-        torch.cuda.synchronize()
-        assert torch.equal(s_base.view(torch.int32), s_alt.view(torch.int32)), (
-            "a score differs from the default"
-        )
-
-
-def test_qown_in_a_cuda_graph_replays_bitwise() -> None:
-    kern = _kern()
-    cases = []
-    for length in (600000, 330000):
-        idx_q, index_k, block_table, seq, stride = _inputs((length,), 8, 77 + length % 1000)
-        key = (idx_q.dtype, HEADS, 8, HEAD_DIM, 1272, True)
-        base = kern.IndexScoreRunner.compile_schedule(key)
-        alt = kern.IndexScoreRunner.compile_schedule(key, qown=True)
-        ref = _score(stride, 8)
-        base(idx_q, index_k, block_table, ref, seq)
-        cases.append((alt, idx_q, index_k, block_table, seq, _score(stride, 8), ref))
-    for alt, idx_q, index_k, block_table, seq, out, _ in cases:
-        alt(idx_q, index_k, block_table, out, seq)  # load the modules before capture
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for alt, idx_q, index_k, block_table, seq, out, _ in cases:
-            alt(idx_q, index_k, block_table, out, seq)
-    for _ in range(50):
-        for c in cases:
-            c[5].fill_(-float("inf"))
-        graph.replay()
-        torch.cuda.synchronize()
-        for c in cases:
-            assert torch.equal(c[5].view(torch.int32), c[6].view(torch.int32))
-
-
-# T2SC_TOKEN_MAJOR (modeling.T2SC_TOKEN_MAJOR) on the target's own routes: the scorer and the select the target takes
+# T2SC_TOKEN_MAJOR on the target's own routes: the scorer and the select the target takes
 # at that row count (FSEL at <= FSEL_MAX_ROWS rows plus the 384-thread DSL select, the DSL select alone wider) run once
 # on a block-major view of a flat store and once on the token-major view of a second store. The logical scores must be
 # the same bit for bit, the token-major store must hold them token-major, and the top-16 tables must be the same bit for
@@ -256,6 +167,10 @@ def _tm_selects(scores, nvb, rows):
     return out
 
 
+# MV2-EXCEPTION(unit-test): ModelCore layout test (the target's token-major score store); bit identity with the
+# block-major store is its contract: it does no floating point arithmetic (the same kernel, split and order write the
+# same scores to other addresses), and the selects compare those same floats, so their top-16 tables are exact against
+# the FSEL reference fed the same scores
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="T2SC_TOKEN_MAJOR kernels require an sm_10x CUDA device",

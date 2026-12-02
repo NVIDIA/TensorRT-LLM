@@ -11,6 +11,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 from ....ops.spec.acceptance_reference import _LOW32 as _LOW32
 from ....ops.spec.acceptance_reference import exchange_tokens as exchange_tokens
@@ -97,7 +98,7 @@ class M3ShardAccept(OpWrapper):
         num_ctas: int,
         force_vec: Optional[torch.Tensor] = None,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_shard_accept(
+        family_ops().minimax_m3_shard_accept(
             logits,
             vocab_offset,
             keys,

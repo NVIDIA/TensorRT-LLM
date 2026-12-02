@@ -71,21 +71,30 @@ def test_an_unserved_shape_returns_none() -> None:
     assert op(xq, xsf, w, wsf) is None
 
 
-def test_guard_refuses_linear_activation_scales() -> None:
-    """A linear [M, K / 32] scale buffer is read as the swizzled one."""
+def _linear_activation_scales():
+    # A linear [M, K / 32] scale buffer is read as the swizzled one.
     n, k = O_PROJ
     x, _, _, w, wsf = build(n, k, 4, seed=2)
     xq, xsf = torch.ops.trtllm.mxfp8_quantize(x, False)
-    with pytest.raises(AssertionError, match="swizzled"):
-        with validating(op):
-            op(xq.view(4, k), xsf, w, wsf)
+    return (xq.view(4, k), xsf, w, wsf), "swizzled"
 
 
-def test_guard_refuses_a_strided_weight() -> None:
+def _strided_weight():
+    # The weight rows are read at a pitch of K.
     n, k = O_PROJ
     _, xq, xsf, w, wsf = build(n, k, 1, seed=3)
     wide = torch.zeros(n, 2 * k, dtype=w.dtype, device="cuda")
     wide[:, :k] = w
-    with pytest.raises(AssertionError, match="contiguous e4m3"):
+    return (xq, xsf, wide[:, :k], wsf), "contiguous e4m3"
+
+
+@pytest.mark.parametrize(
+    "build_case",
+    [_linear_activation_scales, _strided_weight],
+    ids=["linear_scales", "strided_weight"],
+)
+def test_guard_refuses_inputs_the_kernel_misreads(build_case) -> None:
+    args, match = build_case()
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(xq, xsf, wide[:, :k], wsf)
+            op(*args)

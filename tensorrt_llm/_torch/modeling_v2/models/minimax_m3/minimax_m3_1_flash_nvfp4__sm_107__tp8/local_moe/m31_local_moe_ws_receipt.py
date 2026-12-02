@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """INFO-only per-rank workspace identity receipt for the TP8 m3_moe engine states (for the TP8 serving hook).
-Default ON; TRTLLM_M31_DISABLE_LOCAL_MOE_WS_RECEIPT=1 turns it off. Logging only:
-no allocation, no placement change, no kernel or numerics change.
+Logging only: no allocation, no placement change, no kernel or numerics change.
 
 receipt(state, rank, locality=None) -> list of lines, one per hot per-call buffer of an M3MoeState / LocalMoeState:
   [LOCAL_MOE_WS] rank=<r> gen=<g> state=<cls> tokens=<m> buf=<name> ptr=0x<va> bytes=<n> off2m=<va % 2 MiB>
@@ -13,8 +12,6 @@ included)."""
 
 import itertools
 import sys
-
-from ..m31_switches import m31_disabled
 
 HOT = (
     "hbuf32",
@@ -33,10 +30,6 @@ SLOT = 2 << 20
 _GEN = itertools.count(1)
 
 
-def enabled():
-    return not m31_disabled("LOCAL_MOE_WS_RECEIPT")
-
-
 def _dom(locality, ptr):
     if locality is None:
         return "na"
@@ -47,8 +40,6 @@ def _dom(locality, ptr):
 
 
 def receipt(state, rank, locality=None, out=None):
-    if not enabled():
-        return []
     gen = next(_GEN)
     lines = []
     for name in HOT:

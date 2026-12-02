@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DEP2CTX_IDX_SCORER (CTX, exact, default on) on the sm_107 dep2ctx target: the prefill indexer scores from the Q8KV8
+"""DEP2CTX_IDX_SCORER (CTX, exact) on the sm_107 dep2ctx target: the prefill indexer scores from the Q8KV8
 prefill scorer (MiniMax msa_dev 25c1447, vendored by MSA) at the generic F8F6F4 MMA (K = 32), in place of the
 fmha_sm100 OnlyScore proxy pass and its single-CTA plan.
 
@@ -21,20 +21,15 @@ compiles or loads the scorer's kernels before the server is ready. Per step:
   objects: within a step prepare() is the only writer of either) and again on every new step;
 - the scores go to the select as a zero-copy view of the scorer's row-major [T * H, pitch] buffer, [H, pages, T] with
   unit block stride, which the tile select's row-major op reads (tile_select.select_rows, registered as the indexer's
-  ``prefill_scorer_selector``, so only these steps reach it; DEP2CTX_TSEL_ROWS); b22's amax / permute / contiguous
+  ``prefill_scorer_selector``, so only these steps reach it); b22's amax / permute / contiguous
   copy (two full fp32 matrices per layer) remains only for more than one index head per KV head;
 - a decline releases the kept plan (its [T * H, pitch] score buffer), so it is not alive beside the proxy's.
 
 Declines (the proxy runs) under CUDA-graph capture, for non-FP8 operands, for a page / head size other than 128, for an
 index-Q that is not contiguous or not 16-byte aligned, for rows whose causal offset is not bottom-right aligned, past
-8192 pages per row, and when the scorer is not the exact K = 32 build. Kill switch:
-``TRTLLM_M31_DISABLE_DEP2CTX_IDX_SCORER=1`` (``TRTLLM_M31_DISABLE_DEP2CTX_TSEL_ROWS=1`` turns it off too).
-Registration: ``IDX_SCORER_REGISTERED:`` (vs
-``IDX_SCORER_OFF:``); engagement (a step taken): ``IDX_SCORER_ON:`` and the family's ``MSA_PREFILL_SCORER taken``.
-
-DEP2CTX_IDX_SCORER_K64 (not bitwise, off by default): ``TRTLLM_M31_ENABLE_DEP2CTX_IDX_SCORER_K64=1`` also accepts the
-scorer built with the sm_107 FP8 MMA at K = 64 (``TRTLLM_M31_IDX_SCORER_MMA_K=64``, part of its compile key): page
-maxima may differ by 1-3 ulp, so a top-16 table may differ.
+8192 pages per row, and when the scorer is not the exact K = 32 build (a K = 64 build's page maxima may differ by 1-3
+ulp, so a top-16 table may differ). Registration: ``IDX_SCORER_REGISTERED:`` (vs ``IDX_SCORER_OFF:``); engagement (a
+step taken): ``IDX_SCORER_ON:`` and the family's ``MSA_PREFILL_SCORER taken``.
 """
 
 import functools
@@ -49,11 +44,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.msa_utils imp
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled, m31_enabled
-
-IDX_SCORER = not m31_disabled("DEP2CTX_IDX_SCORER")
-# Not bitwise: an opt-in (see the header).
-IDX_SCORER_K64 = m31_enabled("DEP2CTX_IDX_SCORER_K64")
 # The scorer's interface module (MSA's Q8KV8 indexer package, fetched as the msa_vllm dependency).
 SCORER_MODULE = "fmha_sm100_q8kv8.q8_indexer_interface"
 PAGE = 128  # capacity: fixed: the index-K cache page size the scorer is built for
@@ -86,8 +76,7 @@ def _decline(reason: str) -> None:
 
 
 def _module():
-    """The vendored interface module when it is importable and exact (K = 32 on sm_107; K = 64 with the opt-in), else
-    None. Decided once."""
+    """The vendored interface module when it is importable and exact (K = 32 on sm_107), else None. Decided once."""
     if "module" in _STATE:
         return _STATE["module"]
     mod = None
@@ -99,20 +88,13 @@ def _module():
         prefill = mod.Q8KV8PrefillIndexerSm100
         mma_k = prefill.mma_inst_k((10, 7))
         exact = not prefill.uses_sm107_fp8_mma((10, 7)) and mma_k == 32
-        _STATE["mma_k"] = mma_k
-        if not exact and not (IDX_SCORER_K64 and mma_k == 64):
+        if not exact:
             _log_once(
                 "not_exact",
-                f"[M3.1 dep2ctx] IDX_SCORER_OFF: the scorer is not the exact K=32 build (K={mma_k}; K=64 needs "
-                "TRTLLM_M31_ENABLE_DEP2CTX_IDX_SCORER_K64=1) (proxy kept)",
+                f"[M3.1 dep2ctx] IDX_SCORER_OFF: the scorer is not the exact K=32 build (K={mma_k}) "
+                "(proxy kept)",
             )
             mod = None
-        elif not exact:
-            _log_once(
-                "k64",
-                "[M3.1 dep2ctx] IDX_SCORER K=64 (DEP2CTX_IDX_SCORER_K64, NOT bitwise: page maxima may differ by "
-                "1-3 ulp)",
-            )
     except (ImportError, AttributeError) as err:
         _log_once(
             "no_module", f"[M3.1 dep2ctx] IDX_SCORER_OFF: {SCORER_MODULE} unavailable ({err})"
@@ -271,8 +253,7 @@ def score(
     total_q = idx_q.shape[0]
     _log_once(
         f"taken_{num_heads}",
-        f"[M3.1 dep2ctx] IDX_SCORER_ON: "
-        f"{'exact K=32' if _STATE.get('mma_k', 32) == 32 else 'K=64 (NOT bitwise)'} prefill scorer "
+        f"[M3.1 dep2ctx] IDX_SCORER_ON: exact K=32 prefill scorer "
         f"({total_q} rows x {num_heads} index heads)",
     )
     # Index head h belongs to KV head h // group (contiguous groups, as _group_max_reduce): dep2ctx has 4 index heads
@@ -323,11 +304,9 @@ def prewarm(num_heads: int, device: Optional[torch.device] = None) -> None:
 
 def _off_reason(model, tile_select) -> Optional[str]:
     """Why the scorer must not register on this model, or None."""
-    if not IDX_SCORER:
-        return "TRTLLM_M31_DISABLE_DEP2CTX_IDX_SCORER=1"
-    if not tile_select.settings.enabled or tile_select.rows_op() is None:
+    if tile_select.rows_op() is None:
         # Without the row-major tile select the zero-copy view would go to the one-CTA-per-row built-in select.
-        return "the row-major tile select is off or not built (DEP2CTX_TSEL / DEP2CTX_TSEL_ROWS)"
+        return "the row-major tile select is not built"
     for layer in model.model.layers:
         indexer = getattr(layer.self_attn.attn, "indexer", None)
         if indexer is not None and int(indexer.config.local_blocks) < 1:

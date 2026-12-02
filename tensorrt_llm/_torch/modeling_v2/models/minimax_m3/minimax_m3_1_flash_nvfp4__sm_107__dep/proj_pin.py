@@ -8,9 +8,6 @@ The table is engaged for these two projections' own calls (``engaged_for``), not
 expert's [6144, 6144] entry stays unengaged. It acts where the projection's GEMM runs through the table's ``run``
 (the MXFP8 hand-off apply in ``merge_mxfp8``); a GEMM that reaches TRT-LLM's FlashInfer runner keeps the engine's
 own tactic choice.
-
-``TRTLLM_M31_DISABLE_DEP_PROJ_PIN=1`` installs nothing; the table's ``TRTLLM_MXFP8_CUTE_PIN=0`` disables every entry.
-Read at import.
 """
 
 from __future__ import annotations
@@ -26,12 +23,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm import (
 from tensorrt_llm._torch.modules.linear import Linear, MXFP8LinearMethod
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled
-
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
 
-DEP_PROJ_PIN = not m31_disabled("DEP_PROJ_PIN")
 PROJECTIONS = ("qkv_proj", "o_proj")
 
 # The (outcome, detail) pairs already logged.
@@ -69,10 +63,8 @@ def _installed(proj: torch.nn.Module) -> bool:
 
 def install(layers: Iterable[torch.nn.Module], model_config: ModelConfig) -> int:
     """Engage the table for the GEMM of each layer's qkv_proj and o_proj that ``proj_decline_reason`` admits. Returns
-    how many projections run it, including any an earlier call installed; 0 with TRTLLM_M31_DISABLE_DEP_PROJ_PIN=1 or
-    under torch.compile (the engagement is a Python context around the call). Logs each distinct decline once."""
-    if not DEP_PROJ_PIN:
-        return 0
+    how many projections run it, including any an earlier call installed; 0 under torch.compile (the engagement is a
+    Python context around the call). Logs each distinct decline once."""
     if model_config.extra_attrs.get("torch_compile_enabled", False):
         _log_once("not installed", "torch.compile is on")
         return 0

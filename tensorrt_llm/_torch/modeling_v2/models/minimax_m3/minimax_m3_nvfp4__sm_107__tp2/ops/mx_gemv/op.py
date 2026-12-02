@@ -104,8 +104,7 @@ def _arg(t: torch.Tensor, align: int = 16):
 # SM107 TP2 4 rows (783556), us/call contiguous -> strided: sparse QKV 4.100 / 4.102 -> 4.074 / 4.072, dense QKV
 # 3.820 / 3.816 -> 3.812 / 3.805, o_proj 3.970 / 4.017 -> 3.945 / 4.001, dense gate_up 8.694 / 8.665 -> 8.627 / 8.606
 # (dense down stays contiguous: strided is slower); deterministic (3 runs bitwise) and max error vs the fp64 product
-# equal to the contiguous order's. Kill: False.
-STRIDED_K_TILES = True
+# equal to the contiguous order's.
 STRIDED_MAX_ROWS = 8  # capacity: fixed: the strided-input kernels' built rows
 _STRIDED = frozenset({(4992, 6144), (4608, 6144), (6144, 4096), (12288, 6144)})
 
@@ -118,7 +117,7 @@ def get_config(n: int, k: int, m: Optional[int] = None) -> Optional[tuple]:
         configs_by_m=_CONFIGS_BY_M,
         configs_wide=_CONFIGS_WIDE,
         configs=_CONFIGS,
-        strided=STRIDED_K_TILES,
+        strided=True,
         strided_max_rows=STRIDED_MAX_ROWS,
         strided_shapes=_STRIDED,
     )

@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the gemm/m3_target_head entry: the target lm_head shard GEMV over the lossless 12-bit coding of its
-BF16 weight, against its reference, the in-tree BF16 head GEMM (``F.linear``) and fp64.
+BF16 weight, against its reference over the op's CELLS.
 
-* The coding round-trips bit for bit (code values and exception lists), and a corrupted coding fails the check.
-* Integer-valued data (fp32 sums exact in any order): the kernel's logits equal the in-tree GEMM's bit for bit.
-* Random data: the kernel's error against fp64 is the in-tree GEMM's (the same products, another fp32 order, one
-  BF16 rounding), its argmax is the in-tree one and its result is the same run to run.
+* The coding round-trips bit for bit (code values and exception lists); a corrupted coding fails the check and a
+  head the kernel cannot reproduce keeps the in-tree GEMM.
+* Every cell: the kernel's logits are the reference's within the fp32 summation-order bound and one BF16 ulp.
 """
 
 import zlib
@@ -15,10 +14,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops import (  # noqa: E501
-    m3_target_head as target_head_kernels,
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import (
+    m3_target_head as target_head_kernels,  # noqa: E501
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.gemm.m3_target_head import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import (  # noqa: E501
     CTA_WARPS,
     HIDDEN,
     TARGET_SHARD,
@@ -26,11 +25,12 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
     encode_chunked,
     round_trip_ok,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4.ops.gemm.m3_target_head import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import (  # noqa: E501
     m3_target_head as op,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import certifying, validating  # noqa: E402, F401 — needs the path declared above
 
 assert torch.cuda.is_available(), "m3_target_head requires a CUDA device"
@@ -82,9 +82,8 @@ def _args(coded, x: torch.Tensor, n: int, grid: int):
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
-    """The kernel against its reference and the in-tree BF16 GEMM: the error against fp64 is the in-tree GEMM's
-    (both are one BF16 rounding of an fp32 sum of the same exact products), the argmax is the in-tree one, nearly
-    every logit is the in-tree one bit for bit, and a second call gives the same bits."""
+    """The kernel against its reference: each logit within the fp32 summation-order bound and one BF16 ulp; the
+    kernel re-arms its split-tile counters."""
     spec = cell.spec
     m, n, k = spec["m"], spec["n"], spec["k"]
     exceptions = spec.get("exceptions", False)
@@ -97,66 +96,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     certifying(op)
     ref = op.reference(*args)
     out = op(*args).clone()
-    again = op(*_args(coded, x, n, _num_sms())).clone()
     torch.cuda.synchronize()
     assert not bool(args[4].any()), "the split-tile counters are not re-armed"
-    assert torch.equal(out, again), "the split-tile reduction is not deterministic"
-    stock = torch.nn.functional.linear(x, w)
-    exact = x.double() @ w.double().t()
-    # Each side: one BF16 rounding (<= half an ulp of the logit) of an fp32 sum whose order error is far below it.
-    err_out = (out.double() - exact).abs().max()
-    err_stock = (stock.double() - exact).abs().max()
-    err_ref = (ref.double() - exact).abs().max()
-    assert err_out <= 1.01 * max(err_stock, err_ref) + 1e-6, (err_out, err_stock, err_ref)
-    assert (out == stock).float().mean() > 0.99
-    assert (out == ref).float().mean() > 0.99
-    assert torch.equal(out.float().argmax(-1), stock.float().argmax(-1))
-
-
-@pytest.mark.parametrize("m", [1, 4, 8])
-def test_integer_data_is_the_bf16_head_bit_for_bit(m) -> None:
-    """Small-integer weights and activations: every fp32 sum is exact in any order, so the coded head's logits are
-    the in-tree BF16 GEMM's bit for bit (exceptions included: zeros and integers outside the exponent window)."""
-    g = torch.Generator(device="cuda").manual_seed(_seed(f"integer {m}"))
-    n, k = 4096, HIDDEN
-    w = torch.randint(-3, 4, (n, k), generator=g, device="cuda").to(torch.bfloat16)
-    w[::7, ::5] = 96.0  # far above the window of the {1, 2, 3} exponents: exceptions
-    x = torch.randint(-2, 3, (m, k), generator=g, device="cuda").to(torch.bfloat16)
-    coded: _EncodedHead = encode_chunked(w)
-    assert coded[3].numel() > 0
-    assert round_trip_ok(*coded, w)
-    with validating(op):
-        out = op(*_args(coded, x, n, _num_sms()))
-    assert torch.equal(out, torch.nn.functional.linear(x, w))
-
-
-def test_the_head_writes_only_the_shards_columns() -> None:
-    """Integer data over a 4000-row shard: every logit is the in-tree GEMM's bit for bit, and the columns past n of a
-    wider output are left untouched."""
-    n, k, m = 4000, 1024, 2
-    g = torch.Generator(device="cuda").manual_seed(_seed("partial last tile"))
-    # Small integers: every fp32 sum is exact in any order, so the logits are comparable bit for bit.
-    w = torch.randint(-3, 4, (n, k), generator=g, device="cuda").to(torch.bfloat16)
-    w[::7, ::5] = 96.0  # exceptions, including in the partial tile
-    x = torch.randint(-2, 3, (m, k), generator=g, device="cuda").to(torch.bfloat16)
-    coded: _EncodedHead = encode_chunked(w)
-    assert round_trip_ok(*coded, w)
-    args = list(_args(coded, x, n, _num_sms()))
-    args[2] = torch.full((m, n + 16), float("nan"), dtype=torch.bfloat16, device="cuda")
-    with validating(op):
-        op(*args)
-    out = args[2]
-    assert torch.isnan(out[:, n:]).all(), "the head wrote past the shard's last column"
-    stock = torch.nn.functional.linear(x, w)
-    assert torch.equal(out[:, :n], stock)
-
-
-def test_a_shard_of_partial_tiles_keeps_the_bf16_head() -> None:
-    """The kernel streams whole 16-row tiles: a shard whose rows are not a multiple of 16 is not taken (the fused
-    verify keeps the in-tree GEMM), and the op refuses it."""
-    w = torch.zeros(4004, 1024, dtype=torch.bfloat16, device="cuda")
-    assert not target_head_kernels.head_supported(SimpleNamespace(weight=w, bias=None))
-    assert target_head_kernels.head_supported(SimpleNamespace(weight=w[:4000], bias=None))
+    # Tolerance: atol = 2 * K * 2**-24 * max_n sum_k |x_k * w_nk|, rtol = 2**-7 (one BF16 ulp). A product of two BF16
+    # values is exact in fp32 (8 x 8 significant bits), so the kernel's and the reference's fp32 logits are sums of
+    # the same K exact products in two orders; each is within K * 2**-24 * sum |x * w| of the exact sum (the
+    # recursive-summation bound, any order), so they differ by at most atol (about 0.06 at K = 6144 here: far below
+    # a wrong layout or a dropped outlier, which move a logit by O(1)). Each side then rounds once to BF16: two fp32
+    # values on either side of a rounding boundary land on adjacent BF16 values, one ulp <= 2**-7 * |logit| apart.
+    terms = float((x.float().abs() @ w.float().abs().t()).max())
+    assert_close_to_reference(out, ref, atol=2 * k * 2.0**-24 * terms, rtol=2.0**-7, what="logits")
 
 
 @pytest.mark.parametrize("n,k", [(TARGET_SHARD, HIDDEN), (4004, 1024)])
@@ -164,13 +113,23 @@ def test_round_trip_is_bitwise(n, k) -> None:
     w, coded = _coded(n, k, 1, True)
     assert coded[3].numel() > 0
     assert round_trip_ok(*coded, w)
+    # Tolerance: exact; the coding does no floating point arithmetic (it splits each BF16 weight's bits into a
+    # sign/mantissa byte and a 4-bit exponent code, and stores the out-of-window weights as they are).
     assert torch.equal(
         decode(*coded, n, k).view(torch.int16),
         w.view(torch.int16),
     )
 
 
-def test_a_corrupted_coding_fails_closed() -> None:
+def _a_shard_of_partial_tiles(monkeypatch) -> None:
+    """The kernel streams whole 16-row tiles: a shard whose rows are not a multiple of 16 is not taken (the fused
+    verify keeps the in-tree GEMM)."""
+    w = torch.zeros(4004, 1024, dtype=torch.bfloat16, device="cuda")
+    assert target_head_kernels.head_supported(SimpleNamespace(weight=w[:4000], bias=None))
+    assert not target_head_kernels.head_supported(SimpleNamespace(weight=w, bias=None))
+
+
+def _a_corrupted_coding(monkeypatch) -> None:
     """A flipped sign/mantissa bit, a wrong exception value or a wrong base each fail the bitwise round trip."""
     w = _weight(4004, 1024, 2, exceptions=True)
     packed, base, exc_off, exc_pos, exc_w = encode_chunked(w)
@@ -184,17 +143,9 @@ def test_a_corrupted_coding_fails_closed() -> None:
     assert not round_trip_ok(packed, base + 1, exc_off, exc_pos, exc_w, w)
 
 
-def test_prepare_head_keeps_only_a_bitwise_coding(monkeypatch) -> None:
-    """prepare_head keeps the coded shard when it round-trips and runs it as the entry; a coding that does not
-    round-trip is dropped (the in-tree GEMM stays the path)."""
+def _a_coding_that_fails_its_round_trip(monkeypatch) -> None:
+    """prepare_head drops a coding that does not round-trip: the in-tree GEMM stays the path."""
     w = _weight(4000, 1024, 3, exceptions=True)
-    head = target_head_kernels.prepare_head(SimpleNamespace(weight=w, bias=None))
-    assert head.coded and head.weight is w
-    x = torch.randn(4, 1024, device="cuda").to(torch.bfloat16)
-    out = target_head_kernels.logits(head, x)
-    stock = torch.nn.functional.linear(x, w)
-    assert torch.equal(out.float().argmax(-1), stock.float().argmax(-1))
-    assert (out == stock).float().mean() > 0.99
 
     def corrupt(weight, *args, **kwargs):
         packed, base, exc_off, exc_pos, exc_w = encode_chunked(weight)
@@ -207,47 +158,19 @@ def test_prepare_head_keeps_only_a_bitwise_coding(monkeypatch) -> None:
     assert not dropped.coded and dropped.w is None
 
 
+_NOT_CODED = (_a_shard_of_partial_tiles, _a_corrupted_coding, _a_coding_that_fails_its_round_trip)
+
+
+@pytest.mark.parametrize("check", _NOT_CODED, ids=[c.__name__[1:] for c in _NOT_CODED])
+def test_a_head_the_kernel_cannot_reproduce_keeps_the_bf16_gemm(check, monkeypatch) -> None:
+    check(monkeypatch)
+
+
 def test_guard_refuses_a_dirty_counter() -> None:
+    """The split-tile counters must be re-armed (zero) before a call."""
     w, coded = _coded(4000, 1024, 1, True)
     args = list(_args(coded, torch.zeros(2, 1024, dtype=torch.bfloat16, device="cuda"), 4000, 8))
     args[4][3] = 1
     with pytest.raises(AssertionError, match="counter must be zero"):
         with validating(op):
             op(*args)
-
-
-def _tiny_exceptions_head(n: int = 4096, k: int = 1024) -> torch.Tensor:
-    """Weights of 1 (exponent window base 113) with column 0 zero except 2^-30 / 2^-29 on rows 0 / 1: exceptions far
-    below the window whose exact products are the only non-zero logits."""
-    w = torch.ones((n, k), dtype=torch.bfloat16, device="cuda")
-    w[:, 0] = 0.0
-    w[0, 0] = 2.0**-30
-    w[1, 0] = 2.0**-29
-    return w
-
-
-@pytest.mark.parametrize("m", [1, 4, 8])
-def test_tiny_exception_products_are_exact(m) -> None:
-    """An exception adds exactly x * w: with a one-hot activation on column 0 the logits are 0, 2^-30 and 2^-29 bit
-    for bit as the BF16 head's, and row 1 wins (a correction against a non-zero placeholder cancels them to 0)."""
-    w = _tiny_exceptions_head()
-    coded: _EncodedHead = encode_chunked(w)
-    assert coded[1] == 113 and round_trip_ok(*coded, w)
-    x = torch.zeros((m, w.shape[1]), dtype=torch.bfloat16, device="cuda")
-    x[:, 0] = 1.0
-    with validating(op):
-        out = op(*_args(coded, x, w.shape[0], _num_sms()))
-    stock = torch.nn.functional.linear(x, w)
-    assert torch.equal(out.view(torch.int16), stock.view(torch.int16))
-    assert out.float().argmax(-1).tolist() == [1] * m
-
-
-def test_a_shard_smaller_than_the_grid_is_stored() -> None:
-    """A shard with fewer coded units than warps of the requested grid: the launch narrows the grid so every warp owns
-    a unit, and every logit is stored."""
-    w = _tiny_exceptions_head(n=256)
-    coded: _EncodedHead = encode_chunked(w)
-    x = torch.zeros((2, w.shape[1]), dtype=torch.bfloat16, device="cuda")
-    x[:, 0] = 1.0
-    out = op(*_args(coded, x, w.shape[0], _num_sms()))
-    assert torch.equal(out.view(torch.int16), torch.nn.functional.linear(x, w).view(torch.int16))

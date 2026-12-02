@@ -111,13 +111,6 @@ EARLY0_BY_M: Tuple[int, ...] = (1, 1, 1, 1, 1, 1, 1, 0)
 # -0.26 / -0.61 us/call (795995, 795401, bit-identical); at 1 / 2 / 6 / 7 tokens +0.87 / -0.07 / +2.79 / +0.05, so not
 # there.
 XW_BY_M: Tuple[int, ...] = (0, 0, 6, 6, 6, 0, 0, 6)
-# ``sh_take``: the routed CTAs owning a second FC2 output block (H / 32 mod num_ctas of them) hand it to as many
-# shared-expert CTAs, which run it FC2-only after their shared work; every block keeps its tiles, scales and finalize,
-# so the output is bit-identical. On at 6 / 7 / 8 tokens (-1.34 / -4.47 / -1.24 us/call); off at 1 .. 5, where the
-# shared work ends too late for the helper (+0.5 .. +8.1).
-# mega1.8: OFF by default. Engine-level gates are bitwise vs the kill switch, but the in-server same-mount check
-# (797173) read TEXT-SAME 0/7 against a 4/7 base, cause unknown. The table that was gated is (0, 0, 0, 0, 0, 1, 1, 1).
-SH_TAKE_BY_M: Tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 0)
 # The plan's ``heavy_fc2_only``: 192 FC2 output blocks over 188 routed CTAs leave 4 CTAs with two blocks, whose
 # trailing FC2 after the last hand-off otherwise ends the kernel 3-7 us after the rest; they stream no FC1 instead
 # (1.7 / 3.4 us/layer faster at 4 / 8 tokens in the ablation chain; bit-identical outputs).
@@ -146,9 +139,6 @@ def flat_applies(num_tokens: int) -> bool:
     return num_tokens <= FLAT_MAX_TOKENS
 
 
-# Byte-balanced FC1 ranges below one unit per CTA (:func:`_fine_ranges`) for groups too small to give every CTA a
-# whole unit; False gives such groups whole units on the CTAs with the least FC2 work.
-FINE_PLAN = True
 # m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag).
 M3_MOE_LAG = 2
 
@@ -199,15 +189,14 @@ def make_phase_plan(
     lag: int = 2,
     tail_w: float = 1.0,
     early0: bool = False,
-    fine: bool = FINE_PLAN,
     heavy_fc2_only: bool = False,
 ):
     """The work split of ``m3_moe`` for each distinct-expert count G (4 .. 4 m_max): FC2 32-row output blocks in
     contiguous per-CTA ranges (the same for every group), and per group p (slots 4 p ..) a range of its unit-major FC1
     stages per CTA, balancing the bytes each CTA streams in phase p (FC1 of group p plus FC2 of group p - lag, and the
     trailing FC2s with the last group). Ranges are empty or >= 6 stages (a unit is split over at most two CTAs); a
-    group too small for every CTA gets whole units on the CTAs with the least FC2 work, or (``fine``) byte-balanced
-    ranges of any length with at most one CTA boundary inside a unit (:func:`_fine_ranges`). Returns int32
+    group too small to give every CTA a whole unit gets byte-balanced ranges of any length with at most one CTA
+    boundary inside a unit (:func:`_fine_ranges`). Returns int32
     [4 m_max + 1, num_ctas, m_max + 1] (per group i0 | i1 << 16, then b0 | nb << 16) and the largest block count."""
     return _shared_make_phase_plan(
         num_ctas=num_ctas,
@@ -215,7 +204,7 @@ def make_phase_plan(
         lag=lag,
         tail_w=tail_w,
         early0=early0,
-        fine=fine,
+        fine=True,
         heavy_fc2_only=heavy_fc2_only,
         geometry=MoePlanGeometry(
             top_k=TOP_K,
@@ -227,21 +216,6 @@ def make_phase_plan(
         ),
         fine_ranges_fn=_fine_ranges,
     )
-
-
-def _shared_takes_fc2_plan(plan: torch.Tensor, num_ctas: int, m_max: int) -> torch.Tensor:
-    """The plan with SHARED_CTAS more columns for SH_TAKE: routed CTA c < H / 32 mod num_ctas keeps only its first FC2
-    block (its FC1 rows unchanged); helper shared CTA SHARED_CTAS - nheavy + c owns the second, with no FC1."""
-    nheavy = (HIDDEN // 32) % num_ctas
-    ext = torch.zeros(plan.shape[0], num_ctas + SHARED_CTAS, plan.shape[2], dtype=plan.dtype)
-    ext[:, :num_ctas] = plan
-    h0 = num_ctas + SHARED_CTAS - nheavy
-    for c in range(nheavy):
-        b0 = int(plan[TOP_K, c, m_max]) & 0xFFFF
-        assert (int(plan[TOP_K, c, m_max]) >> 16) == 2
-        ext[:, c, m_max] = b0 | (1 << 16)
-        ext[:, h0 + c, m_max] = (b0 + 1) | (1 << 16)
-    return ext
 
 
 class M3MoeState(M3MoeStateBase):
@@ -320,26 +294,11 @@ class M3MoeState(M3MoeStateBase):
             True,
             heavy_fc2_only=bool(HEAVY_FC2_ONLY_BY_M[num_tokens - 1]),
         )
-        sh_take = (
-            shared
-            and SH_TAKE_BY_M[num_tokens - 1] > 0
-            and self.num_ctas < HIDDEN // 32
-            and 0 < (HIDDEN // 32) % self.num_ctas <= SHARED_CTAS
-        )
-        if sh_take:
-            plan = _shared_takes_fc2_plan(plan, self.num_ctas, num_tokens)
-            from tensorrt_llm.logger import logger as _shlog
-
-            _shlog.info(
-                f"MiniMax-M3 MoE engine SH_TAKE (TP2): {(HIDDEN // 32) % self.num_ctas} shared CTAs take the extra "
-                f"FC2 blocks, tokens={num_tokens}"
-            )
         self.config = {
             "m_max": num_tokens,
             "num_ctas": self.num_ctas,
             "nb2_cap": nb_cap,
             "fused_router": 1,
-            **({"sh_take": 1} if sh_take else {}),
             "timing": 0,
             "i_tp": INTER,
         }

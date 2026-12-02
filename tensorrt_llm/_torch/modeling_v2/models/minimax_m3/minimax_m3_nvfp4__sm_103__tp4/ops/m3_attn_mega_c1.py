@@ -6,7 +6,7 @@ The fused decode attention on the packed QKV rows and the o_proj GEMV run in one
 every attention CTA is also an o_proj unit, fed by the attention's MXFP8 hand-off through the workspace (Lamport,
 call parity in its flags), and the o_proj rows are pushed into the next multicast all-reduce's exchange.
 
-The kernel is ``torch.ops.trtllm.minimax_m3_attn_c1`` (``cpp/tensorrt_llm/kernels/minimaxM3/attnC1.cu``), compiled
+The kernel is ``target_ops().minimax_m3_attn_c1`` (``cpp/tensorrt_llm/kernels/minimaxM3/attnC1.cu``), compiled
 for ``C1_GEOMETRIES`` only.
 
 One kernel replaces the per-layer chain that follows the packed QKV GEMM in short-sequence decode mode (every
@@ -46,6 +46,8 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
+
 from ..ops.attention.m3_attn_c1 import m3_attn_c1 as _m3_attn_c1_op
 
 NUM_HEADS = 16
@@ -79,13 +81,13 @@ def _load_module():
     global _module
     if _module is None:
         try:
-            torch.ops.trtllm.minimax_m3_attn_c1
+            target_ops("minimax_m3_nvfp4__sm_103__tp4").minimax_m3_attn_c1
         except AttributeError as exc:
             raise RuntimeError(
-                "torch.ops.trtllm.minimax_m3_attn_c1 is not registered: this TensorRT-LLM build lacks "
+                "target_ops().minimax_m3_attn_c1 is not registered: this TensorRT-LLM build lacks "
                 "cpp/tensorrt_llm/kernels/minimaxM3/attnC1.cu"
             ) from exc
-        _module = torch.ops.trtllm
+        _module = target_ops("minimax_m3_nvfp4__sm_103__tp4")
     return _module
 
 

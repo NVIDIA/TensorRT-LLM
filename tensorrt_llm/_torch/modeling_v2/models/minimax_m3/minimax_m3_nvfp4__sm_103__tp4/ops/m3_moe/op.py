@@ -84,7 +84,13 @@ STAGES_BY_M: Tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 6)
 M3_MOE_LAG = 2
 
 
-_ENGINE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m3_moe_kernel.py")
+# The family kernel (kernels/moe/m3_moe_kernel.py) at tp_size 4, with its hang guard and its two sm_107-tuned
+# scheduling options off (TAIL_TRIGGER, E0_M4): every trace-time branch then resolves to the TP4 build this target ran
+# as its own copy.
+_ENGINE_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "../../../kernels/moe/m3_moe_kernel.py")
+)
+_ENGINE_PINS = dict(tp_size=4, hang_guard=0, tail_trigger=0, e0_m4=0)
 
 
 def _kernel_module(config: dict, path: str):
@@ -99,7 +105,7 @@ def _kernel_module(config: dict, path: str):
         )
         spec = importlib.util.spec_from_file_location(name, path)
         mod = importlib.util.module_from_spec(spec)
-        mod.M3_CONFIG = dict(config)
+        mod.M3_CONFIG = dict(config, **_ENGINE_PINS)
         sys.modules[name] = mod
         spec.loader.exec_module(mod)
         _modules[key] = mod

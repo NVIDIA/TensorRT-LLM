@@ -245,19 +245,6 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
             decode_query_len=params.input_seq_length,
             **nvfp4_args,
         )
-        if nvfp4_args:
-            from .kernels import msa_v1_decode
-
-            # Opt-in MiniMax MSA-v1 Q8KV4 kernel; it declines any call outside
-            # its contract, and the kernels below run instead.
-            if msa_v1_decode.is_enabled() and msa_v1_decode.try_decode(
-                *decode_args,
-                plan_cache=params.meta.fmha_plan_caches.setdefault(
-                    msa_v1_decode.PLAN_CACHE_KEY, {}
-                ),
-                **decode_kwargs,
-            ):
-                return
         decode = (
             minimax_m3_sparse_attn_decode
             if self.sparse_decode_hook is None

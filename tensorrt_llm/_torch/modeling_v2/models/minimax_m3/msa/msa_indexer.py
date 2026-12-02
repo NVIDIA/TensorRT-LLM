@@ -541,7 +541,13 @@ def _prefill_tile_select(
 # kernels/minimaxM31/vllmTopk) on the NVFP4 index-K reader's native scores: the select vLLM serves after the same
 # reader. Not exact: it ranks on a 16-bit key quantized over each row's [min, max] (ties to the lower block), so blocks
 # within one key step of the 16th can be picked differently. The select is measured faster per layer on SM107.
-# Default ON; TRTLLM_M31_DISABLE_DEP_VLLM_TOPK=1 restores minimax_m3_select_blocks.
+#
+# TRTLLM_M31_DISABLE_DEP_VLLM_TOPK (kept by the model owner; read once, at import):
+#   why it exists: the vLLM ranker is not exact (16-bit keys), so a run may need the exact minimax_m3_select_blocks
+#     back to tell a ranking difference from another numeric change;
+#   default: on (the variable unset or "0": the vLLM ranker serves every decode select it takes);
+#   when to turn it off ("1"): to compare against the exact select, e.g. when bisecting an accuracy or acceptance
+#     change on the M3.1 dep path, or when the vLLM ranker's 16-bit ties are suspected.
 DEP_VLLM_TOPK = os.environ.get("TRTLLM_M31_DISABLE_DEP_VLLM_TOPK", "0") != "1"
 # The op's bounds (kDepVllmTopkMaxColumns = the vendored select's m3_max_n() in the DEP build, kDepVllmTopkMaxRows).
 DEP_VLLM_TOPK_MAX_BLOCKS = 9217
@@ -700,16 +706,15 @@ def _group_max_reduce(
 
 
 # The proxy writes every valid block and selection masks the rest. Reusing the
-# step buffer avoids allocating and filling it at each sparse layer. A model
-# opt-in (RuntimeHooks.proxy_ms_reuse), armed by the executor
-# (arm_proxy_ms_reuse); kill switch TRTLLM_M31_DISABLE_PROXY_MS_REUSE=1.
+# step buffer avoids allocating and filling it at each sparse layer. Armed per
+# process by the M3.1 targets (arm_proxy_ms_reuse, through engine.arm_target_paths).
 _PROXY_MS_REUSE = False
 
 
 def arm_proxy_ms_reuse() -> None:
-    """Reuse the step's proxy max-score buffer in this process (RuntimeHooks.proxy_ms_reuse), unless killed."""
+    """Reuse the step's proxy max-score buffer in this process (RuntimeHooks.proxy_ms_reuse)."""
     global _PROXY_MS_REUSE
-    _PROXY_MS_REUSE = os.environ.get("TRTLLM_M31_DISABLE_PROXY_MS_REUSE", "0") != "1"
+    _PROXY_MS_REUSE = True
 
 
 def arm_sm107_msa_paths() -> None:

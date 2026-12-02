@@ -5,14 +5,12 @@
 
 TOPP_DET v3 (``mv2_minimax_m3::minimax_m31_topp_renorm_det_v3``, csrc/m31/toppRenormDetV3Sm103.cu) is the same
 renorm, bitwise v1.2's output, with the redundant per-CTA selection and a programmatic dependent launch. It is taken
-when it is built unless
-``TRTLLM_M31_DISABLE_TOPPDET_V3`` is set; v1.2 otherwise. ``TRTLLM_M31_DISABLE_TOPPDET_T3`` keeps v3 on its global
-radix passes (no candidate list).
+when it is built (with its candidate-list radix passes, T3); v1.2 otherwise.
 
 V4K8 (a library whose op takes ``list_path`` / ``wide_hist``, default on): the one-sync list path (pass 0 lists the
 elements >= 2^-12; when the selected bucket lies at or above that edge every CTA finishes the selection, FlashInfer's
 chain sums and the write from the list after one barrier) and 8 privatized pass histograms, both bitwise the same
-output; ``TRTLLM_M31_DISABLE_TOPPDET_V4`` / ``TRTLLM_M31_DISABLE_TOPPDET_K8`` turn them off.
+output.
 
 The target installs ``top_p_renorm_det`` as the sampler's top-p renorm override
 (``sampler/ops/flashinfer.set_top_p_renorm_override``); it returns None, and the sampler keeps the stock FlashInfer
@@ -36,8 +34,6 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
-
-from ...m31_switches import m31_disabled
 
 # The largest CTA count per row (the persistent grid is rows x ctas_per_row 1024-thread CTAs, all co-resident).
 MAX_CTAS_PER_ROW = 16
@@ -67,27 +63,26 @@ def _load_op(name: str):
 
 def topp_det_op():
     """The renorm op this process uses, decided once: ``mv2_minimax_m3::minimax_m31_topp_renorm_det_v3`` when it is
-    built and TOPPDET_V3 is not disabled, else ``mv2_minimax_m3::minimax_m31_topp_renorm_det`` when built, else None."""
+    built, else ``mv2_minimax_m3::minimax_m31_topp_renorm_det`` when built, else None."""
     if "op" not in _STATE:
-        op, ws, v3 = None, 0, False
-        if not m31_disabled("TOPPDET_V3"):
-            op = _load_op("minimax_m31_topp_renorm_det_v3")
-            if op is not None:
-                v3 = True
-                ws = int(family_ops().minimax_m31_topp_renorm_det_v3_ws_bytes())
-                logger.info("[M3.1] TOPP_DET v3 private op engaged (in-tree)")
+        ws, v3 = 0, False
+        op = _load_op("minimax_m31_topp_renorm_det_v3")
+        if op is not None:
+            v3 = True
+            ws = int(family_ops().minimax_m31_topp_renorm_det_v3_ws_bytes())
+            logger.info("[M3.1] TOPP_DET v3 private op engaged (in-tree)")
         if op is None:
             op = _load_op("minimax_m31_topp_renorm_det")
             ws = int(family_ops().minimax_m31_topp_renorm_det_ws_bytes()) if op is not None else 0
         _STATE["op"], _STATE["ws_bytes"], _STATE["v3"] = op, ws, v3
-        # v3's candidate-list radix passes (bitwise the same output) unless TOPPDET_T3 is disabled.
-        _STATE["cand_list"] = v3 and not m31_disabled("TOPPDET_T3")
+        # v3's candidate-list radix passes (bitwise the same output).
+        _STATE["cand_list"] = v3
         # V4K8 (a library whose schema carries list_path / wide_hist): the one-sync list path and 8 privatized pass
-        # histograms, both bitwise the same output, unless TOPPDET_V4 / TOPPDET_K8 is disabled.
+        # histograms, both bitwise the same output.
         v4k8 = v3 and "list_path" in str(op.default._schema)
         _STATE["v4k8"] = v4k8
-        _STATE["list_path"] = v4k8 and not m31_disabled("TOPPDET_V4")
-        _STATE["wide_hist"] = v4k8 and not m31_disabled("TOPPDET_K8")
+        _STATE["list_path"] = v4k8
+        _STATE["wide_hist"] = v4k8
         if v3:
             logger.info(
                 "[M3.1] TOPP_DET v3 T3 candidate-list fused passes: "

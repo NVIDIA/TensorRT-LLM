@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the tp2 m3_sampled_accept entry (fused temperature + top-p verify over the 100032-column TP2 shard)
-and its workspace size."""
+"""GPU test for the tp2 m3_sampled_accept entry (fused temperature + top-p verify over the 100032-column TP2 shard)."""
 
 import pytest
 import torch
@@ -9,9 +8,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.spec.m3_sampled_accept import (  # noqa: E501
     m3_sampled_accept as op,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.spec.m3_sampled_accept_ws_words import (  # noqa: E501
-    m3_sampled_accept_ws_words as ws_words,
-)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
 
 __extra_import_path__ = ["../../../..", "."]
 from _m3_spec_inputs import gen, seed_of  # noqa: E402 — needs the path declared above
@@ -28,8 +25,6 @@ HEAD = 12
 #: while a wrong nucleus cut (one category too many or too few, >= 1 / 12 of the mass moved) lands at >= 0.08.
 DRAWS = 4000
 TV_BAND = 0.06
-#: The cells of one kernel launch (<= 48 verify rows; every certified cell): the tests below call the kernel itself.
-SINGLE = [c for c in op.CELLS if c.spec["nreq"] * (DRAFT_LEN + 1) <= 48]
 
 
 def _logits(spec, g, rows):
@@ -49,7 +44,9 @@ def _case(spec, seed):
     nreq = spec["nreq"]
     rows = nreq * (DRAFT_LEN + 1)
     logits = _logits(spec, g, rows)
-    words = ws_words(1)
+    words = target_ops("minimax_m3_nvfp4__sm_107__tp2").minimax_m3_sm107tp2_sampled_accept_ws_words(
+        1
+    )
     uc = torch.zeros(words, dtype=torch.int64, device="cuda")
     counters = torch.zeros(2, dtype=torch.int32, device="cuda")
     tokens = torch.zeros(max(48, rows), dtype=torch.int32, device="cuda")
@@ -101,6 +98,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             "a drawn token outside the nucleus"
         )
         acc = ref["accept"](drawn)
+        # Tolerance: exact; the acceptance outputs are integer functions (token equality, counts, indices) of the
+        # op's own drawn tokens and the drafts, so they involve no floating point comparison of their own.
         assert torch.equal(args[14], acc["accepted"])
         assert torch.equal(args[15], acc["num_accepted"])
         assert torch.equal(args[16], acc["gather_ids"])
@@ -112,111 +111,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
         emp = counts / counts.sum()
         tv = 0.5 * (emp - probs[0].double()).abs().sum().item()
         assert tv <= TV_BAND, f"total variation {tv:.3f} against the reference nucleus distribution"
-
-
-@pytest.mark.parametrize("cell", SINGLE, ids=[c.why[:44] for c in SINGLE])
-def test_prewait_parameter_loads_change_nothing(cell) -> None:
-    """ops/m3_sampled_accept.PREWAIT_PARAMS moves only where the sampling parameters load (before or after the PDL
-    wait): the same draws and acceptance outputs, bit for bit, call after call."""
-    outs = []
-    for prewait in (True, False):
-        args = _case(cell.spec, seed_of(cell.why))
-        rows = args[0].shape[0]
-        got = []
-        for c in range(3):
-            args[5].copy_(torch.arange(rows, device="cuda", dtype=torch.int64) + c * 1000)
-            torch.ops.trtllm.minimax_m3_sm107tp2_sampled_accept(*args, prewait)
-            got.append([args[i].clone() for i in (9, 14, 15, 16, 18)])
-        outs.append(got)
-    for call, (a, b) in enumerate(zip(*outs)):
-        for x, y in zip(a, b):
-            assert torch.equal(x, y), f"call {call}: prewait changes {x.tolist()} -> {y.tolist()}"
-
-
-@pytest.mark.parametrize("cell", SINGLE, ids=[c.why[:44] for c in SINGLE])
-def test_the_early_trigger_changes_nothing(cell) -> None:
-    """ops/m3_sampled_accept.EARLY_TRIGGER moves only where the grid releases its dependents: the same draws and
-    acceptance outputs, bit for bit, call after call, PDL launch on."""
-    outs = []
-    for early in (True, False):
-        args = _case(cell.spec, seed_of(cell.why))
-        rows = args[0].shape[0]
-        got = []
-        for c in range(3):
-            args[5].copy_(torch.arange(rows, device="cuda", dtype=torch.int64) + c * 1000)
-            torch.ops.trtllm.minimax_m3_sm107tp2_sampled_accept(*args, True, early)
-            got.append([args[i].clone() for i in (9, 14, 15, 16, 18)])
-        outs.append(got)
-    for call, (a, b) in enumerate(zip(*outs)):
-        for x, y in zip(a, b):
-            assert torch.equal(x, y), (
-                f"call {call}: the early trigger changes {x.tolist()} -> {y.tolist()}"
-            )
-
-
-def _walk_outputs(args, ilp, calls=3, offset_step=1000):
-    """The draws and acceptance outputs of `calls` calls with the owner walk one token (ilp False) or 8 tokens at a
-    time (ilp True), each call at its own Philox offsets."""
-    rows = args[0].shape[0]
-    got = []
-    for c in range(calls):
-        args[5].copy_(torch.arange(rows, device="cuda", dtype=torch.int64) + c * offset_step)
-        torch.ops.trtllm.minimax_m3_sm107tp2_sampled_accept(*args, True, True, ilp)
-        got.append([args[i].clone() for i in (9, 14, 15, 16, 18)])
-    return got
-
-
-@pytest.mark.parametrize("cell", SINGLE, ids=[c.why[:44] for c in SINGLE])
-def test_the_ilp_walk_changes_nothing(cell) -> None:
-    """ops/m3_sampled_accept.ILP_WALK (SA-PW) only computes the owner's token weights 8 at a time; the walk adds
-    them in the same order with the same early exit, so the draws and acceptance outputs are the one-token walk's,
-    bit for bit, call after call."""
-    one = _walk_outputs(_case(cell.spec, seed_of(cell.why)), False)
-    ilp = _walk_outputs(_case(cell.spec, seed_of(cell.why)), True)
-    for call, (a, b) in enumerate(zip(one, ilp)):
-        for x, y in zip(a, b):
-            assert torch.equal(x, y), (
-                f"call {call}: the 8-token walk changes {x.tolist()} -> {y.tolist()}"
-            )
-
-
-@pytest.mark.parametrize("top_p", [0.001, 0.95])
-def test_the_ilp_walk_changes_nothing_over_many_rounds(top_p) -> None:
-    """A flat tail (many tokens of equal weight) under a tiny and a wide nucleus: rows take many exchange rounds and
-    each round's walk exits at a different token; the 8-token walk draws the same tokens as the one-token walk."""
-    spec = dict(nreq=1, vs=100032, vocab_offset=100032, check="flat", top_p=top_p, temperature=1.0)
-    one = _walk_outputs(_case(spec, seed_of(f"ilp walk flat {top_p}")), False, calls=24)
-    ilp = _walk_outputs(_case(spec, seed_of(f"ilp walk flat {top_p}")), True, calls=24)
-    for call, (a, b) in enumerate(zip(one, ilp)):
-        for x, y in zip(a, b):
-            assert torch.equal(x, y), (
-                f"call {call}: the 8-token walk changes {x.tolist()} -> {y.tolist()}"
-            )
-
-
-def test_the_ilp_walk_is_the_same_under_graph_replay() -> None:
-    """The 8-token walk captured in a CUDA graph and replayed draws what the one-token walk draws eagerly."""
-    cell = op.CELLS[0]
-    eager = _walk_outputs(_case(cell.spec, seed_of(cell.why)), False)
-    _walk_outputs(
-        _case(cell.spec, seed_of("ilp walk warm-up")), True, calls=1
-    )  # first launch outside the capture
-    args = _case(cell.spec, seed_of(cell.why))
-    rows = args[0].shape[0]
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-        torch.ops.trtllm.minimax_m3_sm107tp2_sampled_accept(*args, True, True, True)
-    torch.cuda.current_stream().wait_stream(stream)
-    for c in range(3):
-        args[5].copy_(torch.arange(rows, device="cuda", dtype=torch.int64) + c * 1000)
-        graph.replay()
-        torch.cuda.synchronize()
-        for x, y in zip(eager[c], [args[i] for i in (9, 14, 15, 16, 18)]):
-            assert torch.equal(x, y), (
-                f"replay {c}: the graphed 8-token walk changes {x.tolist()} -> {y.tolist()}"
-            )
 
 
 @pytest.mark.parametrize("top_p", [0.001, 0.0002])
@@ -254,24 +148,25 @@ def test_long_rejection_chains_stay_in_the_nucleus(top_p) -> None:
     )
 
 
-@pytest.mark.parametrize("cell", ws_words.CELLS, ids=[c.why[:44] for c in ws_words.CELLS])
-def test_workspace_words(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
-    certifying(ws_words)
-    world = cell.spec["world"]
-    assert ws_words(world) == ws_words.reference(world)
+def _top_k_rows(args):
+    """Rows with top-k (the op applies neither top-k nor min-p: it would sample from the wrong distribution)."""
+    return dict(top_ks=torch.full((args[0].shape[0],), 20, dtype=torch.int32, device="cuda"))
 
 
-def test_guard_refuses_top_k_rows() -> None:
-    args = _case(op.CELLS[0].spec, 1)
-    top_ks = torch.full((args[0].shape[0],), 20, dtype=torch.int32, device="cuda")
-    with pytest.raises(AssertionError, match="top-k rows"):
-        with validating(op):
-            op(*args, top_ks=top_ks)
-
-
-def test_guard_refuses_fp64_temperatures() -> None:
-    args = _case(op.CELLS[0].spec, 2)
+def _fp64_temperatures(args):
+    """fp64 temperatures (the kernel reads fp32 sampling parameters)."""
     args[2] = args[2].double()
-    with pytest.raises(AssertionError, match="fp32 sampling parameters"):
+    return {}
+
+
+@pytest.mark.parametrize(
+    "seed, edit, match",
+    [(1, _top_k_rows, "top-k rows"), (2, _fp64_temperatures, "fp32 sampling parameters")],
+    ids=["top_k_rows", "fp64_temperatures"],
+)
+def test_guard_refuses(seed, edit, match) -> None:
+    args = _case(op.CELLS[0].spec, seed)
+    kwargs = edit(args)
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(*args)
+            op(*args, **kwargs)

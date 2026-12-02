@@ -8,7 +8,7 @@ in-tree trtllm-gen runner, which picks the SM107a Q64 KeepsAb kernel. FlashInfer
 kernels on SM 10.7 and picks the Q8 SwapsAb one. A different kernel, so not bitwise the in-tree output (the draft can
 change, the verified output does not). Everything else
 is the stock library: ``is_available`` keeps its per-layer checks (head size, KV dtype, layout), so a geometry it does
-not serve keeps the in-tree runner. The installing target owns the kill switch."""
+not serve keeps the in-tree runner. The installing target decides whether to install it."""
 
 from __future__ import annotations
 

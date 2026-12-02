@@ -67,6 +67,24 @@ class M3EmbeddingFirstnorm(OpWrapper):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return m3_embed_norm(ids, table, weight, eps, raw, out, use_pdl)
 
+    def is_valid(
+        self,
+        ids: torch.Tensor,
+        table: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        raw: torch.Tensor,
+        out: torch.Tensor,
+        use_pdl: bool = True,
+    ) -> None:
+        """The kernel is compiled with ``assumed_align=16`` and moves 128-bit vectors, and the compile carries no
+        alignment check: a table, weight or output that does not start on a 16-byte boundary is read or written
+        misaligned (a fault or wrong rows)."""
+        for name, t in (("table", table), ("weight", weight), ("raw", raw), ("out", out)):
+            assert t.data_ptr() % 16 == 0, (
+                f"{name} must start on a 16-byte boundary (the kernel assumes it)"
+            )
+
     def reference(
         self,
         ids: torch.Tensor,

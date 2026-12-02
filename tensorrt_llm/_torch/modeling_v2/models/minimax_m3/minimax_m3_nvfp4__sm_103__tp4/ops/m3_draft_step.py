@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fused greedy Eagle3 draft pass for the MiniMax-M3 drafter's vocab-sharded BF16 head (TP decode, <= 8 requests).
+"""The fused greedy Eagle3 draft pass's head copy, built at load for the MiniMax-M3 drafter's vocab-sharded BF16
+head (TP decode, <= 8 requests); the worker calls the pass's op (``ops.spec.m3_draft_step``) with it.
 
 One kernel replaces a draft pass's head and the draft loop's per-pass bookkeeping, at the in-tree precision:
 
@@ -27,10 +28,8 @@ from typing import Optional
 
 import torch
 
-from ..ops.gemm.m3_target_head import encode_chunked, round_trip_ok
-from ..ops.spec.m3_draft_step import MAX_TILES_PER_CTA, MAX_TOKENS, bf16_fragments
-from ..ops.spec.m3_draft_step import m3_draft_step as _draft_step_op
-from .m3_shard_accept import AcceptWorkspace, create_workspace
+from ...ops.gemm.m3_target_head import encode_chunked, round_trip_ok
+from ..ops.spec.m3_draft_step import MAX_TILES_PER_CTA, bf16_fragments
 
 
 @dataclass(eq=False)
@@ -66,7 +65,7 @@ def prepare_head(lm_head, tp_rank: int, coded: bool) -> DraftHead:
     """The streamed copy of ``lm_head``'s local shard (global ids from tp_rank * rows): its 12-bit coding when
     ``coded``, K is a multiple of 64 and the coding decodes to the shard bit for bit, else (fail
     closed) the fragment-ordered BF16 copy.
-    Built once, eagerly, before the executor's warmup (``M3Eagle3Worker.prebuild_draft_head``)."""
+    Built once, eagerly, before the executor's warmup (``M3Eagle3Worker.prebuild``)."""
     weight = lm_head.weight
     offset = tp_rank * weight.shape[0]
     with torch.no_grad():
@@ -89,7 +88,6 @@ def prepare_head(lm_head, tp_rank: int, coded: bool) -> DraftHead:
     return DraftHead(weight=weight, wf=wf, vocab_offset=offset)
 
 
-_WS: Optional[AcceptWorkspace] = None
 _NUM_SMS: Optional[int] = None
 
 
@@ -100,79 +98,3 @@ def _num_sms() -> int:
             torch.cuda.current_device()
         ).multi_processor_count
     return _NUM_SMS
-
-
-def workspace(mapping, device) -> Optional[AcceptWorkspace]:
-    """The exchange workspace ([2][MAX_TOKENS][world] slots), created collectively on the first eager call; None
-    during a CUDA-graph capture that finds it missing."""
-    global _WS
-    if _WS is not None:
-        return _WS
-    if torch.cuda.is_current_stream_capturing():
-        # A capture that finds it missing is the caller's miss (it is built on the eager steps).
-        return None
-    _WS = create_workspace(mapping, device, MAX_TOKENS)
-    return _WS
-
-
-def draft_step(
-    head: DraftHead,
-    x: torch.Tensor,
-    rows: int,
-    x_rows: Optional[torch.Tensor],
-    mapping,
-    draft_out: torch.Tensor,
-    step: int,
-    ids_next: torch.Tensor,
-    pos_src: torch.Tensor,
-    pos_next: torch.Tensor,
-    kv_lens: torch.Tensor,
-    num_acc: Optional[torch.Tensor],
-    seq_lens: Optional[torch.Tensor],
-    draft_len: int,
-) -> bool:
-    """One fused greedy draft pass over ``rows`` requests (see the module docstring); False when the exchange
-    workspace is missing during a capture. Collective over the TP group.
-
-    Args:
-        head: the prepared head of this rank (``prepare_head``), coded or BF16 fragments.
-        x: [*, K] BF16 head input rows (the drafter's final-norm output); row ``x_rows[b]`` (int64) or ``b`` is
-            request b's.
-        draft_out: int32 [rows, >= step + 1], unit column stride: column ``step`` receives the tokens.
-        ids_next / pos_next: int32 [rows]: the tokens, and ``pos_src[x_rows[b] or b] + 1`` (pos_src int32).
-        kv_lens: int32 draft KV lengths: ``-= draft_len - num_acc`` with ``seq_lens = 1`` on pass 0 when ``num_acc``
-            is given, ``+= 1`` on later passes.
-    """
-    ws = workspace(mapping, x.device)
-    if ws is None:
-        return False
-    _draft_step_op(
-        x,
-        x_rows,
-        rows,
-        head.wf,
-        head.vocab_offset,
-        ws.keys,
-        ws.counters,
-        ws.uc,
-        ws.mc_ptr,
-        ws.rank,
-        ws.world_size,
-        draft_out,
-        step,
-        ids_next,
-        pos_src,
-        pos_next,
-        kv_lens,
-        num_acc,
-        seq_lens,
-        draft_len,
-        _num_sms(),
-        True,
-        None,
-        head.exc_off,
-        head.exc_pos,
-        head.exc_w,
-        head.exp_base,
-    )
-    return True

@@ -15,6 +15,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: The TP4 geometry the kernel is compiled for.
 NUM_HEADS = 16
@@ -254,9 +255,9 @@ class M3SparseDecodeLc(OpWrapper):
         # merge_once: this target's copy of the op (minimaxM3Sm107Tp4/sparseDecodeLc4.cu), whose split-K merge forms the
         # 16 weights once per CTA (same values, same order: bitwise the image op's output).
         lc = (
-            torch.ops.trtllm.minimax_m3_sm107_tp4_sparse_decode_lc
+            family_ops().minimax_m3_sm107_tp4_sparse_decode_lc
             if merge_once
-            else torch.ops.trtllm.minimax_m3_sparse_decode_lc
+            else family_ops().minimax_m3_sparse_decode_lc
         )
         # prefetch: up to two read-only tensors the TP4 op pulls into L2 (a hint; the image op takes none).
         # next_kv: (this layer's id buffer, the next sparse layer's, its K / V pools and block scales), TP4 op only.

@@ -67,27 +67,17 @@ QA_PERF_FUNCTIONAL_TEST = "unittest/others/test_perf_qa_functional.py"
 
 M3_UNIT_DIR = "unittest/_torch/modeling_v2/models/minimax_m3"
 _M3_SM107_TARGETS = {tp: f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_107__tp{tp}" for tp in (2, 4, 8)}
-_M3_SM107_ROUTER_TESTS = {
-    tp: f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_107__tp{tp}/ops/moe/test_modeling_v2_m3_router_tc.py"
-    for tp in (2, 4, 8)
-}
 _M3_SM107_MOE_TEST_GROUPS = {
     tp: tuple(f"{_M3_SM107_TARGETS[tp]}/{relative}" for relative in relative_paths)
-    + (_M3_SM107_ROUTER_TESTS[tp],)
     for tp, relative_paths in {
         2: (
             "ops/moe/test_modeling_v2_m3_moe_engine.py",
             "ops/moe/test_modeling_v2_m3_moe_epoch_wrap.py",
-            "ops/m3_moe/test_modeling_v2_m3_moe_flat_gate.py",
-            "ops/m3_moe/test_modeling_v2_m3_moe_sh_take.py",
-            "ops/moe/test_modeling_v2_m3_moe_triton_finalize.py",
-            "ops/moe/test_modeling_v2_m3_fp32_router_rows.py",
             "ops/moe/test_modeling_v2_m3_moe_finalize_rows.py",
         ),
         4: (
             "ops/moe/test_modeling_v2_m3_moe16_engine.py",
             "ops/moe/test_modeling_v2_m3_moe_engine.py",
-            "ops/m3_moe/test_modeling_v2_m3_moe_flat_gate_tp4.py",
         ),
         8: ("ops/moe/test_modeling_v2_m3_moe_engine.py",),
     }.items()
@@ -135,16 +125,12 @@ MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
     **{
         f"tests/{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_103__tp{tp}/{relative}": (
             f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_103__tp{tp}/comm",
-            f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_103__tp{tp}/ops/comm",
         )
         for tp in (4, 8)
         for relative in (
             "comm/_rank_job.py",
             "comm/_m3_allreduce_op_matrix.py",
             "comm/test_modeling_v2_m3_allreduce.py",
-            "ops/comm/_m3_mc_allreduce_norm_op_matrix.py",
-            "ops/comm/test_modeling_v2_m3_mc_allreduce_norm_op_matrix.py",
-            "ops/comm/test_modeling_v2_m3_mc_finalize_allreduce_norm.py",
         )
     },
     **{
@@ -155,25 +141,19 @@ MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
             "comm/_m3_allreduce_op_matrix.py",
             "ops/comm/_m3_mc_allreduce_norm_op_matrix.py",
             *(("ops/comm/_m3_moe_push_op_matrix.py",) if tp == 2 else ()),
-            *(("ops/moe/_m3_moe_push_op_matrix.py",) if tp == 8 else ()),
-            *(
-                (
-                    "comm/_m3_capture_in_boundary_op_matrix.py",
-                    "comm/_m3_draft_ar_norm_op_matrix.py",
-                )
-                if tp == 4
-                else ()
-            ),
             *(("comm/_sampled_accept_tp8.py",) if tp == 8 else ()),
         )
     },
+    # The family drafter-boundary launcher runs under the sm_107 targets' comm tests.
+    f"tests/{M3_UNIT_DIR}/ops/comm/_m3_draft_boundary_allreduce_norm_op_matrix.py": tuple(
+        _M3_SM107_TARGETS.values()
+    ),
     **{
         f"tests/{path}": group
         for tp, group in _M3_SM107_MOE_TEST_GROUPS.items()
         for path in (
             *group,
             f"{_M3_SM107_TARGETS[tp]}/ops/moe/_m3_moe_operands.py",
-            f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_107__tp{tp}/ops/moe/_m3_router.py",
         )
     },
 }

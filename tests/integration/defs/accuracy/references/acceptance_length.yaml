@@ -12,6 +12,57 @@ ModelingV2KimiK31ProNvfp4Sm10xDefault::dflash2_w5[dep16]:
 ModelingV2KimiK31ProNvfp4Sm107Tep8::dflash2_w8:
   ref_al: 5.338174
   min_al: 5.238174
+# MiniMax-M3 NVFP4 modeling_v2 targets, one-model Eagle3 (draft length 3): mean acceptance length of the
+# chat-GSM8K probe in modeling_v2/minimax_m3/_common.py (first 200 GSM8K test questions, 512 tokens, greedy).
+# sm_103 TP4: measured 3.488 on 4 GB300, minus 0.10.
+TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance:
+  ref_al: 3.488
+  min_al: 3.388
+# sm_103 TP8: measured 3.498 on 2 x 4 GB300 (and at main), minus 0.10.
+TestModelingV2MiniMaxM3Nvfp4Sm103Tp8::test_eagle3_gsm8k_and_acceptance:
+  ref_al: 3.498
+  min_al: 3.398
+# sm_107 TP2: measured 3.517 on 2 VR200, minus 0.10.
+TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_eagle3_gsm8k_and_acceptance:
+  ref_al: 3.517
+  min_al: 3.417
+# sm_107 TP4: measured 3.507 on 4 VR200, minus 0.10.
+TestModelingV2MiniMaxM3Nvfp4Sm107Tp4::test_eagle3_gsm8k_and_acceptance:
+  ref_al: 3.507
+  min_al: 3.407
+# sm_107 TP8: measured 3.506 on 2 x 4 VR200 (and at main), minus 0.10.
+TestModelingV2MiniMaxM3Nvfp4Sm107Tp8::test_eagle3_gsm8k_and_acceptance:
+  ref_al: 3.506
+  min_al: 3.406
+# MiniMax-M3.1-Flash modeling_v2 targets, standalone DSpark drafter (draft length 7): mean acceptance length
+# over the whole GSM8KInferenceX run (iteration statistics; under attention DP rank 0's share).
+# tp2 (2 GPUs): measured 4.651610 on 2 VR200, minus 0.10.
+TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp2::test_dspark_gsm8k:
+  ref_al: 4.65161
+  min_al: 4.55161
+# tp2ctx (2 GPUs): measured 4.632160 on 2 VR200, minus 0.10.
+# A second run measured 4.656325; the lower value is registered.
+TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx::test_dspark_gsm8k:
+  ref_al: 4.63216
+  min_al: 4.53216
+# tp8 (8 GPUs): measured 4.718625 on 2 x 4 VR200, minus 0.10.
+TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8::test_dspark_gsm8k:
+  ref_al: 4.718625
+  min_al: 4.618625
+# dep (8 GPUs, attention DP): measured 4.640969 on 2 x 4 VR200 (DEP8), minus 0.10. A second run measured 4.653321;
+# the lower value is registered.
+TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep::test_dspark_gsm8k:
+  ref_al: 4.640969
+  min_al: 4.540969
+# tp4: measured 4.645746 on 4 VR200, minus 0.10.
+TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp4::test_dspark_gsm8k:
+  ref_al: 4.645746
+  min_al: 4.545746
+# dep2ctx (attention DP): measured 4.630189 on 2 VR200, minus 0.10.
+# A second run measured 4.802752: rank 0's share of the requests varies between runs.
+TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_dspark_gsm8k:
+  ref_al: 4.630189
+  min_al: 4.530189
 TestDeepSeekV3Lite::test_bfloat16:
   ref_al: 2.587694949777343
   min_al: 2.4583102022884757

@@ -16,7 +16,7 @@
 #   models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/modeling.py
 # under attention DP: the TP all-reduce boundaries, their fusions and the sequence-parallel boundaries removed. That
 # file is derived from tensorrt_llm/_torch/models/modeling_minimaxm3.py with the context-role items of #20629 added.
-# A change to a shared context item lands in both targets; every item is behind TRTLLM_M31_DISABLE_<ID>.
+# A change to a shared context item lands in both targets.
 """MiniMax-M3 text language-model.
 
 Layers 0-2 are dense attention + dense MLP. Layers 3-59 are sparse
@@ -30,7 +30,6 @@ activation). Q/K are per-head Gemma-RMSNormed before partial RoPE
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import re
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
@@ -65,7 +64,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendFo
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, MiniMaxAllReduceRMS
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modeling_v2._native import namespace_of
+from tensorrt_llm._torch.modeling_v2._native import NoTarget, namespace_of
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (
     native_ops,
 )
@@ -76,7 +75,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.index_k_produ
     pack_nvfp4_index_k as _pack_nvfp4_index_k,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import bcg_ptr_guard as _bcg_ptr_guard
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import prefill_pad_rows as _ppr
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import (
     router_bf16_split as _router_bf16_split,
@@ -141,31 +139,88 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import cute_aot, runtime_hooks_compat
+from ..config import _is_vl_config as is_minimax_m3_vl_config
+from ..config import get_text_model_config
 from ..msa import engine as _msa_engine
 from ..ops import swiglu_rows_plan
+from ..ops.attention.m31_ctx_fp8_indexer_qk_norm_rope import (
+    m31_ctx_fp8_indexer_qk_norm_rope as m31_dep2ctx_fp8_indexer_qk_norm_rope,
+)
+from ..ops.attention.m31_ctx_fp8_qkv_insert import (
+    m31_ctx_fp8_qkv_insert as m31_dep2ctx_fp8_qkv_insert,
+)
+from ..ops.attention.m31_ctx_nvfp4_producer import (
+    m31_ctx_nvfp4_producer as m31_dep2ctx_nvfp4_producer,
+)
+from ..ops.attention.m31_ctx_qk_norm_rope import m31_ctx_qk_norm_rope as m31_dep2ctx_qk_norm_rope
+from ..ops.attention.m31_ctx_qk_norm_rope_fp8 import (
+    m31_ctx_qk_norm_rope_fp8 as m31_dep2ctx_qk_norm_rope_fp8,
+)
+from ..ops.gemm.m31_ctx_mxfp8_gemm import m31_ctx_mxfp8_gemm as m31_dep2ctx_mxfp8_gemm
+from ..ops.gemm.m31_ctx_mxfp8_quantize import m31_ctx_mxfp8_quantize as m31_dep2ctx_mxfp8_quantize
 from ..ops.moe.megamoe_local.local_impl import MegaMoEDeferredTopkReduce, _route_quant_key
 from ..tile_select import TileSelect, TileSelectSettings
 from . import ctx_boundary_plan as _cbplan
 from . import idx_scorer as _idx_scorer
-from .m31_switches import large_prefill_graphs_disabled, m31_disabled
+from .m31_switches import switch_on
+from .ops.norm.m31_dep2ctx_boundary_norm import (
+    CBNQ_CHOICE,
+    BoundaryNormOut,
+    m31_dep2ctx_boundary_norm,
+)
+from .ops.norm.m31_dep2ctx_boundary_norm import MIN_ROWS as _BOUNDARY_NORM_MIN_ROWS
+from .ops.quantization.m31_dep2ctx_router_input_fp32 import m31_dep2ctx_router_input_fp32
 
 # DEP2CTX_TSEL: the prefill tile select (tile_select) and its row-major select for the prefill scorer's scores
-# (idx_scorer). Kill switches TRTLLM_M31_DISABLE_DEP2CTX_TSEL=1 (the built-in select),
-# TRTLLM_M31_DISABLE_DEP2CTX_TSEL_ROWS=1 (no row-major select, so the scorer stays off too) and
-# TRTLLM_M31_DISABLE_TSEL_NARROW=1 (the op's tile kernel for every tile).
-_TSEL_ON = not m31_disabled("DEP2CTX_TSEL")
-_tsel = TileSelect(
-    TileSelectSettings(
-        target="dep2ctx",
-        switch="DEP2CTX_TSEL",
-        enabled=_TSEL_ON,
-        rows_enabled=_TSEL_ON and not m31_disabled("DEP2CTX_TSEL_ROWS"),
-        narrow=not m31_disabled("TSEL_NARROW"),
-    )
-)
+# (idx_scorer).
+_tsel = TileSelect(TileSelectSettings(target="dep2ctx", rows_enabled=True))
 
 # This module's torch namespace (namespace_of): its Python custom ops register there.
 _NS = namespace_of(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class _NativeOps:
+    """The native kernels this target's prefill items launch, resolved once at import from the build that carries the
+    target (this target's library and the family's shared one). A build without one of them declines the target
+    (NoTarget, so ``auto`` keeps the built-in model) instead of each step checking for it."""
+
+    #: DEP2CTX_NORMQ_V2: the boundary's residual add + RMSNorm + MXFP8 (+ FP32 / NVFP4 copies), allocating its outputs.
+    normq_v2: Any
+    #: ... into caller-owned outputs (the MegaMoE stage form, the left-out norm's materialization).
+    normq_v2_out: Any
+    #: DEP2CTX_NORMQ_STAGE: the route-only stage op (ids / weights of the live rows from the router logits).
+    route_stage: Any
+    #: DEP2CTX_TOPK_FOLD: the next-layer boundary with the deferred top-k reduce + shared add folded in.
+    topk_fold: Any
+    #: DEP2CTX_SWIGLU_MXFP8: the swigluoai activation + down_proj's MXFP8 quantize.
+    swiglu_mxfp8: Any
+    #: DEP2CTX_MXFP8_CUBLASLT: the pinned cuBLASLt MXFP8 GEMM.
+    mxfp8_cublaslt: Any
+    #: DEP2CTX_GATE_CAST: the router input's bf16 -> fp32 cast.
+    bf16_to_fp32: Any
+
+
+def _resolve_native_ops() -> _NativeOps:
+    ops = dict(
+        normq_v2=(native_ops, "minimax_m31_ctx_boundary_normq"),
+        normq_v2_out=(native_ops, "minimax_m31_ctx_boundary_normq_out"),
+        route_stage=(native_ops, "minimax_m31_route_stage"),
+        topk_fold=(native_ops, "minimax_m31_ctx_boundary_normq_topk"),
+        swiglu_mxfp8=(family_ops(), "minimax_m31_swiglu_oai_mxfp8"),
+        mxfp8_cublaslt=(family_ops(), "minimax_m31_mxfp8_cublaslt_gemm"),
+        bf16_to_fp32=(family_ops(), "minimax_m31_bf16_to_fp32"),
+    )
+    found = {field: getattr(ns, name, None) for field, (ns, name) in ops.items()}
+    missing = [ops[field][1] for field, op in found.items() if op is None]
+    if missing:
+        raise NoTarget(
+            f"MiniMax-M3.1-Flash dep2ctx: this build carries the target without {', '.join(missing)}"
+        )
+    return _NativeOps(**found)
+
+
+_OPS = _resolve_native_ops()
 
 
 def _is_deferred_topk_reduce(routed) -> bool:
@@ -354,81 +409,6 @@ class MiniMaxM3QKVIndexerLinear(Linear):
             self.weights_loading_config = saved_loading_config
 
 
-# ---------------------------------------------------------------------------
-# Config normalization helpers
-# ---------------------------------------------------------------------------
-
-
-def is_minimax_m3_vl_config(pretrained_config: PretrainedConfig) -> bool:
-    """Return True if ``pretrained_config`` is a MiniMax-M3 VL config."""
-    model_type = getattr(pretrained_config, "model_type", None)
-    if model_type == "minimax_m3_vl":
-        return True
-    if model_type == "minimax_m3":
-        return False
-    architectures = getattr(pretrained_config, "architectures", None) or []
-    return any("ForConditionalGeneration" in a for a in architectures)
-
-
-def _wrap_dict_as_config(d: Dict[str, Any]) -> PretrainedConfig:
-    """Wrap a plain ``dict`` text_config as a ``PretrainedConfig`` instance.
-
-    ``AutoConfig.from_pretrained`` on the M3 checkpoint returns the VL
-    config, but the nested ``text_config`` arrives as a raw ``dict``
-    because the M3 ``configuration_minimax_m3_vl.py`` does not register a
-    typed ``text_config_class``. The rest of this module expects attribute
-    access (``cfg.num_hidden_layers``), so we materialise a
-    ``PretrainedConfig`` and copy every key onto it.
-    """
-    out = PretrainedConfig()
-    for k, v in d.items():
-        setattr(out, k, v)
-    return out
-
-
-def get_text_config(pretrained_config: PretrainedConfig) -> PretrainedConfig:
-    """Extract the language-model text config from a possibly-VL config.
-
-    Returns the text config unchanged when ``pretrained_config`` is
-    already a text config; raises if a VL config is missing
-    ``text_config``. When the VL wrapper stores ``text_config`` as a
-    plain ``dict`` (the M3 checkpoint case), it is materialised into a
-    ``PretrainedConfig`` so downstream attribute access works.
-    """
-    if not is_minimax_m3_vl_config(pretrained_config):
-        return pretrained_config
-    text_config = getattr(pretrained_config, "text_config", None)
-    if text_config is None:
-        raise ValueError(
-            "MiniMax-M3 VL config has no `text_config`; expected the text "
-            "language model under config.text_config"
-        )
-    if isinstance(text_config, dict):
-        text_config = _wrap_dict_as_config(text_config)
-    # Propagate fields that some loaders expect on the text config.
-    if (
-        getattr(text_config, "torch_dtype", None) is None
-        and getattr(pretrained_config, "torch_dtype", None) is not None
-    ):
-        text_config.torch_dtype = pretrained_config.torch_dtype
-    if (
-        getattr(text_config, "tie_word_embeddings", None) is None
-        and getattr(pretrained_config, "tie_word_embeddings", None) is not None
-    ):
-        text_config.tie_word_embeddings = pretrained_config.tie_word_embeddings
-    return text_config
-
-
-def get_text_model_config(
-    model_config: "ModelConfig[PretrainedConfig]",
-) -> "ModelConfig[PretrainedConfig]":
-    """Return a ``ModelConfig`` whose pretrained_config is the M3 text config."""
-    cfg = copy.deepcopy(model_config)
-    text_cfg = get_text_config(cfg.pretrained_config)
-    cfg = dataclasses.replace(cfg, pretrained_config=text_cfg)
-    return cfg
-
-
 def _nvfp4_cache_supports_fused_write(
     data: torch.Tensor, scales: torch.Tensor, num_heads: int
 ) -> bool:
@@ -462,63 +442,6 @@ def _nvfp4_cache_supports_fused_write(
     # Separate cache writes can use padded head strides. The packed PCG
     # boundary requires fusion and reports an error when this returns False.
     return data.stride(2) == 128 * 64 and data.stride(0) % 2 == 0 and data.stride(1) % 2 == 0
-
-
-def _validate_sparse_attention_runtime_config(
-    model_config: "ModelConfig[PretrainedConfig]",
-) -> None:
-    """Require the runtime backend that owns M3's metadata and index cache.
-
-    Both dense and sparse M3 layers use that cache manager, independent of
-    checkpoint precision or GPU architecture. Backend-specific constraints,
-    such as MSA requiring SM100, are validated by the backend itself.
-    """
-    sparse_config = model_config.sparse_attention_config
-    if sparse_config is None or sparse_config.algorithm != "minimax_m3":
-        raise ValueError(
-            "MiniMax-M3 requires sparse_attention_config.algorithm='minimax_m3' "
-            "to create its KV-cache manager and prepare attn_metadata.minimax_m3. "
-            "Set the following in the LLM API configuration:\n"
-            "sparse_attention_config:\n  algorithm: minimax_m3"
-        )
-    implementation = sparse_config.implementation
-    if implementation == "triton":
-        logger.warning_once(
-            "MiniMax-M3 is using implementation='triton'. "
-            "Set sparse_attention_config.implementation='msa' to use the recommended "
-            "MiniMax-M3 backend on SM100/SM103 GPUs.",
-            key="minimax_m3_recommend_msa",
-        )
-    quant_config = model_config.quant_config
-    if (
-        quant_config is not None
-        and quant_config.quant_mode is not None
-        and quant_config.quant_mode.has_fp4_kv_cache()
-        and implementation != "msa"
-    ):
-        raise ValueError(
-            "MiniMax-M3 NVFP4 KV cache requires sparse_attention_config.implementation='msa'."
-        )
-    if getattr(sparse_config, "fuse_qkv_index_projection", False):
-        if implementation != "msa":
-            raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires the 'msa' implementation."
-            )
-        if getattr(sparse_config, "indexer_kv_dtype", None) not in ("fp8", "nvfp4"):
-            raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires indexer_kv_dtype='fp8' or 'nvfp4'."
-            )
-        if (
-            quant_config is None
-            or quant_config.quant_mode is None
-            or not (
-                quant_config.quant_mode.has_fp8_kv_cache()
-                or quant_config.quant_mode.has_fp4_kv_cache()
-            )
-        ):
-            raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires an FP8 or NVFP4 main KV cache."
-            )
 
 
 def get_sparse_layer_ids(text_config: PretrainedConfig) -> Tuple[List[int], List[int]]:
@@ -595,17 +518,6 @@ _VL_PREFIXES = ("vision_tower.", "multi_modal_projector.", "patch_merge_mlp.")
 # ---------------------------------------------------------------------------
 
 
-def _minimax_m3_swiglu_oai(gate_up: torch.Tensor, *, alpha: float, limit: float) -> torch.Tensor:
-    """SwiGLU with asymmetric gate clamp + alpha scaling (SGLang's
-    ``swiglu_no_interleaved_with_alpha_and_limit``)."""
-    gate, up = gate_up.chunk(2, dim=-1)
-    # Gate clamp is upper-side only (checkpoint contract — clamping
-    # below -limit drifts vs SGLang for large-negative gates).
-    gate = gate.clamp(max=limit)
-    up = up.clamp(min=-limit, max=limit)
-    return gate * torch.sigmoid(alpha * gate) * (up + 1.0)
-
-
 def _build_swiglu_oai_dense_mlp(
     model_config: "ModelConfig[PretrainedConfig]",
     intermediate_size: int,
@@ -644,8 +556,8 @@ def _build_swiglu_oai_dense_mlp(
     reduce_output = False if is_shared_expert else (not enable_adp)
     # SwiGLU-OAI is plain SwiGLU with an alpha gain and an (up + 1) offset, so
     # the fused silu_and_mul kernel runs it in one launch with an optional fp8
-    # epilogue. Mirrors the routed-expert SwigluBias path; the math lives in
-    # _minimax_m3_swiglu_oai.
+    # epilogue. Mirrors the routed-expert SwigluBias path; its plain-torch form is the built-in model's
+    # _minimax_m3_swiglu_oai (tensorrt_llm/_torch/models/modeling_minimaxm3.py).
     return GatedMLP(
         hidden_size=config.hidden_size,
         intermediate_size=intermediate_size,
@@ -663,25 +575,11 @@ def _build_swiglu_oai_dense_mlp(
     )
 
 
-_EAGER_MULTISTREAM = False  # EMS is not carried by this fork (sm_103 only)
-
-
-# DEP2CTX_UNPERMUTE_ADD (CTX): the shared expert's output is added inside the routed experts' unpermute
-# epilogue (moe_unpermute_inplace addend, C++), instead of a separate bf16 add kernel. The unpermuted sum is rounded to
-# bf16 first and the add is done in float and rounded once, i.e. bitwise shared_output.add_(routed_output). The shared
-# expert runs first (same stream, same kernels). Taken only on the CuTe DSL unfused-finalize path with an op that has
-# the addend argument, eager, without EMS / MOE_GRAPH / LoRA; any other call keeps the separate add. Default ON; kill
-# switch TRTLLM_M31_DISABLE_DEP2CTX_UNPERMUTE_ADD=1.
-_UNPERMUTE_ADD = not m31_disabled("DEP2CTX_UNPERMUTE_ADD")
-_UNPERMUTE_ADD_STATE: Dict[str, Any] = {}
-
 # CTX_MOE_TAIL: the MegaMoE local backend leaves the routed launch's top-k reduce to the layer, which folds
 # it into the shared-expert add (``megamoe_topk_reduce_shared_add``, bitwise TopkReduce then
 # ``shared_output.add_(routed_output)``; 384-thread CTAs above 1024 rows). Every attention-DP MoE forward requests it,
 # so each launch bucket always runs the same kernel class; a launch the backend does not defer returns the reduced
-# rows and keeps the separate add. Default ON; kill switch TRTLLM_M31_DISABLE_CTX_MOE_TAIL=1 (the MegaMoE op reads it
-# too and then reports no plane above the generation-phase range).
-_CTX_MOE_TAIL = not m31_disabled("CTX_MOE_TAIL")
+# rows and keeps the separate add.
 _CTX_MOE_TAIL_LOGGED: set = set()
 
 
@@ -695,8 +593,6 @@ def _ctx_moe_tail_request(
     moe: nn.Module, hidden_states: torch.Tensor, all_rank_num_tokens, lora_params
 ) -> None:
     """Arm the routed launch of this forward to leave its top-k reduce to the layer, where the backend admits it."""
-    if not _CTX_MOE_TAIL:
-        return
     backend = getattr(moe.experts, "backend", None)
     if not hasattr(backend, "request_deferred_topk_reduce"):
         _ctx_moe_tail_log("stock", f"backend {type(backend).__name__} reduces its own top-k")
@@ -720,57 +616,32 @@ def _ctx_moe_tail_request(
 # layer's input norm is the DEP2CTX_NORMQ_V2 boundary, the reduce + shared add runs inside that boundary
 # (minimax_m31_ctx_boundary_normq_topk, ctxBoundaryTopkNormQuantSm107.cuh): one kernel instead of
 # megamoe_topk_reduce_shared_add + minimax_m31_ctx_boundary_normq, every output bit for bit theirs (the moe rows are
-# never written: the shared buffer ends holding moe + residual, as after the two kernels). forward_MoE arms
-# _TOPK_FOLD_SLOT before the MoE only when nothing between the MoE and the boundary reads its output (no DSpark capture
-# layer) and the stock boundary would take the step; _ctx_moe_tail_add then parks the deferred reduce
-# instead of running it, and forward_MoE hands it to the fold (or, on any decline, runs the reduce and the stock
-# boundary). Default ON; kill switch TRTLLM_M31_DISABLE_DEP2CTX_TOPK_FOLD=1 (the two kernels). An op rejection turns
-# the fold off for the process.
-_TOPK_FOLD = not m31_disabled("DEP2CTX_TOPK_FOLD")
+# never written: the shared buffer ends holding moe + residual, as after the two kernels). The Target arms the fold
+# before the MoE only when the stock boundary would take the step (a DSpark / Eagle capture layer captures the fold's
+# updated residual, DEP2CTX_TOPK_CAPTURE); the MoE's tail add then returns the deferred reduce unreduced (``parked``)
+# instead of running it, and the Target hands it to the fold (or, when nothing was parked, runs the stock boundary).
+# The fold is armed only on a MoE whose backend can defer the reduce (decided at load); its op rejecting arguments that
+# passed the plane checks is a build or device fault and raises.
 _TOPK_FOLD_STATE: Dict[str, Any] = {}
 
 
-class _TopkFoldSlot:
-    """The deferred top-k reduce of one armed MoE call, between ``_ctx_moe_tail_add`` and the next-layer boundary.
-
-    ``arm`` (forward_MoE, before the MoE) allows one park; ``park`` (the tail add) holds (deferred, shared) instead of
-    reducing; ``take`` (forward_MoE, after the MoE, also on an exception) returns the pair and always disarms and
-    clears, so an unreduced buffer can never outlive the forward that produced it."""
-
-    def __init__(self):
-        self.armed = False
-        self.parked = None
-
-    def arm(self) -> None:
-        self.armed, self.parked = True, None
-
-    def park(self, deferred: MegaMoEDeferredTopkReduce, shared: torch.Tensor) -> None:
-        assert self.armed and self.parked is None, "DEP2CTX_TOPK_FOLD: park without arm"
-        self.parked = (deferred, shared)
-
-    def take(self):
-        parked, self.parked, self.armed = self.parked, None, False
-        return parked
-
-
-_TOPK_FOLD_SLOT = _TopkFoldSlot()
-
-
-def _ctx_moe_tail_add(routed_output, shared_output: torch.Tensor) -> torch.Tensor:
-    """``shared_output.add_(routed_output)``, in one kernel with the top-k reduce when the launch deferred it; parked
-    for the next-layer boundary (DEP2CTX_TOPK_FOLD) when forward_MoE armed the fold and the plane can be folded."""
+def _ctx_moe_tail_add(
+    routed_output, shared_output: torch.Tensor, fold: bool
+) -> Tuple[torch.Tensor, Optional[Tuple[MegaMoEDeferredTopkReduce, torch.Tensor]]]:
+    """(``shared_output.add_(routed_output)``, None), in one kernel with the top-k reduce when the launch deferred it;
+    (shared rows, (deferred, shared rows)) unreduced for the next-layer boundary (DEP2CTX_TOPK_FOLD) when the Target
+    armed the fold (``fold``) and the plane can be folded."""
     if _is_deferred_topk_reduce(routed_output):
         if not shared_output.is_contiguous() or shared_output.data_ptr() % 16:
             shared_output = shared_output.contiguous()
-        if _TOPK_FOLD_SLOT.armed:
+        if fold:
             reason = _topk_fold_plane_decline_reason(routed_output, shared_output)
             if reason is None:
-                _TOPK_FOLD_SLOT.park(routed_output, shared_output)
-                return shared_output
+                return shared_output, (routed_output, shared_output)
             _topk_fold_log("not taken", reason)
         _ctx_moe_tail_log("taken", "top-k reduce + shared add")
-        return routed_output.add_into(shared_output)
-    return shared_output.add_(routed_output)
+        return routed_output.add_into(shared_output), None
+    return shared_output.add_(routed_output), None
 
 
 def _topk_fold_log(outcome: str, detail: str) -> None:
@@ -799,71 +670,26 @@ def _topk_fold_plane_decline_reason(
     )
 
 
-def _unpermute_add_supported() -> bool:
-    ok = _UNPERMUTE_ADD_STATE.get("op")
-    if ok is None:
-        try:
-            ok = "addend" in str(torch.ops.trtllm.moe_unpermute_inplace.default._schema)
-        except (AttributeError, RuntimeError):
-            ok = False
-        _UNPERMUTE_ADD_STATE["op"] = ok
-        if not ok:
-            logger.info(
-                "[M3.1 dep2ctx] DEP2CTX_UNPERMUTE_ADD not taken: moe_unpermute_inplace has no addend argument"
-            )
-    return ok
-
-
-# DEP2CTX_ROUTER_CAST (the MiniMax-M3 router cast): from 2048 tokens the router input is cast to float32 by one
-# vectorized Triton pass instead of aten's dtype-converting copy. bf16 -> fp32 is exact, so the cast and the router
-# logits are bitwise unchanged. Small / non-contiguous / non-BF16 inputs and compiled or captured calls keep the aten
-# cast. Default ON; kill switch TRTLLM_M31_DISABLE_DEP2CTX_GATE_CAST=1 (CTX's item ROUTER_CAST).
-_ROUTER_CAST = not m31_disabled("DEP2CTX_GATE_CAST")
-_ROUTER_CAST_MIN_TOKENS = 1024  # covers the 1160-row tail chunk
-_ROUTER_CAST_STATE: Dict[str, Any] = {}
-
-
-def _router_cast_kernel():
-    kernel = _ROUTER_CAST_STATE.get("kernel")
-    if kernel is None:
-        import triton
-        import triton.language as tl
-
-        @triton.jit
-        def _bf16_to_fp32_kernel(x_ptr, y_ptr, numel, BLOCK: tl.constexpr):
-            offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-            mask = offs < numel
-            tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=mask).to(tl.float32), mask=mask)
-
-        kernel = _ROUTER_CAST_STATE["kernel"] = (_bf16_to_fp32_kernel, triton.cdiv)
-    return kernel
-
-
-def _router_cast_op():
-    """family_ops().minimax_m31_bf16_to_fp32 from the build; None when it is not built (the Triton prototype
-    then runs)."""
-    if "op" not in _ROUTER_CAST_STATE:
-        _ROUTER_CAST_STATE["op"] = getattr(family_ops(), "minimax_m31_bf16_to_fp32", None)
-    return _ROUTER_CAST_STATE["op"]
+# DEP2CTX_ROUTER_CAST (the MiniMax-M3 router cast): from 1024 tokens the router input is cast to float32 by one
+# vectorized pass (the family op minimax_m31_bf16_to_fp32) instead of aten's dtype-converting copy; the choice by rows
+# and execution mode is the op's (m31_dep2ctx_router_input_fp32). bf16 -> fp32 is exact, so the router logits are
+# bitwise unchanged.
 
 
 # DEP2CTX_ITEMS_IN_BCG (the breakable prefill graph path): under a breakable prefill CUDA graph capture the items below
-# run instead of falling back to stock: NORMQ boundary (+ NF32 / N1b), MXFP8_CUBLASLT (M2), SWIGLU_MXFP8, UNPERMUTE_ADD
-# and GATE_CAST. Each one's Python hand-off (the MXFP8 slot, the MoE prequant / router / addend attributes) is produced
+# run instead of falling back to stock: NORMQ boundary (+ NF32 / N1b), MXFP8_CUBLASLT (M2), SWIGLU_MXFP8 and GATE_CAST.
+# Each one's Python hand-off (the MXFP8 slot, the MoE prequant / router / addend attributes) is produced
 # and consumed inside the same captured segment (the eager break is the attention core), and its lazy state (op lookup,
 # M2 band self-check) is set by the bucket's eager warm-up, which runs the same shapes before capture. C1 (the combine's
-# MXFP8 hand-off crosses the attention break) stays eager-only. Default ON (the captured steps' outputs are bitwise the
-# eager steps' with A1_IN_BCG); kill switch TRTLLM_M31_DISABLE_DEP2CTX_ITEMS_IN_BCG=1.
-_ITEMS_IN_BCG = not m31_disabled("DEP2CTX_ITEMS_IN_BCG")
+# MXFP8 hand-off crosses the attention break) stays eager-only. The captured steps' outputs are bitwise the eager
+# steps' with A1_IN_BCG.
 _BCG_NOTED: set = set()
 
 
 def _dep2ctx_capture_blocked() -> bool:
     """Whether a dep2ctx item must keep the stock path because the stream is capturing (any capture other than a
-    breakable prefill graph capture with DEP2CTX_ITEMS_IN_BCG on, the default)."""
-    return torch.cuda.is_current_stream_capturing() and not (
-        _ITEMS_IN_BCG and is_in_breakable_cuda_graph()
-    )
+    breakable prefill graph capture)."""
+    return torch.cuda.is_current_stream_capturing() and not is_in_breakable_cuda_graph()
 
 
 def _bcg_note(item: str, x: Any) -> None:
@@ -888,9 +714,7 @@ def _bcg_note(item: str, x: Any) -> None:
 # kernel's own bf16 GEMM output", kernels/qkv_fusion/kernel.py), and the stock rows producer then runs in the eager
 # attention break, so a captured step reproduces eager A1 bit for bit. Same row rule as A1 (> 1024 rows, here the
 # captured bucket's rows): exact against eager only when no bucket straddles 1024 (1024 is a bucket boundary). The
-# handle compiles on A1's first eager take (the bucket's warm-up), never inside a capture. Kill switch
-# TRTLLM_M31_DISABLE_DEP2CTX_A1_IN_BCG=1.
-_A1_IN_BCG = not m31_disabled("DEP2CTX_A1_IN_BCG")
+# handle compiles on A1's first eager take (the bucket's warm-up), never inside a capture.
 # This target's name for the fused QKV kernel's AOT objects (kernels/qkv_fusion).
 _QKV_FUSION_AOT_NAME = "m31_dep2ctx_qkv_fusion"
 _A1_BCG_GEMMS: Dict[int, Any] = {}
@@ -900,7 +724,7 @@ def _a1_bcg_warm(
     proj, act, act_sf, rows: int, n_total: int, num_heads_kv: int, num_heads_index: int
 ) -> None:
     """Compile and load A1's GEMM-only handle once per N, eagerly (on A1's first eager take)."""
-    if not (_ITEMS_IN_BCG and _A1_IN_BCG) or n_total in _A1_BCG_GEMMS:
+    if n_total in _A1_BCG_GEMMS:
         return
     from ..kernels.qkv_fusion.plain_gemm import get_gemm
 
@@ -912,12 +736,7 @@ def _a1_bcg_warm(
 
 def _a1_bcg_gemm(attn, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
     """The packed QKV-index projection on A1's GEMM-only handle inside a breakable capture, or None (stock)."""
-    if not (
-        _ITEMS_IN_BCG
-        and _A1_IN_BCG
-        and is_in_breakable_cuda_graph()
-        and torch.cuda.is_current_stream_capturing()
-    ):
+    if not (is_in_breakable_cuda_graph() and torch.cuda.is_current_stream_capturing()):
         return None
     proj = attn.qkv_proj
     method = getattr(proj, "quant_method", None)
@@ -928,7 +747,6 @@ def _a1_bcg_gemm(attn, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
     gemm = _A1_BCG_GEMMS.get(n_total)
     if (
         gemm is None
-        or not _CTX_QKV_FUSED
         or hidden_states.dim() != 2
         or not hidden_states.is_contiguous()
         or not _ctx_qkv_fused_takes_rows(rows)
@@ -942,15 +760,13 @@ def _a1_bcg_gemm(attn, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
     act, act_sf = (
         prequantized
         if prequantized is not None
-        else torch.ops.trtllm.mxfp8_quantize(hidden_states, True)
+        else m31_dep2ctx_mxfp8_quantize(hidden_states, True)
     )
     _bcg_note("A1_GEMM", hidden_states)
     return gemm(act.view(rows, -1), act_sf, proj.weight, proj.weight_scale, proj._mxfp8_alpha)
 
 
-# Large prefill graphs (prefill breakable-graph buckets above 4096). Every item below is default ON;
-# TRTLLM_M31_DISABLE_DEP2CTX_LARGE_PREFILL_GRAPHS=1 turns all of them off, TRTLLM_M31_DISABLE_<ID>=1 one of them
-# (large_prefill_graphs_disabled).
+# Large prefill graphs (prefill breakable-graph buckets above 4096).
 #
 # DEP2CTX_BCG_LARGE: the model adds the buckets ops.prefill_pad_rows.DEP2CTX_BCG_GRID (5120..16384, 1K grain
 # plus the 12287 / 12288 band edge) to the configured breakable capture list (RuntimeHooks.prefill_capture_extra_num_
@@ -959,101 +775,42 @@ def _a1_bcg_gemm(attn, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
 # edge (prefill_pad_rows.band_straddles), but the unpinned M-keyed tactics (the MXFP8 CUTLASS autotuner bands, the
 # power-of-two tuning buckets: prefill_pad_rows.DEP2CTX_UNPINNED_EDGES) are straddled, so that comparison is not
 # guaranteed bitwise (the O2 oracle decides; non-bitwise is labeled). The extras join only a served list that reaches
-# 4096 (a shorter list would pad its gap up to 5120). The switch caps the engine's list at 4096 even when the served
-# config lists larger buckets: steps above 4096 then run eager and unpadded, as before. It must ship with
-# DEP2CTX_BCG_PAD_MASK (a light rank's pad rows otherwise run real expert work on the pacing rank).
-_BCG_LARGE = not large_prefill_graphs_disabled("DEP2CTX_BCG_LARGE")
+# 4096 (a shorter list would pad its gap up to 5120). It ships with DEP2CTX_BCG_PAD_MASK (a light rank's pad rows
+# otherwise run real expert work on the pacing rank).
 _BCG_BASE_MAX = 4096
+
+
+def _no_pad_mask(rows: int) -> None:
+    """The pad-row hand-over of a MoE whose backend takes no pad mask (DEP2CTX_BCG_PAD_MASK left it out)."""
+
+
 # DEP2CTX_BCG_PAD_MASK: on a padded or graphed prefill step the pad rows go to no routed expert (ids -1,
 # weights 0 through the MegaMoE local backend's set_pad_mask). The mask is written by one eager launch in the outer
 # forward from the host live count (attn_metadata.num_tokens, the count the attention break slices to) and handed to
 # the backend by each MoE block before its router seats the stage. Bitwise on the live rows (their grouped-GEMM rows
-# and per-token reduce are independent of the masked rows). Kill switch TRTLLM_M31_DISABLE_DEP2CTX_BCG_PAD_MASK=1.
-_BCG_PAD_MASK = not large_prefill_graphs_disabled("DEP2CTX_BCG_PAD_MASK")
-# DEP2CTX_A1_FUSED_IN_BCG: inside a breakable capture the A1 fused QKV GEMM + NVFP4 producer + KV insert runs in
-# the captured segment at the bucket's rows (static cache views and the persistent msa_out_cache_loc, whose -1 tail
-# makes the pad rows' cache stores no-ops), so the break receives q / index-q and skips the GEMM-only round trip and the
-# rows producer. Bitwise its kill switch (the GEMM-only + rows producer split is bitwise the fused kernel's epilogue).
-# The captured addresses are guarded by the model's own StaticPointerGuard (wired into its attention layers; checked in
-# the outer forward before the body replays, so before any captured producer writes; reset when the engine releases
-# that model's prefill graphs); a layer without a guard keeps the stock projection. Rides on
-# DEP2CTX_A1_IN_BCG and DEP2CTX_ITEMS_IN_BCG (either switch restores the stock projection under capture). Kill switch
-# TRTLLM_M31_DISABLE_DEP2CTX_A1_FUSED_IN_BCG=1.
-# Only the engine's release of the prefill graphs (RuntimeHooks.prefill_graphs_released) resets the guard, so on an
-# engine without that hook the item stays off and the stock projection runs: a recapture on a new KV pool (after
-# KV-cache estimation) would otherwise meet the released graphs' notes.
-_A1_FUSED_IN_BCG_REQUESTED = not large_prefill_graphs_disabled("DEP2CTX_A1_FUSED_IN_BCG")
-_A1_FUSED_IN_BCG = _A1_FUSED_IN_BCG_REQUESTED and runtime_hooks_compat.has_hook(
-    "prefill_graphs_released"
-)
-_BCG_PTRS_WHAT = "[M3.1 dep2ctx] DEP2CTX_A1_FUSED_IN_BCG"
-
+# and per-token reduce are independent of the masked rows).
 # The GPU architecture this target is written for (SM107).
 _SM = (10, 7)
 
 
-def _bcg_graphs_released(model: nn.Module) -> None:
-    """RuntimeHooks.prefill_graphs_released: the released graphs' noted addresses go with them, so the next executor's
-    captures (a new KV pool after KV-cache estimation) note theirs afresh. Only ``model``'s own guard is reset."""
-    guard = getattr(model, "_bcg_ptrs", None)
-    if guard is not None:
-        guard.reset()
-
-
-# DEP2CTX_BCG_RAW_BREAK: a breakable graph's attention break calls the attention core's Python body directly
-# instead of through the torch custom-op dispatcher (torch.compile keeps the custom op). Host only, same calls. Kill
-# switch TRTLLM_M31_DISABLE_DEP2CTX_BCG_RAW_BREAK=1.
-_BCG_RAW_BREAK = not large_prefill_graphs_disabled("DEP2CTX_BCG_RAW_BREAK")
-# DEP2CTX_K2Q_LPT_REUSE: the LPT-ordered k2q CSR build runs on msa_prefill's per-step workspace (sized once,
-# reused by every layer) instead of allocating six buffers and re-sizing the schedule per layer. Same kernels and
-# arguments, so the same bytes. Rides on DEP2CTX_SCHED_LPT; kill switch TRTLLM_M31_DISABLE_DEP2CTX_K2Q_LPT_REUSE=1.
-_K2Q_LPT_REUSE = not large_prefill_graphs_disabled("DEP2CTX_K2Q_LPT_REUSE")
-
-
 def _router_input_fp32(hidden_states: torch.Tensor) -> torch.Tensor:
-    """``hidden_states.to(torch.float32)``; large contiguous BF16 eager inputs take the Triton cast (bitwise equal)."""
-    if (
-        not _ROUTER_CAST
-        or hidden_states.dtype != torch.bfloat16
-        or hidden_states.shape[0] < _ROUTER_CAST_MIN_TOKENS
-        or not hidden_states.is_contiguous()
-        or is_torch_compiling()
-        or torch.compiler.is_compiling()
-        or _dep2ctx_capture_blocked()
-    ):
-        return hidden_states.to(torch.float32)
-    # Production: the compiled op (CUDA C++ kernel rule); the Triton pass is the prototype for images without it.
-    _bcg_note("GATE_CAST", hidden_states)
-    op = _router_cast_op()
-    if op is not None:
-        out = op(hidden_states)
-        path = "C++ op"
-    else:
-        kernel, cdiv = _router_cast_kernel()
-        out = torch.empty(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
-        numel = hidden_states.numel()
-        kernel[(cdiv(numel, 8192),)](hidden_states, out, numel, BLOCK=8192, num_warps=8)
-        path = "Triton"
-    if "logged" not in _ROUTER_CAST_STATE:
-        _ROUTER_CAST_STATE["logged"] = True
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_GATE_CAST {path} router input cast taken ({hidden_states.shape[0]} rows)"
-        )
-    return out
+    """``hidden_states.to(torch.float32)`` (DEP2CTX_ROUTER_CAST: one op, which picks the family's cast op or aten's
+    copy by rows and execution mode; bitwise equal)."""
+    return m31_dep2ctx_router_input_fp32(hidden_states)
 
 
-# DEP2CTX_ROUTER_BF16S (not bitwise; default ON): the router reads the BF16 norm and an N-stacked BF16 split
-# of its FP32 weight (minimax_m3/ops/router_bf16_split: one cuBLAS BF16 GEMM with FP32 accumulation + one reduce over
-# the terms) instead of TF32 F.linear on the FP32 rows, and the pre-MoE boundary writes the BF16 norm (flavor <add,
-# norm, mx, !f32, fp4> on the staged path) instead of the FP32 copy: 2 B instead of 4 B per element written and read.
-# The weight carries 16 (2 terms) / 24 (3 terms) significant bits against TF32's 11, so the logits are closer to the
-# FP32 / FP64 product, but not the bits of the TF32 router (top-4 flips only where TF32 noise already decides the
-# order; the error against fp64 is at most TF32's and the top-4 agreement at least TF32's); +3.1 / 4.7 MB of weight per
-# MoE layer. Kill switch TRTLLM_M31_DISABLE_DEP2CTX_ROUTER_BF16S=1: the TF32 router on the boundary's FP32 copy, bit
-# for bit the path before this item.
-# The weight is split into _router_bf16_split.DEFAULT_TERMS (2) terms. The router GEMM costs one more launch than
-# F.linear and a 32 MiB cuBLAS workspace per stream (trtllm::cublas_mm, eager + capture).
-_ROUTER_BF16S = not m31_disabled("DEP2CTX_ROUTER_BF16S")
+# DEP2CTX_ROUTER_BF16S (not bitwise; on by default, kept switch: m31_switches.SWITCHES carries why it exists and when
+# to turn it off): the router reads the BF16 norm and an N-stacked BF16 split of its FP32 weight
+# (minimax_m3/ops/router_bf16_split: one cuBLAS BF16 GEMM with FP32 accumulation + one reduce over the terms) instead
+# of TF32 F.linear on the FP32 rows, and the pre-MoE boundary writes the BF16 norm (flavor <add, norm, mx, !f32, fp4>
+# on the staged path) instead of the FP32 copy: 2 B instead of 4 B per element written and read. The weight carries
+# 16 (2 terms) / 24 (3 terms) significant bits against TF32's 11, so the logits are closer to the FP32 / FP64
+# product, but not the bits of the TF32 router (top-4 flips only where TF32 noise already decides the order; the
+# error against fp64 is at most TF32's and the top-4 agreement at least TF32's); +3.1 / 4.7 MB of weight per MoE
+# layer. The weight is split into _router_bf16_split.DEFAULT_TERMS (2) terms. The router GEMM costs one more launch
+# than F.linear and a 32 MiB cuBLAS workspace per stream (trtllm::cublas_mm, eager + capture).
+# TRTLLM_M31_DISABLE_DEP2CTX_ROUTER_BF16S=1 binds the TF32 router on the boundary's FP32 copy at load (the gate class,
+# _GATE below), bit for bit the path before this item.
 _ROUTER_BF16S_TERMS = _router_bf16_split.DEFAULT_TERMS
 _ROUTER_BF16S_LOGGED: set = set()
 
@@ -1068,15 +825,17 @@ def _router_reads_bf16(moe: Any) -> bool:
     """Whether ``moe``'s gate takes the BF16 norm (DEP2CTX_ROUTER_BF16S, with its split weight available), so the
     pre-MoE boundary writes the BF16 norm for it instead of the FP32 copy."""
     gate = getattr(moe, "gate", None)
-    return _ROUTER_BF16S and isinstance(gate, MiniMaxM3Gate) and gate.bf16s_weight() is not None
+    return isinstance(gate, MiniMaxM3Gate) and gate.bf16s_weight() is not None
 
 
 class MiniMaxM3Gate(nn.Module):
-    """MiniMax-M3 router gate: float32 sigmoid scoring + per-expert bias correction.
+    """MiniMax-M3 router gate: float32 sigmoid scoring + per-expert bias correction; the router logits are TF32
+    ``F.linear`` on the FP32 rows (the boundary's FP32 copy, else the cast of the BF16 norm).
 
     Owns the router projection ``weight`` and the per-expert
     ``e_score_correction_bias``, matching the DeepSeekV3 / Laguna /
-    Qwen3 gate convention.
+    Qwen3 gate convention. This class is the gate with DEP2CTX_ROUTER_BF16S off; ``MiniMaxM3GateBf16s`` is the
+    default.
     """
 
     def __init__(
@@ -1102,47 +861,12 @@ class MiniMaxM3Gate(nn.Module):
             torch.empty((num_experts,), dtype=torch.float32),
             requires_grad=False,
         )
-        # DEP2CTX_ROUTER_BF16S: ``weight`` as BF16 terms stacked along N (router_bf16_split.n_stacked_split); built by
-        # load_weights, else on the first eager call (dummy weights); None while the item is off.
-        self.register_buffer("wn", None, persistent=False)
 
     def bf16s_weight(self) -> Optional[torch.Tensor]:
-        """DEP2CTX_ROUTER_BF16S's split weight, or None (switched off, or not built yet and this call cannot build it:
-        a stream capture, torch.compile, a meta weight). A later in-place change of ``weight`` must go through
-        load_weights (which rebuilds it)."""
-        if not _ROUTER_BF16S:
-            return None
-        if self.wn is None and not (
-            self.weight.is_meta
-            or torch.cuda.is_current_stream_capturing()
-            or is_torch_compiling()
-            or torch.compiler.is_compiling()
-        ):
-            self.wn = _router_bf16_split.n_stacked_split(self.weight, _ROUTER_BF16S_TERMS)
-        return self.wn
+        """DEP2CTX_ROUTER_BF16S's split weight: None, this gate routes with TF32 on the FP32 rows."""
+        return None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # DEP2CTX_ROUTER_BF16S: contiguous [rows, hidden] BF16 rows (rows > 0) of an eager or breakable-capture call.
-        wn = (
-            self.bf16s_weight()
-            if _ROUTER_BF16S
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.dim() == 2
-            and hidden_states.shape[0] > 0
-            and hidden_states.shape[1] == self.hidden_size
-            and hidden_states.is_contiguous()
-            and not (is_torch_compiling() or torch.compiler.is_compiling())
-            and not _dep2ctx_capture_blocked()
-            else None
-        )
-        if wn is not None:
-            _bcg_note("ROUTER_BF16S", hidden_states)
-            _router_bf16s_log(
-                "taken",
-                f"taken: BF16 split router GEMM (rows {hidden_states.shape[0]}, terms {_ROUTER_BF16S_TERMS}; NOT "
-                f"bitwise vs the TF32 router)",
-            )
-            return _router_bf16_split.logits(hidden_states, wn, _ROUTER_BF16S_TERMS)
         # Router runs in fp32 to match SGLang.
         return torch.nn.functional.linear(_router_input_fp32(hidden_states), self.weight)
 
@@ -1162,14 +886,6 @@ class MiniMaxM3Gate(nn.Module):
         w = weights[0]
         if "weight" in w:
             self.weight.copy_(w["weight"][:].to(self.weight.dtype))
-            # DEP2CTX_ROUTER_BF16S: (re)build the split weight from the loaded weight. A built one is refreshed in
-            # place: graphs captured before a refit keep its storage, and a new allocation would leave their replay
-            # reading the freed old split.
-            if _ROUTER_BF16S and self.wn is not None and not self.weight.is_meta:
-                self.wn.copy_(_router_bf16_split.n_stacked_split(self.weight, _ROUTER_BF16S_TERMS))
-            else:
-                self.wn = None
-                self.bf16s_weight()
         if "e_score_correction_bias" in w:
             self.e_score_correction_bias.copy_(
                 w["e_score_correction_bias"][:].to(self.e_score_correction_bias.dtype)
@@ -1186,6 +902,75 @@ class MiniMaxM3Gate(nn.Module):
             callable_e_score_correction_bias=lambda: self.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+
+
+class MiniMaxM3GateBf16s(MiniMaxM3Gate):
+    """The gate with DEP2CTX_ROUTER_BF16S on (the default): the BF16 split router GEMM on the BF16 norm of an eager or
+    breakable-capture call, the TF32 router otherwise."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_experts: int,
+        top_k: int,
+        routed_scaling_factor: float,
+    ):
+        super().__init__(hidden_size, num_experts, top_k, routed_scaling_factor)
+        # DEP2CTX_ROUTER_BF16S: ``weight`` as BF16 terms stacked along N (router_bf16_split.n_stacked_split); built by
+        # load_weights, else on the first eager call (dummy weights); None until built.
+        self.register_buffer("wn", None, persistent=False)
+
+    def bf16s_weight(self) -> Optional[torch.Tensor]:
+        """DEP2CTX_ROUTER_BF16S's split weight, or None (not built yet and this call cannot build it:
+        a stream capture, torch.compile, a meta weight). A later in-place change of ``weight`` must go through
+        load_weights (which rebuilds it)."""
+        if self.wn is None and not (
+            self.weight.is_meta
+            or torch.cuda.is_current_stream_capturing()
+            or is_torch_compiling()
+            or torch.compiler.is_compiling()
+        ):
+            self.wn = _router_bf16_split.n_stacked_split(self.weight, _ROUTER_BF16S_TERMS)
+        return self.wn
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # DEP2CTX_ROUTER_BF16S: contiguous [rows, hidden] BF16 rows (rows > 0) of an eager or breakable-capture call.
+        wn = (
+            self.bf16s_weight()
+            if hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] > 0
+            and hidden_states.shape[1] == self.hidden_size
+            and hidden_states.is_contiguous()
+            and not (is_torch_compiling() or torch.compiler.is_compiling())
+            and not _dep2ctx_capture_blocked()
+            else None
+        )
+        if wn is not None:
+            _bcg_note("ROUTER_BF16S", hidden_states)
+            _router_bf16s_log(
+                "taken",
+                f"taken: BF16 split router GEMM (rows {hidden_states.shape[0]}, terms {_ROUTER_BF16S_TERMS}; NOT "
+                f"bitwise vs the TF32 router)",
+            )
+            return _router_bf16_split.logits(hidden_states, wn, _ROUTER_BF16S_TERMS)
+        return super().forward(hidden_states)
+
+    def load_weights(self, weights: List[Dict]):
+        """As ``MiniMaxM3Gate.load_weights``, then (re)build the split weight from the loaded weight. A built one is
+        refreshed in place: graphs captured before a refit keep its storage, and a new allocation would leave their
+        replay reading the freed old split."""
+        super().load_weights(weights)
+        if "weight" in weights[0]:
+            if self.wn is not None and not self.weight.is_meta:
+                self.wn.copy_(_router_bf16_split.n_stacked_split(self.weight, _ROUTER_BF16S_TERMS))
+            else:
+                self.wn = None
+                self.bf16s_weight()
+
+
+# The router gate class, bound at load (DEP2CTX_ROUTER_BF16S, read once at import).
+_GATE = MiniMaxM3GateBf16s if switch_on("DEP2CTX_ROUTER_BF16S") else MiniMaxM3Gate
 
 
 class MiniMaxM3MoE(nn.Module):
@@ -1272,7 +1057,7 @@ class MiniMaxM3MoE(nn.Module):
         # ``e_score_correction_bias``, and the ``routing_method`` it
         # exposes to ``create_moe`` — same convention as DeepSeekV3 /
         # Laguna / Qwen3.
-        self.gate = MiniMaxM3Gate(
+        self.gate = _GATE(
             hidden_size=self.hidden_dim,
             num_experts=self.num_experts,
             top_k=self.top_k,
@@ -1286,11 +1071,11 @@ class MiniMaxM3MoE(nn.Module):
         # also the correct flag there.
         experts_quant_config = MiniMaxM3MoE._get_experts_quant_config(model_config, layer_idx)
         # DEP2CTX_CUTEDSL_MOE: the routed experts on the CuTe DSL NVFP4 MoE (SwigluBias epilogue) when the installed
-        # build implements it. Requested with degradation disallowed, so a layer it cannot serve raises instead of
-        # running another backend; the role's LlmArgs keep their backend, so the kill switch restores it exactly.
+        # build implements it; not bitwise the stock backend. Requested with degradation disallowed, so a layer it
+        # cannot serve raises instead of running another backend.
         # The unfused finalize (FC2 to permuted rows + moe_unpermute_inplace: fixed top-k order, fp32 accumulate) is
         # run-to-run deterministic; the fused finalize's bf16 bulk scatter-add is not.
-        cutedsl = _CUTEDSL_MOE and getattr(CuteDslFusedMoE, "SUPPORTS_SWIGLU_BIAS", False)
+        cutedsl = getattr(CuteDslFusedMoE, "SUPPORTS_SWIGLU_BIAS", False)
         self.experts = create_moe(
             routing_method=self.gate.routing_method,
             num_experts=self.num_experts,
@@ -1312,10 +1097,18 @@ class MiniMaxM3MoE(nn.Module):
                 f"{type(getattr(self.experts, 'backend', self.experts)).__name__}",
                 key="dep2ctx_cutedsl_moe",
             )
-        # DEP2CTX_MOE_RUNNER_CACHE: enabled on the first eager routed-experts call, once the weights and the
-        # backend's quant state exist (not here: __init__ runs before create_weights / load_weights).
-        self._moe_runner_cache_pending = bool(cutedsl and _MOE_RUNNER_CACHE)
+        # DEP2CTX_MOE_RUNNER_CACHE: the CuTe DSL routed experts' FC1 / FC2 run through pre-built runners with their
+        # tactic cached (CuteDslFusedMoE.enable_nvfp4_runner_cache): the same kernels without torch.library dispatch,
+        # runner construction or a tuner lookup per call, bitwise unchanged. Eager only. Enabled on the first eager
+        # routed-experts call, once the weights and the backend's quant state exist (not here: __init__ runs before
+        # create_weights / load_weights).
+        self._moe_runner_cache_pending = bool(cutedsl)
         self.routed_output_is_global = _moe_routed_output_is_global(self.experts)
+        # DEP2CTX_TOPK_FOLD (fixed at load): only a backend that can leave its top-k reduce to the layer (CTX_MOE_TAIL,
+        # the MegaMoE-local backend) ever parks one for the next boundary; on any other backend the fold is never armed.
+        self.defers_topk_reduce = hasattr(
+            getattr(self.experts, "backend", None), "request_deferred_topk_reduce"
+        )
         # Shared expert: dense MLP fused into MoE output. Constructed
         # with ``is_shared_expert=True`` so ``reduce_output=False``
         # (the external AllReduce below performs the combined
@@ -1353,15 +1146,31 @@ class MiniMaxM3MoE(nn.Module):
         # ``maybe_execute_in_parallel`` runs fn0/fn1 sequentially.
         self.aux_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self.event_dict = {key: torch.cuda.Event() for key in [EventType.Main, EventType.MoeShared]}
-        # DEP2CTX_NORMQ_FP4: one-shot (normed rows, their NVFP4 form) from the pre-MoE boundary.
-        self._prequantized_fp4 = None
-        # DEP2CTX_NORMQ_F32: one-shot (normed rows, the same rows as float32) for the router from the boundary.
-        self._router_input_f32 = None
-        # DEP2CTX_NORMQ_STAGE: one-shot _NormqStage of the MegaMoE-local stage the pre-MoE boundary wrote.
-        self._normq_stage = None
         # DEP2CTX_BCG_PAD_MASK: hands the step's pad-row mask to the routed experts' next launch (ops.prefill_pad_rows
-        # wire; None leaves the backend's mask alone).
-        self.pad_rows_hand_over = None
+        # wire, at load); the no-op on a backend that takes no pad mask, so the MoE step calls it unconditionally.
+        self.pad_rows_hand_over = _no_pad_mask
+
+    def enable_runner_cache(self) -> None:
+        """DEP2CTX_MOE_RUNNER_CACHE: enable the CuTe DSL routed experts' runner cache on the first eager routed-experts
+        call (the weights and the backend's quant state exist by then; __init__ runs before create_weights)."""
+        # MV2-EXCEPTION(modelcore): decided at the first eager call, once the backend's quant state exists, and kept;
+        # no later call checks again (the flag is cleared). That call can be a serving step: with a guided decoder,
+        # the autotuner off and a compiled prefill, the warmup runs no eager routed-experts call.
+        if self._moe_runner_cache_pending and not (
+            is_torch_compiling() or torch.compiler.is_compiling()
+        ):
+            self._moe_runner_cache_pending = False
+            enable = getattr(
+                getattr(self.experts, "backend", self.experts),
+                "enable_nvfp4_runner_cache",
+                None,
+            )
+            engaged = bool(enable is not None and enable())
+            logger.info_once(
+                f"[M3.1 dep2ctx] DEP2CTX_MOE_RUNNER_CACHE {'on' if engaged else 'not applicable'} "
+                f"(routed experts, eager calls only)",
+                key="dep2ctx_moe_runner_cache",
+            )
 
     def fp4_input_scale(self, num_rows: int) -> Optional[torch.Tensor]:
         """The routed experts' fc31 input scale when a pre-quantized NVFP4 input stands in for their quantize_input,
@@ -1428,12 +1237,11 @@ class MiniMaxM3MoE(nn.Module):
         )
         may_fuse = getattr(getattr(experts, "scheduler", None), "_may_fuse_route_quant", None)
         reason = _cbplan.stage_decline_reason(
-            enabled=_NORMQ_STAGE,
-            ops_built=_normq_v2_out_op() is not None and _route_stage_op() is not None,
+            ops_built=True,
             sm_major=get_sm_version() // 10,
             hidden=hidden,
             seat_api=all(hasattr(backend, a) for a in _cbplan.SEAT_API),
-            router_f32=_normq_f32_op() is not None,
+            router_f32=True,
             lora=False,
             rows=rows,
             all_rank_num_tokens=all_rank_num_tokens,
@@ -1490,7 +1298,6 @@ class MiniMaxM3MoE(nn.Module):
             return None
         shared = self.shared_experts
         drop_reason = _cbplan.drop_norm_decline_reason(
-            enabled=_NORMQ_STAGE_DROP_NORM,
             shared_takes_mxfp8=None if shared is None else _takes_published_mxfp8(shared),
             lora=False,
             router_reads_bf16=_router_reads_bf16(self),
@@ -1523,7 +1330,7 @@ class MiniMaxM3MoE(nn.Module):
                 )
             _NORMQ_DROPPED.materialize(x)
             return
-        _route_stage_op()(
+        _OPS.route_stage(
             router_logits,
             stage.bias,
             backend._take_pad_mask(stage.rows),
@@ -1533,7 +1340,7 @@ class MiniMaxM3MoE(nn.Module):
             stage.ids,
             stage.weights,
             False,
-            fp32_weight=_NOAUX_TC_FP32,
+            fp32_weight=True,
         )
         backend._prestaged_route_quant = (
             _route_quant_key(x, router_logits),
@@ -1548,155 +1355,6 @@ class MiniMaxM3MoE(nn.Module):
                 f"the stage tail, the route stage the ids / weights (rows {stage.rows}, bucket {stage.launch_max_t}, "
                 f"BF16 norm {'left out' if stage.drop_norm else 'written'})"
             )
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        final_all_reduce_params: Optional[AllReduceParams] = None,
-        lora_params: Optional[dict] = None,
-    ) -> torch.Tensor:
-        # DEP2CTX_BCG_PAD_MASK: first, so the seat below (_normq_stage_seat) and the backend's own staging take it.
-        hand_over = getattr(self, "pad_rows_hand_over", None)
-        if hand_over is not None:
-            hand_over(hidden_states.shape[0])
-        # DEP2CTX_NORMQ_STAGE: the stage the pre-MoE boundary wrote for exactly these rows (one-shot). A left-out BF16
-        # norm lives only for this call: any reader that misses its quantized copy materializes it first.
-        stage, self._normq_stage = self._normq_stage, None
-        if stage is None:
-            return self._forward(
-                hidden_states, attn_metadata, final_all_reduce_params, lora_params, None
-            )
-        try:
-            if stage.normed is not hidden_states or lora_params:
-                _NORMQ_DROPPED.materialize(hidden_states)
-                stage = None
-            return self._forward(
-                hidden_states, attn_metadata, final_all_reduce_params, lora_params, stage
-            )
-        finally:
-            _NORMQ_DROPPED.clear()
-
-    def _forward(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        final_all_reduce_params: Optional[AllReduceParams],
-        lora_params: Optional[dict],
-        normq_stage: Optional["_NormqStage"],
-    ) -> torch.Tensor:
-        all_rank_num_tokens = attn_metadata.all_rank_num_tokens
-        # DEP2CTX_NORMQ_FP4: the boundary's NVFP4 form of exactly these rows, if it wrote one (one-shot).
-        prequantized, self._prequantized_fp4 = self._prequantized_fp4, None
-        router_f32, self._router_input_f32 = self._router_input_f32, None
-        if router_f32 is not None and router_f32[0] is not hidden_states:
-            router_f32 = None
-        experts_input, output_dtype = hidden_states, None
-        if prequantized is not None and prequantized[0] is hidden_states and not lora_params:
-            experts_input, output_dtype = prequantized[1], hidden_states.dtype
-
-        def _compute_routed_output():
-            if router_f32 is None:
-                _NORMQ_DROPPED.materialize(hidden_states)
-            router_logits = (
-                torch.nn.functional.linear(router_f32[1], self.gate.weight)
-                if router_f32 is not None
-                else self.gate(hidden_states)
-            )
-            if normq_stage is not None:
-                self._normq_stage_seat(normq_stage, hidden_states, router_logits)
-            if self._moe_runner_cache_pending and not (
-                is_torch_compiling() or torch.compiler.is_compiling()
-            ):
-                self._moe_runner_cache_pending = False
-                enable = getattr(
-                    getattr(self.experts, "backend", self.experts),
-                    "enable_nvfp4_runner_cache",
-                    None,
-                )
-                engaged = bool(enable is not None and enable())
-                logger.info_once(
-                    f"[M3.1 dep2ctx] DEP2CTX_MOE_RUNNER_CACHE {'on' if engaged else 'not applicable'} "
-                    f"(routed experts, eager calls only)",
-                    key="dep2ctx_moe_runner_cache",
-                )
-
-            def _run(logits):
-                return self.experts(
-                    experts_input,
-                    logits,
-                    all_rank_num_tokens=all_rank_num_tokens,
-                    use_dp_padding=False,
-                    lora_params=lora_params,
-                    **({"output_dtype": output_dtype} if output_dtype is not None else {}),
-                )
-
-            return _run(router_logits)
-
-        def _compute_shared_output():
-            return self.shared_experts(hidden_states, lora_params=lora_params)
-
-        if self.shared_experts is None:
-            routed_output = _compute_routed_output()
-            result = routed_output
-        elif (
-            _UNPERMUTE_ADD
-            and not _EAGER_MULTISTREAM
-            and not getattr(self, "_moe_graph_on", False)
-            and not lora_params
-            and not self.routed_output_is_global
-            and hasattr(getattr(self.experts, "backend", self.experts), "moe_output_addend")
-            and not getattr(
-                getattr(self.experts, "backend", self.experts), "use_fused_finalize", True
-            )
-            and not (is_torch_compiling() or torch.compiler.is_compiling())
-            and not _dep2ctx_capture_blocked()
-            and _unpermute_add_supported()
-        ):
-            backend = getattr(self.experts, "backend", self.experts)
-            _bcg_note("UNPERMUTE_ADD", hidden_states)
-            shared_output = _compute_shared_output()
-            backend.moe_output_addend = shared_output
-            try:
-                routed_output = _compute_routed_output()
-            finally:
-                leftover, backend.moe_output_addend = backend.moe_output_addend, None
-            if (
-                leftover is None
-            ):  # the unpermute epilogue added it: routed_output is shared + routed
-                result = routed_output
-                if "logged" not in _UNPERMUTE_ADD_STATE:
-                    _UNPERMUTE_ADD_STATE["logged"] = True
-                    logger.info(
-                        f"[M3.1 dep2ctx] DEP2CTX_UNPERMUTE_ADD shared expert added in the unpermute epilogue "
-                        f"({routed_output.shape[0]} rows)"
-                    )
-            else:
-                result = shared_output.add_(routed_output)
-        else:
-            _ctx_moe_tail_request(self, hidden_states, all_rank_num_tokens, lora_params)
-            routed_output, shared_output = maybe_execute_in_parallel(
-                _compute_routed_output,
-                _compute_shared_output,
-                self.event_dict[EventType.Main],
-                self.event_dict[EventType.MoeShared],
-                self.aux_stream,
-                disable_on_compile=True,
-            )
-            if self.routed_output_is_global and self.allreduce is not None:
-                # Fused-communication backends have already combined the routed
-                # branch across ranks. Reduce only the still-local shared branch.
-                shared_output = self.allreduce(
-                    shared_output, all_reduce_params=final_all_reduce_params
-                )
-                return shared_output.add_(routed_output)
-            # In-place add into ``shared_output`` to avoid allocating a temporary
-            # (matches DeepSeekV3 / GLM convention).
-            result = _ctx_moe_tail_add(routed_output, shared_output)
-
-        if self.allreduce is not None and not self.routed_output_is_global:
-            result = self.allreduce(result, all_reduce_params=final_all_reduce_params)
-        return result
 
 
 class MiniMaxRMSNorm(nn.Module):
@@ -1757,8 +1415,7 @@ def _extract_minimax_m3_attention_extra_attrs(layer_idx: str):
 # producer (per-head RMSNorm, RoPE, FP8 Q / index-Q, NVFP4 K/V + scales, FP8 index-K paged inserts) in its epilogue,
 # bitwise the stock producer applied to its own BF16 GEMM output (the GEMM itself is deterministic, not bitwise to the
 # stock MXFP8 GEMM). Steps above 1024 rows; eager only (the compiled prefill reaches it inside the fused-producer op).
-# Kernel: SM107, #20629's kernel verbatim. Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_QKV_FUSED=1.
-_CTX_QKV_FUSED = not m31_disabled("DEP2CTX_QKV_FUSED")
+# Kernel: SM107, #20629's kernel verbatim.
 _CTX_QKV_FUSED_MIN_ROWS = 1024
 _CTX_QKV_FUSED_LOGGED = False
 _CTX_QKV_FUSED_YIELD_LOGGED = False
@@ -1825,11 +1482,14 @@ def _ctx_qkv_fused_cfg(rows: int) -> Dict[str, Any]:
 
 def _ctx_qkv_fused_runner(num_heads_q: int, num_heads_kv: int, num_heads_index: int, rows: int):
     """The compiled fused QKV runner for one per-rank head geometry and tile config. The first take for a geometry
-    compiles every config in _CTX_QKV_FUSED_CFGS (eager, outside capture: the warmup's first long step)."""
+    compiles every config in _CTX_QKV_FUSED_CFGS (eager, outside capture and the autotuner pass)."""
     geometry = (num_heads_q, num_heads_kv, num_heads_index)
     cfg = _ctx_qkv_fused_cfg(rows)
     key = geometry + (tuple(sorted(cfg.items())),)
     runner = _CTX_QKV_FUSED_RUNNERS.get(key)
+    # MV2-EXCEPTION(modelcore): the CuTe DSL runners compile for the per-rank head geometry at the first eager step
+    # above _CTX_QKV_FUSED_MIN_ROWS outside the autotuner pass, once per process; no later step builds them again.
+    # That step can be a serving step: the warmup's long steps can run compiled or inside the autotuner pass.
     if runner is None:
         from ..kernels.qkv_fusion.kernel import M3QkvFusedRunner
 
@@ -1851,45 +1511,13 @@ def _ctx_qkv_fused_runner(num_heads_q: int, num_heads_kv: int, num_heads_index: 
     return runner
 
 
-# DEP2CTX_QKV_ROWS (#20629 L2): chunks of at least 1024 tokens run the NVFP4 QKV + indexer producer as the rows
-# kernel (minimax_m31_nvfp4_qkv_indexer_producer_rows: one warp per head slot and 4 consecutive tokens, the norm weight
-# loaded once per warp), bitwise the per-token producer's outputs. A build without the op keeps the per-token producer.
-# Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_QKV_ROWS=1.
-_QKV_ROWS = not m31_disabled("DEP2CTX_QKV_ROWS")
-_QKV_ROWS_MIN_TOKENS = 1024
-
-
-def _nvfp4_qkv_producer(num_tokens: int):
-    """The NVFP4 QKV + indexer producer op for a step of num_tokens tokens (the rows producer for long chunks)."""
-    if _QKV_ROWS and num_tokens >= _QKV_ROWS_MIN_TOKENS:
-        rows = getattr(family_ops(), "minimax_m31_nvfp4_qkv_indexer_producer_rows", None)
-        if rows is not None:
-            return rows
-    return torch.ops.trtllm.minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert
-
-
 # DEP2CTX_NORMQ (#20629 NORM_MXFP8, N1): a prefill layer boundary of at least 1024 rows runs
-# minimax_m31_ctx_residual_rmsnorm_mxfp8 (residual add + RMSNorm that also writes the MXFP8 activation of the normed
-# rows, bitwise mxfp8_quantize of them) on this rank's rows instead of the plain add + RMSNorm; the next MXFP8 linear
+# the residual add + RMSNorm that also writes the MXFP8 activation of the normed rows (bitwise mxfp8_quantize of them;
+# the kernel is DEP2CTX_NORMQ_V2's) on this rank's rows instead of the plain add + RMSNorm; the next MXFP8 linear
 # reading the normed rows (the next layer's QKV, the shared expert's or dense MLP's gate_up) takes the activation and
-# skips its quantize. Eager steps only (the slot compares data pointers). A build without the op keeps the plain norm.
-# Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_NORMQ=1.
-_NORMQ = not m31_disabled("DEP2CTX_NORMQ")
-# DEP2CTX_CUTEDSL_MOE: the routed experts on the CuTe DSL backend; not bitwise the stock backend, deterministic with the
-# unfused finalize (identical token ids across server starts). Kill switch TRTLLM_M31_DISABLE_DEP2CTX_CUTEDSL_MOE=1.
-_CUTEDSL_MOE = not m31_disabled("DEP2CTX_CUTEDSL_MOE")
-# DEP2CTX_MOE_RUNNER_CACHE: the CuTe DSL routed experts' FC1 / FC2 run through pre-built runners with their tactic
-# cached (CuteDslFusedMoE.enable_nvfp4_runner_cache): the same kernels without torch.library dispatch, runner
-# construction or a tuner lookup per call -- bitwise unchanged, less host time per MoE call.
-# Eager only. Kill switch TRTLLM_M31_DISABLE_DEP2CTX_MOE_RUNNER_CACHE=1.
-_MOE_RUNNER_CACHE = not m31_disabled("DEP2CTX_MOE_RUNNER_CACHE")
-
-
-_NORMQ_FP4 = not m31_disabled(
-    "DEP2CTX_NORMQ_FP4"
-)  # kill switch TRTLLM_M31_DISABLE_DEP2CTX_NORMQ_FP4=1
-# the smallest boundary the fused pass takes
-_NORMQ_MIN_ROWS = 1024
+# skips its quantize. Eager and breakable-capture steps only (the slot compares data pointers).
+# The smallest boundary the fused pass takes (the boundary op's floor):
+_NORMQ_MIN_ROWS = _BOUNDARY_NORM_MIN_ROWS
 _NORMQ_STATE: Dict[str, Any] = {}
 
 
@@ -1899,38 +1527,18 @@ class _NormqSlot:
 
     def __init__(self):
         self.pending = None
-        # DEP2CTX_COMBINE_DROP_BF16: the pending entry's source was not written (the combine skipped its BF16 store);
-        # this writes it. Set only by publish(..., materialize=); see _c1_materialize.
-        self.pending_materialize = None
-        # The taken entry's materialize, for the reader that took the pair but then runs the stock (BF16) path.
-        self.taken_materialize = None
 
-    def publish(
-        self,
-        x: torch.Tensor,
-        xq: torch.Tensor,
-        xsf: torch.Tensor,
-        materialize: Optional[Callable[[], None]] = None,
-    ) -> None:
-        if self.pending_materialize is not None:
-            # An unread entry whose source was never written is replaced: write it first (no reader is left).
-            _c1_materialize(self.pending_materialize)
+    def publish(self, x: torch.Tensor, xq: torch.Tensor, xsf: torch.Tensor) -> None:
         self.pending = (x, xq, xsf, torch.cuda.current_stream(x.device))
-        self.pending_materialize = materialize
 
     def take(self, x: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """The pair for x's rows, or None."""
         pending, self.pending = self.pending, None
-        materialize, self.pending_materialize = self.pending_materialize, None
-        self.taken_materialize = None
         if pending is None:
             return None
         source, xq, xsf, producer = pending
         if x.dim() != 2 or x.data_ptr() != source.data_ptr() or x.shape != source.shape:
-            if materialize is not None:
-                _c1_materialize(materialize)
             return None
-        self.taken_materialize = materialize
         consumer = torch.cuda.current_stream(x.device)
         if consumer != producer and not torch.cuda.is_current_stream_capturing():
             # The pair was allocated on the producing stream (a shared expert on the MoE aux stream reads it).
@@ -1944,66 +1552,9 @@ _NORMQ_SLOT = _NormqSlot()
 # The combine writes the MXFP8 copy only for calls of at least _C1_MIN_ROWS rows (msa_prefill reads the sink's
 # min_rows): at 8K rows the extra epilogue costs more than o_proj's quantize saves; full prefill chunks are 16K rows.
 _C1_MIN_ROWS = 12288
-# DEP2CTX_COMBINE_DROP_BF16: when the combine's MXFP8 copy is published for o_proj (DEP2CTX_COMBINE_MXFP8) and
-# o_proj's input is exactly the combine's output (_combine_mxfp8_drop_bf16), the combine skips its BF16 store of that
-# output: o_proj reads only the MXFP8 copy, whose bytes do not change. Any reader that misses the copy (a slot
-# mismatch, a replaced entry, o_proj on its stock path) first writes the BF16 output through the entry's materialize
-# (the same forward + combine without the MXFP8 copy: the bytes the skipped store would have written), so no path
-# reads an unwritten output. Default ON; kill switch
-# TRTLLM_M31_DISABLE_DEP2CTX_COMBINE_DROP_BF16=1.
-_C1_DROP_BF16 = not m31_disabled("DEP2CTX_COMBINE_DROP_BF16")
-_C1_MATERIALIZED = [0]
 
 
-def _c1_publishes(out: torch.Tensor) -> bool:
-    """Whether _combine_mxfp8_sink publishes the pair for this output (eager forwards of at least _NORMQ_MIN_ROWS)."""
-    return not (
-        out.shape[0] < _NORMQ_MIN_ROWS
-        or is_torch_compiling()
-        or is_in_breakable_cuda_graph()
-        or torch.cuda.is_current_stream_capturing()
-    )
-
-
-def _combine_mxfp8_drop_bf16(out: torch.Tensor) -> bool:
-    """DEP2CTX_COMBINE_DROP_BF16 (msa_prefill's sink ``drop_bf16`` hook): True when the combine may skip its BF16 store.
-    The pair will be published (_c1_publishes) and ``out`` is the whole attention output buffer (offset 0, every byte
-    of its storage), i.e. the tensor the attention hands o_proj, so o_proj's take matches it; a padded step's live
-    slice (the buffer outruns the live rows) keeps the store."""
-    if not _C1_DROP_BF16 or not _c1_publishes(out):
-        return False
-    whole = (
-        out.dim() == 2
-        and out.is_contiguous()
-        and out.storage_offset() == 0
-        and out.untyped_storage().nbytes() == out.numel() * out.element_size()
-    )
-    if whole and "drop_logged" not in _NORMQ_STATE:
-        _NORMQ_STATE["drop_logged"] = True
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_COMBINE_DROP_BF16 engaged: the sparse prefill combine skips the BF16 "
-            f"attention output store; o_proj takes the MXFP8 copy (rows {out.shape[0]})"
-        )
-    return whole
-
-
-def _c1_materialize(materialize: Callable[[], None]) -> None:
-    """Write a dropped BF16 combine output for a reader that misses its MXFP8 copy (DEP2CTX_COMBINE_DROP_BF16)."""
-    materialize()
-    _C1_MATERIALIZED[0] += 1
-    if _C1_MATERIALIZED[0] == 1 or _C1_MATERIALIZED[0] % 1000 == 0:
-        logger.warning(
-            f"[M3.1 dep2ctx] DEP2CTX_COMBINE_DROP_BF16: a reader missed the MXFP8 copy; the BF16 attention output was "
-            f"written for it ({_C1_MATERIALIZED[0]} so far; exact, but the drop saved nothing there)"
-        )
-
-
-def _combine_mxfp8_sink(
-    out: torch.Tensor,
-    xq: torch.Tensor,
-    xsf: torch.Tensor,
-    materialize: Optional[Callable[[], None]] = None,
-) -> None:
+def _combine_mxfp8_sink(out: torch.Tensor, xq: torch.Tensor, xsf: torch.Tensor) -> None:
     """DEP2CTX_COMBINE_MXFP8 (#7): the NVFP4 sparse prefill's MSA combine also wrote its bf16 output as MXFP8 (bitwise
     mxfp8_quantize(out, True)); publish the pair so o_proj (an MXFP8 linear) skips its own quantize. o_proj takes it
     only when its input is this very output (storage + shape); anything else falls back to the stock quantize. Eager
@@ -2013,11 +1564,7 @@ def _combine_mxfp8_sink(
         or is_torch_compiling()
         or is_in_breakable_cuda_graph()
         or torch.cuda.is_current_stream_capturing()
-    ):  # the same test as _c1_publishes
-        if (
-            materialize is not None
-        ):  # the BF16 store was skipped (_combine_mxfp8_drop_bf16): write it
-            _c1_materialize(materialize)
+    ):
         return
     if "combine_logged" not in _NORMQ_STATE:
         _NORMQ_STATE["combine_logged"] = True
@@ -2027,11 +1574,7 @@ def _combine_mxfp8_sink(
         )
     if "combine_take_logged" not in _NORMQ_STATE:
         _NORMQ_STATE["combine_src"] = (out.data_ptr(), tuple(out.shape))
-    _NORMQ_SLOT.publish(out, xq, xsf, materialize=materialize)
-
-
-_combine_mxfp8_sink.min_rows = _C1_MIN_ROWS
-_combine_mxfp8_sink.drop_bf16 = _combine_mxfp8_drop_bf16
+    _NORMQ_SLOT.publish(out, xq, xsf)
 
 
 def _c1_allocate(out2d: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
@@ -2056,12 +1599,6 @@ def _c1_allocate(out2d: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tens
     )
 
 
-# Combine MXFP8 copy declined under large prefill graphs (rides on DEP2CTX_COMBINE_MXFP8 and DEP2CTX_BCG_LARGE, which
-# first graphs a step of >= 12288 rows): a graphed step's combine writes no MXFP8 copy. Bitwise: o_proj quantizes the
-# same bf16 output itself.
-if _BCG_LARGE:
-    _combine_mxfp8_sink.allocate = _c1_allocate
-
 # DEP2CTX_C1_BCG (C1 under breakable graphs): a graphed step's sparse prefill combine also writes o_proj's MXFP8 input,
 # into one persistent pair sized for the largest prefill bucket (allocated once, outside every graph pool). The
 # attention break knows its graph's bucket from the static output it fills (_attn_core_inplace); a bucket of at least
@@ -2070,8 +1607,6 @@ if _BCG_LARGE:
 # rows are bit for bit the stock o_proj's: the pair holds mxfp8_quantize(out, True) of the live rows and every GEMM
 # output row depends only on its own activation row. Pad rows read the pair's earlier finite bytes where the stock
 # path quantizes the output's earlier pad rows; nothing reads either for its own result.
-# Kill switch TRTLLM_M31_DISABLE_DEP2CTX_C1_BCG=1.
-_C1_BCG = _BCG_LARGE and not m31_disabled("DEP2CTX_C1_BCG")
 _C1_BCG_STATE: Dict[str, Any] = {"output": None}
 
 
@@ -2080,7 +1615,6 @@ def _c1_bcg_bucket() -> Optional[torch.Tensor]:
     out = _C1_BCG_STATE["output"]
     if (
         out is None
-        or not _C1_BCG
         or not is_in_breakable_cuda_graph()
         or out.dim() != 2
         or out.shape[0] < _C1_MIN_ROWS
@@ -2119,7 +1653,8 @@ def _c1_bcg_pair(
 class _C1BcgSink:
     """msa_prefill's MXFP8 sink for DEP2CTX_COMBINE_MXFP8 with DEP2CTX_C1_BCG: eager calls are _combine_mxfp8_sink's;
     a graphed bucket that takes the copy ignores the live-row minimum and, on its capture, publishes the persistent
-    pair keyed by the static output (the replays rewrite the pair; the captured o_proj reads it)."""
+    pair keyed by the static output (the replays rewrite the pair; the captured o_proj reads it). It has no
+    ``drop_bf16`` hook, so the combine always writes its BF16 output as well."""
 
     @property
     def min_rows(self) -> int:
@@ -2148,122 +1683,30 @@ class _C1BcgSink:
         _NORMQ_SLOT.publish(full, pair[0].view(torch.float8_e4m3fn), pair[1])
 
 
-_C1_SINK = _C1BcgSink() if _C1_BCG else _combine_mxfp8_sink
+_C1_SINK = _C1BcgSink()
 
 
-# CTXNORM_LB2: the CTX residual add + RMSNorm + MXFP8 kernel launches at two CTAs per SM (a two-CTA launch bound) where
-# hidden / 8 <= 768, the same outputs bit for bit. Default ON; kill switch TRTLLM_M31_DISABLE_CTXNORM_LB2=1 (one CTA per
-# SM), passed to the op as its lb2 argument.
-_CTXNORM_LB2 = not m31_disabled("CTXNORM_LB2")
-
-
-def _normq_op():
-    """family_ops().minimax_m31_ctx_residual_rmsnorm_mxfp8, or None when the build lacks it. Decided once."""
-    if "op" not in _NORMQ_STATE:
-        op = getattr(family_ops(), "minimax_m31_ctx_residual_rmsnorm_mxfp8", None)
-        _NORMQ_STATE["op"] = op
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_NORMQ prefill boundary norm + MXFP8: "
-            f"{'engaged' if op is not None else 'not taken: the op is not built'} (rows >= {_NORMQ_MIN_ROWS})"
-        )
-    return _NORMQ_STATE["op"]
-
-
-# DEP2CTX_NORMQ_F32 (the router-input fold): at the pre-MoE boundary the NORMQ op variant
-# minimax_m31_ctx_residual_rmsnorm_mxfp8_f32 also writes the normed rows as float32 (bit for bit norm_out.float()), and
-# the router consumes them, so neither the router input cast (GATE_CAST / aten) nor a second read of the rows runs.
-# The router GEMM's input is bitwise unchanged. A build without the op keeps the plain NORMQ op and the gate's own cast.
-# Default ON; kill switch TRTLLM_M31_DISABLE_DEP2CTX_NORMQ_F32=1.
-_NORMQ_F32 = not m31_disabled("DEP2CTX_NORMQ_F32")
-_NORMQ_F32_STATE: Dict[str, Any] = {}
-
-
-def _normq_f32_op():
-    if "op" not in _NORMQ_F32_STATE:
-        op = (
-            getattr(family_ops(), "minimax_m31_ctx_residual_rmsnorm_mxfp8_f32", None)
-            if _NORMQ_F32
-            else None
-        )
-        _NORMQ_F32_STATE["op"] = op
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_NORMQ_F32 router fp32 input from the boundary: "
-            f"{'engaged' if op is not None else 'not taken (switched off or the op is not built)'}"
-        )
-    return _NORMQ_F32_STATE["op"]
-
-
-# DEP2CTX_NORMQ_V2: the boundary runs minimax_m31_ctx_boundary_normq (ctxBoundaryNormQuantSm107: the
-# served kernel's arithmetic with two CTAs per SM, a cp.async.bulk ring three rows deep and coalesced scale-tile
-# stores) instead of minimax_m31_ctx_residual_rmsnorm_mxfp8 / its _f32 fold: every output bit for bit the served op's
-# (GPU UT test_modeling_v2_m31_dep2ctx_normq_v2_gpu.py). sm_10x builds that carry the op; else the served op.
-# Default ON; kill switch TRTLLM_M31_DISABLE_DEP2CTX_NORMQ_V2=1 (the served op).
-_NORMQ_V2 = not m31_disabled("DEP2CTX_NORMQ_V2")
-# DEP2CTX_NORMQ_STAGE: where the routed experts run on the MegaMoE-local backend and the router takes the
-# boundary's FP32 copy, the pre-MoE boundary also writes the experts' NVFP4 input (bitwise fp4_quantize(normed,
-# fc31_input_scale, 16, False, False), the stage's own quantize) and the stage's padded tail straight into the bucket
-# this call launches; after the router GEMM, minimax_m31_route_stage writes the live rows' ids / weights and the
-# backend takes the seat (its try_fused_route_quant: no route-quant launch). The stage is bit for bit what
-# noaux_tc_fp4_quantize_stage_out writes. Default ON; kill switch TRTLLM_M31_DISABLE_DEP2CTX_NORMQ_STAGE=1 (the
-# backend's own route-quant).
-_NORMQ_STAGE = not m31_disabled("DEP2CTX_NORMQ_STAGE")
+# DEP2CTX_NORMQ_V2: the boundary runs minimax_m31_ctx_boundary_normq (ctxBoundaryNormQuantSm107: the served kernel's
+# arithmetic with two CTAs per SM, a cp.async.bulk ring three rows deep and coalesced scale-tile stores) instead of
+# minimax_m31_ctx_residual_rmsnorm_mxfp8 / its _f32 fold (the router-input fold: the boundary also writes the normed
+# rows as float32 for the router, bit for bit norm_out.float()): every output bit for bit the served op's (GPU UT
+# test_modeling_v2_m31_dep2ctx_normq_v2_gpu.py).
+# DEP2CTX_NORMQ_STAGE: where the routed experts run on the MegaMoE-local backend and the router takes the boundary's
+# FP32 copy, the pre-MoE boundary also writes the experts' NVFP4 input (bitwise fp4_quantize(normed, fc31_input_scale,
+# 16, False, False), the stage's own quantize) and the stage's padded tail straight into the bucket this call launches;
+# after the router GEMM, minimax_m31_route_stage writes the live rows' ids / weights and the backend takes the seat
+# (its try_fused_route_quant: no route-quant launch). The stage is bit for bit what noaux_tc_fp4_quantize_stage_out
+# writes; its routing weights take the FP32 form (NOAUX_TC_FP32, the op's fp32_weight argument: the FP64
+# expression's values without FP64 instructions on the common path).
 # DEP2CTX_NORMQ_STAGE_DROP_NORM: a staged boundary leaves the BF16 norm out (-2 B / element) when every reader takes a
 # quantized copy: the router the FP32 rows, the routed experts the stage, the shared expert the MXFP8 slot. A reader
 # that misses its copy materializes the norm first (minimax_m31_ctx_boundary_normq_out on the summed rows: the same
-# bits). Default ON; kill switch TRTLLM_M31_DISABLE_DEP2CTX_NORMQ_STAGE_DROP_NORM=1 (always written). With
-# DEP2CTX_ROUTER_BF16S on (the default) the router reads the BF16 norm itself, so the plan keeps the norm written; the
-# drop engages under TRTLLM_M31_DISABLE_DEP2CTX_ROUTER_BF16S=1.
-_NORMQ_STAGE_DROP_NORM = not m31_disabled("DEP2CTX_NORMQ_STAGE_DROP_NORM")
+# bits). While the router reads the BF16 norm itself (DEP2CTX_ROUTER_BF16S with its split weight), the norm is written.
 # The ring kernel's launch choice, passed to every minimax_m31_ctx_boundary_normq* call (each form writes the same
-# bits). CBNQ_P2: the two-chunk kernel at two CTAs per SM on sm_107, kill switch TRTLLM_M31_DISABLE_CBNQ_P2=1 (the
-# one-chunk kernel). CBNQ_2CTA: the one-chunk ring at the requested depth, kill switch TRTLLM_M31_DISABLE_CBNQ_2CTA=1
-# (three stages, no carveout attribute: only differs when a deeper ring is requested). CBNQ_TOPK_DUAL: the top-k fold
-# at two row groups per CTA on sm_107, kill switch TRTLLM_M31_DISABLE_CBNQ_TOPK_DUAL=1 (one row group). Ring depths:
-# ctx_boundary_plan's defaults.
-_CBNQ_CHOICE: Dict[str, Any] = dict(
-    p2=not m31_disabled("CBNQ_P2"),
-    two_cta=not m31_disabled("CBNQ_2CTA"),
-    stages=_cbplan.L6_STAGES,
-    p2_stages=_cbplan.P2_STAGES,
-)
-_CBNQ_TOPK_DUAL = not m31_disabled("CBNQ_TOPK_DUAL")
-_NORMQ_V2_STATE: Dict[str, Any] = {}
-
-
-def _normq_v2_ops() -> Tuple[Any, Any]:
-    """(minimax_m31_ctx_boundary_normq, minimax_m31_ctx_boundary_normq_out), each None when switched off, not built,
-    or not an sm_10x device. Decided once."""
-    if "ops" not in _NORMQ_V2_STATE:
-        usable = _NORMQ_V2 and get_sm_version() // 10 == 10
-        alloc = getattr(native_ops, "minimax_m31_ctx_boundary_normq", None) if usable else None
-        out = getattr(native_ops, "minimax_m31_ctx_boundary_normq_out", None) if usable else None
-        _NORMQ_V2_STATE["ops"] = (alloc, out)
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_NORMQ_V2 ring boundary kernel: "
-            f"{'engaged' if alloc is not None else 'not taken (switched off, not sm_10x, or the op is not built)'}"
-        )
-    return _NORMQ_V2_STATE["ops"]
-
-
-def _normq_v2_op():
-    return _normq_v2_ops()[0]
-
-
-def _normq_v2_out_op():
-    return _normq_v2_ops()[1]
-
-
-# NOAUX_TC_FP32: the route stage's routing weights take the FP32 form (the FP64 expression's values without FP64
-# instructions on the common path). Kill switch TRTLLM_M31_DISABLE_NOAUX_TC_FP32=1 (the FP64 expression for every
-# weight), passed as the op's fp32_weight argument.
-_NOAUX_TC_FP32 = not m31_disabled("NOAUX_TC_FP32")
-
-
-def _route_stage_op():
-    """native_ops.minimax_m31_route_stage (DEP_ROUTER_STOCK_BOUNDARY's route-only stage op), or None."""
-    if "route_stage" not in _NORMQ_V2_STATE:
-        _NORMQ_V2_STATE["route_stage"] = getattr(native_ops, "minimax_m31_route_stage", None)
-    return _NORMQ_V2_STATE["route_stage"]
+# bits): CBNQ_P2, the two-chunk kernel at two CTAs per SM on sm_107; CBNQ_2CTA, the one-chunk ring at the requested
+# depth; CBNQ_TOPK_DUAL, the top-k fold at two row groups per CTA on sm_107. Ring depths: ctx_boundary_plan's
+# defaults.
+_CBNQ_CHOICE: Dict[str, Any] = CBNQ_CHOICE
 
 
 def _takes_published_mxfp8(mlp: nn.Module) -> bool:
@@ -2377,7 +1820,7 @@ class _DroppedNorms:
         if done is not None:
             torch.cuda.current_stream(normed.device).wait_event(done)
             return
-        _normq_v2_out_op()(summed, None, weight, eps, normed, None, None, **_CBNQ_CHOICE)
+        _OPS.normq_v2_out(summed, None, weight, eps, normed, None, None, **_CBNQ_CHOICE)
         done = torch.cuda.Event()
         done.record(torch.cuda.current_stream(normed.device))
         entry[4] = done
@@ -2395,206 +1838,88 @@ class _DroppedNorms:
 _NORMQ_DROPPED = _DroppedNorms()
 
 
-def _normq_stage_boundary(
-    reduced: torch.Tensor,
-    residual: torch.Tensor,
-    norm: RMSNorm,
-    moe: "MiniMaxM3MoE",
-    all_rank_num_tokens: Optional[List[int]],
-) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """DEP2CTX_NORMQ_STAGE: the pre-MoE boundary that also stages the routed experts' input (see _NORMQ_STAGE); returns
-    (normed, mxfp8, scales) as the NORMQ boundary does, or None when the stage does not apply."""
-    stage = moe.normq_stage_plan(reduced, all_rank_num_tokens)
-    if stage is None:
-        return None
-    rows = reduced.shape[0]
-    normed = torch.empty_like(reduced)
-    xq = torch.empty(reduced.shape, dtype=torch.float8_e4m3fn, device=reduced.device)
-    xsf = torch.empty(
-        (_cbplan.num_quads(rows) * 4 * (reduced.shape[1] // 32),),
-        dtype=torch.uint8,
-        device=reduced.device,
-    )
-    # DEP2CTX_ROUTER_BF16S: the router reads the BF16 norm (the plan then kept it: drop_norm is False), so no FP32 copy
-    # (flavor <add, norm, mx, !f32, fp4>).
-    bf16s = _router_reads_bf16(moe)
-    f32 = None if bf16s else torch.empty(reduced.shape, dtype=torch.float32, device=reduced.device)
-    _normq_v2_out_op()(
-        reduced,
-        residual.contiguous(),
-        norm.weight,
-        norm.variance_epsilon,
-        None if stage.drop_norm else normed,
-        xq,
-        xsf,
-        f32,
-        stage.scale,
-        stage.act,
-        stage.act_sf,
-        stage.ids,
-        stage.weights,
-        stage.top_k,
-        **_CBNQ_CHOICE,
-    )
-    stage.normed = normed
-    moe._normq_stage = stage
-    if f32 is not None:
-        moe._router_input_f32 = (normed, f32)
-    if stage.drop_norm:
-        _NORMQ_DROPPED.add(normed, reduced, norm)
-    if "stage_logged" not in _NORMQ_STATE:
-        _NORMQ_STATE["stage_logged"] = True
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_NORMQ_STAGE boundary: {'BF16 norm' if bf16s else 'FP32'} + MXFP8 + the MegaMoE "
-            f"stage's NVFP4 rows and tail in one pass (rows {rows}, bucket {stage.launch_max_t}, BF16 norm "
-            f"{'left out' if stage.drop_norm else 'written'})"
-        )
-    return normed, xq, xsf
+@dataclasses.dataclass(frozen=True)
+class _MoeInputs:
+    """What the pre-MoE boundary wrote for the MoE that reads its normed rows, handed to the MoE step by the Target:
+    the router's FP32 rows (DEP2CTX_NORMQ_F32), the routed experts' NVFP4 input (DEP2CTX_NORMQ_FP4) and the
+    MegaMoE-local stage (DEP2CTX_NORMQ_STAGE). Every field None: the boundary wrote none of them (the stock
+    boundary, a short or captured step)."""
+
+    router_f32: Optional[torch.Tensor] = None
+    fp4: Optional[Fp4QuantizedTensor] = None
+    stage: Optional[_NormqStage] = None
 
 
-def _normq_boundary(
-    hidden_states: torch.Tensor,
-    residual: torch.Tensor,
-    norm: RMSNorm,
-    moe: Optional["MiniMaxM3MoE"] = None,
-    all_rank_num_tokens: Optional[List[int]] = None,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """(normed, updated residual) of the boundary as the fused residual add, RMSNorm and MXFP8 quantize of this rank's
-    rows (the pair waits in _NORMQ_SLOT), or None for the stock residual add + RMSNorm (switched off, a short or
-    compiled / captured step, the op not built). Attention DP: the rows are this rank's own, so nothing is reduced.
-    At the pre-MoE boundary (moe set) ``all_rank_num_tokens`` is the MoE call's, for DEP2CTX_NORMQ_STAGE's bucket."""
-    if (
-        not _NORMQ
-        or hidden_states.dim() != 2
-        or not hidden_states.is_contiguous()
-        or hidden_states.shape[0] < _NORMQ_MIN_ROWS
-        or hidden_states.dtype != torch.bfloat16
-        or is_torch_compiling()
-        or torch.compiler.is_compiling()
-        or _dep2ctx_capture_blocked()
-    ):
-        return None
-    op = _normq_op()
-    if op is None:
-        return None
-    _bcg_note("NORMQ", hidden_states)
-    # The op adds the residual into its first argument in place, which then holds the updated residual.
-    reduced = hidden_states
-    f32_op = _normq_f32_op() if moe is not None else None
-    # DEP2CTX_ROUTER_BF16S: the router reads the BF16 norm, so no FP32 copy is written for it.
-    write_f32 = f32_op is not None and not _router_reads_bf16(moe)
-    # DEP2CTX_NORMQ_STAGE: on the MegaMoE-local backend the same pass stages the routed experts' NVFP4 input.
-    staged = (
-        _normq_stage_boundary(reduced, residual, norm, moe, all_rank_num_tokens)
-        if f32_op is not None and _NORMQ_STAGE
-        else None
-    )
-    # DEP2CTX_NORMQ_FP4: at the pre-MoE boundary the same pass writes the routed experts' NVFP4 input, bitwise
-    # fp4_quantize(normed, fc31_input_scale, 16, False, False), which is their own quantize_input.
-    fp4_scale = (
-        moe.fp4_input_scale(hidden_states.shape[0])
-        if moe is not None and _NORMQ_FP4 and staged is None
-        else None
-    )
-    v2 = _normq_v2_op() if staged is None else None
-    if staged is not None:
-        outs = staged
-    elif v2 is not None:
-        # DEP2CTX_NORMQ_V2: the same outputs from the ring kernel (the FP32 copy only at the pre-MoE boundary).
-        outs = v2(
-            reduced,
-            residual.contiguous(),
-            norm.weight,
-            norm.variance_epsilon,
-            True,
-            write_f32,
-            fp4_scale,
-            **_CBNQ_CHOICE,
-        )
-        if write_f32:
-            moe._router_input_f32 = (outs[0], outs[5])
-    elif write_f32:
-        outs = f32_op(
-            reduced,
-            residual.contiguous(),
-            norm.weight,
-            norm.variance_epsilon,
-            fp4_scale,
-            lb2=_CTXNORM_LB2,
-        )
-        moe._router_input_f32 = (outs[0], outs[5])
-    elif fp4_scale is None:
-        outs = op(
-            reduced,
-            residual.contiguous(),
-            norm.weight,
-            norm.variance_epsilon,
-            True,
-            lb2=_CTXNORM_LB2,
-        )
-    else:
-        outs = op(
-            reduced,
-            residual.contiguous(),
-            norm.weight,
-            norm.variance_epsilon,
-            True,
-            fp4_scale,
-            lb2=_CTXNORM_LB2,
-        )
-    normed, xq, xsf = outs[0], outs[1], outs[2]
-    if fp4_scale is not None:
-        moe._prequantized_fp4 = (
-            normed,
-            Fp4QuantizedTensor(
-                outs[3], outs[4], is_sf_swizzled=False, unquantized_hidden_states=normed
-            ),
+_NO_MOE_INPUTS = _MoeInputs()
+
+
+def _pre_moe_operands(
+    moe: "MiniMaxM3MoE", x: torch.Tensor, all_rank_num_tokens: Optional[List[int]]
+) -> Callable[[], Tuple[bool, Optional[torch.Tensor], Optional[_NormqStage]]]:
+    """What the fused boundary in front of ``moe`` also writes for it, asked only when the fused pass takes the step
+    (the MegaMoE stage acquires the bucket's buffers): (the FP32 copy for the TF32 router (DEP2CTX_NORMQ_F32; none
+    while the router reads the BF16 norm, DEP2CTX_ROUTER_BF16S), the routed experts' NVFP4 input scale
+    (DEP2CTX_NORMQ_FP4; only without a stage), the MegaMoE stage (DEP2CTX_NORMQ_STAGE))."""
+
+    def operands() -> Tuple[bool, Optional[torch.Tensor], Optional[_NormqStage]]:
+        write_f32 = not _router_reads_bf16(moe)
+        stage = moe.normq_stage_plan(x, all_rank_num_tokens)
+        fp4_scale = moe.fp4_input_scale(x.shape[0]) if stage is None else None
+        return write_f32, fp4_scale, stage
+
+    return operands
+
+
+def _boundary_hand_off(out: BoundaryNormOut, norm: RMSNorm) -> _MoeInputs:
+    """After the boundary op: publish the MXFP8 pair it wrote for the next MXFP8 linear (_NORMQ_SLOT), record a
+    left-out BF16 norm of its MegaMoE stage (_NORMQ_DROPPED), log the engaged items once, and hand the MoE the copies it
+    wrote (_MoeInputs; every field None after the plain boundary). Python bookkeeping of the op's outputs, no kernel."""
+    if out.mxfp8 is None:  # the plain boundary wrote no copy
+        return _NO_MOE_INPUTS
+    rows = out.residual.shape[0]
+    _bcg_note("NORMQ", out.residual)
+    _NORMQ_SLOT.publish(out.normed, *out.mxfp8)
+    stage = out.stage
+    if stage is not None:
+        stage.normed = out.normed
+        if stage.drop_norm:
+            _NORMQ_DROPPED.add(out.normed, out.residual, norm)
+        if "stage_logged" not in _NORMQ_STATE:
+            _NORMQ_STATE["stage_logged"] = True
+            logger.info(
+                f"[M3.1 dep2ctx] DEP2CTX_NORMQ_STAGE boundary: {'FP32' if out.f32 is not None else 'BF16 norm'} + "
+                f"MXFP8 + the MegaMoE stage's NVFP4 rows and tail in one pass (rows {rows}, bucket "
+                f"{stage.launch_max_t}, BF16 norm {'left out' if stage.drop_norm else 'written'})"
+            )
+    fp4 = None
+    if out.fp4 is not None:
+        fp4 = Fp4QuantizedTensor(
+            out.fp4[0], out.fp4[1], is_sf_swizzled=False, unquantized_hidden_states=out.normed
         )
         if "fp4_logged" not in _NORMQ_STATE:
             _NORMQ_STATE["fp4_logged"] = True
             logger.info(
-                f"[M3.1 dep2ctx] DEP2CTX_NORMQ_FP4 NVFP4 MoE input from the boundary (rows {hidden_states.shape[0]})"
+                f"[M3.1 dep2ctx] DEP2CTX_NORMQ_FP4 NVFP4 MoE input from the boundary (rows {rows})"
             )
-    _NORMQ_SLOT.publish(normed, xq, xsf)
     if "logged" not in _NORMQ_STATE:
         _NORMQ_STATE["logged"] = True
-        logger.info(f"[M3.1 dep2ctx] DEP2CTX_NORMQ boundary taken (rows {hidden_states.shape[0]})")
-    return normed, reduced
-
-
-def _topk_fold_op():
-    """native_ops.minimax_m31_ctx_boundary_normq_topk, or None when switched off, not built, or not an sm_10x
-    device. Decided once."""
-    if "op" not in _TOPK_FOLD_STATE:
-        usable = _TOPK_FOLD and get_sm_version() // 10 == 10
-        op = getattr(native_ops, "minimax_m31_ctx_boundary_normq_topk", None) if usable else None
-        _TOPK_FOLD_STATE["op"] = op
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_TOPK_FOLD top-k reduce in the next-layer boundary: "
-            f"{'engaged' if op is not None else 'not taken (switched off, not sm_10x, or the op is not built)'}"
-        )
-    return _TOPK_FOLD_STATE["op"]
+        logger.info(f"[M3.1 dep2ctx] DEP2CTX_NORMQ boundary taken (rows {rows})")
+    return _MoeInputs(router_f32=out.f32, fp4=fp4, stage=stage)
 
 
 def _topk_fold_decline_reason(
-    layer: "MiniMaxM3DecoderLayer", x: torch.Tensor, spec_metadata: Optional[SpecMetadata]
+    moe: "MiniMaxM3MoE", x: torch.Tensor, feeds_next_layer: bool
 ) -> Optional[str]:
-    """Why ``layer.forward_MoE`` must not arm DEP2CTX_TOPK_FOLD for MoE input ``x``, or None (ctx_boundary_plan's
-    order; the plane checks follow once the routed output is known)."""
-    if not _TOPK_FOLD:
-        return "switched off"
-    moe = layer.block_sparse_moe
+    """Why the Target must not arm DEP2CTX_TOPK_FOLD for ``moe``'s input ``x``, or None (ctx_boundary_plan's order;
+    the plane checks follow once the routed output is known). ``feeds_next_layer``: the next boundary is a next
+    decoder layer's input norm (not the final norm)."""
     return _cbplan.topk_fold_decline_reason(
-        enabled=True,
-        op_built=_topk_fold_op() is not None,
-        normq=_NORMQ and _normq_op() is not None and _normq_v2_op() is not None,
-        feeds_next_layer=bool(layer._normq_feeds_mxfp8) and layer.next_layer_layernorm is not None,
+        # A build without the op declines the target at import (_NativeOps).
+        op_built=True,
+        normq=True,
+        feeds_next_layer=feeds_next_layer,
         fused_comm=getattr(moe, "allreduce", None) is None
         and bool(getattr(moe, "routed_output_is_global", False)),
-        # DEP2CTX_TOPK_CAPTURE: a capture layer folds too and captures the fold's updated residual.
-        capture_layer=not _TOPK_CAPTURE
-        and spec_metadata is not None
-        and spec_metadata.is_layer_capture(layer.layer_idx),
         x_ok=x.dim() == 2 and x.is_contiguous() and x.dtype == torch.bfloat16,
         rows=int(x.shape[0]) if x.dim() >= 1 else 0,
         min_rows=_NORMQ_MIN_ROWS,
@@ -2607,12 +1932,8 @@ def _topk_fold_decline_reason(
 # the residual, which is bit for bit the fold's updated residual (the same bf16 MoE output rows, one fp32 add with the
 # residual, one rounding: the fold's check compares it with add_into + the boundary's residual add), so the capture
 # reads that instead of keeping the separate top-k reduce + shared add, the add and the unfused boundary.
-# Kill switch TRTLLM_M31_DISABLE_DEP2CTX_TOPK_CAPTURE=1.
-_TOPK_CAPTURE = not m31_disabled("DEP2CTX_TOPK_CAPTURE")
-
-
 def _topk_capture(spec_metadata: SpecMetadata, layer_idx: int, residual: torch.Tensor) -> None:
-    """DEP2CTX_TOPK_CAPTURE: capture the fold's updated residual (see _TOPK_CAPTURE)."""
+    """DEP2CTX_TOPK_CAPTURE: capture the fold's updated residual."""
     rows = int(residual.shape[0])
     noted = _TOPK_FOLD_STATE.setdefault("capture_noted", set())
     if rows not in noted:
@@ -2624,39 +1945,16 @@ def _topk_capture(spec_metadata: SpecMetadata, layer_idx: int, residual: torch.T
     spec_metadata.maybe_capture_hidden_states(layer_idx, residual, None)
 
 
-def _topk_fold_arm(
-    layer: "MiniMaxM3DecoderLayer", x: torch.Tensor, spec_metadata: Optional[SpecMetadata]
-) -> bool:
-    """Arm _TOPK_FOLD_SLOT for ``layer``'s MoE call on ``x`` when the fold may take it; logs a decline once."""
-    reason = _topk_fold_decline_reason(layer, x, spec_metadata)
+def _topk_fold_arm(moe: "MiniMaxM3MoE", x: torch.Tensor, feeds_next_layer: bool) -> bool:
+    """Whether the Target arms DEP2CTX_TOPK_FOLD for ``moe``'s call on ``x``; logs a decline once. Never on a backend
+    that cannot defer its top-k reduce (``moe.defers_topk_reduce``, fixed at load)."""
+    if not moe.defers_topk_reduce:
+        return False
+    reason = _topk_fold_decline_reason(moe, x, feeds_next_layer)
     if reason is not None:
         _topk_fold_log("not taken", reason)
         return False
-    _TOPK_FOLD_SLOT.arm()
     return True
-
-
-def _topk_fold_hand_off(
-    layer: "MiniMaxM3DecoderLayer", parked, moe_out: torch.Tensor, residual: torch.Tensor
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """After an armed MoE call: the fused next-layer boundary of the parked reduce, or None for the stock path (the
-    parked reduce, if any, has then run, so ``moe_out`` holds the MoE output as without the fold)."""
-    if parked is None:
-        _topk_fold_log(
-            "not taken",
-            "nothing parked (the routed launch reduced its own top-k, or its plane declined)",
-        )
-        return None
-    deferred, shared = parked
-    if moe_out is not shared:
-        # Not reachable today (the tail add's buffer is the MoE output): reduce in place, keep the stock path.
-        _topk_fold_log("not taken", "the MoE returned another tensor than the parked shared rows")
-        deferred.add_into(shared)
-        return None
-    fused = _normq_topk_boundary(deferred, shared, residual, layer.next_layer_layernorm)
-    if fused is None:
-        deferred.add_into(shared)
-    return fused
 
 
 def _normq_topk_boundary(
@@ -2664,37 +1962,24 @@ def _normq_topk_boundary(
     shared: torch.Tensor,
     residual: torch.Tensor,
     norm: RMSNorm,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """DEP2CTX_TOPK_FOLD: (normed, updated residual) of the next-layer boundary with the parked top-k reduce folded in
-    (the MXFP8 pair waits in _NORMQ_SLOT, as after _normq_boundary), or None when the op rejects its arguments (the
-    caller then reduces and runs the stock boundary; the fold stays off for the process, since the plane checks have
-    passed and a rejection is the device's or the build's). ``shared`` holds the shared-expert rows and becomes the
-    updated residual in place."""
-    op = _topk_fold_op()
-    if op is None:
-        return None
+    (the MXFP8 pair waits in _NORMQ_SLOT, as after the boundary op). The plane checks have passed (``parked``), so the
+    op rejecting its arguments is the device's or the build's and raises. ``shared`` holds the shared-expert rows and
+    becomes the updated residual in place."""
     _bcg_note("TOPK_FOLD", shared)
     residual = residual.contiguous()
-    try:
-        normed, xq, xsf = op(
-            shared,
-            deferred.plane,
-            deferred.scores,
-            residual,
-            norm.weight,
-            norm.variance_epsilon,
-            True,
-            get_env_enable_pdl(),
-            dual=_CBNQ_TOPK_DUAL,
-        )
-    except RuntimeError as err:
-        # Argument checks run before the launch: shared is still unreduced. Latch the fold off (the decline then
-        # names it) instead of raising again at every MoE layer of every step.
-        _TOPK_FOLD_STATE["op"] = None
-        _topk_fold_log(
-            "not taken", f"the op rejected its arguments, fold off for the process ({err})"
-        )
-        return None
+    normed, xq, xsf = _OPS.topk_fold(
+        shared,
+        deferred.plane,
+        deferred.scores,
+        residual,
+        norm.weight,
+        norm.variance_epsilon,
+        True,
+        get_env_enable_pdl(),
+        dual=True,
+    )
     _NORMQ_SLOT.publish(normed, xq, xsf)
     _topk_fold_log(
         "taken", f"top-k reduce + shared add + next-layer boundary (rows {shared.shape[0]})"
@@ -2713,8 +1998,7 @@ def _normq_topk_boundary(
 # pinned GEMM runs and equals its reference bit for bit (the CUTLASS op on sm_103, torch._scaled_mm on sm_107)
 # (cublasLtMatmulAlgoCheck is not the gate: it rejects every pin on sm_103 and sm_107, though the pinned launch runs).
 # Otherwise, and for every shape outside the table (decode, other models), the CUTLASS op runs. Eager
-# prefill steps only. Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_MXFP8_CUBLASLT=1.
-_MXFP8_CUBLASLT = not m31_disabled("DEP2CTX_MXFP8_CUBLASLT")
+# prefill steps only.
 # (N, K) -> ((M_lo, M_hi, (algo_id, tile_id, stages_id, splitk_num, reduction_scheme, cta_swizzling, custom_option,
 # inner_shape_id, cluster_shape_id)), ...), recorded on this arch (SM107, cuBLASLt 130800): heuristic-0 at M 1160 / 8192
 # / 16384.
@@ -2755,15 +2039,7 @@ _MXFP8_CUBLASLT_PINS: Dict[Tuple[int, int], Tuple[Tuple[int, int, Tuple[int, ...
 _MXFP8_CUBLASLT_STATE: Dict[Any, Any] = {}
 
 
-def _mxfp8_cublaslt_op():
-    """family_ops().minimax_m31_mxfp8_cublaslt_gemm from the build; None when it is not built."""
-    if "op" not in _MXFP8_CUBLASLT_STATE:
-        _MXFP8_CUBLASLT_STATE["op"] = getattr(family_ops(), "minimax_m31_mxfp8_cublaslt_gemm", None)
-    return _MXFP8_CUBLASLT_STATE["op"]
-
-
-# The self-check reference: "cutlass" (exact, sm_103) or "scaled_mm" (sm_107, not bitwise the CUTLASS op).
-_MXFP8_CUBLASLT_REF = "scaled_mm"
+# The self-check reference on sm_107: torch._scaled_mm (cuBLASLt's own numerics; not bitwise the CUTLASS op).
 
 
 def _mxfp8_cublaslt_self_check(
@@ -2779,38 +2055,29 @@ def _mxfp8_cublaslt_self_check(
     for m in (band[0], band[1]):
         x = torch.randn(m, k, device=module.weight.device, dtype=torch.float32, generator=gen)
         e = torch.randint(-12, 13, (m, k // 32, 1), device=x.device, generator=gen).float()
-        act, act_sf = torch.ops.trtllm.mxfp8_quantize(
+        act, act_sf = m31_dep2ctx_mxfp8_quantize(
             (x.view(m, k // 32, 32) * torch.exp2(e)).view(m, k).to(torch.bfloat16), True
         )
         del x, e
         try:
-            pinned = family_ops().minimax_m31_mxfp8_cublaslt_gemm(
+            pinned = _OPS.mxfp8_cublaslt(
                 act, act_sf, module.weight, module.weight_scale, list(band[2])
             )
         except RuntimeError as ex:
             return f"the pinned launch failed at M={m}: {str(ex)[:120]}"
-        again = family_ops().minimax_m31_mxfp8_cublaslt_gemm(
-            act, act_sf, module.weight, module.weight_scale, list(band[2])
-        )
+        again = _OPS.mxfp8_cublaslt(act, act_sf, module.weight, module.weight_scale, list(band[2]))
         if not torch.equal(again.view(torch.int16), pinned.view(torch.int16)):
             return f"two pinned calls differ at M={m}"
-        if _MXFP8_CUBLASLT_REF == "cutlass":
-            ref = torch.ops.trtllm.mxfp8_mxfp8_gemm(
-                act, act_sf, module.weight, module.weight_scale, module._mxfp8_alpha, module.dtype
-            )
-            what = "the CUTLASS op"
-        else:
-            ref = torch._scaled_mm(
-                act,
-                module.weight.t(),
-                act_sf.view(torch.float8_e8m0fnu),
-                module.weight_scale.view(torch.float8_e8m0fnu),
-                out_dtype=torch.bfloat16,
-            )
-            what = "torch._scaled_mm"
+        ref = torch._scaled_mm(
+            act,
+            module.weight.t(),
+            act_sf.view(torch.float8_e8m0fnu),
+            module.weight_scale.view(torch.float8_e8m0fnu),
+            out_dtype=torch.bfloat16,
+        )
         differ = int((pinned.view(torch.int16) != ref.view(torch.int16)).sum())
         if differ:
-            return f"{differ} bits differ from {what} at M={m}"
+            return f"{differ} bits differ from torch._scaled_mm at M={m}"
     return None
 
 
@@ -2821,10 +2088,9 @@ def _mxfp8_cublaslt_gemm(
     prequant: Optional[Tuple[torch.Tensor, torch.Tensor]],
     bias: Optional[torch.Tensor],
 ) -> Optional[torch.Tensor]:
-    """The pinned cuBLASLt MXFP8 GEMM of this linear, or None for the CUTLASS op (see _MXFP8_CUBLASLT)."""
+    """The pinned cuBLASLt MXFP8 GEMM of this linear, or None for the CUTLASS op (see DEP2CTX_MXFP8_CUBLASLT)."""
     if (
-        not _MXFP8_CUBLASLT
-        or bias is not None
+        bias is not None
         or input.dim() != 2
         or not method.use_cutlass
         or is_torch_compiling()
@@ -2839,11 +2105,11 @@ def _mxfp8_cublaslt_gemm(
         return None
     key = (n, k, band[0], band[1])
     ready = _MXFP8_CUBLASLT_STATE.get(key)
+    # MV2-EXCEPTION(modelcore): a band's self-check needs this module's loaded weights on the device and runs at the
+    # band's first eager use, once per (N, K, band); later steps read the stored verdict. The warmup's eager steps
+    # reach only the bands of their own row counts, so a band's first use can be a serving step.
     if ready is None:
-        op = _mxfp8_cublaslt_op()
-        if op is None:
-            why = "the op is not built"
-        elif get_sm_version() != 107 or module.dtype != torch.bfloat16:
+        if get_sm_version() != 107 or module.dtype != torch.bfloat16:
             why = "not sm_107 bf16"
         elif float(module._mxfp8_alpha) != 1.0:
             why = "a module global scale != 1"
@@ -2859,7 +2125,7 @@ def _mxfp8_cublaslt_gemm(
         else:
             logger.info(
                 f"[M3.1 dep2ctx] DEP2CTX_MXFP8_CUBLASLT band self-check: N={n} K={k} M in [{band[0]}, {band[1]}] "
-                f"bitwise {'the CUTLASS op' if _MXFP8_CUBLASLT_REF == 'cutlass' else 'torch._scaled_mm'} at both edges"
+                f"bitwise torch._scaled_mm at both edges"
             )
     if not ready:
         return None
@@ -2872,16 +2138,14 @@ def _mxfp8_cublaslt_gemm(
         return None
     _bcg_note("MXFP8_CUBLASLT", input)
     act, act_sf = (
-        prequant
-        if prequant is not None
-        else torch.ops.trtllm.mxfp8_quantize(input.contiguous(), True)
+        prequant if prequant is not None else m31_dep2ctx_mxfp8_quantize(input.contiguous(), True)
     )
     if "logged" not in _MXFP8_CUBLASLT_STATE:
         _MXFP8_CUBLASLT_STATE["logged"] = True
         logger.info(
             f"[M3.1 dep2ctx] DEP2CTX_MXFP8_CUBLASLT pinned cuBLASLt MXFP8 GEMM taken (N={n} K={k} M={m})"
         )
-    return family_ops().minimax_m31_mxfp8_cublaslt_gemm(
+    return _OPS.mxfp8_cublaslt(
         act.view(m, -1), act_sf, module.weight, module.weight_scale, list(band[2])
     )
 
@@ -2891,46 +2155,27 @@ def _mxfp8_cublaslt_gemm(
 # (kernels/minimaxM31/swigluOaiMxfp8Sm103.cu: swigluOaiSm103's instruction sequence, bitwise the Triton silu_and_mul,
 # then quantize_with_block_size's per-element MXFP8 math), and publish the pair so down_proj skips its quantize. Bitwise
 # the stock silu_and_mul + mxfp8_quantize(h, True); the bf16 activation is still written, so any down_proj path that
-# does not take the pair reads the same operand. From _NORMQ_MIN_ROWS rows, eager only (no compile / capture); kill
-# switch TRTLLM_M31_DISABLE_DEP2CTX_SWIGLU_MXFP8=1.
-_SWIGLU_MXFP8 = not m31_disabled("DEP2CTX_SWIGLU_MXFP8")
+# does not take the pair reads the same operand. From _NORMQ_MIN_ROWS rows, eager only (no compile / capture).
 _SWIGLU_MXFP8_STATE: Dict[str, Any] = {}
 
 
 # SWIGLU_MXFP8_ROWS: from ops/swiglu_rows_plan.ROWS_MIN rows the op keeps K_ROWS_DEFAULT rows in flight per CTA on an
-# occupancy-true grid, every output byte the one-row launch's. Default ON; kill switch
-# TRTLLM_M31_DISABLE_SWIGLU_MXFP8_ROWS=1 (the one-row launch at every row count), passed as the op's rows_form argument.
-_SWIGLU_ROWS: Dict[str, Any] = dict(
-    rows_form=not m31_disabled("SWIGLU_MXFP8_ROWS"), k_rows=swiglu_rows_plan.K_ROWS_DEFAULT
-)
-
-
-def _swiglu_mxfp8_op():
-    """family_ops().minimax_m31_swiglu_oai_mxfp8 from the build; None when it is not built. Decided once."""
-    if "op" not in _SWIGLU_MXFP8_STATE:
-        op = getattr(family_ops(), "minimax_m31_swiglu_oai_mxfp8", None)
-        _SWIGLU_MXFP8_STATE["op"] = op
-        logger.info(
-            f"[M3.1 dep2ctx] DEP2CTX_SWIGLU_MXFP8 swigluoai + down_proj MXFP8 quantize: "
-            f"{'engaged' if op is not None else 'not taken: the op is not built'} (rows >= {_NORMQ_MIN_ROWS})"
-        )
-    return _SWIGLU_MXFP8_STATE["op"]
+# occupancy-true grid, every output byte the one-row launch's (the op's rows_form / k_rows arguments).
+_SWIGLU_ROWS: Dict[str, Any] = dict(rows_form=True, k_rows=swiglu_rows_plan.K_ROWS_DEFAULT)
 
 
 # DEP2CTX_SWIGLU_NOH: the down projection takes the published MXFP8 pair by identity (_NormqMXFP8LinearMethod), so the
 # bf16 activation the SWIGLU_MXFP8 op would also write is never read: the op skips it (h=None, its kWriteH=false form,
 # the same q / sf bytes) and h2 stays an unwritten key of the right shape. Taken only when down_proj's apply cannot fall
 # back to quantizing h2 (the NORMQ method on its CUTLASS / pinned path, outside the FlashInfer decode
-# graph capture). Kill switch TRTLLM_M31_DISABLE_DEP2CTX_SWIGLU_NOH=1.
-_SWIGLU_NOH = not m31_disabled("DEP2CTX_SWIGLU_NOH")
+# graph capture).
 
 
 def _swiglu_noh(mlp) -> bool:
     """Whether DEP2CTX_SWIGLU_NOH may skip the bf16 activation for this MLP's down projection (see above)."""
     method = getattr(getattr(mlp, "down_proj", None), "quant_method", None)
     taken = (
-        _SWIGLU_NOH
-        and type(method) is _NormqMXFP8LinearMethod
+        type(method) is _NormqMXFP8LinearMethod
         and bool(getattr(method, "use_cutlass", False))
         and not (
             getattr(method, "tune_mxfp8_backends", False)
@@ -2969,7 +2214,6 @@ class _SwigluMxfp8GatedMLP(GatedMLP):
             or self._can_fuse_gate_up_swiglu_fp4out()
             or self._can_fuse_gate_up_swiglu()
             or self._can_fuse_swiglu_fp8_quant()
-            or _swiglu_mxfp8_op() is None
         ):
             return super().forward(
                 x,
@@ -2995,7 +2239,7 @@ class _SwigluMxfp8GatedMLP(GatedMLP):
                 ((rows + 127) // 128 * 128 * d // 32,), dtype=torch.uint8, device=h1.device
             )
             _bcg_note("SWIGLU_MXFP8", h1)
-            _swiglu_mxfp8_op()(h1, q, sf, None if _swiglu_noh(self) else h2, **_SWIGLU_ROWS)
+            _OPS.swiglu_mxfp8(h1, q, sf, None if _swiglu_noh(self) else h2, **_SWIGLU_ROWS)
             _NORMQ_SLOT.publish(h2, q, sf)
         return self.down_proj(
             h2, all_reduce_params=final_all_reduce_params, layer_idx=self.layer_idx
@@ -3021,8 +2265,6 @@ class _NormqMXFP8LinearMethod(MXFP8LinearMethod):
                 "[M3.1 dep2ctx] DEP2CTX_COMBINE_MXFP8 taken: o_proj consumed the combine's MXFP8 input "
                 f"(rows {input.shape[0]}; no quantize)"
             )
-        materialize = _NORMQ_SLOT.taken_materialize if prequant is not None else None
-        _NORMQ_SLOT.taken_materialize = None  # the closure holds the forward's inputs; drop it now
         pinned = _mxfp8_cublaslt_gemm(self, module, input, prequant, bias)
         if pinned is not None:
             return pinned
@@ -3035,10 +2277,6 @@ class _NormqMXFP8LinearMethod(MXFP8LinearMethod):
                 and _linear._FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
             )
         ):
-            if (
-                materialize is not None
-            ):  # DEP2CTX_COMBINE_DROP_BF16: the stock path quantizes the BF16 input itself
-                _c1_materialize(materialize)
             return super().apply(module, input, bias)
         act_e4m3, act_sf = prequant
         use_flashinfer = self.backend == "flashinfer" or (
@@ -3057,18 +2295,14 @@ class _NormqMXFP8LinearMethod(MXFP8LinearMethod):
                 act_e4m3, act_sf, module.weight, module.weight_scale, module.dtype
             )
         else:
-            gemm = (
-                torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned
-                if self.needs_native_autotune
-                else torch.ops.trtllm.mxfp8_mxfp8_gemm
-            )
-            output = gemm(
+            output = m31_dep2ctx_mxfp8_gemm(
                 act_e4m3,
                 act_sf,
                 module.weight,
                 module.weight_scale,
                 module._mxfp8_alpha,
                 module.dtype,
+                self.needs_native_autotune,
             )
         if bias is not None:
             output = output + bias
@@ -3202,35 +2436,6 @@ def _dispatch_attention_over_live_tokens(
     )
 
 
-def _a1_bcg_ptr_reader(attn_metadata: AttentionMetadata) -> Callable[[int], Tuple[int, ...]]:
-    """Per layer, the addresses a captured DEP2CTX_A1_FUSED_IN_BCG producer writes through: the persistent
-    out-cache-loc slots, the layer's KV pool, index-K and KV-scale views (-1 when the layer has none) and the cache
-    manager's FP8 index-K sink an NVFP4 index-K producer writes first (read live from the manager; -1 without one). The
-    step-wide addresses are read once, so checking every layer costs a few ``data_ptr`` reads per layer."""
-    caches = getattr(attn_metadata, "msa_layer_cache_tensors", None) or {}
-    loc = getattr(attn_metadata, "msa_out_cache_loc", None)
-    manager = getattr(attn_metadata, "kv_cache_manager", None)
-    sink = getattr(manager, "get_nvfp4_index_k_sink", lambda: None)()
-    shared = (
-        (-1 if loc is None else loc.data_ptr()),
-        (-1 if sink is None else sink.data_ptr()),
-    )
-
-    def read(layer_idx: int) -> Tuple[int, ...]:
-        layer = caches.get(layer_idx)
-        if layer is None or loc is None:
-            return (-1, -1, -1, -1, -1)
-        return (shared[0],) + tuple(-1 if t is None else t.data_ptr() for t in layer) + (shared[1],)
-
-    return read
-
-
-def _a1_bcg_ptrs(attn_metadata: AttentionMetadata, layer_idx: int) -> Tuple[int, ...]:
-    """The addresses a captured DEP2CTX_A1_FUSED_IN_BCG producer writes through for ``layer_idx``
-    (see _a1_bcg_ptr_reader)."""
-    return _a1_bcg_ptr_reader(attn_metadata)(layer_idx)
-
-
 def _attn_core_inplace(
     q: Optional[torch.Tensor],
     k: Optional[torch.Tensor],
@@ -3308,7 +2513,8 @@ def _bcg_break_attention(
     layer_idx: str,
     output: torch.Tensor,
 ) -> None:
-    """DEP2CTX_BCG_RAW_BREAK: the attention break without the custom-op dispatcher; a compiled graph keeps the op."""
+    """DEP2CTX_BCG_RAW_BREAK: a breakable graph's attention break calls the attention core's Python body directly,
+    without the torch custom-op dispatcher (host only, the same calls); a compiled graph keeps the op."""
     if torch.compiler.is_compiling():
         minimax_m3_attn_custom_op_inplace(
             q, k, v, idx_q, idx_k, packed_qkv_index, position_ids, layer_idx, output
@@ -3317,9 +2523,7 @@ def _bcg_break_attention(
     _attn_core_inplace(q, k, v, idx_q, idx_k, packed_qkv_index, position_ids, layer_idx, output)
 
 
-maybe_bcg_minimax_m3_attn_custom_op_inplace = eager_on_graph(
-    _bcg_break_attention if _BCG_RAW_BREAK else minimax_m3_attn_custom_op_inplace
-)
+maybe_bcg_minimax_m3_attn_custom_op_inplace = eager_on_graph(_bcg_break_attention)
 
 
 class MiniMaxM3Attention(Attention):
@@ -3427,6 +2631,9 @@ class MiniMaxM3Attention(Attention):
             and sparse_runtime_cfg is not None
             and getattr(sparse_runtime_cfg, "fuse_qkv_index_projection", False)
         )
+        # Whether the horizontal producer writes this layer's caches (``producer_takes_caches``): None until the
+        # layer's first eager step with the engine's caches.
+        self._producer_takes_caches: Optional[bool] = None
         if self.is_sparse_attention_layer:
             sparse_cfg = getattr(config, "sparse_attention_config", None) or {}
             total_num_index_heads = int(sparse_cfg.get("sparse_num_index_heads", 4))
@@ -3655,7 +2862,7 @@ class MiniMaxM3Attention(Attention):
         qkv = qkv.contiguous()
         position_ids_i32 = position_ids.reshape(-1).contiguous().to(torch.int32)
         if out_fp8:
-            return torch.ops.trtllm.fused_qk_norm_rope_to_fp8(
+            return m31_dep2ctx_qk_norm_rope_fp8(
                 qkv,
                 num_heads_q,
                 num_heads_k,
@@ -3678,7 +2885,7 @@ class MiniMaxM3Attention(Attention):
                 0,  # mrope_section1
                 0,  # mrope_section2
             )
-        torch.ops.trtllm.fused_qk_norm_rope(
+        return m31_dep2ctx_qk_norm_rope(
             qkv,
             num_heads_q,
             num_heads_k,
@@ -3701,7 +2908,6 @@ class MiniMaxM3Attention(Attention):
             0,  # mrope_section1
             0,  # mrope_section2
         )
-        return qkv
 
     def _fused_fp8_index_qk_norm_rope(
         self,
@@ -3754,7 +2960,7 @@ class MiniMaxM3Attention(Attention):
             )
         num_tokens = int(idx_qk.shape[0])
         out_cache_loc = attn_metadata.msa_out_cache_loc
-        index_q = torch.ops.trtllm.minimax_m3_fp8_indexer_qk_norm_rope(
+        index_q = m31_dep2ctx_fp8_indexer_qk_norm_rope(
             idx_qk.contiguous(),
             index_k_cache,
             out_cache_loc[:num_tokens],
@@ -3770,30 +2976,40 @@ class MiniMaxM3Attention(Attention):
         _pack_nvfp4_index_k(nvfp4_index_cache, index_k_cache, out_cache_loc, num_tokens)
         return index_q.flatten(1)
 
-    def _fused_fp8_qkv_indexer_norm_rope_kv_insert(
+    def producer_takes_caches(self, position_ids: Optional[torch.Tensor], attn_metadata) -> bool:
+        """Whether the horizontal producer writes this layer's caches: the layer's configuration and the KV / index-K /
+        RoPE cache layout the producer checks (``_producer_operands``). A step without the engine's caches (no cache
+        manager, cache slots or positions) decides nothing and takes the unfused path, as the producer declines it."""
+        # MV2-EXCEPTION(modelcore): the cache layout exists only once the engine allocated the caches, after the load
+        # (this V1-shaped layer has no cache-manager bind); it is decided once, at the layer's first eager step with
+        # the caches, and no later step checks it again (a re-allocation keeps the layout). That step can be a serving
+        # step: with a guided decoder, the autotuner off and a compiled prefill, the warmup runs no eager step.
+        if self._producer_takes_caches is None:
+            if (
+                getattr(attn_metadata, "kv_cache_manager", None) is None
+                or getattr(attn_metadata, "msa_out_cache_loc", None) is None
+                or position_ids is None
+            ):
+                return False
+            # No rows yet: a 0-row BF16 source passes the per-step row bound, every other check is the layer's.
+            rows = torch.empty((0, 0), dtype=torch.bfloat16)
+            self._producer_takes_caches = (
+                self._producer_operands(rows, position_ids, attn_metadata, None) is not None
+            )
+        return self._producer_takes_caches
+
+    def _producer_operands(
         self,
-        packed: torch.Tensor,
+        source: Optional[torch.Tensor],
         position_ids: Optional[torch.Tensor],
         attn_metadata: AttentionMetadata,
-        *,
         cache_tensors: Optional[
             Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]
-        ] = None,
-        hidden_states: Optional[torch.Tensor] = None,
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """Run the vLLM-style horizontal producer for every sparse batch.
-
-        With ``hidden_states`` (``packed`` None) only the fused SM107 QKV GEMM + producer kernel is tried; None
-        means the caller projects with ``qkv_proj`` and calls again with ``packed``.
-
-        The CUDA kernel is token-major and batch-type agnostic: per-token
-        positions and cache slots cover pure prefill, mixed aggregate batches,
-        and CUDA-graph decode.  FP8 caches receive FP8 K/V directly.  NVFP4
-        caches receive packed E2M1 K/V plus their E4M3 SF16 scale bytes while
-        Q, index-Q, and index-K remain FP8.  An NVFP4 index-K cache is written
-        through the cache manager's FP8 sink and packed from it afterwards
-        (_index_k_producer_cache).
-        """
+        ],
+    ) -> Optional[tuple]:
+        """The horizontal producer's operands for ``source`` (the packed rows, or the hidden rows for A1), or None when
+        it does not write this layer's caches (its configuration, the KV / index-K / RoPE cache layout, the step's
+        cache slots). Host-side checks only; nothing is launched."""
         if (
             not self.enable_fused_qkv_index_projection
             or not isinstance(self.attn, MiniMaxM3MsaSparseAttention)
@@ -3803,7 +3019,6 @@ class MiniMaxM3Attention(Attention):
             return None
         rope = self.pos_embd_params.rope if self.pos_embd_params is not None else None
         rotary_dim = int(rope.dim) if rope is not None else 0
-        source = packed if packed is not None else hidden_states
         if (
             source is None
             or source.dtype != torch.bfloat16
@@ -3916,6 +3131,63 @@ class MiniMaxM3Attention(Attention):
         ):
             return None
 
+        return (
+            buffers,
+            scale_buffers,
+            index_k_cache,
+            nvfp4_index_cache,
+            out_cache_loc,
+            num_tokens,
+            layer_uses_nvfp4,
+            kv_quant_scale,
+            rotary_dim,
+            rotary_cos_sin,
+            norm_eps,
+            norm_weights,
+        )
+
+    def _fused_fp8_qkv_indexer_norm_rope_kv_insert(
+        self,
+        packed: torch.Tensor,
+        position_ids: Optional[torch.Tensor],
+        attn_metadata: AttentionMetadata,
+        *,
+        cache_tensors: Optional[
+            Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]
+        ] = None,
+        hidden_states: Optional[torch.Tensor] = None,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Run the vLLM-style horizontal producer for every sparse batch.
+
+        With ``hidden_states`` (``packed`` None) only the fused SM107 QKV GEMM + producer kernel is tried; None
+        means the caller projects with ``qkv_proj`` and calls again with ``packed``.
+
+        The CUDA kernel is token-major and batch-type agnostic: per-token
+        positions and cache slots cover pure prefill, mixed aggregate batches,
+        and CUDA-graph decode.  FP8 caches receive FP8 K/V directly.  NVFP4
+        caches receive packed E2M1 K/V plus their E4M3 SF16 scale bytes while
+        Q, index-Q, and index-K remain FP8.  An NVFP4 index-K cache is written
+        through the cache manager's FP8 sink and packed from it afterwards
+        (_index_k_producer_cache).
+        """
+        source = packed if packed is not None else hidden_states
+        operands = self._producer_operands(source, position_ids, attn_metadata, cache_tensors)
+        if operands is None:
+            return None
+        (
+            buffers,
+            scale_buffers,
+            index_k_cache,
+            nvfp4_index_cache,
+            out_cache_loc,
+            num_tokens,
+            layer_uses_nvfp4,
+            kv_quant_scale,
+            rotary_dim,
+            rotary_cos_sin,
+            norm_eps,
+            norm_weights,
+        ) = operands
         common_args = (
             out_cache_loc[:num_tokens],
             self.num_heads,
@@ -3947,8 +3219,8 @@ class MiniMaxM3Attention(Attention):
             if outputs is not None:
                 _pack_nvfp4_index_k(nvfp4_index_cache, index_k_cache, out_cache_loc, num_tokens)
             return outputs
-        if layer_uses_nvfp4:
-            q, index_q = _nvfp4_qkv_producer(num_tokens)(
+        if layer_uses_nvfp4:  # the layer's cache format (an NVFP4 main cache)
+            q, index_q = m31_dep2ctx_nvfp4_producer(
                 packed.contiguous(),
                 buffers.view(torch.uint8),
                 scale_buffers,
@@ -3958,11 +3230,14 @@ class MiniMaxM3Attention(Attention):
                 *common_args[1:],
             )
         else:
-            q, index_q = torch.ops.trtllm.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert(
+            q, index_q = m31_dep2ctx_fp8_qkv_insert(
                 packed.contiguous(),
                 buffers,
+                None,
                 index_k_cache,
-                *common_args,
+                common_args[0],
+                None,
+                *common_args[1:],
             )
         _pack_nvfp4_index_k(nvfp4_index_cache, index_k_cache, out_cache_loc, num_tokens)
         return q.flatten(1), index_q.flatten(1)
@@ -3978,7 +3253,7 @@ class MiniMaxM3Attention(Attention):
         norm_weights: Tuple[torch.Tensor, ...],
         norm_eps: float,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """The QKV-index MXFP8 GEMM with the NVFP4 producer in its epilogue (see _CTX_QKV_FUSED), or None."""
+        """The QKV-index MXFP8 GEMM with the NVFP4 producer in its epilogue (see DEP2CTX_QKV_FUSED), or None."""
         from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 
         proj = self.qkv_proj
@@ -3988,8 +3263,7 @@ class MiniMaxM3Attention(Attention):
             self.num_heads + 2 * self.num_key_value_heads + self.sparse_num_index_heads + 1
         ) * 128
         if (
-            not _CTX_QKV_FUSED
-            or is_torch_compiling()
+            is_torch_compiling()
             or torch.compiler.is_compiling()
             or get_sm_version() != 107
             or hidden_states.dim() != 2
@@ -4015,7 +3289,7 @@ class MiniMaxM3Attention(Attention):
         # DEP2CTX_NORMQ's MXFP8 activation of these rows when the boundary published it (else quantized here).
         taken = _NORMQ_SLOT.take(hidden_states)
         act, act_sf = (
-            taken if taken is not None else torch.ops.trtllm.mxfp8_quantize(hidden_states, True)
+            taken if taken is not None else m31_dep2ctx_mxfp8_quantize(hidden_states, True)
         )
         act = act.view(num_tokens, -1)
         try:
@@ -4043,7 +3317,7 @@ class MiniMaxM3Attention(Attention):
             return None
         runner.run_args(args)
         if not torch.cuda.is_current_stream_capturing():
-            # Eager only: inside a capture (DEP2CTX_A1_FUSED_IN_BCG) a missing handle would record a wasted GEMM.
+            # Eager only: inside a capture a missing handle would record a wasted GEMM.
             _a1_bcg_warm(
                 proj,
                 act,
@@ -4106,65 +3380,12 @@ class MiniMaxM3Attention(Attention):
             return idx_q, idx_k
         return idx_q.contiguous(), idx_k.contiguous()
 
-    def forward(
-        self,
-        position_ids: Optional[torch.IntTensor] = None,
-        hidden_states: Optional[torch.Tensor] = None,
-        attn_metadata: Optional[AttentionMetadata] = None,
-        all_reduce_params: Optional[AllReduceParams] = None,
-        **kwargs,
-    ):
-        """Dispatch sparse layers to the MiniMax-M3 sparse algorithm.
-
-        Dense layers (0-2 in the M3 checkpoint) fall through to the base
-        :class:`Attention` forward unchanged. Sparse layers (3+) drive
-        the two-step block-sparse attention (index attention + top-k
-        block selection + sparse GQA) implemented in
-        :mod:`tensorrt_llm._torch.attention.backends.sparse.minimax_m3`.
-
-        The sparse forward expects ``attn_metadata.kv_cache_manager`` to
-        be a :class:`MiniMaxM3KVCacheManagerV2` (the cache manager
-        produced by
-        :func:`get_sparse_attn_kv_cache_manager` for
-        ``algorithm='minimax_m3'``). The cache manager owns both the
-        standard paged main K/V buffer and a per-sparse-layer paged
-        side index-K buffer.
-        """
-        if not self.is_sparse_attention_layer:
-            return self._dense_forward(
-                position_ids,
-                hidden_states,
-                attn_metadata,
-                all_reduce_params=all_reduce_params,
-                **kwargs,
-            )
-        return self._sparse_forward(
-            position_ids,
-            hidden_states,
-            attn_metadata,
-            all_reduce_params=all_reduce_params,
-            **kwargs,
-        )
-
-    def _dense_forward(
-        self,
-        position_ids: torch.IntTensor,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        all_reduce_params: Optional[AllReduceParams] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        """Apply MiniMax Q/K norm and partial RoPE, then dispatch dense attention."""
-        if attn_metadata is None:
-            raise RuntimeError(
-                f"MiniMax-M3 dense forward (layer {self.layer_idx}) requires "
-                "attn_metadata; received None."
-            )
-
-        # Projections (no index branch).
-        qkv = self.qkv_proj(hidden_states)
-
-        # Per-head Gemma RMSNorm and partial RoPE on Q/K.
+    def main_qk_norm_rope(
+        self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(q, k, v) of the packed main [Q|K|V] rows after the per-head Gemma RMSNorm and the partial RoPE: one fused
+        kernel (FP8 out on an FP8 MSA cache) for bf16 activations with positions, which every served configuration
+        has; the separate norm + RoPE otherwise (a fused kernel with its fallback)."""
         fused_qkv = self._fused_qk_norm_rope(
             qkv,
             position_ids,
@@ -4177,28 +3398,66 @@ class MiniMaxM3Attention(Attention):
             out_fp8=self._emit_fp8_main_qkv(),
         )
         if fused_qkv is not None:
-            q, k, v = self._split_main_qkv(fused_qkv)
-        else:
-            assert not self._expect_fused_qk_norm_rope(position_ids), (
-                f"MiniMax-M3 dense attention (layer {self.layer_idx}) expected the "
-                f"fused QK-norm+RoPE kernel (bf16 activations, head_dim="
-                f"{self.head_dim}) but fell back to the separate path; qkv dtype "
-                f"is {qkv.dtype} (expected {self.attn_activation_dtype})."
-            )
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            q, k = self.apply_qk_norm(q, k)
-            if self.rotary_emb is not None and position_ids is not None:
-                q, k = self.rotary_emb(position_ids, [q, k])
+            return self._split_main_qkv(fused_qkv)
+        assert not self._expect_fused_qk_norm_rope(position_ids), (
+            f"MiniMax-M3 attention (layer {self.layer_idx}) expected the "
+            f"fused QK-norm+RoPE kernel (bf16 activations, head_dim="
+            f"{self.head_dim}) but fell back to the separate path; qkv dtype "
+            f"is {qkv.dtype} (expected {self.attn_activation_dtype})."
+        )
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k = self.apply_qk_norm(q, k)
+        if self.rotary_emb is not None and position_ids is not None:
+            q, k = self.rotary_emb(position_ids, [q, k])
+        return q, k, v
 
-        # Keep token-wise projections and the output projection visible to
-        # torch.compile. Only the metadata/cache-dependent attention core is
-        # hidden behind the inplace custom op.
-        o = self._forward_attention_core(q, k, v, None, None, attn_metadata)
-        # all_reduce_params lets the decoder defer the o_proj output AllReduce so
-        # it can be fused with post_attention_layernorm (RESIDUAL_RMS_NORM).
-        # Passing None preserves the standalone o_proj reduction used by the
-        # single-GPU, attention-DP, and fusion-disabled paths.
-        return self.o_proj(o, all_reduce_params=all_reduce_params)
+    def index_qk_norm_rope(
+        self,
+        idx_qk: torch.Tensor,
+        position_ids: Optional[torch.Tensor],
+        attn_metadata: AttentionMetadata,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """(index-Q, index-K) of the packed index [index-Q|index-K] rows after their norms and RoPE: on the MSA FP8
+        indexer one kernel that also inserts index-K into the paged side cache (index-K then None), in a compiled
+        trace the fused norm + RoPE with FP8 out (the insert stays in the attention boundary), else the fused bf16
+        norm + RoPE (with its separate fallback)."""
+        graph_fp8_indexer = (
+            self.register_to_config
+            and is_torch_compiling()
+            and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
+            and self.attn.indexer_kv_dtype == "fp8"
+        )
+        if not graph_fp8_indexer:
+            fp8_idx_q = self._fused_fp8_index_qk_norm_rope(idx_qk, position_ids, attn_metadata)
+            if fp8_idx_q is not None:
+                # Index-K was inserted directly into the paged side cache.
+                return fp8_idx_q, None
+        # During compilation keep norm/RoPE/FP8 conversion captured, but
+        # leave dynamic index-K cache insertion in the attention boundary.
+        fused_idx = self._fused_qk_norm_rope(
+            idx_qk,
+            position_ids,
+            num_heads_q=self.sparse_num_index_heads,
+            num_heads_k=1,
+            num_heads_v=0,
+            head_dim=self.sparse_index_dim,
+            q_norm=self.index_q_norm,
+            k_norm=self.index_k_norm,
+            out_fp8=graph_fp8_indexer,
+        )
+        if fused_idx is not None:
+            return self._split_index_qk(fused_idx)
+        assert not self._expect_fused_qk_norm_rope(position_ids), (
+            f"MiniMax-M3 sparse index branch (layer {self.layer_idx}) expected the "
+            f"fused QK-norm+RoPE kernel (bf16 activations, index_dim="
+            f"{self.sparse_index_dim}) but fell back to the separate path; idx "
+            f"dtype is {idx_qk.dtype} (expected {self.attn_activation_dtype})."
+        )
+        idx_q, idx_k = idx_qk.split([self.index_q_size, self.index_k_size], dim=-1)
+        idx_q, idx_k = self.apply_index_qk_norm(idx_q, idx_k)
+        if self.rotary_emb is not None and position_ids is not None:
+            idx_q, idx_k = self.rotary_emb(position_ids, [idx_q, idx_k])
+        return idx_q, idx_k
 
     def _sdpa_dense_attention_core(
         self,
@@ -4365,25 +3624,6 @@ class MiniMaxM3Attention(Attention):
 
         return output
 
-    def _a1_fused_in_bcg_takes(self, attn_metadata: AttentionMetadata) -> bool:
-        """DEP2CTX_A1_FUSED_IN_BCG: whether this sparse layer's QKV runs the A1 fused producer inside the breakable
-        capture (a capture, NVFP4 main KV and indexer, the layer's static cache views staged). Replays run no Python;
-        warm-ups are eager and take the eager fused path."""
-        return (
-            _A1_FUSED_IN_BCG
-            and _ITEMS_IN_BCG
-            and _A1_IN_BCG
-            and self.register_to_config
-            and is_in_breakable_cuda_graph()
-            and torch.cuda.is_current_stream_capturing()
-            and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
-            and self.main_kv_is_nvfp4
-            and self.attn.indexer_kv_dtype == "nvfp4"
-            and getattr(attn_metadata, "msa_out_cache_loc", None) is not None
-            and self.layer_idx in (getattr(attn_metadata, "msa_layer_cache_tensors", None) or {})
-            and getattr(self, "_bcg_ptrs", None) is not None
-        )
-
     def _forward_attention_core(
         self,
         q: torch.Tensor,
@@ -4532,236 +3772,6 @@ class MiniMaxM3Attention(Attention):
         self.attn.forward(q, None, None, attn_metadata, forward_args=forward_args)
         return output
 
-    def _sparse_forward(
-        self,
-        position_ids: torch.IntTensor,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        all_reduce_params: Optional[AllReduceParams] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        """Run a MiniMax-M3 sparse attention forward end-to-end.
-
-        Steps:
-          1. Project ``hidden_states`` to Q/K/V (fused ``qkv_proj``)
-             plus index Q (per-head) and index K (single replicated).
-          2-3. Apply per-head Gemma RMSNorm and partial RoPE to the main and
-             index branches, each fused into one kernel by
-             :meth:`_fused_qk_norm_rope` when it applies. The index branch
-             passes num_heads_v=0 because it carries no value heads.
-          4. Pull paged main K/V cache (reshaped to flat-slot view) and
-             paged side index-K cache from the
-             :class:`MiniMaxM3KVCacheManagerV2`.
-          5. Build a :class:`MiniMaxM3TritonSparseAttentionMetadata` from the
-             standard :class:`AttentionMetadata` (using ``request_ids``
-             + ``seq_lens`` + ``num_cached_tokens_per_seq``).
-          6. Write the new token's K/V/idx_K to the slots named by the
-             per-token ``out_cache_loc`` derived from
-             ``req_to_token``.
-          7. Dispatch to :meth:`MiniMaxM3SparseRuntimeBackend.forward`
-             which runs the sparse path end-to-end.
-          8. Apply ``o_proj`` and return.
-
-        Production callers (the LLM API path) drive
-        :meth:`MiniMaxM3AttentionMetadata.prepare` outside any
-        CUDA-graph capture window; that method attaches a pre-built
-        :class:`MiniMaxM3TritonSparseAttentionMetadata` and an
-        ``out_cache_loc`` tensor as ``attn_metadata.minimax_m3``. Test
-        callers attach the same dict manually.  This forward path
-        always reads the pre-built attachment and never builds metadata
-        itself — both would trigger
-        ``cudaErrorStreamCaptureUnsupported`` for the
-        ``cuda_graph=True`` hard path because the build does
-        CPU->GPU copies.
-        """
-        if attn_metadata is None:
-            raise RuntimeError(
-                f"MiniMax-M3 sparse forward (layer {self.layer_idx}) requires "
-                "attn_metadata; received None."
-            )
-
-        # The opt-in projection emits [Q|K|V|index-Q|index-K] with one GEMM.
-        # Its horizontal producer writes both paged caches directly and returns
-        # only compact Q/index-Q. Unsupported compile/geometry/layout cases
-        # split the packed output and retain the existing producer paths.
-        packed_qkv = None
-        packed_idx_qk = None
-        if self.enable_fused_qkv_index_projection:
-            if (
-                self.register_to_config
-                and is_torch_compiling()
-                and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
-                and (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
-                and self.attn.indexer_kv_dtype == "fp8"
-            ):
-                # Metadata stages these zero-copy views before compilation;
-                # tracing the cache manager's native pointer access is unsafe.
-                kv_cache, index_k_cache, kv_scale_cache = attn_metadata.msa_layer_cache_tensors[
-                    self.layer_idx
-                ]
-                q, idx_q = minimax_m3_fused_sparse_qkv_producer(
-                    hidden_states,
-                    position_ids,
-                    kv_cache,
-                    index_k_cache,
-                    kv_scale_cache,
-                    attn_metadata.msa_out_cache_loc,
-                    self.layer_idx_str,
-                )
-                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
-                return self.o_proj(o, all_reduce_params=all_reduce_params)
-            if self._a1_fused_in_bcg_takes(attn_metadata):
-                # DEP2CTX_A1_FUSED_IN_BCG: the fused producer in the captured segment at the bucket's rows; the break
-                # then runs on q / index-q (pad rows' slots are -1, so their cache stores are skipped).
-                caches = attn_metadata.msa_layer_cache_tensors[self.layer_idx]
-                loc = attn_metadata.msa_out_cache_loc
-                horizontal = self._fused_fp8_qkv_indexer_norm_rope_kv_insert(
-                    None,
-                    position_ids,
-                    attn_metadata,
-                    cache_tensors=(*caches, loc),
-                    hidden_states=hidden_states,
-                )
-                if horizontal is not None:
-                    self._bcg_ptrs.note(self.layer_idx, _a1_bcg_ptrs(attn_metadata, self.layer_idx))
-                    _bcg_note("A1_FUSED", hidden_states)
-                    q, idx_q = horizontal
-                    o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
-                    return self.o_proj(o, all_reduce_params=all_reduce_params)
-            if self.register_to_config and (is_torch_compiling() or is_in_breakable_cuda_graph()):
-                # Keep the projection in the captured segment while hiding
-                # its shape-specializing MXFP8 internals behind a symbolic
-                # fake implementation. Cache insertion and MSA remain in the
-                # existing eager attention boundary below.
-                packed = minimax_m3_qkv_index_proj(hidden_states, position_ids, self.layer_idx_str)
-                num_tokens = (
-                    position_ids.shape[-1] if position_ids is not None else hidden_states.shape[0]
-                )
-                output = packed.new_empty(
-                    (num_tokens, self.num_heads * self.head_dim),
-                    dtype=self.attn_activation_dtype,
-                )
-                maybe_bcg_minimax_m3_attn_custom_op_inplace(
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    packed,
-                    position_ids,
-                    self.layer_idx_str,
-                    output,
-                )
-                return self.o_proj(output, all_reduce_params=all_reduce_params)
-            horizontal = self._fused_fp8_qkv_indexer_norm_rope_kv_insert(
-                None, position_ids, attn_metadata, hidden_states=hidden_states
-            )
-            if horizontal is not None:
-                q, idx_q = horizontal
-                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
-                return self.o_proj(o, all_reduce_params=all_reduce_params)
-            packed = self.qkv_proj(hidden_states)
-            horizontal = self._fused_fp8_qkv_indexer_norm_rope_kv_insert(
-                packed, position_ids, attn_metadata
-            )
-            if horizontal is not None:
-                q, idx_q = horizontal
-                o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
-                return self.o_proj(o, all_reduce_params=all_reduce_params)
-            main_size = self.q_size + 2 * self.kv_size
-            packed_qkv, packed_idx_qk = packed.split(
-                [main_size, self.index_q_size + self.index_k_size], dim=-1
-            )
-
-        # Project, norm, and apply RoPE for the compatibility/fallback main and
-        # index branches. Both read only hidden_states and write disjoint
-        # outputs, so they overlap on the aux stream and join before attention.
-        def _main_norm_rope():
-            qkv = packed_qkv if packed_qkv is not None else self.qkv_proj(hidden_states)
-            fused_qkv = self._fused_qk_norm_rope(
-                qkv,
-                position_ids,
-                num_heads_q=self.num_heads,
-                num_heads_k=self.num_key_value_heads,
-                num_heads_v=self.num_key_value_heads,
-                head_dim=self.head_dim,
-                q_norm=self.q_norm,
-                k_norm=self.k_norm,
-                out_fp8=self._emit_fp8_main_qkv(),
-            )
-            if fused_qkv is not None:
-                return self._split_main_qkv(fused_qkv)
-            assert not self._expect_fused_qk_norm_rope(position_ids), (
-                f"MiniMax-M3 sparse attention (layer {self.layer_idx}) expected the "
-                f"fused QK-norm+RoPE kernel (bf16 activations, head_dim="
-                f"{self.head_dim}) but fell back to the separate path; qkv dtype "
-                f"is {qkv.dtype} (expected {self.attn_activation_dtype})."
-            )
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            q, k = self.apply_qk_norm(q, k)
-            if self.rotary_emb is not None and position_ids is not None:
-                q, k = self.rotary_emb(position_ids, [q, k])
-            return q, k, v
-
-        def _index_norm_rope():
-            """Project and normalize index queries, with RoPE and cache updates."""
-            idx_qk = (
-                packed_idx_qk if packed_idx_qk is not None else self.index_qk_proj(hidden_states)
-            )
-            graph_fp8_indexer = (
-                self.register_to_config
-                and is_torch_compiling()
-                and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
-                and self.attn.indexer_kv_dtype == "fp8"
-            )
-            if not graph_fp8_indexer:
-                fp8_idx_q = self._fused_fp8_index_qk_norm_rope(idx_qk, position_ids, attn_metadata)
-                if fp8_idx_q is not None:
-                    # Index-K was inserted directly into the paged side cache.
-                    return fp8_idx_q, None
-            # During compilation keep norm/RoPE/FP8 conversion captured, but
-            # leave dynamic index-K cache insertion in the attention boundary.
-            fused_idx = self._fused_qk_norm_rope(
-                idx_qk,
-                position_ids,
-                num_heads_q=self.sparse_num_index_heads,
-                num_heads_k=1,
-                num_heads_v=0,
-                head_dim=self.sparse_index_dim,
-                q_norm=self.index_q_norm,
-                k_norm=self.index_k_norm,
-                out_fp8=graph_fp8_indexer,
-            )
-            if fused_idx is not None:
-                return self._split_index_qk(fused_idx)
-            assert not self._expect_fused_qk_norm_rope(position_ids), (
-                f"MiniMax-M3 sparse index branch (layer {self.layer_idx}) expected the "
-                f"fused QK-norm+RoPE kernel (bf16 activations, index_dim="
-                f"{self.sparse_index_dim}) but fell back to the separate path; idx "
-                f"dtype is {idx_qk.dtype} (expected {self.attn_activation_dtype})."
-            )
-            idx_q, idx_k = idx_qk.split([self.index_q_size, self.index_k_size], dim=-1)
-            idx_q, idx_k = self.apply_index_qk_norm(idx_q, idx_k)
-            if self.rotary_emb is not None and position_ids is not None:
-                idx_q, idx_k = self.rotary_emb(position_ids, [idx_q, idx_k])
-            return idx_q, idx_k
-
-        (q, k, v), (idx_q, idx_k) = maybe_execute_in_parallel(
-            _main_norm_rope,
-            _index_norm_rope,
-            self.ln_events[0],
-            self.ln_events[1],
-            self.aux_stream,
-            disable_on_compile=True,
-        )
-
-        o = self._forward_attention_core(q, k, v, idx_q, idx_k, attn_metadata)
-        # all_reduce_params lets the decoder defer the o_proj output AllReduce so
-        # it can be fused with post_attention_layernorm (RESIDUAL_RMS_NORM).
-        # Passing None preserves the standalone o_proj reduction used by the
-        # single-GPU, attention-DP, and fusion-disabled paths.
-        return self.o_proj(o, all_reduce_params=all_reduce_params)
-
     def _triton_sparse_attention_core(
         self,
         q: torch.Tensor,
@@ -4870,7 +3880,8 @@ class MiniMaxM3Attention(Attention):
 
 
 class MiniMaxM3DecoderLayer(DecoderLayer):
-    """One M3 transformer block (dense or sparse, MLP or MoE)."""
+    """One M3 transformer block's modules (dense or sparse attention, MLP or MoE, the two norms); the Targets run
+    them."""
 
     def __init__(
         self,
@@ -4942,153 +3953,19 @@ class MiniMaxM3DecoderLayer(DecoderLayer):
 
         # Attention DP: every rank owns its tokens, so no layer boundary reduces
         # anything; both boundaries are the residual add + RMSNorm of this
-        # rank's rows.
+        # rank's rows. The Targets apply the next layer's input_layernorm (the
+        # final norm after the last layer) at this layer's output boundary.
 
-        # Wired by MiniMaxM3ForCausalLM.setup_aliases after weight load to the
-        # next layer's input_layernorm (or the final model norm for the last
-        # layer). None leaves the boundary norm to the caller.
-        self.next_layer_layernorm: Optional[RMSNorm] = None
-        # DEP2CTX_NORMQ: set by setup_aliases, False on the last layer (the final norm feeds lm_head).
-        self._normq_feeds_mxfp8 = False
-
-    def forward(
-        self,
-        position_ids: torch.IntTensor,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        residual: Optional[torch.Tensor],
-        spec_metadata: Optional[SpecMetadata] = None,
-        lora_params: Optional[dict] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        # Layer-0 prologue only. For every subsequent layer the input_layernorm
-        # (an add+RMSNorm at the layer boundary) was already applied by the
-        # previous layer as its next_layer_layernorm, so residual is not None
-        # here and this block is skipped (matches DeepSeek-V3).
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-
-        hidden_states = self.self_attn(
-            position_ids=position_ids,
-            hidden_states=hidden_states,
-            attn_metadata=attn_metadata,
-            lora_params=lora_params,
-            **kwargs,
-        )
-
-        if self.block_sparse_moe is not None:
-            hidden_states, residual = self.forward_MoE(
-                hidden_states,
-                attn_metadata,
-                residual,
-                spec_metadata=spec_metadata,
-                lora_params=lora_params,
-            )
-        else:
-            hidden_states, residual = self.forward_mlp(
-                hidden_states,
-                residual,
-                spec_metadata=spec_metadata,
-                lora_params=lora_params,
-            )
-
-        return hidden_states, residual
-
-    def _apply_pre_feed_forward_norm(
-        self,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor,
-        attn_metadata: Optional[AttentionMetadata] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """The residual add + RMSNorm between attention and the feed-forward: the NORMQ boundary (which also writes
-        the feed-forward's MXFP8 input) when it takes the step, else the plain add + RMSNorm."""
-        fused = _normq_boundary(
-            hidden_states,
-            residual,
-            self.post_attention_layernorm,
-            moe=self.block_sparse_moe,
-            all_rank_num_tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
-        )
-        if fused is not None:
-            return fused
-        return self.post_attention_layernorm(hidden_states, residual)
-
-    def _apply_next_layer_layernorm(
-        self,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Apply the next layer's input_layernorm (or the final model norm for the last layer) at the layer boundary.
-
-        When next_layer_layernorm has not been wired (e.g. a standalone unit test that never ran setup_aliases) the
-        (hidden_states, residual) pair is returned unchanged so the model can apply the final norm itself.
-        """
-        if self.next_layer_layernorm is None:
-            return hidden_states, residual
-        # Only a next decoder layer's QKV consumes the MXFP8 copy (not the final norm's lm_head).
-        if self._normq_feeds_mxfp8:
-            fused = _normq_boundary(hidden_states, residual, self.next_layer_layernorm)
-            if fused is not None:
-                return fused
-        return self.next_layer_layernorm(hidden_states, residual)
-
-    def forward_MoE(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        residual: torch.Tensor,
-        spec_metadata: Optional[SpecMetadata] = None,
-        lora_params: Optional[dict] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        hidden_states, residual = self._apply_pre_feed_forward_norm(
-            hidden_states, residual, attn_metadata
-        )
-
-        # DEP2CTX_TOPK_FOLD: armed, the MoE's tail add parks its deferred top-k reduce for this layer's boundary.
-        fold = _TOPK_FOLD and _topk_fold_arm(self, hidden_states, spec_metadata)
-        try:
-            hidden_states = self.block_sparse_moe(
-                hidden_states,
-                attn_metadata,
-                lora_params=lora_params,
-            )
-        finally:
-            parked = _TOPK_FOLD_SLOT.take() if fold else None
-        if fold:
-            fused = _topk_fold_hand_off(self, parked, hidden_states, residual)
-            if fused is not None:
-                if spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx):
-                    _topk_capture(spec_metadata, self.layer_idx, fused[1])
-                return fused
-
-        if spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx):
-            spec_metadata.maybe_capture_hidden_states(self.layer_idx, hidden_states, residual)
-        hidden_states, residual = self._apply_next_layer_layernorm(hidden_states, residual)
-        return hidden_states, residual
-
-    def forward_mlp(
-        self,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor,
-        spec_metadata: Optional[SpecMetadata] = None,
-        lora_params: Optional[dict] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        hidden_states, residual = self._apply_pre_feed_forward_norm(hidden_states, residual)
-
-        hidden_states = self.mlp(hidden_states, lora_params=lora_params)
-
-        if spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx):
-            spec_metadata.maybe_capture_hidden_states(self.layer_idx, hidden_states, residual)
-        hidden_states, residual = self._apply_next_layer_layernorm(hidden_states, residual)
-        return hidden_states, residual
+    def forward(self, *args, **kwargs):
+        """Not a step entry: the Targets (PrefillTarget / DecodeTarget) run the layer's ops from its modules."""
+        raise NotImplementedError("MiniMax-M3.1 dep2ctx: the Targets run the decoder layers")
 
 
 class MiniMaxM3Model(DecoderModel):
-    """M3 text decoder model."""
+    """M3 text decoder model: the core. It owns the weights (the embedding, the decoder layers' modules, the final
+    norm) and the two Targets; ``forward`` hands the step to the Target of its kind."""
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
-        _validate_sparse_attention_runtime_config(model_config)
         super().__init__(model_config)
         quant_config = model_config.quant_config
         if quant_config is None or (
@@ -5126,8 +4003,7 @@ class MiniMaxM3Model(DecoderModel):
         self._use_flashinfer_mxfp8_decode_graph_default = True
         # Final norm is a plain (non-Gemma) RMSNorm for the same reason as the
         # layer-boundary norms (see MiniMaxM3DecoderLayer.__init__): it doubles
-        # as the last layer's next_layer_layernorm, so the last MoE/MLP output
-        # AllReduce folds into it via RESIDUAL_RMS_NORM. The Gemma (1 + weight)
+        # as the last layer's next-layer boundary norm. The Gemma (1 + weight)
         # offset is folded into the stored weight at load time (see
         # _fold_gemma_boundary_norm_weights).
         self.norm = RMSNorm(
@@ -5136,6 +4012,9 @@ class MiniMaxM3Model(DecoderModel):
             dtype=config.torch_dtype,
             use_gemma=False,
         )
+        # The Targets hold no state of their own beyond the core (plain objects, not submodules).
+        self._prefill = PrefillTarget(self)
+        self._decode = DecodeTarget(self)
 
     def forward(
         self,
@@ -5148,32 +4027,603 @@ class MiniMaxM3Model(DecoderModel):
     ) -> torch.Tensor:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        # This step's input: a step with context rows (prefill chunks, mixed steps) runs the prefill Target, a step of
+        # generation rows only the decode Target.
+        target = self._prefill if attn_metadata.num_contexts != 0 else self._decode
+        return target.forward(
+            attn_metadata,
+            input_ids,
+            position_ids,
+            inputs_embeds,
+            spec_metadata,
+            kwargs.get("lora_params"),
+        )
 
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-        hidden_states = inputs_embeds
 
-        residual = None
-        for decoder_layer in self.layers:
-            hidden_states, residual = decoder_layer(
-                position_ids=position_ids,
-                hidden_states=hidden_states,
-                attn_metadata=attn_metadata,
-                residual=residual,
-                spec_metadata=spec_metadata,
-                **kwargs,
+# --------------------------------------------------------------------------------------------------------------------
+# The Targets
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class PrefillTarget:
+    """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them.
+
+    Per layer, in execution order: the attention (dense or sparse layer), the pre-feed-forward boundary (residual add +
+    RMSNorm; the fused NORMQ boundary that also writes the MXFP8 input of the next GEMM, and at a MoE layer the
+    router's FP32 rows, the experts' NVFP4 input or the MegaMoE stage), the dense MLP or the MoE (router, routed
+    experts and shared expert), a DSpark / Eagle capture, and the boundary into the next layer's input norm (the final
+    norm after the last layer), with the MoE's deferred top-k reduce folded into it where the fold is armed.
+
+    Branches: model structure (dense or sparse attention, dense MLP or MoE layer, the last layer, a capture layer) and
+    this step's input (the fold armed for these rows, and inside the step functions the rows and the execution mode:
+    eager, breakable prefill capture, compiled trace, stream capture).
+    """
+
+    def __init__(self, core: MiniMaxM3Model) -> None:
+        self.core = core
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor],
+        position_ids: Optional[torch.IntTensor],
+        inputs_embeds: Optional[torch.Tensor],
+        spec_metadata: Optional[SpecMetadata],
+        lora_params: Optional[dict],
+    ) -> torch.Tensor:
+        core = self.core
+        layers = core.layers
+        residual = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        hidden = layers[0].input_layernorm(residual)
+        last = len(layers) - 1
+        for i, layer in enumerate(layers):
+            attn = layer.self_attn
+            # Model structure: a sparse attention layer (index-K block selection), else a dense one.
+            if attn.is_sparse_attention_layer:
+                hidden = _sparse_attention(attn, position_ids, hidden, attn_metadata)
+            else:
+                hidden = _dense_attention(attn, position_ids, hidden, attn_metadata)
+            # Model structure: the next boundary is the next layer's input norm, or the final norm after the last.
+            next_norm = core.norm if i == last else layers[i + 1].input_layernorm
+            capture = spec_metadata is not None and spec_metadata.is_layer_capture(i)
+            if layer.block_sparse_moe is None:  # model structure: a dense MLP layer
+                hidden, residual = self._dense_mlp_layer(
+                    layer,
+                    hidden,
+                    residual,
+                    next_norm,
+                    i != last,
+                    capture,
+                    spec_metadata,
+                    lora_params,
+                )
+            else:
+                hidden, residual = self._moe_layer(
+                    layer,
+                    hidden,
+                    residual,
+                    attn_metadata,
+                    next_norm,
+                    i != last,
+                    capture,
+                    spec_metadata,
+                    lora_params,
+                )
+        return hidden
+
+    def _dense_mlp_layer(
+        self,
+        layer,
+        hidden,
+        residual,
+        next_norm,
+        feeds_next_layer,
+        capture,
+        spec_metadata,
+        lora_params,
+    ):
+        """The pre-MLP boundary, the dense swigluoai MLP, the capture and the next boundary."""
+        hidden, residual, _ = _boundary(
+            hidden, residual, layer.post_attention_layernorm, None, None
+        )
+        hidden = layer.mlp(hidden, lora_params=lora_params)
+        if capture:  # model structure: a DSpark / Eagle capture layer
+            spec_metadata.maybe_capture_hidden_states(layer.layer_idx, hidden, residual)
+        return _next_layer_boundary(hidden, residual, next_norm, feeds_next_layer)
+
+    def _moe_layer(
+        self,
+        layer,
+        hidden,
+        residual,
+        attn_metadata,
+        next_norm,
+        feeds_next_layer,
+        capture,
+        spec_metadata,
+        lora_params,
+    ):
+        """The pre-MoE boundary, the MoE, the capture and the next boundary; with DEP2CTX_TOPK_FOLD armed the MoE's
+        deferred top-k reduce runs inside the next boundary."""
+        moe = layer.block_sparse_moe
+        all_rank_num_tokens = attn_metadata.all_rank_num_tokens
+        hidden, residual, moe_inputs = _boundary(
+            hidden, residual, layer.post_attention_layernorm, moe, all_rank_num_tokens
+        )
+        fold = _topk_fold_arm(moe, hidden, feeds_next_layer)
+        hidden, parked = _moe(moe, hidden, all_rank_num_tokens, lora_params, moe_inputs, fold)
+        # MV2-EXCEPTION(target): whether the next boundary takes the parked top-k reduce (DEP2CTX_TOPK_FOLD) is known
+        # only after the routed launch: the MegaMoE-local backend decides per launch (its bucket) whether it defers
+        # the reduce, and the plane checks read that launch's buffers. It also changes what this layer does next (a
+        # capture layer captures the fold's updated residual instead of the MoE output + residual before the stock
+        # boundary), so it is not one op's kernel choice. The fold is armed only where the backend can defer
+        # (fixed at load); on the default backend nothing is ever parked.
+        if parked is not None:
+            fused = _normq_topk_boundary(*parked, residual, next_norm)
+            if capture:  # model structure: a capture layer captures the fold's updated residual
+                _topk_capture(spec_metadata, layer.layer_idx, fused[1])
+            return fused
+        if capture:  # model structure: a DSpark / Eagle capture layer
+            spec_metadata.maybe_capture_hidden_states(layer.layer_idx, hidden, residual)
+        return _next_layer_boundary(hidden, residual, next_norm, feeds_next_layer)
+
+
+class DecodeTarget:
+    """A step of generation rows only (decode, and the DSpark verify rows), standalone serving.
+
+    The same op order as the prefill Target: this ModelCore's items choose their kernels by rows and by the execution
+    mode, never by the kind of step, and under attention DP a rank without context rows is still padded into a
+    breakable prefill graph when another rank has them (``get_padding_params`` pads every rank to the bucket), so the
+    decode step keeps every item a prefill step has; on the shapes decode serves (a decode CUDA graph, or eager rows
+    below the items' 1024-row floors) they take the stock kernels.
+
+    Branches: model structure (dense or sparse attention, dense MLP or MoE layer, the last layer, a capture layer) and
+    this step's input (the fold armed for these rows, and inside the step functions the rows and the execution mode).
+    """
+
+    def __init__(self, core: MiniMaxM3Model) -> None:
+        self.core = core
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor],
+        position_ids: Optional[torch.IntTensor],
+        inputs_embeds: Optional[torch.Tensor],
+        spec_metadata: Optional[SpecMetadata],
+        lora_params: Optional[dict],
+    ) -> torch.Tensor:
+        core = self.core
+        layers = core.layers
+        residual = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        hidden = layers[0].input_layernorm(residual)
+        last = len(layers) - 1
+        for i, layer in enumerate(layers):
+            attn = layer.self_attn
+            # Model structure: a sparse attention layer (index-K block selection), else a dense one.
+            if attn.is_sparse_attention_layer:
+                hidden = _sparse_attention(attn, position_ids, hidden, attn_metadata)
+            else:
+                hidden = _dense_attention(attn, position_ids, hidden, attn_metadata)
+            # Model structure: the next boundary is the next layer's input norm, or the final norm after the last.
+            next_norm = core.norm if i == last else layers[i + 1].input_layernorm
+            capture = spec_metadata is not None and spec_metadata.is_layer_capture(i)
+            if layer.block_sparse_moe is None:  # model structure: a dense MLP layer
+                hidden, residual = self._dense_mlp_layer(
+                    layer,
+                    hidden,
+                    residual,
+                    next_norm,
+                    i != last,
+                    capture,
+                    spec_metadata,
+                    lora_params,
+                )
+            else:
+                hidden, residual = self._moe_layer(
+                    layer,
+                    hidden,
+                    residual,
+                    attn_metadata,
+                    next_norm,
+                    i != last,
+                    capture,
+                    spec_metadata,
+                    lora_params,
+                )
+        return hidden
+
+    def _dense_mlp_layer(
+        self,
+        layer,
+        hidden,
+        residual,
+        next_norm,
+        feeds_next_layer,
+        capture,
+        spec_metadata,
+        lora_params,
+    ):
+        """The pre-MLP boundary, the dense swigluoai MLP, the capture and the next boundary."""
+        hidden, residual, _ = _boundary(
+            hidden, residual, layer.post_attention_layernorm, None, None
+        )
+        hidden = layer.mlp(hidden, lora_params=lora_params)
+        if capture:  # model structure: a DSpark / Eagle capture layer
+            spec_metadata.maybe_capture_hidden_states(layer.layer_idx, hidden, residual)
+        return _next_layer_boundary(hidden, residual, next_norm, feeds_next_layer)
+
+    def _moe_layer(
+        self,
+        layer,
+        hidden,
+        residual,
+        attn_metadata,
+        next_norm,
+        feeds_next_layer,
+        capture,
+        spec_metadata,
+        lora_params,
+    ):
+        """The pre-MoE boundary, the MoE, the capture and the next boundary; with DEP2CTX_TOPK_FOLD armed the MoE's
+        deferred top-k reduce runs inside the next boundary."""
+        moe = layer.block_sparse_moe
+        all_rank_num_tokens = attn_metadata.all_rank_num_tokens
+        hidden, residual, moe_inputs = _boundary(
+            hidden, residual, layer.post_attention_layernorm, moe, all_rank_num_tokens
+        )
+        fold = _topk_fold_arm(moe, hidden, feeds_next_layer)
+        hidden, parked = _moe(moe, hidden, all_rank_num_tokens, lora_params, moe_inputs, fold)
+        # MV2-EXCEPTION(target): whether the next boundary takes the parked top-k reduce (DEP2CTX_TOPK_FOLD) is known
+        # only after the routed launch: the MegaMoE-local backend decides per launch (its bucket) whether it defers
+        # the reduce, and the plane checks read that launch's buffers. It also changes what this layer does next (a
+        # capture layer captures the fold's updated residual instead of the MoE output + residual before the stock
+        # boundary), so it is not one op's kernel choice. The fold is armed only where the backend can defer
+        # (fixed at load); on the default backend nothing is ever parked.
+        if parked is not None:
+            fused = _normq_topk_boundary(*parked, residual, next_norm)
+            if capture:  # model structure: a capture layer captures the fold's updated residual
+                _topk_capture(spec_metadata, layer.layer_idx, fused[1])
+            return fused
+        if capture:  # model structure: a DSpark / Eagle capture layer
+            spec_metadata.maybe_capture_hidden_states(layer.layer_idx, hidden, residual)
+        return _next_layer_boundary(hidden, residual, next_norm, feeds_next_layer)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# The steps both Targets call, in their op order: plain functions with explicit arguments
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _boundary(
+    hidden: torch.Tensor,
+    residual: torch.Tensor,
+    norm: RMSNorm,
+    moe: Optional["MiniMaxM3MoE"],
+    all_rank_num_tokens: Optional[List[int]],
+) -> Tuple[torch.Tensor, torch.Tensor, _MoeInputs]:
+    """The residual add + RMSNorm between the attention and the feed-forward: (normed, updated residual, what the
+    boundary wrote for the MoE). One op (``m31_dep2ctx_boundary_norm``), which picks its kernel by rows and execution
+    mode: the fused NORMQ pass (also the feed-forward's MXFP8 input and, at a MoE layer, the MoE's inputs) or the plain
+    add + RMSNorm."""
+    operands = None if moe is None else _pre_moe_operands(moe, hidden, all_rank_num_tokens)
+    out = m31_dep2ctx_boundary_norm(hidden, residual, norm.weight, norm.variance_epsilon, operands)
+    return out.normed, out.residual, _boundary_hand_off(out, norm)
+
+
+def _next_layer_boundary(
+    hidden: torch.Tensor, residual: torch.Tensor, next_norm: RMSNorm, feeds_next_layer: bool
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The boundary into the next layer's input norm (the final norm after the last layer): the boundary op (the fused
+    NORMQ pass by rows, writing the next QKV's MXFP8 copy) into a next decoder layer, else the plain add + RMSNorm."""
+    # Model structure: only a next decoder layer's QKV reads the MXFP8 copy (not lm_head).
+    if feeds_next_layer:
+        out = m31_dep2ctx_boundary_norm(
+            hidden, residual, next_norm.weight, next_norm.variance_epsilon
+        )
+        _boundary_hand_off(out, next_norm)
+        return out.normed, out.residual
+    return next_norm(hidden, residual)
+
+
+def _dense_attention(
+    attn: "MiniMaxM3Attention",
+    position_ids: torch.IntTensor,
+    hidden_states: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+) -> torch.Tensor:
+    """A dense layer's attention: the QKV projection, the per-head Gemma RMSNorm + partial RoPE (one fused kernel;
+    FP8 out on an FP8 MSA cache), the attention core over the live rows and o_proj."""
+    qkv = attn.qkv_proj(hidden_states)
+    q, k, v = attn.main_qk_norm_rope(qkv, position_ids)
+    o = attn._forward_attention_core(q, k, v, None, None, attn_metadata)
+    return attn.o_proj(o)
+
+
+def _sparse_attention(
+    attn: "MiniMaxM3Attention",
+    position_ids: torch.IntTensor,
+    hidden_states: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+) -> torch.Tensor:
+    """A sparse layer's attention: the QKV / index projection and its producer (per-head norms, RoPE, FP8 Q / index-Q,
+    the paged K / V / index-K writes), the index-K block selection and the sparse FMHA over the live rows (the
+    attention core), and o_proj.
+
+    The fused projection (sparse_attention_config.fuse_qkv_index_projection) emits [Q|K|V|index-Q|index-K] with one
+    GEMM and its producer writes both paged caches, returning only compact Q / index-Q (``_sparse_qkv_producer`` owns
+    which kernels do that). Without the fused projection (model structure) the main and index branches are projected,
+    normed and roped separately (``_unfused_qkv``) and the attention core writes the caches.
+    """
+    # Model structure: without the five-way projection, separate main and index projections.
+    if not attn.enable_fused_qkv_index_projection:
+        qkv = _unfused_qkv(attn, position_ids, hidden_states, attn_metadata, None, None)
+    else:
+        # Execution mode (fixed per capture / trace): under a breakable prefill capture (and a compiled trace the fused
+        # producer custom op does not serve) the layer is laid out around the graph break: the projection runs in the
+        # captured segment and the producer + attention core in the eager break (one custom op over both). That changes
+        # where ops run relative to the graph, not which kernel computes them.
+        if _graph_break_layout(attn):
+            return _sparse_attention_graph_break(attn, position_ids, hidden_states)
+        qkv = _sparse_qkv_producer(attn, position_ids, hidden_states, attn_metadata)
+    o = attn._forward_attention_core(*qkv, attn_metadata)
+    return attn.o_proj(o)
+
+
+def _compiled_producer_applies(attn: "MiniMaxM3Attention") -> bool:
+    """Whether a compiled trace runs the fused sparse QKV producer custom op for this layer (an FP8 / NVFP4 MSA cache
+    with the FP8 indexer)."""
+    return (
+        attn.register_to_config
+        and is_torch_compiling()
+        and isinstance(attn.attn, MiniMaxM3MsaSparseAttention)
+        and (attn.main_kv_is_fp8 or attn.main_kv_is_nvfp4)
+        and attn.attn.indexer_kv_dtype == "fp8"
+    )
+
+
+def _graph_break_layout(attn: "MiniMaxM3Attention") -> bool:
+    """Whether this step lays the layer out around the graph break (see ``_sparse_attention``)."""
+    return (
+        attn.register_to_config
+        and (is_torch_compiling() or is_in_breakable_cuda_graph())
+        and not _compiled_producer_applies(attn)
+    )
+
+
+def _sparse_attention_graph_break(
+    attn: "MiniMaxM3Attention",
+    position_ids: torch.IntTensor,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    """The sparse layer laid out around a breakable graph's break: the projection in the captured segment (its
+    shape-specializing MXFP8 internals behind a symbolic fake), the producer and the attention core in the eager break,
+    then o_proj."""
+    packed = minimax_m3_qkv_index_proj(hidden_states, position_ids, attn.layer_idx_str)
+    num_tokens = position_ids.shape[-1] if position_ids is not None else hidden_states.shape[0]
+    output = packed.new_empty(
+        (num_tokens, attn.num_heads * attn.head_dim),
+        dtype=attn.attn_activation_dtype,
+    )
+    maybe_bcg_minimax_m3_attn_custom_op_inplace(
+        None,
+        None,
+        None,
+        None,
+        None,
+        packed,
+        position_ids,
+        attn.layer_idx_str,
+        output,
+    )
+    return attn.o_proj(output)
+
+
+def _sparse_qkv_producer(
+    attn: "MiniMaxM3Attention",
+    position_ids: torch.IntTensor,
+    hidden_states: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+) -> Tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    torch.Tensor,
+    Optional[torch.Tensor],
+]:
+    """The five-way projection and its producer, one entry over every kernel choice the producer makes: (q, k, v,
+    index-q, index-k) for the attention core, k / v / index-k None where the producer wrote the paged caches.
+
+    The main kernel is A1, the fused MXFP8 QKV GEMM with the NVFP4 producer in its epilogue (above 1024 rows on sm_107,
+    an NVFP4 main cache, outside the tuning pass, on a cache geometry its kernel aligns to); its fallback is the
+    projection (``qkv_proj``) and the producer for the layer's cache format (``m31_dep2ctx_nvfp4_producer`` /
+    ``m31_dep2ctx_fp8_qkv_insert``). Whether the producer writes the layer's caches at all is decided once
+    (``MiniMaxM3Attention.producer_takes_caches``); a layer whose cache layout it does not write runs the projection,
+    splits the packed rows and runs the unfused per-branch norm + RoPE (the attention core then writes the caches). A
+    compiled trace runs the same A1-or-projection + producer as one custom op (``minimax_m3_fused_sparse_qkv_producer``:
+    the trace cannot follow the cache manager's pointer access). This is rule 4's fused main kernel with a fallback of
+    several kernels, owned by one entry; it is not an ``OpWrapper`` yet (its parts are: the producers' and the
+    projection's references)."""
+    if _compiled_producer_applies(attn):
+        # Metadata stages these zero-copy views before compilation;
+        # tracing the cache manager's native pointer access is unsafe.
+        kv_cache, index_k_cache, kv_scale_cache = attn_metadata.msa_layer_cache_tensors[
+            attn.layer_idx
+        ]
+        q, idx_q = minimax_m3_fused_sparse_qkv_producer(
+            hidden_states,
+            position_ids,
+            kv_cache,
+            index_k_cache,
+            kv_scale_cache,
+            attn_metadata.msa_out_cache_loc,
+            attn.layer_idx_str,
+        )
+        return q, None, None, idx_q, None
+    if attn.producer_takes_caches(position_ids, attn_metadata):
+        # A1 where it takes these rows (its own choice: above 1024 rows on sm_107 with an NVFP4 main cache, outside
+        # the tuning pass), else the projection and the producer for the layer's cache format.
+        horizontal = attn._fused_fp8_qkv_indexer_norm_rope_kv_insert(
+            None, position_ids, attn_metadata, hidden_states=hidden_states
+        )
+        if horizontal is None:
+            horizontal = _packed_producer(
+                attn, attn.qkv_proj(hidden_states), position_ids, attn_metadata
             )
+        q, idx_q = horizontal
+        return q, None, None, idx_q, None
+    # The producer does not write this layer's caches (decided at the layer's first step with them): the projection,
+    # its rows split, the unfused per-branch norm + RoPE (the attention core writes the caches).
+    packed = attn.qkv_proj(hidden_states)
+    main_size = attn.q_size + 2 * attn.kv_size
+    packed_qkv, packed_idx_qk = packed.split(
+        [main_size, attn.index_q_size + attn.index_k_size], dim=-1
+    )
+    return _unfused_qkv(attn, position_ids, hidden_states, attn_metadata, packed_qkv, packed_idx_qk)
 
-        # When setup_aliases has chained the final norm into the last decoder
-        # layer (next_layer_layernorm = self.norm), the last layer's boundary
-        # step already applied it (fused or plain), so hidden_states is normed
-        # and this is skipped. The fallback covers paths that never ran
-        # setup_aliases (e.g. standalone unit tests): there the last layer
-        # returns the unnormed (hidden_states, residual) pair and the final
-        # add+RMSNorm is applied here.
-        if self.layers[-1].next_layer_layernorm is None:
-            hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+
+def _packed_producer(
+    attn: "MiniMaxM3Attention",
+    packed: torch.Tensor,
+    position_ids: torch.IntTensor,
+    attn_metadata: AttentionMetadata,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The horizontal producer on the packed projection of a layer whose caches it writes (decided once). Its
+    per-step checks failing here means the step's own operands broke that decision (e.g. too few cache slots), which
+    is an engine fault: it raises instead of running another path."""
+    horizontal = attn._fused_fp8_qkv_indexer_norm_rope_kv_insert(
+        packed, position_ids, attn_metadata
+    )
+    if horizontal is None:
+        raise RuntimeError(
+            f"MiniMax-M3.1 dep2ctx layer {attn.layer_idx}: the horizontal producer declined a step although it "
+            "writes this layer's caches (decided at the layer's first step with them)"
+        )
+    return horizontal
+
+
+def _unfused_qkv(
+    attn: "MiniMaxM3Attention",
+    position_ids: torch.IntTensor,
+    hidden_states: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+    packed_qkv: Optional[torch.Tensor],
+    packed_idx_qk: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The sparse attention's inputs without the fused horizontal producer: the main and the index branches are
+    projected (or split from the packed projection), normed and roped separately on two streams; (q, k, v, index-q,
+    index-k) for the attention core, which writes the caches and runs the selection and the FMHA."""
+
+    # Project, norm, and apply RoPE for the compatibility/fallback main and
+    # index branches. Both read only hidden_states and write disjoint
+    # outputs, so they overlap on the aux stream and join before attention.
+    def _main_norm_rope():
+        qkv = packed_qkv if packed_qkv is not None else attn.qkv_proj(hidden_states)
+        return attn.main_qk_norm_rope(qkv, position_ids)
+
+    def _index_norm_rope():
+        """Project and normalize index queries, with RoPE and cache updates."""
+        idx_qk = packed_idx_qk if packed_idx_qk is not None else attn.index_qk_proj(hidden_states)
+        return attn.index_qk_norm_rope(idx_qk, position_ids, attn_metadata)
+
+    (q, k, v), (idx_q, idx_k) = maybe_execute_in_parallel(
+        _main_norm_rope,
+        _index_norm_rope,
+        attn.ln_events[0],
+        attn.ln_events[1],
+        attn.aux_stream,
+        disable_on_compile=True,
+    )
+
+    return q, k, v, idx_q, idx_k
+
+
+def _moe(
+    moe: "MiniMaxM3MoE",
+    hidden_states: torch.Tensor,
+    all_rank_num_tokens: Optional[List[int]],
+    lora_params: Optional[dict],
+    moe_inputs: _MoeInputs,
+    fold: bool,
+) -> Tuple[torch.Tensor, Optional[Tuple[MegaMoEDeferredTopkReduce, torch.Tensor]]]:
+    """The MoE of one layer on its boundary's normed rows: the router, the routed experts and the shared expert, and
+    their sum. Returns (output, parked): with ``fold`` armed and a deferred top-k reduce whose plane the fold takes,
+    the output is the shared rows and ``parked`` the unreduced pair for the next boundary (DEP2CTX_TOPK_FOLD).
+
+    ``moe_inputs`` is what the boundary wrote for these rows (the router's FP32 rows, the experts' NVFP4 input, the
+    MegaMoE stage). A left-out BF16 norm (DEP2CTX_NORMQ_STAGE_DROP_NORM) lives only for this call: a reader that misses
+    its quantized copy materializes it first."""
+    # DEP2CTX_BCG_PAD_MASK: first, so the seat (_normq_stage_seat) and the backend's own staging take it.
+    moe.pad_rows_hand_over(hidden_states.shape[0])
+    stage = moe_inputs.stage
+    if stage is None:  # this step's input: the boundary staged nothing (a short / captured step)
+        return _moe_compute(
+            moe, hidden_states, all_rank_num_tokens, lora_params, moe_inputs, None, fold
+        )
+    try:
+        if lora_params:  # optional argument: a LoRA step reads the BF16 norm
+            _NORMQ_DROPPED.materialize(hidden_states)
+            stage = None
+        return _moe_compute(
+            moe, hidden_states, all_rank_num_tokens, lora_params, moe_inputs, stage, fold
+        )
+    finally:
+        _NORMQ_DROPPED.clear()
+
+
+def _moe_compute(
+    moe: "MiniMaxM3MoE",
+    hidden_states: torch.Tensor,
+    all_rank_num_tokens: Optional[List[int]],
+    lora_params: Optional[dict],
+    moe_inputs: _MoeInputs,
+    normq_stage: Optional[_NormqStage],
+    fold: bool,
+) -> Tuple[torch.Tensor, Optional[Tuple[MegaMoEDeferredTopkReduce, torch.Tensor]]]:
+    """The router, the routed experts and the shared expert (see ``_moe``)."""
+    router_f32 = moe_inputs.router_f32
+    experts_input, output_dtype = hidden_states, None
+    # This step's input: the boundary wrote the experts' NVFP4 input (a LoRA step reads the BF16 rows).
+    if moe_inputs.fp4 is not None and not lora_params:
+        experts_input, output_dtype = moe_inputs.fp4, hidden_states.dtype
+
+    def _compute_routed_output():
+        if router_f32 is None:
+            _NORMQ_DROPPED.materialize(hidden_states)
+        router_logits = (
+            torch.nn.functional.linear(router_f32, moe.gate.weight)
+            if router_f32 is not None
+            else moe.gate(hidden_states)
+        )
+        if normq_stage is not None:
+            moe._normq_stage_seat(normq_stage, hidden_states, router_logits)
+        moe.enable_runner_cache()
+        return moe.experts(
+            experts_input,
+            router_logits,
+            all_rank_num_tokens=all_rank_num_tokens,
+            use_dp_padding=False,
+            lora_params=lora_params,
+            **({"output_dtype": output_dtype} if output_dtype is not None else {}),
+        )
+
+    def _compute_shared_output():
+        return moe.shared_experts(hidden_states, lora_params=lora_params)
+
+    if moe.shared_experts is None:  # model structure: no shared expert
+        return _compute_routed_output(), None
+    _ctx_moe_tail_request(moe, hidden_states, all_rank_num_tokens, lora_params)
+    routed_output, shared_output = maybe_execute_in_parallel(
+        _compute_routed_output,
+        _compute_shared_output,
+        moe.event_dict[EventType.Main],
+        moe.event_dict[EventType.MoeShared],
+        moe.aux_stream,
+        disable_on_compile=True,
+    )
+    # Attention DP: the routed and shared outputs are this rank's rows, so nothing is reduced; the sum is in place
+    # into the shared output (with the deferred top-k reduce where the launch left it, DEP2CTX_TOPK_FOLD).
+    return _ctx_moe_tail_add(routed_output, shared_output, fold)
 
 
 def _load_index_qk_proj_weights(model: nn.Module, weights) -> None:
@@ -5315,7 +4765,7 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
     ) -> None:
         # compressed-tensors NVFP4 experts (MiniMax-M3.1) load under the modelopt names.
         weights = convert_compressed_tensors_nvfp4_weights(weights)
-        # Pack the opt-in five-way projection with MiniMax-specific TP
+        # Pack the configured five-way projection with MiniMax-specific TP
         # sharding before the generic mapper handles the compatibility path.
         packed_projection_modules = _load_qkv_index_proj_weights(self, weights)
         _load_index_qk_proj_weights(self, weights)
@@ -5348,64 +4798,53 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
                 )
 
     def setup_aliases(self) -> None:
-        """Chain each decoder layer's next_layer_layernorm: the next layer's input_layernorm, or the final model norm
-        for the last layer, applied at the layer's output boundary.
+        """Install the load-time forms of the dep2ctx items on the loaded modules (after weight load).
 
-        Wired after weight load (the generic loader skips next_layer_layernorm aliases).
+        The Targets apply each layer's output boundary with the next layer's input_layernorm, or the final model norm
+        after the last layer (model structure), so no per-layer alias is wired.
         """
         super().setup_aliases()
         layers = self.model.layers
-        num_layers = len(layers)
-        for idx, layer in enumerate(layers):
-            if idx == num_layers - 1:
-                layer.next_layer_layernorm = self.model.norm
-            else:
-                layer.next_layer_layernorm = layers[idx + 1].input_layernorm
-            layer._normq_feeds_mxfp8 = idx != num_layers - 1
         # DEP2CTX_NORMQ consumers: every MXFP8 linear takes a published activation for its own input.
         for module in self.modules():
             if type(getattr(module, "quant_method", None)) is MXFP8LinearMethod:
                 module.quant_method.__class__ = _NormqMXFP8LinearMethod
         # DEP2CTX_SWIGLU_MXFP8 (#5): swigluoai MLPs at the kernel's constants whose down_proj is a DEP2CTX_NORMQ
         # consumer.
-        if _SWIGLU_MXFP8:
-            for module in self.modules():
-                if (
-                    type(module) is GatedMLP
-                    and type(getattr(module.down_proj, "quant_method", None))
-                    is _NormqMXFP8LinearMethod
-                    and module.activation is torch.nn.functional.silu
-                    and (module.swiglu_alpha, module.swiglu_beta, module.swiglu_limit)
-                    == (1.702, 1.0, 7.0)
-                ):
-                    module.__class__ = _SwigluMxfp8GatedMLP
+        for module in self.modules():
+            if (
+                type(module) is GatedMLP
+                and type(getattr(module.down_proj, "quant_method", None)) is _NormqMXFP8LinearMethod
+                and module.activation is torch.nn.functional.silu
+                and (module.swiglu_alpha, module.swiglu_beta, module.swiglu_limit)
+                == (1.702, 1.0, 7.0)
+            ):
+                module.__class__ = _SwigluMxfp8GatedMLP
         # DEP2CTX_SPARSE_OUT (#20629 NVFP4_OUT_IN_PLACE): the NVFP4 sparse prefill's MSA combine writes the
         # attention output in place (msa_prefill: msa_sparse_out_in_place, bitwise the copied result) when the loaded
-        # MSA build accepts a caller-owned output. Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_SPARSE_OUT=1.
-        if not m31_disabled("DEP2CTX_SPARSE_OUT"):
-            for layer in layers:
-                layer.self_attn.attn.msa_sparse_out_in_place = True
-            # DEP2CTX_COMBINE_MXFP8 (#7): the in-place combine also writes o_proj's MXFP8 input (msa_prefill:
-            # msa_sparse_out_mxfp8_sink, bitwise mxfp8_quantize(out, True)) when the loaded MSA build takes o_fp8 /
-            # sf_out (the old NVFP4 sparse func, or the E4M3X / BF16X fork's combine); o_proj then skips its quantize.
-            # Default ON (exact: bitwise the stock quantize). Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_COMBINE_MXFP8=1.
-            if not m31_disabled("DEP2CTX_COMBINE_MXFP8"):
-                for layer in layers:
-                    if (
-                        type(getattr(layer.self_attn.o_proj, "quant_method", None))
-                        is _NormqMXFP8LinearMethod
-                    ):
-                        layer.self_attn.attn.msa_sparse_out_mxfp8_sink = _C1_SINK
+        # MSA build accepts a caller-owned output.
+        for layer in layers:
+            layer.self_attn.attn.msa_sparse_out_in_place = True
+        # DEP2CTX_COMBINE_MXFP8 (#7): the in-place combine also writes o_proj's MXFP8 input (msa_prefill:
+        # msa_sparse_out_mxfp8_sink, bitwise mxfp8_quantize(out, True)) when the loaded MSA build takes o_fp8 /
+        # sf_out (the old NVFP4 sparse func, or the E4M3X / BF16X fork's combine); o_proj then skips its quantize.
+        # Exact: bitwise the stock quantize.
+        for layer in layers:
+            if (
+                type(getattr(layer.self_attn.o_proj, "quant_method", None))
+                is _NormqMXFP8LinearMethod
+            ):
+                layer.self_attn.attn.msa_sparse_out_mxfp8_sink = _C1_SINK
         # DEP2CTX_SCHED_LPT (R1-SCHED): the NVFP4 sparse prefill's k2q CSR schedule runs its work items
         # heaviest first (msa_prefill: msa_k2q_schedule_order, MSA build_k2q_csr schedule_order="lpt") when the
         # loaded MSA build accepts it. Exact: the order only changes which CTA runs which item (no cross-CTA
         # reduction; every partial lands at its CSR position); re-prove if the forward gains cross-CTA atomics.
-        # Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_SCHED_LPT=1.
-        if not m31_disabled("DEP2CTX_SCHED_LPT"):
-            for layer in layers:
-                layer.self_attn.attn.msa_k2q_schedule_order = "lpt"
-                # DEP2CTX_K2Q_LPT_REUSE: the LPT build on msa_prefill's reused per-step CSR workspace.
-                layer.self_attn.attn.msa_k2q_lpt_reuse = _K2Q_LPT_REUSE
+        for layer in layers:
+            layer.self_attn.attn.msa_k2q_schedule_order = "lpt"
+            # DEP2CTX_K2Q_LPT_REUSE: the LPT-ordered k2q CSR build runs on msa_prefill's per-step workspace (sized
+            # once, reused by every layer) instead of allocating six buffers and re-sizing the schedule per layer.
+            # Same kernels and arguments, so the same bytes.
+            layer.self_attn.attn.msa_k2q_lpt_reuse = True
 
 
 def _strip_language_model_prefix(
@@ -5440,13 +4879,45 @@ def _strip_language_model_prefix(
     return text_weights, ignored
 
 
+def _check_boundary_norms(layers) -> None:
+    """At load: every layer-boundary norm the boundary op serves (each layer's post-attention norm and the next layer's
+    input norm) is the engine RMSNorm's plain form, whose ``norm(x, residual)`` is FlashInfer's fused add + RMSNorm:
+    the kernel ``m31_dep2ctx_boundary_norm`` launches itself below its fused pass's floor. A norm built or later armed
+    otherwise (a quant scale, Gemma, the cuda.tile kernel, no FlashInfer) would make the op compute something else."""
+    from tensorrt_llm._torch.modules import rms_norm as _rms_norm
+
+    bad = []
+    for i, layer in enumerate(layers):
+        norms = [("post_attention_layernorm", layer.post_attention_layernorm)]
+        if i > 0:
+            norms.append(("input_layernorm", layer.input_layernorm))
+        for name, norm in norms:
+            plain = (
+                _rms_norm.IS_FLASHINFER_AVAILABLE
+                and isinstance(norm, RMSNorm)
+                and not norm.use_gemma
+                and not norm.use_cuda_tile
+                and not norm.return_hp_output
+                and not norm.fp8_per_token_out
+                and norm.fp8_scale is None
+                and (not norm.is_nvfp4 or norm.nvfp4_scale is None)
+            )
+            if not plain:
+                bad.append(f"layer {i} {name}")
+    if bad:
+        raise RuntimeError(
+            "MiniMax-M3.1 dep2ctx: the boundary op serves only plain RMSNorms on FlashInfer; not plain: "
+            + ", ".join(bad)
+        )
+
+
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, attention DP 2 + EP2 experts, text only.
 
     The disaggregated CTX role (tp 2, moe_ep 2, attention DP on): each rank runs the attention, the dense MLPs and the
     shared expert at full width on its own requests, and the routed experts exchange tokens over EP2 inside the MoE.
-    No layer boundary reduces across ranks. The model is the tp2ctx target's (see the header), with its context items
-    behind ``TRTLLM_M31_DISABLE_<ID>`` (``m31_switches``).
+    No layer boundary reduces across ranks. The model is the tp2ctx target's (see the header) with its context
+    items.
 
     The checkpoint declares the vision-language wrapper: weights load as the built-in VL class loads its text
     stream (vision branches split off and dropped, ``language_model.`` stripped), and a request carrying image or
@@ -5456,9 +4927,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
     # The DSpark draft window ships with the context KV in disaggregated serving; the step loop is otherwise the
     # built-in model's. DEP2CTX_PROXY_Q128: the prefill proxy (indexer max-score) plan uses 128-row query tiles with 4
     # KV splits on steps whose longest query span exceeds 128 rows (MSA maxscore_qo_tile: the same score table bits;
-    # the OnlyScore proxy modes are native on SM107). Kill switch TRTLLM_M31_DISABLE_DEP2CTX_PROXY_Q128=1. The
-    # late-compile detector arms after warmup, as on the generation targets: the server marks ready and logs any
-    # compile after it.
+    # the OnlyScore proxy modes are native on SM107). The late-compile detector arms after warmup, as on the generation
+    # targets: the server marks ready and logs any compile after it.
     # Built for this engine: a requested hook it does not have is classified and dropped (runtime_hooks_compat).
     runtime_hooks = runtime_hooks_compat.build(
         dict(
@@ -5469,39 +4939,26 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
             # The windowed draft pool's sizing and resize fixes.
             draft_pool_fixes=True,
             late_compile_detect=True,
-            # DEP2CTX_BCG_LARGE: the breakable prefill buckets above 4096; the kill switch caps the list at 4096.
-            prefill_capture_extra_num_tokens=_ppr.DEP2CTX_BCG_GRID if _BCG_LARGE else (),
+            # DEP2CTX_BCG_LARGE: the breakable prefill buckets above 4096.
+            prefill_capture_extra_num_tokens=_ppr.DEP2CTX_BCG_GRID,
             prefill_capture_extra_min_top=_BCG_BASE_MAX,
-            prefill_capture_max_num_tokens=None if _BCG_LARGE else _BCG_BASE_MAX,
-            # DEP2CTX_A1_FUSED_IN_BCG: the pointer guard's notes end with the graphs that baked them.
-            prefill_graphs_released=_bcg_graphs_released if _A1_FUSED_IN_BCG else None,
+            prefill_capture_max_num_tokens=None,
         ),
         msa=dict(
-            prefill_proxy_qo_tile=None if m31_disabled("DEP2CTX_PROXY_Q128") else 128,
-            prefill_proxy_kv_splits=None if m31_disabled("DEP2CTX_PROXY_Q128") else 4,
+            prefill_proxy_qo_tile=128,
+            prefill_proxy_kv_splits=4,
         ),
         target=__name__,
     )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
-        assert torch.cuda.get_device_capability() == _SM, (
-            f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
-            f"{''.join(map(str, torch.cuda.get_device_capability()))}"
-        )
-        mapping = model_config.mapping
-        if mapping.tp_size > 1 and not mapping.enable_attention_dp:
-            raise ValueError(
-                f"the MiniMax-M3.1 dep2ctx target runs attention DP (no TP all-reduce); got tp {mapping.tp_size} "
-                "with attention DP off"
-            )
-        # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
+        # The CuTe DSL kernels' exported objects serve this process from here on (switches TRTLLM_M31_CUTE_AOT_DIR /
+        # _EXPORT_DIR / _DISABLE, read by the family's cute_aot). Why it exists: loading an exported object skips the
+        # in-process CuTe DSL compile of each kernel at load (the same kernel source under the same key: the same
+        # device code). Off by default: without TRTLLM_M31_CUTE_AOT_DIR every kernel compiles in-process. When to turn
+        # it on: to cut the load time of a deployment whose objects were exported (TRTLLM_M31_CUTE_AOT_EXPORT_DIR) by a
+        # process with the same toolchain and CuTe DSL settings; _DISABLE forces the in-process compile again.
         cute_aot.arm()
-        if _A1_FUSED_IN_BCG_REQUESTED and not _A1_FUSED_IN_BCG:
-            logger.info_once(
-                f"{_BCG_PTRS_WHAT} not taken: this engine does not release prefill graphs to the model; stock "
-                "projection under capture",
-                key="dep2ctx_a1_fused_in_bcg",
-            )
         super().__init__(model_config)
         # DEP2CTX_TSEL (#20629 TILE_SELECT): the prefill top-16 select as the tile select, on every layer's MSA indexer.
         _tsel.register(self)
@@ -5510,23 +4967,11 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         # DEP2CTX_BCG_PAD_MASK: the step's pad-row mask, sized for the largest prefill step.
         self._pad_rows = _ppr.PrefillPadRows(
             int(getattr(model_config, "max_num_tokens", 0) or 0),
-            enabled=_BCG_PAD_MASK,
             tag="[M3.1 dep2ctx] DEP2CTX_BCG_PAD_MASK",
             in_graph=is_in_breakable_cuda_graph,
         )
         self._bcg_reserved_logged: set = set()
-        self._wire_pointer_guard()
         self._dspark_prefill: Dict[str, bool] = {}
-
-    def _wire_pointer_guard(self) -> None:
-        """DEP2CTX_A1_FUSED_IN_BCG (S4): this model's own pointer guard, shared by its attention layers (their captures
-        note into it), checked by its outer forward and reset by its graph release, so two live instances never
-        compare or reset each other's notes."""
-        self._bcg_ptrs = _bcg_ptr_guard.StaticPointerGuard(_BCG_PTRS_WHAT)
-        for layer in self.model.layers:
-            attention = getattr(layer, "self_attn", None)
-            if isinstance(attention, MiniMaxM3Attention):
-                attention._bcg_ptrs = self._bcg_ptrs
 
     def cache_derived_state(self) -> None:
         """Connect the MoE blocks to the pad-row mask and allocate it (idempotent, the loader may call it twice),
@@ -5536,27 +4981,22 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         K / V store per chunk through the decode store's C++ op (ops/dspark/dspark_prefill_store; bitwise the
         stock precompute_context_kv + paged append; the stock lines for any chunk it declines), with the lean drafter
         glue and the k_norm weight fold. This role runs no generation branch, so the process-wide fold is this store's
-        alone (the install leaves it alone if a decode store is ever installed on this worker too). Kill switches:
-        TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE=1 (nothing installed), TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE=1,
-        TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE_FOLD=1, TRTLLM_M31_DISABLE_DSPARK_CTX_STORE_CPP=1 (the op). Only the
-        first restores the stock launches as well as the stock bytes."""
+        alone (the install leaves it alone if a decode store is ever installed on this worker too)."""
         super().cache_derived_state()
+        _check_boundary_norms(self.model.layers)
         wired, left_out = _ppr.wire(self.model.layers, self._pad_rows)
+        for layer in self.model.layers:
+            moe = getattr(layer, "block_sparse_moe", None)
+            if moe is not None and moe.pad_rows_hand_over is None:
+                moe.pad_rows_hand_over = _no_pad_mask
         param = next(self.parameters(), None)
         if param is not None and param.device.type == "cuda":
             self._pad_rows.allocate(param.device)
-        if not _BCG_PAD_MASK:
-            state = "off (TRTLLM_M31_DISABLE_DEP2CTX_BCG_PAD_MASK=1 or _K3=1)"
-        else:
-            state = f"on {wired} MoE layers" + (f" ({left_out})" if left_out else "")
+        state = f"on {wired} MoE layers" + (f" ({left_out})" if left_out else "")
         logger.info_once(f"[M3.1 dep2ctx] DEP2CTX_BCG_PAD_MASK {state}", key="dep2ctx_bcg_pad_mask")
         logger.info_once(
             "[M3.1 dep2ctx] DEP2CTX_BCG_LARGE "
-            + (
-                f"buckets {list(_ppr.DEP2CTX_BCG_GRID)} (breakable backend, up to max_num_tokens)"
-                if _BCG_LARGE
-                else f"off: prefill capture capped at {_BCG_BASE_MAX} (TRTLLM_M31_DISABLE_DEP2CTX_BCG_LARGE=1 or _K3=1)"
-            )
+            + f"buckets {list(_ppr.DEP2CTX_BCG_GRID)} (breakable backend, up to max_num_tokens)"
             + (
                 f"; memory_reserved {torch.cuda.memory_reserved() / 2**30:.2f} GiB"
                 if param is not None and param.device.type == "cuda"
@@ -5567,7 +5007,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         self._dspark_prefill = _dps.install(
             getattr(self, "spec_worker", None),
             getattr(self, "draft_model", None),
-            disabled=m31_disabled,
         )
         logger.info(f"[M3.1 dep2ctx] DEP2CTX_DSPARK_STORE {_dps.engagement(self._dspark_prefill)}")
 
@@ -5607,11 +5046,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         # included (BCG swaps only the decoder body), so the mask a replay reads is written here, before the body.
         tokens = input_ids if input_ids is not None else inputs_embeds
         graphed = is_in_breakable_cuda_graph()
-        if graphed:
-            # DEP2CTX_A1_FUSED_IN_BCG (S4): this forward replays the body, whose first captured segment already writes
-            # the KV cache through the addresses noted at capture. Re-read every noted layer's first: a moved buffer
-            # raises before any segment replays.
-            self._bcg_ptrs.check(_a1_bcg_ptr_reader(attn_metadata))
         self._pad_rows.begin(
             int(attn_metadata.num_tokens),
             int(tokens.shape[0]),
@@ -5630,7 +5064,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
             )
         finally:
             self._pad_rows.end()
-        if graphed and _BCG_LARGE and tokens.is_cuda and len(self._bcg_reserved_logged) < 64:
+        if graphed and tokens.is_cuda and len(self._bcg_reserved_logged) < 64:
             # DEP2CTX_BCG_LARGE receipt: the allocator's reserved bytes after the first replay of each bucket.
             rows = int(tokens.shape[0])
             if rows not in self._bcg_reserved_logged:

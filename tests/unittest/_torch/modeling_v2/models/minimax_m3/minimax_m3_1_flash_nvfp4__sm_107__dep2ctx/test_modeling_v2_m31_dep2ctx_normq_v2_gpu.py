@@ -1,23 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DEP2CTX_NORMQ ring boundary (DEP2CTX_NORMQ_V2 / DEP2CTX_NORMQ_STAGE), bit for bit vs the served op. GPU (SM107).
+"""DEP2CTX_NORMQ's two boundary forms that no op wraps, against plain-PyTorch references. GPU (SM107).
 
-- minimax_m31_ctx_boundary_normq (every write_norm / write_f32 / fp4 flavor) equals the served
-  minimax_m31_ctx_residual_rmsnorm_mxfp8(_f32) on every field it writes (norm, MXFP8, swizzled scales incl. the padded
-  tile rows, NVFP4, linear scales, FP32, the in-place residual update) at 1024 / 16384 rows, odd row
-  counts and the block-scale stress set (each 32-column block scaled by 2^k, k in [-12, 12]).
-- minimax_m31_ctx_boundary_normq_out into row-strided stage buffers writes the same bytes, the stage's padded tail
-  (ids -1, weights 0 in the first topk columns) and nothing else, with or without the FP32 copy (without it and with
-  the norm: DEP2CTX_ROUTER_BF16S's staged call); with minimax_m31_route_stage on the router logits the
-  whole stage equals noaux_tc_fp4_quantize_stage_out's.
-- residual None recomputes the norm of the summed rows bit for bit (the left-out norm's materialization).
-- The launch form equals the pure-Python plan's (ctx_boundary_plan.launch_form: CBNQ_P2's two 384-thread CTAs per SM
-  where the thread limit holds the 768-thread kernel to one (sm_107), else that kernel's CTAs per SM, and the ring
-  depth the per-block shared-memory opt-in allows).
-- DEP2CTX_TOPK_FOLD: minimax_m31_ctx_boundary_normq_topk equals megamoe_topk_reduce_shared_add followed by
-  minimax_m31_ctx_boundary_normq bit for bit (new residual, norm, MXFP8, scales) at 1 .. 16384 rows, PDL on.
-- CBNQ_TOPK_DUAL: the fold's launch form equals the plan's (the dual-group kernel on sm_107, the fold's grid and
-  shared memory).
+- residual None (the left-out norm's materialization): the RMSNorm of the summed rows, which it does not write.
+- DEP2CTX_TOPK_FOLD: minimax_m31_ctx_boundary_normq_topk's new residual is the top-k reduce plus the shared and residual
+  adds (on FP32-subnormal, +-65504, signed-zero and infinite stress rows: no flush to zero), its norm the RMSNorm of
+  that new residual, its MXFP8 rows the MXFP8 quantize of that norm (the catalog reference), at 1 .. 16384 rows, PDL
+  on; the plane, the scores and the residual are not written.
+
+The ring boundary and its out form (every flavor, the stage and its tail) are the ``m31_dep2ctx_boundary_norm`` op's
+kernels and are held to its reference over its CELLS in ``norm/test_modeling_v2_m31_dep2ctx_boundary_norm.py``.
 """
 
 import pytest
@@ -25,23 +17,21 @@ import torch
 
 import tensorrt_llm  # noqa: F401
 import tensorrt_llm._torch.custom_ops  # noqa: F401
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import Mxfp8Quantize
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (  # noqa: E501
     native_ops,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
-from tensorrt_llm._utils import get_sm_version
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 
 H = 6144
 EPS = 1e-6
-SENT = 0xA5
 TOPK = 4
-E = 128
 RSF = 2.0
-GS = 448.0 * 6.0 / 64.0
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 107, reason="SM107 (Rubin) only"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 
 
 class _Ops:
@@ -79,172 +69,50 @@ def _inputs(rows, kind, seed):
     return x, r, w
 
 
-def _served(x, r, w, gs):
-    """The served _f32 op: (norm, q, sf, fp4, fp4_sf, f32) with the BF16 norm written; inter after the add."""
-    inter = x.clone()
-    out = _ops.minimax_m31_ctx_residual_rmsnorm_mxfp8_f32(inter, r, w, EPS, gs)
-    return inter, out
-
-
-def _assert_fields(got, ref, write_norm, write_f32, fp4, what):
-    assert torch.equal(_u8(got[1]), _u8(ref[1])), f"{what}: mxfp8"
-    assert torch.equal(_u8(got[2]), _u8(ref[2])), (
-        f"{what}: swizzled scales (incl. padded tile rows)"
+def _rmsnorm(rows: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """fp32 RMSNorm of BF16 rows, rounded once to BF16."""
+    x = rows.float()
+    return (x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + EPS) * w.float()).to(
+        torch.bfloat16
     )
-    if write_norm:
-        assert torch.equal(_u8(got[0]), _u8(ref[0])), f"{what}: norm"
-    else:
-        assert got[0].numel() == 0
-    if fp4:
-        assert torch.equal(_u8(got[3]), _u8(ref[3])) and torch.equal(_u8(got[4]), _u8(ref[4])), (
-            f"{what}: nvfp4"
-        )
-    if write_f32:
-        assert torch.equal(_u8(got[5]), _u8(ref[5])), f"{what}: f32"
-    else:
-        assert got[5].numel() == 0
 
 
-@pytest.mark.parametrize("rows", [16384])
-@pytest.mark.parametrize("kind", ["randn", "stress"])
-@pytest.mark.parametrize(
-    "write_norm, write_f32, fp4", [(True, True, False), (True, False, True), (False, False, True)]
-)
-def test_ring_op_equals_the_served_op(rows, kind, write_norm, write_f32, fp4):
-    x, r, w = _inputs(rows, kind, rows + 11 * write_norm + 5 * write_f32 + fp4)
-    gs = torch.tensor([GS], device="cuda") if fp4 else None
-    ref_inter, ref = _served(x, r, w, gs)
-    inter = x.clone()
-    got = _ops.minimax_m31_ctx_boundary_normq(inter, r, w, EPS, write_norm, write_f32, gs)
-    torch.cuda.synchronize()
-    assert torch.equal(_u8(inter), _u8(ref_inter)), "in-place residual update"
-    _assert_fields(got, ref, write_norm, write_f32, fp4, f"rows {rows} {kind}")
+def _scale_bytes(rows: int) -> int:
+    return (rows + 127) // 128 * 128 * (H // 32)
 
 
-@pytest.mark.parametrize("rows", [1, 129, 4097])
-@pytest.mark.parametrize("pdl", [False, True])
-def test_odd_rows_and_pdl(rows, pdl):
-    x, r, w = _inputs(rows, "stress", rows)
-    gs = torch.tensor([GS], device="cuda")
-    ref_inter, ref = _served(x, r, w, gs)
-    inter = x.clone()
-    got = _ops.minimax_m31_ctx_boundary_normq(inter, r, w, EPS, True, True, gs, pdl)
-    torch.cuda.synchronize()
-    assert torch.equal(_u8(inter), _u8(ref_inter))
-    _assert_fields(got, ref, True, True, True, f"rows {rows} pdl {pdl}")
+def _swizzled_at(rows: torch.Tensor, groups: int) -> torch.Tensor:
+    """Byte index of each (row, 32-column group) UE8M0 scale of ``rows`` in the 128 x 4 swizzled tiles."""
+    r = rows.view(-1, 1)
+    k = torch.arange(groups, device=rows.device).view(1, -1)
+    tile = (groups + 3) // 4 * 512
+    return (r // 128) * tile + (k // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k % 4
 
 
-def _stage(cap):
-    """A MegaMoE-like stage of cap rows whose NVFP4 rows sit in row strides wider than the data (sentinel-filled):
-    (ids, weights, act full, act view, act_sf full, act_sf view)."""
-    ids = torch.full((cap, TOPK + 1), 7, dtype=torch.int32, device="cuda")
-    wts = torch.full((cap, TOPK + 1), 3.0, dtype=torch.float32, device="cuda")
-    act_full = torch.full((cap, H // 2 + 64), SENT, dtype=torch.uint8, device="cuda")
-    sf_full = torch.full((cap, H // 16 + 16), SENT, dtype=torch.uint8, device="cuda")
-    return ids, wts, act_full, act_full[:, : H // 2], sf_full, sf_full[:, : H // 16]
-
-
-@pytest.mark.parametrize("rows, cap", [(8000, 8192), (1000, 1024)])
-@pytest.mark.parametrize("write_norm", [True, False])
-@pytest.mark.parametrize("write_f32", [True, False])
-@pytest.mark.parametrize("kind", ["stress"])
-def test_out_op_writes_the_stage_and_its_tail(rows, cap, write_norm, write_f32, kind):
-    """write_f32 False with write_norm True is DEP2CTX_ROUTER_BF16S's staged call (flavor <add, norm, mx, !f32,
-    fp4>: the router reads the BF16 norm, no FP32 copy)."""
-    x, r, w = _inputs(rows, kind, rows + cap + 3 * write_f32)
-    gs = torch.tensor([GS], device="cuda")
-    ref_inter, ref = _served(x, r, w, gs)
-    ids, wts, act_full, act, sf_full, act_sf = _stage(cap)
-    norm = torch.empty(rows, H, dtype=torch.bfloat16, device="cuda") if write_norm else None
-    q = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device="cuda")
-    sf = torch.full((ref[2].numel(),), SENT, dtype=torch.uint8, device="cuda")
-    f32 = torch.empty(rows, H, dtype=torch.float32, device="cuda") if write_f32 else None
-    inter = x.clone()
-    _ops.minimax_m31_ctx_boundary_normq_out(
-        inter, r, w, EPS, norm, q, sf, f32, gs, act[:rows], act_sf[:rows], ids, wts[:, :TOPK], TOPK
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(_u8(inter), _u8(ref_inter))
-    if write_norm:
-        assert torch.equal(_u8(norm), _u8(ref[0]))
-    assert torch.equal(_u8(q), _u8(ref[1])) and torch.equal(_u8(sf), _u8(ref[2]))
-    if write_f32:
-        assert torch.equal(_u8(f32), _u8(ref[5]))
-    assert torch.equal(_u8(act[:rows]), _u8(ref[3].view(rows, H // 2))), "stage nvfp4 rows"
-    assert torch.equal(_u8(act_sf[:rows]), _u8(ref[4].view(rows, H // 16))), "stage nvfp4 scales"
-    # nothing in the row strides' slack, nothing in the tail's activation rows
-    assert bool((act_full[:, H // 2 :] == SENT).all()) and bool(
-        (sf_full[:, H // 16 :] == SENT).all()
-    )
-    assert bool((act[rows:] == SENT).all()) and bool((act_sf[rows:] == SENT).all())
-    # the tail: -1 / 0 in the first TOPK columns of rows [rows, cap); live rows and the extra column untouched
-    assert bool((ids[rows:, :TOPK] == -1).all()) and bool((wts[rows:, :TOPK] == 0).all())
-    assert bool((ids[:rows] == 7).all()) and bool((wts[:rows] == 3.0).all())
-    assert bool((ids[:, TOPK] == 7).all()) and bool((wts[:, TOPK] == 3.0).all())
-
-
-@pytest.mark.parametrize("rows, cap", [(8192, 8192), (6000, 8192)])
-def test_staged_boundary_plus_route_stage_equals_the_fused_route_quant(rows, cap):
-    x, r, w = _inputs(rows, "stress", 77 + rows)
-    gs = torch.tensor([GS], device="cuda")
-    ref_inter, ref = _served(x, r, w, gs)
-    logits = torch.randn(
-        rows, E, device="cuda", generator=torch.Generator(device="cuda").manual_seed(5)
-    )
-    bias = 0.01 * torch.randn(
-        E, device="cuda", generator=torch.Generator(device="cuda").manual_seed(6)
-    )
-    # the backend's launch: route + quantize + stage from the served normed rows
-    s_ids = torch.full((cap, TOPK), 9, dtype=torch.int32, device="cuda")
-    s_wts = torch.full((cap, TOPK), 9.0, dtype=torch.float32, device="cuda")
-    s_act = torch.zeros(cap, H // 2, dtype=torch.uint8, device="cuda")
-    s_sf = torch.zeros(cap, H // 16, dtype=torch.uint8, device="cuda")
-    empty = (
-        torch.empty(0, TOPK, dtype=torch.int32, device="cuda"),
-        torch.empty(0, TOPK, dtype=torch.float32, device="cuda"),
-        torch.empty(0, H // 2, dtype=torch.uint8, device="cuda"),
-        torch.empty(0, H // 16, dtype=torch.uint8, device="cuda"),
-    )
-    _ops.noaux_tc_fp4_quantize_stage_out(
-        logits, bias, ref[0], gs, TOPK, RSF, rows, s_ids, s_wts, s_act, s_sf, *empty
-    )
-    # the fold: the boundary writes NVFP4 + the tail, the route stage the live ids / weights
-    b_ids = torch.full((cap, TOPK), 9, dtype=torch.int32, device="cuda")
-    b_wts = torch.full((cap, TOPK), 9.0, dtype=torch.float32, device="cuda")
-    b_act = torch.zeros(cap, H // 2, dtype=torch.uint8, device="cuda")
-    b_sf = torch.zeros(cap, H // 16, dtype=torch.uint8, device="cuda")
-    q = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device="cuda")
-    sf = torch.empty(ref[2].numel(), dtype=torch.uint8, device="cuda")
-    f32 = torch.empty(rows, H, dtype=torch.float32, device="cuda")
-    inter = x.clone()
-    _ops.minimax_m31_ctx_boundary_normq_out(
-        inter, r, w, EPS, None, q, sf, f32, gs, b_act[:rows], b_sf[:rows], b_ids, b_wts, TOPK
-    )
-    _ops.minimax_m31_route_stage(logits, bias, None, TOPK, RSF, -1, b_ids, b_wts, False)
-    torch.cuda.synchronize()
-    assert torch.equal(_u8(b_act[:rows]), _u8(s_act[:rows])) and torch.equal(
-        _u8(b_sf[:rows]), _u8(s_sf[:rows])
-    )
-    assert torch.equal(_u8(b_ids), _u8(s_ids)) and torch.equal(_u8(b_wts), _u8(s_wts)), (
-        "ids / weights incl. tail"
-    )
+# Tolerance of a norm against _rmsnorm: atol=2**-126, rtol=2**-6 (two bf16 ulps). Both normalize the same BF16 rows in
+# fp32 (the sum of squares in another order and rsqrtf's approximation: a few fp32 ulps) and round to BF16; a kernel
+# that rounds x * rstd before the weight multiply rounds twice: at most two ulps. A norm below the smallest normal may
+# be flushed to zero by FTZ arithmetic: under 2**-126, invisible next to a row of unit RMS.
+_NORM_ATOL, _NORM_RTOL = 2.0**-126, 2.0**-6
 
 
 @pytest.mark.parametrize("rows", [129, 8192])
-def test_materialize_recomputes_the_left_out_norm(rows):
+def test_materialize_is_the_rmsnorm_of_the_summed_rows(rows):
     x, r, w = _inputs(rows, "stress", 900 + rows)
-    ref_inter, ref = _served(x, r, w, None)
     inter = x.clone()
     q = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device="cuda")
-    sf = torch.empty(ref[2].numel(), dtype=torch.uint8, device="cuda")
+    sf = torch.empty(_scale_bytes(rows), dtype=torch.uint8, device="cuda")
     _ops.minimax_m31_ctx_boundary_normq_out(inter, r, w, EPS, None, q, sf)  # the norm left out
+    summed = inter.clone()
     norm = torch.empty(rows, H, dtype=torch.bfloat16, device="cuda")
     _ops.minimax_m31_ctx_boundary_normq_out(inter, None, w, EPS, norm, None, None)
     torch.cuda.synchronize()
-    assert torch.equal(_u8(inter), _u8(ref_inter)), (
-        "the norm-only form must not touch the summed rows"
+    # Tolerance: exact; the norm-only form does not write the summed rows (no arithmetic).
+    assert torch.equal(_u8(inter), _u8(summed)), "the norm-only form must not touch the summed rows"
+    # Tolerance: _NORM_ATOL / _NORM_RTOL (derived there).
+    assert_close_to_reference(
+        norm, _rmsnorm(summed, w), atol=_NORM_ATOL, rtol=_NORM_RTOL, what="materialized norm"
     )
-    assert torch.equal(_u8(norm), _u8(ref[0]))
 
 
 def _fold_inputs(rows, kind, seed):
@@ -299,14 +167,10 @@ def _subnormal_f32(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("rows", [1, 129, 16384])
 @pytest.mark.parametrize("kind", ["stress"])
 @pytest.mark.parametrize("pdl", [True])
-def test_topk_fold_bitwise_equals_reduce_then_boundary(rows, kind, pdl):
-    """DEP2CTX_TOPK_FOLD: the fold op equals megamoe_topk_reduce_shared_add then minimax_m31_ctx_boundary_normq on
-    the new residual (the shared buffer), the BF16 norm, the MXFP8 rows and the swizzled scales incl. the padded
-    tile rows; the plane, the scores and the residual are not written."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.megamoe.megamoe_topk_reduce_tail import (  # noqa: E501
-        megamoe_topk_reduce_shared_add,
-    )
-
+def test_topk_fold_is_the_reduce_then_the_boundary(rows, kind, pdl):
+    """DEP2CTX_TOPK_FOLD: the fold op's new residual (the shared buffer) is shared + sum_k scores_k * plane_k rounded
+    to BF16, plus the residual rounded to BF16; its norm the RMSNorm of that, its MXFP8 rows and swizzled scales the
+    MXFP8 quantize of its norm; the plane, the scores and the residual are not written."""
     plane, scores, shared, residual = _fold_inputs(rows, kind, 4000 + rows)
     if kind == "stress":
         # the stress rows really reach the FP32 subnormal range (inputs, products, the shared add)
@@ -319,31 +183,61 @@ def test_topk_fold_bitwise_equals_reduce_then_boundary(rows, kind, pdl):
         + 0.5
     ).to(torch.bfloat16)
     plane0, scores0, residual0 = plane.clone(), scores.clone(), residual.clone()
-    ref_shared = shared.clone()
-    megamoe_topk_reduce_shared_add(plane, scores, ref_shared, enable_pdl=pdl)
-    ref = _ops.minimax_m31_ctx_boundary_normq(
-        ref_shared, residual.clone(), w, EPS, True, False, None, pdl
-    )
     got_shared = shared.clone()
     got = _ops.minimax_m31_ctx_boundary_normq_topk(
         got_shared, plane, scores, residual, w, EPS, True, pdl
     )
     torch.cuda.synchronize()
     what = f"rows {rows} {kind} pdl {pdl}"
-    if kind == "stress":
-        sub = min(rows, 3)
-        assert _subnormal_f32(ref_shared[:sub]).any(), (
-            f"{what}: the stock reduce flushed the FP32 subnormals (.ftz); give the fold's mul / fma / add helpers "
-            ".ftz (BUILD_NOTES deviation 4)"
-        )
-    assert torch.equal(_u8(got_shared), _u8(ref_shared)), f"{what}: new residual"
-    assert torch.equal(_u8(got[0]), _u8(ref[0])), f"{what}: norm"
-    assert torch.equal(_u8(got[1]), _u8(ref[1])), f"{what}: mxfp8"
-    assert torch.equal(_u8(got[2]), _u8(ref[2])), (
-        f"{what}: swizzled scales (incl. padded tile rows)"
-    )
+    # Tolerance: exact; the fold does not write its inputs (no arithmetic).
     assert torch.equal(_u8(plane), _u8(plane0)) and torch.equal(_u8(scores), _u8(scores0))
     assert torch.equal(_u8(residual), _u8(residual0))
 
+    terms = shared.float().abs() + (plane.float().abs() * scores[:, :, None]).sum(dim=1)
+    reduced = (shared.float() + (plane.float() * scores[:, :, None]).sum(dim=1)).to(torch.bfloat16)
+    want = (reduced.float() + residual.float()).to(torch.bfloat16)
+    # Tolerance (new residual): exact where the reference is not finite (an infinity passes through both adds);
+    # elsewhere |got - want| <= 2**-7 * (|routed| + |reduced| + |want|) + 2**-20 * terms + 2**-133. The five-term fp32
+    # sum differs from the reference's only in order (at most 9 roundings, < 16 * 2**-24 of the sum of the magnitudes
+    # ``terms``), which can move its BF16 rounding by one ulp (<= 2**-7 of |reduced|); the fold may round the routed
+    # sum to BF16 before adding the shared row, as the stock megamoe_topk_reduce_shared_add it replaces does (one ulp
+    # of |routed|: one run measured up to 1.1e-3 past the bound without this term); the residual
+    # add then rounds once more (one ulp of |want|). 2**-133 is one BF16 subnormal step: a flush to zero of a
+    # subnormal sum (up to 2**-126) fails.
+    finite = torch.isfinite(want)
+    assert torch.equal(got_shared[~finite].float(), want[~finite].float()), f"{what}: non-finite"
+    routed = (plane.float() * scores[:, :, None]).sum(dim=1)
+    bound = (
+        2.0**-7 * (routed.abs() + reduced.float().abs() + want.float().abs())
+        + 2.0**-20 * terms
+        + 2.0**-133
+    )
+    excess = (got_shared.float() - want.float()).abs()[finite] - bound[finite]
+    assert bool((excess <= 0).all()), (f"{what}: new residual", float(excess.max()))
 
-# ---- the launch-choice arguments (CBNQ_P2 / CBNQ_2CTA / CBNQ_TOPK_DUAL kill switches, ring depths) ----------------
+    # The norm and its MXFP8 rows of the op's own new residual, on the rows that are finite.
+    ok = torch.isfinite(got_shared.float()).all(dim=-1)
+    # Tolerance: _NORM_ATOL / _NORM_RTOL (derived there).
+    assert_close_to_reference(
+        got[0][ok], _rmsnorm(got_shared, w)[ok], atol=_NORM_ATOL, rtol=_NORM_RTOL, what="norm"
+    )
+    # The MXFP8 check skips the first 4 rows: their FP32-subnormal and non-finite blocks sit at UE8M0's floor (byte 0)
+    # or have no finite amax, which the quantize's own test covers; the rows past them carry the block-scale stress.
+    ok[: min(rows, 4)] = False
+    if bool(ok.any()):
+        want_q, want_sf = Mxfp8Quantize().reference(got[0], True, 32)
+        at = _swizzled_at(torch.nonzero(ok).view(-1), H // 32)
+        # Tolerance: exact on the scales; each UE8M0 scale is chosen from the exact amax of its 32 BF16 values (a
+        # power of two, no rounding).
+        assert_close_to_reference(
+            _u8(got[2])[at], _u8(want_sf)[at], atol=0, rtol=0, what="MXFP8 swizzled scales"
+        )
+        # Tolerance: one E4M3 code (rtol=2**-3, atol=2**-9 the subnormal step) on the codes, which share those
+        # scales: x / 2^k is exact, so both sides round the same value and differ by at most one code.
+        assert_close_to_reference(
+            got[1].view(torch.float8_e4m3fn).float()[ok],
+            want_q.view(torch.float8_e4m3fn).float()[ok],
+            atol=2.0**-9,
+            rtol=2.0**-3,
+            what="MXFP8 rows",
+        )

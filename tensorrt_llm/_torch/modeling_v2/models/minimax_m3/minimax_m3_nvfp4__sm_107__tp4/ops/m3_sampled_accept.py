@@ -24,12 +24,9 @@ order, so all ranks agree without any intra-GPU handshake. Words carry the call'
 two call halves keep a rank one call ahead from overwriting a slot still being read.
 """
 
-from typing import Optional
-
 import torch
 
-from ..ops.spec.m3_sampled_accept import m3_sampled_accept as _sampled_accept_op
-from ..ops.spec.m3_sampled_accept_ws_words import m3_sampled_accept_ws_words as _ws_words_op
+from ...ops.spec.m3_sampled_accept_ws_words import m3_sampled_accept_ws_words as _ws_words_op
 
 # The kernel is compiled into TensorRT-LLM (cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp4/sampledAccept.cu: a row's CTAs
 # launch as one thread-block cluster, bounded record polls) and reached through the ops/spec entry m3_sampled_accept.
@@ -83,92 +80,3 @@ class SampledAcceptWorkspace:
         if not _mnnvl_workspace_all_succeeded(comm, True):
             raise RuntimeError("SampledAcceptWorkspace.create failed on another rank")
         return cls(uc, mc.data_ptr(), mapping.tp_rank, mapping.tp_size, handle, comm)
-
-
-_WS: Optional[SampledAcceptWorkspace] = None
-
-
-def workspace(mapping, device, one_round_k: int) -> Optional[SampledAcceptWorkspace]:
-    """The process-wide workspace for the SA-1R variant ``one_round_k`` (the same on every call of a process)."""
-    global _WS
-    if _WS is None:
-        if torch.cuda.is_current_stream_capturing():
-            # A capture that finds it missing is the caller's miss (it is built on the eager steps).
-            return None
-        _WS = SampledAcceptWorkspace.create(mapping, device, one_round_k)
-    return _WS
-
-
-def sampled_accept(
-    logits: torch.Tensor,
-    vocab_offset: int,
-    mapping,
-    draft_tokens: torch.Tensor,
-    batch_idx: torch.Tensor,
-    temperatures: torch.Tensor,
-    top_ks: torch.Tensor,
-    top_ps: torch.Tensor,
-    min_ps: Optional[torch.Tensor],
-    seeds: torch.Tensor,
-    offsets: torch.Tensor,
-    force_total: int,
-    next_new: Optional[torch.Tensor] = None,
-    force_vec: Optional[torch.Tensor] = None,
-    ws: Optional[SampledAcceptWorkspace] = None,
-    use_pdl: bool = True,
-    *,
-    one_round_k: int,
-    prewait_params: bool,
-    early_trigger: bool,
-    ilp_walk: bool,
-):
-    """Sampled verification (temperature + top-p) from this rank's bf16 logits shard [nreq * (draft_len + 1), V / tp]:
-    outputs as shard_accept (accepted [nreq, D+1], num_accepted [nreq], gather_ids [nreq]); None
-    when unavailable. Per-row sampling parameters and Philox (seed, offset) are the spec metadata's, one per row.
-    top_ks / min_ps are not applied: rows with top-k or min-p active must be routed to the generic path by the
-    caller. ``one_round_k`` (SA-1R: 0, 9 or 82), ``prewait_params``, ``early_trigger`` and ``ilp_walk`` select the
-    kernel variant (the target's constants)."""
-    del top_ks, min_ps
-    nreq, draft_len = draft_tokens.shape
-    rows = nreq * (draft_len + 1)
-    if logits.dim() != 2 or logits.shape[0] != rows or rows > MAX_ROWS or logits.shape[1] > 51200:
-        return None
-    if logits.dtype != torch.bfloat16 or logits.stride(1) != 1:
-        return None
-    ws = ws if ws is not None else workspace(mapping, logits.device, one_round_k)
-    if ws is None:
-        return None
-    dev = logits.device
-    accepted = torch.empty((nreq, draft_len + 1), dtype=torch.int32, device=dev)
-    num_accepted = torch.empty(nreq, dtype=torch.int32, device=dev)
-    gather_ids = torch.empty(nreq, dtype=torch.int64, device=dev)
-    _sampled_accept_op(
-        logits,
-        int(vocab_offset),
-        temperatures[:rows].float().contiguous(),
-        top_ps[:rows].float().contiguous(),
-        seeds[:rows].long().contiguous(),
-        offsets[:rows].long().contiguous(),
-        ws.uc,
-        ws.mc_ptr,
-        ws.counters,
-        ws.tokens,
-        ws.rank,
-        ws.world,
-        draft_tokens.int().contiguous(),
-        batch_idx.int().contiguous(),
-        accepted,
-        num_accepted,
-        gather_ids,
-        int(force_total),
-        next_new,
-        force_vec,
-        ws.extra_attempts,
-        bool(use_pdl),
-        prewait_params=bool(prewait_params),
-        early_trigger=bool(early_trigger),
-        one_round_k=int(one_round_k),
-        decided=ws.decided,
-        ilp_walk=bool(ilp_walk),
-    )
-    return accepted, num_accepted, gather_ids

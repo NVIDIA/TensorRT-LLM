@@ -26,13 +26,14 @@ class TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(_MiniMaxM31Target):
     """MiniMax-M3.1-Flash NVFP4 / sm_107 / tp8: eight Rubin GPUs, tensor-parallel attention and experts."""
 
     DEPLOYMENT = dict(tensor_parallel_size=8, moe_expert_parallel_size=1)
+    ACCEPTANCE_KEY = "TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8::test_dspark_gsm8k"
 
     @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
+    @pytest.mark.skip_less_mpi_world_size(8)
     def test_gsm8k(self):
         self._gsm8k(dspark=False)
 
     @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
+    @pytest.mark.skip_less_mpi_world_size(8)
     def test_dspark_gsm8k(self):
         self._gsm8k(dspark=True)

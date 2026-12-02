@@ -28,7 +28,6 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 from ...kernels import m3_report
-from ...m31_switches import m31_disabled
 
 # The largest CTA count per request (the grid is batch x ctas_per_row 1024-thread CTAs, all co-resident; ctas_per_row
 # is sized from the device's own SM count, so the same entry holds on SM103 and SM107).
@@ -38,16 +37,10 @@ MAX_CTAS_PER_ROW = 16
 # equal the stock op's at every batch up to 64 (random / peaked logits, every legal ctas_per_row); at batch 56 / 64 the
 # rule gives 2 CTAs per request, so those calls keep the stock op.
 MAX_BATCH = 48
-# The cap with REJ_MC_WIDE disabled: the TP8 / TP4 K = 7 calls up to 8 requests.
-NARROW_MAX_BATCH = 8
-WIDE = not m31_disabled("REJ_MC_WIDE")
-# Slot-indexed calls avoid the caller's draft-probability gather. The compound path
-# is exact at K = 3 up to 112 requests and K = 7 up to 56.
-SLOTS_WIDE = not m31_disabled("REJ_SLOTS_WIDE")
-# REJ_V3: on sm_107 the op launches the v3 kernel (staged chains, the same adds in the same order). Kill switch
-# TRTLLM_M31_DISABLE_REJ_V3=1 (the v2 kernel on every device), passed as the op's v3 argument.
-REJ_V3 = not m31_disabled("REJ_V3")
+# The workspace's requests: the slot-indexed calls' widest batch (``max_slot_batch``).
 WORKSPACE_MAX_BATCH = 112
+# REJ_V3: on sm_107 the op launches the v3 kernel (staged chains, the same adds in the same order): the op's v3
+# argument is True.
 
 # The widest vocab the kernel takes (64 tiles of 4096; kChainSpecMcMaxVocab).
 MAX_VOCAB = 64 * 4096
@@ -74,13 +67,14 @@ def chain_spec_mc_op():
 
 
 def max_batch() -> int:
-    """The requests the override takes: MAX_BATCH, or NARROW_MAX_BATCH with REJ_MC_WIDE disabled."""
-    return MAX_BATCH if WIDE else NARROW_MAX_BATCH
+    """The requests the override takes: MAX_BATCH."""
+    return MAX_BATCH
 
 
 def max_slot_batch(num_draft: int, vocab: int) -> int:
-    """Slot-only capacity; unmeasured K/vocab and the kill switch retain 48."""
-    if SLOTS_WIDE and vocab == 200064:
+    """The requests a slot-indexed call takes (it avoids the caller's draft-probability gather): the compound path is
+    exact at K = 3 up to 112 requests and K = 7 up to 56; unmeasured K / vocab keep MAX_BATCH (48)."""
+    if vocab == 200064:
         if num_draft == 3:
             return 112
         if num_draft == 7:
@@ -226,7 +220,7 @@ class M31ChainSpecMc(OpWrapper):
             offset,
             workspace,
             int(ctas_per_row),
-            v3=REJ_V3,
+            v3=True,
         )
         return tokens, num_tokens
 
@@ -384,7 +378,7 @@ def chain_spec_mc_slots(
         offset,
         workspace,
         int(g),
-        v3=REJ_V3,
+        v3=True,
     )
     m3_report.work("REJ_SLOTS", f"batch {batch}")
     return out

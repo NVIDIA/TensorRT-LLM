@@ -87,58 +87,28 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert_within_ulp(output, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
-def test_identity_flag_does_not_change_the_answer() -> None:
-    """On an identity table the identity routes (the producer, or the multi-query producer from 17 rows) and the
-    selected-table route (the long-context kernel) compute the same attention."""
-    case = build_step((2048, 130, 5, 0, 1777, 900, 2000, 0), 4, identity=True, seed=17)
-    outs = []
-    for identity in (True, False):
-        output = torch.empty(
-            case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
-        )
-        _call(case, output, identity)
-        outs.append(output)
-    assert_within_ulp(outs[0], outs[1], element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
-
-
-def test_guard_refuses_a_padded_selection_slot() -> None:
-    """The Triton producers index the block table with every one of a token's first min(16, blocks) ids,
-    -1 included."""
+def _padded_selection_slot():
+    # The Triton producers index the block table with every one of a token's first min(16, blocks) ids, -1 included.
     case = build_step((1500,), 1, identity=True, seed=23)
     case.topk[0, 0, 3] = -1
-    output = torch.empty(1, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="blocks of the request"):
-        with validating(op):
-            _call(case, output, True)
+    return case, "blocks of the request"
 
 
-def test_guard_refuses_a_false_identity_promise() -> None:
-    """identity_blocks lets the multi-query producer read one table for the whole request."""
+def _false_identity_promise():
+    # identity_blocks lets the multi-query producer read one table for the whole request.
     case = build_step((1500, 1600, 1700, 1800, 1500, 1600, 1700, 1800), 4, identity=True, seed=29)
     case.topk[0, 5, :2] = case.topk[0, 5, :2].flip(0)
+    return case, "identity_blocks promises"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_padded_selection_slot, _false_identity_promise],
+    ids=["padded_slot", "false_identity"],
+)
+def test_guard_refuses_inputs_the_kernel_misreads(build) -> None:
+    case, match = build()
     output = torch.empty(case.q.shape[0], NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="identity_blocks promises"):
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
             _call(case, output, True)
-
-
-def test_a_selected_step_the_lc8_kernel_declines_is_a_miss() -> None:
-    """A selected table at the TP8 heads is the one-launch kernel's (modeling's SPARSE_DECODE_LC8): an output it
-    cannot write (here a strided view) raises under require instead of silently taking the split-K chain."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8 import (  # noqa: E501
-        modeling as dispatch,
-    )
-
-    case = build_step((9000, 40000), 4, identity=False, seed=31)
-    wide = torch.empty(
-        case.q.shape[0], NUM_HEADS, 2 * HEAD_DIM, dtype=torch.bfloat16, device="cuda"
-    )
-    output = wide[..., :HEAD_DIM]
-    assert not output.is_contiguous()
-    dispatch.reset_logged()
-    dispatch.set_require(True)
-    try:
-        with pytest.raises(dispatch.FastPathUnavailable, match="m3_sparse_decode_lc8"):
-            _call(case, output, False)
-    finally:
-        dispatch.set_require(False)

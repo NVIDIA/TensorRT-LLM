@@ -48,6 +48,7 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
     trtllmgen_maybe_get_cached_w3_w1_permute_indices,
@@ -674,10 +675,12 @@ class MiniMaxM3Tp8Weights:
         assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
         torch.cuda.synchronize()
         leftover = all_keys - consumed
-        assert leftover == expected, (
-            "checkpoint coverage: leftover keys are not exactly the unbuilt families (vision, MTP head); "
-            f"unexpected {sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
-        )
+        # MV2-EXCEPTION(routing): the tensors a checkpoint holds are known only once its weights are read.
+        if leftover != expected:
+            raise NoTarget(
+                "checkpoint coverage: leftover keys are not exactly the unbuilt families (vision, MTP head); "
+                f"unexpected {sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
+            )
 
 
 def _materialize(entry) -> torch.Tensor:
@@ -687,8 +690,11 @@ def _materialize(entry) -> torch.Tensor:
 
 def _fill(param, ckpt, index, transform, weights, d, consumed) -> None:
     keys = ckpt if isinstance(ckpt, tuple) else (ckpt,)
+    # MV2-EXCEPTION(routing): the tensors a checkpoint holds, and their shapes and dtypes, are known only once its
+    # weights are read; a checkpoint that differs from the one this target is written for declines here.
     for key in keys:
-        assert key in weights, f"checkpoint key missing: {key}"
+        if key not in weights:
+            raise NoTarget(f"checkpoint key missing: {key}")
     dst = param.data if index is None else param.data[index]
     d.dev = dst.device
     # Host tensors: a transform slices this rank's part on the host and moves only that to the device.
@@ -703,8 +709,10 @@ def _fill(param, ckpt, index, transform, weights, d, consumed) -> None:
     elif src.numel() == 1 and dst.numel() == 1:
         src = src.reshape(dst.shape)
     src = src.to(dst.device, non_blocking=True)
-    assert tuple(dst.shape) == tuple(src.shape), (ckpt, tuple(dst.shape), tuple(src.shape))
-    assert src.dtype == dst.dtype, (ckpt, src.dtype, dst.dtype)
+    if tuple(dst.shape) != tuple(src.shape) or src.dtype != dst.dtype:
+        raise NoTarget(
+            f"checkpoint {ckpt}: {tuple(src.shape)} {src.dtype}, the target reads {tuple(dst.shape)} {dst.dtype}"
+        )
     dst.copy_(src, non_blocking=True)
     consumed.update(keys)
     _release(weights, keys)
@@ -875,10 +883,12 @@ class MiniMaxM3Tp8DraftWeights:
         _fill(draft.lm_head.weight, "lm_head.weight", None, _col_w, weights, d, consumed)
         torch.cuda.synchronize()
         leftover = all_keys - consumed
-        assert leftover == expected, (
-            f"drafter checkpoint coverage: unexpected {sorted(leftover - expected)[:8]}, "
-            f"missed {sorted(expected - leftover)[:8]}"
-        )
+        # MV2-EXCEPTION(routing): the tensors a drafter checkpoint holds are known only once its weights are read.
+        if leftover != expected:
+            raise NoTarget(
+                f"drafter checkpoint coverage: unexpected {sorted(leftover - expected)[:8]}, "
+                f"missed {sorted(expected - leftover)[:8]}"
+            )
 
 
 DRAFT_WEIGHTS = MiniMaxM3Tp8DraftWeights()

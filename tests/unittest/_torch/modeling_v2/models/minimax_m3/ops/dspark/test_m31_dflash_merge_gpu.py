@@ -75,6 +75,8 @@ def test_rows_without_later_keys_keep_their_output():
     out, lse, q, k, v = _operands(6, 12.0, gen)
     got = out.clone()
     assert dflash_merge.merge_later_keys_(got, lse, q, k, v, SCALE, 0)
+    # Tolerance: exact; a row with no later key has nothing to merge, so the op must leave its bf16 output as it was
+    # (no floating point arithmetic touches it).
     assert torch.equal(got.view(torch.int16), out.view(torch.int16))
     got = out.clone()
     assert dflash_merge.merge_later_keys_(got, lse, q, k, v, SCALE, 4095)

@@ -12,6 +12,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec import (
     sampling_reference as _sampling_shared,
 )
@@ -39,8 +40,12 @@ class M3SampledAccept(OpWrapper):
     distributed rejection sampling (Philox keyed by the row's seed / offset, the row, the attempt and the CTA), then
     the strict acceptance runs against ``draft`` as in ``m3_shard_accept``: ``acc_tokens``, ``num_acc``,
     ``gather_ids``, optional ``next_new[:, 0]``. ``tokens`` receives the sampled token per row; ``extra_attempts``
-    accumulates exchange rounds beyond the second. The exchange goes through the multicast workspace (two call
-    halves of ``minimax_m3_sampled_accept_ws_words(world)`` words) with the (finished rows, call) ``counters``.
+    accumulates exchange rounds beyond the second. The loaded op's launch options are passed when given (the ModelCore
+    reads them from the op's schema at load, ``kernels/m3_sampled_accept_sm107``): ``prewait_params`` /
+    ``early_trigger`` (timing only) and ``one_round_k`` with its ``decided`` counter (the one-exchange decision: the
+    same tokens, accepted counts and Philox draws as the two-exchange kernel). The exchange goes through the multicast
+    workspace (two call halves of ``minimax_m3_sampled_accept_ws_words(world)`` words) with the (finished rows, call)
+    ``counters``.
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -143,8 +148,12 @@ class M3SampledAccept(OpWrapper):
         use_pdl: bool = True,
         top_ks: Optional[torch.Tensor] = None,
         min_ps: Optional[torch.Tensor] = None,
+        prewait_params: Optional[bool] = None,
+        early_trigger: Optional[bool] = None,
+        one_round_k: int = 0,
+        decided: Optional[torch.Tensor] = None,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_sm107tp8_sampled_accept(
+        family_ops().minimax_m3_sm107tp8_sampled_accept(
             logits,
             vocab_offset,
             temperatures,
@@ -167,6 +176,15 @@ class M3SampledAccept(OpWrapper):
             force_vec,
             extra_attempts,
             use_pdl,
+            **{
+                name: value
+                for name, value in (
+                    ("prewait_params", prewait_params),
+                    ("early_trigger", early_trigger),
+                )
+                if value is not None
+            },
+            **({"one_round_k": one_round_k, "decided": decided} if one_round_k else {}),
         )
 
     def reference(
@@ -195,6 +213,10 @@ class M3SampledAccept(OpWrapper):
         use_pdl: bool = True,
         top_ks: Optional[torch.Tensor] = None,
         min_ps: Optional[torch.Tensor] = None,
+        prewait_params: Optional[bool] = None,
+        early_trigger: Optional[bool] = None,
+        one_round_k: int = 0,
+        decided: Optional[torch.Tensor] = None,
     ) -> dict:
         """{"probs": the per-row nucleus distribution over this shard [rows, Vs] (global id = vocab_offset +
         column), "accept": tokens -> the strict acceptance outputs}. The draw itself is random; ``seeds`` /
@@ -254,6 +276,10 @@ class M3SampledAccept(OpWrapper):
         use_pdl: bool = True,
         top_ks: Optional[torch.Tensor] = None,
         min_ps: Optional[torch.Tensor] = None,
+        prewait_params: Optional[bool] = None,
+        early_trigger: Optional[bool] = None,
+        one_round_k: int = 0,
+        decided: Optional[torch.Tensor] = None,
     ) -> None:
         return _sampling_shared.validate_sampling(
             self,

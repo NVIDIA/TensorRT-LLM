@@ -27,6 +27,7 @@ class TestModelingV2MiniMaxM3Nvfp4Sm107Tp2(_MiniMaxM3Target):
     """MiniMax-M3 NVFP4 / sm_107 / tp2: two Rubin GPUs."""
 
     TP = 2
+    ACCEPTANCE_KEY = "TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_eagle3_gsm8k_and_acceptance"
 
     @skip_not_sm107
     @pytest.mark.skip_less_device(2)

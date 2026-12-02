@@ -100,7 +100,14 @@ MSA_PERF_ONLY: FrozenSet[str] = frozenset(
 )
 _CLASSIFIED = MAIN_DEFAULT | PERF_ONLY | DRAFT_ONLY | CONDITIONAL | REQUIRED
 
-# The engine's zero-initialized MSA KV pool, which stands in for ``msa_kv_cache_fixes``; its switch reads "1" as on.
+#: TRTLLM_M3_KV_POOL_ZERO_INIT: the engine's switch (``attention/backends/sparse/minimax_m3/cache_manager.py``) that
+#: zero-initializes the MiniMax-M3 MSA KV pool; "1" is on. On an engine without the ``msa_kv_cache_fixes`` hook the
+#: zeroed pool stands in for it, so ``missing_defaults`` reads it (at routing and when a target builds its hooks, both
+#: at load) to decline the M3.1 targets when it is off; the family does not otherwise read it.
+#: Why it exists: the engine's diagnostics kill switch for the pool's zero-fill (the targets need the zeroed pool).
+#: Default: on (unset or "1").
+#: Turn it off: only to diagnose the engine's KV pool initialization; the M3.1 targets then decline at routing on an
+#: engine without ``msa_kv_cache_fixes``.
 _KV_POOL_ZERO_INIT_ENV = "TRTLLM_M3_KV_POOL_ZERO_INIT"
 
 _LOGGED: Set[str] = set()

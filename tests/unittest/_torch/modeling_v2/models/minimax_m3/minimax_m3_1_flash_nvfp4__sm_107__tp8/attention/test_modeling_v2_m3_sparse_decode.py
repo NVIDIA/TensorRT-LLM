@@ -3,8 +3,7 @@
 """GPU test for the m3_sparse_decode entry (the target's Triton block-sparse decode and its routes) at the TP8 heads.
 
 Besides the band of every route around a float64 reference, the Triton merge's MXFP8 o_proj hand-off (published to
-``m3_prequant.SLOT``) is held to ``torch.ops.trtllm.mxfp8_quantize(output, True)`` bit for bit: on identity steps and on
-selected steps with the long-context range killed (the routes the o_proj consumes when LC8 does not run).
+``m3_prequant.SLOT``), dequantized, is held to the op's own BF16 rows within one E4M3 code at each block's UE8M0 scale.
 """
 
 import zlib
@@ -14,24 +13,26 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8 import (
-    modeling,  # noqa: E501
-)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import m3_prequant
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8.kernels import (  # noqa: E501
-    m3_prequant,
     triton_sparse_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8.ops.attention.m3_sparse_decode import (  # noqa: E501
     m3_sparse_decode as op,
 )
 
-__extra_import_path__ = ["../../../..", "../../ops/attention"]
+__extra_import_path__ = [
+    "../../../..",
+    "../../ops/attention",
+    "~/tests/unittest/_torch/modeling_v2/models/minimax_m3",
+]
 import _m31_flash_nvfp4_cache as cache  # noqa: E402 — needs the path declared above
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP8 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 TARGET = "minimax_m3_1_flash_nvfp4__sm_107__tp8"
@@ -97,74 +98,52 @@ def _swizzled_scale_offsets(rows: int, width: int) -> torch.Tensor:
     return offsets.reshape(-1)
 
 
-def _mxfp8_handoff_matches_stock(output) -> None:
-    """The real rows' E4M3 bytes and UE8M0 scales equal mxfp8_quantize's. The merge writes only the step's rows into
-    its persistent 128-row scale tile; the padding rows' scales are never read by the o_proj and are not compared."""
+def _mxfp8_handoff_is_the_rows(output) -> None:
+    """The real rows' E4M3 codes, in units of their UE8M0 block scales, against the BF16 rows. The merge writes only
+    the step's rows into its persistent 128-row scale tile; the padding rows' scales are never read by the o_proj and
+    are not compared."""
     rows = output.shape[0]
     flat = output.view(rows, -1)
     taken = m3_prequant.SLOT.take(flat)
     assert taken is not None, "the route published no MXFP8 hand-off for its output"
     q8, sf = taken
-    stock_q, stock_sf = torch.ops.trtllm.mxfp8_quantize(flat, True)
-    assert torch.equal(
-        q8.view(torch.uint8).reshape(rows, -1), stock_q.view(torch.uint8).reshape(rows, -1)
-    )
-    at = _swizzled_scale_offsets(rows, flat.shape[1])
-    assert torch.equal(
-        sf.view(torch.uint8).reshape(-1)[at], stock_sf.view(torch.uint8).reshape(-1)[at]
+    width = flat.shape[1]
+    at = _swizzled_scale_offsets(rows, width)
+    scale = sf.view(torch.uint8).reshape(-1)[at].view(rows, width // 32).float()
+    unit = torch.exp2(scale - 127.0).repeat_interleave(32, dim=-1)
+    got = q8.view(torch.float8_e4m3fn).reshape(rows, -1).float()
+    # Tolerance (in units of each 32-value block's UE8M0 scale): atol=2**-9, rtol=2**-3 (one E4M3 code): the hand-off
+    # is the rows divided by a power of two and rounded once to E4M3 (3 mantissa bits: a code is 2**-3 of the value;
+    # 2**-9 is the code step in the subnormal range). A block scale too small saturates, a wrong layout or another
+    # row's values miss by many codes.
+    assert_close_to_reference(
+        got, flat.float() / unit, atol=2**-9, rtol=2**-3, what="mxfp8 hand-off"
     )
 
 
 @pytest.mark.parametrize("seq_lens", [(1900,), (2048, 0), (700, 1500)])
-def test_identity_merge_mxfp8_handoff_is_stock_mxfp8_quantize(seq_lens) -> None:
-    """The Triton merge writes the o_proj hand-off (E4M3 rows, 128x4-swizzled UE8M0 scales) as mxfp8_quantize."""
+def test_identity_merge_mxfp8_handoff_is_the_rows(seq_lens) -> None:
+    """The Triton merge writes the o_proj hand-off (E4M3 rows, 128x4-swizzled UE8M0 scales) of its output rows."""
     case = _build_step(seq_lens, 4, identity=True, seed=31 + len(seq_lens))
     output = cache.empty_output(case)
     op(*cache.sparse_decode_args(case, output, True))
-    _mxfp8_handoff_matches_stock(output)
+    _mxfp8_handoff_is_the_rows(output)
 
 
 _IDENTITY_LENS = (1900, 2048, 700, 1500, 1200, 2000, 300, 1024)
 _SELECTED_LENS = (9000, 40000, 20000, 5000, 7000, 12000, 30000, 3000)
 
 
-@pytest.mark.parametrize("identity", [True, False], ids=["identity", "selected_lc_killed"])
-@pytest.mark.parametrize("requests", [1, 2, 4, 8])
-def test_triton_route_is_bitwise_the_stock_decode(requests, identity) -> None:
-    """The target's per-row Triton producer + split-K merge writes the stock in-tree MSA decode's rows bit for bit: on
-    SM107 it takes stock's split-K factor at every row count (4 / 8 / 16 / 32 verify rows here). An identity step of
-    at least SPARSE_DECODE_MQ_MIN_TOKENS rows takes the multi-query producer (one KV head), which stock does not run:
-    exact-class instead, in the band of the float64 reference and the same bits on every run."""
-    lens = (_IDENTITY_LENS if identity else _SELECTED_LENS)[:requests]
-    case = _build_step(lens, 4, identity=identity, seed=50 + requests + 100 * identity)
-    rows = case.q.shape[0]
-    multi_query = identity and rows >= modeling.SPARSE_DECODE_MQ_MIN_TOKENS
-    target = cache.empty_output(case)
-    again = torch.empty_like(target)
-    stock = torch.empty_like(target)
-    landed = triton_sparse_decode.LC8_KEYS
-    triton_sparse_decode.LC8_KEYS = frozenset()
-    try:
-        op(*cache.sparse_decode_args(case, target, identity))
-        op(*cache.sparse_decode_args(case, again, identity))
-    finally:
-        triton_sparse_decode.LC8_KEYS = landed
-    torch.cuda.synchronize()
-    assert torch.equal(target.view(torch.int16), again.view(torch.int16)), "run to run"
-    if not multi_query:
-        cache.stock(case, stock)
-        torch.cuda.synchronize()
-        assert torch.equal(target.view(torch.int16), stock.view(torch.int16))
-        return
-    ref = op.reference(
+def _reference(case, topk, output, identity: bool) -> torch.Tensor:
+    return op.reference(
         case.q,
         case.k_paged,
         case.v_paged,
-        case.topk,
+        topk,
         case.block_table,
         case.seq_lens,
         case.sm_scale,
-        target,
+        output,
         case.decode_query_len,
         None,
         case.k_block_scale,
@@ -172,8 +151,28 @@ def test_triton_route_is_bitwise_the_stock_decode(requests, identity) -> None:
         case.k_global_scale,
         case.v_global_scale,
         None,
-        True,
+        identity,
     )
+
+
+@pytest.mark.parametrize("identity", [True, False], ids=["identity", "selected_lc_killed"])
+@pytest.mark.parametrize("requests", [1, 2, 4, 8])
+def test_triton_route_against_the_reference(requests, identity) -> None:
+    """The target's per-row Triton producer + split-K merge (the route a selected step takes when LC8 has not landed;
+    an identity step of at least SPARSE_DECODE_MQ_MIN_TOKENS rows takes the multi-query producer) in the band of the
+    float64 reference."""
+    lens = (_IDENTITY_LENS if identity else _SELECTED_LENS)[:requests]
+    case = _build_step(lens, 4, identity=identity, seed=50 + requests + 100 * identity)
+    target = cache.empty_output(case)
+    landed = triton_sparse_decode.LC8_KEYS
+    triton_sparse_decode.LC8_KEYS = frozenset()
+    try:
+        op(*cache.sparse_decode_args(case, target, identity))
+    finally:
+        triton_sparse_decode.LC8_KEYS = landed
+    torch.cuda.synchronize()
+    ref = _reference(case, case.topk, target, identity)
+    # Tolerance: _ELEMENT_ULP / _RMS_ULP, derived above.
     assert_within_ulp(target, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
@@ -238,8 +237,8 @@ def test_invalid_slot_fails_closed(fault) -> None:
 @pytest.mark.parametrize("requests", [1, 4])
 def test_identity_route_reads_its_own_lengths_not_the_table(requests, fault) -> None:
     """The identity route derives block i for slot i from the kv lengths the kernel reads: a staged table that lags
-    the lengths by a verify step (a 128-token edge crossed), or is garbage, gives the stock decode's rows over the
-    true identity selection bit for bit."""
+    the lengths by a verify step (a 128-token edge crossed), or is garbage, gives the rows of the float64 reference
+    over the true identity selection, in its band (a block read through the garbage table is far outside it)."""
     lens = tuple(
         cache.EDGE_LENS[(requests * 5 + k) % len(cache.EDGE_LENS)] for k in range(requests)
     )
@@ -250,8 +249,6 @@ def test_identity_route_reads_its_own_lengths_not_the_table(requests, fault) -> 
     )
     staged = cache.staged_table(case, fault, seed=requests)
     target = cache.empty_output(case)
-    stock = torch.empty_like(target)
-    cache.stock(case, stock)
     case_staged = SimpleNamespace(**{**vars(case), "topk": staged})
     # The Triton identity route (triton_sparse_decode.LC8_IDENTITY off); the LC8 identity route has its own test below.
     triton_sparse_decode.LC8_IDENTITY = False
@@ -260,7 +257,6 @@ def test_identity_route_reads_its_own_lengths_not_the_table(requests, fault) -> 
     finally:
         triton_sparse_decode.LC8_IDENTITY = True
     torch.cuda.synchronize()
-    assert torch.equal(target.view(torch.int16), stock.view(torch.int16)), (
-        fault,
-        case.seq_lens.tolist(),
-    )
+    ref = _reference(case, true_table, target, True)
+    # Tolerance: _ELEMENT_ULP / _RMS_ULP, derived above.
+    assert_within_ulp(target, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)

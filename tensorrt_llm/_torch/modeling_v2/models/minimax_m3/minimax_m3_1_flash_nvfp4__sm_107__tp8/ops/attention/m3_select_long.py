@@ -8,6 +8,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: Blocks per decode row the op covers (9 keys per thread of one 1024-thread CTA).
 MAX_BLOCKS = 9216
@@ -104,7 +105,7 @@ class M3SelectLong(OpWrapper):
         early_trigger: bool = False,
         trigger_phase: int = 0,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_sm107_tp2_select_long(
+        family_ops().minimax_m3_sm107_tp2_select_long(
             scores,
             n_valid_blocks,
             out,

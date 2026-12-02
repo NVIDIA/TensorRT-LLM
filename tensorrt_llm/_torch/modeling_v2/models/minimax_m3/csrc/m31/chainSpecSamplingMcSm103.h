@@ -104,7 +104,7 @@ cudaError_t invokeChainSpecSamplingMc(
 size_t chainSpecSamplingMcWorkspaceBytesPerRow();
 
 //! The kernel invokeChainSpecSamplingMc launches: 3 (REJ v3 on sm_107: staged chains, both tile variants before one
-//! row barrier, the same adds and order) or 2 (the v2 kernel, other devices). allowV3 = false (the REJ_V3 kill switch)
+//! row barrier, the same adds and order) or 2 (the v2 kernel, other devices). allowV3 = false
 //! keeps the v2 kernel on every device.
 int chainSpecSamplingMcKernelVersion(bool allowV3 = true);
 

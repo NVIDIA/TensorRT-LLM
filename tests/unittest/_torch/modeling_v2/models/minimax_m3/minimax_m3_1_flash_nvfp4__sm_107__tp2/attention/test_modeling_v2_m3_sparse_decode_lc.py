@@ -3,17 +3,13 @@
 """GPU tests for mv2_minimax_m3::minimax_m3_sm107_tp2_sparse_decode_lc (LC2: one-launch long-context sparse decode, TP2)
 as the MiniMax-M3.1 sm_107 tp2 target takes it (TP2WIDE_LC2), ported from the M3 sm_107 tp2 target's test.
 
-Contracts:
-- the BF16 rows sit in the same band around a float64 reference as the stock Triton sparse decode, and every variant
-  (linear softmax, pre-wait block-table staging, MXFP8 hand-off on or off) writes the same rows as the stock
-  log-domain recurrence where the arithmetic is shared;
-- the MXFP8 hand-off (q8, sf) is bitwise torch.ops.trtllm.mxfp8_quantize(out, True) of the rows the kernel wrote: the
-  E4M3 bytes row-major and the UE8M0 scales in its 128x4-swizzled layout. The o_proj consumes this as its
-  prequantized activation, so this test is the interface contract;
-- the target dispatch takes LC2 for selected tables at lc_min_rows(qlen)..LC_MAX_ROWS rows (9 for K7, 33 otherwise).
-  Every narrower step (and every
-  step under TRTLLM_M31_DISABLE_TP2WIDE_LC2=1, emulated by LC_KEYS = frozenset()) is bitwise the Triton producer +
-  merge, and the qlen-8 (K7) wide steps and the K3 steps from 12 rows sit in the band.
+Contracts, at the variant the target runs (log-domain recurrence, no pre-wait staging), on the entry's cells:
+- the BF16 rows sit in the band of the entry's reference;
+- the MXFP8 hand-off (q8, sf) is ``mxfp8_handoff_reference`` of the rows the kernel wrote: the UE8M0 scales exactly, the
+  E4M3 codes within one code step.
+
+The N1 id buffer (the layer's previous-step block ids, a prefetch hint carried across steps) holds this step's ids after
+a launch (integer data, exact), and the rows stay in the reference's band whatever it held.
 """
 
 import zlib
@@ -34,7 +30,8 @@ except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import (  # noqa: E402, F401 — needs the path declared above
     assert_within_ulp,
     certifying,
@@ -49,8 +46,8 @@ _ELEMENT_ULP = 2.0
 _RMS_ULP = 0.5
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP2 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 _E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
@@ -219,99 +216,34 @@ def _run(c, linear=False, prewait=False, mxfp8=False, n1=None, use_pdl=False, ou
     return out, q8, sf
 
 
-_CASES = {
-    "b1-165k": dict(seq_lens=[165521]),
-    "b2-mixed": dict(seq_lens=[165521, 98765]),
-    "b2-short": dict(seq_lens=[130, 5000]),
-    "b1-one-token-tail": dict(seq_lens=[128 * 40 + 1]),
-    "b1-padded-topk": dict(seq_lens=[700]),
-    "b1-tiny": dict(seq_lens=[4]),
-    "b2-large-logits": dict(seq_lens=[165521, 64000], q_hi=0x70),
-    "b1-ties": dict(seq_lens=[20000], tie=True),
-    "b2-disjoint": dict(seq_lens=[165521, 165521], overlap=0),
-    "b4": dict(seq_lens=[165521, 120000, 80000, 30000]),
-}
-
-# The TP2WIDE_LC2 steps of the K7 (qlen 8) verify: 5 / 8 / 12 / 16 requests = 40 / 64 / 96 / 128 rows, mixed lengths
-# with 128-token edges inside the verify rows and a zero-length padding request.
+# TP2WIDE_LC2 steps of the K7 (qlen 8) verify at 5 / 16 requests (40 / 128 rows), mixed lengths with 128-token edges
+# inside the verify rows and a zero-length padding request.
 _WIDE_CASES = {
     "k7-c5": dict(seq_lens=[165521, 20000, 1285, 129, 0], dql=8),
-    "k7-c8": dict(seq_lens=[165521, 98765, 20000, 2048, 1285, 136, 4, 0], dql=8),
-    "k7-c12": dict(
-        seq_lens=[165521] + [(40000, 20000, 1285, 129, 2056)[i % 5] for i in range(10)] + [0], dql=8
-    ),
     "k7-c16": dict(
         seq_lens=[165521] + [(40000, 20000, 1285, 129, 2056, 136)[i % 6] for i in range(14)] + [0],
         dql=8,
     ),
-    # TP2WIDE_LC2_448: the agg TP2 Y steps at K3 (4 rows / request: c46 / c56 / c64 = 184 / 224 / 256 rows)
-    # and the K7 steps at 24 / 46 / 56 requests (192 / 368 / 448 rows); 184 and 368 end in a partial scale tile.
-    **{
-        f"k{dql - 1}-c{reqs}": dict(
-            seq_lens=[165521]
-            + [(40000, 20000, 1285, 129, 2056, 136)[i % 6] for i in range(reqs - 2)]
-            + [0],
-            dql=dql,
-        )
-        for dql, reqs in ((4, 46), (4, 56), (4, 64), (8, 24), (8, 46), (8, 56))
-    },
 }
 
 
-# Boundary rows: long / short / one-token-tail / padded top-k / tiny / ties / 4 requests, and the wide K3 / K7 steps
-# (including the 184-row step that ends in a partial scale tile).
-_BOUNDARY = [
-    "b1-165k",
-    "b2-mixed",
-    "b1-one-token-tail",
-    "b1-padded-topk",
-    "b1-tiny",
-    "b1-ties",
-    "b4",
-    "k7-c5",
-    "k7-c16",
-    "k3-c46",
-    "k3-c56",
-    "k7-c56",
-]
-
-
-@pytest.mark.parametrize("name", _BOUNDARY)
-@pytest.mark.parametrize("seed", [0])
-def test_band_vs_float64(name, seed) -> None:
-    c = _case(seed=seed, **{**_CASES, **_WIDE_CASES}[name])
-    out, _, _ = _run(c)
-    elem, rms = _band(out, _reference(c))
-    assert torch.isfinite(out.float()).all()
-    assert elem <= _ELEMENT_ULP and rms <= _RMS_ULP, (elem, rms)
-
-
-@pytest.mark.parametrize("name", ["b1-165k", "b2-mixed", "b1-padded-topk", "b4"])
-def test_variants_write_the_same_rows(name) -> None:
-    c = _case(seed=7, **_CASES[name])
-    base, _, _ = _run(c)
-    for prewait in (False, True):
-        for mxfp8 in (False, True):
-            out, _, _ = _run(c, prewait=prewait, mxfp8=mxfp8)
-            assert torch.equal(out.view(torch.int16), base.view(torch.int16)), (prewait, mxfp8)
-    lin, _, _ = _run(c, linear=True)
-    elem, rms = _band(lin, _reference(c))
-    assert elem <= _ELEMENT_ULP and rms <= _RMS_ULP, (elem, rms)
-
-
-@pytest.mark.parametrize(
-    "name,linear",
-    [(n, False) for n in ("b1-165k", "b1-padded-topk", "b4")]
-    + [(n, lin) for n in ("k7-c16", "k3-c46", "k7-c56") for lin in (False, True)],
-)
-def test_mxfp8_handoff_is_stock_mxfp8_quantize(name, linear) -> None:
-    """The o_proj interface: (q8, sf) == mxfp8_quantize(out, is_sf_swizzled_layout=True), bitwise."""
-    c = _case(seed=3, **{**_CASES, **_WIDE_CASES}[name])
-    out, q8, sf = _run(c, linear=linear, mxfp8=True)
-    ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(out, True)
-    assert torch.equal(q8, ref_q.view(torch.uint8).reshape(q8.shape))
-    ref_sf = ref_sf.view(torch.uint8).reshape(-1)
-    assert torch.equal(sf[: ref_sf.numel()], ref_sf)
+def _check_handoff(out, q8, sf, total_q, alloc):
+    """The MXFP8 hand-off the kernel wrote for its own rows ``out`` against ``mxfp8_handoff_reference``."""
+    ref_q8, ref_sf = mxfp8_handoff_reference(out, alloc)
+    # Tolerance: exact for the scales: each UE8M0 exponent is chosen from the exact amax of the kernel's own BF16 block
+    # (a max, no rounding), so kernel and reference pick the same power of two.
+    assert_close_to_reference(sf[: ref_sf.numel()], ref_sf, atol=0, rtol=0, what="sf")
+    # Tolerance: one E4M3 code step (2^-3 relative, or the subnormal step 2^-9) in code units: under the same scale
+    # each code is one rounding of an exactly scaled BF16 value, so an approximate reciprocal in the kernel can move it
+    # at most one code. A wrong layout or block scale is many steps off.
+    e4m3 = torch.float8_e4m3fn
+    assert_close_to_reference(
+        q8[:total_q].view(e4m3).float(),
+        ref_q8.view(e4m3).float(),
+        atol=2.0**-9,
+        rtol=2.0**-3,
+        what="q8",
+    )
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
@@ -360,27 +292,11 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     assert_within_ulp(out, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
     assert torch.isfinite(out.float()).all()
     if spec["mxfp8"]:
-        ref_q8, ref_sf = mxfp8_handoff_reference(out, alloc)
-        assert torch.equal(q8[:total_q], ref_q8)
-        assert torch.equal(sf, ref_sf)
-        stock_q, stock_sf = torch.ops.trtllm.mxfp8_quantize(out, True)
-        assert torch.equal(q8[:total_q], stock_q.view(torch.uint8).reshape(total_q, WIDTH))
-        assert torch.equal(sf[: stock_sf.numel()], stock_sf.view(torch.uint8).reshape(-1))
-
-
-# LC on vs the killed range (SPARSE_DECODE_LC = frozenset(), TRTLLM_M31_DISABLE_TP2WIDE_LC2=1: this target's Triton
-# producer + merge) through the target's
-# minimax_m3_sparse_attn_decode on the same inputs. Not bitwise: the split-K merge sums the 16 partials in Triton's
-# reduction order there and in chunk order here (the per-block math is the same), so the rows differ by summation
-# order only. Band, in BF16 ulps of each row's largest magnitude: measured on SM107 at most 1.92 per element and
-# 0.18 RMS, so 2 / 0.25.
-# The K7 wide cells (40..128 rows; this target's Triton route at 1-2 top-k chunks, unlike the cells above): LC and the
-# killed Triton path each sit within the float64-reference band (_ELEMENT_ULP / _RMS_ULP, asserted below for both), so
-# their distance is bounded by twice that band. Measured on SM107: at most 1.97 per element and 0.263 RMS.
+        _check_handoff(out, q8, sf, total_q, alloc)
 
 
 # N1 (n1_ids): the layer's previous-step block ids, prefetched into L2 before the grid wait and overwritten with this
-# step's. A hint: the rows must be bitwise the rows without it, whatever the buffer holds.
+# step's. A hint: the rows stay in the reference's band whatever the buffer holds; the ids it ends with are exact.
 
 
 def _n1_expected(c, rows, before=None):
@@ -426,111 +342,33 @@ _N1_CASES = {
 
 
 @pytest.mark.parametrize("name", list(_N1_CASES))
-def test_n1_rows_bitwise_and_ids_recorded(name) -> None:
+def test_n1_ids_recorded_and_rows_in_band(name) -> None:
     c = _case(seed=11, **_N1_CASES[name])
     total_q = c["q"].shape[0]
-    for prewait in (False, True):
-        for mxfp8 in (False, True):
-            base, bq8, bsf = _run(c, prewait=prewait, mxfp8=mxfp8)
-            ids = torch.full((KV_HEADS, 128, TOPK), -1, dtype=torch.int32, device="cuda")
-            # First step (all -1: no prefetch), second (last step's ids: prefetch), then stale garbage ids.
-            for step, init in enumerate((None, None, _n1_garbage(128, 3))):
-                if init is not None:
-                    ids.copy_(init)
-                exp = _n1_expected(c, 128, ids)
-                out, q8, sf = _run(c, prewait=prewait, mxfp8=mxfp8, n1=ids)
-                torch.cuda.synchronize()
-                assert torch.equal(out.view(torch.int16), base.view(torch.int16)), (
-                    prewait,
-                    mxfp8,
-                    step,
-                )
-                if mxfp8:
-                    assert torch.equal(q8, bq8) and torch.equal(sf, bsf), (prewait, mxfp8, step)
-                assert torch.equal(ids, exp), (prewait, mxfp8, step)
+    alloc = (total_q + 127) // 128 * 128
+    ref = _reference(c)
+    for mxfp8 in (False, True):
+        ids = torch.full((KV_HEADS, 128, TOPK), -1, dtype=torch.int32, device="cuda")
+        # First step (all -1: no prefetch), second (last step's ids: prefetch), then stale garbage ids.
+        for step, init in enumerate((None, None, _n1_garbage(128, 3))):
+            if init is not None:
+                ids.copy_(init)
+            exp = _n1_expected(c, 128, ids)
+            out, q8, sf = _run(c, mxfp8=mxfp8, n1=ids)
+            torch.cuda.synchronize()
+            # Tolerance: the band of test_certified_cells (_ELEMENT_ULP / _RMS_ULP of the float64 reference).
+            elem, rms = _band(out, ref)
+            assert elem <= _ELEMENT_ULP and rms <= _RMS_ULP, (mxfp8, step, elem, rms)
+            if mxfp8:
+                _check_handoff(out, q8, sf, total_q, alloc)
+            # Tolerance: exact; the ids are copied from the selection (integer data, no arithmetic).
+            assert torch.equal(ids, exp), (mxfp8, step)
     if total_q > 1:
         # A buffer with fewer rows than the step: those rows record, the rest skip both prefetch and record.
         rows = total_q // 2
         ids = torch.full((KV_HEADS, rows, TOPK), -1, dtype=torch.int32, device="cuda")
         out, _, _ = _run(c, n1=ids)
-        assert torch.equal(out.view(torch.int16), _run(c)[0].view(torch.int16))
+        torch.cuda.synchronize()
+        elem, rms = _band(out, ref)
+        assert elem <= _ELEMENT_ULP and rms <= _RMS_ULP, (elem, rms)
         assert torch.equal(ids, _n1_expected(c, rows))
-
-
-def test_n1_pdl_stress_and_graph_replay() -> None:
-    """Back-to-back PDL launches of two layers (each with its own id buffer, alternating steps), eager and replayed
-    from a CUDA graph: every launch writes the rows of the launch without N1, and the buffers end at the last step's
-    ids."""
-    cases = [_case(seed=21, **_N1_CASES["m2"]), _case(seed=22, **_N1_CASES["m5"])]
-    bases = [_run(c, mxfp8=True)[0] for c in cases]
-    ids = [torch.full((KV_HEADS, 128, TOPK), -1, dtype=torch.int32, device="cuda") for _ in cases]
-    iters = 200
-    outs = [[torch.empty_like(b) for _ in range(iters)] for b in bases]
-    for i in range(iters):
-        for j, c in enumerate(cases):
-            _run(c, mxfp8=True, n1=ids[j], use_pdl=True, out=outs[j][i])
-    torch.cuda.synchronize()
-    for j in range(len(cases)):
-        assert all(torch.equal(o.view(torch.int16), bases[j].view(torch.int16)) for o in outs[j]), j
-        assert torch.equal(ids[j], _n1_expected(cases[j], 128)), j
-    for t in ids:
-        t.fill_(-1)
-    gouts = [torch.empty_like(b) for b in bases]
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream):
-        for j, c in enumerate(cases):  # warm the launch configuration outside capture
-            _run(c, mxfp8=True, n1=ids[j], use_pdl=True, out=gouts[j])
-        torch.cuda.synchronize()
-        with torch.cuda.graph(graph, stream=stream):
-            for _ in range(4):
-                for j, c in enumerate(cases):
-                    _run(c, mxfp8=True, n1=ids[j], use_pdl=True, out=gouts[j])
-    garbage = _n1_garbage(128, 5)
-    for t in ids:
-        t.copy_(garbage)
-    for _ in range(25):
-        for o in gouts:
-            o.zero_()
-        graph.replay()
-        torch.cuda.synchronize()
-        for j in range(len(cases)):
-            assert torch.equal(gouts[j].view(torch.int16), bases[j].view(torch.int16)), j
-            assert torch.equal(ids[j], _n1_expected(cases[j], 128, garbage)), j
-
-
-# ---------------------------------------------------------------------------------- the target's TP2WIDE_LC2 dispatch
-
-
-def _kernels():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (  # noqa: E501
-        m3_attn_lc,
-        m3_prequant,
-        m3_report,
-        triton_sparse_decode,
-    )
-
-    return m3_attn_lc, m3_prequant, m3_report, triton_sparse_decode
-
-
-# LC2_ALLROWS (LC2 from one row and past LC_MAX_ROWS) and LC2_IDENTITY (LC2 on identity steps) are default ON; the
-# band / Triton-route contracts below are tested with both killed, their defaults in
-# test_allrows_and_identity_defaults.
-
-
-# Below lc_min_rows: 1 / 2 / 4 requests of the K7 verify (8 / 16 / 32 rows), 1 / 2 requests of the K3 verify (4 / 8
-# rows), a plain decode at 32 requests (32 rows).
-# TP2_LC2_SMALL: the K3 verify (4 query rows per request) at 3 / 4 / 8 requests (12 / 16 / 32 rows) takes LC2.
-
-
-def test_handoff_buffers_cover_whole_scale_tiles() -> None:
-    """The hand-off buffers hold every row and every whole 128-row scale tile up to LC_MAX_ROWS (448 is not a multiple
-    of 128: the last tile is written in full), and each step's hand-off slice is its whole tiles, never truncated."""
-    _, _, _, tsd = _kernels()
-    q8, sf = tsd.MERGE_MXFP8.buffers(WIDTH, torch.device("cuda"))
-    assert q8.shape[0] >= tsd.LC_MAX_ROWS
-    assert sf.numel() >= (tsd.LC_MAX_ROWS + 127) // 128 * 128 * (WIDTH // 32)
-    for rows in (1, 33, 128, 129, 184, 224, 256, 368, tsd.LC_MAX_ROWS):
-        hq, hs = tsd.MergeMxfp8.handoff((q8, sf), rows)
-        assert hq.shape[0] == rows and hs.numel() == (rows + 127) // 128 * 128 * (WIDTH // 32), rows

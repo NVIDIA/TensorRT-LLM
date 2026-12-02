@@ -83,6 +83,35 @@ def _swq_kernel(
     tl.store(sf_ptr + sf_off, tl.where(blk < NB, e, 0).to(tl.uint8), mask=blk_ok)
 
 
+# Rows with planted blocks at and around scale code 0 (amax / 448 <= 2^-127), at each target's widths: there the stock
+# silu_and_mul + mxfp8_quantize pair publishes inf / NaN data and this op writes finite data (#22261). The test plants
+# the blocks (``code0``).
+_CODE0_CELLS: dict[tuple[int, int], tuple[Cell, ...]] = {
+    (m, inter): (
+        Cell(
+            why=f"scale-code-0 blocks at {m} rows of width {inter}: the stock pair writes inf / NaN there, this op "
+            "finite data (fixed in #22261)",
+            spec=dict(m=m, inter=inter, code0=True),
+        ),
+    )
+    for m, inter in ((9, 384), (32, 384), (17, 1536), (32, 1536))
+}
+
+
+def _scale_offsets(m: int, nb: int, device: torch.device) -> torch.Tensor:
+    """[m, nb] offsets of the live blocks' scale bytes in the 128x4-swizzled layout of ``mxfp8_quantize(h, True)``."""
+    nb_pad = (nb + 3) // 4 * 4
+    r = torch.arange(m, device=device).view(-1, 1)
+    c = torch.arange(nb, device=device).view(1, -1)
+    return (
+        (c % 4)
+        + (c // 4) * 512
+        + (r % 32) * 16
+        + ((r % 128) // 32) * 4
+        + (r // 128) * (128 * nb_pad)
+    )
+
+
 class M3Swq(OpWrapper):
     """``silu_and_mul`` (SwiGLU-OAI) over ``x = [g | u]`` (bf16 [M, 2I]) rounded to bf16, then MXFP8-quantized as
     ``trtllm::mxfp8_quantize(h, True)``: (E4M3 [M, I], UE8M0 scales in the 128x4-swizzled layout), bit for bit, in one
@@ -107,6 +136,10 @@ class M3Swq(OpWrapper):
                 why="TP2 shared expert (width 1536), draft length 7 at 4 requests (32 rows)",
                 spec=dict(m=32, inter=1536),
             ),
+            *_CODE0_CELLS[(9, 384)],
+            *_CODE0_CELLS[(32, 384)],
+            *_CODE0_CELLS[(17, 1536)],
+            *_CODE0_CELLS[(32, 1536)],
         ),
         8: (
             Cell(why="shared expert, the smallest row count it serves", spec=dict(m=9, inter=384)),
@@ -114,6 +147,8 @@ class M3Swq(OpWrapper):
                 why="shared expert, a 32-row decode verify (c8; the widest TP8 32-row step)",
                 spec=dict(m=32, inter=384),
             ),
+            *_CODE0_CELLS[(9, 384)],
+            *_CODE0_CELLS[(32, 384)],
         ),
     }
     CELLS: tuple[Cell, ...] = tuple(cell for cells in CELLS_BY_TP.values() for cell in cells)
@@ -123,7 +158,8 @@ class M3Swq(OpWrapper):
     rcp.approx scale rule): q bytes and every scale byte, padding included (checked on SM103 and SM107).
     One deliberate exception: a block whose scale code is 0 (amax / 448 <= 2^-127), where native's
     rcp.approx.ftz of the subnormal scale is inf and its e4m3 bytes encode inf/NaN, is quantized with the exact
-    reciprocal 2^127 instead, so it stays finite; its scale byte is native's.
+    reciprocal 2^127 instead, so it stays finite; its scale byte is native's. ``reference`` writes such a block the
+    same way.
     """
 
     def __call__(
@@ -162,12 +198,22 @@ class M3Swq(OpWrapper):
         alpha: Optional[float],
         beta: Optional[float],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The two kernels it replaces (bitwise is the contract)."""
+        """The two kernels it replaces (bitwise is the contract), except the data of a block whose scale code is 0
+        and whose amax is not: there ``h`` quantized with the exact reciprocal 2^127 of the scale (finite), where
+        ``mxfp8_quantize`` writes inf / NaN (``note``). The scale bytes are ``mxfp8_quantize``'s."""
         h = torch.ops.trtllm.silu_and_mul(
             x, swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta
         )
         q, sf = torch.ops.trtllm.mxfp8_quantize(h, True)
-        return q.view(h.shape), sf
+        q = q.view(h.shape)
+        m, nb = h.shape[0], h.shape[1] // 32
+        blocks = h.float().view(m, nb, 32)
+        codes = sf.view(torch.uint8).view(-1)[_scale_offsets(m, nb, h.device)]
+        code0 = (codes == 0) & (blocks.abs().amax(-1) != 0)
+        if bool(code0.any()):
+            exact = (blocks * 2.0**127).to(torch.float8_e4m3fn).view(torch.uint8)
+            q.view(torch.uint8).view(m, nb, 32)[code0] = exact[code0]
+        return q, sf
 
     def is_valid(
         self,

@@ -19,7 +19,7 @@ for bit) with the schedule options the targets compile in:
 * ``prestage_old`` (with ``early_issue``, ``modeling.INDEX_SCORE_T2SC_PRESTAGE_OLD``): when the CTA's first block holds
   only tokens older than this step (block < (seq_lens hint - decode query length) / 128), its K tile is TMA-loaded into
   its stage before the wait; Q (and a first block that is not all old) is still loaded after it.
-* ``qown`` (``IndexScoreRunner.QOWN``: the tp4 target's opt-in T2SC_QOWN switch; early schedule, FP8 index keys): Q
+* ``qown`` (``IndexScoreRunner.QOWN``, T2SC_QOWN; off in the deployed runner; early schedule, FP8 index keys): Q
   gets its own shared buffer and barrier, so the CTA's second block is TMA-issued right after the wait instead of after
   Q has been consumed (``kernel_qown``). BF16 index keys keep the default kernel.
 

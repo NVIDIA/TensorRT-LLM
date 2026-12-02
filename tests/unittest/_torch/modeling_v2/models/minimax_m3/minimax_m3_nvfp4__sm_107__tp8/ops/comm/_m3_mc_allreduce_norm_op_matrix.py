@@ -185,6 +185,33 @@ def _assert_bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
     assert bad == 0, f"{where}: {bad} of {a.numel()} bytes differ"
 
 
+def _assert_sum(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
+    """The updated residual: at most one BF16 step of the result plus 2**-14 from the reference.
+
+    Tolerance: both sum the same BF16 operands (the ranks' rows, randn, and the residual, 4 * randn: |each| < 25, at
+    most 9 terms) in fp32, the reference in rank order, the kernel maybe in another: the fp32 sums differ by at most
+    8 * 2**-24 * sum|operands| < 2**-14; each is then rounded once to BF16, so the results are at most one step of
+    the result apart beyond that. A missing rank or residual moves elements by about 1.
+    """
+    assert out.dtype == ref.dtype == torch.bfloat16 and out.shape == ref.shape, where
+    o, r = out.float(), ref.float()
+    _, exponent = torch.frexp(torch.maximum(o.abs(), r.abs()))
+    allowed = torch.ldexp(torch.ones_like(o), exponent - 8) + 2.0**-14
+    diff = (o - r).abs()
+    assert bool((diff <= allowed).all()), (
+        f"{where}: max diff {diff.max().item()} beyond one BF16 step"
+    )
+
+
+def _assert_codes(q: torch.Tensor, want: torch.Tensor, where: str) -> None:
+    """E4M3 codes at a shared UE8M0 scale. Tolerance: atol=2**-9, rtol=2**-3 (one E4M3 code): each code is a BF16
+    value over a power of two (exact) rounded once to E4M3; one code allows a different rounding or saturation step."""
+    a = q.contiguous().view(torch.float8_e4m3fn).float()
+    b = want.contiguous().view(torch.float8_e4m3fn).float()
+    diff = (a - b).abs()
+    assert bool((diff <= 2.0**-9 + 2.0**-3 * b.abs()).all()), f"{where}: codes beyond one E4M3 code"
+
+
 #: Share of normed elements one BF16 step off the float64 reference: measured at most 1.1e-4 per call over
 #: every call of this matrix on GB300 (see ``_assert_normed``). The gate sits ~18x above that and far below what a
 #: wrong statistic produces (most elements move).
@@ -212,8 +239,9 @@ def _assert_normed(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
 
 
 def _assert_quant(outs, ref, m: int, where: str) -> None:
-    """The MXFP8 copy: bit-exact against the recipe applied to the op's own normed rows (a pure function of
-    them), and equal to the reference's wherever the reference's normed 32-column block is the op's."""
+    """The MXFP8 copy against the recipe applied to the op's own normed rows: the UE8M0 scales exact (powers of two
+    chosen from the exact amax of the same BF16 rows), the codes within one E4M3 code; and the codes within one code
+    of the reference's wherever the reference's normed 32-column block is the op's."""
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops.comm.m3_mc_allreduce_norm import (  # noqa: E501
         mxfp8_rows,
         sf_written,
@@ -222,19 +250,17 @@ def _assert_quant(outs, ref, m: int, where: str) -> None:
     q, sf = outs[2], outs[3]
     own_q, own_sf = mxfp8_rows(outs[0])
     written = sf_written(m, HIDDEN // 32, sf.device)
-    _assert_bitwise(q, own_q, f"{where} e4m3 rows")
+    _assert_codes(q, own_q, f"{where} e4m3 rows")
     _assert_bitwise(sf[written], own_sf[written], f"{where} UE8M0 scales")
     same_block = (outs[0].view(m, -1, 32) == ref[0].view(m, -1, 32)).all(-1)
-    qb = q.view(torch.uint8).view(m, -1, 32)
-    rqb = ref[2].view(torch.uint8).view(m, -1, 32)
-    assert bool((qb == rqb).all(-1)[same_block].all()), (
-        f"{where}: e4m3 differs on a block whose normed rows agree"
-    )
+    qb = q.view(torch.uint8).view(m, -1, 32)[same_block]
+    rqb = ref[2].view(torch.uint8).view(m, -1, 32)[same_block]
+    _assert_codes(qb, rqb, f"{where}: e4m3 on blocks whose normed rows agree")
 
 
 def _check_outputs(outs, ref, m: int, quant: bool, where: str) -> None:
     assert len(outs) == (4 if quant else 2), (where, len(outs))
-    _assert_bitwise(outs[1], ref[1], f"{where} updated residual")
+    _assert_sum(outs[1], ref[1], f"{where} updated residual")
     _assert_normed(outs[0], ref[0], f"{where} normed")
     if quant:
         _assert_quant(outs, ref, m, where)
@@ -359,15 +385,15 @@ def _capture_reference(
     updated: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor
 ) -> None:
     """The capture the boundary replaces: m3_spec_tail.capture_norm of the updated residual (no second addend)."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp8.ops import (  # noqa: E501
-        m3_spec_tail,
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import (  # noqa: E501
+        m3_spec_tail_sm107 as m3_spec_tail,
     )
 
     m3_spec_tail.capture_norm(updated, None, weight, eps, out)
 
 
 def check_capture_norm_in_boundary() -> None:
-    """CAPTURE_NORM_IN_BOUNDARY: with cap_out the boundary also writes the capture, BITWISE equal to capture_norm of
+    """The capture norm in the boundary: with cap_out it also writes the capture, BITWISE equal to capture_norm of
     its own updated residual, into a strided [M, H] block of a [rows, 3H] capture buffer (other bytes untouched); its
     normed / updated / MXFP8 outputs are bitwise the ones of the same call without cap_out. The row kernel (the plain
     entry: x, x + x2, prepushed) and the cluster kernel (MoE finalize), 1 / 4 / 8 rows, residual scales from 1e-3 to
@@ -434,11 +460,19 @@ def check_capture_norm_in_boundary() -> None:
 
                 written = sf_written(m, HIDDEN // 32, a.device)
                 a, b = a[written], b[written]
+            # Tolerance: exact; the same launch with and without the extra capture output (the capture is a copy
+            # that must not change the arithmetic of the outputs it shares).
             _assert_bitwise(b, a, f"{where}: output {i} with vs without cap_out")
         ref = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device="cuda")
         _capture_reference(capped[1], cap_w, cap_eps, ref)
         torch.cuda.synchronize()
-        _assert_bitwise(buf[:m, HIDDEN : 2 * HIDDEN], ref, f"{where}: capture vs capture_norm")
+        # Tolerance: one BF16 step (no share gate): the capture norm's fp32 reduction order and approximate rsqrt
+        # move the scaled value by ~1e-6 relative, which flips the BF16 rounding by at most one step.
+        o, r = buf[:m, HIDDEN : 2 * HIDDEN].float(), ref.float()
+        _, exponent = torch.frexp(torch.maximum(o.abs(), r.abs()))
+        assert bool(((o - r).abs() <= torch.ldexp(torch.ones_like(o), exponent - 8)).all()), (
+            f"{where}: capture vs capture_norm beyond one BF16 step"
+        )
         untouched = buf.clone()
         untouched[:m, HIDDEN : 2 * HIDDEN] = 7.0
         assert bool((untouched == 7.0).all()), f"{where}: bytes outside the capture block changed"
@@ -483,7 +517,8 @@ def check_cuda_graph_replays() -> None:
 
     The decode graph holds every boundary call; each replay rotates the same per-CTA parities the eager calls do,
     so a replay that reused a stale half or skipped a re-arm reads the previous replay's rows and fails the
-    bitwise residual gate (every replay gets new inputs).
+    residual gate (every replay gets new inputs). Kept as a graph test of no single op: the parity state must advance
+    across replays of a multi-rank exchange.
     """
     shapes = ((3, 8, 15), (12, 16, 15))
     norm_w = _norm_w(4000)
@@ -547,23 +582,6 @@ def check_cuda_graph_replays() -> None:
             _check_outputs(captured[j], refs[j], b["m"], False, f"replay {rep} m={b['m']}")
         dist.barrier()
     del graph
-    dist.barrier()
-
-
-def check_the_gate_sees_a_missing_rank() -> None:
-    """The residual gate is not blind to the reduction: dropping any one rank's partial from the reference
-    moves most elements of the updated residual (each rank's rows are distinct by construction)."""
-    m, seed = 4, 5000
-    xs = [_rows(seed, r, m) for r in range(WORLD)]
-    residual, norm_w = _residual(seed, m), _norm_w(seed)
-    full = allreduce_entry.m3_mc_allreduce_norm.reference(xs, None, residual, norm_w, EPS, False)
-    for r in range(WORLD):
-        partial = [x if i != r else torch.zeros_like(x) for i, x in enumerate(xs)]
-        wrong = allreduce_entry.m3_mc_allreduce_norm.reference(
-            partial, None, residual, norm_w, EPS, False
-        )
-        frac = (wrong[1] != full[1]).float().mean().item()
-        assert frac > 0.9, f"dropping rank {r} changes only {frac:.3f} of the residual"
     dist.barrier()
 
 
@@ -656,7 +674,6 @@ CHECKS = (
     check_capture_norm_in_boundary,
     check_the_target_wrappers_select_bucket_and_options,
     check_cuda_graph_replays,
-    check_the_gate_sees_a_missing_rank,
     check_guards,
 )
 

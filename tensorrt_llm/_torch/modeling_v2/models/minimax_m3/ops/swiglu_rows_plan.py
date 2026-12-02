@@ -6,9 +6,8 @@ plain Python (no torch, no CUDA) so it runs in CPU tests. Shared by the DEP2CTX 
 ``invokeSwigluOaiMxfp8`` (``cpp/tensorrt_llm/kernels/minimaxM31/swigluOaiMxfp8Sm103.cu``) runs one CTA of ``d / 8``
 threads per row. The one-row launch sizes its grid for 2048 threads per SM (``2048 / threads`` CTAs), but an sm_107 SM
 holds 1024, so at d 3072 two 384-thread CTAs are resident (not five) with one 32-byte (gate, up) load each in flight.
-The rows form (from :data:`ROWS_MIN` rows, unless ``TRTLLM_M31_DISABLE_SWIGLU_MXFP8_ROWS`` makes the targets pass
-``rows_form=False``) keeps ``k_rows`` rows in flight per CTA on an occupancy-true grid,
-``min(pad128(rows), resident CTAs x SMs)``. CTA ``c`` still visits
+The rows form (from :data:`ROWS_MIN` rows; the targets pass ``rows_form=True``) keeps ``k_rows`` rows in flight per
+CTA on an occupancy-true grid, ``min(pad128(rows), resident CTAs x SMs)``. CTA ``c`` still visits
 rows ``c, c + grid, ...`` in that order, only ``k_rows`` at a time, and every row runs the one-row kernel's
 instructions, so every output byte is the one-row kernel's (bitwise by construction). The functions mirror the C++
 formulas one for one.
@@ -29,8 +28,6 @@ REGS_PER_SM = 65536
 REG_ALLOC_UNIT = 8  # registers per thread, rounded up (256 per warp)
 MAX_CTAS_PER_SM = 32
 TILE_ROWS = 128
-DISABLE_ENV = "TRTLLM_M31_DISABLE_SWIGLU_MXFP8_ROWS"
-K_ROWS_ENV = "TRTLLM_M31_SWIGLU_MXFP8_ROWS_K"
 
 
 def threads(d: int) -> int:
@@ -44,7 +41,7 @@ def padded_rows(rows: int) -> int:
 
 
 def one_row_grid(rows: int, d: int, sms: int) -> int:
-    """The one-row launch's grid (also the kill switch's): ``min(pad128(rows), SMs x max(1, 2048 / threads))``."""
+    """The one-row launch's grid (below :data:`ROWS_MIN` rows): ``min(pad128(rows), SMs x max(1, 2048 / threads))``."""
     return min(padded_rows(rows), sms * max(1, ONE_ROW_THREADS_PER_SM // threads(d)))
 
 
@@ -71,10 +68,10 @@ def grid(rows: int, ctas: int, sms: int) -> int:
     return max(1, min(padded_rows(rows), ctas * sms))
 
 
-def uses_rows_form(rows: int, disabled: bool, ctas: int) -> bool:
-    """Whether ``invokeSwigluOaiMxfp8`` launches the rows form: switch unset, at least :data:`ROWS_MIN` rows and at
-    least one resident CTA (else the one-row launch)."""
-    return not disabled and rows >= ROWS_MIN and ctas >= 1
+def uses_rows_form(rows: int, ctas: int) -> bool:
+    """Whether ``invokeSwigluOaiMxfp8`` launches the rows form: at least :data:`ROWS_MIN` rows and at least one
+    resident CTA (else the one-row launch)."""
+    return rows >= ROWS_MIN and ctas >= 1
 
 
 def cta_batches(cta: int, grid_size: int, rows: int, k_rows: int) -> List[List[int]]:
@@ -126,27 +123,3 @@ def ms_per_1k(delta_us: float, calls: int, rows: int) -> float:
     """The cost model: a per-call saving of ``delta_us`` over ``calls`` launches per ``rows``-row chunk, in ms per 1K
     new tokens (delta_us x calls / rows)."""
     return delta_us * calls / rows
-
-
-def env_word(value: Optional[str]) -> str:
-    """``swigluEnvWord``: the value without surrounding whitespace, lower-cased (``""`` when unset)."""
-    return "" if value is None else value.strip().lower()
-
-
-def switch_set(value: Optional[str]) -> bool:
-    """``swigluRowsForm``'s parse of the kill switch: 1 / true / on / yes (any case, surrounding whitespace ignored)
-    set it; anything else, or unset, leaves the rows form on."""
-    return env_word(value) in ("1", "true", "on", "yes")
-
-
-def switch_warns(value: Optional[str]) -> bool:
-    """Whether ``swigluRowsForm`` warns about the kill switch's value: neither a set nor an unset word
-    (0 / false / off / no / empty)."""
-    return env_word(value) not in ("", "0", "false", "off", "no", "1", "true", "on", "yes")
-
-
-def k_rows_from_env(value: Optional[str]) -> int:
-    """``swigluRowsForm``'s parse of ``TRTLLM_M31_SWIGLU_MXFP8_ROWS_K``: ``2``, ``4`` or ``8`` (surrounding whitespace
-    ignored), else :data:`K_ROWS_DEFAULT` (with a warning when the value is not empty)."""
-    word = env_word(value)
-    return int(word) if word in ("2", "4", "8") else K_ROWS_DEFAULT

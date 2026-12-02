@@ -13,20 +13,18 @@ Philox stream keyed by the request's draft (seed, offset) of position k, and wri
 ``q_k = softmax((base_k + bias) / T)`` into the slot-indexed proposal buffer after the block. The draws are temperature
 only (the stock loop's contract: ``_samples_block_ancestrally``), so each token follows the stock loop's distribution
 exactly. They are not the stock loop's tokens bit for bit (another random stream), and the stored proposals are the
-same softmax by another reduction order: natural AL + GSM8K gate the switch, not a bitwise oracle. CUDA-graph padding
+same softmax by another reduction order: natural AL + GSM8K gate it, not a bitwise oracle. CUDA-graph padding
 rows (the dummy slot) draw from the bias alone, as the stock loop's zeroed rows do.
 
 Contract (``block_outside_contract``): CUDA float / bf16 [rows, K, vocab] logits; a 2-D Markov w1 with >= vocab rows
 and a w2 of [vocab, rank]; float32 temperatures and int64 slot ids, one per row; a float32 [slots, >= K, >= vocab]
 proposal buffer with a unit last stride, or none. Anything else returns None, logs a "not taken" line once per
 reason, and the stock loop runs (SFP_MC_FI / DEP_MARKOV_GLUE stay its fast path); so does a call the sampler's ops
-do not take (``markov_sampling.outside_contract``). A target installs it with ``install(tag, switch, enabled)``,
-``enabled`` read from its own ``TRTLLM_M31_DISABLE_<switch>`` (this family module reads no target's switches); its
-taken / not-taken / engagement lines carry the target's tag and switch name.
-``TRTLLM_M31_DISABLE_NATIVE_MARKOV_SAMPLING=1`` (or a build without the ops) leaves no block sampler, so no target
-installs it. Under tensor parallelism the drafter's vocab-sharded logits are gathered first
-(``maybe_gather_sharded_draft_logits``, as the stock loop does), and every rank draws the same block from the same
-Philox stream.
+do not take (``markov_sampling.outside_contract``). A target installs it with ``install(tag, switch, enabled)``;
+its taken / not-taken / engagement lines carry the target's tag and item name (``switch``). A build without the
+sampler's ops leaves no block sampler, so no target installs it. Under tensor parallelism the drafter's
+vocab-sharded logits are gathered first (``maybe_gather_sharded_draft_logits``, as the stock loop does), and every
+rank draws the same block from the same Philox stream.
 """
 
 from __future__ import annotations
@@ -40,19 +38,18 @@ from tensorrt_llm.logger import logger
 from . import markov_sampling
 
 _FLOAT = (torch.float32, torch.bfloat16, torch.float16)
-# fn / why: the block sampler or why there is none; tag / switch / enabled: the installing target's (see install).
+# fn / why: the block sampler or why there is none; tag / switch (item name) / enabled: the installing target's (see
+# install).
 _STATE: dict = {"tag": "[M3.1]", "switch": "GUMBEL_DRAFT", "enabled": True}
 _TAKEN: set = set()
 _NOT_TAKEN: set = set()
 
 
 def block_sampler():
-    """``markov_sampling.sample_markov_block`` when its ops are built and on, else None."""
+    """``markov_sampling.sample_markov_block`` when its ops are built, else None."""
     if "fn" not in _STATE:
         if markov_sampling.ops() is None:
-            _STATE["why"] = (
-                "markov_sampling unavailable: TRTLLM_M31_DISABLE_NATIVE_MARKOV_SAMPLING=1 or the ops are not built"
-            )
+            _STATE["why"] = "markov_sampling unavailable: the ops are not built"
             _STATE["fn"] = None
         else:
             _STATE["fn"] = markov_sampling.sample_markov_block
@@ -183,10 +180,10 @@ def draw_block(worker, draft_model, gen_logits, inputs, spec_metadata, num_conte
 
 
 def engagement(enabled: Optional[bool] = None) -> str:
-    """The log line's state: what the override does in this process (``enabled``: the target's switch, default the
-    installed one)."""
+    """The log line's state: what the override does in this process (``enabled``: whether the target installs it,
+    default the installed state)."""
     if not (_STATE["enabled"] if enabled is None else enabled):
-        return f"off (TRTLLM_M31_DISABLE_{_STATE['switch']}=1); the stock ancestral loop"
+        return "not requested by the target; the stock ancestral loop"
     if block_sampler() is None:
         return f"not installed ({_STATE.get('why')}); the stock ancestral loop"
     return (
@@ -200,9 +197,9 @@ def log_engagement() -> None:
 
 
 def install(tag: str, switch: str, enabled: bool) -> bool:
-    """Install ``draw_block`` as the DSpark ancestral block override when ``enabled`` (the target's
-    ``TRTLLM_M31_DISABLE_<switch>`` unset) and the block sampler's ops are built; logs the engagement line with the
-    target's ``tag``. Returns whether it is installed."""
+    """Install ``draw_block`` as the DSpark ancestral block override when ``enabled`` and the block sampler's ops are
+    built; logs the engagement line with the target's ``tag`` and item name ``switch``. Returns whether it is
+    installed."""
     from tensorrt_llm._torch.speculative import dspark
 
     _STATE.update(tag=tag, switch=switch, enabled=bool(enabled))

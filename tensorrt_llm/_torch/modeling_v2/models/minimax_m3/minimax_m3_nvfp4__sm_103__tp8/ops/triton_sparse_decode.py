@@ -54,7 +54,8 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 
-from . import m3_attn_lc8, m3_prequant
+from ...kernels import m3_prequant
+from . import m3_attn_lc8
 
 # One sparse block is exactly one KV page.
 SPARSE_BLOCK_SIZE = 128  # capacity: fixed: the MSA block size of the checkpoint
@@ -1509,7 +1510,7 @@ def minimax_m3_sparse_attn_decode(
         else {}
     )
     if use_mq:
-        from .triton_sparse_decode_mq import launch_mq_producer
+        from ...kernels.triton_sparse_decode_mq import launch_mq_producer
 
         launch_mq_producer(
             q,

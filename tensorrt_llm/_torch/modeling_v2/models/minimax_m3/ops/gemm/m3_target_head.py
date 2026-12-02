@@ -20,6 +20,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 __all__ = ["m3_target_head"]
 
@@ -240,7 +241,7 @@ class M3TargetHead(OpWrapper):
     the split-tile scratch; ``grid`` is the number of 16-warp CTAs (one per SM).
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The verify of a fused-verify step at most 8 rows wide: 1 + 3 drafts for one or two requests (4 / 8 rows), and
     # every other row count the kernel's one n8 MMA tile serves; one cell with an exception in many tiles, one with
@@ -248,7 +249,7 @@ class M3TargetHead(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         *(
             Cell(
-                why=f"{m} verify row(s) of the TP4 target head shard",
+                why=f"{m} verify row(s) of the target head shard",
                 spec=dict(m=m, n=TARGET_SHARD, k=HIDDEN),
             )
             for m in range(1, MAX_ROWS + 1)
@@ -286,7 +287,7 @@ class M3TargetHead(OpWrapper):
         grid: int,
         pdl: bool = True,
     ) -> torch.Tensor:
-        torch.ops.trtllm.minimax_m3_target_head(
+        family_ops().minimax_m3_target_head(
             w, x, out, part, counter, exc_off, exc_pos, exc_w, exp_base, n, grid, pdl
         )
         return out

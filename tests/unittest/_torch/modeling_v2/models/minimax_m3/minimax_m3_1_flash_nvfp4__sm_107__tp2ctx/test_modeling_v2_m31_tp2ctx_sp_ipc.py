@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """TP2CTX_SP on MPI IPC, single-GPU parts: the device-flag barrier op (epoch bump, release to the peer slot, passes
-once the peer's slot reaches the epoch), and the layout fact the sequence-parallel all-gather relies on: the
+once the peer's slot reaches the epoch); the layout fact the sequence-parallel all-gather relies on: the
 swizzled MXFP8 scale factors of the owned half of a T % 256 == 0 step are exactly the contiguous row-tile block of
-the full step's scale factors, and the e4m3 rows are the full step's rows. Also the workspace kill switch. The
-two-rank collectives need two GPUs. GPU: SM107, where the family library carries the ops."""
+the full step's scale factors, and the e4m3 rows are the full step's rows; and the workspace's push paths (sync, SM,
+copy engine), with two ranks' workspaces linked on one GPU: each rank's owned bytes land at the same offsets of the
+peer's buffer. The two-rank collectives need two GPUs. GPU: SM107, where the family library carries the ops."""
 
 from types import SimpleNamespace
 
@@ -14,12 +15,9 @@ import torch
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm import tp2ctx_ipc
-from tensorrt_llm._utils import get_sm_version
 
 H = 6144
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 107, reason="SM107 (Rubin) only"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 
 
 def _barrier():
@@ -38,6 +36,9 @@ def test_barrier_bumps_epoch_and_publishes(rank):
         assert int(flags[rank]) == epoch
 
 
+# MV2-EXCEPTION(unit-test): ModelCore configuration test: the layout the SP all-gather relies on (one mxfp8_quantize
+# call quantizes each row on its own, so the owned half's bytes are the full step's; the test checks where they land:
+# the half's swizzled scales are the full step's contiguous row-tile block). Same kernel on the same rows: exact.
 @pytest.mark.parametrize("num_tokens", [6144, 16384])
 @pytest.mark.parametrize("kind", ["randn", "stress"])
 def test_owned_half_quantize_is_the_full_steps_block(num_tokens, kind):
@@ -104,9 +105,9 @@ def _stub_peer_ops(monkeypatch):
     return pushes
 
 
-# kind -> (dtype, columns) of the [T, columns] view the boundary producers and consumers address.
-
-
+# MV2-EXCEPTION(unit-test): multi-rank behaviour that is no single op's: the SP exchange's owned-row pushes of two
+# ranks (simulated on one GPU over linked buffers) put each rank's owned bytes of every kind at the peer's offsets
+# (byte copies, compared exactly)
 @pytest.mark.parametrize("engine", ["sync", "sm", "ce"])
 @pytest.mark.parametrize("num_tokens", [256, 1000])
 def test_push_owned_moves_each_ranks_owned_bytes_to_the_peer(monkeypatch, engine, num_tokens):

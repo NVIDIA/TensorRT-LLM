@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Real TP2/4/8 sampled verification against a full-vocabulary CPU oracle."""
+"""Real TP8 sampled verification (this target's sampled acceptance, eight MPI ranks) against a full-vocabulary CPU
+oracle."""
 
 import gc
 import hashlib
-import importlib
 import json
 import math
 import os
@@ -24,33 +24,23 @@ from tensorrt_llm.mapping import Mapping  # noqa: E402
 
 _WORLD = mpi_world_size()
 _COMM = mpi_comm()
-if _WORLD not in (2, 4, 8):
+# This target's world (the TP2 / TP4 targets test their own calls; no sibling target is imported).
+if _WORLD != 8:
     if os.environ.get("M3_REQUIRE_DISTRIBUTED_SAMPLE_REFERENCE") == "1":
-        raise RuntimeError(f"expected TP2/4/8 MPI ranks, got {_WORLD}")
-    pytest.skip("run with two, four or eight MPI ranks", allow_module_level=True)
+        raise RuntimeError(f"expected TP8 MPI ranks, got {_WORLD}")
+    pytest.skip("run with eight MPI ranks", allow_module_level=True)
 _CAPABILITIES = _COMM.allgather(torch.cuda.get_device_capability())
 if any(capability != (10, 7) for capability in _CAPABILITIES):
     if os.environ.get("M3_REQUIRE_DISTRIBUTED_SAMPLE_REFERENCE") == "1":
         raise RuntimeError(f"expected SM107 on every rank: {_CAPABILITIES}")
     pytest.skip("SM107 required on every rank", allow_module_level=True)
 
-# The hardware-specific module must be imported after collective eligibility.
-_SA = importlib.import_module(
-    "tensorrt_llm._torch.modeling_v2.models.minimax_m3."
-    f"minimax_m3_nvfp4__sm_107__tp{_WORLD}.ops.m3_sampled_accept"
+# The hardware-specific module must be imported after collective eligibility. It is the family's sm_107 sampled
+# acceptance, the module this target's Eagle3 worker calls (``m3_sampled_accept_kernel`` in its modeling).
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import (  # noqa: E402
+    m3_sampled_accept_sm107 as _SA,
 )
-_CALL_POLICY = {}
-if _WORLD == 4:
-    _POLICY = importlib.import_module(
-        "tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.modeling"
-    )
-    assert _POLICY.SAMPLED_ACCEPT_SM107TP4
-    _CALL_POLICY = dict(
-        one_round_k=_POLICY.SAMPLED_ACCEPT_1R_K,
-        prewait_params=_POLICY.SAMPLED_ACCEPT_PREWAIT_PARAMS,
-        early_trigger=_POLICY.SAMPLED_ACCEPT_EARLY_TRIGGER,
-        ilp_walk=_POLICY.SAMPLED_ACCEPT_ILP_WALK,
-    )
+
 _VOCAB = 200064
 _VS = _VOCAB // _WORLD
 _DRAFT = 3
@@ -88,13 +78,15 @@ def _probabilities(logits: torch.Tensor, temperatures: torch.Tensor, top_p: floa
     return result
 
 
+# MV2-EXCEPTION(unit-test): multi-rank behavior that is not a single op; the sampled verification across the eight
+# TP8 ranks (shard sampling, exchange, strict acceptance; the module skips at any other MPI world size) against a
+# full-vocabulary CPU oracle, eager and replayed from a CUDA graph on live offsets
 @pytest.mark.parametrize("nreq", (1, 2))
 @pytest.mark.parametrize("top_p", (0.5, 0.95))
 @pytest.mark.parametrize("graph_mode", (False, True), ids=("eager", "graph"))
 def test_distributed_sampled_reference(nreq: int, top_p: float, graph_mode: bool) -> None:
     rank = mpi_rank()
-    if _WORLD == 8:
-        _collective_check(_SA.ONE_ROUND_K == 82, "exercise production TP8 one-round K82")
+    _collective_check(_SA.ONE_ROUND_K == 82, "exercise production TP8 one-round K82")
     device = torch.device("cuda", torch.cuda.current_device())
     rows = nreq * (_DRAFT + 1)
     mapping = Mapping(
@@ -126,11 +118,7 @@ def test_distributed_sampled_reference(nreq: int, top_p: float, graph_mode: bool
     draft = torch.zeros(nreq, _DRAFT, dtype=torch.int32, device=device)
     batch = torch.arange(nreq, dtype=torch.int32, device=device)
     next_new = torch.full((nreq, _DRAFT + 1), -7, dtype=torch.int32, device=device)
-    ws = (
-        _SA.SampledAcceptWorkspace.create(mapping, device, _CALL_POLICY["one_round_k"])
-        if _WORLD == 4
-        else _SA.SampledAcceptWorkspace.create(mapping, device)
-    )
+    ws = _SA.SampledAcceptWorkspace.create(mapping, device)
     graph = None
 
     def call() -> tuple[torch.Tensor, ...]:
@@ -150,7 +138,6 @@ def test_distributed_sampled_reference(nreq: int, top_p: float, graph_mode: bool
             next_new=next_new,
             ws=ws,
             use_pdl=True,
-            **_CALL_POLICY,
         )
         assert result is not None
         return (*result, next_new, ws.tokens[:rows])
@@ -228,15 +215,9 @@ def test_distributed_sampled_reference(nreq: int, top_p: float, graph_mode: bool
                         rank_agreement=True,
                         exact_acceptance=True,
                         both_halves=True,
-                        one_round_k=_CALL_POLICY.get(
-                            "one_round_k", getattr(_SA, "ONE_ROUND_K", None)
-                        ),
-                        prewait_params=_CALL_POLICY.get(
-                            "prewait_params", getattr(_SA, "PREWAIT_PARAMS", None)
-                        ),
-                        early_trigger=_CALL_POLICY.get(
-                            "early_trigger", getattr(_SA, "EARLY_TRIGGER", None)
-                        ),
+                        one_round_k=getattr(_SA, "ONE_ROUND_K", None),
+                        prewait_params=getattr(_SA, "PREWAIT_PARAMS", None),
+                        early_trigger=getattr(_SA, "EARLY_TRIGGER", None),
                         distances=distances,
                     )
                 ),

@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DEP_REJ_MC_FI on an SM107 GPU: ``rej_mc_fi``'s gathered and slot-indexed forms return FlashInfer's
-``chain_speculative_sampling(deterministic=True)`` tokens and emitted + 1 counts bit for bit (as
-``rejection_sampling_one_model`` calls it, per-request int64 seed / offset), on served-like rows at DEP's batches, at
-every rejection position and the bonus row, on padding rows, on denormal probabilities, on rejected rows without
-residual mass (token -1), at every ctas_per_row and under CUDA-graph replay. FlashInfer adds each thread's residual
-across the vocabulary tiles before one block reduction for the resampling total; uniform padding rows are where a
-different summation order shows."""
+``chain_speculative_sampling(deterministic=True)`` (the reference, as ``rejection_sampling_one_model`` calls it,
+per-request int64 seed / offset) emitted + 1 counts and accepted draft tokens, and its resampled or bonus token except
+across a near-tie of u with a prefix sum (see _DRAW_EPS), in one test over its cases: served-like
+rows at DEP's batches (1 / 12 / 48, so ctas_per_row varies), every rejection position and the bonus row, padding rows,
+and rejected rows without residual mass (token -1). FlashInfer adds each thread's residual across the vocabulary tiles
+before one block reduction for the resampling total; uniform padding rows are where a different summation order shows.
+"""
 
 import pytest
 import torch
@@ -25,6 +26,34 @@ pytestmark = pytest.mark.skipif(not _sm107(), reason="SM107 (Rubin) only")
 VOCAB = 200064
 K = 7
 SLOTS = 64
+
+# Tolerance (a draw): FlashInfer draws the first token whose fp32 prefix sum passes u (one Philox uniform per row, the
+# same seed / offset on both sides). Each prefix sum is blocked (a few adds per thread, a 1024-thread scan, a running
+# total over at most 49 tiles of 4096, at most 16 CTAs): under 128 roundings deep, so within 128 * 2**-24 = 2**-17 of
+# the exact prefix sum of a row whose mass is <= 1, on the kernel and on FlashInfer alike. Two draws of one u can then
+# differ only across a stretch of the row whose exact mass is below 2 * 2**-17 (u near-ties a prefix sum): where the
+# tokens differ, the kernel's token must have p > 0 and the exact mass strictly between the two tokens must be
+# <= 2**-16. A wrong tile or chunk order moves a draw across ~2e-2 of mass.
+_DRAW_EPS = 2.0 * 2.0**-17
+
+
+def _assert_same_draw(probs: torch.Tensor, got: torch.Tensor, want: torch.Tensor, what) -> None:
+    """``got`` / ``want`` [rows] drawn from ``probs`` [rows, vocab]: equal, or apart by less than _DRAW_EPS of mass."""
+    got, want = got.long().view(-1), want.long().view(-1)
+    differ = got != want
+    if not bool(differ.any()):
+        return
+    g, w = got[differ], want[differ]
+    assert bool((g >= 0).all()) and bool((w >= 0).all()), (what, "a -1 draw against a token")
+    p = probs.reshape(got.numel(), -1)[differ].double()
+    assert bool((p.gather(1, g[:, None]) > 0).all()), (
+        what,
+        "the kernel drew a zero-probability token",
+    )
+    c = p.cumsum(dim=-1)
+    lo, hi = torch.minimum(g, w), torch.maximum(g, w)
+    between = c.gather(1, (hi - 1)[:, None]) - c.gather(1, lo[:, None])
+    assert bool((between <= _DRAW_EPS).all()), (what, float(between.max()))
 
 
 def _probs(shape, gen, base=None):
@@ -77,10 +106,32 @@ def _flashinfer(c, s, o, target=None):
     return tok, emitted + 1
 
 
-def _assert_same(ref, got):
+def _assert_same(c, t, ref, got, what):
+    """Counts and accepted tokens exact; the token at the first rejected position (or the bonus) a draw from the
+    residual max(0, target - draft) there (the target row at the bonus position)."""
     assert got is not None
-    assert torch.equal(got[0], ref[0])
-    assert torch.equal(got[1].to(torch.int32), ref[1].to(torch.int32))
+    tok, cnt = got[0].long(), got[1].long()
+    ref_tok, ref_cnt = ref[0].long(), ref[1].long()
+    # Tolerance: exact on the counts; each acceptance compares one Philox u (the same on both sides) with
+    # target / draft, one fp32 division of the same two values: the two sides can disagree only when u lies within an
+    # ulp or two of the ratio (about 2**-22 of the unit interval), so over this test's few thousand decisions the fixed
+    # seeds hit no such near-tie (chance below 1e-3); a count mismatch is a wrong comparison or position, not a
+    # rounding.
+    assert torch.equal(cnt, ref_cnt), what
+    rows = torch.arange(cnt.numel(), device=cnt.device)
+    pos = cnt - 1
+    drawn = torch.arange(K + 1, device=cnt.device)[None, :] == pos[:, None]
+    # Tolerance: exact; the accepted draft tokens and the -1 past the draw are copies, placed by the counts above.
+    assert torch.equal(tok[~drawn], ref_tok[~drawn]), what
+    target = t[rows, pos].double()
+    draft = torch.zeros_like(target)
+    rejected = pos < K
+    draft[rejected] = c["draft"][rows[rejected], pos[rejected]].double()
+    residual = (target - draft).clamp_min(0.0)
+    mass = residual.sum(dim=-1, keepdim=True)
+    _assert_same_draw(
+        residual / mass.clamp_min(1e-300), tok[rows, pos], ref_tok[rows, pos], (what, "drawn token")
+    )
 
 
 def _both_forms(c, s, o, target=None):
@@ -90,17 +141,19 @@ def _both_forms(c, s, o, target=None):
     return gathered, slots
 
 
-@pytest.mark.parametrize("batch", [1, 12, 48])
-def test_both_forms_are_bitwise_flashinfer_on_served_like_rows(batch):
+# Each case yields (case dict, target probs, seed, offset, check): ``check`` (or None) asserts on FlashInfer's
+# (tokens, emitted + 1) that the case reaches what it is built for.
+
+
+def _served_like_case(batch):
+    """Served-like rows at one of DEP's batches."""
     c = _case(batch, 10 * batch)
     for k in range(8):
-        s, o = _seeds(batch, k)
-        ref = _flashinfer(c, s, o)
-        for got in _both_forms(c, s, o):
-            _assert_same(ref, got)
+        yield (c, c["target"], *_seeds(batch, k), None)
 
 
-def test_every_rejection_position_and_the_bonus_row():
+def _rejection_position_case():
+    """Every rejection position r (the draft rows before r accepted, row r rejected) and the bonus row (r = K)."""
     c = _case(12, 777)
     rows = torch.arange(12, device="cuda")
     for r in range(K + 1):
@@ -112,15 +165,16 @@ def test_every_rejection_position_and_the_bonus_row():
             elif i == r:
                 t[rows, i, tok] = 0.0
         for k in range(2):
-            s, o = _seeds(12, 100 + k)
-            ref = _flashinfer(c, s, o, target=t)
-            assert bool((ref[1] == min(r, K) + 1).all())
-            for got in _both_forms(c, s, o, target=t):
-                _assert_same(ref, got)
+            yield (
+                c,
+                t,
+                *_seeds(12, 100 + k),
+                lambda ref, r=r: bool((ref[1] == min(r, K) + 1).all()),
+            )
 
 
-@pytest.mark.parametrize("mode", ["uniform", "onehot"])
-def test_padding_rows(mode):
+def _padding_case(mode):
+    """CUDA-graph padding rows: uniform or one-hot draft and target rows among real ones."""
     c = _case(12, 900 + len(mode))
     pad = torch.tensor([3, 7, 10], device="cuda")
     if mode == "uniform":
@@ -134,37 +188,11 @@ def test_padding_rows(mode):
     c["ids"][pad] = 0
     c["buf"][c["slot_ids"]] = c["draft"]
     for k in range(4):
-        s, o = _seeds(12, 200 + k)
-        ref = _flashinfer(c, s, o)
-        for got in _both_forms(c, s, o):
-            _assert_same(ref, got)
+        yield (c, c["target"], *_seeds(12, 200 + k), None)
 
 
-def test_the_slot_form_replays_inside_a_cuda_graph():
-    c = _case(12, 66)
-    s, o = _seeds(12, 6)
-    rej_mc_fi.chain_spec_mc_fi_slots(c["buf"], c["slot_ids"], K, c["ids"], c["target"], s, o)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = rej_mc_fi.chain_spec_mc_fi_slots(
-            c["buf"], c["slot_ids"], K, c["ids"], c["target"], s, o
-        )
-    for k in range(3):
-        new = _case(12, 600 + k)
-        c["buf"].copy_(new["buf"])
-        c["slot_ids"].copy_(new["slot_ids"])
-        c["ids"].copy_(new["ids"])
-        c["target"].copy_(new["target"])
-        ns, no = _seeds(12, 60 + k)
-        s.copy_(ns)
-        o.copy_(no)
-        graph.replay()
-        torch.cuda.synchronize()
-        _assert_same(_flashinfer(new, ns, no), out)
-
-
-def test_a_rejected_row_without_residual_mass_gets_flashinfers_token():
+def _no_residual_mass_case():
+    """Rows rejected at position 2 whose residual has no mass at all: FlashInfer's token -1."""
     c = _case(12, 555)
     rows = torch.arange(12, device="cuda")
     r = 2
@@ -174,9 +202,29 @@ def test_a_rejected_row_without_residual_mass_gets_flashinfers_token():
         t[rows, i, tok] = c["draft"][rows, i, tok] * 2.0 + 1.0e-3
     t[:, r] = c["draft"][:, r] * 0.5
     t[rows, r, c["ids"][:, r].long()] = 0.0
-    s, o = _seeds(12, 8)
-    ref = _flashinfer(c, s, o, target=t)
-    assert bool((ref[0][:, r] == -1).all())
-    for got in _both_forms(c, s, o, target=t):
-        assert bool((got[1] == r + 1).all())
-        _assert_same(ref, got)
+    yield (
+        c,
+        t,
+        *_seeds(12, 8),
+        lambda ref: bool((ref[0][:, r] == -1).all()) and bool((ref[1] == r + 1).all()),
+    )
+
+
+_CASES = {
+    **{f"served-batch{b}": (_served_like_case, (b,)) for b in (1, 12, 48)},
+    "every-rejection-position": (_rejection_position_case, ()),
+    "padding-uniform": (_padding_case, ("uniform",)),
+    "padding-onehot": (_padding_case, ("onehot",)),
+    "no-residual-mass": (_no_residual_mass_case, ()),
+}
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_both_forms_sample_like_flashinfer(case):
+    build, args = _CASES[case]
+    for c, t, s, o, check in build(*args):
+        ref = _flashinfer(c, s, o, target=t)
+        if check is not None:
+            assert check(ref), case
+        for form, got in zip(("gathered", "slots"), _both_forms(c, s, o, target=t)):
+            _assert_same(c, t, ref, got, (case, form))

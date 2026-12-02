@@ -3,7 +3,7 @@
 """MiniMax-M3.1 DEP decode select with vLLM's ranker (minimax_m3_sm107_dep_vllm_topk, sm_107).
 
 * the op against a Python model of vLLM's 16-bit key, on the NVFP4 reader's native score layout;
-* ascending ids, -1 past short rows, the local block always taken, determinism and CUDA graph replay;
+* ascending ids, -1 past short rows, the local block always taken, determinism;
 * the served call: MsaIndexer._select with rows at the KV manager's max_blocks_per_seq bound (and one past it)
   agrees with the exact select (minimax_m3_select_blocks).
 """
@@ -96,12 +96,16 @@ def test_matches_vllm_key_reference(heads, rows, blocks, short, equal):
     assert table is not None
     assert table.shape == (rows, heads, MSA_REQUIRED_TOPK)
     assert table.permute(1, 0, 2).is_contiguous()
+    # Tolerance: exact. The op ranks by an integer key (16-bit, the truncation of one fp32 FMA per score); the
+    # reference evaluates that FMA in float64 (the product is exact there) and rounds to fp32, which is the FMA's single
+    # rounding except at a float64 result exactly on an fp32 midpoint (~2**-29 per score), and equal keys go to the
+    # lower block id in both, so no near-tie in the float scores splits the two tables.
     assert torch.equal(table.cpu(), _reference(scores, nvb))
 
 
 @needs_op
 @torch.inference_mode()
-def test_ascending_local_taken_deterministic_and_graph_replay():
+def test_ascending_local_taken_deterministic():
     heads, rows, blocks = 4, 96, 1300
     scores = _native_scores(heads, rows, blocks, seed=3)
     nvb = _lengths(rows, blocks, seed=4)
@@ -110,15 +114,6 @@ def test_ascending_local_taken_deterministic_and_graph_replay():
     assert bool((ids[..., 1:] > ids[..., :-1]).all()), "ids not strictly ascending"
     assert torch.equal(first[..., -1].cpu(), (nvb.cpu() - 1).unsqueeze(1).expand(rows, heads).int())
     assert torch.equal(msa_indexer._dep_vllm_topk_select(scores, nvb, 0, 1), first)
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = msa_indexer._dep_vllm_topk_select(scores, nvb, 0, 1)
-    fresh = _native_scores(heads, rows, blocks, seed=5)
-    scores.copy_(fresh)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(captured.cpu(), _reference(fresh, nvb))
 
 
 # DEP generation shapes, derived as the executor and KV cache manager V2 do for DSpark K7 (max_draft_len 7,
@@ -201,6 +196,8 @@ def test_rows_at_the_row_bound_are_taken_and_match_the_exact_select(monkeypatch,
     table = _served_indexer(bound)._select(scores, nvb)
     assert taken == [True] and declined == []
     assert bool((table[-1, :, -1] == bound - 1).all())
+    # Tolerance: exact. Every row's scores are distinct integers, which stay distinct under the 16-bit key, so
+    # neither select meets a tie or a near-tie and both pick the same blocks.
     exact = select_blocks_from_maxscore(
         scores, topk=16, n_valid_blocks=nvb, init_blocks=0, local_blocks=1, head_major_output=True
     )

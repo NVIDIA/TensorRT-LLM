@@ -51,9 +51,10 @@ def test_certified_cells(cell) -> None:
         normed, residual = op(ids, table, weight, EPS, raw, out)
     assert normed.data_ptr() == out.data_ptr() and residual.data_ptr() == raw.data_ptr()
     ref_normed, ref_raw = op.reference(ids, table, weight, EPS, raw, out)
-    # The gather is a copy: exact.
+    # Tolerance: exact for raw; the gather copies table rows (no floating point arithmetic).
     assert torch.equal(raw.view(torch.int16), ref_raw.view(torch.int16))
-    # The norm: the kernel's fp32 sum of squares (warp butterflies, then across 4 warps) and fast rsqrt against an
+    # Tolerance for the norm: one bf16 ulp of the row's largest output per element, 0.1 ulp RMS. The kernel's fp32
+    # sum of squares (warp butterflies, then across 4 warps) and fast rsqrt against an
     # fp64 reference, then x * rstd * w rounded once to bf16. The fp32 side is ~1e-6 relative off, so the two roundings
     # disagree only next to a bf16 rounding boundary: one ulp at most per element, a small fraction in aggregate.
     # Measured over these cells (3 seeds each, GB300): at most 0.51 ulp element, 0.026 ulp RMS.

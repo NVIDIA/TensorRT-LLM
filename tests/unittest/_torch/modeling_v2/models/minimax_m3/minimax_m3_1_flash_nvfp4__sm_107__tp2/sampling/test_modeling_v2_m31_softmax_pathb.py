@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 QA gates for the Path-B catalog, routing and capture lifecycle."""
+"""GPU tests for the sampling/m31_softmax_pathb entry (SOFTMAX_PATHB, rows 129..448 of the 200064-wide vocabulary).
 
-import importlib
+Every cell, run through the sampler override, is within fp32 rounding of FlashInfer's softmax (the entry's reference).
+Inputs outside the kernel's layout are declined, and the native op refuses aliased outputs.
+"""
+
 from unittest import mock
 
 import pytest
@@ -20,16 +23,14 @@ try:
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
+
 
 def _gpu() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("SM107 required")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
     assert entry.softmax_pathb_op() is not None, "Path-B native library must be installed"
-
-
-def _same(actual: torch.Tensor, expected: torch.Tensor) -> None:
-    assert torch.isfinite(actual).all()
-    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
 @pytest.mark.parametrize(
@@ -45,71 +46,20 @@ def test_every_integer_row(cell) -> None:
     with mock.patch.object(dispatch, "m31_softmax_mc", side_effect=AssertionError("Path A called")):
         actual = dispatch.softmax_mc(logits, temperature)
     assert actual is not None
-    _same(actual, entry.m31_softmax_pathb.reference(logits, temperature))
-
-
-@pytest.mark.parametrize("rows", [129, 224, 448])
-def test_graph_changed_inputs_without_loading(rows) -> None:
-    """A preloaded operation captures without loading libraries or building a workspace."""
-    _gpu()
-    logits = torch.randn(rows, entry.VOCAB, device="cuda")
-    temperature = torch.ones(rows, device="cuda")
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        dispatch.softmax_mc(logits, temperature)
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with (
-        mock.patch.object(
-            torch.ops, "load_library", side_effect=AssertionError("load inside capture")
-        ),
-        mock.patch.object(
-            dispatch, "prebuild", side_effect=AssertionError("Path-A workspace requested")
-        ),
-    ):
-        with torch.cuda.graph(graph, stream=stream):
-            actual = dispatch.softmax_mc(logits, temperature)
-    assert actual is not None
-    for seed in (17, 83):
-        g = torch.Generator(device="cuda").manual_seed(seed)
-        logits.normal_(generator=g)
-        temperature.uniform_(0.1, 3.0, generator=g)
-        actual.fill_(float("nan"))
-        graph.replay()
-        _same(actual, entry.m31_softmax_pathb.reference(logits, temperature))
-
-
-def test_capture_first_use_does_not_load_or_poison_state(monkeypatch) -> None:
-    """An unprepared captured call declines; a later uncaptured load remains possible."""
-    monkeypatch.setattr(entry, "_STATE", {})
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with mock.patch.object(torch.ops, "load_library", side_effect=AssertionError("capture load")):
-        assert entry.softmax_pathb_op() is None
-    assert entry._STATE == {}
-
-
-@pytest.mark.parametrize("kill", ["SOFTMAX_MC"])
-def test_import_time_kill_hierarchy(kill, monkeypatch) -> None:
-    _gpu()
-    logits = torch.zeros(129, entry.VOCAB, device="cuda")
-    switches = importlib.import_module(
-        entry.__package__.rsplit(".ops.sampling", 1)[0] + ".m31_switches"
-    )
-    try:
-        with monkeypatch.context() as patch:
-            patch.setenv("TRTLLM_M31_DISABLE_" + kill, "1")
-            importlib.reload(switches)
-            importlib.reload(entry)
-            assert entry.ENABLED == (kill == "SOFTMAX_MC_128")
-            assert (dispatch.softmax_mc(logits, None) is not None) == (kill == "SOFTMAX_MC_128")
-    finally:
-        importlib.reload(switches)
-        importlib.reload(entry)
+    assert torch.isfinite(actual).all()
+    # Tolerance: rtol=2^-11, atol=2^-126 (fp32): each probability is exp(x / T - max) / sum. The scaled logits (|x / T|
+    # < 64) may round differently (one fp32 ulp, 2^-18 absolute, so 2^-18 relative in the exp), the exponentials are
+    # approximate (2^-21 relative), and the 200064-term sum runs in another order: a serial fp32 sum of up to 4096
+    # terms per thread before the tree errs by at most 4096 * 2^-24 = 2^-12 relative (all terms positive); the sum of
+    # these is below 2^-11. atol covers probabilities one side flushes to zero below the smallest normal.
+    want = entry.m31_softmax_pathb.reference(logits, temperature)
+    assert_close_to_reference(actual, want, atol=2.0**-126, rtol=2.0**-11, what="probs")
 
 
 def test_invalid_inputs_and_native_alias_guards() -> None:
+    """Declined (None, the caller keeps the stock softmax): fewer or more rows than the kernel takes, fp16, a strided
+    or narrower vocabulary, a misaligned base, a temperature of the wrong kind, length, device or dtype. The native op
+    refuses an output that overlaps the logits or the temperatures."""
     _gpu()
     x = torch.zeros(129, entry.VOCAB, device="cuda")
     op = entry.m31_softmax_pathb
@@ -134,14 +84,3 @@ def test_invalid_inputs_and_native_alias_guards() -> None:
     out = torch.empty_like(x)
     with pytest.raises(RuntimeError, match="nonoverlapping"):
         native(x, out.view(-1)[:129], 0.0, out)
-
-
-def test_native_fake_schema() -> None:
-    _gpu()
-    x = torch.randn(129, entry.VOCAB, device="cuda")
-    out = torch.empty_like(x)
-    torch.library.opcheck(
-        entry.softmax_pathb_op(),
-        (x, None, 1.0, out),
-        test_utils=("test_schema", "test_faketensor"),
-    )

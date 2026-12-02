@@ -83,6 +83,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.sparse_deco
     resolve_num_topk_chunks as resolve_num_topk_chunks,
 )
 
+from ...kernels import m3_report
 from ...kernels.attention.triton_sparse_decode import _dequant_nvfp4_rows as _dequant_nvfp4_rows
 from ...kernels.attention.triton_sparse_decode import _e2m1x2_to_f16x2 as _e2m1x2_to_f16x2
 from ...kernels.attention.triton_sparse_decode import (
@@ -96,7 +97,8 @@ from ...kernels.attention.triton_sparse_decode import (
 )
 from ...kernels.attention.triton_sparse_decode import _rcp_approx_ftz as _rcp_approx_ftz
 from ...kernels.attention.triton_sparse_decode import _store_mxfp8_head as _store_mxfp8_head
-from . import m3_attn_lc, m3_prequant, m3_report
+from ...ops import m3_prequant
+from . import m3_attn_lc
 
 # One sparse block is exactly one KV page.
 SPARSE_BLOCK_SIZE = 128  # capacity: fixed: the MSA block size of the checkpoint
@@ -122,10 +124,6 @@ MERGE_MXFP8_MIN_TOKENS = 1  # capacity: fixed: a row lower bound
 # The sparse decode (LC2, the Triton merge) also writes the MXFP8 o_proj hand-off (bit for bit
 # torch.ops.trtllm.mxfp8_quantize of its BF16 rows) and publishes it to m3_prequant.SLOT.
 MERGE_MXFP8_HANDOFF = True
-# The long-context decode (m3_attn_lc) stages the request's block-table row before its PDL grid wait: off (measured
-# +1.6..+1.8 us at 32 rows; flat to -0.2 us below), up to LC_PREWAIT_MAX_ROWS query rows when on.
-LC_PREWAIT = False
-LC_PREWAIT_MAX_ROWS = 16  # capacity: fixed: measured occupancy crossover
 # The long-context decode's shapes (modeling's SPARSE_DECODE_LC keys: "mxfp8" = a step of at most MergeMxfp8.MAX_ROWS
 # rows) and the identity-selection producer's (modeling's SPARSE_DECODE_PRODUCER keys), with their report paths.
 LC_KEYS = frozenset({"mxfp8"})
@@ -168,7 +166,6 @@ def _longattn_lc_decode(
     """minimax_m3_sparse_attn_decode through m3_attn_lc: same table, output and MXFP8 hand-off contract."""
     use_pdl = get_env_enable_pdl()
     total_q, num_heads, head_dim = q.shape
-    prewait = bool(LC_PREWAIT) and total_q <= LC_PREWAIT_MAX_ROWS
     mxfp8 = None
     m3_prequant.SLOT.clear()
     if MERGE_MXFP8_HANDOFF and MERGE_MXFP8_MIN_TOKENS <= total_q <= MergeMxfp8.MAX_ROWS:
@@ -191,11 +188,9 @@ def _longattn_lc_decode(
         linear_softmax=False,
         mxfp8=mxfp8,
         use_pdl=use_pdl,
-        prewait=prewait,
+        prewait=False,
         n1_ids=m3_attn_lc.N1_IDS.take(),
     )
-    if prewait:
-        m3_report.taken(LC_PREWAIT_PATH, total_q)
     if mxfp8 is not None:
         m3_prequant.SLOT.publish(
             output.view(total_q, num_heads * head_dim), *MergeMxfp8.handoff(mxfp8, total_q)
@@ -204,8 +199,6 @@ def _longattn_lc_decode(
 
 # Engagement path of the identity-selection producers reading their blocks from the kv lengths (IDENTITY).
 DEVICE_IDENTITY_PATH = "sparse_decode_device_identity"
-# Engagement path of LC2's pre-wait block-table staging (LC_PREWAIT, up to its row cap).
-LC_PREWAIT_PATH = "sparse_decode_lc_prewait"
 
 
 @torch.no_grad()

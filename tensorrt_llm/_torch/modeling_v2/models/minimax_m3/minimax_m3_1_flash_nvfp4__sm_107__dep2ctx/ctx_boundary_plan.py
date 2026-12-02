@@ -6,7 +6,7 @@ engage rules of the pre-MoE stage fold, in plain Python (no torch, no CUDA) so b
 Geometry (``ctxBoundaryNormQuantSm107.cuh``): one CTA of ``hidden / 8`` threads per row, at most two CTAs per SM
 (one on sm_107: 1024 threads per SM), a ring of (inter, residual) rows in shared memory ``STAGES`` deep in the
 previous launch and ``L6_STAGES`` deep in the L6 launch (3: the previous launch; a deeper ring is stepped down to fit
-the per-block opt-in and to keep the resident CTAs the thread limit admits), rows taken in
+the per-block shared-memory limit and to keep the resident CTAs the thread limit admits), rows taken in
 quads (rows ``m``, ``m + 32``, ``m + 64``, ``m + 96`` of a 128-row scale tile) so a quad's MXFP8 scales fill whole
 16-byte groups of the swizzled 128x4 layout. CBNQ_P2 (``ctxBoundaryNormQuantP2Sm107.cuh``) runs the same rows at
 ``hidden / 16`` threads with two 8-element chunks each (thread ``t``, half ``h`` = the one-chunk kernel's thread
@@ -55,12 +55,10 @@ def smem_bytes(stages: int, add: bool, hidden: int) -> int:
 STAGE_CHOICES = (3, 4, 6, 8)
 
 
-def launch_choice(two_cta: bool = True, stages: int = L6_STAGES) -> Tuple[int, bool]:
+def launch_choice(stages: int = L6_STAGES) -> Tuple[int, bool]:
     """``cbnqLaunchChoice``: (requested ring depth, max shared-memory carveout). ``stages`` picks 3 / 4 / 6 / 8 (else
     L6_STAGES = 3); the carveout is set only for a ring deeper than STAGES, so the default is the previous launch
-    (3, no carveout). ``two_cta`` False (the CBNQ_2CTA kill switch) forces the previous launch whatever it asks."""
-    if not two_cta:
-        return STAGES, False
+    (3, no carveout)."""
     requested = stages if stages in STAGE_CHOICES else L6_STAGES
     return requested, requested > STAGES
 
@@ -73,9 +71,9 @@ def launch_stages(
     max_threads_per_sm: int,
     smem_per_sm: int,
 ) -> int:
-    """``cbnqLaunchStages``: ``requested`` stepped down 8 -> 6 -> 4 -> 3 until the ring fits the per-block opt-in and
-    the CTAs the thread limit admits (:func:`ctas_per_sm`) still fit the SM's shared memory, so a deeper ring never
-    costs a resident CTA (sm_100 / sm_103 at hidden 6144: 4 stages x 2 CTAs, not 6 x 1)."""
+    """``cbnqLaunchStages``: ``requested`` stepped down 8 -> 6 -> 4 -> 3 until the ring fits the per-block
+    shared-memory limit and the CTAs the thread limit admits (:func:`ctas_per_sm`) still fit the SM's shared memory, so
+    a deeper ring never costs a resident CTA (sm_100 / sm_103 at hidden 6144: 4 stages x 2 CTAs, not 6 x 1)."""
     resident = ctas_per_sm(max_threads_per_sm, hidden)
     for s in (8, 6, 4):
         per_cta = smem_bytes(s, add, hidden) + STATIC_SMEM_BOUND
@@ -133,10 +131,9 @@ def p2_virtual_warps(hidden: int) -> int:
     return P2_CHUNKS * p2_block(hidden) // WARP
 
 
-def p2_choice(p2: bool = True, p2_stages: int = P2_STAGES) -> Tuple[bool, int]:
-    """``cbnqLaunchChoice``'s P2 part: (enabled, requested depth). ``p2`` False (the CBNQ_P2 kill switch) turns it
-    off; ``p2_stages`` picks 3 / 4 (else P2_STAGES)."""
-    return p2, (p2_stages if p2_stages in P2_STAGE_CHOICES else P2_STAGES)
+def p2_choice(p2_stages: int = P2_STAGES) -> int:
+    """``cbnqLaunchChoice``'s P2 part: the requested depth, 3 / 4 (else P2_STAGES)."""
+    return p2_stages if p2_stages in P2_STAGE_CHOICES else P2_STAGES
 
 
 def p2_ctas_per_sm(
@@ -160,25 +157,24 @@ def launch_form(
     max_threads_per_sm: int,
     smem_optin: int,
     smem_per_sm: int,
-    p2: bool = True,
-    two_cta: bool = True,
     stages: int = L6_STAGES,
     p2_stages: int = P2_STAGES,
 ) -> Tuple[int, int, int]:
     """``dispatch``: (chunks per thread, CTAs per SM, ring depth) of the launch. P2 at its requested depth, then at 3,
-    when it is enabled, serves the hidden size, the thread limit holds the one-chunk kernel below two CTAs per SM
-    (sm_107), the ring fits the opt-in and two P2 CTAs fit an SM; else the one-chunk kernel at :func:`launch_stages`'s
-    depth. The keyword arguments are the op's launch-choice arguments (:func:`launch_choice`, :func:`p2_choice`)."""
-    enabled, requested_p2 = p2_choice(p2, p2_stages)
+    when it serves the hidden size, the thread limit holds the one-chunk kernel below two CTAs per SM (sm_107), the
+    ring fits the per-block shared-memory limit and two P2 CTAs fit an SM; else the one-chunk kernel at
+    :func:`launch_stages`'s depth. The keyword arguments are the op's ring depths (:func:`launch_choice`,
+    :func:`p2_choice`)."""
+    requested_p2 = p2_choice(p2_stages)
     thread_limited = max_threads_per_sm // (hidden // PACKED) < MIN_BLOCKS
-    if enabled and p2_supported(hidden) and thread_limited:
+    if p2_supported(hidden) and thread_limited:
         for s in dict.fromkeys((requested_p2, STAGES)):  # 3 is tried once
             if smem_bytes(s, add, hidden) + STATIC_SMEM_BOUND > smem_optin:
                 continue
             ctas = p2_ctas_per_sm(s, add, hidden, max_threads_per_sm, smem_per_sm)
             if ctas >= P2_MIN_BLOCKS:
                 return P2_CHUNKS, ctas, s
-    requested, _ = launch_choice(two_cta, stages)
+    requested, _ = launch_choice(stages)
     return (
         1,
         ctas_per_sm(max_threads_per_sm, hidden),
@@ -209,7 +205,7 @@ def topk_smem_bytes(stages: int, topk: int, hidden: int) -> int:
 
 def topk_fits(topk: int, hidden: int, smem_optin: int) -> bool:
     """``runTopkFlavor``'s check: the fold runs its ring STAGES deep (the only depth that fits at hidden 6144, K 4),
-    when that ring plus the static bound fits the per-block opt-in."""
+    when that ring plus the static bound fits the per-block shared-memory limit."""
     return topk_smem_bytes(STAGES, topk, hidden) + STATIC_SMEM_BOUND <= smem_optin
 
 
@@ -217,18 +213,11 @@ def topk_fits(topk: int, hidden: int, smem_optin: int) -> bool:
 TOPK_DUAL_GROUPS = 2
 
 
-def topk_dual_choice(dual: bool = True) -> bool:
-    """The fold's ``dual`` launch argument: on unless the CBNQ_TOPK_DUAL kill switch passes False."""
-    return dual
-
-
-def topk_dual_form(enabled: bool, hidden: int, max_threads_per_sm: int) -> bool:
-    """``cbnqTopkDualForm``: the fold takes the dual-group kernel where it is enabled, the hidden size splits into
-    whole 32-chunk warps per half (:func:`p2_supported`) and the thread limit holds the 768-thread kernel to one CTA
-    per SM (sm_107: 1024 threads per SM). Same grid, block (hidden / 8) and ring as the one-group fold."""
-    return (
-        enabled and p2_supported(hidden) and max_threads_per_sm // (hidden // PACKED) < MIN_BLOCKS
-    )
+def topk_dual_form(hidden: int, max_threads_per_sm: int) -> bool:
+    """``cbnqTopkDualForm``: the fold takes the dual-group kernel where the hidden size splits into whole 32-chunk
+    warps per half (:func:`p2_supported`) and the thread limit holds the 768-thread kernel to one CTA per SM (sm_107:
+    1024 threads per SM). Same grid, block (hidden / 8) and ring as the one-group fold."""
+    return p2_supported(hidden) and max_threads_per_sm // (hidden // PACKED) < MIN_BLOCKS
 
 
 def topk_dual_group(position: int) -> int:
@@ -359,7 +348,6 @@ SEAT_API = (
 
 def stage_decline_reason(
     *,
-    enabled: bool,
     ops_built: bool,
     sm_major: int,
     hidden: int,
@@ -379,8 +367,6 @@ def stage_decline_reason(
     rows the boundary wrote: one chunk (the chunk max within ``moe_max_num_tokens``), this rank's live rows equal to the
     boundary's rows (no ADP padding cut), and ``_may_fuse_route_quant`` true. The backend's own decline reason is
     checked by the caller with the step's bucket."""
-    if not enabled:
-        return "switched off"
     if not ops_built:
         return "the boundary / route-stage ops are not built"
     if sm_major != 10:
@@ -390,7 +376,7 @@ def stage_decline_reason(
     if not seat_api:
         return "the routed experts' backend has no MegaMoE-local seat"
     if not router_f32:
-        return "the router does not take the boundary's FP32 copy (DEP2CTX_NORMQ_F32 off)"
+        return "the router does not take the boundary's FP32 copy (no DEP2CTX_NORMQ_F32 op)"
     if lora:
         return "LoRA"
     if all_rank_num_tokens:
@@ -418,7 +404,6 @@ def chunk_max_tokens(all_rank_num_tokens: Optional[Iterable[int]]) -> Optional[i
 
 def drop_norm_decline_reason(
     *,
-    enabled: bool,
     shared_takes_mxfp8: Optional[bool],
     lora: bool,
     router_reads_bf16: bool = False,
@@ -429,8 +414,6 @@ def drop_norm_decline_reason(
     reads the BF16 norm itself (DEP2CTX_ROUTER_BF16S), so the norm is always written."""
     if router_reads_bf16:
         return "the router reads the BF16 norm (DEP2CTX_ROUTER_BF16S)"
-    if not enabled:
-        return "switched off"
     if lora:
         return "LoRA"
     if shared_takes_mxfp8 is False:
@@ -440,12 +423,10 @@ def drop_norm_decline_reason(
 
 def topk_fold_decline_reason(
     *,
-    enabled: bool,
     op_built: bool,
     normq: bool,
     feeds_next_layer: bool,
     fused_comm: bool,
-    capture_layer: bool,
     x_ok: bool,
     rows: int,
     min_rows: int,
@@ -453,12 +434,11 @@ def topk_fold_decline_reason(
     capture_blocked: bool,
 ) -> Optional[str]:
     """Why a MoE layer's next-layer boundary must not take the top-k reduce (DEP2CTX_TOPK_FOLD), or None. Checked
-    before the MoE runs; the unreduced shared rows never leave ``forward_MoE``, so every reader between the MoE and
-    the boundary (the DSpark capture) declines here, as does anything the stock boundary
-    (``_normq_boundary``) itself would not take. ``fused_comm`` (no MoE allreduce, a global routed output) is the
-    tail-add deferral's own condition; it is checked here too so nothing after the tail add can read the parked rows."""
-    if not enabled:
-        return "switched off"
+    before the MoE runs; the unreduced shared rows never leave ``forward_MoE`` (a DSpark / Eagle capture layer folds
+    too and captures the fold's updated residual, DEP2CTX_TOPK_CAPTURE), and anything the stock boundary
+    (``m31_dep2ctx_boundary_norm``) itself would not take declines here. ``fused_comm`` (no MoE allreduce, a global
+    routed output) is the tail-add deferral's own condition; it is checked here too so nothing after the tail add can
+    read the parked rows."""
     if not op_built:
         return "the fold op is not built, not sm_10x, or rejected a launch"
     if not normq:
@@ -467,8 +447,6 @@ def topk_fold_decline_reason(
         return "the last layer (the final norm feeds lm_head) or no next-layer norm"
     if not fused_comm:
         return "not attention DP on a fused-communication MoE (an allreduce would read the unreduced rows)"
-    if capture_layer:
-        return "a speculative-decoding capture layer reads the MoE output"
     if not x_ok:
         return "the rows are not 2-D contiguous BF16"
     if rows < min_rows:

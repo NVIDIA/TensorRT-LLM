@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Configuration interpretation shared by the SM107 MiniMax-M3 targets."""
+"""Configuration interpretation shared by the MiniMax-M3 and MiniMax-M3.1-Flash targets."""
 
 from __future__ import annotations
 
 import copy
 import dataclasses
-from typing import List
+from typing import Any, Dict, List
 
 from transformers import PretrainedConfig
 
@@ -56,29 +56,63 @@ def _text_model_config(model_config: ModelConfig) -> ModelConfig:
     return dataclasses.replace(cfg, pretrained_config=text)
 
 
-def _validate_runtime(model_config: ModelConfig) -> None:
-    """The runtime this target is written for. It is set by engine arguments rather than the checkpoint, so routing
-    sees only its KV cache algorithm; this check at construction refuses every other runtime.
+def _wrap_dict_as_config(d: Dict[str, Any]) -> PretrainedConfig:
+    """Wrap a plain ``dict`` text_config as a ``PretrainedConfig`` instance.
 
-    The MiniMax-M3 MSA backend (it owns the step metadata and the index-K cache), the fused five-way QKV/index
-    projection or the separate QKV and index projections, an FP8 indexer and an FP8 or NVFP4 main KV cache.
+    ``AutoConfig.from_pretrained`` on the M3 checkpoint returns the VL
+    config, but the nested ``text_config`` arrives as a raw ``dict``
+    because the M3 ``configuration_minimax_m3_vl.py`` does not register a
+    typed ``text_config_class``. The rest of this module expects attribute
+    access (``cfg.num_hidden_layers``), so we materialise a
+    ``PretrainedConfig`` and copy every key onto it.
     """
-    sparse = model_config.sparse_attention_config
+    out = PretrainedConfig()
+    for k, v in d.items():
+        setattr(out, k, v)
+    return out
+
+
+def get_text_config(pretrained_config: PretrainedConfig) -> PretrainedConfig:
+    """Extract the language-model text config from a possibly-VL config.
+
+    Returns the text config unchanged when ``pretrained_config`` is
+    already a text config; raises if a VL config is missing
+    ``text_config``. When the VL wrapper stores ``text_config`` as a
+    plain ``dict`` (the M3 checkpoint case), it is materialised into a
+    ``PretrainedConfig`` so downstream attribute access works.
+    """
+    if not _is_vl_config(pretrained_config):
+        return pretrained_config
+    text_config = getattr(pretrained_config, "text_config", None)
+    if text_config is None:
+        raise ValueError(
+            "MiniMax-M3 VL config has no `text_config`; expected the text "
+            "language model under config.text_config"
+        )
+    if isinstance(text_config, dict):
+        text_config = _wrap_dict_as_config(text_config)
+    # Propagate fields that some loaders expect on the text config.
     if (
-        sparse is None
-        or getattr(sparse, "algorithm", None) != "minimax_m3"
-        or sparse.implementation != "msa"
+        getattr(text_config, "torch_dtype", None) is None
+        and getattr(pretrained_config, "torch_dtype", None) is not None
     ):
-        raise ValueError(
-            "this MiniMax-M3 target requires sparse_attention_config.algorithm='minimax_m3' with implementation='msa'"
-        )
-    if getattr(sparse, "indexer_kv_dtype", None) != "fp8":
-        raise ValueError(
-            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='fp8'"
-        )
-    mode = model_config.quant_config.quant_mode
-    if mode is None or not (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()):
-        raise ValueError("this MiniMax-M3 target requires an FP8 or NVFP4 KV cache")
+        text_config.torch_dtype = pretrained_config.torch_dtype
+    if (
+        getattr(text_config, "tie_word_embeddings", None) is None
+        and getattr(pretrained_config, "tie_word_embeddings", None) is not None
+    ):
+        text_config.tie_word_embeddings = pretrained_config.tie_word_embeddings
+    return text_config
+
+
+def get_text_model_config(
+    model_config: ModelConfig,
+) -> ModelConfig:
+    """Return a ``ModelConfig`` whose pretrained_config is the M3 text config."""
+    cfg = copy.deepcopy(model_config)
+    text_cfg = get_text_config(cfg.pretrained_config)
+    cfg = dataclasses.replace(cfg, pretrained_config=text_cfg)
+    return cfg
 
 
 def _sparse_layer_ids(cfg: PretrainedConfig) -> List[int]:

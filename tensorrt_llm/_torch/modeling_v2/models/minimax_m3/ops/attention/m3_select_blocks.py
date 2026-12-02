@@ -19,7 +19,7 @@ class M3SelectBlocks(OpWrapper):
     The decode dispatch runs it where the long-row selector does not apply: requests of 17..128 KV blocks.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -49,6 +49,22 @@ class M3SelectBlocks(OpWrapper):
         nvb = n_valid_blocks.to(device=max_score_kv.device, dtype=torch.int32).contiguous()
         return torch.ops.trtllm.minimax_m3_select_blocks(
             max_score_kv, nvb, topk, init_blocks, local_blocks, head_major_output
+        )
+
+    def is_valid(
+        self,
+        max_score_kv: torch.Tensor,
+        topk: int,
+        n_valid_blocks: torch.Tensor,
+        init_blocks: int,
+        local_blocks: int,
+        head_major_output: bool,
+    ) -> None:
+        """A valid-block count past the row's blocks: the kernel clamps the score reads but forces the local window
+        from the unclamped count (``minimaxM3SelectBlocks.cu``), so it returns a plausible top-16 the contract does not
+        define (``reference`` ranks only existing blocks)."""
+        assert bool((n_valid_blocks.to(torch.int64) <= max_score_kv.shape[1]).all()), (
+            f"n_valid_blocks must not exceed the row's {max_score_kv.shape[1]} blocks"
         )
 
     def reference(

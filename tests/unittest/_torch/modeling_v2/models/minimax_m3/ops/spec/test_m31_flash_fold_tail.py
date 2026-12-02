@@ -6,6 +6,8 @@ MiniMax-M3.1-Flash sm_107 tp4 target (the family kernels) and tp8 target (its ow
 The tail must write exactly what the sampler's store (slot_scatter) and then the engine's next-step gathers
 (step_gather, rows = the stored rows in order, first previous row 0) write, for the rows the step armed, and nothing
 when the step was not armed.
+
+Tolerance: exact; the tail does no floating point arithmetic (it scatters and gathers int32 token ids and lengths).
 """
 
 import importlib

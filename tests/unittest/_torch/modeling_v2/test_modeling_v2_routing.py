@@ -1068,6 +1068,7 @@ def test_minimax_m3_route_picks_the_target_by_architecture_and_width(
         pretrained_config=types.SimpleNamespace(text_config=_m3_text_config()),
         mapping=Mapping(**mapping_kwargs),
         spec_config=None,
+        sparse_attention_config=_m3_sparse(),
     )
     llm_args = _m3_llm_args("auto", "nvfp4")
     if target is None:
@@ -1085,10 +1086,10 @@ def test_minimax_m3_route_picks_the_target_by_architecture_and_width(
 def test_minimax_m3_route_takes_the_released_checkpoint(monkeypatch, spec, tp):
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment, routing
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
-    monkeypatch.setattr(routing, "_eagle3_one_model_or_none", lambda spec: True)
+    monkeypatch.setattr(deployment, "eagle3_one_model", lambda model_config: [])
     spec_config = (
         None
         if spec is None
@@ -1099,6 +1100,7 @@ def test_minimax_m3_route_takes_the_released_checkpoint(monkeypatch, spec, tp):
             pretrained_config=SimpleNamespace(text_config=_m3_text_config()),
             mapping=Mapping(world_size=tp, tp_size=tp, moe_tp_size=tp, moe_ep_size=1),
             spec_config=spec_config,
+            sparse_attention_config=_m3_sparse(),
         ),
         _m3_llm_args("auto", "nvfp4"),
         routing._SM,
@@ -1313,6 +1315,39 @@ def test_minimax_m3_other_checkpoint_revision_is_declined(monkeypatch, tp):
         modeling_v2_resolve(config, _m3_llm_args("require", "nvfp4"))
 
 
+@pytest.mark.parametrize(
+    "model_core, tp, fused, breakable_routes",
+    [
+        ("minimax_m3_nvfp4__sm_103__tp4", 4, True, False),
+        ("minimax_m3_nvfp4__sm_103__tp8", 8, True, False),
+        ("minimax_m3_nvfp4__sm_107__tp2", 2, True, True),
+        ("minimax_m3_nvfp4__sm_107__tp2", 2, False, False),
+        ("minimax_m3_nvfp4__sm_107__tp4", 4, True, False),
+        ("minimax_m3_nvfp4__sm_107__tp8", 8, True, False),
+    ],
+)
+def test_minimax_m3_breakable_prefill_graphs_route_only_where_the_target_runs_them(
+    model_core, tp, fused, breakable_routes
+):
+    """Breakable prefill CUDA graphs are declined at routing, before any weight is read, by the ModelCores whose layers
+    are not written for them (sm_107 tp2 runs them with the five-way projection only); the same deployment without
+    them is served."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment
+
+    check = getattr(deployment, f"check_{model_core}")
+    config = _m3_resolve_config(_m3_sparse(fuse_qkv_index_projection=fused), None, tp)
+    check(config, _m3_llm_args("auto", "nvfp4"))
+    breakable = _llm_args(
+        "auto", kv_cache_config=dict(dtype="nvfp4"), prefill_cuda_graph_backend="breakable"
+    )
+    if breakable_routes:
+        check(config, breakable)
+        return
+    with pytest.raises(NoTarget, match="prefill_cuda_graph_backend='breakable'"):
+        check(config, breakable)
+
+
 @pytest.mark.usefixtures("_minimax_m3_sm")
 def test_minimax_m3_kv_cache_dtype_overrides_the_checkpoint(monkeypatch):
     """An explicit kv_cache_config.dtype is the KV cache the engine runs with, whatever the checkpoint declares."""
@@ -1355,10 +1390,10 @@ def test_minimax_m3_honors_a_draft_moe_tactic_only(monkeypatch, tp):
     its own, which no tactic names."""
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import deployment, routing
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
-    monkeypatch.setattr(routing, "_eagle3_one_model_or_none", lambda spec: True)
+    monkeypatch.setattr(deployment, "eagle3_one_model", lambda model_config: [])
     eagle3 = SimpleNamespace(
         spec_dec_mode=SimpleNamespace(name="EAGLE3_ONE_MODEL"), moe_tactic="cutlass"
     )
@@ -1878,7 +1913,10 @@ def test_glm52_tp16_declines_a_tactic_its_kernels_do_not_read(
 # MiniMax-M3.1-Flash: the MiniMax-M3 architecture class and shape with a 1e7 RoPE base, sparse attention on every
 # layer, and MXFP8 dense projections with packed NVFP4 routed experts.
 _M31_LAYOUT = dict(
-    rope_theta=10_000_000, sparse_attention_config=dict(sparse_attention_freq=[1] * 60)
+    rope_theta=10_000_000,
+    sparse_attention_config=dict(sparse_attention_freq=[1] * 60),
+    head_dim=128,
+    qk_norm_type="per_head",
 )
 _M31_QUANTIZATION = dict(moe_quant_algo="NVFP4", moe_quant_format="nvfp4-pack-quantized")
 # The M3.1 target directories and classes ``route`` returns, by topology.
@@ -1940,8 +1978,16 @@ def _m31_route(monkeypatch):
     return routing
 
 
-def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoint=None):
-    """The M3.1 checkpoint as ``route`` reads it: text shape, layout, declared expert quantization and mapping."""
+def _m31_model_config(
+    topology="tp2",
+    spec_config=None,
+    layout=None,
+    kv_checkpoint=None,
+    sparse="msa",
+    moe_backend=None,
+):
+    """The M3.1 checkpoint as ``route`` reads it (text shape, layout, declared expert quantization and mapping) with
+    the engine choices the targets check: the PR's sparse runtime and, at dep, the MegaMoE backend."""
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -1952,6 +1998,8 @@ def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoi
         mapping=Mapping(**(topology if isinstance(topology, dict) else _M31_LAYOUTS[topology])),
         spec_config=spec_config,
         quant_config=QuantConfig(kv_cache_quant_algo=kv_checkpoint),
+        sparse_attention_config=_m3_sparse() if sparse == "msa" else sparse,
+        moe_backend=moe_backend or ("MEGAMOE_CUTEDSL" if topology == "dep" else "CUTLASS"),
     )
 
 
@@ -2075,6 +2123,22 @@ def test_minimax_m3_1_route_declines_another_speculative_mode(_m31_route):
         _m31_route.route(_m31_model_config("tp2", _NGRAM), _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
+@pytest.mark.parametrize("topology", ["tp2", "tp4", "tp8"])
+def test_minimax_m3_1_route_declines_one_model_eagle3(_m31_route, tmp_path, topology):
+    """The M3.1 tp2 / tp4 / tp8 ModelCores serve no Eagle3: routing declines one-model Eagle3 with an M3-shaped
+    drafter (their ModelCores carry no Eagle3 worker)."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    with pytest.raises(
+        NoTarget, match="speculative decoding EAGLE3_ONE_MODEL, not standalone DSpark"
+    ):
+        _m31_route.route(
+            _m31_model_config(topology, _m3_eagle3(tmp_path)),
+            _m3_llm_args("auto", "nvfp4"),
+            (10, 7),
+        )
+
+
 def test_minimax_m3_1_route_declines_a_windowed_draft_pool_that_needs_a_resize(
     _m31_route, tmp_path
 ):
@@ -2151,3 +2215,270 @@ def test_minimax_m3_1_checkpoint_is_not_taken_by_the_m3_targets(_m31_route):
     assert _m31_route._layout_mismatch(_m3_text_config(**_M31_LAYOUT)) is not None
     resolved = _m31_route.route(_m31_model_config(_M3_TP4), _m3_llm_args("auto", "nvfp4"), (10, 7))
     assert resolved.__name__ == _M31_TARGETS["tp4"][1]
+
+
+# --- minimax_m3: what each ModelCore's check (deployment.py) declines before load -----------------
+
+# The MiniMax-M3 ModelCores, stubbed like ``_m31_route``'s: the checks run, the modeling code is not imported.
+_M3_STUBS = {
+    "minimax_m3_nvfp4__sm_103__tp4": "ModelingV2MiniMaxM3Nvfp4Sm103Tp4",
+    "minimax_m3_nvfp4__sm_107__tp2": "ModelingV2MiniMaxM3Nvfp4Sm107Tp2",
+}
+
+
+def _m3_eagle3(tmp_path, **drafter):
+    """One-model Eagle3 whose drafter checkpoint is a one-layer Llama-style drafter of the MiniMax-M3 width with
+    per-layer fc_norms, with ``drafter`` over its config."""
+    import json
+
+    from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    config = dict(
+        architectures=["LlamaForCausalLMEagle3"],
+        model_type="llama",
+        num_hidden_layers=1,
+        hidden_size=6144,
+        intermediate_size=16384,
+        num_attention_heads=48,
+        num_key_value_heads=8,
+        vocab_size=200064,
+        draft_vocab_size=200064,
+        fc_norm=True,
+        rms_norm_eps=1e-6,
+    )
+    (tmp_path / "config.json").write_text(json.dumps(dict(config, **drafter)))
+    return EagleDecodingConfig(max_draft_len=3, speculative_model=str(tmp_path))
+
+
+# (sparse runtime, kv_cache_config.dtype, attn_backend, speculation, the reason or None when the target takes it)
+_M3_CHECKS = {
+    "five_way": (dict(), "nvfp4", "TRTLLM", None, None),
+    "unfused": (dict(fuse_qkv_index_projection=False), "fp8", "TRTLLM", None, None),
+    "bf16_indexer": (
+        dict(fuse_qkv_index_projection=False, indexer_kv_dtype="bf16"),
+        "fp8",
+        "TRTLLM",
+        None,
+        "indexer_kv_dtype 'bf16', not 'fp8'",
+    ),
+    "triton": (
+        dict(fuse_qkv_index_projection=False, indexer_kv_dtype="bf16", implementation="triton"),
+        "fp8",
+        "TRTLLM",
+        None,
+        "implementation 'triton', not 'minimax_m3' with 'msa'",
+    ),
+    "no_sparse_runtime": (None, "fp8", "TRTLLM", None, "no sparse_attention_config"),
+    "bf16_kv_cache": (dict(), "auto", "TRTLLM", None, r"KV cache bf16"),
+    "plain_attention_backend": (dict(), "fp8", "NO_SUCH", None, "attn_backend 'NO_SUCH'"),
+    "eagle3": (dict(), "nvfp4", "TRTLLM", dict(), None),
+    "eagle3_two_layers": (
+        dict(),
+        "nvfp4",
+        "TRTLLM",
+        dict(num_hidden_layers=2),
+        "an Eagle3 drafter other than a one-layer Llama-style drafter",
+    ),
+    "eagle3_tied_head": (
+        dict(),
+        "nvfp4",
+        "TRTLLM",
+        dict(tie_word_embeddings=True),
+        "an Eagle3 drafter other than a one-layer Llama-style drafter",
+    ),
+    "ngram": (
+        dict(),
+        "nvfp4",
+        "TRTLLM",
+        "ngram",
+        "speculative decoding NGRAM, not one-model Eagle3",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", sorted(_M3_STUBS))
+@pytest.mark.parametrize("case", sorted(_M3_CHECKS))
+def test_minimax_m3_target_declines_before_load_what_it_does_not_run(
+    monkeypatch, tmp_path, target, case
+):
+    """Each MiniMax-M3 ModelCore's check declines, with the reason, the sparse runtime, KV cache, attention backend
+    and drafter it does not run, which its construction refused before: ``auto`` keeps the built-in model."""
+    import sys
+    import types
+
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+
+    stub = types.ModuleType(f"{_M3_TARGETS}.{target}.modeling")
+    setattr(stub, _M3_STUBS[target], type(_M3_STUBS[target], (), {"__module__": stub.__name__}))
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MIXED_PRECISION)
+    sparse, kv_dtype, attn_backend, drafter, reason = _M3_CHECKS[case]
+    spec_config = (
+        _NGRAM
+        if drafter == "ngram"
+        else None
+        if drafter is None
+        else _m3_eagle3(tmp_path, **drafter)
+    )
+    model_config = types.SimpleNamespace(
+        pretrained_config=types.SimpleNamespace(text_config=_m3_text_config()),
+        mapping=Mapping(**(_M3_TP4 if "sm_103" in target else _M3_TP2)),
+        spec_config=spec_config,
+        quant_config=QuantConfig(),
+        sparse_attention_config=None if sparse is None else _m3_sparse(**sparse),
+        attn_backend=attn_backend,
+    )
+    capability = routing._SM if "sm_103" in target else routing._SM_RUBIN
+    if reason is None:
+        resolved = routing.route(model_config, _m3_llm_args("auto", kv_dtype), capability)
+        assert resolved.__name__ == _M3_STUBS[target]
+        return
+    with pytest.raises(NoTarget, match=f"^MiniMax-M3 NVFP4: .*{reason}.*{target}"):
+        routing.route(model_config, _m3_llm_args("auto", kv_dtype), capability)
+
+
+# (topology, sparse runtime, kv_cache_config.dtype, moe_backend, the reason or None when the target takes it)
+# and, optionally, text-config fields over the M3.1 checkpoint's.
+_M31_CHECKS = {
+    "tp2_five_way": ("tp2", dict(), "nvfp4", None, None),
+    "tp2_bf16_indexer": (
+        "tp2",
+        dict(fuse_qkv_index_projection=False, indexer_kv_dtype="bf16"),
+        "fp8",
+        None,
+        "indexer_kv_dtype 'bf16', not 'fp8' or 'nvfp4'",
+    ),
+    "tp8_unfused": ("tp8", dict(fuse_qkv_index_projection=False), "fp8", None, None),
+    "tp8_bf16_indexer": (
+        "tp8",
+        dict(fuse_qkv_index_projection=False, indexer_kv_dtype="bf16"),
+        "fp8",
+        None,
+        "indexer_kv_dtype 'bf16', not 'fp8'",
+    ),
+    "tp4_triton": (
+        "tp4",
+        dict(fuse_qkv_index_projection=False, indexer_kv_dtype="bf16", implementation="triton"),
+        "fp8",
+        None,
+        "implementation 'triton', not 'minimax_m3' with 'msa'",
+    ),
+    "tp2ctx_triton_nvfp4_kv": (
+        "tp2ctx",
+        dict(fuse_qkv_index_projection=False, indexer_kv_dtype="bf16", implementation="triton"),
+        "nvfp4",
+        None,
+        "an NVFP4 KV cache with sparse implementation 'triton'",
+    ),
+    "dep2ctx_no_sparse_runtime": (
+        "dep2ctx",
+        None,
+        "fp8",
+        None,
+        "sparse_attention_config other than algorithm='minimax_m3'",
+    ),
+    "dep_megamoe": ("dep", dict(), "nvfp4", None, None),
+    "dep_cutlass": ("dep", dict(), "nvfp4", "CUTLASS", "moe_backend CUTLASS, not MEGAMOE_CUTEDSL"),
+    "tp2ctx_per_layer_qk_norm": (
+        "tp2ctx",
+        dict(),
+        "nvfp4",
+        None,
+        "qk_norm_type 'per_layer', not 'per_head'",
+        dict(qk_norm_type="per_layer"),
+    ),
+    "dep2ctx_index_heads": (
+        "dep2ctx",
+        dict(),
+        "nvfp4",
+        None,
+        "the fused QKV/index projection over 8 index heads of 128, not the 4 KV heads of 128",
+        dict(
+            sparse_attention_config=dict(sparse_attention_freq=[1] * 60, sparse_num_index_heads=8)
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_M31_CHECKS))
+def test_minimax_m3_1_target_declines_before_load_what_it_does_not_run(_m31_route, case):
+    """Each MiniMax-M3.1-Flash ModelCore's check declines, with the reason, the sparse runtime, MoE backend and
+    text-model fields it does not run, which its construction refused before."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    topology, sparse, kv_dtype, moe_backend, reason, *text = _M31_CHECKS[case]
+    config = _m31_model_config(
+        topology,
+        layout=dict(_M31_LAYOUT, **(text[0] if text else {})),
+        sparse=None if sparse is None else _m3_sparse(**sparse),
+        moe_backend=moe_backend,
+    )
+    if reason is None:
+        resolved = _m31_route.route(config, _m3_llm_args("auto", kv_dtype), (10, 7))
+        assert resolved.__name__ == _M31_TARGETS[topology][1]
+        return
+    with pytest.raises(
+        NoTarget, match=f"^MiniMax-M3.1-Flash: .*{reason}.*{_M31_TARGETS[topology][0]}"
+    ):
+        _m31_route.route(config, _m3_llm_args("auto", kv_dtype), (10, 7))
+
+
+def test_minimax_m3_1_dep_declines_a_vocab_sharded_head(_m31_route):
+    """The DEP worker's DSpark drafter refuses a vocab-sharded head under attention DP: declined before load."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    mapping = dict(_M31_LAYOUTS["dep"], enable_lm_head_tp_in_adp=True)
+    config = _m31_model_config(mapping, moe_backend="MEGAMOE_CUTEDSL")
+    with pytest.raises(NoTarget, match="enable_lm_head_tp_in_adp is set"):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.parametrize("topology", ["tp4", "tp8"])
+@pytest.mark.parametrize("backend", ["disabled", "breakable"])
+def test_minimax_m3_1_tp4_tp8_decline_breakable_prefill_graphs(_m31_route, topology, backend):
+    """The tp4 and tp8 ModelCores have no eager attention boundary for a breakable prefill graph's break: declined
+    before load (their targets raised at the first captured step before); without prefill graphs each keeps the
+    deployment."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    config = _m31_model_config(topology)
+    args = _llm_args(
+        "auto", kv_cache_config=dict(dtype="nvfp4"), prefill_cuda_graph_backend=backend
+    )
+    if backend != "breakable":
+        assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS[topology][1]
+        return
+    with pytest.raises(
+        NoTarget, match=f"breakable prefill CUDA graphs.*{_M31_TARGETS[topology][0]}"
+    ):
+        _m31_route.route(config, args, (10, 7))
+
+
+@pytest.mark.parametrize(
+    "backend, fused",
+    [("breakable", False), ("breakable", True), ("disabled", False)],
+    ids=["breakable-unfused", "breakable-fused", "disabled-unfused"],
+)
+def test_minimax_m3_1_tp2_declines_breakable_prefill_graphs_without_the_fused_projection(
+    _m31_route, backend, fused
+):
+    """The tp2 ModelCore's prefill runs a breakable graph's eager attention boundary for the five-way projection only:
+    breakable prefill graphs with ``fuse_qkv_index_projection=False`` are declined before load (its prefill target
+    raised at the first captured step before); with the projection, or without prefill graphs, it keeps the
+    deployment."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    config = _m31_model_config("tp2", sparse=_m3_sparse(fuse_qkv_index_projection=fused))
+    args = _llm_args(
+        "auto", kv_cache_config=dict(dtype="nvfp4"), prefill_cuda_graph_backend=backend
+    )
+    if backend != "breakable" or fused:
+        assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS["tp2"][1]
+        return
+    with pytest.raises(
+        NoTarget,
+        match="breakable prefill CUDA graphs.*fuse_qkv_index_projection=False.*minimax_m3_1_flash_nvfp4__sm_107__tp2",
+    ):
+        _m31_route.route(config, args, (10, 7))

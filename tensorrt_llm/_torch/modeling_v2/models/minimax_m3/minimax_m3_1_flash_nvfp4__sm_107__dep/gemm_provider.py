@@ -7,11 +7,10 @@ split-K 2.
 
 DEP_GEMM_CUBLASLT (algo 66 tile 20 stages 36 split 1 cluster 3, no workspace): deterministic, rel-L2 <= 2.2e-5
 against the pinned tactic (<= 4 bf16 ulp), not bitwise; its numerics gate is the natural acceptance length, like
-split-K 2. ``TRTLLM_M31_DISABLE_DEP_GEMM_CUBLASLT=1`` returns the four to split-K 2 / the pinned tactic (o_proj and the
-shared gate_up on split-K 2, qkv / shared down on the pinned tactic). Split-K 2 also zero-fills its output before every
-call (the kernel reduces with TMA reduce-add stores); the cuBLASLt algorithm does not.
+split-K 2. Split-K 2 zero-fills its output before every call (the kernel reduces with TMA reduce-add stores); the
+cuBLASLt algorithm does not.
 
-Split-K 2 (o_proj and the shared gate_up without DEP_GEMM_CUBLASLT):
+Split-K 2 (o_proj and the shared gate_up where cuBLASLt declines the shape):
 
 At 65..128 decode rows per rank the two shapes, o_proj [6144, 8192] and the shared gate_up [6144, 6144] ([N, K]), stream
 their weight through ceil(6144 / 64) x 2 CTAs instead of one CTA per output tile. Deterministic (the two K halves reduce
@@ -22,7 +21,6 @@ The hand-off GEMMs (merge_mxfp8.DepMergeMxfp8LinearMethod and its subclasses) as
 pinned tactic (DEP_PROJ_CUTE) or the stock apply. Other shapes and row counts are untouched. The GEMMs are the
 family's m31_mxfp8_cublaslt.run and m31_rubin_mxfp8.run (the latter compiles on its first eager call, the decode
 warmup, before capture); a shape whose first call fails is declined for the process, with a warning.
-``TRTLLM_M31_DISABLE_DEP_GEMM_PROVIDER=1`` restores the pinned tactic. Read at import.
 """
 
 from __future__ import annotations
@@ -32,10 +30,6 @@ from typing import Optional
 import torch
 
 from .. import m31_mxfp8_cublaslt, m31_rubin_mxfp8
-from .m31_switches import m31_disabled
-
-DEP_GEMM_PROVIDER = not m31_disabled("DEP_GEMM_PROVIDER")
-DEP_GEMM_CUBLASLT = not m31_disabled("DEP_GEMM_CUBLASLT")
 
 _TAG = "[M3.1 DEP] DEP_GEMM_PROVIDER"
 #: The decode rows the route takes; outside them the pinned tactic runs.
@@ -54,17 +48,17 @@ ROUTES = {
     (6144, 6144): (CUBLASLT, CUBLASLT_ALGO66),  # shared expert gate_up
     (6144, 3072): (CUBLASLT, CUBLASLT_ALGO66),  # shared expert down
 }
-#: Phase 1's route of a shape whose cuBLASLt route is off or declined (None keeps the pinned tactic).
+#: The route of a shape whose cuBLASLt GEMM is declined (None keeps the pinned tactic).
 PHASE1 = {(6144, 8192): (RUBIN, RUBIN_SPLIT_K2), (6144, 6144): (RUBIN, RUBIN_SPLIT_K2)}
 
 
 def route(m: int, n: int, k: int):
     """(provider, tactic) for an [m, k] x [n, k]^T GEMM, or None to keep the pinned tactic."""
-    if not DEP_GEMM_PROVIDER or not MIN_ROWS <= m <= MAX_ROWS:
+    if not MIN_ROWS <= m <= MAX_ROWS:
         return None
     chosen = ROUTES.get((n, k))
     if chosen is not None and chosen[0] == CUBLASLT:
-        if not DEP_GEMM_CUBLASLT or m31_mxfp8_cublaslt.declined(n, k):
+        if m31_mxfp8_cublaslt.declined(n, k):
             chosen = PHASE1.get((n, k))
     if chosen is not None and chosen[0] == RUBIN and m31_rubin_mxfp8.declined(n, k):
         return None

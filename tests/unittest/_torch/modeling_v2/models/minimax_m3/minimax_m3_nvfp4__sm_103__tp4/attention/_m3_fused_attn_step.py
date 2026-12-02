@@ -27,6 +27,10 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
     v_scale_rows,
 )
 
+__extra_import_path__ = [".", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_nvfp4_cache import _e4m3_values  # noqa: E402
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
+
 NUM_HEADS = 16
 HEAD_DIM = 128
 PAGE = 128
@@ -213,6 +217,7 @@ def check_insert(s: SimpleNamespace, before: tuple, ref) -> None:
     pages = s.kv_data.shape[0]
     mask = new_slot_mask(s, pages)
     keep = ~mask
+    # Rows the step does not insert: exact, the op must leave those bytes as they were (no arithmetic reaches them).
     for plane in (0, 1):
         assert torch.equal(s.kv_data[:, plane, 0][keep], kv_data0[:, plane, 0][keep]), (
             "a row past the insert moved"
@@ -223,8 +228,24 @@ def check_insert(s: SimpleNamespace, before: tuple, ref) -> None:
     v_was = torch.stack([v_scale_rows(kv_scale0[p, 1, 0]) for p in range(pages)])
     v_ref = torch.stack([v_scale_rows(ref.kv_scale[p, 1, 0]) for p in range(pages)])
     assert torch.equal(v_now[keep], v_was[keep]), "a V scale outside the inserted rows moved"
-    assert torch.equal(s.kv_scale[:, 0, 0][mask], ref.kv_scale[:, 0, 0][mask]), "K block scales"
-    assert torch.equal(v_now[mask], v_ref[mask]), "V block scales (4x4 token-quad order)"
+    # Tolerance: inserted block scales within one E4M3 step (2^-3 relative, 2^-9 absolute among subnormals). A scale
+    # is E4M3(amax x quant / 6) of a block of the normed / roped row; the kernel's RMSNorm sums in another order with
+    # an approximate rsqrt, which moves amax by a few FP32 ulps, enough to cross an E4M3 rounding midpoint (one code)
+    # but not two. A wrong page, row or 4x4 quad order moves scales by many steps.
+    assert_close_to_reference(
+        _e4m3_values(s.kv_scale[:, 0, 0][mask]),
+        _e4m3_values(ref.kv_scale[:, 0, 0][mask]),
+        atol=2.0**-9,
+        rtol=2.0**-3,
+        what="K block scales",
+    )
+    assert_close_to_reference(
+        _e4m3_values(v_now[mask]),
+        _e4m3_values(v_ref[mask]),
+        atol=2.0**-9,
+        rtol=2.0**-3,
+        what="V block scales (4x4 token-quad order)",
+    )
     n = int(mask.sum()) * HEAD_DIM
     for plane, scales in ((0, s.kv_scale[:, 0, 0][mask]), (1, v_now[mask])):
         got = nvfp4_dequantize(s.kv_data[:, plane, 0][mask], scales)

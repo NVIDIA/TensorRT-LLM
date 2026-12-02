@@ -3,10 +3,6 @@
 """Collected entry points for the family comm ops' certification matrices (``_<entry>_op_matrix.py`` beside this
 file, each driving its entry's ``.CELLS``).
 
-- ``allgather_cast``: `ops/comm/allgather_cast`.
-- ``dspark_markov_chain``: `ops/dspark/dspark_markov_chain`.
-- ``dspark_markov_chain_ll``: its LL exchange variant (LL tokens == the S4B8 batch-1 kernel's, bitwise, on real
-  ranks, including forced cross-rank ties, back-to-back launches and CUDA-graph replays).
 - ``m31_allreduce``: `ops/comm/m31_allreduce` (MiniMax-M3.1-Flash, sm_107 only).
 
 World 4 is collected here. The world-8 cells span two GB300 trays and run as one srun task per rank (see each
@@ -42,9 +38,6 @@ def _rank_job():
 @pytest.mark.parametrize(
     "entry,world",
     [
-        ("allgather_cast", 4),
-        ("dspark_markov_chain", 4),
-        ("dspark_markov_chain_ll", 4),
         pytest.param(
             "m31_allreduce",
             4,

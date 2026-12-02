@@ -148,6 +148,27 @@ class M3Mxfp8Linear(OpWrapper):
         )
         return gemm(act, act_scale, weight, weight_scale, alpha, output_dtype)
 
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        alpha: torch.Tensor,
+        output_dtype: torch.dtype,
+        tuned_quantize_gemm: bool,
+        tune: bool,
+        flashinfer: bool,
+        native_tuning: bool,
+    ) -> None:
+        """The native GEMM reads ``alpha`` as one fp32 through a raw pointer, and the tuned quantize + GEMM and the
+        FlashInfer GEMM take no ``alpha`` at all (they compute ``x @ weight^T``): another ``alpha`` is read wrongly or
+        dropped there, while ``reference`` applies it."""
+        assert alpha.numel() == 1 and alpha.dtype == torch.float32, "alpha must be one fp32"
+        if tuned_quantize_gemm or flashinfer:
+            assert float(alpha) == 1.0, (
+                "the tuned quantize + GEMM and the FlashInfer GEMM drop alpha: it must be 1"
+            )
+
     def reference(
         self,
         x: torch.Tensor,

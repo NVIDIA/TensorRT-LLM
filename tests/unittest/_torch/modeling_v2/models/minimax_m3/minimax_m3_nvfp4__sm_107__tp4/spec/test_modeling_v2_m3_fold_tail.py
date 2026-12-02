@@ -136,6 +136,8 @@ def _tail(store, engine, ctrl, slots_buf, out, t, rows, cpp=False):
     )
 
 
+# MV2-EXCEPTION(unit-test): bit identity with slot_scatter + step_gather is this op's contract: it does no floating
+# point arithmetic (it copies integer token, position and length rows between the sampler store and the step)
 @pytest.mark.parametrize("cpp", [False, True], ids=["triton", "cpp"])
 @pytest.mark.parametrize("rows", [1, 2, 4, 8])
 @pytest.mark.parametrize("widths", [(4, 4, 3), (8, 8, 7)], ids=["store=step", "store wider"])
@@ -190,9 +192,10 @@ def _fold():
     return fold, g, t
 
 
-def test_fold_handshake_stages_only_confirmed_rows() -> None:
+def test_fold_handshake_stages_only_confirmed_tail_rows() -> None:
     """begin_step arms; the sampler confirms only the armed rows from the tail's outputs; the next step is staged only
-    for exactly those rows in that order."""
+    for exactly those rows in that order. Outputs the tail did not run on (another dict, a mixed step, an unarmed
+    step) are never reported stored."""
     fold, g, t = _fold()
     assert fold.begin_step([3, 5], 2) is False  # nothing staged before the first forward
     out = _outputs(2, t, g)
@@ -206,9 +209,6 @@ def test_fold_handshake_stages_only_confirmed_rows() -> None:
     )  # other order: the sampler stores itself
     assert fold.begin_step([5, 3], 2) is False
 
-
-def test_fold_handshake_needs_the_tail_outputs() -> None:
-    """Outputs the tail did not run on (another dict, a mixed step, an unarmed step) are never reported stored."""
     fold, g, t = _fold()
     fold.begin_step([1], 1)
     fold.store_in_forward(_outputs(1, t, g))
@@ -246,39 +246,13 @@ def test_a_padded_step_after_an_armed_one_writes_nothing() -> None:
         assert torch.equal(before, buf)
 
 
-def test_fold_off_by_default() -> None:
-    fold = spec_fold.M3SpecStepFold()
-    assert not fold.in_forward
-    assert fold.begin_step([0], 1) is False
-
-
-@pytest.mark.parametrize(
-    "in_forward, store_copy_wait, expected",
-    [(True, True, True), (True, False, False), (False, True, False)],
-)
-def test_the_store_copy_event_exists_only_with_the_tail_and_the_wait(
-    in_forward, store_copy_wait, expected
-):
-    """STEP_SPEC_STORE_COPY_SIDE: an external event the sampler records after its side-stream store copies and the
-    forward's tail waits on; only a fold that stores in the forward needs it."""
-    fold = spec_fold.M3SpecStepFold(in_forward=in_forward, store_copy_wait=store_copy_wait)
-    device = torch.device("cuda")
-    fold.bind_engine_buffers(
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros(8, dtype=torch.int32, device=device),
-        4,
-    )
-    assert (fold.store_copies_done is not None) == expected
-    if expected:
-        fold.store_copies_done.synchronize()
-
-
 def test_the_store_wait_precedes_only_a_plain_launch_under_capture():
     """The store wait is an external-event wait node under graph capture, which drops the next kernel's PDL edge:
     it may precede the fold tail (a plain launch); any other launch fails the capture (eager steps are not
-    checked)."""
+    checked).
+
+    Kept as a graph test that belongs to no op: it checks a capture-time guard of the step fold (where an event wait
+    may sit in the captured step), which only exists under capture and computes nothing."""
     fold = spec_fold.M3SpecStepFold(in_forward=True, store_copy_wait=True)
     device = torch.device("cuda")
     call_input_ids, call_draft_tokens, call_position_id_offsets, call_kv_lens_offsets = (

@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The family Gumbel ancestral block sampler (``minimax_m3/ops/gumbel_draft``) at the TP targets' shapes (1..8 requests
-of a K 7 block over the full 200064 vocab: TP_GUMBEL_DRAFT), through ``draw_block`` and the DSpark ancestral method:
+"""The family Gumbel ancestral block sampler (``minimax_m3/ops/gumbel_draft``) at the shapes of the targets that draw
+with it: the TP targets' 1..8 requests (TP_GUMBEL_DRAFT) and the dep target's 12 and 48 (DEP_GUMBEL_DRAFT, its
+``gumbel_draft`` re-exports this module), a K 7 block over the full 200064 vocab, through ``draw_block`` and the
+DSpark ancestral method:
 - every stored proposal q_k equals ``softmax((base_k + bias(d_{k-1})) / T)`` of the token drawn before it (an fp32
   reference, to reduction-order tolerance), at the served geometry (vocab 200064, rank 256, K 7);
 - the drawn tokens follow those distributions (a chi-square goodness of fit per position over many seeds);
 - vocab-sharded drafter logits (TP) are gathered before the draw: a TP8 split draws exactly the full-logits block;
+- CUDA-graph padding rows (the dummy slot) with non-finite logits leave every real row's tokens and proposals as they
+  are without them (dep).
 Not bitwise vs the stock loop by design (another random stream): the served gates are natural AL and GSM8K."""
 
 import math
@@ -80,7 +84,8 @@ def _reference_q(draft_model, gen_logits, inputs, meta, tokens):
     return torch.stack(qs, dim=1)
 
 
-TP_ROWS = [1, 8]
+# Requests per step -> the seed of its case: the TP targets' 1 and 8, the dep target's 12 and 48.
+ROWS_SEED = {1: 101, 8: 108, 12: 12, 48: 48}
 VOCAB, K, RANK = 200064, 7, 256
 
 
@@ -95,9 +100,9 @@ class _ShardedWorker(_Worker):
         return self.full
 
 
-@pytest.mark.parametrize("rows", TP_ROWS)
+@pytest.mark.parametrize("rows", list(ROWS_SEED))
 def test_the_stored_proposals_are_the_drawn_distributions(rows):
-    draft_model, gen_logits, inputs, meta = _case(rows, K, VOCAB, RANK, seed=100 + rows)
+    draft_model, gen_logits, inputs, meta = _case(rows, K, VOCAB, RANK, seed=ROWS_SEED[rows])
     tokens, width = _draw(draft_model, gen_logits, inputs, meta)
     assert width == VOCAB and meta.draft_probs_last_dim == VOCAB
     assert tokens.dtype == torch.int32 and tokens.shape == (rows, K)
@@ -109,13 +114,13 @@ def test_the_stored_proposals_are_the_drawn_distributions(rows):
     assert bool((picked > 0).all())
 
 
-@pytest.mark.parametrize("rows", [1])
-def test_the_draws_follow_the_proposals(rows):
+@pytest.mark.parametrize("rows,seed", [(1, 8), (48, 7)], ids=["tp-1", "dep-48"])
+def test_the_draws_follow_the_proposals(rows, seed):
     """Pooled over draws, each position's token counts match the summed conditional proposals (chi-square), at a TP
-    batch (the draws come from rows x batches seeds)."""
+    and a dep batch (the draws come from rows x batches seeds)."""
     vocab, k, rank = 64, 3, 16
     batches = 4800 // rows
-    draft_model, gen_logits, inputs, meta = _case(rows, k, vocab, rank, seed=7 + rows)
+    draft_model, gen_logits, inputs, meta = _case(rows, k, vocab, rank, seed=seed)
     observed = torch.zeros(k, vocab, dtype=torch.float64, device="cuda")
     expected = torch.zeros_like(observed)
     for b in range(batches):
@@ -150,5 +155,26 @@ def test_sharded_logits_are_gathered_before_the_draw(world):
         _ShardedWorker(gen_logits, world), draft_model, shard, inputs, meta, 0, rows
     )
     assert out is not None
+    # Tolerance: exact. Both draws run the same sampler on the same full logits and seeds; the only difference is the
+    # gather in front, which copies the shards without arithmetic.
     assert torch.equal(out[0], expected) and out[1] == VOCAB
     assert torch.equal(meta.draft_probs, expected_probs)
+
+
+def test_padding_rows_leave_the_real_rows_as_they_are():
+    """The dep target's CUDA-graph padding rows (the dummy slot) with NaN logits change no real row."""
+    rows, dummy = 12, 3
+    draft_model, gen_logits, inputs, meta = _case(rows, K, VOCAB, RANK, seed=11, dummy_rows=dummy)
+    real = rows - dummy
+    tokens, _ = _draw(draft_model, gen_logits, inputs, meta)
+    probs = meta.draft_probs[meta.batch_slot_ids[:real]].clone()
+    garbage = gen_logits.clone()
+    garbage[real:] = float("nan")
+    meta.draft_probs.zero_()
+    tokens2, _ = _draw(draft_model, garbage, inputs, meta)
+    # Tolerance: exact. The real rows' inputs and seeds are the same in both draws and the sampler mixes no rows, so the
+    # same kernel gives the same bits; a padding row leaking into a real row would show as any difference.
+    assert torch.equal(tokens2[:real], tokens[:real])
+    assert torch.equal(meta.draft_probs[meta.batch_slot_ids[:real]], probs)
+    assert bool(torch.isfinite(meta.draft_probs[meta.dummy_slot_row]).all())
+    assert bool(((tokens2[real:] >= 0) & (tokens2[real:] < VOCAB)).all())

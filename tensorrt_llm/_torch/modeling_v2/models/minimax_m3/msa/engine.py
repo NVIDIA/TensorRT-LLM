@@ -15,7 +15,6 @@ MiniMax-M3.1): main's classes and the family's import the same module.
 from __future__ import annotations
 
 import contextlib
-import os
 from typing import Any, Optional
 
 import torch
@@ -35,18 +34,9 @@ __all__ = [
     "warmup_scope",
 ]
 
-# Kill switch: TRTLLM_M31_DISABLE_FAMILY_MSA=1 keeps main's MSA classes on every engine.
-_DISABLE_ENV = "TRTLLM_M31_DISABLE_FAMILY_MSA"
-
-
-def _switch_off() -> bool:
-    return os.environ.get(_DISABLE_ENV, "0") == "1"
-
 
 def family_msa_enabled() -> bool:
-    """Whether the targets build the family's MSA classes: the engine takes them and the switch is not set."""
-    if _switch_off():
-        return False
+    """Whether the targets build the family's MSA classes: the engine takes them (``RuntimeHooks.sparse_attention``)."""
     return runtime_hooks_compat.has_hook("sparse_attention")
 
 
@@ -160,18 +150,14 @@ def use_family_backend(module) -> bool:
 
 def require_msa_module():
     """The fmha_sm100 module the targets' MSA attention runs (the family backend's and main's backend's are the same
-    packaged module), imported through the family's helper or, with TRTLLM_M31_DISABLE_FAMILY_MSA=1, main's."""
-    if not _switch_off():
-        from .kernels.msa_utils import require_msa_module as family_require
-    else:
-        from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
-            require_msa_module as family_require,
-        )
+    packaged module), imported through the family's helper."""
+    from .kernels.msa_utils import require_msa_module as family_require
+
     return family_require()
 
 
 def arm_target_paths() -> None:
-    """Arm, process-wide, the family MSA paths the M3.1 sm_107 targets run (each keeps its kill switch): the
+    """Arm, process-wide, the family MSA paths the M3.1 sm_107 targets run: the
     BF16X / E4M3X sparse-prefill fork and the indexer proxy max-score buffer reuse; and keep the context proxy plans
     unsplit, the stock context select and no MSA prewarm (msa_indexer.arm_sm107_msa_paths)."""
     from . import msa_indexer, msa_prefill

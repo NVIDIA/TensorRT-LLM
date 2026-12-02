@@ -13,7 +13,7 @@ nothing), with ``s = slots[i]``:
 
 Integer copies only: the values are the ones the sampler's and the engine's own copies write.
 
-With ``cpp`` the same writes run as this target's C++ op (trtllm::minimax_m3_sm107_tp8_fold_tail,
+With ``cpp`` the same writes run as this target's C++ op (mv2_minimax_m3::minimax_m3_sm107_tp8_fold_tail,
 minimaxM3Sm107/foldTail.cu: one 32-lane CTA per row) instead of the Triton kernel, for widths up to 32.
 """
 
@@ -23,6 +23,7 @@ import triton as triton
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.spec.m3_fold_tail import (
     _fold_tail_kernel,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_tail import (
     fold_tail as _shared_fold_tail,
 )
@@ -30,9 +31,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_tail import
 
 def _launch_cpp(*args: object, one_warp: bool) -> None:
     op = (
-        torch.ops.trtllm.minimax_m3_sm107_tp8_fold_tail_one_warp
+        family_ops().minimax_m3_sm107_tp8_fold_tail_one_warp
         if one_warp
-        else torch.ops.trtllm.minimax_m3_sm107_tp8_fold_tail
+        else family_ops().minimax_m3_sm107_tp8_fold_tail
     )
     op(*args)
 

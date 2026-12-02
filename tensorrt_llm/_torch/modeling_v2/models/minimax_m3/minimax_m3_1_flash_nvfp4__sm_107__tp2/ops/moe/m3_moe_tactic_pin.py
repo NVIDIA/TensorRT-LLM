@@ -9,10 +9,6 @@ choice changes. Invalid configurations decline to the existing tuner path.
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
 from tensorrt_llm.logger import logger
 
-from ...m31_switches import m31_disabled
-
-ENABLED = not m31_disabled("TP2W_MOE_TACTIC_PIN")
-
 
 def tactic_for_rows(rows: int):
     """The CTX v2 natural-routing table (no interpolation outside its bands)."""
@@ -33,8 +29,6 @@ def run_pinned(core, inputs, do_finalize: bool, routing_method_type: int, act_ty
     inputs[0] None) routes from those ids.
     The caller limits this adapter to decode; prefill keeps the original path.
     """
-    if not ENABLED:
-        return None
     x = inputs[2]
     rows = x.shape[0]
     tactic = tactic_for_rows(rows)

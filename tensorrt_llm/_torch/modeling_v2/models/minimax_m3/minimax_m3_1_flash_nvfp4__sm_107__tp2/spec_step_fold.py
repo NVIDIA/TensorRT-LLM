@@ -25,25 +25,21 @@ class M3SpecStepFold:
     the sampler's own copies write.
 
     With ``in_forward`` (``STEP_SPEC_FOLD_IN_FORWARD``) the forward of a decode-only step also does both at its tail
-    (``store_in_forward``, one ``m3_fold_tail`` launch inside the step graph): it stores the step's outputs for the rows
-    ``begin_step`` armed and stages the next step's inputs for those rows in that order. The arming is a device-side row
-    count and slot list staged before the replay, so a captured graph whose step was not armed writes nothing. The
-    sampler then skips its store for exactly the armed rows (``sampler_rows_stored``), and the next step skips its
-    gathers when its rows are those rows (``begin_step``).
+    (``store_in_forward``, one ``m3_fold_tail`` launch of this target's C++ op inside the step graph): it stores the
+    step's outputs for the rows ``begin_step`` armed and stages the next step's inputs for those rows in that order.
+    The arming is a device-side row count and slot list staged before the replay, so a captured graph whose step was
+    not armed writes nothing. The sampler then skips its store for exactly the armed rows (``sampler_rows_stored``),
+    and the next step skips its gathers when its rows are those rows (``begin_step``).
 
     One instance per target model; the target passes it to ``RuntimeHooks.spec_step_fold``.
     """
 
-    def __init__(
-        self, in_forward: bool = False, store_copy_wait: bool = False, cpp_tail: bool = False
-    ) -> None:
+    def __init__(self, in_forward: bool = False, store_copy_wait: bool = False) -> None:
         self.store: Optional[object] = None
         self.step_inputs: Optional[
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = None
         self.in_forward = in_forward
-        # The forward's tail as this target's C++ op instead of the Triton kernel (m3_fold_tail.fold_tail(cpp=)).
-        self.cpp_tail = in_forward and cpp_tail
         # Device arming read by the forward's tail: ctrl[0] = armed rows (0 = write nothing), slots[:rows].
         self._ctrl: Optional[torch.Tensor] = None
         self._slots: Optional[torch.Tensor] = None
@@ -77,11 +73,10 @@ class M3SpecStepFold:
             logger.info(
                 "[M3 host] spec store host copies on the D2H side stream, awaited by the forward's tail"
             )
-        if self.cpp_tail:
+        if self.in_forward:
             logger.info(
                 "[M3 host] spec fold tail: one C++ launch (no Triton) at the forward's tail"
             )
-        if self.in_forward:
             self._ctrl = torch.zeros(1, dtype=torch.int32, device=input_ids.device)
             self._slots = torch.zeros(
                 max(max_batch_size, 1), dtype=torch.long, device=input_ids.device
@@ -161,7 +156,8 @@ class M3SpecStepFold:
             position_id_offsets,
             kv_lens_offsets,
             next_new_tokens.shape[1],
-            cpp=self.cpp_tail,
+            # The tail as this target's C++ op instead of the Triton kernel.
+            cpp=True,
         ):
             return
         self._note_tail_ran(new_tokens)

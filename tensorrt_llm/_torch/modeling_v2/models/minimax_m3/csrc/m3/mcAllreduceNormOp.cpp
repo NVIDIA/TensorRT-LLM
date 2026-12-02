@@ -134,7 +134,7 @@ std::vector<torch::Tensor> minimaxM3McAllreduceNorm(torch::Tensor const& x, std:
     p.outQuant = quant ? reinterpret_cast<uint8_t*>(outQ.data_ptr()) : nullptr;
     p.outSf = quant ? outSf.data_ptr<uint8_t>() : nullptr;
     TORCH_CHECK(prepushed >= 0 && prepushed <= 3, "mc_allreduce_norm: prepushed 0..3, got ", prepushed);
-    // AR2_ORDER_FIX kill switch (ar2_order_fix false): bit 8 asks the kernel for the legacy early parity rotation.
+    // ar2_order_fix false: bit 8 asks the kernel for the legacy early parity rotation.
     p.prepushed = static_cast<int32_t>(prepushed) | (ar2OrderFix ? 0 : 256);
     TRTLLM_MV2_NS::kernels::invokeMinimaxM3McAllreduceNorm(p, static_cast<int32_t>(maxt), static_cast<int32_t>(opts),
         pdl, at::cuda::getCurrentCUDAStream(residual.get_device()));

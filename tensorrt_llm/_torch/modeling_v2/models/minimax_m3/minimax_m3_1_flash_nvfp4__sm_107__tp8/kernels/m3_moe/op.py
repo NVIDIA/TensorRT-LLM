@@ -16,7 +16,8 @@
 over the TRTLLM-Gen NVFP4 buffers read in place.
 
 ``m3_moe`` (m3_moe_kernel.py, :class:`M3MoeState`): 1..8 decode tokens (decode batches, spec-decode verify). The call
-takes the bf16 hidden states and folds in the router GEMV (bit-exact with trtllm::minimax_m3_router_gemv_fp4) and the
+takes the bf16 hidden states and folds in the router GEMV (bit-exact with mv2_minimax_m3::minimax_m3_router_gemv_fp4)
+and the
 activation's NVFP4 quantization. With ``shared=True`` it also runs the shared expert on dedicated CTAs and returns
 bf16(shared + routed); otherwise it returns the rank's routed partial, bit for bit what the stock fused MoE returns.
 
@@ -58,7 +59,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
 from ....m31_moe_lag import phase_lag_config
 from ....m31_moe_sfa_image import fc1_scale_image
-from ...m31_switches import m31_disabled
 
 HIDDEN = 6144  # capacity: fixed: the checkpoint's hidden size
 INTER = 384  # capacity: fixed: the routed experts' width per tp8 rank
@@ -94,15 +94,13 @@ STAGES_BY_M: Tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 6)
 # spreads the polls of the few hot record lines over L2. 7 and 8 tokens hand off through the B images instead.
 HB_REPL_BY_M: Tuple[int, ...] = (32, 32, 8, 8, 1, 1, 1, 1)
 # Per-token-count overrides of the tables above: at 8 tokens the FC1 -> FC2 hand-off through tagged records instead of
-# the B image (bit-identical outputs; it also leaves warp 6 idle at 8 tokens). Kill switch
-# ``TRTLLM_M31_DISABLE_MOE_M8CFG`` restores the tables' values.
+# the B image (bit-identical outputs; it also leaves warp 6 idle at 8 tokens).
 M8_CFG_BY_M: Dict[int, Dict[str, int]] = {8: {"b2img": 0}}
 # Shared-expert unit loop (SH20): at SH20_TOKENS the shared expert's 24 work units run on
 # SH20_CTAS shared CTAs (CTAs 0 .. 3 run two units, both gate_ups before either down), so the routed grid takes the
 # 4 SMs this frees: num_ctas = SMs - SH20_CTAS = 192 gives every routed CTA exactly one of the 192 FC2 32-row blocks
 # (188 left 4 CTAs with two: the call's stragglers). Bit-identical outputs (only the CTA -> unit mapping and the
-# routed CTA count change). Kill switch TRTLLM_M31_DISABLE_MOE_SH20, read at import.
-SH20 = not m31_disabled("MOE_SH20")
+# routed CTA count change).
 SH20_CTAS = 20  # capacity: fixed: an SM split, not a size
 SH20_TOKENS = frozenset(
     {8}
@@ -115,10 +113,10 @@ OUT_SKIP_TAKEN = [0]
 
 def shared_ctas_for(num_tokens: int, shared: bool) -> int:
     """The shared-expert CTAs beside the routed ones of an engine built for ``num_tokens`` (0 without the shared
-    expert): SH20_CTAS at SH20_TOKENS while SH20 is on, else SHARED_CTAS."""
+    expert): SH20_CTAS at SH20_TOKENS (SH20), else SHARED_CTAS."""
     if not shared:
         return 0
-    return SH20_CTAS if SH20 and num_tokens in SH20_TOKENS else SHARED_CTAS
+    return SH20_CTAS if num_tokens in SH20_TOKENS else SHARED_CTAS
 
 
 # ``lg_repl``: replicas of the router logit exchange at up to LG_REPL_MAX_TOKENS tokens (fewer stores before the
@@ -126,20 +124,13 @@ def shared_ctas_for(num_tokens: int, shared: bool) -> int:
 LG_REPL = 32
 LG_REPL_MAX_TOKENS = 4  # capacity: fixed: the replica crossover
 # 16-replica exchange (VRPOLL): 16 router-logit replicas instead of the kernel's 32 at 7 and 8 tokens (an 8-row decode
-# step): the exchange's tail CTAs poll fewer lines. Bit-identical outputs. Kill switch
-# TRTLLM_M31_DISABLE_MOE_EXCHANGE_16_REPLICAS, read at import.
-VRPOLL = not m31_disabled("MOE_EXCHANGE_16_REPLICAS")
+# step): the exchange's tail CTAs poll fewer lines. Bit-identical outputs.
 VRPOLL_LG_REPL = 16  # capacity: fixed: replicas per exchange
 VRPOLL_TOKENS = frozenset({7, 8})  # capacity: fixed: the rows it serves
-# Byte-balanced FC1 ranges below one unit per CTA (:func:`_fine_ranges`) for groups too small to give every CTA a
-# whole unit; False gives such groups whole units on the CTAs with the least FC2 work.
-FINE_PLAN = True
 # HALFPLAN: when every CTA's byte-balanced share of a group is the same and at most half a unit (the partial last FC1
 # group with SH20's 192 routed CTAs at 8 tokens), the fine ranges' boundaries sit on half units (S1 // 2 items), so a
 # split unit is halved (3 + 3) instead of extended to its end (1 + 5) and no CTA gets more than half a unit; other
-# groups keep their ranges. Bit-identical outputs. Kill switch
-# TRTLLM_M31_DISABLE_MOE_HALFPLAN, read at import.
-HALFPLAN = not m31_disabled("MOE_HALFPLAN")
+# groups keep their ranges. Bit-identical outputs.
 # m3_moe phase lag: phase p streams FC1 of group p and FC2 of group p - M3_MOE_LAG (the kernel's default lag).
 M3_MOE_LAG = 2
 
@@ -312,7 +303,7 @@ def _fine_ranges(weights, total: int):
     s = 0
     acc = 0.0
     half = _S1 // 2
-    if HALFPLAN and n and max(weights) == min(weights) and total % half == 0 and total <= half * n:
+    if n and max(weights) == min(weights) and total % half == 0 and total <= half * n:
         # equal shares of at most half a unit: boundaries on half units, so every CTA gets 0 or S1 // 2 items, every
         # split unit is halved and no range needs extending
         for c in range(n):
@@ -339,14 +330,13 @@ def make_phase_plan(
     lag: int = 2,
     tail_w: float = 1.0,
     early0: bool = False,
-    fine: bool = FINE_PLAN,
 ):
     """The work split of ``m3_moe`` for each distinct-expert count G (4 .. 4 m_max): FC2 32-row output blocks in
     contiguous per-CTA ranges (the same for every group), and per group p (slots 4 p ..) a range of its unit-major FC1
     stages per CTA, balancing the bytes each CTA streams in phase p (FC1 of group p plus FC2 of group p - lag, and the
     trailing FC2s with the last group). Ranges are empty or >= 6 stages (a unit is split over at most two CTAs); a
-    group too small for every CTA gets whole units on the CTAs with the least FC2 work, or (``fine``) byte-balanced
-    ranges of any length with at most one CTA boundary inside a unit (:func:`_fine_ranges`). Returns int32
+    group too small for every CTA gets byte-balanced ranges of any length with at most one CTA boundary inside a unit
+    (:func:`_fine_ranges`). Returns int32
     [4 m_max + 1, num_ctas, m_max + 1] (per group i0 | i1 << 16, then b0 | nb << 16) and the largest block count."""
     gcap = TOP_K * m_max
     nb2 = HIDDEN // 32
@@ -392,7 +382,7 @@ def make_phase_plan(
                     )
                     items[c] -= 1
                     extra -= 1
-            elif fine:
+            else:
                 # water-fill: CTA c streams fc2[c] + w_c item bytes, equal where w_c > 0
                 lo_f, hi_f = 0.0, float(max(fc2) + total * _ITEM_BYTES)
                 for _ in range(100):
@@ -404,10 +394,6 @@ def make_phase_plan(
                 wts = [max(0.0, (hi_f - f) / _ITEM_BYTES) for f in fc2]
                 sw = sum(wts)
                 items = _fine_ranges([w * total / sw for w in wts], total)
-            else:
-                chosen = sorted(sorted(range(num_ctas), key=lambda c: (fc2[c], c))[: total // _S1])
-                for c in chosen:
-                    items[c] = _S1
             i0 = 0
             for c in range(num_ctas):
                 if items[c]:
@@ -426,7 +412,8 @@ TAIL_TRIGGER_TAKEN = [0]
 class M3MoeState:
     """Workspace + compiled kernel of ``m3_moe`` (1..8 tokens per call) on one device, shared by the layers that run
     on it in one stream order. The call takes the bf16 hidden states and computes the router logits (bit-exact with the
-    trtllm::minimax_m3_router_gemv_fp4 op) and the NVFP4 activation itself. ``shared``: the shared expert runs on
+    mv2_minimax_m3::minimax_m3_router_gemv_fp4 op) and the NVFP4 activation itself. ``shared``: the shared expert runs
+    on
     SHARED_CTAS dedicated CTAs beside the ``num_ctas`` routed ones and the call returns bf16(shared + routed). Build
     before CUDA-graph capture; the first call compiles."""
 
@@ -439,13 +426,10 @@ class M3MoeState:
         num_ctas: Optional[int] = None,
         shared: bool = False,
         inter: int = INTER,
-        early_release: bool = True,
     ):
         """``inter``: the routed intermediate per rank; this engine is built for INTER (384) only.
         On a call that pushes into the boundary all-reduce (``arp``), every routed CTA releases the PDL dependents when
-        its weights producer is done (the kernel's TAIL_TRIGGER, default on whatever ``early_release`` is). With
-        TRTLLM_M31_DISABLE_MOE_TAIL_TRIGGER, ``early_release`` picks the release point: True right after the grid
-        dependency wait (EARLY_AR), False after the push (teardown)."""
+        its weights producer is done (the kernel's TAIL_TRIGGER)."""
         phase_lag = M3_MOE_LAG
         lag_config = moe_lag_config(phase_lag, num_tokens)
         if inter != INTER:
@@ -498,7 +482,7 @@ class M3MoeState:
             self.config["hb_repl"] = HB_REPL_BY_M[num_tokens - 1]
         if num_tokens <= LG_REPL_MAX_TOKENS:
             self.config["lg_repl"] = LG_REPL
-        elif VRPOLL and num_tokens in VRPOLL_TOKENS:
+        elif num_tokens in VRPOLL_TOKENS:
             self.config["lg_repl"] = VRPOLL_LG_REPL
             from tensorrt_llm.logger import logger as _vrpoll_log
 
@@ -519,11 +503,10 @@ class M3MoeState:
         self.shared = shared
         # 18 KB ring stages (A scales by cp.async into the instruction layout) per token count, unless configured
         self.config["sfa_cp"] = SFA_CP_BY_M[num_tokens - 1]
-        # Shared FC1 scale image and packaged K128 instruction scheduling. Each retains its own kill.
-        if self.config["sfa_cp"] and not m31_disabled("MOE_SFA_BULK"):
+        # Shared FC1 scale image and packaged K128 instruction scheduling.
+        if self.config["sfa_cp"]:
             self.config["sfa_bulk"] = 1
-        if not m31_disabled("MOE_K128"):
-            self.config["k128"] = 1
+        self.config["k128"] = 1
         if num_tokens not in _SFA_K128_LOGGED:
             from tensorrt_llm.logger import logger
 
@@ -538,25 +521,22 @@ class M3MoeState:
         # the finalize's all-reduce push with its call parities / descriptor preloaded, per token count
         self.config["ar_pre"] = AR_PRE_BY_M[num_tokens - 1]
         # MOE-FINALIZE-DEADSTORE (OUT_SKIP): a pushing call skips the bf16 ``out`` store the pushed
-        # all-reduce never reads (exact: the pushed words are unchanged). Default ON; kill switch
-        # TRTLLM_M31_DISABLE_MOE_OUT_SKIP=1.
-        if not m31_disabled("MOE_OUT_SKIP"):
-            self.config["out_skip"] = 1
-            if num_tokens not in _OUT_SKIP_LOGGED:
-                _OUT_SKIP_LOGGED.add(num_tokens)
-                from tensorrt_llm.logger import logger as _os_log
+        # all-reduce never reads (exact: the pushed words are unchanged).
+        self.config["out_skip"] = 1
+        if num_tokens not in _OUT_SKIP_LOGGED:
+            _OUT_SKIP_LOGGED.add(num_tokens)
+            from tensorrt_llm.logger import logger as _os_log
 
-                _os_log.info(
-                    f"MiniMax-M3.1 MoE engine OUT_SKIP: a pushing call skips the dead bf16 out store "
-                    f"(tokens={num_tokens})"
-                )
-        # MOE_XDEFER (exact): the non-GEMV routed CTAs issue their x copy at the head of the B1 path. Default ON at 8
-        # tokens; kill switch TRTLLM_M31_DISABLE_MOE_XDEFER=1.
-        if num_tokens == 8 and not m31_disabled("MOE_XDEFER"):
+            _os_log.info(
+                f"MiniMax-M3.1 MoE engine OUT_SKIP: a pushing call skips the dead bf16 out store "
+                f"(tokens={num_tokens})"
+            )
+        # MOE_XDEFER (exact): the non-GEMV routed CTAs issue their x copy at the head of the B1 path, at 8 tokens.
+        if num_tokens == 8:
             self.config["xdefer"] = 1
         # MOE_B1SPLIT (exact): warps 8..11 quantize B1 tokens 0..3 while they wait for
-        # the logits, warps 0..3 tokens 4..7. Default ON at 8 tokens; kill switch TRTLLM_M31_DISABLE_MOE_B1SPLIT=1.
-        if num_tokens == 8 and not m31_disabled("MOE_B1SPLIT"):
+        # the logits, warps 0..3 tokens 4..7, at 8 tokens.
+        if num_tokens == 8:
             self.config["b1split"] = 1
             self.config["b1s_tok"] = 4
         if num_tokens == 8 and num_tokens not in _B1FRONT_LOGGED:
@@ -567,22 +547,19 @@ class M3MoeState:
                 f"[M31_TP8_B1FRONT] XDEFER={self.config.get('xdefer', 0)} B1SPLIT={self.config.get('b1split', 0)} "
                 f"b1s_tok={self.config.get('b1s_tok', 0)} tokens={num_tokens}"
             )
-        if not early_release:
-            self.config["early_ar"] = 0
-        if not m31_disabled("MOE_TAIL_TRIGGER"):
-            # TAIL_TRIGGER (-0.035x): release when each CTA's weights producer is done
-            self.config["early_ar"] = 0
-            self.config["tail_trigger"] = 1
-            if num_tokens not in _TAIL_TRIGGER_LOGGED:
-                _TAIL_TRIGGER_LOGGED.add(num_tokens)
-                from tensorrt_llm.logger import logger as _ttlog
+        # TAIL_TRIGGER (-0.035x): release when each CTA's weights producer is done
+        self.config["early_ar"] = 0
+        self.config["tail_trigger"] = 1
+        if num_tokens not in _TAIL_TRIGGER_LOGGED:
+            _TAIL_TRIGGER_LOGGED.add(num_tokens)
+            from tensorrt_llm.logger import logger as _ttlog
 
-                _ttlog.info(
-                    f"[M3 dispatch] MOE_TAIL_TRIGGER taken (TP8 MoE engine, tokens={num_tokens}, epoch stored early)"
-                )
+            _ttlog.info(
+                f"[M3 dispatch] MOE_TAIL_TRIGGER taken (TP8 MoE engine, tokens={num_tokens}, epoch stored early)"
+            )
         if STAGES_BY_M[num_tokens - 1] > 0:
             self.config["stages"] = STAGES_BY_M[num_tokens - 1]
-        if num_tokens in M8_CFG_BY_M and not m31_disabled("MOE_M8CFG"):
+        if num_tokens in M8_CFG_BY_M:
             self.config.update(M8_CFG_BY_M[num_tokens])
         # E0@m4: at 4 tokens the early group-0 FC1 stages are issued by FC2 B builder warp 8 instead of the routing
         # warp 4 (issue order only, bitwise).

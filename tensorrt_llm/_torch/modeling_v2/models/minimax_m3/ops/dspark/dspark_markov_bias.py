@@ -29,33 +29,22 @@
 # DSPARK_MARKOV_BIAS_CPP (no Triton in served paths): both launches are CUDA C++ torch ops
 # (family_ops().minimax_m31_dspark_prev_embeddings / minimax_m31_dspark_widen_add,
 # the family's csrc/m31/dsparkMarkovBias.cu), bit for bit the Triton kernels they replace. ``supports`` is False when
-# the ops are not registered or TRTLLM_M31_DISABLE_DSPARK_MARKOV_CPP=1 (the kill switch); the caller then runs the
-# in-tree lines.
+# the ops are not registered; the caller then runs the in-tree lines.
 
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.m31_switches import m31_disabled
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
-_CPP_OFF = m31_disabled("DSPARK_MARKOV_CPP")
 _PREV_OP = "minimax_m31_dspark_prev_embeddings"
 _WIDEN_OP = "minimax_m31_dspark_widen_add"
 _logged: set = set()
 
 
 def _cpp_op(name: str):
-    """The C++ op, or None (killed or not registered), with the engagement line logged once per (op, outcome)."""
-    op = None if _CPP_OFF else getattr(family_ops(), name, None)
-    why = (
-        None
-        if op is not None
-        else (
-            "killed (TRTLLM_M31_DISABLE_DSPARK_MARKOV_CPP=1)"
-            if _CPP_OFF
-            else "the op is not registered"
-        )
-    )
+    """The C++ op, or None (not registered), with the engagement line logged once per (op, outcome)."""
+    op = getattr(family_ops(), name, None)
+    why = None if op is not None else "the op is not registered"
     if (name, why) not in _logged:
         _logged.add((name, why))
         from tensorrt_llm.logger import logger
@@ -93,7 +82,7 @@ def _row_stride(shard_logits: torch.Tensor):
 
 
 def prev_embeddings_available() -> bool:
-    """Whether ``prev_embeddings`` can run (its C++ op registered and not killed); callers that skip ``supports``
+    """Whether ``prev_embeddings`` can run (its C++ op registered); callers that skip ``supports``
     check this first and otherwise run the in-tree lines."""
     return _cpp_op(_PREV_OP) is not None
 

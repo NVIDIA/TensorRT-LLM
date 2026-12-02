@@ -11,6 +11,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: Verify rows per call, and exchange rows per call half of its workspace.
 SHARD_ROWS = 48
@@ -104,6 +105,60 @@ def strict_accept(
     return out
 
 
+#: The cells the TP2 and TP4 targets both run (listed once; CELLS_BY_TP names it for each width).
+_CELLS_TP2_TP4: tuple[Cell, ...] = (
+    Cell(
+        why="cap 1: 4 verify rows (1 request x T = 4), rank 0 of 4, next_new staged",
+        spec=dict(nreq=1, draft_len=3, vs=50016, world=4, rank=0, force="none", strided=False),
+    ),
+    Cell(
+        why="cap 2: 8 verify rows, rank 2, global ids offset by 2 x 50016",
+        spec=dict(nreq=2, draft_len=3, vs=50016, world=4, rank=2, force="none", strided=False),
+    ),
+    Cell(
+        why="cap 4: 16 verify rows (4 requests x T = 4), rank 1 of 4, next_new staged",
+        spec=dict(nreq=4, draft_len=3, vs=50016, world=4, rank=1, force="none", strided=False),
+    ),
+    Cell(
+        why="cap 8: 32 verify rows, rank 3, global ids offset by 3 x 50016",
+        spec=dict(nreq=8, draft_len=3, vs=50016, world=4, rank=3, force="none", strided=False),
+    ),
+    Cell(
+        why="12 rows (3 requests) read from a row-strided view of a wider logits buffer, forced counts",
+        spec=dict(nreq=3, draft_len=3, vs=50016, world=4, rank=0, force="vec", strided=True),
+    ),
+    Cell(
+        why="the 48-row maximum (12 requests at draft 3), force_total, rows with exact cross-rank ties",
+        spec=dict(
+            nreq=12,
+            draft_len=3,
+            vs=50016,
+            world=4,
+            rank=2,
+            force="total",
+            strided=False,
+            ties=True,
+        ),
+    ),
+    # Every other request count of the verify range, on the 4-rank 50016-column shards.
+    *(
+        Cell(
+            why=f"{n} requests ({4 * n} verify rows): a request count between the ones above",
+            spec=dict(
+                nreq=n,
+                draft_len=3,
+                vs=50016,
+                world=4,
+                rank=n % 4,
+                force="none",
+                strided=False,
+            ),
+        )
+        for n in (5, 6, 7, 9, 10, 11)
+    ),
+)
+
+
 class M3ShardAccept(OpWrapper):
     """Greedy verification of ``nreq * (D + 1) <= 48`` verify rows from this rank's BF16 logits shard ``[rows, Vs]``
     (global ids ``vocab_offset ..``).
@@ -124,128 +179,8 @@ class M3ShardAccept(OpWrapper):
     # (4..8 rows) plus the 48-row maximum, 25008 columns per rank of 8 (8 exchange slots per row).
     # The cells each Rubin target runs, by tensor-parallel size; ``CELLS`` is their union.
     CELLS_BY_TP: dict[int, tuple[Cell, ...]] = {
-        2: (
-            Cell(
-                why="cap 1: 4 verify rows (1 request x T = 4), rank 0 of 4, next_new staged",
-                spec=dict(
-                    nreq=1, draft_len=3, vs=50016, world=4, rank=0, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="cap 2: 8 verify rows, rank 2, global ids offset by 2 x 50016",
-                spec=dict(
-                    nreq=2, draft_len=3, vs=50016, world=4, rank=2, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="cap 4: 16 verify rows (4 requests x T = 4), rank 1 of 4, next_new staged",
-                spec=dict(
-                    nreq=4, draft_len=3, vs=50016, world=4, rank=1, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="cap 8: 32 verify rows, rank 3, global ids offset by 3 x 50016",
-                spec=dict(
-                    nreq=8, draft_len=3, vs=50016, world=4, rank=3, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="12 rows (3 requests) read from a row-strided view of a wider logits buffer, forced counts",
-                spec=dict(
-                    nreq=3, draft_len=3, vs=50016, world=4, rank=0, force="vec", strided=True
-                ),
-            ),
-            Cell(
-                why="the 48-row maximum (12 requests at draft 3), force_total, rows with exact cross-rank ties",
-                spec=dict(
-                    nreq=12,
-                    draft_len=3,
-                    vs=50016,
-                    world=4,
-                    rank=2,
-                    force="total",
-                    strided=False,
-                    ties=True,
-                ),
-            ),
-            # Every other request count of the verify range, on the 4-rank 50016-column shards.
-            *(
-                Cell(
-                    why=f"{n} requests ({4 * n} verify rows): a request count between the ones above",
-                    spec=dict(
-                        nreq=n,
-                        draft_len=3,
-                        vs=50016,
-                        world=4,
-                        rank=n % 4,
-                        force="none",
-                        strided=False,
-                    ),
-                )
-                for n in (5, 6, 7, 9, 10, 11)
-            ),
-        ),
-        4: (
-            Cell(
-                why="cap 1: 4 verify rows (1 request x T = 4), rank 0 of 4, next_new staged",
-                spec=dict(
-                    nreq=1, draft_len=3, vs=50016, world=4, rank=0, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="cap 2: 8 verify rows, rank 2, global ids offset by 2 x 50016",
-                spec=dict(
-                    nreq=2, draft_len=3, vs=50016, world=4, rank=2, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="cap 4: 16 verify rows (4 requests x T = 4), rank 1 of 4, next_new staged",
-                spec=dict(
-                    nreq=4, draft_len=3, vs=50016, world=4, rank=1, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="cap 8: 32 verify rows, rank 3, global ids offset by 3 x 50016",
-                spec=dict(
-                    nreq=8, draft_len=3, vs=50016, world=4, rank=3, force="none", strided=False
-                ),
-            ),
-            Cell(
-                why="12 rows (3 requests) read from a row-strided view of a wider logits buffer, forced counts",
-                spec=dict(
-                    nreq=3, draft_len=3, vs=50016, world=4, rank=0, force="vec", strided=True
-                ),
-            ),
-            Cell(
-                why="the 48-row maximum (12 requests at draft 3), force_total, rows with exact cross-rank ties",
-                spec=dict(
-                    nreq=12,
-                    draft_len=3,
-                    vs=50016,
-                    world=4,
-                    rank=2,
-                    force="total",
-                    strided=False,
-                    ties=True,
-                ),
-            ),
-            # Every other request count of the verify range, on the 4-rank 50016-column shards.
-            *(
-                Cell(
-                    why=f"{n} requests ({4 * n} verify rows): a request count between the ones above",
-                    spec=dict(
-                        nreq=n,
-                        draft_len=3,
-                        vs=50016,
-                        world=4,
-                        rank=n % 4,
-                        force="none",
-                        strided=False,
-                    ),
-                )
-                for n in (5, 6, 7, 9, 10, 11)
-            ),
-        ),
+        2: _CELLS_TP2_TP4,
+        4: _CELLS_TP2_TP4,
         8: (
             Cell(
                 why="b1: 4 verify rows (1 request x T = 4), rank 0 of 8, next_new staged",
@@ -280,7 +215,11 @@ class M3ShardAccept(OpWrapper):
             ),
         ),
     }
-    CELLS: tuple[Cell, ...] = tuple(cell for cells in CELLS_BY_TP.values() for cell in cells)
+    # The union lists each distinct cell once: the tp2 and tp4 targets certify the same cells, and a test over
+    # ``CELLS`` would otherwise run (and name) each of them twice.
+    CELLS: tuple[Cell, ...] = tuple(
+        {repr(cell): cell for cells in CELLS_BY_TP.values() for cell in cells}.values()
+    )
 
     note = """
     The op reduces BF16 logits exactly, so the reference is bit-exact, including cross-rank ties (lowest global
@@ -309,7 +248,7 @@ class M3ShardAccept(OpWrapper):
         num_ctas: int,
         force_vec: Optional[torch.Tensor] = None,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_shard_accept(
+        family_ops().minimax_m3_shard_accept(
             logits,
             vocab_offset,
             keys,

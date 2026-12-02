@@ -26,6 +26,7 @@ class TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(_MiniMaxM31Target):
     """MiniMax-M3.1-Flash NVFP4 / sm_107 / dep2ctx: two Rubin GPUs, attention DP, EP2 experts."""
 
     DEPLOYMENT = dict(tensor_parallel_size=2, moe_expert_parallel_size=2, enable_attention_dp=True)
+    ACCEPTANCE_KEY = "TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_dspark_gsm8k"
 
     @skip_not_sm107
     @pytest.mark.skip_less_device(2)

@@ -21,6 +21,8 @@ l0_gb300_multi_nodes_node2_gpu8:
   # The MiniMax-M3 modeling_v2 tp8 target (two trays): GSM8K, and with Eagle3 GSM8K plus a chat acceptance gate.
   - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp8::test_gsm8k TIMEOUT (60)
   - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp8::test_eagle3_gsm8k_and_acceptance TIMEOUT (60)
+  # The CUDA graph test of the same ModelCore (rule 6: one per ModelCore): two loads of the checkpoint on 8 ranks.
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_sm103_tp8_cuda_graph.py --import-mode=importlib TIMEOUT (60)
   # Kimi K3 GSM8K on aggregated Helix TP4 x CP2, BF16 and FP8 KV. Measured
   # 23m45s and 17m31s on 2x4 GB300.
   - accuracy/test_kimi3.py::TestKimiK3::test_gsm8k_nvfp4_tp4_helix2[auto] TIMEOUT (60)

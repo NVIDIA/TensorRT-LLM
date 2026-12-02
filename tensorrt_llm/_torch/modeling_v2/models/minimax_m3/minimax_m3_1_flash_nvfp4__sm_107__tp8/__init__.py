@@ -4,5 +4,6 @@
 
 from ...._native import load_target_ops
 
-# torch.ops.mv2_minimax_m3_minimax_m3_1_flash_nvfp4_sm_107_tp8
+# This target has no native code of its own (it calls the family's shared ops); the call checks that this build
+# carries it.
 native_ops = load_target_ops(__name__)

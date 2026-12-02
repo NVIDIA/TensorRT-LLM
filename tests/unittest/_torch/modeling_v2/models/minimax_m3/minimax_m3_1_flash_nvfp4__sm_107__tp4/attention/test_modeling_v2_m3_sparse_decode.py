@@ -1,15 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_sparse_decode entry (the target's Triton block-sparse decode and its routes)."""
+"""GPU test for the m3_sparse_decode entry (the target's Triton block-sparse decode and its routes): every cell against
+the float64 reference; corrupt selections and pages failing closed; the long-context identity route against a stale or
+garbage staged table; and stale ids past a token's row skipped by the long-context kernel (each against the reference
+over the blocks the token really has)."""
 
+import zlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import m3_report
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
     m3_attn_lc,
-    m3_report,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.ops.attention.m3_sparse_decode import (  # noqa: E501
     m3_sparse_decode as op,
@@ -20,8 +24,8 @@ import _m31_flash_nvfp4_cache as cache  # noqa: E402 — needs the path declared
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402, F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP4 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 
@@ -59,25 +63,43 @@ def _short_lens(requests: int, g: torch.Generator) -> tuple:
     return tuple(lens)
 
 
-@pytest.mark.parametrize("seed", range(2))
-@pytest.mark.parametrize("requests", [1, 4])
-def test_short_table_stress_is_bitwise_the_stock_decode(requests, seed, monkeypatch) -> None:
-    """The fail-closed id / page guard leaves valid inputs alone: short contexts (1..16 blocks) at 1..4 requests x 4
-    verify rows, the identity route and a random selected route with -1 tails past each token's blocks, write the
-    stock decode's rows bit for bit."""
-    _triton_route(monkeypatch)
-    g = torch.Generator().manual_seed(1000 * requests + seed)
-    for identity in (True, False):
-        case = _build_step(_short_lens(requests, g), 4, identity=identity, seed=7 * seed + requests)
-        target = cache.empty_output(case)
-        stock = torch.empty_like(target)
-        op(*cache.sparse_decode_args(case, target, identity))
-        cache.stock(case, stock)
-        torch.cuda.synchronize()
-        assert torch.equal(target.view(torch.int16), stock.view(torch.int16)), (
-            identity,
-            case.seq_lens.tolist(),
-        )
+def _reference(case, topk, output, identity: bool) -> torch.Tensor:
+    return op.reference(
+        case.q,
+        case.k_paged,
+        case.v_paged,
+        topk,
+        case.block_table,
+        case.seq_lens,
+        case.sm_scale,
+        output,
+        case.decode_query_len,
+        None,
+        case.k_block_scale,
+        case.v_block_scale,
+        case.k_global_scale,
+        case.v_global_scale,
+        None,
+        identity,
+    )
+
+
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
+    spec = cell.spec
+    case = _build_step(
+        spec["seq_lens"],
+        spec["decode_query_len"],
+        identity=spec["identity"],
+        seed=zlib.crc32(cell.why.encode()) % 2**31,
+    )
+    output = cache.empty_output(case)
+    certifying(op)
+    op(*cache.sparse_decode_args(case, output, spec["identity"]))
+    ref = _reference(case, case.topk, output, spec["identity"])
+    assert torch.isfinite(output.float()).all(), "padding rows must be zeros, not NaN"
+    # Tolerance: _ELEMENT_ULP / _RMS_ULP, derived above.
+    assert_within_ulp(output, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
 @pytest.mark.parametrize("fault", ["neg_in_window", "id_past_row", "page_out_of_pool"])
@@ -138,8 +160,8 @@ def test_lc_identity_route_reads_its_own_lengths_not_the_table(
     requests, fault, monkeypatch
 ) -> None:
     """An identity step runs the long-context kernel, which takes block i for CTA i from the kv lengths it reads.
-    Whatever the staged table holds (lagging a verify step, garbage), the rows are the LC's on the true
-    identity table (the selected-table route) bit for bit, and in the band of the float64 reference."""
+    Whatever the staged table holds (lagging a verify step, garbage), the rows are in the band of the float64
+    reference on the true identity table (a block read through the garbage table is far outside it)."""
     lens = tuple(
         cache.EDGE_LENS[(requests * 5 + k) % len(cache.EDGE_LENS)] for k in range(requests)
     )
@@ -148,9 +170,7 @@ def test_lc_identity_route_reads_its_own_lengths_not_the_table(
     staged = cache.staged_table(case, fault, seed=requests)
     rows = case.q.shape[0]
     target = cache.empty_output(case)
-    selected = torch.empty_like(target)
     case_staged = SimpleNamespace(**{**vars(case), "topk": staged})
-    case_true = SimpleNamespace(**{**vars(case), "topk": true_table})
     taken = []
     monkeypatch.setattr(m3_report, "taken", lambda path, rows, what="": taken.append(path))
     op(*cache.sparse_decode_args(case_staged, target, True))
@@ -160,41 +180,18 @@ def test_lc_identity_route_reads_its_own_lengths_not_the_table(
         ["m3_sparse_decode_lc"]
         + (["sparse_decode_lc_one_div_merge"] if m3_attn_lc.one_div_applies(rows) else [])
     ), taken
-    op(*cache.sparse_decode_args(case_true, selected, False))
     torch.cuda.synchronize()
-    assert torch.equal(target.view(torch.int16), selected.view(torch.int16)), (
-        fault,
-        case.seq_lens.tolist(),
-    )
-    ref = op.reference(
-        case.q,
-        case.k_paged,
-        case.v_paged,
-        true_table,
-        case.block_table,
-        case.seq_lens,
-        case.sm_scale,
-        target,
-        case.decode_query_len,
-        None,
-        case.k_block_scale,
-        case.v_block_scale,
-        case.k_global_scale,
-        case.v_global_scale,
-        None,
-        False,
-    )
+    ref = _reference(case, true_table, target, False)
+    # Tolerance: _ELEMENT_ULP / _RMS_ULP, derived above.
     assert_within_ulp(target, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)
 
 
 @pytest.mark.parametrize("requests", [2, 3])
 def test_lc_fails_closed_on_ids_past_the_row(requests) -> None:
     """A selected id past the token's row (a stale table, e.g. a padded row keeping a 500K request's n_valid) is
-    skipped, as the Triton producer skips it: the rows equal those with that slot at -1, bit for bit, and stay finite
-    even though the block-table tail it would reach points at a page whose block scales are NaN (0xFF)."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (  # noqa: E501
-        m3_prequant,
-    )
+    skipped, as the Triton producer skips it: the rows are the reference's with that slot at -1, and stay finite even
+    though the block-table tail it would reach points at a page whose block scales are NaN (0xFF)."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels import m3_prequant  # noqa: E501
 
     lens = (165521, 700, 3000)[:requests]
     case = _build_step(lens, 4, identity=False, seed=1300 + requests)
@@ -213,12 +210,11 @@ def test_lc_fails_closed_on_ids_past_the_row(requests) -> None:
             case.k_block_scale[page].fill_(0xFF)
             case.v_block_scale[page].fill_(0xFF)
     assert not torch.equal(bad, good)
-    outs = []
-    for table in (bad, good):
-        out = cache.empty_output(case)
-        op(*cache.sparse_decode_args(case, out, False, topk=table))
-        outs.append(out)
+    out = cache.empty_output(case)
+    op(*cache.sparse_decode_args(case, out, False, topk=bad))
     m3_prequant.SLOT.clear()
     torch.cuda.synchronize()
-    assert torch.isfinite(outs[0].float()).all()
-    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+    assert torch.isfinite(out.float()).all()
+    ref = _reference(case, good, out, False)
+    # Tolerance: _ELEMENT_ULP / _RMS_ULP, derived above.
+    assert_within_ulp(out, ref, element_ulp=_ELEMENT_ULP, rms_ulp=_RMS_ULP)

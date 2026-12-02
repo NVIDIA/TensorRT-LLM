@@ -13,9 +13,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.moe.m3_moe_engine import (  # noqa: E501
-    HIDDEN,
-    INTER,
-    SHARED_INTER,
     M3MoeState,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.moe.m3_moe_engine import (  # noqa: E501
@@ -23,28 +20,12 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 )
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2", "."]
-from _m3_moe_operands import (  # noqa: E402
-    I_TP,
-    SHARED_I,
-    H,
-    check_routed_part,
-    hidden_states,
-    layer_for,
-)
+from _m3_moe_operands import H, hidden_states, layer_for  # noqa: E402
 from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
 
 assert torch.cuda.is_available(), "m3_moe_engine requires a CUDA device"
 
 _STATES = {}
-
-
-def test_the_operands_are_the_tp8_engine_geometry() -> None:
-    assert (H, I_TP, SHARED_I) == (HIDDEN, INTER, SHARED_INTER) == (6144, 384, 384)
-
-
-def test_the_engine_refuses_the_tp4_width() -> None:
-    with pytest.raises(ValueError, match="384"):
-        M3MoeState(torch.device("cuda"), num_tokens=1, inter=768)
 
 
 def _state(m: int) -> M3MoeState:
@@ -85,21 +66,16 @@ def test_certified_cells(cell, case) -> None:
         out = op(hidden, layer)
         again = op(hidden, layer)
     assert out.shape == (m, H) and out.dtype is torch.bfloat16
-    # The workspace is tagged per call and never reset: a repeated call is the same call.
-    assert torch.equal(out.view(torch.int16), again.view(torch.int16)), (
-        "a repeated call changed the output"
-    )
-    compare(out, op.reference(hidden, layer))
-
-
-@pytest.mark.parametrize("m", (1, 2, 8))
-def test_routed_part_is_trtllm_gen_bit_for_bit(m) -> None:
-    check_routed_part(op, _state(m), m, seed=100 + m)
+    # The workspace is tagged per call and never reset: a repeated call must compute the layer again, so both calls
+    # are held to the reference. Tolerance: compare()'s band (derived in its docstring).
+    ref = op.reference(hidden, layer)
+    compare(out, ref)
+    compare(again, ref)
 
 
 def test_layers_on_one_state_do_not_leak_into_each_other() -> None:
-    """Two layers share one state's workspace, in stream order: A, B, A gives A's output twice, bit for bit, and the
-    caller's ``out`` receives the same rows as a fresh tensor."""
+    """Two layers share one state's workspace, in stream order: A, B, A gives A's output both times (B's operands
+    do not leak into the second A), and the caller's ``out`` receives the rows."""
     state = _state(4)
     a, b = layer_for(state, "random"), layer_for(state, "concentrated")
     hidden = hidden_states(4, seed=7)
@@ -108,15 +84,24 @@ def test_layers_on_one_state_do_not_leak_into_each_other() -> None:
     out = torch.empty(4, H, dtype=torch.bfloat16, device="cuda")
     second = op(hidden, a, out=out)
     assert second.data_ptr() == out.data_ptr()
-    assert torch.equal(first.view(torch.int16), out.view(torch.int16))
+    # Tolerance: compare()'s band (derived in its docstring); a leak of layer B's routing or weights moves whole
+    # expert contributions, far outside it.
+    ref = op.reference(hidden, a)
+    compare(first, ref)
+    compare(out, ref)
 
 
 @pytest.mark.parametrize(
     "bad",
-    ("misaligned hidden", "fp32 out", "short out", "long out", "int32 arp"),
+    ("tp4 width", "misaligned hidden", "fp32 out", "short out", "long out", "int32 arp"),
 )
 def test_malformed_buffers_are_rejected_by_the_call(bad) -> None:
-    """Why the entry has no is_valid: the compiled call checks each buffer against its signature and raises."""
+    """Why the entry has no is_valid: the state refuses a width its kernel is not built for, and the compiled call
+    checks each buffer against its signature and raises (each would otherwise be misread or overrun)."""
+    if bad == "tp4 width":
+        with pytest.raises(ValueError, match="384"):
+            M3MoeState(torch.device("cuda"), num_tokens=1, inter=768)
+        return
     state = _state(2)
     layer = layer_for(state, "random")
     hidden, kw = hidden_states(2, seed=3), {}

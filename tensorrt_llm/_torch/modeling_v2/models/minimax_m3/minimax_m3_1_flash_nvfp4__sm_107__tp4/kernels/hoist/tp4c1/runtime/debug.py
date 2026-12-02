@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import os
 
+#: M31_TP4C1_DEBUG_<name> (and the pre-rename M3_LLK_DEBUG_<name>; PREFIX wins when both name one knob): values a
+#: debug variant of the hoist blocks reads through ``BuildContext.debug``.
+#: Why it exists: a debug variant can take a value without a code edit while production variants read no environment.
+#: Default: off: read only by ``Debug(enabled=True)`` (once, when the runtime is built) and handed only to a variant
+#: with ``debug=True``. The served TP4 ModelCore builds ``Debug()`` (disabled) and no debug variant ships, so nothing
+#: in the repository reads or sets these knobs.
+#: Turn it on: only for a local debug variant with a debug-enabled runtime, never for serving.
 PREFIX = "M31_TP4C1_DEBUG_"
-OLD_PREFIX = (
-    "M3_LLK_DEBUG_"  # pre-rename prefix, still honoured; PREFIX wins when both name one knob
-)
+OLD_PREFIX = "M3_LLK_DEBUG_"
 
 
 def _knobs(src) -> dict[str, str]:
@@ -42,7 +47,11 @@ class Debug:
         return dict(self._vals)
 
 
-HOST_DEBUG_ENV = ("H1_DBG", "H1_DIE", "H1_NOSPEC")  # = checks/allow_host_env.txt
+#: H1_DBG, H1_DIE, H1_NOSPEC: host debug knobs that ``.cu`` copies of these kernels read with getenv where they were
+#: developed; ``host_env_set`` reports which are set. Why it exists: a record of the debug knobs a process ran with.
+#: Default: off (unset); production requires all unset. Turn it on: never for serving. No source file in this
+#: repository reads these names, and nothing calls ``host_env_set``.
+HOST_DEBUG_ENV = ("H1_DBG", "H1_DIE", "H1_NOSPEC")
 
 
 def host_env_set(names=HOST_DEBUG_ENV) -> dict[str, str]:
@@ -52,4 +61,5 @@ def host_env_set(names=HOST_DEBUG_ENV) -> dict[str, str]:
 
 def stray_debug_env() -> list[str]:
     """M31_TP4C1_DEBUG_* (or the old prefix) set while debug is off: reported in the receipt, never honoured."""
+    # The knob names only (PREFIX's comment); nothing in the repository calls this.
     return sorted(k for k in os.environ if k.startswith((PREFIX, OLD_PREFIX)))

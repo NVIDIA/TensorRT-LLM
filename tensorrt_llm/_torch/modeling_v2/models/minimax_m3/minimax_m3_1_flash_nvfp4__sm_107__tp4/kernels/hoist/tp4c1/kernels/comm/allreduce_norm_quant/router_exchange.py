@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Router exchange between the o_proj router CTAs and the routing post: rx workspaces and slots, the routing-post
-factories, the NVFP4 hand-off buffers and the debug dumps.
+factory, the NVFP4 hand-off buffers and the hang record written at exit.
 
-Knobs: H9_V3_CL (cluster width), H9_RH_SLOTS (rx slots per bucket), H9_RH_ROLL (TP2 rolled routing path), H9_RH_X4 (the
-post also writes the engine's NVFP4 activation), H9_RH_DEADLINE_NS / H9_RH_HANG_DBG (rx poll deadline; the debug mode
-records and continues instead of trapping), H9_RH_ARM / H9_RH_TDBG / H9_RH_LGDBG (debug dumps).
+Knobs (bound at load): H9_RH_ROLL (TP2 rolled routing path; the router variant binds 0), H9_RH_DEADLINE_NS (rx poll
+deadline; seams.install binds the target's hang cap), TMPDIR / RANK (base_knobs). The post always writes the engine's
+NVFP4 activation (x4), with cluster width CL and RX_SLOTS rx slots per bucket.
 """
 
 from __future__ import annotations
@@ -40,11 +40,12 @@ NPART = hw.NPART
 TDBG_W = 4  # rh::TDBG_W: entry, routing start, published, CTA end (globaltimer ns)
 MAXRP = 6  # rh::MAXRP: world * npart
 RCTR_STRIDE = hw.RCTR_STRIDE
+CL = 8  # the post's cluster width (rows per cluster)
+RX_SLOTS = 128  # rx slots per prx bucket (one per (o_proj rh, post_rh) pair)
 _st = {}
-_DBG = []
 _COUNTERS = []  # tensors rx_reset_all zeroes: every post_rh rxc + registered writer counters
 _SLOTS = {}  # id(blk) -> RxSlot (single owner)
-_RXC = []  # (blk, rxc, arm) of every post_rh: HANG_DBG records are dumped from these
+_RXC = []  # (blk, rxc, arm) of every post_rh: the hang records at exit are read from these
 
 
 def src_hash() -> str:
@@ -164,9 +165,9 @@ def rx_slot(blk, npart: int = NPART) -> RxSlot:
     _, rank, world, maxt = prx_spec(blk.t)
     key = ("rx", maxt, npart)
     if key not in _st:
-        _st[key] = RxWorkspace(rank, world, maxt, npart, int(_K.get("H9_RH_SLOTS", "128")))
+        _st[key] = RxWorkspace(rank, world, maxt, npart, RX_SLOTS)
     ws = _st[key]
-    assert ws.used < ws.nslots, f"rx bucket {maxt}: out of slots (H9_RH_SLOTS={ws.nslots})"
+    assert ws.used < ws.nslots, f"rx bucket {maxt}: out of slots ({ws.nslots})"
     s = RxSlot(ws, ws.used, blk.layer_idx)
     ws.used += 1
     _SLOTS[id(blk)] = s
@@ -223,11 +224,6 @@ X4_ROWS_MIN = (
 )
 
 
-def _x4_on():
-    """H9_RH_X4=1: the post also writes the engine's NVFP4 B1 activation. Default 0."""
-    return int(_K.get("H9_RH_X4", "0"))
-
-
 class X4Bufs:
     """One blk's post-x4 buffers (single owner, blk.h9_x4): q uint8 [rows][3072] packed e2m1 (low nibble = even
     column), sf uint8 [rows][384] e4m3 block-16 scales, both row-major; sfsc fp32 [1] = the layer's fc31_input_scale
@@ -258,7 +254,7 @@ def check_x4_pair(blk, engine_b1_x4: bool, x4_q=None, x4_sf=None, sfsc=None):
     if bool(engine_b1_x4) != post:
         raise RuntimeError(
             f"hoist x4 pairing (layer {blk.layer_idx}): engine b1_x4={int(bool(engine_b1_x4))} but the "
-            f"post {'writes' if post else 'does not write'} x4 (H9_RH_X4 / post factory)"
+            f"post {'writes' if post else 'does not write'} x4 (post factory)"
         )
     if not engine_b1_x4:
         return
@@ -275,28 +271,18 @@ def check_x4_pair(blk, engine_b1_x4: bool, x4_q=None, x4_sf=None, sfsc=None):
 
 
 def _kw(blk):
-    """Optional allreduce_norm_quant_route kwargs, passed only when on (older ext builds / fakes lack them): roll,
-    x4."""
+    """allreduce_norm_quant_route kwargs: roll (only when on: older ext builds / fakes lack it) and the x4 outputs (the
+    post writes the engine's NVFP4 B1 activation into blk's X4 buffers)."""
     kw = {"roll": 1} if _roll() else {}
-    if _x4_on():
-        b = x4_bufs(blk)
-        b.post = True
-        kw.update(x4_q=b.q, x4_sf=b.sf, x4_sfsc=b.sfsc)
+    b = x4_bufs(blk)
+    b.post = True
+    kw.update(x4_q=b.q, x4_sf=b.sf, x4_sfsc=b.sfsc)
     return kw
 
 
-def _cl():
-    return int(_K.get("H9_V3_CL", "8"))
-
-
 def _deadline():
-    hang = int(_K.get("H9_RH_HANG_DBG", "0"))
-    d = int(_K.get("H9_RH_DEADLINE_NS", "50000000" if hang else "2000000000"))
-    return d, hang
-
-
-def _arm(arm):
-    return arm or _K.get("H9_RH_ARM", "a")
+    """The rx poll deadline (traps when it passes; hang_dbg 0)."""
+    return int(_K.get("H9_RH_DEADLINE_NS", "2000000000")), 0
 
 
 def _check_rb(blk, rb):
@@ -310,20 +296,6 @@ def _check_rb(blk, rb):
     assert 1 <= rb.repl <= 32
 
 
-def _dbg(blk, rb, arm, lg_on):
-    """Debug buffers: tdbg ring, lg_dbg, and same-call snapshots (normed2, route words) copied right after the post."""
-    d = {"arm": _arm(arm), "blk": blk, "rb": rb, "tdbg": None, "lg": None}
-    if _K.get("H9_RH_TDBG", "0") == "1":
-        d["tdbg"] = torch.zeros(16 * rb.maxt * TDBG_W, dtype=torch.int64, device="cuda")
-    if lg_on and _K.get("H9_RH_LGDBG", "0") == "1":
-        d["lg"] = torch.zeros(rb.maxt * hw.E, dtype=torch.float32, device="cuda")
-        d["n2"] = torch.empty_like(blk.normed2)
-        d["words"] = torch.empty(blk.t, hw.TOP_K, dtype=torch.int64, device="cuda")
-    if d["tdbg"] is not None or d["lg"] is not None:
-        _DBG.append(d)
-    return d
-
-
 def post_rh(blk, rb, npart: int = NPART, cl: int | None = None, arm: str | None = None):
     """boundary_post for the full hoist: lbv3 (residual_out, normed2) + tagged rx poll (tag == rxc[t] + 1) + MiniMax2
     top-4 + publish into RouteBuf rb (hoist.RouteBuf, maxt == blk.t, one blk per RouteBuf). Pair with the o_proj
@@ -334,14 +306,11 @@ def post_rh(blk, rb, npart: int = NPART, cl: int | None = None, arm: str | None 
     slot = rx_slot(blk, npart)
     rxc = slot.rxc
     bias = blk.mw.bias.float().contiguous()
-    d = _dbg(blk, rb, arm, True)
-    _RXC.append((blk, rxc, _arm(arm)))
+    _RXC.append((blk, rxc, arm or "a"))
     dl, hang = _deadline()
-    c = cl or _cl()
+    c = cl or CL
     rk = _kw(blk)
-    blk.h9_rh = (slot, rxc, bias, d)  # keep alive
-    tdbg, lg = d["tdbg"], d["lg"]
-    words = rb.route.view(rb.repl, rb.maxt, hw.ROUTE_LINE_U64)[0, :t, : hw.TOP_K]
+    blk.h9_rh = (slot, rxc, bias)  # keep alive
 
     def call(rows):
         e.allreduce_norm_quant_route(
@@ -362,8 +331,8 @@ def post_rh(blk, rb, npart: int = NPART, cl: int | None = None, arm: str | None 
             bias,
             None,
             0,
-            lg,
-            tdbg,
+            None,
+            None,
             rb.repl,
             npart,
             rxc,
@@ -376,76 +345,9 @@ def post_rh(blk, rb, npart: int = NPART, cl: int | None = None, arm: str | None 
 
     def fn():
         call(t)
-        if lg is not None:  # debug only: same-call snapshots (an extra copy kernel in the chain)
-            d["n2"].copy_(blk.normed2)
-            d["words"].copy_(words)
 
     fn.build_call = lambda: call(0)
     return fn
-
-
-def post_tab(
-    blk,
-    rb,
-    tab: torch.Tensor,
-    delay_ns: int | None = None,
-    cl: int | None = None,
-    arm: str | None = None,
-):
-    """Skeleton tier B boundary_post: lbv3 + publish `tab` (int32 [t][4] = id << 16 | bf16 w, hoist.learn_table)
-    after spinning delay_ns (default H9_RH_DELAY_NS or 150) at the routing point. No rx, plain o_proj."""
-    _check_rb(blk, rb)
-    assert tab.dtype == torch.int32 and tab.is_cuda and tab.numel() >= blk.t * hw.TOP_K
-    e, t = ext(), blk.t
-    pp, _, _, _ = prx_spec(t)
-    dns = int(_K.get("H9_RH_DELAY_NS", "150")) if delay_ns is None else int(delay_ns)
-    d = _dbg(blk, rb, arm, False)
-    c = cl or _cl()
-    rk = _kw(blk)
-    blk.h9_rh = (tab, d)
-    tdbg = d["tdbg"]
-
-    def call(rows):
-        e.allreduce_norm_quant_route(
-            pp,
-            rows,
-            blk.residual_mid,
-            blk.aw.post_norm,
-            EPS,
-            1,
-            blk.normed2,
-            blk.residual_out,
-            None,
-            None,
-            c,
-            [],
-            rb.route,
-            rb.rctr,
-            None,
-            tab,
-            dns,
-            None,
-            tdbg,
-            rb.repl,
-            0,
-            **rk,
-        )
-
-    _warm(call)
-
-    def fn():
-        call(t)
-
-    fn.build_call = lambda: call(0)
-    return fn
-
-
-def _chrono(ring, tag):
-    """tdbg ring [16][t][4] (slot (tag-1)&15) -> oldest-first list of (tag, [t][4]) for the last min(16, tag) calls."""
-    out = []
-    for k in range(max(1, tag - 15), tag + 1):
-        out.append({"tag": k, "rows": ring[(k - 1) & 15]})
-    return out
 
 
 def _loud(what, ex):
@@ -458,23 +360,17 @@ def _rows(x, t, w):
     return x.reshape(-1, w)[:t]
 
 
-def collect(dbg=None, rxc_list=None):
-    """{arm: {"tdbg": [...], "lg": {...}, "hang": [...]}} from the registered buffers (CPU tensors work too). Each
-    section is collected under its own try so one failure cannot hide another (a hang record above all)."""
-    dbg = _DBG if dbg is None else dbg
+def collect(rxc_list=None):
+    """{arm: {"hang": [...]}}: the rx deadline records of every post (CPU tensors work too), each under its own try."""
     rxc_list = _RXC if rxc_list is None else rxc_list
     per_arm = {}
-
-    def arm_of(arm):
-        return per_arm.setdefault(arm, {"tdbg": [], "lg": {}, "hang": []})
-
     for blk, rxc, arm in rxc_list:
         try:
             x = _rows(rxc, blk.t, RCTR_STRIDE)[:, :4].cpu()
             if bool(
                 (x[:, 1] != 0).any()
             ):  # [consumed tag, deadline hits, expected tag, observed stale tag]
-                arm_of(arm)["hang"].append(
+                per_arm.setdefault(arm, {"hang": []})["hang"].append(
                     {
                         "layer": blk.layer_idx,
                         "blk": f"{blk.layer_idx}:{id(blk):x}",
@@ -483,39 +379,6 @@ def collect(dbg=None, rxc_list=None):
                 )
         except Exception as ex:  # noqa: BLE001
             _loud(f"hang record layer {getattr(blk, 'layer_idx', '?')}", ex)
-    for d in dbg:
-        blk, rb, arm = d["blk"], d["rb"], d["arm"]
-        li, t = blk.layer_idx, blk.t
-        key = f"{li}:{id(blk):x}"
-        if d["tdbg"] is not None:
-            try:
-                tag = rb.tag()
-                ring = (
-                    _rows(d["tdbg"], 16 * rb.maxt, TDBG_W)
-                    .view(16, rb.maxt, TDBG_W)[:, :t]
-                    .cpu()
-                    .tolist()
-                )
-                arm_of(arm)["tdbg"].append(
-                    {"layer": li, "blk": key, "t": t, "tag": tag, "calls": _chrono(ring, tag)}
-                )
-            except Exception as ex:  # noqa: BLE001
-                _loud(f"tdbg layer {li}", ex)
-        if d["lg"] is not None:
-            try:
-                tg, ids, w = hw.unpack_route(_rows(d["words"], t, hw.TOP_K).cpu())
-                arm_of(arm)["lg"][key] = {
-                    "layer": li,
-                    "t": t,
-                    "logits": _rows(d["lg"], t, hw.E).cpu(),
-                    "normed2": _rows(d["n2"], t, hw.H).cpu(),
-                    "bias": blk.mw.bias.float().cpu(),
-                    "ids": ids,
-                    "w": w,
-                    "tag": tg,
-                }
-            except Exception as ex:  # noqa: BLE001
-                _loud(f"lgdbg layer {li}", ex)
     return per_arm
 
 
@@ -525,28 +388,26 @@ def write(per_arm, out, rk):
 
     done = []
     for arm, a in per_arm.items():
-        for kind, ext_, obj in (
-            ("hang", "json", a["hang"]),
-            ("tdbg", "json", a["tdbg"]),
-            ("lgdbg", "pt", a["lg"]),
-        ):
-            if not obj:
-                continue
-            path = os.path.join(out, f"h9_rh_{kind}_{arm}_r{rk}.{ext_}")
-            try:
-                if ext_ == "json":
-                    with open(path, "w") as f:
-                        json.dump(obj, f)
-                else:
-                    torch.save(obj, path)
-                done.append(path)
-            except Exception as ex:  # noqa: BLE001
-                _loud(path, ex)
+        if not a["hang"]:
+            continue
+        path = os.path.join(out, f"h9_rh_hang_{arm}_r{rk}.json")
+        try:
+            with open(path, "w") as f:
+                json.dump(a["hang"], f)
+            done.append(path)
+        except Exception as ex:  # noqa: BLE001
+            _loud(path, ex)
     return done
 
 
+# The hang record at exit, an always-on diagnostic with no environment switch.
+# Why it exists: when a routing post's rx poll passes its deadline (H9_RH_DEADLINE_NS, bound at load to the target's
+# hang cap), the post's counters [consumed tag, deadline hits, expected tag, observed stale tag] are the only record of
+# which router CTAs never arrived; ``_dump`` writes them to h9_rh_hang_<arm>_r<rank>.json in the working directory.
+# Default: on; it reads the counters after the run, writes nothing unless a deadline was hit, and changes no
+# computation. Turn it off: no switch does; a run without a deadline hit writes no file.
 def _dump():
-    if not _DBG and not _RXC:
+    if not _RXC:
         return
     try:
         rk = dist.get_rank() if dist.is_initialized() else 0
@@ -555,7 +416,7 @@ def _dump():
     except Exception as ex:  # noqa: BLE001
         _loud("sync / rank", ex)
         rk = int(_K.get("RANK", "0"))
-    write(collect(), _K.get("MINI_OUT", "."), rk)
+    write(collect(), ".", rk)
 
 
 atexit.register(_dump)

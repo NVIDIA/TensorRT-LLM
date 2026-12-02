@@ -51,12 +51,12 @@ def _cfg(key: str, default):
     return _CFG.get(key, default)
 
 
-# ``select_w512`` (the tp4 target's opt-in SELECT_W512 switch): 512 threads per row and finer keys-per-thread classes
+# ``select_w512`` (a ``kernel_module`` variant, SELECT_W512): 512 threads per row and finer keys-per-thread classes
 # (3, 5, 7, 10, 13, 18 keys), so a 600K-token row (4688 blocks) holds 10 keys per thread instead of 24. Block b is still
 # thread b % SELECT_THREADS, slot b // SELECT_THREADS, and the selection is the same, bit for bit (ties included).
-# ``select_k13`` (the tp4 target's opt-in SELECT_K13 switch; ``select_w512`` wins if both are set): the deployed 384
+# ``select_k13`` (a ``kernel_module`` variant, SELECT_K13; ``select_w512`` wins if both are set): the deployed 384
 # threads and classes plus a 13-key class for rows of 4225..4992 blocks (540K..639K tokens), which otherwise take the
-# 24-key class. Both default off.
+# 24-key class. The deployed kernel is neither (the imported module, and ``kernel_module`` with both False).
 SELECT_W512 = bool(_cfg("select_w512", False))
 SELECT_K13 = bool(_cfg("select_k13", False)) and not SELECT_W512
 SELECT_THREADS = 512 if SELECT_W512 else 384

@@ -8,19 +8,21 @@
 the one-sync list path and 8 privatized pass histograms (V4K8), on ``ctas_per_row`` CTAs per row, instead of
 FlashInfer's five launches with a one-CTA-per-row apply. ``keep_all_ge1=False``: rows with top_p >= 1 (greedy rows and
 CUDA-graph padding rows carry 1.0) take FlashInfer's radix passes like every other row, so they are FlashInfer's output
-too (the other targets keep every element there). The DEP target keeps FlashInfer's deterministic mode (it does not arm
-the shared sm_107 opt-ins), which is what this matches.
+too (the other targets keep every element there). The DEP target keeps FlashInfer's deterministic mode, which is what
+this matches.
 
 ``top_p_renorm_det`` returns None, and the sampler keeps the stock FlashInfer call, on a build whose op lacks
 ``keep_all_ge1`` or V4K8, past MAX_ROWS rows, for an input outside the kernel's contract, or when the workspace is first
-needed inside a capture. Kill switch: ``TRTLLM_M31_DISABLE_TOPP_DET=1`` installs no override. Read at import.
+needed inside a capture.
 
 TOPP_SPLIT: a call too wide for 2 CTAs per row (rows > SMs / 2, so ``ctas_per_row`` falls to 1) but whose remainder fits
 at >= 4 (rows - SMs / 2 <= SMs / 4) runs as two stream-ordered launches: SMs / 2 rows at 2 CTAs, then the rest at their
 own ``ctas_per_row``, each on its own rows' slice of the workspace. Rows are independent, so the output is the same
 bits. The verify with 7 draft tokens at 16 requests (128 rows) takes it. Past that window the second launch does not
-help over one CTA per row, so the single launch stays. Kill switch:
-``TRTLLM_M31_DISABLE_TOPP_SPLIT=1``.
+help over one CTA per row, so the single launch stays.
+
+On sm_107 the renorm sums each chain straight from global memory (``chain_prefetch``; the same adds in the same order
+as the staged loop).
 
 Workspace: one zero-initialized byte buffer per device, MAX_ROWS rows of ``minimax_m31_topp_renorm_det_v3_ws_bytes()``
 (~90 MB at 448 rows), kept for the life of the process (captured graphs keep its address); the kernel leaves it ready
@@ -37,19 +39,11 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled
-
-TOPP_DET = not m31_disabled("TOPP_DET")
-TOPP_SPLIT = not m31_disabled("TOPP_SPLIT")
-# TOPP_V6: on sm_107 the v3 renorm sums each chain straight from global memory (the same adds in the same order). Kill
-# switch TRTLLM_M31_DISABLE_TOPP_V6=1 (the staged loop on every device), passed as the op's chain_prefetch argument.
-TOPP_V6 = not m31_disabled("TOPP_V6")
-
 #: The widest call the workspace holds: the verify with 7 draft tokens at 48 requests is 384 rows, the draft 48.
 MAX_ROWS = 448  # capacity: fixed: TOPP_DET's widest supported call
 #: The largest CTA count per row (the persistent grid is rows x ctas_per_row 1024-thread CTAs, all co-resident).
 MAX_CTAS_PER_ROW = 16
-#: The op's schema arguments this target needs: V4K8 and the FlashInfer rows switch.
+#: The op's schema arguments this target needs: V4K8 and the FlashInfer-rows flag (``keep_all_ge1``).
 _REQUIRED_ARGS = ("list_path", "wide_hist", "keep_all_ge1")
 
 # The op and its workspace bytes per row, decided once per process.
@@ -82,11 +76,11 @@ def ctas_per_row(rows: int, sms: int) -> int:
     return g
 
 
-def launch_plan(rows: int, sms: int, split: bool = True) -> list:
+def launch_plan(rows: int, sms: int) -> list:
     """The launches of one call as [(first row, end row, ctas)]: one launch at ``ctas_per_row``, or the TOPP_SPLIT
-    pair (see the module docstring) when ``split`` and SMs / 2 < rows <= SMs / 2 + SMs / 4."""
+    pair (see the module docstring) when SMs / 2 < rows <= SMs / 2 + SMs / 4."""
     half = sms // 2
-    if split and half < rows <= half + sms // 4:
+    if half < rows <= half + sms // 4:
         return [(0, half, 2), (half, rows, ctas_per_row(rows - half, sms))]
     return [(0, rows, ctas_per_row(rows, sms))]
 
@@ -147,7 +141,7 @@ def top_p_renorm_det(probs: torch.Tensor, top_p: torch.Tensor) -> Optional[torch
     workspace = None if op is None else prebuild(probs.device)
     if workspace is None:
         return None
-    plan = launch_plan(probs.shape[0], _sm_count(probs.device), TOPP_SPLIT)
+    plan = launch_plan(probs.shape[0], _sm_count(probs.device))
     return _launch_plan(op, probs, top_p, workspace, plan, _STATE["ws_bytes"])
 
 
@@ -156,7 +150,7 @@ def _launch(
 ) -> torch.Tensor:
     """One renorm launch: PDL, the candidate list, the list path and 8 pass histograms on, keep_all_ge1 off."""
     out = torch.empty_like(probs) if out is None else out
-    op(probs, top_p, workspace, out, ctas, True, True, True, True, False, chain_prefetch=TOPP_V6)
+    op(probs, top_p, workspace, out, ctas, True, True, True, True, False, chain_prefetch=True)
     return out
 
 
@@ -181,12 +175,11 @@ def _launch_plan(
 
 def engagement() -> str:
     """The log line's state: whether the override is taken in this process."""
-    if not TOPP_DET:
-        return "off (TRTLLM_M31_DISABLE_TOPP_DET=1); stock FlashInfer top_p_renorm_probs"
     if topp_det_op() is None:
         return "not taken: the op is not built with V4K8 and keep_all_ge1; stock FlashInfer top_p_renorm_probs"
-    split = "on" if TOPP_SPLIT else "off (TRTLLM_M31_DISABLE_TOPP_SPLIT=1)"
-    return f"engaged (V4K8, FlashInfer's passes on top_p >= 1 rows, rows <= {MAX_ROWS}; TOPP_SPLIT {split})"
+    return (
+        f"engaged (V4K8, FlashInfer's passes on top_p >= 1 rows, rows <= {MAX_ROWS}; TOPP_SPLIT on)"
+    )
 
 
 def log_engagement() -> None:

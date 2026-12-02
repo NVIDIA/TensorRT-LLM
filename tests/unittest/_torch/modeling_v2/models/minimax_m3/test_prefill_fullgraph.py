@@ -40,35 +40,27 @@ from tensorrt_llm.llmapi.llm_args import _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS, To
 
 pytestmark = pytest.mark.cpu_only
 _TARGETS = {
-    tp2: (
-        tp2.MiniMaxM3Tp2ModelingV2,
-        tp2.ModelingV2MiniMaxM3Nvfp4Sm107Tp2,
-        2,
-        "SPARSE_DECODE_LC_PREFETCH_SELF_KV",
-    ),
-    tp4: (
-        tp4.MiniMaxM3Tp4ModelingV2,
-        tp4.ModelingV2MiniMaxM3Nvfp4Sm107Tp4,
-        4,
-        "SPARSE_DECODE_LC_PREFETCH_NEXT_KV",
-    ),
-    tp8: (
-        tp8.MiniMaxM3Tp8ModelingV2,
-        tp8.ModelingV2MiniMaxM3Nvfp4Sm107Tp8,
-        8,
-        "SPARSE_DECODE_LC8_PREFETCH_NEXT_KV",
-    ),
+    tp2: (tp2.MiniMaxM3Tp2ModelingV2, tp2.ModelingV2MiniMaxM3Nvfp4Sm107Tp2, 2),
+    tp4: (tp4.MiniMaxM3Tp4ModelingV2, tp4.ModelingV2MiniMaxM3Nvfp4Sm107Tp4, 4),
+    tp8: (tp8.MiniMaxM3Tp8ModelingV2, tp8.ModelingV2MiniMaxM3Nvfp4Sm107Tp8, 8),
 }
 
 
 @pytest.fixture
 def make_cpu_model(monkeypatch, make_m3_config):
     def make_model(modeling, *, fused_projection=False, shell=False):
-        core_type, shell_type, tp, prefetch_flag = _TARGETS[modeling]
+        core_type, shell_type, tp = _TARGETS[modeling]
         config = make_m3_config(tp, head_dim=16, fused_projection=fused_projection)
-        # The constructors allocate CUDA resources that the host dispatch tests never use.
+        real_full = torch.full
+
+        def host_full(*args, device=None, **kwargs):
+            return real_full(*args, **kwargs)
+
+        # The constructors allocate CUDA resources that the host dispatch tests never use: streams, events and the
+        # sparse layers' N1 prefetch id buffers (torch.full on the current CUDA device), kept on the host here.
         with monkeypatch.context() as setup:
-            setup.setattr(modeling, prefetch_flag, False)
+            setup.setattr(torch.cuda, "current_device", lambda: 0)
+            setup.setattr(torch, "full", host_full)
             setup.setattr(torch.cuda, "Stream", lambda: None)
             setup.setattr(torch.cuda, "Event", lambda: None)
             setup.setattr(
@@ -160,9 +152,19 @@ def test_prefill_fullgraph_keeps_token_rows_dynamic(
         assert positions.shape[-1] == projected.shape[0]
         return _write_index_cache(projected, cache_for_layer(layer), slots[: projected.shape[0]])
 
-    monkeypatch.setattr(
-        modeling, "_mxfp8_linear", lambda core, hidden, weight, scale, mode: hidden @ weight.t()
-    )
+    if modeling is tp8:
+        monkeypatch.setattr(
+            modeling, "_mxfp8_linear", lambda core, hidden, weight, scale, mode: hidden @ weight.t()
+        )
+    else:
+        # tp2 and tp4 call their m3_projection op on every step; a prefill trace takes its engine-tuned path.
+        def projection(
+            hidden, prequant, prequant_scale, weight, scale, alpha, decode_graph, *flags
+        ):
+            assert not decode_graph and prequant is None
+            return hidden @ weight.t()
+
+        monkeypatch.setattr(modeling, "m3_projection", projection)
     monkeypatch.setattr(modeling, "m3_msa_attention", attention)
     monkeypatch.setattr(modeling, "_qk_norm_rope", lambda core, layer, qkv, *args: qkv)
     if modeling in (tp2, tp8) and not sparse:
@@ -321,7 +323,7 @@ _SERVING_TOKENS = {"max_num_tokens": 8192, "moe_max_num_tokens": 8192}
             True,
             {**_SERVING_TOKENS, "router_tc_cluster16": True},
             (64, 48, 9, 8, 2),
-            "trtllm.minimax_m3_router_tc",
+            "mv2_minimax_m3.minimax_m3_router_tc",
             [0, 1],
             id="tp2-router-tc",
         ),

@@ -15,12 +15,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
 
-from ...m31_switches import m31_disabled
-
 MIN_ROWS = 129
 MAX_ROWS = 448
 VOCAB = 200064
-ENABLED = not any(m31_disabled(item) for item in ("SOFTMAX_MC", "SOFTMAX_MC_WIDE", "SOFTMAX_PATHB"))
 _STATE: dict = {}
 
 

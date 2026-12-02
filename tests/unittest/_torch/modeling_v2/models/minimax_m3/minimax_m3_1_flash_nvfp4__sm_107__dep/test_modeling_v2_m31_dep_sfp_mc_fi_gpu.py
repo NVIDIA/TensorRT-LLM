@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DEP_SFP_MC_FI on an SM107 GPU: ``sfp_mc_fi.sampling_from_probs_mc_fi`` returns FlashInfer's
-``sampling_from_probs(deterministic=True)`` tokens bit for bit (int64 seed / offset tensors, one per row or one for
-every row), on spread and frequency-skewed rows at DEP's row counts, with the drawn token in the first or the last
-chunk, on FlashInfer's fallbacks (rows summing below u, all-zero rows), on padding rows, on denormal probabilities, at
-every ctas_per_row and under CUDA-graph replay."""
+"""DEP_SFP_MC_FI on an SM107 GPU: ``sfp_mc_fi.sampling_from_probs_mc_fi`` draws FlashInfer's
+``sampling_from_probs(deterministic=True)`` tokens (the reference; int64 seed / offset tensors, one per row or one for
+every row), equal except across a near-tie of u with a prefix sum (see _DRAW_EPS), on spread and frequency-skewed
+rows at DEP's row counts (1 / 12 / 48, so ctas_per_row varies), with the drawn token in the first or the last chunk,
+on FlashInfer's fallbacks (rows summing below u, all-zero rows), and on padding rows; one test over all of these
+cases."""
 
 import pytest
 import torch
@@ -22,6 +23,34 @@ pytestmark = pytest.mark.skipif(not _sm107(), reason="SM107 (Rubin) only")
 
 VOCAB = 200064
 CHUNK = 4096
+
+# Tolerance (a draw): FlashInfer draws the first token whose fp32 prefix sum passes u (one Philox uniform per row, the
+# same seed / offset on both sides). Each prefix sum is blocked (a few adds per thread, a 1024-thread scan, a running
+# total over at most 49 tiles of 4096, at most 16 CTAs): under 128 roundings deep, so within 128 * 2**-24 = 2**-17 of
+# the exact prefix sum of a row whose mass is <= 1, on the kernel and on FlashInfer alike. Two draws of one u can then
+# differ only across a stretch of the row whose exact mass is below 2 * 2**-17 (u near-ties a prefix sum): where the
+# tokens differ, the kernel's token must have p > 0 and the exact mass strictly between the two tokens must be
+# <= 2**-16. A wrong tile or chunk order moves a draw across ~2e-2 of mass.
+_DRAW_EPS = 2.0 * 2.0**-17
+
+
+def _assert_same_draw(probs: torch.Tensor, got: torch.Tensor, want: torch.Tensor, what) -> None:
+    """``got`` / ``want`` [rows] drawn from ``probs`` [rows, vocab]: equal, or apart by less than _DRAW_EPS of mass."""
+    got, want = got.long().view(-1), want.long().view(-1)
+    differ = got != want
+    if not bool(differ.any()):
+        return
+    g, w = got[differ], want[differ]
+    assert bool((g >= 0).all()) and bool((w >= 0).all()), (what, "a -1 draw against a token")
+    p = probs.reshape(got.numel(), -1)[differ].double()
+    assert bool((p.gather(1, g[:, None]) > 0).all()), (
+        what,
+        "the kernel drew a zero-probability token",
+    )
+    c = p.cumsum(dim=-1)
+    lo, hi = torch.minimum(g, w), torch.maximum(g, w)
+    between = c.gather(1, (hi - 1)[:, None]) - c.gather(1, lo[:, None])
+    assert bool((between <= _DRAW_EPS).all()), (what, float(between.max()))
 
 
 def _probs(rows, seed, mode="spread", temp=1.0):
@@ -55,25 +84,29 @@ def _flashinfer(probs, s, o):
 def _assert_same(probs, s, o):
     got = sfp_mc_fi.sampling_from_probs_mc_fi(probs, s, o)
     assert got is not None
-    assert torch.equal(got, _flashinfer(probs, s, o))
+    _assert_same_draw(probs, got, _flashinfer(probs, s, o), "token")
+    return got
 
 
-@pytest.mark.parametrize("rows", [1, 12, 48])
-@pytest.mark.parametrize("mode", ["spread", "skewed"])
-def test_bitwise_flashinfer_at_deps_row_counts(rows, mode):
+# Each case yields (probs, seed, offset, check): ``check`` (or None) asserts what the case is built to reach.
+
+
+def _rows_case(rows, mode):
+    """Spread or frequency-skewed rows at one of DEP's row counts."""
     for k in range(6):
         probs = _probs(rows, 10 * rows + k, mode, temp=(0.6, 0.8, 1.0)[k % 3])
-        _assert_same(probs, *_seeds(rows, k))
+        yield (probs, *_seeds(rows, k), None)
 
 
-@pytest.mark.parametrize("mode", ["first", "last"])
-def test_the_drawn_token_in_the_first_or_the_last_chunk(mode):
+def _chunk_case(mode):
+    """The drawn token in the first or the last chunk of the row."""
     probs = _probs(12, 500 + len(mode), mode)
     for k in range(4):
-        _assert_same(probs, *_seeds(12, 100 + k))
+        yield (probs, *_seeds(12, 100 + k), None)
 
 
-def test_flashinfers_fallbacks():
+def _fallbacks_case():
+    """FlashInfer's fallbacks: rows summing below u, all-zero rows (token 0), all mass on the last token."""
     base = _probs(12, 600)
     half = (base * 0.5).contiguous()
     zero = base.clone()
@@ -82,13 +115,12 @@ def test_flashinfers_fallbacks():
     last[:, VOCAB - 1] = 1.0
     for probs in (half, zero, last):
         for k in range(4):
-            _assert_same(probs, *_seeds(12, 200 + k))
-    got = sfp_mc_fi.sampling_from_probs_mc_fi(zero, *_seeds(12, 0))
-    assert bool((got[[2, 5, 9]] == 0).all())
+            yield (probs, *_seeds(12, 200 + k), None)
+    yield (zero, *_seeds(12, 0), lambda got: bool((got[[2, 5, 9]] == 0).all()))
 
 
-@pytest.mark.parametrize("mode", ["onehot", "uniform"])
-def test_padding_rows(mode):
+def _padding_case(mode):
+    """CUDA-graph padding rows: one-hot or uniform rows among real ones."""
     probs = _probs(12, 700 + len(mode))
     pad = torch.tensor([3, 7, 10], device="cuda")
     if mode == "onehot":
@@ -97,4 +129,27 @@ def test_padding_rows(mode):
     else:
         probs[pad] = 1.0 / VOCAB
     for k in range(4):
-        _assert_same(probs, *_seeds(12, 300 + k))
+        yield (probs, *_seeds(12, 300 + k), None)
+
+
+_CASES = {
+    **{
+        f"rows{rows}-{mode}": (_rows_case, (rows, mode))
+        for mode in ("spread", "skewed")
+        for rows in (1, 12, 48)
+    },
+    "chunk-first": (_chunk_case, ("first",)),
+    "chunk-last": (_chunk_case, ("last",)),
+    "fallbacks": (_fallbacks_case, ()),
+    "padding-onehot": (_padding_case, ("onehot",)),
+    "padding-uniform": (_padding_case, ("uniform",)),
+}
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_draws_flashinfer_tokens(case):
+    build, args = _CASES[case]
+    for probs, s, o, check in build(*args):
+        got = _assert_same(probs, s, o)
+        if check is not None:
+            assert check(got), case

@@ -1436,8 +1436,8 @@ def m3_mx_gemv_kernel(
                     _ra_stamp(ra_tm + cutlass.Int64(16))
             prims.griddepcontrol(prims.GridDepAction.WAIT)
             if cutlass.const_expr(trigger_early):
-                # DEV (M3LL_DEV_OPROJ_PTRIG=1, ptrig 1): router CTAs release the post after their wait, like GEMV warp
-                # 1; the post (PW 1) waits at its end, and polls the rx words by exact tag.
+                # ptrig 1 (cfg[10]; the served config keeps 0): router CTAs release the post after their wait, like GEMV
+                # warp 1; the post (PW 1) waits at its end, and polls the rx words by exact tag.
                 prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
             if cutlass.const_expr(timed):
                 if tx == 0:

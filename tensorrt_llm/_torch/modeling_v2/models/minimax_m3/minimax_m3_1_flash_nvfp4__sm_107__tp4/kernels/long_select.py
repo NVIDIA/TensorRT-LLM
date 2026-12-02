@@ -12,7 +12,7 @@ bound on the 16th-largest key, so the top 16 is among the keys at or above it; t
 and ranked exactly by (key, block). More than 1024 keys tied at the bound (degenerate rows) rank every candidate
 against the whole row (re-read).
 
-The kernel is ``torch.ops.trtllm.minimax_m3_sm107_tp4_select_long`` (this target's copy of ``minimax_m3_select_long``
+The kernel is ``family_ops().minimax_m3_sm107_tp4_select_long`` (this target's copy of ``minimax_m3_select_long``
 with a choice of where it releases the sparse decode), called through this target's ``m3_select_long`` entry.
 """
 
@@ -33,7 +33,6 @@ def long_select_blocks(
     use_pdl: bool = False,
     early_trigger: bool = False,
     trigger_phase: int = 0,
-    fast_tail: bool = True,
     dsl: bool = False,
 ) -> Optional[torch.Tensor]:
     """Top-16 select over per-KV-head scores [num_kv_heads, n_blocks, total_q] with 129..9216 blocks.
@@ -41,9 +40,9 @@ def long_select_blocks(
     Returns the head-major backed [total_q, num_kv_heads, 16] int32 table, or None outside this kernel's shapes
     (callers keep the reference op). ``early_trigger`` releases the dependent sparse decode right after the select's
     grid wait (``SELECT_EARLY_MAX_ROWS`` in modeling.py); otherwise ``trigger_phase`` 1 releases it once every score
-    of the row is loaded and 0 at the select's exit (``SELECT_LONG_TRIGGER_PHASE``). ``fast_tail`` ranks rows of at
-    most 64 candidates on warp 0 (``SELECT_LONG_SL3``; the same picks). ``dsl`` runs the 384-thread kernel
-    (``SELECT_LONG_DSL``; the same table; ``fast_tail`` does not apply).
+    of the row is loaded and 0 at the select's exit (``SELECT_LONG_TRIGGER_PHASE``). The 1024-thread kernel ranks a
+    row's candidates with all threads (``fast_tail`` False: not the warp-0 tail). ``dsl`` runs the 384-thread kernel
+    (the same table).
     """
     if (
         max_score_kv.dtype != torch.float32
@@ -68,5 +67,5 @@ def long_select_blocks(
         use_pdl,
         early_trigger,
         trigger_phase,
-        fast_tail,
+        False,
     )

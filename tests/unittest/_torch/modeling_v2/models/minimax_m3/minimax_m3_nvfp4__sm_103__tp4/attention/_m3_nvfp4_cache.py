@@ -20,6 +20,9 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_scatte
     fused_write_layer_caches_nvfp4,
 )
 
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
+
 NUM_HEADS = 16
 HEAD_DIM = 128
 PAGE = 128
@@ -101,4 +104,41 @@ def build_step(
         source=values,
         quant=quant,
         num_slots=num_slots,
+    )
+
+
+def _e4m3_values(codes: torch.Tensor) -> torch.Tensor:
+    """FP32 values of E4M3 codes held as bytes or as float8_e4m3fn."""
+    return codes.contiguous().view(torch.uint8).view(torch.float8_e4m3fn).float()
+
+
+def assert_mxfp8_handoff(
+    q8: torch.Tensor,
+    sf: torch.Tensor,
+    q8_want: torch.Tensor,
+    sf_want: torch.Tensor,
+    what: str = "MXFP8 hand-off",
+) -> None:
+    """The op's MXFP8 hand-off (E4M3 codes, UE8M0 scale bytes) against the recipe applied to the op's own BF16 rows.
+
+    Tolerance: scale bytes exact, codes within one E4M3 step. The UE8M0 byte is the exponent of amax x fp32(1/448)
+    rounded up: the block's amax is exact and the product is one correctly rounded FP32 multiply, the same on both
+    sides, so the byte is too. Scaling by that power of two is exact, which leaves one round-to-nearest E4M3 per
+    element as the only rounding; a kernel that reaches it another way lands at most one code away: 2^-3 relative
+    (3 mantissa bits), 2^-9 absolute among the subnormals. A wrong swizzle, row or block moves scale bytes or many
+    codes.
+    """
+    assert_close_to_reference(
+        sf.contiguous().view(torch.uint8),
+        sf_want.contiguous().view(torch.uint8),
+        atol=0.0,
+        rtol=0.0,
+        what=f"{what} UE8M0 scales",
+    )
+    assert_close_to_reference(
+        _e4m3_values(q8),
+        _e4m3_values(q8_want),
+        atol=2.0**-9,
+        rtol=2.0**-3,
+        what=f"{what} E4M3 codes",
     )

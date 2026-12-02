@@ -9,7 +9,7 @@ head): at TP2 (2 KV heads) one request runs on 32 CTAs of 212 and takes 28-30 us
 This runs the same arithmetic -- FP8 Q (the same E4M3 rounding of q), FP8 K/V, P quantized to E4M3 per split -- on
 the vendored PrimTS decode kernel (``attention/backends/prims_ts``, SM 10.7 through the sm_100f family) at a pinned
 split-KV recipe, which fans one request out over 96-144 CTAs. The split partials are merged by
-``torch.ops.trtllm.minimax_m3_sm107_tp2_fullctx_reduce`` (``cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp2/
+``family_ops().minimax_m3_sm107_tp2_fullctx_reduce`` (``cpp/tensorrt_llm/kernels/minimaxM3Sm107Tp2/
 fullCtxReduce.cu``): unnormalized fp32 accumulation over the active splits, one final division, one BF16 rounding,
 the merge form of stock trtllm-gen. Only the split changes against stock (modeling's ``FULLCTX_DECODE_RECIPES``).
 
@@ -26,6 +26,7 @@ from typing import Dict, Mapping, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.fullctx import (
     FullCtxGeometry,
     FullCtxPlanBase,
@@ -71,7 +72,7 @@ class FullCtxPlan(FullCtxPlanBase):
         """Run the pinned decode and write its reduced attention output."""
         self._run_primts(q, k_pages, v_pages, block_table, seq_lens, sm_scale)
         if self.own_reducer:
-            torch.ops.trtllm.minimax_m3_sm107_tp2_fullctx_reduce(
+            family_ops().minimax_m3_sm107_tp2_fullctx_reduce(
                 self.workspace.partial_o,
                 self.workspace.partial_stats,
                 seq_lens,
@@ -93,7 +94,7 @@ def _check_layout(cfg, qlen: int, splits: int) -> None:
 
 def has_own_reducer() -> bool:
     """Require the BF16 split-KV merge op supplied by this target build."""
-    torch.ops.trtllm.minimax_m3_sm107_tp2_fullctx_reduce
+    family_ops().minimax_m3_sm107_tp2_fullctx_reduce
     return True
 
 

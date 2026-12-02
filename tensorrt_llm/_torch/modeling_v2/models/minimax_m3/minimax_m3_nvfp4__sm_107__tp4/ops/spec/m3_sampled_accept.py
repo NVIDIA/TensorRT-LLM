@@ -12,6 +12,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec import (
     sampling_reference as _sampling_shared,
 )
@@ -136,7 +137,7 @@ class M3SampledAccept(OpWrapper):
         decided: Optional[torch.Tensor] = None,
         ilp_walk: bool = False,
     ) -> None:
-        torch.ops.trtllm.minimax_m3_sm107tp4_sampled_accept(
+        family_ops().minimax_m3_sm107tp4_sampled_accept(
             logits,
             vocab_offset,
             temperatures,

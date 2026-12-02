@@ -4,7 +4,7 @@
 MsaDecodeFmha sparse_decode_hook) run LC2 (LC2-split: the C++ one-launch sparse decode) instead of GQAMIX's Triton
 copy, in the same error band vs float64 as the Triton route. No MXFP8 hand-off: the
 mixed step's o_proj input also holds the context rows. Operands the kernel declines (``m3_attn_lc.lc_applies``) keep
-the Triton copy. Kill switch: TRTLLM_M31_DISABLE_LC2_MIXED=1, read at import.
+the Triton copy.
 """
 
 from __future__ import annotations
@@ -14,11 +14,8 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm.logger import logger
 
-from ..m31_switches import m31_disabled
 from . import m3_attn_lc, m3_report
-from .triton_sparse_decode import TP2WIDE_LC2
 
-LC2_MIXED = TP2WIDE_LC2 and not m31_disabled("LC2_MIXED")
 _LOGGED: set = set()
 
 
@@ -42,7 +39,7 @@ def lc2_mixed_decode(
     identity_blocks=False,
 ) -> bool:
     """Run ``minimax_m3_sparse_attn_decode``'s contract through LC2 when the operands fit; return whether it ran."""
-    if not LC2_MIXED or kv_scale is not None or num_topk_chunks is not None:
+    if kv_scale is not None or num_topk_chunks is not None:
         return False
     if any(t is None for t in (k_block_scale, v_block_scale, k_global_scale, v_global_scale)):
         return False

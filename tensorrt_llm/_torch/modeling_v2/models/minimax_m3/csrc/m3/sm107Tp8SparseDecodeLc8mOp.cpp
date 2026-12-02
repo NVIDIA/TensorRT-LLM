@@ -57,7 +57,7 @@ void checkBytes(torch::Tensor const& t, char const* name)
 //! @param topk Int32 [T, 16] ascending selected block ids with -1 tail (kv head 0 of the head-major table).
 //! @param out BF16 [T, 1024], written. q8 / sf, when given, receive the MXFP8 copy and its swizzled UE8M0 scales.
 //! @param prewait Stage seq_lens, q and the request's block-table row before the grid dependency wait (same output).
-//! @param extract LC8_EXTRACT: dequantize each K / V byte with fewer moves (same output); false is its kill switch.
+//! @param extract LC8_EXTRACT: dequantize each K / V byte with fewer moves (same output); false keeps the plain dequant (same output).
 void minimaxM3Sm107Tp8SparseDecodeLc8(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const& v,
     torch::Tensor const& kBlockScale, torch::Tensor const& vBlockScale, torch::Tensor const& kGlobalScale,
     torch::Tensor const& vGlobalScale, torch::Tensor const& topk, torch::Tensor const& blockTable,

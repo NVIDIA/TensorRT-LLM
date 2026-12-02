@@ -238,6 +238,8 @@ POLL_NS = _cfg("poll_ns", 150)
 # co-residency or a missing producer surfaces as a device exception instead of a silent hang. The timer is read only
 # inside a spin iteration; the arithmetic is unchanged.
 HANG_NS = _cfg("hang_ms", 2000) * 1000000
+# hang_guard 0 compiles the trap out (the sm_103 TP4 target, whose build never had it). TP8 builds have none.
+HANG_GUARD = TP_SIZE != 8 and bool(_cfg("hang_guard", 1))
 B2_POLL_NS = _cfg("b2_poll_ns", 200)
 # B2IMG (needs SFA_CP: warp 6 is free): the FC1 epilogue writes each finished unit's FP4 bytes and scale byte straight
 # into a per-group global image laid out as the FC2 B tile + its scale atoms (exactly what the builder warps assembled
@@ -1892,10 +1894,10 @@ def _shared_cta(
                     base = t * cutlass.Int32(SH_I) + kb * cutlass.Int32(32)
                     hv = [cutlass.Int32(0) for _ in range(32)]
                     pend = cutlass.Int32(1)
-                    if cutlass.const_expr(TP_SIZE != 8):
+                    if cutlass.const_expr(HANG_GUARD):
                         t0h = cutlass.Int64(0)
                     while pend != cutlass.Int32(0):
-                        if cutlass.const_expr(TP_SIZE != 8):
+                        if cutlass.const_expr(HANG_GUARD):
                             t0h = _hang_tick(t0h)
                         for q4 in cutlass.range_constexpr(8):
                             v4 = prims.load_ext(
@@ -2394,10 +2396,10 @@ def m3_moe_kernel(
                     )
                     done = cutlass.Int32(0)
                     res = [cutlass.Int64(0) for _ in range(4)]
-                    if cutlass.const_expr(TP_SIZE != 8):
+                    if cutlass.const_expr(HANG_GUARD):
                         t0h = cutlass.Int64(0)
                     while done == cutlass.Int32(0):
-                        if cutlass.const_expr(TP_SIZE != 8):
+                        if cutlass.const_expr(HANG_GUARD):
                             t0h = _hang_tick(t0h)
                         ok = cutlass.Boolean(True)
                         for z in cutlass.range_constexpr(4):
@@ -2977,10 +2979,10 @@ def m3_moe_kernel(
                     caddr = b2cnt.subview(g * cutlass.Int32(8)).data_ptr().toint()
                     if lane == 0:
                         cv = _ld_acquire_u32(caddr)
-                        if cutlass.const_expr(TP_SIZE != 8):
+                        if cutlass.const_expr(HANG_GUARD):
                             t0h = cutlass.Int64(0)
                         while (cv - cnt_target) < cutlass.Int32(0):
-                            if cutlass.const_expr(TP_SIZE != 8):
+                            if cutlass.const_expr(HANG_GUARD):
                                 t0h = _hang_tick(t0h)
                             _nanosleep(B2IMG_NS)
                             cv = _ld_acquire_u32(caddr)
@@ -3108,10 +3110,10 @@ def m3_moe_kernel(
                     _stamp(tdbg, bx, 29)
                 npoll = cutlass.Int32(0)
                 got = [[cutlass.Int32(0) for _ in range(3)] for _ in range(NZ)]
-                if cutlass.const_expr(TP_SIZE != 8):
+                if cutlass.const_expr(HANG_GUARD):
                     t0h = cutlass.Int64(0)
                 while done == cutlass.Int32(0):
-                    if cutlass.const_expr(TP_SIZE != 8):
+                    if cutlass.const_expr(HANG_GUARD):
                         t0h = _hang_tick(t0h)
                     ok = cutlass.Boolean(True)
                     for z in cutlass.range_constexpr(NZ):
@@ -3522,10 +3524,10 @@ def m3_moe_kernel(
                                     else:
                                         pbits = _ld_relaxed_u32(paddr)
                                         spins = cutlass.Int32(0)
-                                        if cutlass.const_expr(TP_SIZE != 8):
+                                        if cutlass.const_expr(HANG_GUARD):
                                             t0h = cutlass.Int64(0)
                                         while pbits == cutlass.Int32(PARTIAL_EMPTY):
-                                            if cutlass.const_expr(TP_SIZE != 8):
+                                            if cutlass.const_expr(HANG_GUARD):
                                                 t0h = _hang_tick(t0h)
                                             pbits = _ld_relaxed_u32(paddr)
                                             spins = spins + cutlass.Int32(1)
@@ -3778,10 +3780,10 @@ def m3_moe_kernel(
                     if cutlass.const_expr(SH_ADD):
                         # + y_sh (this row's shared output, from its shared CTA), as shared_output.add_(routed_output)
                         wy = wys[bt]
-                        if cutlass.const_expr(TP_SIZE != 8):
+                        if cutlass.const_expr(HANG_GUARD):
                             t0h = cutlass.Int64(0)
                         while ((wy >> cutlass.Int32(16)) & cutlass.Int32(0xFFFF)) != tag16:
-                            if cutlass.const_expr(TP_SIZE != 8):
+                            if cutlass.const_expr(HANG_GUARD):
                                 t0h = _hang_tick(t0h)
                             wy = _ld_relaxed_u32(dnx.subview(ch).data_ptr().toint())
                         acc_o = _add_rn(

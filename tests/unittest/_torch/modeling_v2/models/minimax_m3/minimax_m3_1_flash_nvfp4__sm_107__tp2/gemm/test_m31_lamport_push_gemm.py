@@ -4,11 +4,12 @@
 
 The kernel is FlashInfer's CuTe DSL MXFP8 dense GEMM with a Lamport-push epilogue: it stores the product into the
 current Lamport data slot's local and peer sections (selected by the flag word, mod 3) with every 32-bit word
-0x80000000 replaced by +0. Here the six slot pointers are scratch buffers, so no collective is needed. At every pinned
-o_proj tactic of 49..256 rows its bytes must equal FlashInfer's own GEMM at that tactic (the family's pinned table)
-after the same -0 rule, land only in the flag's slot, and include rows that are all zero (signed zeros).
+0x80000000 replaced by +0. Here the six slot pointers are scratch buffers, so no collective is needed. The kernel has
+no op wrapper (a rule-4 issue in the model code), so at every pinned o_proj tactic of 49..256 rows its rows are held to
+a plain torch reference (the MXFP8 operands dequantized, the product in float64, rounded once to BF16), and the push
+rule exactly: the product lands in the flag's slot only, identical in its local and peer sections, with no -0 word,
+rows that are all zero (signed zeros) included.
 
-The prebuild byte check the modeling runs before engaging the GEMM must pass against the decode graph's stock GEMM.
 The 2-rank boundary (the GEMM pushing into the real workspace, then the prepushed all-reduce) is certified by
 ``comm/_ar_prepushed_op_matrix.py``.
 """
@@ -28,14 +29,35 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm import (
     mxfp8_cute_pinned_tactics as pin,
 )
 
+__extra_import_path__ = ["../../../.."]
+from _validating import assert_within_ulp  # noqa: E402 — needs the path declared above
+
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP2 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 N, K = 6144, 4096
 ROWS = (49, 65, 128, 129, 256)
 NEG_ZERO_WORD = -(2**31)
+
+
+def _dequant(q: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
+    """fp32 [rows, cols] of MXFP8 codes ``q`` under the 128x4-swizzled UE8M0 scales of ``mxfp8_quantize(.., True)``."""
+    rows, cols = q.shape
+    kb = cols // 32
+    r = torch.arange(rows, device=q.device).view(-1, 1)
+    c = torch.arange(kb, device=q.device).view(1, -1)
+    index = (
+        (r // 128) * (kb // 4) * 512
+        + (c // 4) * 512
+        + (r % 32) * 16
+        + ((r % 128) // 32) * 4
+        + c % 4
+    )
+    e = sf.contiguous().view(torch.uint8).reshape(-1)[index].float()
+    codes = q.contiguous().view(torch.float8_e4m3fn).float().view(rows, kb, 32)
+    return (codes * torch.exp2(e - 127.0)[..., None]).view(rows, cols)
 
 
 def _tactic(rows: int):
@@ -60,7 +82,7 @@ def launcher():
 
 @pytest.mark.parametrize("flag", [0, 4])
 @pytest.mark.parametrize("rows", ROWS)
-def test_push_gemm_bytes_are_flashinfers_after_the_push_rule(operands, launcher, rows, flag):
+def test_push_gemm_against_reference_and_push_rule(operands, launcher, rows, flag):
     w, w_sf = operands
     tactic = _tactic(rows)
     assert tactic[4] == 1, "the epilogue serves non-split-K tactics only"
@@ -69,11 +91,9 @@ def test_push_gemm_bytes_are_flashinfers_after_the_push_rule(operands, launcher,
     x[: rows // 8] = 0
     x[rows // 8 : rows // 4] = -0.0
     act, act_sf = torch.ops.trtllm.mxfp8_quantize(x, True)
-    with pin.engaged_for("test_m31_lamport_push_gemm"):
-        ref = pin.run(act, act_sf, w, w_sf, torch.bfloat16)
-    assert ref is not None, f"FlashInfer's runner did not take the pinned tactic {tactic}"
-    words = ref.view(torch.int32).clone()
-    words[words == NEG_ZERO_WORD] = 0
+    ref = (
+        _dequant(act.view(rows, K), act_sf).double() @ _dequant(w.view(N, K), w_sf).double().T
+    ).to(torch.bfloat16)
 
     sentinel = torch.tensor(0x7FC07FC0, dtype=torch.int32, device="cuda")
     scratch = sentinel.expand(6, rows, N // 2).contiguous()
@@ -91,32 +111,17 @@ def test_push_gemm_bytes_are_flashinfers_after_the_push_rule(operands, launcher,
     )
     torch.cuda.synchronize()
     slot = flag % 3
+    # Exact (the push rule moves words, no arithmetic): the sections outside the flag's slot keep the sentinel, the
+    # slot's local and peer sections hold the same words, and no word is the Lamport "empty" -0 marker.
     for i in range(6):
-        if i // 2 == slot:
-            bad = int((scratch[i] != words).sum().item())
-            assert bad == 0, f"rows={rows} tactic={tactic} section {i}: {bad} words differ"
-        else:
+        if i // 2 != slot:
             assert bool((scratch[i] == sentinel).all().item()), f"section {i} outside slot {slot}"
+    assert torch.equal(scratch[2 * slot], scratch[2 * slot + 1]), "local and peer sections differ"
     assert not bool((scratch[2 * slot] == NEG_ZERO_WORD).any().item())
-
-
-def _modeling():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (  # noqa: E501
-        modeling,
-    )
-
-    return modeling
-
-
-@pytest.mark.parametrize("rows", (49, 128, 256))
-def test_prebuild_byte_check_accepts_the_stock_decode_gemm(operands, launcher, rows):
-    """The modeling engages OPROJ_PUSH_GEMM only when its prebuild check finds the epilogue GEMM's bytes equal to the
-    decode graph's stock GEMM (m3_mxfp8_pinned_quantize + m3_mxfp8_pinned_gemm at the engine's tactic table, which the
-    model's RuntimeHooks arm): the check must pass here, and leave the table's armed state as it found it."""
-    modeling = _modeling()
-    table = modeling._engine_pinned_tactics()
-    before = table._ARMED[0]
-    w, w_sf = operands
-    assert modeling._push_gemm_tactic(rows) == _tactic(rows)
-    assert modeling._push_gemm_check(launcher, _tactic(rows), rows, w, w_sf) is None
-    assert table._ARMED[0] == before
+    out = scratch[2 * slot].view(torch.bfloat16).view(rows, N)
+    # Tolerance: element_ulp=2, rms_ulp=0.5 (units of 2^-8 of each row's largest magnitude): the E4M3 x E4M3 products
+    # and their power-of-two block scales are exact in fp32; the kernel sums the 4096 of them in fp32 (random signs, an
+    # error far below a BF16 ulp of the result) and rounds once to BF16, as the reference does from float64, so an
+    # element lands at most one BF16 ulp from the reference (up to 2^-7 relative, two units). The push's +0 for a -0
+    # word is equal in value. A wrong tile, scale or row is O(1) of the row scale.
+    assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.5)

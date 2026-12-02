@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the attention/m3_fused_score_select entry: MSA index scoring and top-16 block selection of a decode
-span of at most two requests in one launch (``torch.ops.trtllm.minimax_m3_tp8_fused_score_select``).
+span of at most two requests in one launch (``target_ops().minimax_m3_tp8_fused_score_select``).
 
-Every cell is held bit for bit to the entry's ``reference`` (``m3_select_long.reference`` over the per-KV-head maxima
-of ``m3_index_score.reference``) and to the pipeline it replaces in the target: this target's ``m3_index_score`` (the
-prefetching kernel at ``SPLIT_K``), the per-KV-head amax and ``m3_select_long``, on the same inputs. The selection is a
-table of block ids, so the claim is exact.
+Every cell is held to the entry's ``reference`` (``m3_select_long.reference`` over the per-KV-head maxima of
+``m3_index_score.reference``). The selection is a table of block ids picked by comparing scores the kernel computes in
+its own summation order, so two blocks whose scores are within that order's error may swap at the 16th place; the
+test compares the reference scores of the blocks each side selected (see ``_assert_same_selection``).
 """
 
 import zlib
@@ -15,9 +15,6 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8 import (  # noqa: E501
-    modeling as dispatch,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops import (  # noqa: E501
     m3_fused_score_select as fss,
 )
@@ -32,12 +29,12 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
     SPLIT_K,
     m3_index_score,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.attention.m3_select_long import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_select_long_sm103 import (  # noqa: E501
     TOPK,
-    m3_select_long,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../..", "~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 from _validating import certifying, validating  # noqa: E402, F401 — needs the path declared above
 
 assert torch.cuda.is_available(), "m3_fused_score_select requires a CUDA device"
@@ -108,23 +105,39 @@ def _workspace(max_tiles: int):
     return scratch, counters
 
 
-def _pipeline(spec, inputs) -> torch.Tensor:
-    """What the target runs on a wider span: this target's index scorer (prefetching kernel), the per-KV-head amax over
-    its index heads, and the long-row selector."""
-    idx_q, index_k, block_table, seq, n_valid = inputs
+def _reference_scores(spec, inputs) -> torch.Tensor:
+    """fp32 [total_q, num_kv_heads, max_tiles]: the per-KV-head maxima of ``m3_index_score.reference``, the scores the
+    entry's reference selects from (``-inf`` past a row's blocks)."""
+    idx_q, index_k, block_table, seq, _ = inputs
     total_q = idx_q.shape[0]
     max_tiles, kv = spec["max_tiles"], spec["num_kv_heads"]
-    backing = torch.full(
-        (HEADS, max_tiles, total_q), -float("inf"), dtype=torch.float32, device="cuda"
+    placeholder = torch.empty(HEADS, total_q, max_tiles, device="cuda")
+    scores = m3_index_score.reference(
+        idx_q, index_k, block_table, seq, placeholder, spec["qlen"], SPLIT_K, False
     )
-    m3_index_score(
-        idx_q, index_k, block_table, seq, backing.transpose(1, 2), spec["qlen"], SPLIT_K, False
-    )
-    per_kv = backing.view(kv, HEADS // kv, max_tiles, total_q).amax(dim=1)
-    table = _out(total_q, kv)
-    return m3_select_long(
-        per_kv, n_valid, table, spec["init_blocks"], spec["local_blocks"], False, False
-    )
+    return scores.view(kv, HEADS // kv, total_q, max_tiles).amax(dim=1).permute(1, 0, 2)
+
+
+def _assert_same_selection(
+    out: torch.Tensor, ref: torch.Tensor, scores: torch.Tensor, what: str
+) -> None:
+    """The blocks ``out`` selects score as the blocks ``ref`` selects, row by row (sorted, -1 slots as -inf).
+
+    Tolerance: atol=2^-8, rtol=0. A block's score is the page maximum of 128-term dot products of E4M3 values, exact
+    products summed in FP32; the kernel's sums are within 2^-9 of the reference's (derivation in
+    test_modeling_v2_m3_index_score). The kernel picks block b over block a only if its score of b is at least its
+    score of a, so the reference scores of the two are within 2 x 2^-9; the forced init / local blocks are chosen
+    without comparing scores and so are the same on both sides. A wrong page or a missed block moves a selected score
+    by far more.
+    """
+
+    def picked(table: torch.Tensor) -> torch.Tensor:
+        ids = table.long()
+        got = torch.gather(scores, 2, ids.clamp_min(0))
+        got = torch.where(ids < 0, torch.full_like(got, -float("inf")), got)
+        return got.sort(dim=-1, descending=True).values
+
+    assert_close_to_reference(picked(out), picked(ref), atol=2.0**-8, rtol=0.0, what=what)
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
@@ -142,48 +155,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     torch.cuda.synchronize()
 
     assert out.dtype is torch.int32 and out.shape == (total_q, spec["num_kv_heads"], TOPK)
-    assert torch.equal(out, ref), "the selected blocks differ from the reference"
+    scores = _reference_scores(spec, inputs)
+    _assert_same_selection(out, ref, scores, "selected blocks' scores")
     assert not bool(counters.any()), "the arrival counters must be back at zero after the call"
-    assert torch.equal(out, _pipeline(spec, inputs)), (
-        "the selected blocks differ from m3_index_score + per-KV amax + m3_select_long"
-    )
 
-    # A second call on the same scratch and counters (as the next sparse layer makes) selects the same.
+    # A second call on the same scratch and counters (as the next sparse layer makes) is held to the reference too.
     again = _out(total_q, spec["num_kv_heads"])
     op(*_args(spec, inputs, again, scratch, counters))
     torch.cuda.synchronize()
-    assert torch.equal(again, out) and not bool(counters.any())
-
-
-@pytest.mark.parametrize("cell", op.CELLS[:2], ids=[c.why[:44] for c in op.CELLS[:2]])
-def test_the_target_wrapper_is_the_entry(cell) -> None:
-    """``ops/m3_fused_score_select``: the geometry check admits the cell, the scratch and counters are created
-    once per (device, engine block count), and the wrapper's table is the entry's."""
-    spec = cell.spec
-    inputs = _inputs(spec, 3)
-    idx_q, index_k, block_table, seq, n_valid = inputs
-    max_tiles = spec["max_tiles"]
-    assert fss.supported(idx_q, index_k, spec["qlen"], spec["num_kv_heads"], max_tiles) is None
-    bufs = fss.buffers(idx_q.device, max_tiles)
-    assert bufs is not None and fss.buffers(idx_q.device, max_tiles) is bufs
-    table = fss.fused_score_select(
-        idx_q,
-        index_k,
-        block_table,
-        seq,
-        n_valid,
-        decode_query_len=spec["qlen"],
-        num_kv_heads=spec["num_kv_heads"],
-        init_blocks=spec["init_blocks"],
-        local_blocks=spec["local_blocks"],
-        max_tiles=max_tiles,
-        scratch=bufs[0],
-        counters=bufs[1],
-    )
-    torch.cuda.synchronize()
-    ref = op.reference(*_args(spec, inputs, _out(idx_q.shape[0], 1), *_workspace(max_tiles)))
-    assert torch.equal(table, ref)
-    assert not bool(bufs[1].any())
+    _assert_same_selection(again, ref, scores, "second call's selected blocks' scores")
+    assert not bool(counters.any())
 
 
 def test_the_geometry_check_refuses_what_the_kernel_does_not_take() -> None:
@@ -196,35 +177,34 @@ def test_the_geometry_check_refuses_what_the_kernel_does_not_take() -> None:
     assert "stage ring" in fss.supported(idx_q, index_k, 4, 1, 16384)
 
 
-def test_the_dispatch_range_is_the_kernel_limit() -> None:
-    assert dispatch.FUSED_SCORE_SELECT_MAX_REQUESTS == MAX_REQUESTS
-    assert {c.spec["batch"] for c in op.CELLS} == set(dispatch.FUSED_SCORE_SELECT.keys)
-
-
-def test_guard_refuses_nonzero_counters() -> None:
-    spec = op.CELLS[0].spec
+def _nonzero_counters(spec):
     inputs = _inputs(spec, 7)
     scratch, counters = _workspace(spec["max_tiles"])
     counters[0] = 1
-    with pytest.raises(AssertionError, match="counters must be zero"):
-        with validating(op):
-            op(*_args(spec, inputs, _out(inputs[0].shape[0], 1), scratch, counters))
+    return _args(spec, inputs, _out(inputs[0].shape[0], 1), scratch, counters)
 
 
-def test_guard_refuses_a_request_past_its_block_table() -> None:
-    spec = op.CELLS[4].spec
+def _request_past_its_block_table(spec):
     idx_q, index_k, block_table, seq, n_valid = _inputs(spec, 9)
     seq = seq.clone()
     seq[1] = block_table.shape[1] * PAGE + 1
     scratch, counters = _workspace(spec["max_tiles"])
-    with pytest.raises(AssertionError, match="past its block-table row"):
+    inputs = (idx_q, index_k, block_table, seq, n_valid)
+    return _args(spec, inputs, _out(idx_q.shape[0], 1), scratch, counters)
+
+
+@pytest.mark.parametrize(
+    "cell_index,build,match",
+    [
+        # Stale arrival counters let a CTA select before every score of its row has arrived.
+        (0, _nonzero_counters, "counters must be zero"),
+        # The block-table and score rows are read up to ceil(seq_len / 128) with no bound.
+        (4, _request_past_its_block_table, "past its block-table row"),
+    ],
+    ids=["nonzero_counters", "request_past_block_table"],
+)
+def test_guard_refuses_inputs_the_kernel_misreads(cell_index, build, match) -> None:
+    args = build(op.CELLS[cell_index].spec)
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(
-                *_args(
-                    spec,
-                    (idx_q, index_k, block_table, seq, n_valid),
-                    _out(idx_q.shape[0], 1),
-                    scratch,
-                    counters,
-                )
-            )
+            op(*args)

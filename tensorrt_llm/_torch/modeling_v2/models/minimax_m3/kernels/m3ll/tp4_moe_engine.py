@@ -333,7 +333,7 @@ def log_engaged(
     tag: str = "M31_TP4_MOE_ENGINE",
 ) -> None:
     """One engagement line per (target, rank, rows, lag, early trigger) on stderr: ``[<tag>] engaged ...``
-    (a kill switch that changes the build prints its own line). The TP2 target tags ``M31_TP2WC_MOE_ENGINE``."""
+    (a target setting that changes the build prints its own line). The TP2 target tags ``M31_TP2WC_MOE_ENGINE``."""
     key = (target, rank, rows, int(state.mod.LAG), int(bool(state.config.get("early_trig", 0))))
     with _lock:
         if key in _engaged:

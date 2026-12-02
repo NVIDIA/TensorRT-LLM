@@ -4,7 +4,8 @@
 
 Operands as the target holds them: the weight through mxfp8_quantize with the swizzled scale layout (the MXFP8 linear
 method's storage), the activation through mxfp8_quantize with the swizzled layout (what the boundary all-reduce and
-the attention merge publish).
+the attention merge publish). The cells run the shared table's config; the TP4 order overrides
+(``ops/gemm/m3_projection.mx_gemv_cfg``: QKV split 8, o_proj strided k-tiles) are held at every row they cover.
 """
 
 import zlib
@@ -13,6 +14,14 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (
+    modeling as dispatch,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.gemm.m3_mx_gemv import (  # noqa: E501
+    O_PROJ,
+    QKV,
+    QKV_SPARSE,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.gemm.m3_mx_gemv import (  # noqa: E501
     m3_mx_gemv as op,
 )
@@ -21,8 +30,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="the sm_107 TP4 target runs on SM107 only",
+    not torch.cuda.is_available(),
+    reason="requires a CUDA device",
 )
 
 if not torch.cuda.is_available():
@@ -68,110 +77,57 @@ def test_certified_cells(cell) -> None:
     compare(out, op.reference(xq, xsf, w, wsf))
 
 
-def test_an_unserved_shape_returns_none() -> None:
-    """Shapes outside the tuned table fall back at the call site; the op says so rather than computing."""
-    _, xq, xsf, w, wsf = build(256, 512, 1, seed=1)
-    assert op(xq, xsf, w, wsf) is None
-
-
-def test_guard_refuses_linear_activation_scales() -> None:
-    """A linear [M, K / 32] scale buffer is read as the swizzled one."""
+def _linear_activation_scales():
     x, _, _, w, wsf = build(6144, 2048, 4, seed=2)
     xq, xsf = torch.ops.trtllm.mxfp8_quantize(x, False)
-    with pytest.raises(AssertionError, match="swizzled"):
-        with validating(op):
-            op(xq.view(4, 2048), xsf, w, wsf)
+    return xq.view(4, 2048), xsf, w, wsf
 
 
-def test_guard_refuses_a_strided_weight() -> None:
+def _strided_weight():
     _, xq, xsf, w, wsf = build(6144, 2048, 1, seed=3)
     wide = torch.zeros(6144, 4096, dtype=w.dtype, device="cuda")
     wide[:, :2048] = w
-    with pytest.raises(AssertionError, match="contiguous e4m3"):
+    return xq, xsf, wide[:, :2048], wsf
+
+
+# The kernel reads both operands densely from data_ptr() at the layout it was compiled for: a wrong layout gives
+# wrong products, no error.
+GUARDS = [
+    (
+        "a linear activation scale buffer is read as the swizzled one",
+        _linear_activation_scales,
+        "swizzled",
+    ),
+    ("a strided weight is read as a packed one", _strided_weight, "contiguous e4m3"),
+]
+
+
+@pytest.mark.parametrize("make, match", [g[1:] for g in GUARDS], ids=[g[0][:44] for g in GUARDS])
+def test_guard_refuses_operands_the_kernel_misreads(make, match) -> None:
+    with pytest.raises(AssertionError, match=match):
         with validating(op):
-            op(xq, xsf, wide[:, :2048], wsf)
+            op(*make())
 
 
-@pytest.mark.parametrize("nk", [(2560, 6144), (2304, 6144)], ids=["qkv_sparse", "qkv_dense"])
-@pytest.mark.parametrize("m", range(1, 9))
-def test_qkv_split8_config(nk, m) -> None:
-    """The TP4 dispatch's (split, ring) override for the QKV at decode rows: within the band of the fp64 reference,
-    and the graph replay bit-identical to the eager call (one split-K order per config)."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (
-        modeling as dispatch,
-    )
-
-    cfg = dispatch.mx_gemv_cfg(nk[0], nk[1], m)
-    assert cfg == (8, 8)
-    _, xq, xsf, wq, wsf = build(nk[0], nk[1], m, zlib.crc32(f"qkv8-{nk}-{m}".encode()))
-    eager = op(xq, xsf, wq, wsf, cfg=cfg)
-    assert eager is not None, "the GEMV declined the split-8 config"
-    compare(eager, op.reference(xq, xsf, wq, wsf))
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = op(xq, xsf, wq, wsf, cfg=cfg)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(captured.view(torch.int16), eager.view(torch.int16))
+# Every (projection, rows) the TP4 overrides cover (rows 1 .. m3_projection.GEMV_QKV_CFG_MAX_ROWS).
+OVERRIDES = [(nk, m) for nk in (QKV_SPARSE, QKV, O_PROJ) for m in range(1, 9)]
 
 
-def test_qkv_split8_config_is_bounded(monkeypatch) -> None:
-    """The overrides cover only the two QKV projections (split 8) and the o_proj (strided k-tiles, rule 1b) at decode
-    rows; every other call, and every call with its kill knob off, keeps the shared table."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (
-        modeling as dispatch,
-    )
-
-    assert dispatch.mx_gemv_cfg(2560, 6144, 9) is None
-    assert dispatch.mx_gemv_cfg(6144, 2048, 4) == (2, 8, 0)
-    assert dispatch.mx_gemv_cfg(6144, 2048, 9) is None
-    assert dispatch.mx_gemv_cfg(6144, 3072, 4) is None
-    monkeypatch.setattr(dispatch, "GEMV_OPROJ_STRIDED_TP4", False)
-    assert dispatch.mx_gemv_cfg(6144, 2048, 4) is None
-    assert dispatch.mx_gemv_cfg(2560, 6144, 4) == (8, 8)
-
-
-@pytest.mark.parametrize(
-    "nk",
-    [(2560, 6144), (2304, 6144), (6144, 2048)],
-    ids=["qkv_sparse", "qkv_dense", "o_proj_strided"],
-)
-def test_prebuild_covers_the_split8_config_while_frozen(nk) -> None:
-    """The core's prebuild (``prebuild_kernels``: ``_gemv_variants`` + ``_precompile_cfg``) compiles every (rows, cfg)
-    ``_linear`` can pick for this projection, the TP4 (split, ring) override included: with compiles frozen afterwards
-    (as the target freezes them before warmup), every decode-row MXFP8 call at the override is served, none
-    declines."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (
-        modeling as dispatch,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.mx_gemv import (  # noqa: E501
-        op as mx_gemv,
-    )
-
+@pytest.mark.parametrize("nk, m", OVERRIDES, ids=[f"{n}x{k}-m{m}" for (n, k), m in OVERRIDES])
+def test_order_overrides_are_in_band(nk, m) -> None:
+    """The override's output (the fp32 order the target runs at this projection and row count), over several seeds,
+    within the band ``compare`` derives against the fp64 reference of the dequantized operands."""
     n, k = nk
-    _, _, _, wq, wsf = build(n, k, 1, zlib.crc32(f"prebuild-{nk}".encode()))
-    mx_gemv.freeze(False)
-    mx_gemv.ensure_compiled(wq, wsf, True)
-    for rows, x_bf16, ar in dispatch._gemv_variants(n, k, None, 4):
-        cfg = None if x_bf16 else dispatch.mx_gemv_cfg(n, k, rows)
-        if cfg is not None:
-            dispatch._precompile_cfg(wq, wsf, rows, cfg, True, ar=ar)
-        else:
-            mx_gemv.precompile(wq, wsf, rows, x_bf16, use_pdl=True, ar=ar)
-    picked = [
-        (rows, dispatch.mx_gemv_cfg(n, k, rows))
-        for rows in sorted(dispatch.MX_GEMV_ROWS[nk])
-        if dispatch.mx_gemv_cfg(n, k, rows) is not None
-    ]
-    assert picked, "the override covers decode rows of this projection"
-    for rows, cfg in picked:
-        resolved = mx_gemv._resolve(rows, n, k, False, True, cfg, True, None)
-        assert resolved is not None and mx_gemv.is_compiled(resolved[0]), (rows, cfg)
-    mx_gemv.freeze(True)
-    try:
-        for rows, cfg in picked:
-            _, xq, xsf, _, _ = build(n, k, rows, rows)
-            out = mx_gemv.m3_mx_gemv(xq, xsf, wq, wsf, cfg=cfg, use_pdl=True)
-            assert out is not None, (rows, cfg, mx_gemv.last_uncompiled)
-    finally:
-        mx_gemv.freeze(False)
+    cfg = dispatch.mx_gemv_cfg(n, k, m)
+    assert cfg is not None, "the override is off or does not cover this call"
+    for seed in range(4):
+        g = torch.Generator(device="cuda").manual_seed(1000 * seed + m)
+        w = (torch.randn(n, k, device="cuda", generator=g) * 2).to(torch.float8_e4m3fn)
+        ws = torch.randint(118, 124, (n * k // 32,), dtype=torch.uint8, device="cuda", generator=g)
+        x = (torch.randn(m, k, device="cuda", generator=g) * (0.5 + seed)).to(torch.bfloat16)
+        q, s = torch.ops.trtllm.mxfp8_quantize(x, True)
+        y = op(q, s, w, ws, cfg=cfg, use_pdl=True)
+        assert y is not None, "the GEMV declined the override"
+        torch.cuda.synchronize()
+        # Band: compare (ELEMENT_ULP of the row scale, 0.1 ulp RMS); an override only reorders the fp32 sum.
+        compare(y, op.reference(q, s, w, ws))

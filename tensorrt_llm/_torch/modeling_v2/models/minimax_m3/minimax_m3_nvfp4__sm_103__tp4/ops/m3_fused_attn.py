@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-M3 fused short-sequence decode attention: ``m3_fused_decode_attn``.
 
-The kernel is ``torch.ops.trtllm.minimax_m3_fused_decode_attn`` (``cpp/tensorrt_llm/kernels/minimaxM3/
+The kernel is ``target_ops().minimax_m3_fused_decode_attn`` (``cpp/tensorrt_llm/kernels/minimaxM3/
 fusedDecodeAttn.cu``); it is compiled for the geometries in ``GEOMETRIES``, each with the MXFP8 hand-off.
 
 One kernel replaces the per-layer chain that follows the packed QKV GEMM in short-sequence decode mode (every
@@ -42,6 +42,8 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import target_ops
+
 from ..ops.attention.m3_fused_decode_attn import m3_fused_decode_attn as _m3_fused_decode_attn_op
 
 NUM_HEADS = 16  # capacity: fixed: the tp4 query heads
@@ -76,13 +78,13 @@ def _load_module():
     global _module
     if _module is None:
         try:
-            torch.ops.trtllm.minimax_m3_fused_decode_attn
+            target_ops("minimax_m3_nvfp4__sm_103__tp4").minimax_m3_fused_decode_attn
         except AttributeError as exc:
             raise RuntimeError(
-                "torch.ops.trtllm.minimax_m3_fused_decode_attn is not registered: this TensorRT-LLM "
+                "target_ops().minimax_m3_fused_decode_attn is not registered: this TensorRT-LLM "
                 "build lacks cpp/tensorrt_llm/kernels/minimaxM3/fusedDecodeAttn.cu"
             ) from exc
-        _module = torch.ops.trtllm
+        _module = target_ops("minimax_m3_nvfp4__sm_103__tp4")
     return _module
 
 

@@ -34,14 +34,8 @@
 # - request_rows = [row].
 # The three index tensors are views of persistent int64 buffers grown outside capture: no launch per chunk.
 #
-# Kill switches (read once, at import, by the target's m31_switches): TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE=1 (the
-# target installs nothing: today's path, its position copy included); TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE_FOLD=1
-# (the weight multiply stays torch's); TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE=1 (lean glue off for the chunks the store
-# declines); the op's own TRTLLM_M31_DISABLE_DSPARK_CTX_STORE_CPP=1 (fused_ctx_store returns False: the stock lines run
-# per chunk).
-# TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE=1 is the only switch that restores the stock path exactly: under the op
-# switch alone every chunk declines into the stock lines, but with lean glue on, the hook's call
-# per chunk and the eager position copy gone (the same bytes, not the same launches).
+# ``install`` also turns on the drafter's lean glue, which serves the chunks the store declines (the stock lines' copies
+# as strided views, the same bytes).
 #
 # The fold flag is process-wide and also read by the decode store. ``install`` sets it only on a worker with no
 # decode store installed (a context-only role); with one present it leaves the flag to that store's installer and
@@ -145,15 +139,13 @@ def install(
     spec_worker,
     draft_model,
     *,
-    disabled: Callable[[str], bool],
     store: Optional[PrefillStore] = None,
 ) -> Dict[str, bool]:
     """DEP2CTX_DSPARK_STORE on a context-only target: the lean glue (the stock lines' copies, for chunks the store
-    declines), the per-chunk fused prefill store, and the k_norm weight fold. {} for a worker without the hook;
-    every item off under TRTLLM_M31_DISABLE_DEP2CTX_DSPARK_STORE. ``fold_k_norm_weight`` is process-wide and the decode
-    store reads it too, so it is set only while this worker has no decode store installed; with one present
-    the flag is left to that store's installer and FOLD reports the flag as it stands, since the prefill chunks read
-    it too (the fold is bitwise either way)."""
+    declines), the per-chunk fused prefill store, and the k_norm weight fold. {} for a worker without the hook.
+    ``fold_k_norm_weight`` is process-wide and the decode store reads it too, so it is set only while this worker has
+    no decode store installed; with one present the flag is left to that store's installer and FOLD reports the flag
+    as it stands, since the prefill chunks read it too (the fold is bitwise either way)."""
     if spec_worker is None:
         return {}
     if not hasattr(spec_worker, "enable_fused_prefill_store"):
@@ -164,12 +156,9 @@ def install(
             f"{type(spec_worker).__name__} has no enable_fused_prefill_store"
         )
         return {}
-    if disabled("DEP2CTX_DSPARK_STORE"):
-        return {"S10": False, "STORE": False, "FOLD": False}
     on: Dict[str, bool] = {}
-    lean = not disabled("DRAFTER_LEAN_GLUE")
-    spec_worker.enable_lean_glue(draft_model, lean)
-    on["S10"] = lean
+    spec_worker.enable_lean_glue(draft_model, True)
+    on["S10"] = True
     on["STORE"] = spec_worker.enable_fused_prefill_store(
         store if store is not None else PrefillStore()
     )
@@ -182,7 +171,7 @@ def install(
             "process-wide k_norm fold flag is the decode store installer's"
         )
     else:
-        on["FOLD"] = fold_k_norm_weight(on["STORE"] and not disabled("DEP2CTX_DSPARK_STORE_FOLD"))
+        on["FOLD"] = fold_k_norm_weight(on["STORE"])
     return on
 
 

@@ -105,8 +105,7 @@ def _arg(t: torch.Tensor, align: int = 16):
 # split rank (contig 0: rank r owns k-tiles r, r + split, ...) instead of contiguous ranges: another fixed fp32 order.
 # SM107 TP8 4 rows (783579), us/call contiguous -> strided: sparse QKV 2.405 -> 2.371, dense QKV 2.323 -> 2.291,
 # o_proj 2.061 -> 2.019, dense gate_up 3.047 -> 3.006, dense down 2.313 -> 2.287; deterministic (3 runs bitwise) and
-# max error vs the fp64 product equal to the contiguous order's. Kill: False.
-STRIDED_K_TILES = True
+# max error vs the fp64 product equal to the contiguous order's.
 STRIDED_MAX_ROWS = 8  # capacity: fixed: the strided-input kernels' built rows
 _STRIDED = frozenset({(1536, 6144), (1280, 6144), (6144, 1024), (3072, 6144), (6144, 1536)})
 
@@ -125,7 +124,7 @@ def get_config(n: int, k: int, m: Optional[int] = None) -> Optional[tuple]:
         configs_by_m=_CONFIGS_BY_M,
         configs_wide=_CONFIGS_WIDE,
         configs=_CONFIGS,
-        strided=STRIDED_K_TILES,
+        strided=True,
         strided_max_rows=STRIDED_MAX_ROWS,
         strided_shapes=_STRIDED,
     )

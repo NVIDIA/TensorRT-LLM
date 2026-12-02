@@ -16,9 +16,6 @@ a copy of the step's per-request lengths with the padding requests' set to 0, so
 writes zeros there. The copy is made at the forward's first LC2 call and reused by every later layer, which reads the
 same length buffer. The real rows are unchanged. The skip needs the MoE mask: without it, the zeroed rows would still
 route, all to the same experts.
-
-``TRTLLM_M31_DISABLE_MEGAMOE_PAD_MASK=1`` installs neither; ``TRTLLM_M31_DISABLE_DEP_LC2_PAD_SKIP=1`` keeps the MoE
-mask without the LC2 skip.
 """
 
 from typing import Iterable, Optional, Tuple
@@ -28,10 +25,6 @@ import torch
 from tensorrt_llm.logger import logger
 
 from . import lc2_decode
-from .m31_switches import m31_disabled
-
-PAD_MASK = not m31_disabled("MEGAMOE_PAD_MASK")
-LC2_PAD_SKIP = PAD_MASK and not m31_disabled("DEP_LC2_PAD_SKIP")
 
 _HOOKED = "_m31_pad_mask_hooked"
 
@@ -141,8 +134,6 @@ def decline_reason(layer: torch.nn.Module) -> Optional[str]:
 def install(layers: Iterable[torch.nn.Module], state: PadMask) -> Tuple[int, Optional[str]]:
     """Hook every MoE layer whose launch takes a pad mask. Returns the hooked count and, when a MoE layer is left out,
     the first such layer's reason."""
-    if not PAD_MASK:
-        return 0, None
     hooked, left_out = 0, None
     for layer in layers:
         reason = decline_reason(layer)
@@ -160,7 +151,7 @@ def install(layers: Iterable[torch.nn.Module], state: PadMask) -> Tuple[int, Opt
 def arm_lc2(state: PadMask, moe_layers: int, lc2_layers: int) -> int:
     """Route the LC2 decode's KV lengths through ``state`` when ``install`` hooked MoE layers and LC2 runs on
     ``lc2_layers``; returns the layers that skip the padding requests (0 leaves the decode unrouted)."""
-    state.lc2_layers = lc2_layers if LC2_PAD_SKIP and moe_layers and lc2_layers else 0
+    state.lc2_layers = lc2_layers if moe_layers and lc2_layers else 0
     lc2_decode.set_pad_rows(state if state.lc2_layers else None)
     return state.lc2_layers
 

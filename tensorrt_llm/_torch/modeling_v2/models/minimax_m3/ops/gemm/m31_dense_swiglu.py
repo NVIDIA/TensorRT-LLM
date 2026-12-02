@@ -10,6 +10,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 # The dense layers' swigluoai parameters, which the kernel hard-codes (modeling_minimaxm3._build_swiglu_oai_dense_mlp).
 LIMIT, ALPHA, BETA = 7.0, 1.702, 1.0
@@ -17,7 +18,8 @@ LIMIT, ALPHA, BETA = 7.0, 1.702, 1.0
 
 class M3DenseSwiglu(OpWrapper):
     """``min(g, 7) * sigmoid(1.702 * min(g, 7)) * (clamp(u, -7, 7) + 1)`` of a bf16 [rows, 2d] gate | up tensor,
-    rounded once to bf16: trtllm::minimax_m3_sm107_tp4_swiglu_oai (minimaxM3Sm107Tp4/swigluOai.cu), bit for bit the
+    rounded once to bf16: mv2_minimax_m3::minimax_m3_sm107_tp4_swiglu_oai (minimaxM3Sm107Tp4/swigluOai.cu), bit for bit
+    the
     Triton ``torch.ops.trtllm.silu_and_mul`` at swiglu_limit 7, swiglu_alpha 1.702, swiglu_beta 1. With ``use_pdl`` the
     grid waits on its predecessor and releases its dependents before it computes, so the down GEMV stages its weights
     during the activation (the GEMV reads the activation only after its own grid wait). Contiguous rows with an even
@@ -70,7 +72,7 @@ class M3DenseSwiglu(OpWrapper):
         ):
             return None
         out = torch.empty((x.shape[0], x.shape[1] // 2), dtype=x.dtype, device=x.device)
-        torch.ops.trtllm.minimax_m3_sm107_tp4_swiglu_oai(x, out, bool(use_pdl))
+        family_ops().minimax_m3_sm107_tp4_swiglu_oai(x, out, bool(use_pdl))
         return out
 
     def reference(self, x, limit=LIMIT, alpha=ALPHA, beta=BETA, use_pdl=True) -> torch.Tensor:

@@ -21,7 +21,10 @@ the DEP target, which the default mode leaves to the built-in model.
 The deployment is the one ``models/minimax_m3/routing.py`` routes to the M3.1 targets: the MiniMax-M3.1-Flash
 checkpoint (MXFP8 dense projections, packed NVFP4 routed experts) on sm_107 (Rubin), the MSA sparse attention with the
 fused QKV/index projection and an FP8 indexer, an NVFP4 KV cache, and either no speculation or the checkpoint's
-standalone DSpark drafter. Each target subclass sets its parallel layout.
+standalone DSpark drafter. With DSpark the same load also yields the mean acceptance length over the whole GSM8K run
+(the iteration statistics of every step), checked against the model owner's floor registered in
+``references/acceptance_length.yaml`` under the target's ``ACCEPTANCE_KEY``. Each target subclass sets its parallel
+layout and its key.
 
 GSM8K runs under the InferenceX protocol (``GSM8KInferenceX``: the chat template with the five exemplars in one user
 turn, thinking as the checkpoint's template decides, the 12288-token generation budget and strict "#### N" extraction),
@@ -33,7 +36,7 @@ there (see ``accuracy/README.md``).
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import pytest
 
@@ -49,7 +52,12 @@ from tensorrt_llm.llmapi import (
 from tensorrt_llm.quantization import QuantAlgo
 
 from ....conftest import llm_models_root
-from ...accuracy_core import GSM8KInferenceX, LlmapiAccuracyTestHarness
+from ...accuracy_core import (
+    GSM8KInferenceX,
+    LlmapiAccuracyTestHarness,
+    acceptance_length_from_iteration_stats,
+    assert_acceptance_length,
+)
 from .._env import scoped_env_overrides
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
@@ -70,6 +78,9 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
     DSPARK_PATH = f"{MODEL_PATH}/dspark"
     # The parallel layout the target routes on (and any backend it requires), as LLM arguments.
     DEPLOYMENT: Dict[str, Any] = dict(tensor_parallel_size=2, moe_expert_parallel_size=1)
+    # The key of this target's DSpark acceptance-length floor in references/acceptance_length.yaml; None while no
+    # floor is registered (the length is then measured and printed only).
+    ACCEPTANCE_KEY: Optional[str] = None
 
     @contextmanager
     def _llm(self, dspark: bool) -> Iterator[LLM]:
@@ -78,6 +89,8 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
             if dspark
             else None
         )
+        # With DSpark, keep every iteration's statistics: the acceptance length covers the whole GSM8K run.
+        stats_args = dict(enable_iter_perf_stats=True, max_stats_len=-1) if dspark else {}
         with (
             scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
             LLM(
@@ -97,6 +110,7 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
                 max_batch_size=64,
                 cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=64),
                 speculative_config=spec,
+                **stats_args,
                 trust_remote_code=True,
                 modeling_v2="require",
                 env_overrides=rank_env,
@@ -105,8 +119,32 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
             yield llm
 
     def _gsm8k(self, dspark: bool) -> None:
+        """GSM8K; with DSpark also its acceptance length in the same load, both failures reported at the end."""
+        failures = []
         with self._llm(dspark) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.MXFP8
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
             task = GSM8KInferenceX(self.MODEL_NAME)
-            task.evaluate(llm)
+            if not dspark:
+                task.evaluate(llm)
+                return
+            try:
+                task.evaluate(llm)
+            except AssertionError as e:
+                failures.append(f"GSM8K: {e}")
+            # Under attention DP the statistics are rank 0's iterations (its share of the requests).
+            stats = llm.get_stats(timeout=2)
+        try:
+            length = acceptance_length_from_iteration_stats(stats)
+        except AssertionError as e:
+            failures.append(f"acceptance: {e}")
+        else:
+            print(
+                f"MiniMax-M3.1-Flash {type(self).__name__} DSpark GSM8K acceptance length={length:.6f}"
+            )
+            if self.ACCEPTANCE_KEY is not None:
+                try:
+                    assert_acceptance_length(self.ACCEPTANCE_KEY, length)
+                except AssertionError as e:
+                    failures.append(f"acceptance: {e}")
+        assert not failures, "\n".join(failures)

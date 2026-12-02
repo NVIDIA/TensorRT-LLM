@@ -15,6 +15,7 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul as true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.m3_target_head import (
     decode as decode_coded,  # noqa: F401 — used by the bound family implementation
 )
@@ -120,8 +121,8 @@ class M3DraftStep(OpWrapper):
     # Every pass of the fused draft loop (modeling's DRAFT_STEP): draft_len 3 at the TP8 GEN worker's 1..2 requests,
     # the drafter's full-vocabulary BF16 head (25008 rows per rank of 8, hidden 6144; 1563 tiles, 8 per CTA on 212
     # SMs). Pass 0 reads the verify rows' hidden (4 per request) through x_rows and rolls the KV back; the later passes
-    # read one row per request. BF16 fragments only: on sm_107 the 12-bit coded head is slower than the BF16 stream
-    # (modeling's DRAFT_HEAD_CODED is False).
+    # read one row per request. BF16 fragments only: on sm_107 the 12-bit coded head is slower than the BF16 stream,
+    # so the target streams the fragments.
     CELLS: tuple[Cell, ...] = (
         *(
             Cell(
@@ -225,15 +226,9 @@ class M3DraftStep(OpWrapper):
         tile_lo: int = 0,
         tile_hi: int = 0,
         total_ctas: int = 0,
-        fold: Optional[tuple] = None,
         fixed_order: bool = False,
     ) -> None:
-        # fold: (the 14 fold-tail tensors in buildParams' order, rows, tokens per step) -- the step's forward-tail store
-        # and next-step staging, run by the pass's last CTA after its tokens (modeling's DRAFT_STEP_FOLD_TAIL).
-        tensors, fold_rows, fold_t = (
-            (list(fold[0]), int(fold[1]), int(fold[2])) if fold is not None else (None, 0, 0)
-        )
-        torch.ops.trtllm.minimax_m3_sm107tp8_draft_step(
+        family_ops().minimax_m3_sm107tp8_draft_step(
             x,
             x_rows,
             rows,
@@ -266,9 +261,9 @@ class M3DraftStep(OpWrapper):
             total_ctas,
             None,
             None,
-            tensors,
-            fold_rows,
-            fold_t,
+            None,  # the fold-tail tensors, rows and tokens per step: the pass runs no fold tail
+            0,
+            0,
             fixed_order,
         )
 
@@ -304,7 +299,6 @@ class M3DraftStep(OpWrapper):
         tile_lo: int = 0,
         tile_hi: int = 0,
         total_ctas: int = 0,
-        fold: Optional[tuple] = None,
         fixed_order: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Every buffer the pass writes, computed on copies: "logits" (this rank's BF16 logits as fp32), "local_keys"
@@ -312,8 +306,7 @@ class M3DraftStep(OpWrapper):
         and "seq_lens".
 
         Reads ``ws_uc``, ``counters`` and ``kv_lens`` before the call. ``keys``, ``ws_mc_ptr``, ``num_ctas``, ``pdl``,
-        ``out_keys`` and ``fixed_order`` do not change the result; ``fold`` adds the fold tail's writes (m3_fold_tail),
-        not these.
+        ``out_keys`` and ``fixed_order`` do not change the result.
         """
         h = x[x_rows.long()] if x_rows is not None else x[:rows]
         logits = shard_logits(h, wf, exc_off, exc_pos, exc_w, exp_base)
@@ -384,7 +377,6 @@ class M3DraftStep(OpWrapper):
         tile_lo: int = 0,
         tile_hi: int = 0,
         total_ctas: int = 0,
-        fold: Optional[tuple] = None,
         fixed_order: bool = False,
     ) -> None:
         assert not bool(keys[:rows].any()), "keys must start zeroed"
@@ -420,10 +412,6 @@ class M3DraftStep(OpWrapper):
         # A NaN logit maps to a key above every finite one and wins the row silently.
         h = x[x_rows.long()] if x_rows is not None else x[:rows]
         assert not bool(torch.isnan(h).any()), "NaN head inputs win the argmax"
-        if fold is not None:
-            assert len(fold) == 3 and len(fold[0]) == 14, (
-                "fold is (the 14 fold-tail tensors, rows, tokens per step)"
-            )
         if num_acc is not None:
             na = num_acc[:rows]
             assert bool(((na >= 1) & (na <= draft_len + 1)).all()), (

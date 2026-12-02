@@ -205,47 +205,6 @@ torch::Tensor minimaxM31MarkovPrevEmbed(torch::Tensor const& prev, torch::Tensor
     return out;
 }
 
-//! TAIL_BK3 (C): the block sampler's [n * K] parameters (bitwise repeat_interleave / _rng_state_per_request).
-//! Inputs: the request slices temps f32, top_ks i32, top_ps f32, min_ps f32, seeds i64, offsets i64, each contiguous
-//! [n]; slot_offset = slot * span. Returns (temps, top_ks, top_ps, min_ps, seeds, offsets), each [n * K].
-std::vector<torch::Tensor> minimaxM31ExpandBlockSampling(torch::Tensor const& temps, torch::Tensor const& topKs,
-    torch::Tensor const& topPs, torch::Tensor const& minPs, torch::Tensor const& seeds, torch::Tensor const& offsets,
-    int64_t K, int64_t slotOffset, int64_t span)
-{
-    auto check = [&](torch::Tensor const& t, torch::ScalarType dt, char const* name)
-    {
-        TORCH_CHECK(t.is_cuda() && t.scalar_type() == dt && t.dim() == 1 && t.is_contiguous()
-                && t.size(0) == temps.size(0) && t.get_device() == temps.get_device(),
-            "minimax_m31_expand_block_sampling: ", name, " must be a contiguous 1-D CUDA tensor of n entries");
-    };
-    check(temps, torch::kFloat32, "temps");
-    check(topKs, torch::kInt32, "top_ks");
-    check(topPs, torch::kFloat32, "top_ps");
-    check(minPs, torch::kFloat32, "min_ps");
-    check(seeds, torch::kInt64, "seeds");
-    check(offsets, torch::kInt64, "offsets");
-    int64_t const n = temps.size(0);
-    TORCH_CHECK(K >= 1 && n * K <= std::numeric_limits<int32_t>::max(), "minimax_m31_expand_block_sampling: bad K");
-    int64_t const total = n * K;
-    auto tOut = torch::empty({total}, temps.options());
-    auto kOut = torch::empty({total}, topKs.options());
-    auto pOut = torch::empty({total}, topPs.options());
-    auto mOut = torch::empty({total}, minPs.options());
-    auto sOut = torch::empty({total}, seeds.options());
-    auto oOut = torch::empty({total}, offsets.options());
-    if (total > 0)
-    {
-        at::cuda::CUDAGuard const guard(temps.device());
-        TRTLLM_MV2_NS::kernels::minimaxM31::invokeExpandBlockSampling(temps.data_ptr<float>(),
-            topKs.data_ptr<int32_t>(), topPs.data_ptr<float>(), minPs.data_ptr<float>(), seeds.data_ptr<int64_t>(),
-            offsets.data_ptr<int64_t>(), static_cast<int32_t>(n), static_cast<int32_t>(K), slotOffset, span,
-            tOut.data_ptr<float>(), kOut.data_ptr<int32_t>(), pOut.data_ptr<float>(), mOut.data_ptr<float>(),
-            sOut.data_ptr<int64_t>(), oOut.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream(temps.get_device()));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-    return {tOut, kOut, pOut, mOut, sOut, oOut};
-}
-
 } // namespace torch_ext
 
 TRTLLM_MV2_NAMESPACE_END
@@ -256,27 +215,19 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "minimax_m31_markov_epilogue(Tensor base, int k, Tensor bias, Tensor(a!) out, Tensor(b!) prev, Tensor w1, "
         "Tensor(c!)? emb_out, Tensor(d!) partials, Tensor(e!) counters, int splits) -> ()");
     m.def(
-        "minimax_m31_markov_epilogue_bf16(Tensor base, int k, Tensor bias, Tensor(a!) out, Tensor(b!) prev, Tensor w1, "
-        "Tensor(c!)? emb_out, Tensor(d!) partials, Tensor(e!) counters, int splits) -> ()");
-    m.def(
         "minimax_m31_zero_padding_rows(Tensor(a!) logits, Tensor slot_ids, int dummy_slot_row, int rows_per_request) "
         "-> ()");
     m.def("minimax_m31_scatter_rows(Tensor(a!) dst, Tensor slot_ids, Tensor src) -> ()");
     m.def("minimax_m31_markov_prev_embed(Tensor prev, Tensor w1) -> Tensor");
-    m.def(
-        "minimax_m31_expand_block_sampling(Tensor temps, Tensor top_ks, Tensor top_ps, Tensor min_ps, Tensor seeds, "
-        "Tensor offsets, int K, int slot_offset, int span) -> Tensor[]");
     m.def("minimax_m31_markov_epilogue_splits(int rows, int d) -> int");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("minimax_m31_markov_epilogue", &TRTLLM_MV2_NS::torch_ext::minimaxM31MarkovEpilogue);
-    m.impl("minimax_m31_markov_epilogue_bf16", &TRTLLM_MV2_NS::torch_ext::minimaxM31MarkovEpilogue);
     m.impl("minimax_m31_zero_padding_rows", &TRTLLM_MV2_NS::torch_ext::minimaxM31ZeroPaddingRows);
     m.impl("minimax_m31_scatter_rows", &TRTLLM_MV2_NS::torch_ext::minimaxM31ScatterRows);
     m.impl("minimax_m31_markov_prev_embed", &TRTLLM_MV2_NS::torch_ext::minimaxM31MarkovPrevEmbed);
-    m.impl("minimax_m31_expand_block_sampling", &TRTLLM_MV2_NS::torch_ext::minimaxM31ExpandBlockSampling);
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)

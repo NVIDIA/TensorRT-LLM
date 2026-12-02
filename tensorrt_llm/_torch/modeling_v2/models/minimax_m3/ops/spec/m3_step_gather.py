@@ -9,6 +9,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 CELLS_BY_TP = {
     2: (
@@ -114,7 +115,7 @@ class M3StepGather(OpWrapper):
         kv_off,
         b0,
     ):
-        torch.ops.trtllm.minimax_m3_step_gather(
+        family_ops().minimax_m3_step_gather(
             new_tok,
             next_draft,
             lens,

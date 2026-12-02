@@ -5,7 +5,7 @@
 # https://github.com/vllm-project/vllm/blob/6f91edf96d3f3272945809c04702380053bff4de/tests/kernels/attention/test_minimax_m3.py#L188
 """The MSA index scorer of a sparse decode step: per (index head, query token, KV block) the causal max of Q . K over
 the block's 128 index-K positions, with the pre-wait schedule of ``kernels/m3_index_score_t2sc`` (T2SC: the sm_107
-TP2 / TP8 scorer as this target's copy, at its 1 index head per rank; ``modeling.INDEX_SCORE_T2SC``)."""
+TP2 / TP8 scorer as this target's copy, at its 1 index head per rank; ``modeling.INDEX_SCORE_T2SC_PATH``)."""
 
 from __future__ import annotations
 

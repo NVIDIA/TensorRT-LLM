@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""`ops/dspark/strict_accept`: both entries bitwise to their in-tree torch path over every cell of their `.CELLS`.
-
-One GPU; each cell is also run on a second random draw and inside a CUDA graph (captured after a warm call, replayed
-on new inputs written into the captured buffers).
+"""`ops/dspark/strict_accept`: every entry equal to its in-tree torch path (its ``reference``) over every cell of its
+`.CELLS`, on two random draws per cell. The per-ModelCore CUDA graph test covers graph replay.
 """
 
 import pytest
@@ -75,6 +73,8 @@ def _next_new_inputs(spec, gen):
 
 
 def _assert_same(out, ref):
+    # Tolerance: exact; the ops do no floating point arithmetic (they compare integer token ids, count the matching
+    # prefix, copy tokens and subtract integer KV lengths).
     for o, r in zip(
         out if isinstance(out, (list, tuple)) else [out],
         ref if isinstance(ref, (list, tuple)) else [ref],
@@ -90,18 +90,6 @@ def test_strict_accept_cells(cell):
     for _ in range(2):
         target, draft = _strict_inputs(dict(cell.spec), gen)
         _assert_same(spec_strict_accept(target, draft), spec_strict_accept.reference(target, draft))
-    # Graph replay on new values written into the captured inputs.
-    target, draft = _strict_inputs(dict(cell.spec), gen)
-    spec_strict_accept(target, draft)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = spec_strict_accept(target, draft)
-    new_target, new_draft = _strict_inputs(dict(cell.spec), gen)
-    target.copy_(new_target)
-    draft.copy_(new_draft)
-    graph.replay()
-    torch.cuda.synchronize()
-    _assert_same(out, spec_strict_accept.reference(target, draft))
 
 
 def test_strict_accept_stops_at_the_first_mismatch():
@@ -131,17 +119,6 @@ def test_next_new_tokens_cells(cell):
         args = _next_new_inputs(dict(cell.spec), gen)
         spec_next_new_tokens.is_valid(*args)
         _assert_same(spec_next_new_tokens(*args), spec_next_new_tokens.reference(*args))
-    args = _next_new_inputs(dict(cell.spec), gen)
-    spec_next_new_tokens(*args)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = spec_next_new_tokens(*args)
-    new_args = _next_new_inputs(dict(cell.spec), gen)
-    for dst, src in zip(args, new_args):
-        dst.copy_(src)
-    graph.replay()
-    torch.cuda.synchronize()
-    _assert_same(out, spec_next_new_tokens.reference(*args))
 
 
 def _kv_rewind_inputs(spec, gen):
@@ -166,17 +143,3 @@ def test_kv_rewind_cells(cell):
         out = spec_kv_rewind(num, kv, rewind, nc, n)
         _assert_same(out, spec_kv_rewind.reference(num, kv_ref, rewind, nc, n))
         _assert_same(kv, kv_ref)
-    # Graph replay on new values written into the captured inputs.
-    num, kv, rewind = _kv_rewind_inputs(spec, gen)
-    spec_kv_rewind(num, kv.clone(), rewind, nc, n)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = spec_kv_rewind(num, kv, rewind, nc, n)
-    new_num, new_kv, _ = _kv_rewind_inputs(spec, gen)
-    num.copy_(new_num)
-    kv.copy_(new_kv)
-    kv_ref = kv.clone()
-    graph.replay()
-    torch.cuda.synchronize()
-    _assert_same(out, spec_kv_rewind.reference(num, kv_ref, rewind, nc, n))
-    _assert_same(kv, kv_ref)

@@ -15,8 +15,8 @@ indexer's ``prefill_scorer_selector`` (the target's idx_scorer registers it), wh
 ``select`` (every other select, the NVFP4 decode reader's row-major scores on mixed / eager decode rows included) still
 takes head-major scores only, so those rows keep their other select.
 
-Each target owns one ``TileSelect`` built from its own kill switches (``TileSelectSettings``): ``<switch>`` turns the
-tile select off, ``<switch>_ROWS`` the row-major select, ``TSEL_NARROW`` the op's narrow-row kernel.
+Each target owns one ``TileSelect`` built from its ``TileSelectSettings``, fixed when the target module is imported:
+whether it has the row-major select. The op runs tiles of few blocks on its narrow-row kernel.
 """
 
 from dataclasses import dataclass
@@ -35,13 +35,10 @@ TSEL_MAX_BLOCKS = 5856  # the op's shared-memory bound (kMinimaxM3SelectPrefillT
 
 @dataclass(frozen=True)
 class TileSelectSettings:
-    """One target's tile-select settings, read from its own kill switches."""
+    """One target's tile-select settings, fixed at import."""
 
     target: str  # the target's log tag, e.g. "tp2ctx"
-    switch: str  # the tile select's switch id, e.g. "TP2CTX_TSEL" (log text)
-    enabled: bool  # the tile select is on (not <switch>)
     rows_enabled: bool  # the row-major select is on (False for a target without it)
-    narrow: bool  # the op runs tiles of few blocks on its narrow-row kernel (not TSEL_NARROW)
 
 
 class TileSelect:
@@ -60,7 +57,7 @@ class TileSelect:
                 op = getattr(family_ops(), "minimax_m31_select_prefill_tile", None)
             self._state["op"] = op
             logger.info(
-                f"[M3.1 {s.target}] {s.switch} prefill tile select: "
+                f"[M3.1 {s.target}] prefill tile select: "
                 f"{'engaged' if op is not None else 'not taken: not sm_107 or the op is not built'} "
                 f"(rows >= {TSEL_MIN_ROWS}, blocks <= {TSEL_MAX_BLOCKS})"
             )
@@ -76,11 +73,11 @@ class TileSelect:
                 op = getattr(family_ops(), "minimax_m31_select_prefill_tile_rows", None)
             self._state["rows_op"] = op
             logger.info(
-                f"[M3.1 {s.target}] {s.switch}_ROWS row-major prefill tile select: "
+                f"[M3.1 {s.target}] row-major prefill tile select: "
                 + (
                     "engaged"
                     if op is not None
-                    else f"not taken: TRTLLM_M31_DISABLE_{s.switch}(_ROWS)=1"
+                    else "not taken: this target has no row-major select"
                     if not s.rows_enabled
                     else "not taken: not sm_107 or the op is not built"
                 )
@@ -125,18 +122,11 @@ class TileSelect:
             device=max_score_kv.device,
         ).permute(1, 0, 2)
         nvb = n_valid_blocks.to(device=max_score_kv.device, dtype=torch.int32).contiguous()
-        op(max_score_kv, nvb, out, init_blocks, local_blocks, narrow=self.settings.narrow)
+        op(max_score_kv, nvb, out, init_blocks, local_blocks, narrow=True)
         return out
 
     def register(self, model) -> int:
-        """Register ``select`` on every layer's MSA indexer that has an unset hook; the number registered (0 when
-        off)."""
-        s = self.settings
-        if not s.enabled:
-            logger.info(
-                f"[M3.1 {s.target}] {s.switch} off (TRTLLM_M31_DISABLE_{s.switch}=1): built-in select"
-            )
-            return 0
+        """Register ``select`` on every layer's MSA indexer that has an unset hook; the number registered."""
         registered = 0
         for layer in model.model.layers:
             indexer = getattr(layer.self_attn.attn, "indexer", None)  # only the MSA backend has one

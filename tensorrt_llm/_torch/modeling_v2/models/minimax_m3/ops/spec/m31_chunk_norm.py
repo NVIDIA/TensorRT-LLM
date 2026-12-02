@@ -9,6 +9,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 #: Largest hidden size the kernel's register tile holds (4 x 256 threads x 8 bf16).
 MAX_HIDDEN = 8192
@@ -76,7 +77,7 @@ class M3ChunkNorm(OpWrapper):
     def __call__(
         self, src: torch.Tensor, w: torch.Tensor, eps: float, dst: torch.Tensor, pdl: bool = True
     ):
-        torch.ops.trtllm.minimax_m3_chunk_norm(src, w, eps, dst, pdl)
+        family_ops().minimax_m3_chunk_norm(src, w, eps, dst, pdl)
         return dst
 
     def reference(

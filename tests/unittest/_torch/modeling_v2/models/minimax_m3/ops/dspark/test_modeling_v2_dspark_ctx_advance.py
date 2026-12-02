@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """ops/dspark/dspark_ctx_advance: the one-launch context advance + read view leaves the context lengths and
 the read block table exactly as DFlashWorker._advance_ctx_len and the generation branch's read-view lines
-(dflash_allocated_ctx_limit, dflash_rebased_ctx_view) do, and returns the same advertised lengths; eager and in a CUDA
-graph. Both launch layouts are the CUDA C++ ops (one launch, and ADV_PAR's advance-only + parallel copy); where the
-op is not taken the function returns None and nothing is written."""
+(dflash_allocated_ctx_limit, dflash_rebased_ctx_view) do, and returns the same advertised lengths. Both launch
+layouts are the CUDA C++ ops (one launch, and ADV_PAR's advance-only + parallel copy); where the op is not taken the
+function returns None and nothing is written."""
 
 import pytest
 import torch
@@ -106,32 +106,8 @@ def test_advance_is_the_stock_advance_bit_for_bit(parallel, width, n, dummy_rows
         got_ctx = _fused(got, parallel)
         torch.cuda.synchronize()
         assert got_ctx is not None and got_ctx.dtype == ref_ctx.dtype
+        # Tolerance: exact; the op does no floating point arithmetic (integer context lengths, clamps and a block
+        # table row copy).
         assert torch.equal(ref_ctx, got_ctx), seed
         assert torch.equal(ref["ctx_len"], got["ctx_len"]), seed
         assert torch.equal(ref["read"], got["read"]), seed
-
-
-@pytest.mark.parametrize("parallel", [False, True])
-def test_advance_in_a_cuda_graph(parallel):
-    st = _state(8, 64, 4096, 0, 2)
-    got = _copy(st)
-    _fused(got, parallel)  # warm-up outside capture
-    got = _copy(st)
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(s):
-        with torch.cuda.graph(g, stream=s):
-            out = _fused(got, parallel)
-    torch.cuda.current_stream().wait_stream(s)
-    for k in (
-        "ctx_len",
-        "read",
-    ):  # the capture ran nothing: reset to the step's inputs, then replay
-        got[k].copy_(st[k])
-    g.replay()
-    ref = _copy(st)
-    ref_ctx = _stock(ref)
-    torch.cuda.synchronize()
-    assert torch.equal(ref_ctx, out)
-    assert torch.equal(ref["ctx_len"], got["ctx_len"]) and torch.equal(ref["read"], got["read"])

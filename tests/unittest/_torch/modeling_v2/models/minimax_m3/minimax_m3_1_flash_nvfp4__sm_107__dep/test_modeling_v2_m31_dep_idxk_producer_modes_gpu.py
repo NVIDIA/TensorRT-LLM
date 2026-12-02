@@ -4,9 +4,9 @@
 
 Mode 0 (float8_e4m3fn) writes E4M3 rows, mode 1 (uint8) quantizes the index-K straight into NVFP4 index-K pages and
 mode 2 (bfloat16, tests only) writes the bf16-rounded rows mode 1 quantizes. On identical inputs every other output
-(q, index-Q, main K/V and their scales) is bitwise the same in all modes, and mode 1's pages equal the NVFP4 index-K
-writer on mode 2's rows, for both producers (FP8 and NVFP4 main KV). Mode 0 of the FP8 producer is bitwise the
-built-in trtllm::minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert.
+(q, index-Q, main K/V and their scales) is bitwise the same in all modes, and mode 1's pages are the NVFP4 index-K
+writer's (the reference) on mode 2's rows within one E4M3 scale code and one E2M1 code, for both producers (FP8 and
+NVFP4 main KV), on random and stress rows. The direct modes refuse index-K caches they would misaddress or misread.
 """
 
 import pytest
@@ -16,6 +16,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     native_ops,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels import nvfp4_index_k
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -31,6 +34,7 @@ SLOTS = (0, 1, 127, 128, 129, 255, -1, 300, 301, 302, 303, 304, NUM_PAGES * PAGE
 POSITIONS = tuple(range(100, 108)) + tuple(range(7, 15))
 E4M3_448 = 0x7E
 E4M3_2_POW_MINUS_9 = 0x01
+E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _require_sm107():
@@ -74,15 +78,10 @@ def _index_cache(mode, pages_shape="4d"):
     return pool, pool[1:-1]
 
 
-def _produce(main_kv, inputs, main_views, index_view, builtin=False):
+def _produce(main_kv, inputs, main_views, index_view):
     packed, slots, positions, weights, rope, inv_scales, num_heads_q, num_kv_heads = inputs
     if main_kv == "fp8":
-        op = (
-            torch.ops.trtllm.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert
-            if builtin
-            else native_ops.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert
-        )
-        return op(
+        return native_ops.minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert(
             packed,
             main_views[0],
             index_view,
@@ -180,6 +179,9 @@ def _run_modes(main_kv, inputs, pages_shape="4d"):
 
 def _assert_modes_agree(runs):
     """q, index-Q and the main caches (with guard pages) bitwise equal across modes."""
+    # Tolerance: exact; the mode only selects the index-K store: q, index-Q and the main caches come from the same
+    # instructions on the same inputs in every mode, so a difference is a mode reaching the wrong output, not a
+    # rounding.
     (q0, iq0), main0, _ = runs[0]
     for mode in (1, 2):
         (q, iq), main, _ = runs[mode]
@@ -189,13 +191,60 @@ def _assert_modes_agree(runs):
             assert torch.equal(_bytes(got), _bytes(want))
 
 
+def _decode_tokens(data, scale):
+    """(values, E2M1 magnitudes, scales), each [T, 128], of the tokens' 64 code bytes (low nibble = even element)
+    and 8 E4M3 16-element scales."""
+    table = torch.tensor(E2M1_VALUES, device=data.device)
+    nib = torch.stack([data & 0xF, data >> 4], dim=-1).flatten(-2).long()
+    magnitude = table[nib & 7]
+    scales = scale.view(torch.float8_e4m3fn).float().repeat_interleave(DIM // 8, dim=-1)
+    return magnitude * torch.where(nib >= 8, -1.0, 1.0) * scales, magnitude, scales
+
+
+def _half_gap(magnitude):
+    """Half the larger E2M1 gap next to a code: 0.25 below 2, 0.5 below 4, 1 at 4 and 6 (which also covers the clip at
+    6 when the scale rounded down: |x| / scale <= 6 / (1 - 2**-4) < 7)."""
+    return torch.where(magnitude < 2, 0.25, torch.where(magnitude < 4, 0.5, 1.0))
+
+
+def _token_byte_mask(slots):
+    """The pool bytes [NUM_PAGES + 2, PAGE_BYTES] that hold a live slot's codes or scales."""
+    mask = torch.zeros(NUM_PAGES + 2, PAGE_BYTES, dtype=torch.bool, device="cuda")
+    live = slots[_live(slots)].long()
+    page, t = (live // PAGE + 1).unsqueeze(1), live % PAGE
+    mask[page, (t * (DIM // 2)).unsqueeze(1) + torch.arange(DIM // 2, device="cuda")] = True
+    mask[
+        page, DATA_BYTES + (t * (DIM // 16)).unsqueeze(1) + torch.arange(DIM // 16, device="cuda")
+    ] = True
+    return mask
+
+
 def _assert_pages_equal_writer(runs, slots):
     pages_pool = runs[1][2].reshape(NUM_PAGES + 2, PAGE_BYTES)
     tap_pool = runs[2][2]
     expected = _writer_pages(tap_pool[1:-1], slots).reshape(NUM_PAGES + 2, PAGE_BYTES)
-    # Data and scale bytes, every page: guard pages and the pages of skipped slots stay zero.
-    assert torch.equal(pages_pool[:, :DATA_BYTES], expected[:, :DATA_BYTES])
-    assert torch.equal(pages_pool[:, DATA_BYTES:], expected[:, DATA_BYTES:])
+    got_data, got_scale = _token_bytes(pages_pool, slots)
+    want_data, want_scale = _token_bytes(expected, slots)
+    # Tolerance: atol=0, rtol=2**-3 (one E4M3 code) on the scales: each side rounds amax / 6 of the same bf16 rows to
+    # E4M3 once, and the division by 6 is not exact, so an approximate reciprocal can move that rounding by one code.
+    assert_close_to_reference(
+        got_scale.view(torch.float8_e4m3fn).float(),
+        want_scale.view(torch.float8_e4m3fn).float(),
+        atol=0.0,
+        rtol=2.0**-3,
+        what="E4M3 16-element scales",
+    )
+    # Tolerance (the values): each side rounds the same bf16 element x to the nearest E2M1 code under its own scale,
+    # so it is within half the larger E2M1 gap next to its code (times that scale) of x; the two are at most the sum
+    # of those apart. A swapped nibble or a wrong token is several gaps.
+    got, got_magnitude, got_scales = _decode_tokens(got_data, got_scale)
+    want, want_magnitude, want_scales = _decode_tokens(want_data, want_scale)
+    bound = _half_gap(got_magnitude) * got_scales + _half_gap(want_magnitude) * want_scales
+    excess = (got - want).abs() - bound
+    assert bool((excess <= 0).all()), ("NVFP4 values", float(excess.max()))
+    # Tolerance: exact; the bytes outside the live tokens (guard pages, skipped slots) are not written (no arithmetic).
+    outside = ~_token_byte_mask(slots)
+    assert torch.equal(pages_pool[outside], expected[outside])
     for pool in (pages_pool, _bytes(tap_pool), _bytes(runs[0][2])):
         assert torch.count_nonzero(pool[0]).item() == 0
         assert torch.count_nonzero(pool[-1]).item() == 0
@@ -228,44 +277,42 @@ def _report_vs_sink_pack(runs, slots, label):
     )
 
 
+# (heads q, KV heads, pages shape, stress): random rows at the tp8 and DEP head counts with 4-D and 2-D pages, and the
+# stress rows (zero rows, group amax spread over 2^-12..2^12, a saturating scale) at the tp8 head count.
+_MODE_CASES = [
+    pytest.param(hq, hkv, pages_shape, "random", id=f"{tag}-{pages_shape}")
+    for hq, hkv, tag in ((8, 1, "tp8-hq8-hkv1"), (64, 4, "dep-hq64-hkv4"))
+    for pages_shape in ("4d", "2d")
+] + [
+    pytest.param(8, 1, "4d", stress, id=f"tp8-hq8-hkv1-{stress}")
+    for stress in ("zeros", "group_scale", "saturate")
+]
+
+
 @pytest.mark.parametrize("main_kv", ["fp8", "nvfp4"])
-@pytest.mark.parametrize(
-    "num_heads_q,num_kv_heads",
-    [pytest.param(8, 1, id="tp8-hq8-hkv1"), pytest.param(64, 4, id="dep-hq64-hkv4")],
-)
-@pytest.mark.parametrize("pages_shape", ["4d", "2d"])
+@pytest.mark.parametrize("num_heads_q,num_kv_heads,pages_shape,stress", _MODE_CASES)
 @torch.inference_mode()
 def test_nvfp4_index_k_mode_matches_the_writer_on_the_bf16_tap(
-    main_kv, num_heads_q, num_kv_heads, pages_shape
+    main_kv, num_heads_q, num_kv_heads, pages_shape, stress
 ):
     _require_sm107()
-    inputs = _inputs(num_heads_q, num_kv_heads)
+    inputs = _inputs(num_heads_q, num_kv_heads, stress=stress)
+    slots = inputs[1]
     runs = _run_modes(main_kv, inputs, pages_shape)
     _assert_modes_agree(runs)
-    _assert_pages_equal_writer(runs, inputs[1])
-    _report_vs_sink_pack(runs, inputs[1], f"{main_kv} hq{num_heads_q} hkv{num_kv_heads}")
-
-
-@pytest.mark.parametrize("main_kv", ["fp8", "nvfp4"])
-@pytest.mark.parametrize("stress", ["zeros", "group_scale", "saturate"])
-@torch.inference_mode()
-def test_nvfp4_index_k_mode_stress_rows(main_kv, stress):
-    _require_sm107()
-    inputs = _inputs(8, 1, stress=stress)
-    slots = inputs[1]
-    runs = _run_modes(main_kv, inputs)
-    _assert_modes_agree(runs)
     pages_pool = _assert_pages_equal_writer(runs, slots)
-    data, scale = _token_bytes(pages_pool, slots)
+    if stress != "random":
+        data, scale = _token_bytes(pages_pool, slots)
     if stress == "zeros":
         assert torch.count_nonzero(data).item() == 0
         assert bool((scale == E4M3_2_POW_MINUS_9).all())
     elif stress == "group_scale":
         # Groups 4..7 (unrotated) keep their 2^4..2^12 / 2^-12 spread: distinct scale bytes per token.
         assert bool((scale[:, 4:].amax(dim=1) > scale[:, 4:].amin(dim=1)).all())
-    else:
+    elif stress == "saturate":
         assert bool((scale == E4M3_448).any())
-    _report_vs_sink_pack(runs, slots, f"{main_kv} {stress}")
+    label = f"hq{num_heads_q} hkv{num_kv_heads}" if stress == "random" else stress
+    _report_vs_sink_pack(runs, slots, f"{main_kv} {label}")
 
 
 @pytest.mark.parametrize("main_kv", ["nvfp4"])

@@ -129,7 +129,7 @@ int32_t mainGrid()
 //! @param out BF16 [T, H * 2048] with unit last-dim stride and 16-byte aligned rows, written.
 //! @param q8, sf When given, receive out's MXFP8 copy: E4M3 rows [T, numSfKTiles * 128] and their UE8M0 scales in the
 //! 128x4 swizzled layout of trtllm::mxfp8_quantize(out, true), bitwise that quantize (LC2's hand-off).
-//! @param fastPlan DEP_OWNT_FASTPLAN: derive the union's fixed block weights in the plan (false: load them; same
+//! @param fastPlan derive the union's fixed block weights in the plan (false: load them; same
 //! split).
 void minimaxM3Sm107SparseDecodeOwnT(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const& v,
     torch::Tensor const& kBlockScale, torch::Tensor const& vBlockScale, torch::Tensor const& kGlobalScale,

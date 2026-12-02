@@ -10,6 +10,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 __all__ = ["m3_producer"]
 
@@ -115,7 +116,7 @@ class M3Producer(OpWrapper):
         early: bool = True,
         prewait_step_inputs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        q, index_q = torch.ops.trtllm.minimax_m3_sm107_tp2_producer_pw(
+        q, index_q = family_ops().minimax_m3_sm107_tp2_producer_pw(
             packed,
             kv_data,
             kv_scale,

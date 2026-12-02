@@ -22,15 +22,6 @@ def _in_place(name: str) -> None:
     torch.library.register_fake(f"{_NS}::{name}")(_returns_none)
 
 
-def _host_query(name: str) -> None:
-    """Ops that answer a host-side question at setup (workspace sizes, launch shapes); tracing never runs them."""
-
-    def fake(*args, **kwargs):
-        raise NotImplementedError(f"{_NS}::{name} is a setup-time query; call it outside tracing")
-
-    torch.library.register_fake(f"{_NS}::{name}")(fake)
-
-
 def _ctx_residual_rmsnorm_mxfp8_fake(
     inter, residual, weight, eps, write_norm, fp4_global_scale=None, enable_pdl=False
 ):
@@ -113,10 +104,7 @@ torch.library.register_fake(f"{_NS}::minimax_m31_ctx_boundary_normq")(_ctx_bound
 torch.library.register_fake(f"{_NS}::minimax_m31_ctx_boundary_normq_out")(
     _ctx_boundary_normq_out_fake
 )
-_host_query("minimax_m31_ctx_boundary_normq_shape")
 torch.library.register_fake(f"{_NS}::minimax_m31_ctx_boundary_normq_topk")(
     _ctx_boundary_normq_topk_fake
 )
-_host_query("minimax_m31_ctx_boundary_normq_form")
-_host_query("minimax_m31_ctx_boundary_normq_topk_form")
 _in_place("minimax_m31_route_stage")

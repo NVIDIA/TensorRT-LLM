@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the m3_draft_step entry (one fused greedy draft pass: the BF16 draft head, streamed from its lossless
-12-bit coding or as BF16 fragments, the cross-rank argmax and the draft loop's bookkeeping), and its tokens against the
-in-tree drafter's head and greedy draft sampling.
+"""GPU test for the m3_draft_step entry (one fused greedy draft pass: the BF16 draft head, streamed as BF16 fragments,
+the cross-rank argmax and the draft loop's bookkeeping), and its tokens against the in-tree drafter's head and greedy
+draft sampling.
 
 The in-tree path: each rank's LM head shard GEMM (BF16 out), ``LogitsProcessor``'s float cast, then either the argmax
 of the gathered logits (``torch.argmax``) or ``greedy_sample_draft_with_tp_gather``'s per-rank ``torch.max`` and the
 pick among the ranks' (index, value) pairs. The edge cases use integer data, whose fp32 sums are exact in any order,
-so the kernel and the in-tree path see the same BF16 logits and must agree bit for bit; every in-tree comparison runs
-with the coded head (the default) and with the BF16 fragments, and on integer data the coded head's winning keys are
-the BF16 fragments' bit for bit.
+so the kernel and the in-tree path see the same BF16 logits and must agree exactly. The in-tree comparisons run
+the BF16 fragments, which the tp2 target streams. The target runs each pass split over the two locality domains with
+the equal-chunk split (UGPU, EQ_CHUNKS); test_certified_cells holds that pass, like the one-launch pass, to the
+reference and the in-tree tokens.
 """
 
 import warnings
@@ -243,12 +244,53 @@ def _case(spec, seed):
     return _args(x, x_rows, nreq, wf, rank, world, step, g, uc, keys, counters, num_acc, coded)
 
 
+def _eq_buffers(n_tiles: int):
+    return (
+        torch.zeros(n_tiles, 32, 4, dtype=torch.float32, device="cuda"),
+        torch.zeros(n_tiles, dtype=torch.int32, device="cuda"),
+    )
+
+
+def _split_pass(args):
+    """Run the pass as the target does (ops/m3_draft_step: UGPU and EQ_CHUNKS on): two launches, one per locality
+    domain stream, each CTA streaming an equal share of the (tile, chunk) space with the CTA-boundary tiles summed
+    from two partials in bnd. Returns (bnd, bnd_cnt)."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.m3_locality import (  # noqa: E501
+        LocalityMap,
+    )
+
+    n_tiles = args[3].shape[0]
+    bnd, bnd_cnt = _eq_buffers(n_tiles)
+    lm = LocalityMap.get(torch.cuda.current_device())
+    streams = lm.domain_streams()
+    split = max(1, n_tiles // 2)
+    per = min(lm.sms_per_domain, split, n_tiles - split)
+    main = torch.cuda.current_stream()
+    fork = torch.cuda.Event()
+    fork.record(main)
+    for st, lo, hi in ((streams[0], 0, split), (streams[1], split, n_tiles)):
+        st.wait_event(fork)
+        with torch.cuda.stream(st):
+            op(*args[:20], per, False, *args[22:], tile_lo=lo, tile_hi=hi, total_ctas=2 * per, bnd=bnd,
+               bnd_cnt=bnd_cnt)  # fmt: skip
+    for st in streams:
+        done = torch.cuda.Event()
+        done.record(st)
+        main.wait_event(done)
+    return bnd, bnd_cnt
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one_launch", "split_pass"])
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
+def test_certified_cells(cell, split, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     """The bookkeeping is exact on every row (next positions, KV and sequence lengths). Each row's token is the
     in-tree one (this rank's BF16 shard logits from the head's GEMM, their first maximum, against the peers' keys) or
     the row is provably undecidable (check_row); the winning key's index is the token, and its value lies in the
-    token's [lo, hi] (or is the peer's pushed key when a peer wins)."""
+    token's [lo, hi] (or is the peer's pushed key when a peer wins).
+
+    ``split`` runs the pass the target runs (_split_pass): its fp32 sums run in another order, which the per-row rule
+    already covers, and it must leave bnd / bnd_cnt zero for the next call. Its two launches run unvalidated, as the
+    target runs them: is_valid's host reads between them would read the buffers the first launch is writing."""
     args = _case(cell.spec, seed_of(cell.why))
     x, x_rows, nreq, wf, offset, _, counters, uc = args[:8]
     rank, world = args[9], args[10]
@@ -260,13 +302,25 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     w = head_weight(wf, x.shape[1], *args[23:27])
     best, idx = local_argmax(torch.nn.functional.linear(h, w).float(), offset)
     stock = exchange_tokens(make_keys(best, idx), uc, counters, rank, world, MAX_TOKENS)
-    certifying(op)
-    ref = op.reference(*args)
-    op(*args)
-    torch.cuda.synchronize()
-    assert args[6].tolist() == [0, 1] and not bool(args[5].any()), "counters / keys not re-armed"
+    if split:
+        ref = op.reference(*args)
+        bnd, bnd_cnt = _split_pass(args)
+        torch.cuda.synchronize()
+        assert not bool(bnd.any()) and not bool(bnd_cnt.any()), "bnd / bnd_cnt not restored to zero"
+        assert args[6].tolist()[0] == 0 and not bool(args[5].any()), "counters / keys not re-armed"
+    else:
+        certifying(op)
+        ref = op.reference(*args)
+        op(*args)
+        torch.cuda.synchronize()
+        assert args[6].tolist() == [0, 1] and not bool(args[5].any()), (
+            "counters / keys not re-armed"
+        )
     step = args[12]
     others = [c for c in range(args[11].shape[1]) if c != step]
+    # Tolerance: exact; the bookkeeping is integer arithmetic on integer inputs (draft columns, positions, KV and
+    # sequence lengths), and the draft column the pass writes is its own token. The token itself is held to the
+    # per-row rule above (check_row), not compared exactly.
     assert torch.equal(args[11][:, others], ref["draft_out"][:, others])
     assert torch.equal(args[11][:, step], args[13]), "draft_out and ids_next disagree"
     assert torch.equal(args[15], ref["pos_next"])
@@ -307,14 +361,14 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
             )
 
 
-def test_fragments_round_trip() -> None:
-    g = gen(seed_of("fragments"))
-    w = randn((64, 96), g)
+def test_prepare_head_is_the_weight_at_its_vocab_offset() -> None:
+    """prepare_head (at load) streams the BF16 fragments of the shard's weight bit for bit, at rank * rows."""
+    # Tolerance: exact; the fragments are a reorder of the shard's BF16 elements (no arithmetic).
+    w = randn((64, 96), gen(seed_of("fragments")))
     wf = bf16_fragments(w)
     assert wf.shape == (4, 6, 256)
     assert torch.equal(from_fragments(wf), w)
-    head = SimpleNamespace(weight=w, bias=None)
-    prepared = draft_step_kernels.prepare_head(head, 3)  # K 96: no coding, the BF16 fragments
+    prepared = draft_step_kernels.prepare_head(SimpleNamespace(weight=w, bias=None), 3)
     assert not prepared.coded
     assert torch.equal(prepared.wf, wf) and prepared.vocab_offset == 3 * 64 and prepared.weight is w
 
@@ -377,6 +431,12 @@ def _shards(w: torch.Tensor) -> list:
     return [w[r * DRAFT_SHARD : (r + 1) * DRAFT_SHARD].contiguous() for r in range(WORLD)]
 
 
+# Tolerance: exact tokens, because no rounding can differ. The edge cases' heads are integers of magnitude <= 251 in
+# four columns (zero elsewhere) and their rows integers in [-2, 2], so every product and every partial sum is an
+# integer below 2^24 in magnitude, exactly representable in fp32: each fp32 add is exact, in any order, and both the
+# kernel and the in-tree path reach the same exact integer logit. The only rounding is that integer's single
+# round-to-nearest-even conversion to BF16, which has one result, so both sides compare the same BF16 logits; exact
+# ties (including -0 against +0) are then decided by the op's rule, the lowest global id.
 def _assert_stock(w: torch.Tensor, x: torch.Tensor, coded: bool, expect=None) -> None:
     shards = _shards(w)
     gathered, tp_gather = _stock_tokens(shards, x)
@@ -395,27 +455,22 @@ def _ones_rows(nreq: int) -> torch.Tensor:
     return x
 
 
-@pytest.mark.parametrize("coded", [True, False], ids=["coded", "bf16"])
-def test_forced_bf16_ties_take_the_lowest_global_id(coded) -> None:
-    """A head row copied onto every rank that wins every row of ones (logit 244, every other at most 240): the lowest
-    global id must win, inside a shard and across ranks. Then integer rows in [-2, 2], whose logits (up to 480 in
-    magnitude, BF16 spacing 2 above 256) collide often, exactly or after BF16 rounding."""
-    g = gen(seed_of("forced ties"))
+def _forced_ties(g: torch.Generator):
+    """A head row copied onto every rank that wins every row of ones (logit 244, every other at most 240), then
+    integer rows in [-2, 2], whose logits (up to 480 in magnitude, BF16 spacing 2 above 256) collide often, exactly or
+    after BF16 rounding: [(w, x, expected tokens or None)]."""
     w = _integer_head(g)
     win = torch.tensor([61.0, 61.0, 61.0, 61.0], device="cuda").to(torch.bfloat16)
     for gid in (DRAFT_SHARD + 5000, DRAFT_SHARD + 77, DRAFT_SHARD + 9000, 95000):
         w[gid, :4] = win
-    _assert_stock(w, _ones_rows(5), coded, expect=[95000] * 5)
-    # Random integer rows: ties after BF16 rounding happen naturally.
     x = torch.randint(-2, 3, (8, HIDDEN), generator=g, device="cuda").to(torch.bfloat16)
     x[:, 4:] = 0
-    _assert_stock(w, x, coded)
+    return [(w, _ones_rows(5), [95000] * 5), (w, x, None)]
 
 
-@pytest.mark.parametrize("coded", [True, False], ids=["coded", "bf16"])
-def test_signed_zero_maxima_take_the_lowest_global_id(coded) -> None:
+def _signed_zero_maxima(g: torch.Generator):
     """Rows whose maximum is zero: an all-zero head input (every logit +-0) and logits <= 0 with zeros by cancellation
-    on several ranks. -0 and +0 compare equal, so the lowest global id reaching zero wins."""
+    on several ranks; -0 and +0 compare equal."""
     w = torch.zeros((WORLD * DRAFT_SHARD, HIDDEN), dtype=torch.bfloat16, device="cuda")
     w[:, 0] = -1.0
     w[:, 1] = -1.0
@@ -426,7 +481,16 @@ def test_signed_zero_maxima_take_the_lowest_global_id(coded) -> None:
     x[1, :2] = 1.0
     x[2, :2] = 2.0
     x[2, 2] = -1.0  # w[:, 2] is zero: a -0 product on every row
-    _assert_stock(w, x, coded, expect=[0, 49999, 49999])
+    return [(w, x, [0, 49999, 49999])]
+
+
+@pytest.mark.parametrize(
+    "build", [_forced_ties, _signed_zero_maxima], ids=["forced_ties", "signed_zero"]
+)
+def test_ties_take_the_lowest_global_id(build) -> None:
+    """Exact ties of the BF16 logits, inside a shard and across ranks: the lowest global id must win, as in-tree."""
+    for w, x, expect in build(gen(seed_of(f"ties {build.__name__}"))):
+        _assert_stock(w, x, False, expect=expect)
 
 
 @pytest.mark.parametrize(
@@ -440,8 +504,7 @@ def test_signed_zero_maxima_take_the_lowest_global_id(coded) -> None:
     ids=["one_fp32_step", "midpoint", "adjacent_bf16", "rounds_up"],
 )
 @pytest.mark.parametrize("where", ["in_shard", "across_ranks"])
-@pytest.mark.parametrize("coded", [True, False], ids=["coded", "bf16"])
-def test_near_equal_top2_follow_the_bf16_logits(lower, higher, winner, where, coded) -> None:
+def test_near_equal_top2_follow_the_bf16_logits(lower, higher, winner, where) -> None:
     """Top-2 logits one to four fp32 steps apart: the winner is the one the BF16 logits decide (the in-tree logits'
     dtype), not the fp32 sum. The pair sits inside rank 1's shard or on ranks 0 and 1; every other logit is at most
     240 in magnitude."""
@@ -455,7 +518,7 @@ def test_near_equal_top2_follow_the_bf16_logits(lower, higher, winner, where, co
         q, r = divmod(value, 4)  # four integers <= 251, exact in BF16
         w[gid, :4] = torch.tensor([q + (i < r) for i in range(4)], device="cuda").to(torch.bfloat16)
     expect = lo_id if winner == "lower" else hi_id
-    _assert_stock(w, _ones_rows(2), coded, expect=[expect, expect])
+    _assert_stock(w, _ones_rows(2), False, expect=[expect, expect])
 
 
 # ------------------------------------------------------------------ non-integer rows at a BF16 rounding midpoint
@@ -557,8 +620,7 @@ def _check_fused_against_stock(
     ids=["straddle", "straddle_reversed", "on_midpoint", "decided_up", "decided_tie"],
 )
 @pytest.mark.parametrize("where", ["in_shard", "across_ranks"])
-@pytest.mark.parametrize("coded", [True, False], ids=["coded", "bf16"])
-def test_top2_at_a_bf16_midpoint(lower, higher, winner, where, coded) -> None:
+def test_top2_at_a_bf16_midpoint(lower, higher, winner, where) -> None:
     """Non-integer rows whose top-2 fp64 logits sit the given number of FP32 ulps from a BF16 rounding midpoint, inside
     rank 1's shard or on ranks 0 and 1, every other logit far below. The per-row rule holds on every row; outside the
     bound the token is the one the BF16 rounding decides, bit for bit."""
@@ -571,245 +633,44 @@ def test_top2_at_a_bf16_midpoint(lower, higher, winner, where, coded) -> None:
         g, {lo_id: MIDPOINT + lower * FP32_ULP, hi_id: MIDPOINT + higher * FP32_ULP}
     )
     expect = None if winner is None else [lo_id if winner == "lower" else hi_id]
-    _check_fused_against_stock(f"midpoint {where} {lower:+d}/{higher:+d} ulp", w, x, coded, expect)
+    _check_fused_against_stock(f"midpoint {where} {lower:+d}/{higher:+d} ulp", w, x, False, expect)
 
 
-# ------------------------------------------------------------------ the coded head against the BF16 fragments
-
-
-@pytest.mark.parametrize("nreq", [1, 2, 8])
-def test_coded_head_is_the_bf16_head_bit_for_bit(nreq) -> None:
-    """Integer data (fp32 sums exact in any order) with exceptions on both sides of the exponent window: the coded
-    head's winning keys (value and global id) and its bookkeeping are the BF16 fragments' bit for bit, on one rank and
-    across the ranks."""
-    g = gen(seed_of(f"coded vs bf16 {nreq}"))
-    sign = torch.randint(0, 2, (DRAFT_SHARD, HIDDEN), generator=g, device="cuda") * 2 - 1
-    w = (torch.randint(1, 41, (DRAFT_SHARD, HIDDEN), generator=g, device="cuda") * sign).to(
-        torch.bfloat16
-    )
-    # Exceptions on both sides of the window of 1..40: exact zeros, and 2^15 (fp32 sums stay below 2^24).
-    w[::5, ::512] = 0.0
-    w[::13, 7::600] = 32768.0
-    x = torch.randint(-2, 3, (nreq, HIDDEN), generator=g, device="cuda").to(torch.bfloat16)
-    wf_c, cd = _head(w, True)
-    assert cd[1].numel() > 0, "the shard must carry exceptions"
-    wf_b, cb = _head(w, False)
-    outs = []
-    for wf, c in ((wf_c, cd), (wf_b, cb)):
-        args = _args(x, None, nreq, wf, 1, 1, 1, gen(seed_of("bookkeeping")), coded=c)
-        args = list(args)
-        args[9] = 0
-        with validating(op):
-            op(*args)
-        torch.cuda.synchronize()
-        outs.append(args)
-    coded_args, bf16_args = outs
-    for i in (11, 13, 15, 16, 22):  # draft_out, ids_next, pos_next, kv_lens, out_keys
-        assert torch.equal(coded_args[i], bf16_args[i]), i
-    best, idx = local_argmax(torch.nn.functional.linear(x, w).float(), DRAFT_SHARD)
-    assert torch.equal(coded_args[22], make_keys(best, idx)), (
-        "the winning keys are not the in-tree ones"
-    )
-
-
-@pytest.mark.parametrize("nreq", [1, 2, 8])
-def test_tiny_exception_products_are_exact(nreq) -> None:
-    """Weights of 1 (exponent window base 113) with column 0 zero except 2^-30 / 2^-29 on rows 0 / 1, and a one-hot
-    activation on column 0: the exceptions' exact products are the only non-zero logits, so the coded head must pick
-    row 1 with the BF16 head's key bit for bit (a correction against a non-zero placeholder cancels them to 0)."""
-    n, k = 256, 1024
-    w = torch.ones((n, k), dtype=torch.bfloat16, device="cuda")
-    w[:, 0] = 0.0
-    w[0, 0] = 2.0**-30
-    w[1, 0] = 2.0**-29
-    x = torch.zeros((nreq, k), dtype=torch.bfloat16, device="cuda")
-    x[:, 0] = 1.0
-    wf_c, cd = _head(w, True)
-    assert cd[3] == 113
-    keys = []
-    for wf, c in ((wf_c, cd), _head(w, False)):
-        args = _args(x, None, nreq, wf, 0, 1, 1, gen(seed_of("tiny exceptions")), coded=c)
-        with validating(op):
-            op(*args)
-        torch.cuda.synchronize()
-        assert args[13].tolist() == [1] * nreq
-        keys.append(args[22])
-    best, idx = local_argmax(torch.nn.functional.linear(x, w).float(), 0)
-    assert torch.equal(keys[0], keys[1]) and torch.equal(keys[0], make_keys(best, idx))
-
-
-def test_prepare_head_codes_the_shard_and_fails_closed(monkeypatch) -> None:
-    """With the coding on, prepare_head keeps the coded shard when it decodes to the weight bit for bit; a coding
-    that does not is dropped for the BF16 fragments. (The tp2 target ships HEAD_CODED = False.)"""
-    monkeypatch.setattr(draft_step_kernels, "HEAD_CODED", True)
-    g = gen(seed_of("prepare coded"))
-    w = randn((4096, 1024), g, 0.02)
-    head = SimpleNamespace(weight=w, bias=None)
-    prepared = draft_step_kernels.prepare_head(head, 2)
-    assert prepared.coded and prepared.vocab_offset == 2 * 4096 and prepared.weight is w
-    assert torch.equal(head_weight(prepared.wf, 1024, prepared.exc_off, prepared.exc_pos, prepared.exc_w,
-                                   prepared.exp_base), w)  # fmt: skip
-
-    def corrupt(weight, *args, **kwargs):
-        packed, base, exc_off, exc_pos, exc_w = encode_chunked(weight)
-        packed = packed.clone()
-        packed[11] ^= 0x10
-        return packed, base, exc_off, exc_pos, exc_w
-
-    monkeypatch.setattr(draft_step_kernels, "encode_chunked", corrupt)
-    dropped = draft_step_kernels.prepare_head(head, 2)
-    assert not dropped.coded and dropped.exc_off is None
-    assert torch.equal(dropped.wf, bf16_fragments(w))
-
-
-def test_prepare_head_keeps_bf16_when_coding_is_off(monkeypatch) -> None:
-    """HEAD_CODED = False keeps the BF16 fragments even for a shard whose coding would decode bit for bit."""
-    g = gen(seed_of("prepare bf16"))
-    w = randn((4096, 1024), g, 0.02)
-    monkeypatch.setattr(draft_step_kernels, "HEAD_CODED", False)
-    prepared = draft_step_kernels.prepare_head(SimpleNamespace(weight=w, bias=None), 2)
-    assert not prepared.coded and prepared.exc_off is None
-    assert torch.equal(prepared.wf, bf16_fragments(w))
-
-
-def test_guard_refuses_head_rows_past_x() -> None:
-    args = list(_case(op.CELLS[0].spec, 1))
+def _head_rows_past_x(args):
     args[1] = args[1] + 1000
-    with pytest.raises(AssertionError, match="x_rows must index x"):
-        with validating(op):
-            op(*args)
+    return {}
 
 
-def test_guard_refuses_too_few_ctas() -> None:
-    args = list(_case(op.CELLS[1].spec, 2))
+def _too_few_ctas(args):
     args[20] = 8
-    with pytest.raises(AssertionError, match="tiles per CTA"):
-        with validating(op):
-            op(*args)
+    return {}
 
 
-# ------------------------------------------------- one pass as two launches (uGPU, ops/m3_draft_step.UGPU)
-
-
-@pytest.mark.parametrize(
-    "cell",
-    [c for c in op.CELLS if not c.spec["coded"]],
-    ids=[c.why[:44] for c in op.CELLS if not c.spec["coded"]],
-)
-def test_two_launches_per_domain_are_the_one_launch_pass(cell) -> None:
-    """A pass split into two launches (tiles [0, split) and [split, n), one per locality domain stream, the exchange
-    and bookkeeping by the last of both launches' CTAs) writes exactly what the one-launch pass writes: tokens,
-    winning keys, draft columns, next positions, KV and sequence lengths, and re-arms the counters and keys."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_locality import (  # noqa: E501
-        LocalityMap,
-    )
-
-    one = _case(cell.spec, seed_of(cell.why))
-    two = _case(cell.spec, seed_of(cell.why))
-    op(*one)
-    lm = LocalityMap.get(torch.cuda.current_device())
-    streams = lm.domain_streams()
-    n_tiles = two[3].shape[0]
-    split = max(1, n_tiles // 2)
-    per = min(lm.sms_per_domain, split, n_tiles - split)
-    main = torch.cuda.current_stream()
-    fork = torch.cuda.Event()
-    fork.record(main)
-    for st, lo, hi in ((streams[0], 0, split), (streams[1], split, n_tiles)):
-        st.wait_event(fork)
-        with torch.cuda.stream(st):
-            op(*two[:20], per, False, *two[22:], tile_lo=lo, tile_hi=hi, total_ctas=2 * per)
-    for st in streams:
-        done = torch.cuda.Event()
-        done.record(st)
-        main.wait_event(done)
-    torch.cuda.synchronize()
-    for i, name in (
-        (11, "draft_out"),
-        (13, "ids_next"),
-        (15, "pos_next"),
-        (16, "kv_lens"),
-        (22, "out_keys"),
-    ):
-        assert torch.equal(one[i], two[i]), name
-    if one[18] is not None:
-        assert torch.equal(one[18], two[18]), "seq_lens"
-    assert two[6].tolist() == [0, 1] and not bool(two[5].any()), "counters / keys not re-armed"
-
-
-# ----------------------------------------------- equal-chunk split (ops/m3_draft_step.EQ_CHUNKS: bnd / bnd_cnt set)
-
-
-def _eq_buffers(n_tiles: int):
-    return (
-        torch.zeros(n_tiles, 32, 4, dtype=torch.float32, device="cuda"),
-        torch.zeros(n_tiles, dtype=torch.int32, device="cuda"),
-    )
-
-
-@pytest.mark.parametrize(
-    "cell",
-    [c for c in op.CELLS if not c.spec["coded"]],
-    ids=[c.why[:44] for c in op.CELLS if not c.spec["coded"]],
-)
-@pytest.mark.parametrize("launches", [1, 2])
-def test_equal_chunk_split_is_the_whole_tile_pass(cell, launches) -> None:
-    """Each CTA streaming an equal share of the (tile, chunk) space, the CTA-boundary tiles summed from two partials in
-    bnd: the same tokens, winning global ids, draft columns, positions and lengths as whole tiles per CTA (the logits
-    differ at most by the order of fp32 additions: their BF16 keys by at most one ulp), and bnd / bnd_cnt are left
-    zero for the next call, over one launch and over the two per-domain launches."""
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.m3_locality import (  # noqa: E501
-        LocalityMap,
-    )
-
-    whole = _case(cell.spec, seed_of(cell.why))
-    eq = _case(cell.spec, seed_of(cell.why))
-    n_tiles = eq[3].shape[0]
-    bnd, bnd_cnt = _eq_buffers(n_tiles)
-    op(*whole)
-    if launches == 1:
-        op(*eq, tile_lo=0, tile_hi=0, total_ctas=0, bnd=bnd, bnd_cnt=bnd_cnt)
-    else:
-        lm = LocalityMap.get(torch.cuda.current_device())
-        streams = lm.domain_streams()
-        split = max(1, n_tiles // 2)
-        per = min(lm.sms_per_domain, split, n_tiles - split)
-        main = torch.cuda.current_stream()
-        fork = torch.cuda.Event()
-        fork.record(main)
-        for st, lo, hi in ((streams[0], 0, split), (streams[1], split, n_tiles)):
-            st.wait_event(fork)
-            with torch.cuda.stream(st):
-                op(*eq[:20], per, False, *eq[22:], tile_lo=lo, tile_hi=hi, total_ctas=2 * per, bnd=bnd,
-                   bnd_cnt=bnd_cnt)  # fmt: skip
-        for st in streams:
-            done = torch.cuda.Event()
-            done.record(st)
-            main.wait_event(done)
-    torch.cuda.synchronize()
-    for i, name in ((11, "draft_out"), (13, "ids_next"), (15, "pos_next"), (16, "kv_lens")):
-        assert torch.equal(whole[i], eq[i]), name
-    assert torch.equal(key_index(whole[22]), key_index(eq[22])), "winning global ids"
-    if whole[18] is not None:
-        assert torch.equal(whole[18], eq[18]), "seq_lens"
-    assert not bool(bnd.any()) and not bool(bnd_cnt.any()), "bnd / bnd_cnt not restored to zero"
-    assert eq[6].tolist()[0] == 0 and not bool(eq[5].any()), "counters / keys not re-armed"
-
-
-def test_guard_refuses_an_equal_chunk_split_below_a_tile_per_cta() -> None:
-    """With fewer tiles than CTAs a tile could gather three partials; the op refuses the split."""
-    spec = dict(op.CELLS[0].spec)
-    args = _case(spec, 7)
+def _equal_chunks_below_a_tile_per_cta(args):
     n_tiles = args[3].shape[0]
     bnd, bnd_cnt = _eq_buffers(n_tiles)
-    with pytest.raises(RuntimeError, match="a tile per CTA"):
-        op(
-            *args[:20],
-            n_tiles + 1,
-            *args[21:],
-            tile_lo=0,
-            tile_hi=0,
-            total_ctas=0,
-            bnd=bnd,
-            bnd_cnt=bnd_cnt,
-        )
+    args[20] = n_tiles + 1
+    return dict(tile_lo=0, tile_hi=0, total_ctas=0, bnd=bnd, bnd_cnt=bnd_cnt)
+
+
+@pytest.mark.parametrize(
+    "cell_index, seed, edit, validate, error, match",
+    [
+        # Head rows past x would read past the activation.
+        (0, 1, _head_rows_past_x, True, AssertionError, "x_rows must index x"),
+        # More weight tiles per CTA than the kernel holds.
+        (1, 2, _too_few_ctas, True, AssertionError, "tiles per CTA"),
+        # With fewer tiles than CTAs a tile could gather three partials of the equal-chunk split.
+        (0, 7, _equal_chunks_below_a_tile_per_cta, False, RuntimeError, "a tile per CTA"),
+    ],
+    ids=["head_rows_past_x", "too_few_ctas", "equal_chunks_below_a_tile_per_cta"],
+)
+def test_guard_refuses(cell_index, seed, edit, validate, error, match) -> None:
+    args = list(_case(op.CELLS[cell_index].spec, seed))
+    kwargs = edit(args)
+    with pytest.raises(error, match=match):
+        if validate:
+            with validating(op):
+                op(*args, **kwargs)
+        else:
+            op(*args, **kwargs)

@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code as minimax_m3_1_flash_nvfp4__sm_107__tp8/ops/gemm/m3_draft_lowm.py except the split-K
+# kernel module it compiles (the M3 kernels/gemm/m3_lowm_splitk here, that ModelCore's own kernels/m3_lowm_splitk
+# there); not merged because the two split-K kernels differ (see their headers).
 """BF16 x BF16 -> BF16 low-M GEMM of the Eagle3 drafter's linears at fixed FlashInfer tactics (SM10x)."""
 
 from __future__ import annotations
@@ -98,7 +101,7 @@ class M3DraftLowM(OpWrapper):
             run_direct_dense(x, weight.t(), out, use_pdl, DirectTactic(*tactic))
         elif own_splitk:
             # This target's copy of the split-K kernel (ops/m3_lowm_splitk): bit for bit FlashInfer's; with ``ar``
-            # it also pushes the rows into a drafter boundary all-reduce (modeling's DRAFT_AR_PUSH).
+            # it also pushes the rows into a drafter boundary all-reduce (modeling's M3Eagle3Draft.arm_push).
             from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.gemm.m3_lowm_splitk import (
                 SplitKTactic,
                 run_splitk_dense,

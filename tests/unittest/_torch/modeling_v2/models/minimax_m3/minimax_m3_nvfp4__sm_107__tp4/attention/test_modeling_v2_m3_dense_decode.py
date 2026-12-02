@@ -13,9 +13,6 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (  # noqa: E501
-    modeling as dispatch,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.m3_dense_decode import (  # noqa: E501
     CAPPED,
     HEAD_DIM,
@@ -125,30 +122,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
         assert_within_ulp(out, uncapped, element_ulp=4.0, rms_ulp=1.0)
 
 
-@pytest.mark.skipif(
-    not dispatch.DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH,
-    reason="the TP4 SM 10.7 target has no dense-decode cap until one is measured and certified on Rubin",
-)
-def test_the_cap_is_the_dispatch_constant() -> None:
-    """The entry's capped cells run at the split the target hands trtllm-gen at one request, and the in-tree step
-    resolves the cap from the attention module only at the request counts it names."""
-    # Only targets with a certified cap need this optional backend helper.
-    # Keep its import behind the existing cap-availability skip.
-    from tensorrt_llm._torch.attention.backends.fmha.msa_decode import dense_decode_max_seq_len
-
-    assert dict(dispatch.DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH) == {1: CAPPED}
-    attn = type(
-        "Attn",
-        (),
-        {"dense_decode_max_seq_len_by_batch": dispatch.DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH},
-    )()
-    assert dense_decode_max_seq_len(attn, MODEL_MAX, 1) == CAPPED
-    assert dense_decode_max_seq_len(attn, MODEL_MAX, 2) == MODEL_MAX
-    assert dense_decode_max_seq_len(attn, 4096, 1) == 4096
-    assert dense_decode_max_seq_len(object(), MODEL_MAX, 1) == MODEL_MAX
-
-
 def test_guard_refuses_more_requests_than_the_counters() -> None:
+    """The multi-CTA KV counters are sized for max_num_requests: more requests overrun them."""
     q, manager, block_table, seq_lens = _inputs((3000, 3000), 1, 3)
     args = list(_args(q, manager, block_table, seq_lens, 1, CAPPED))
     args[9] = 1

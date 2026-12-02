@@ -22,9 +22,10 @@ The deployment is the one the targets route (``models/minimax_m3/routing.py``): 
 (GB300, 4 or 8 ranks) or sm_107 (Rubin, 2, 4 or 8 ranks), tensor-parallel attention and experts, the MiniMax-M3 MSA
 sparse attention with the fused five-way QKV/index projection, an FP8 indexer and an NVFP4 KV cache.
 ``_MiniMaxM3Target`` runs GSM8K without speculation and with one-model Eagle3, where a chat-GSM8K acceptance probe
-also guards the drafter (accuracy alone does not notice a corrupted draft KV). On the sm_107 targets the run without
-speculation uses fullgraph piecewise prefill CUDA graphs, the context-server compile setup of the VR200 serving
-configs. Each target subclass sets only its TP size.
+also guards the drafter (accuracy alone does not notice a corrupted draft KV). The probe's acceptance length is checked
+against the model owner's floor registered in ``references/acceptance_length.yaml`` under the target's
+``ACCEPTANCE_KEY``. On the sm_107 targets the run without speculation uses fullgraph piecewise prefill CUDA graphs, the
+context-server compile setup of the VR200 serving configs. Each target subclass sets its TP size and its key.
 """
 
 import json
@@ -49,7 +50,7 @@ from tensorrt_llm.llmapi import (
 from tensorrt_llm.quantization import QuantAlgo
 
 from ....conftest import llm_models_root
-from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness
+from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length
 from .._env import scoped_env_overrides
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
@@ -61,10 +62,6 @@ skip_not_sm107 = pytest.mark.skipif(
     get_sm_version() != 107,
     reason="these MiniMax-M3 modeling_v2 targets are certified on sm_107 only",
 )
-
-# The chat-GSM8K acceptance floors on an NVFP4 KV cache.
-MIN_ACCEPTANCE_RATE = 0.78
-MIN_ACCEPTANCE_LENGTH = 3.3
 
 # The prefill buckets of the VR200 MiniMax-M3 context servers.
 PIECEWISE_CAPTURE_NUM_TOKENS = [256, 384, 512, 1024, 2048, 4096, 6144, 8192]
@@ -86,6 +83,8 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/MiniMax-M3-NVFP4"
     EAGLE_PATH = f"{llm_models_root()}/MiniMax-M3-EAGLE3-GQA"
     TP = 4
+    # The key of this target's Eagle3 acceptance-length floor in references/acceptance_length.yaml.
+    ACCEPTANCE_KEY: str = ""
 
     @contextmanager
     def _llm(self, eagle3: bool, piecewise: bool = False) -> Iterator[LLM]:
@@ -133,13 +132,19 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
             yield llm
 
     def _gsm8k(self, eagle3: bool, piecewise: bool = False) -> None:
+        """GSM8K; with Eagle3 also the acceptance probe in the same load, both failures reported at the end."""
+        failures = []
         with self._llm(eagle3, piecewise) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
             if not eagle3:
+                task.evaluate(llm)
                 return
+            try:
+                task.evaluate(llm)
+            except AssertionError as e:
+                failures.append(f"GSM8K: {e}")
             from datasets import load_dataset
 
             questions = [
@@ -154,14 +159,17 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
             _drain_spec_stats(llm)
             llm.generate(prompts, SamplingParams(max_tokens=512, temperature=0))
             drafted, accepted, steps = _drain_spec_stats(llm)
-            assert steps > 0, "no speculative iterations recorded"
+        if steps == 0:
+            failures.append("acceptance: no speculative iterations recorded")
+        else:
+            # Each drafting request proposes max_draft_len (3) tokens (drafted = 3 x steps in every run of these
+            # targets), so rate = (length - 1) / 3: the yaml's length floor also bounds the rate, printed only.
             rate, length = accepted / drafted, 1 + accepted / steps
             print(
                 f"MiniMax-M3 tp{self.TP} Eagle3 chat-GSM8K acceptance: rate={rate:.3f}, length={length:.3f}"
             )
-            assert rate > MIN_ACCEPTANCE_RATE, (
-                f"acceptance rate {rate:.3f} <= {MIN_ACCEPTANCE_RATE}"
-            )
-            assert length > MIN_ACCEPTANCE_LENGTH, (
-                f"acceptance length {length:.3f} <= {MIN_ACCEPTANCE_LENGTH}"
-            )
+            try:
+                assert_acceptance_length(self.ACCEPTANCE_KEY, length)
+            except AssertionError as e:
+                failures.append(f"acceptance: {e}")
+        assert not failures, "\n".join(failures)

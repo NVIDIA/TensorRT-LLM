@@ -13,7 +13,7 @@ int32 results in one launch:
 
 ``msa_kv_update`` is the target's ``MsaKvUpdate`` (``tensorrt_llm._torch.pyexecutor.runtime_hooks``): the MSA
 metadata calls it with its own buffers and falls back to the torch formulation when it returns False. The kernel is
-``torch.ops.trtllm.minimax_m3_msa_kv_update``, called through this target's ``msa_kv_update`` entry.
+``family_ops().minimax_m3_msa_kv_update``, called through this target's ``msa_kv_update`` entry.
 """
 
 from typing import Optional

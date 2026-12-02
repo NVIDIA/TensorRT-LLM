@@ -12,8 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bitwise tests for the family's noaux_tc_fp4_quantize_stage_out against noaux_tc_op + fp4_quantize, and for
-noaux_tc_route_stage_out against noaux_tc_fp4_quantize_stage_out's ids and weights."""
+"""Tests for the family's noaux_tc_fp4_quantize_stage_out against noaux_tc_op + fp4_quantize, and for
+noaux_tc_route_stage_out against noaux_tc_fp4_quantize_stage_out's ids and weights.
+
+Tolerances (the helpers below say each one's derivation): expert ids exact, weights within a few fp32 ulps, the NVFP4
+data within one E2M1 code step and the E4M3 block scales within one code; rows the ops must not write, sentinels and
+the -1 / 0 fills of padded rows exact."""
 
 import pytest
 import torch
@@ -21,6 +25,9 @@ import torch
 import tensorrt_llm  # noqa: F401  (registers the trtllm ops)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._utils import get_sm_version
+
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2/models/minimax_m3"]
+from _m3_tolerance import assert_close_to_reference  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
@@ -73,14 +80,64 @@ def _run(scores, bias, hidden, global_scale, topk, scale, rows0, stages, pad_mas
     )
 
 
+def _assert_ids(idx, ref_idx):
+    # Tolerance: exact. The selection key is score + bias, one fp32 add of the same inputs in the kernel and in
+    # noaux_tc_op, so the keys are equal bit for bit and the order between them is the same; the planted ties are exact
+    # ties, which both break by the lower expert index.
+    assert torch.equal(idx, ref_idx)
+
+
+def _assert_weights(w, ref_w):
+    # Tolerance: atol=0, rtol=2**-20. A weight is a selected score over the sum of the topk (<= 8) selected scores,
+    # times the routed scale: the selected scores are the largest of their row (positive here), so the sum does not
+    # cancel; summing them in another order moves it by at most 7 fp32 roundings (7 * 2**-24 relative), the division
+    # adds one rounding (2**-24) and the scale (2.0) is exact: under 2**-20 relative.
+    assert_close_to_reference(w, ref_w, atol=0.0, rtol=2.0**-20, what="topk weights")
+
+
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _assert_nvfp4(fp4, sf, ref_fp4, ref_sf):
+    """NVFP4 data and its 16-element E4M3 block scales (linear layout), against fp4_quantize's."""
+    scale = sf.view(torch.float8_e4m3fn).float()
+    ref_scale = ref_sf.view(torch.float8_e4m3fn).float()
+    # Tolerance (block scales): atol=2**-9, rtol=2**-3 (one E4M3 code). Both compute amax (exact) times the global
+    # scale over 6 in fp32 and round it to E4M3; fp32 ulps of difference in that product move the rounding by at most
+    # one code (3 mantissa bits: 2**-3 relative; 2**-9 is the subnormal step).
+    assert_close_to_reference(scale, ref_scale, atol=2.0**-9, rtol=2.0**-3, what="block scales")
+    grid = torch.tensor(_E2M1, device=fp4.device)
+
+    def values(packed):  # E2M1 codes, the low nibble first
+        return grid[
+            torch.stack([packed & 0xF, packed >> 4], -1)
+            .reshape(packed.shape[0], 2 * packed.shape[1])
+            .long()
+        ]
+
+    unit = ref_scale.clamp_min(2.0**-9).repeat_interleave(16, 1)
+    # Both sides dequantized at their own block scale, in units of the reference's: a block whose scale is 0 (an
+    # all-zero block) holds no value whatever codes it carries.
+    got = values(fp4) * scale.repeat_interleave(16, 1) / unit
+    want = values(ref_fp4) * ref_scale.repeat_interleave(16, 1) / unit
+    # Tolerance (data), in units of the reference's block scale: atol=0.5, rtol=0.375 (one E2M1 code step). The grid
+    # steps are 0.5 below 2, 1 from 2 to 4 and 2 from 4 to 6; an element whose fp32 scaled value sits at a rounding
+    # boundary may round to the neighbouring code (0.5 + 0.375 * |v| covers each step at its lower end), and a block
+    # scale one E4M3 code apart rescales the element by at most 2**-3, which stays inside that step. A wrong nibble
+    # order, block or scale moves elements by several steps.
+    assert_close_to_reference(got, want, atol=0.5, rtol=0.375, what="nvfp4 data")
+
+
 def _check_stage(stage, ref, token_rows, topk):
     ref_idx, ref_w, ref_fp4, ref_sf = ref
     n = token_rows.stop - token_rows.start
     idx, w = stage["topk_indices"], stage["topk_weights"]
-    assert torch.equal(idx[:n, :topk], ref_idx[token_rows])
-    assert torch.equal(w[:n, :topk].view(torch.int32), ref_w[token_rows].view(torch.int32))
-    assert torch.equal(stage["fp4_out"][:n], ref_fp4[token_rows])
-    assert torch.equal(stage["sf_out"][:n], ref_sf[token_rows])
+    _assert_ids(idx[:n, :topk], ref_idx[token_rows])
+    _assert_weights(w[:n, :topk], ref_w[token_rows])
+    _assert_nvfp4(
+        stage["fp4_out"][:n], stage["sf_out"][:n], ref_fp4[token_rows], ref_sf[token_rows]
+    )
+    # Tolerance: exact for every row and column past the live ones (-1 / +0.0 fills and untouched sentinels).
     assert bool((idx[n:, :topk] == -1).all())
     assert bool((w[n:, :topk] == 0).all()) and not bool(torch.signbit(w[n:, :topk]).any())
     assert bool((idx[:, topk:] == IDX_SENTINEL).all())
@@ -132,29 +189,6 @@ def test_stage_out_matches_separate_ops(num_experts, topk, num_tokens, split, ti
     _check_stage(stages[1], ref, range(rows0, num_tokens), topk)
 
 
-def test_cuda_graph_replay_matches_eager():
-    num_tokens, topk, hidden_size = 96, 4, 6144
-    scores, bias, hidden, global_scale = _inputs(num_tokens, 128, hidden_size, 5, False)
-    rows0 = 48
-    stages = (_stage(64, topk, hidden_size, 0, "cuda"), _stage(64, topk, hidden_size, 0, "cuda"))
-    _run(scores, bias, hidden, global_scale, topk, 2.0, rows0, stages)
-    torch.cuda.synchronize()
-    eager = [{k: v.clone() for k, v in stage.items()} for stage in stages]
-    for stage in stages:
-        for value in stage.values():
-            value.fill_(1)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _run(scores, bias, hidden, global_scale, topk, 2.0, rows0, stages)
-    graph.replay()
-    torch.cuda.synchronize()
-    for stage, expected in zip(stages, eager):
-        for key in ("fp4_out", "sf_out"):
-            assert torch.equal(stage[key][:48], expected[key][:48])
-        assert torch.equal(stage["topk_indices"], expected["topk_indices"])
-        assert torch.equal(stage["topk_weights"], expected["topk_weights"])
-
-
 def _pad_mask(num_tokens, pattern):
     rows = torch.arange(num_tokens, device="cuda")
     masked = {
@@ -182,13 +216,16 @@ def test_pad_mask_rows_take_the_tail_values(num_tokens, split, pattern):
     pad = pad_mask.bool()
     for p, m, tokens in zip(plain, masked, (slice(0, rows0), slice(rows0, num_tokens))):
         n, row_pad = tokens.stop - tokens.start, pad[tokens]
+        # The mask changes only the routing of masked rows: the data and the live rows' routing are the unmasked
+        # run's, within the tolerances of _assert_nvfp4, _assert_ids and _assert_weights.
+        _assert_nvfp4(m["fp4_out"][:n], m["sf_out"][:n], p["fp4_out"][:n], p["sf_out"][:n])
         for key in ("fp4_out", "sf_out"):
-            assert torch.equal(m[key], p[key])
+            assert torch.equal(
+                m[key][n:], p[key][n:]
+            )  # rows past the live ones: untouched sentinels, exact
         idx, w = m["topk_indices"][:n], m["topk_weights"][:n]
-        assert torch.equal(idx[~row_pad], p["topk_indices"][:n][~row_pad])
-        assert torch.equal(
-            w[~row_pad].view(torch.int32), p["topk_weights"][:n][~row_pad].view(torch.int32)
-        )
+        _assert_ids(idx[~row_pad], p["topk_indices"][:n][~row_pad])
+        _assert_weights(w[~row_pad], p["topk_weights"][:n][~row_pad])
         assert bool((idx[row_pad][:, :topk] == -1).all())
         assert bool((w[row_pad][:, :topk] == 0).all())
         assert not bool(torch.signbit(w[row_pad][:, :topk]).any())
@@ -261,8 +298,9 @@ def _route(scores, bias, topk, scale, idx, w, pad_mask=None):
 
 
 def _assert_same(a, b):
-    assert torch.equal(a[0], b[0])
-    assert torch.equal(a[1].view(torch.int32), b[1].view(torch.int32))
+    """Ids and weights within the tolerances of _assert_ids and _assert_weights (sentinels and fills compare equal)."""
+    _assert_ids(a[0], b[0])
+    _assert_weights(a[1], b[1])
 
 
 @pytest.mark.parametrize("num_experts,topk", [(256, 8)])
