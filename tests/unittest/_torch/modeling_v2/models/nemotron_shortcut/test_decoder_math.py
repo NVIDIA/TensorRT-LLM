@@ -265,13 +265,13 @@ def test_prefill_retains_the_clamped_state():
     reason="requires SM100 or SM103 NVFP4 paged attention",
 )
 def test_native_nvfp4_kv_continuation_across_pages():
-    from tensorrt_llm._torch.modeling_v2.catalog.attention.qsa_paged_kv_store_nvfp4 import (
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
         qsa_paged_kv_store_nvfp4,
     )
-    from tensorrt_llm._torch.modeling_v2.catalog.attention.qsa_paged_sparse_gqa_nvfp4 import (
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
         qsa_paged_sparse_gqa_nvfp4,
     )
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan
 
     page_size, head_dim, query_heads = 32, 256, 8
     with torch.device("cuda"):

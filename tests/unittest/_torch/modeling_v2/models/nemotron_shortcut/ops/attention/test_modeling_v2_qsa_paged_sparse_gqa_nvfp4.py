@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the qsa_paged_sparse_gqa_nvfp4 catalog entry.
+"""GPU test for the Nemotron shortcut qsa_paged_sparse_gqa_nvfp4 operation.
 
 The paged state is real: one NVFP4 pool as the QSA cache manager serves it --
 e2m1 data `[pages, 2, kv, tpb, D/2]` and e4m3 block scales `[pages, 2, kv, tpb,
@@ -23,12 +23,14 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import triton_qsa_paged_sparse_gqa
-from tensorrt_llm._torch.modeling_v2.catalog.attention import qsa_paged_sparse_gqa_nvfp4 as _entry
-from tensorrt_llm._torch.modeling_v2.catalog.attention.qsa_paged_sparse_gqa_nvfp4 import (
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention import (
+    qsa_paged_sparse_gqa_nvfp4 as _entry,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4 as op,
 )
 
-__extra_import_path__ = [".."]
+__extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_sparse_gqa_nvfp4 requires a CUDA device"
