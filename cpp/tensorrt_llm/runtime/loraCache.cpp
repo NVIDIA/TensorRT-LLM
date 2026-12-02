@@ -891,8 +891,7 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
             taskValue->loaded = true;
             if (taskValue->done && taskValue->inProgress)
             {
-                mInProgressTasks.erase(taskValue->it);
-                mDoneTasks.push_front(taskId);
+                mDoneTasks.splice(mDoneTasks.begin(), mInProgressTasks, taskValue->it);
                 taskValue->it = mDoneTasks.begin();
                 taskValue->inProgress = false;
             }
