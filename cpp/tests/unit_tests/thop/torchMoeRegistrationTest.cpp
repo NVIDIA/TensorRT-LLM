@@ -102,8 +102,9 @@ TEST(TorchMoeRegistration, ExcludesUnrelatedOperators)
 
 TEST(TorchMoeRegistration, CustomClasses)
 {
-    for (auto const* name : {"FusedMoeRunner", "FP8BlockScaleMoERunner", "FP4BlockScaleMoERunner",
-             "FP8FP4BlockScaleMoERunner", "Bf16MxE2m1BlockScaleMoERunner", "MxE4m3MxE2m1BlockScaleMoERunner"})
+    for (auto const* name : {"Bf16MoERunner", "EagerMoeWorkspaceScope", "MoeRebalanceTmaState", "FusedMoeRunner",
+             "FP8BlockScaleMoERunner", "FP4BlockScaleMoERunner", "FP8FP4BlockScaleMoERunner",
+             "Bf16MxE2m1BlockScaleMoERunner", "MxE4m3MxE2m1BlockScaleMoERunner"})
     {
         EXPECT_NE(torch::getCustomClass(std::string("__torch__.torch.classes.trtllm.") + name), nullptr) << name;
     }

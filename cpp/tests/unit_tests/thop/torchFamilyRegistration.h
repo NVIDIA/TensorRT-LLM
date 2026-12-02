@@ -26,7 +26,7 @@ struct TorchRegistration
 {
     char const* name;
     c10::DispatchKey dispatch;
-    bool hasSchema;
+    bool hasSchema{true};
     bool hasKernel{true};
     char const* overload{""};
 };
@@ -38,7 +38,11 @@ inline void expectTorchRegistrations(std::span<TorchRegistration const> registra
     {
         c10::OperatorName const name{registration.name, registration.overload};
         auto const op = dispatcher.findOp(name);
-        ASSERT_TRUE(op.has_value()) << name;
+        EXPECT_TRUE(op.has_value()) << name;
+        if (!op.has_value())
+        {
+            continue;
+        }
         EXPECT_EQ(dispatcher.findSchema(name).has_value(), registration.hasSchema) << name;
         EXPECT_EQ(op->hasKernelForDispatchKey(registration.dispatch), registration.hasKernel) << name;
     }

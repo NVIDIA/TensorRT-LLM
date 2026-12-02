@@ -78,8 +78,10 @@ if(${BUILD_PYT})
       set(family_target tllm::torch_attention)
     elseif(family STREQUAL "Moe")
       set(family_target tllm::torch_moe)
-    else()
+    elseif(family STREQUAL "Distributed")
       set(family_target tllm::torch_distributed)
+    else()
+      message(FATAL_ERROR "Unknown Torch registration family: ${family}")
     endif()
     add_tllm_gtest(
       torch${family}RegistrationTest
