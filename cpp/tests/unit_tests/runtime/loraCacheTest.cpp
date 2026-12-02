@@ -405,12 +405,29 @@ TEST_F(LoraCacheTest, evictionPreservesCacheOnFailure)
     EXPECT_EQ(cache.determineNumPages(1), 2);
     EXPECT_EQ(cache.determineNumPages(2), 1);
 
+    // One page remains available: a 1-page task fits exactly, a 2-page task does not.
+    std::vector<int32_t> onePageConfig{mModelConfig->getLoraModules().at(0).value(), 0, 1};
+    TensorPtr onePageKeys = ITensor::wrap(onePageConfig, ITensor::makeShape({1, 3}));
+    std::vector<int32_t> twoPageConfig{
+        mModelConfig->getLoraModules().at(0).value(), 0, 1, mModelConfig->getLoraModules().at(1).value(), 0, 1};
+    TensorPtr twoPageKeys = ITensor::wrap(twoPageConfig, ITensor::makeShape({2, 3}));
+    EXPECT_TRUE(cache.fits(onePageKeys));
+    EXPECT_FALSE(cache.fits(twoPageKeys));
+
     // Retry the same task ID: the last candidate now supplies exactly enough pages.
     putSyntheticTask(cache, 3, 2);
     EXPECT_TRUE(cache.isLoaded(3));
     EXPECT_EQ(cache.determineNumPages(3), 2);
     EXPECT_TRUE(cache.isLoaded(1));
     EXPECT_FALSE(cache.has(2));
+    EXPECT_FALSE(cache.fits(onePageKeys));
+
+    // Failing copyTask into an undersized device cache restores host task state cleanly.
+    LoraCachePageManagerConfig smallDevConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 1, 1, 1, 64, 1);
+    LoraCache smallDevCache(smallDevConfig, *mModelConfig, *mWorldConfig, *mManager);
+    EXPECT_THROW(cache.copyTask(1, smallDevCache, false), std::runtime_error);
+    EXPECT_TRUE(cache.isLoaded(1));
+    EXPECT_FALSE(smallDevCache.has(1));
 }
 
 TEST_F(LoraCacheTest, splitTransposeCpu)

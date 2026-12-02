@@ -885,12 +885,19 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
     catch (std::runtime_error& e)
     {
         {
-            std::lock_guard<std::mutex> lk(deviceCache.mCacheMutex);
+            std::scoped_lock lk(mCacheMutex, deviceCache.mCacheMutex);
             deviceCache.mInProgressTasks.erase(otherTaskValue->it);
             deviceCache.mCacheMap.erase(taskId);
             taskValue->loaded = true;
-            throw std::runtime_error("Couldn't claim pages during copyTask -- " + std::string(e.what()));
+            if (taskValue->done && taskValue->inProgress)
+            {
+                mInProgressTasks.erase(taskValue->it);
+                mDoneTasks.push_front(taskId);
+                taskValue->it = mDoneTasks.begin();
+                taskValue->inProgress = false;
+            }
         }
+        throw std::runtime_error("Couldn't claim pages during copyTask -- " + std::string(e.what()));
     }
 
     auto oldToNewPageIds = copyTaskMapPages(*otherTaskValue, *taskValue, newPageIds, deviceCache);
@@ -967,7 +974,7 @@ bool LoraCache::fits(TensorPtr config) const
         std::lock_guard<std::mutex> lk(mPagesMutex);
         availablePages = mCachePageManager->numAvailablePages();
     }
-    return neededPages < availablePages;
+    return neededPages <= availablePages;
 }
 
 std::string to_string(LoraCache::TaskLayerModuleConfig const& v)
