@@ -16,7 +16,7 @@
 """Memory descriptors and logical completion for mixed host/device KV handoffs."""
 
 import threading
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -205,6 +205,9 @@ def test_registration_separates_memory_types_and_device_ids() -> None:
         _kv_registered_mem=[],
         _kv_segments=None,
     )
+    # The real (de)registration helpers, which _register_kv_cache goes through.
+    for name in ("_kv_agent_usable", "_register_kv_memory"):
+        setattr(worker, name, MethodType(getattr(transfer_mod.TransferWorker, name), worker))
     transfer_mod.TransferWorker._register_kv_cache(worker)
     assert [d.type for d in worker._registered_mem] == ["VRAM", "DRAM"]
     for desc in worker._registered_mem:
