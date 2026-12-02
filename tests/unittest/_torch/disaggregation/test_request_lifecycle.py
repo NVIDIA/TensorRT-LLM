@@ -245,6 +245,23 @@ def test_pp_consensus_does_not_override_a_remaining_owner(owner: str) -> None:
     assert request.py_request_pp_termination_agreed
 
 
+def test_connector_only_save_retries_deferred_teardown() -> None:
+    executor, mocks = _executor()
+    mocks.resource_manager.resource_managers = {}
+    transfers = AsyncTransferManager(mocks.resource_manager, should_store_blocks=False)
+    executor.async_transfer_manager = transfers
+    request = _request()
+    transfers.start_transfer(request)
+    executor._terminate_request(request)
+    mocks.resource_manager.free_resources.assert_not_called()
+
+    executor._release_transfer(request)
+
+    mocks.resource_manager.free_resources.assert_called_once_with(request)
+    assert request.py_request_terminated
+    assert not transfers.requests_in_transfer()
+
+
 def test_pp_recompute_requires_new_termination_consensus() -> None:
     executor, mocks = _executor()
     request = _request()
