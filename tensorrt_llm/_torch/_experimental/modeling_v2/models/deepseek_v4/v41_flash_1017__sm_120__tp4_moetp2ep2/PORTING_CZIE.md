@@ -207,16 +207,44 @@ each would need TensorRT-LLM scheduler or executor work.
 
 The README's served config targets batch 8. For the czie workload, serve with:
 - `max_batch_size: 128`;
-- `cuda_graph_config: {batch_sizes: [1, 2, 4, 8, 16, 32, 128], enable_padding: true}`.
+- `cuda_graph_config: {batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128], enable_padding: true}`.
 
 The ported decode paths serve 9..128 rows and are warmed at those graph sizes before capture (see Warm-up).
 
-## Verification still owed
+## Verification (2026-12-02, commit 1a1f4527c)
 
-Nothing here has run on a GPU yet; the integration was checked statically only (`py_compile`, a
-cross-module name check, no new environment reads). Each area note lists its unit tests, which are GPU-skipped
-mirrors of czie's checks. Before serving:
-1. build `th_modeling_v2_deepseek_v4`;
-2. run the target's unit tests on SM120;
-3. run GSM8K-200 against the czie reference (197/200);
-4. run a c8/c32/c128 sweep against both this target's previous head and czie main.
+Four RTX PRO 6000 (SM120), TP4 with MoE TP2 x EP2, the README's c8 / c32 / c128 block, `max_num_tokens` 8192,
+KV fraction 0.5.
+
+- **Unit tests:** the target's 248 pass; each new kernel is bitwise against its reference.
+- **GSM8K:** full test split 1276 / 1319 (96.7%). czie's seeded 200 sample (seed 0) is 195 / 200, the same as
+  czie 217fcdc measured with the same client on the same night. Both use czie's zero-shot client, token-id
+  prompts and greedy decoding.
+- **Needle retrieval:** held-out set at the workload shape, 24 / 24.
+
+Serving: the 32k-cached-prefix / 2k-unique / 256-output workload on smc521ge-0051, alone on the node.
+Mean over measured requests in ms:
+
+| | c1 | c2 | c4 | c8 | c16 | c32 | c64 | c128 |
+|---|---|---|---|---|---|---|---|---|
+| TPOT | 4.88 | 5.97 | 7.28 | 10.02 | 14.07 | 22.37 | 35.25 | 63.84 |
+| TTFT | 164 | 333 | 446 | 735 | 998 | 1328 | 2266 | 4688 |
+
+Against the previous head (11-17, `max_batch_size` 16, EP4): c8 TPOT 12.53 -> 10.02 ms (20% faster), c16
+20.88 -> 14.07 ms (33% faster). c32 and above queued at batch 16 there, so there is no comparable number.
+
+Against czie 217fcdc (same workload, czie's own client, c8 / c32 / c128 TPOT 8.46 / 19.42 / 43.89 ms, TTFT
+484 / 1462 / 5477 ms):
+- TPOT is 18% / 15% / 45% slower.
+- TTFT is slower at c8 and faster at c32 / c128.
+
+The c128 gap is mostly czie's engine-level step composition (burst DP, admission coalescing, TBO; see
+above), which a modeling_v2 target does not own.
+
+Memory: the GPU run found three per-rank costs that this port removed:
+- the czie ports' raw expert-scale copy (-4.3 GiB, now read swizzled in place);
+- the SM12x FlashInfer chain's re-laid scale copy (-4.3 GiB, same);
+- the shared CSA2 backend's per-layer, per-shape Cake decode scratch: 6.6 GiB at c32, now one bounded
+  cache for all layers.
+
+The CSA2 indexer's short-sequence select-all now runs in bounded row chunks. Weights are 73.4 GiB per rank.
