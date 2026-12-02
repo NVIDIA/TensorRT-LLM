@@ -18,6 +18,8 @@ reports the out-of-memory errors it catches, and unregisters when it stops."""
 import contextlib
 import os
 import queue
+import threading
+import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -189,6 +191,29 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         assert reports[1]["status"] == "unavailable"
         assert "not registered" in reports[1]["reason"]
 
+        # Concurrent gather respects its own timeout budget even while the lock is held.
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_lock():
+            with gatherer._lock:
+                lock_held.set()
+                release_lock.wait(5.0)
+
+        holder = threading.Thread(target=_hold_lock)
+        holder.start()
+        assert lock_held.wait(2.0)
+        try:
+            t0 = time.monotonic()
+            bounded = gatherer.gather(timeout=0.05)
+            assert time.monotonic() - t0 < 1.0
+            assert all(
+                r["status"] == "unavailable" and "no report within" in r["reason"] for r in bounded
+            )
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
+
         # DiffusionRemoteClient and VisualGen expose the gathered reports and handle failure/shutdown.
         client = object.__new__(executor_module.DiffusionRemoteClient)
         client.n_workers = 2
@@ -198,6 +223,20 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         vg.args = VisualGenArgs(parallel_config=ParallelConfig(cfg_size=2))
         vg.executor = client
         assert vg.get_memory_report(timeout=0.3)[0]["status"] == "ok"
+
+        # Concurrent shutdown clearing self.executor between check and delegation must not raise AttributeError.
+        reads = [0]
+
+        class _RacingVisualGen(VisualGen):
+            @property
+            def executor(self):
+                reads[0] += 1
+                return client if reads[0] == 1 else None
+
+        racing_vg = object.__new__(_RacingVisualGen)
+        racing_vg.args = vg.args
+        assert racing_vg.get_memory_report(timeout=0.3)[0]["status"] == "ok"
+        assert reads[0] == 1, "executor must be read once"
 
         client._worker_failure = "worker exited"
         failed = vg.get_memory_report()
@@ -214,6 +253,49 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
             MemoryReportGatherer.SHUTTING_DOWN,
             MemoryReportGatherer.SHUTTING_DOWN,
         ]
+
+        # DiffusionExecutor.__init__ broadcasts (report_addr, report_hmac_key) from rank 0
+        # so externally launched non-zero ranks receive the same endpoint and HMAC key.
+        shared_box = []
+
+        def _fake_broadcast(obj_list, src=0):
+            if obj_list[0] != (None, None):
+                shared_box[:] = [obj_list[0]]
+            else:
+                obj_list[0] = shared_box[0]
+
+        with monkeypatch.context() as m:
+            m.setattr(executor_module.dist, "get_world_size", lambda: 2)
+            m.setattr(executor_module.dist, "broadcast_object_list", _fake_broadcast)
+            m.setattr(executor_module, "ZeroMqQueue", lambda *a, **k: SimpleNamespace())
+            m.setattr(
+                executor_module.threading,
+                "Thread",
+                lambda *a, **k: SimpleNamespace(start=lambda: None),
+            )
+            m.setattr(executor_module.DiffusionExecutor, "_load_pipeline", lambda self: None)
+            m.setattr(executor_module.dist, "get_rank", lambda: 0)
+            exec0 = executor_module.DiffusionExecutor(
+                request_queue_addr="tcp://127.0.0.1:1",
+                response_queue_addr="tcp://127.0.0.1:2",
+                device_id=0,
+                visual_gen_args=None,
+                req_hmac_key=b"a" * 32,
+                resp_hmac_key=b"b" * 32,
+                report_addr=endpoint,
+                report_hmac_key=key,
+            )
+            m.setattr(executor_module.dist, "get_rank", lambda: 1)
+            exec1 = executor_module.DiffusionExecutor(
+                request_queue_addr=None,
+                response_queue_addr=None,
+                device_id=1,
+                visual_gen_args=None,
+            )
+        assert exec0.memory_monitor._report_addr == endpoint
+        assert exec0.memory_monitor._report_hmac_key == key
+        assert exec1.memory_monitor._report_addr == endpoint
+        assert exec1.memory_monitor._report_hmac_key == key
     finally:
         monitor.release()
         monitor.release()
@@ -239,10 +321,10 @@ def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor(
     key = os.urandom(32)
     gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=1)
     endpoint = f"tcp://127.0.0.1:{gatherer.port}"
+    monitor = WorkerMemoryMonitor(
+        device_id=None, rank=0, world_size=1, report_addr=endpoint, report_hmac_key=key
+    )
     try:
-        monitor = WorkerMemoryMonitor(
-            device_id=None, rank=0, world_size=1, report_addr=endpoint, report_hmac_key=key
-        )
         with monitor.startup():
             pass
         assert not monitor.monitored
@@ -254,6 +336,7 @@ def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor(
         monitor.release()
         assert providers.monitor_held(), "the first executor still holds the monitor"
     finally:
+        monitor.release()
         gatherer.close()
         providers.end_executor(held)
 

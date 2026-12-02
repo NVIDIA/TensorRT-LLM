@@ -129,7 +129,11 @@ class MemoryReportGatherer:
         receive an explicit ``unavailable`` record.
         """
         timeout = self.validate_timeout(timeout)
-        with self._lock:
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=timeout):
+            reason = self._stop_reason if self._stop.is_set() else f"no report within {timeout:g} s"
+            return [triggers.unavailable_report(rank, reason) for rank in range(self._world_size)]
+        try:
             if self._stop.is_set() or self._queue is None:
                 return [
                     triggers.unavailable_report(rank, self._stop_reason)
@@ -154,7 +158,6 @@ class MemoryReportGatherer:
                         rank, f"could not request report ({type(exc).__name__}: {exc})"
                     )
 
-            deadline = time.monotonic() + timeout
             while pending and not self._stop.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -212,6 +215,8 @@ class MemoryReportGatherer:
                     reason = f"no report within {timeout:g} s"
                 replies[rank] = triggers.unavailable_report(rank, reason)
             return [replies[rank] for rank in range(self._world_size)]
+        finally:
+            self._lock.release()
 
     def close(self, reason: str = _SHUTTING_DOWN) -> None:
         """Stop waiting for replies and close the ROUTER socket. Never raises."""

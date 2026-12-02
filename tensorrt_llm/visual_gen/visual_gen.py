@@ -496,7 +496,8 @@ class VisualGen:
         from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer
 
         timeout = MemoryReportGatherer.validate_timeout(timeout)
-        if not hasattr(self, "executor") or self.executor is None:
+        executor = getattr(self, "executor", None)
+        if executor is None:
             from tensorrt_llm._torch.memory.monitor.triggers import unavailable_report
 
             n_workers = self.args.parallel_config.n_workers
@@ -504,7 +505,7 @@ class VisualGen:
                 unavailable_report(rank, MemoryReportGatherer.SHUTTING_DOWN)
                 for rank in range(n_workers)
             ]
-        return self.executor.get_memory_report(timeout=timeout)
+        return executor.get_memory_report(timeout=timeout)
 
     @set_api_status("prototype")
     async def get_stats_async(self, timeout: Optional[float] = None) -> AsyncIterator[Dict]:

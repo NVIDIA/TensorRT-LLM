@@ -1023,7 +1023,7 @@ class DiffusionRemoteClient:
 
             # On-demand GPU memory report gatherer (OS-assigned port avoids extra
             # find_free_port() calls and binds immediately before workers start).
-            report_host = self.host_ip if ext is None else master_addr
+            report_host = self.host_ip if ext is None else self.master_addr
             self._memory_report_gatherer: Optional[MemoryReportGatherer] = MemoryReportGatherer(
                 "tcp://0.0.0.0:*", self.report_hmac_key, self.n_workers
             )
