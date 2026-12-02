@@ -31,6 +31,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -40,6 +41,7 @@ import tensorrt_llm._torch.disaggregation.native.transfer as transfer
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
 import tensorrt_llm._torch.pyexecutor.py_executor as pe
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar, _endpoint_host
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
@@ -424,6 +426,8 @@ def test_resize_marks_sender_only_when_layout_changed(
 
 
 class _ResizeXcvr:
+    kv_pool_resize = KvCacheTransceiver.kv_pool_resize
+
     def __init__(self):
         self.calls = []
 
@@ -483,6 +487,56 @@ def test_resize_ends_before_other_errors_propagate():
     with pytest.raises(RuntimeError, match="boom"):
         PE._rebalance_kv_pools_now(s)
     assert s.kv_cache_transceiver.calls == ["begin", "end"]
+
+
+@pytest.mark.parametrize("agent_available", [True, False])
+def test_failed_agent_counts_as_inflight(agent_available):
+    """The drain waits out NIXL agent recovery: it replaces the agent and its registrations."""
+    x = object.__new__(KvCacheTransceiverV2)
+    x._send_sessions, x._recv_sessions = {}, {}
+    x._transfer_worker = types.SimpleNamespace(agent_available=agent_available)
+    assert x.has_inflight_transfers() is not agent_available
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_resize_holds_agent_recovery_locks(fail):
+    """begin, adjust() and end hold the sender's descriptor lock, then its writer gate.
+
+    Agent recovery takes them in that order. Both are released, and end still runs, if adjust()
+    raises.
+    """
+    sender = types.SimpleNamespace(
+        _loaded_remote_agents_lock=threading.Lock(),
+        _agent_operation_gate=transfer._AgentOperationGate(),
+    )
+    held = []
+
+    def note(step):
+        held.append(
+            (
+                step,
+                sender._loaded_remote_agents_lock.locked(),
+                sender._agent_operation_gate._metadata_active,
+            )
+        )
+
+    x = object.__new__(KvCacheTransceiverV2)
+    x._transfer_worker = types.SimpleNamespace(
+        _sender=sender,
+        page_table=None,
+        begin_kv_pool_resize=lambda: note("begin"),
+        end_kv_pool_resize=lambda intra_node_only: note("end"),
+    )
+    try:
+        with x.kv_pool_resize():
+            note("adjust")
+            if fail:
+                raise OutOfPagesError("no pages")
+    except OutOfPagesError:
+        assert fail
+    assert held == [("begin", True, True), ("adjust", True, True), ("end", True, True)]
+    assert not sender._loaded_remote_agents_lock.locked()
+    assert not sender._agent_operation_gate._metadata_active
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +768,38 @@ def test_registration_is_whole_until_the_first_resize(monkeypatch):
     w.end_kv_pool_resize()
     _check_segments(w, mgr.lengths())
     assert not w._kv_registered_mem
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_resize_with_failed_agent_updates_only_bookkeeping(monkeypatch, segmented):
+    """A resize while the agent has failed (recovery pending) makes no agent call.
+
+    It updates _registered_mem, which recovery registers on the replacement agent.
+    """
+    mgr = _Manager((40, 30))
+    w = _segmented_worker(monkeypatch, mgr) if segmented else _worker(monkeypatch, mgr)
+    if not segmented:
+        monkeypatch.setenv("TLLM_KV_INCREMENTAL_REGISTRATION", "0")
+    failed = w._agent
+    before = dict(failed.live)
+    w._sender = types.SimpleNamespace(_agent_failed=True)
+    w._rank_info.transfer_engine_info = b"old"
+    mgr.impl.planned_slot_counts = [90, 7]
+    w.begin_kv_pool_resize()
+    mgr.num_slots = [90, 7]
+    mgr._sync()
+    w.end_kv_pool_resize()
+    assert failed.live == before  # no agent call
+    assert w._rank_info.transfer_engine_info == b"old"  # recovery publishes the new one
+    # What recovery does: register every _registered_mem entry on a new agent.
+    w._agent = _RecordingAgent()
+    for descs in w._registered_mem:
+        w._agent.register_memory(descs)
+    w._sender._agent_failed = False
+    if segmented:
+        _check_segments(w, mgr.lengths())
+    else:
+        _check_whole(w, mgr)
 
 
 @pytest.mark.parametrize("reason", ["pure_python_agent", "disabled"])

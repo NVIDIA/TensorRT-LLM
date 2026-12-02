@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from os import getenv
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
+from typing import (TYPE_CHECKING, Any, Dict, Iterator, List, NamedTuple,
+                    Optional)
 
 if TYPE_CHECKING:
     import torch
@@ -599,6 +601,15 @@ class KvCacheTransceiver(ABC):
     def end_kv_pool_resize(self) -> None:
         """Republish the pool layout after ``adjust()``, successful or not."""
         raise NotImplementedError
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Bracket ``adjust()``: begin, then end whether or not it succeeded."""
+        self.begin_kv_pool_resize()
+        try:
+            yield
+        finally:
+            self.end_kv_pool_resize()
 
     @abstractmethod
     def prepare_context_requests(self, requests: List[LlmRequest]) -> None:

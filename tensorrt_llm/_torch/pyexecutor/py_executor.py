@@ -8400,15 +8400,14 @@ class PyExecutor:
         paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
 
         transceiver = self.kv_cache_transceiver
-        if transceiver is not None:
-            transceiver.begin_kv_pool_resize()
         try:
-            mgr.impl.adjust()
+            # begin/end_kv_pool_resize around adjust(); end runs whatever
+            # adjust() does.
+            with (transceiver.kv_pool_resize()
+                  if transceiver is not None else nullcontext()):
+                mgr.impl.adjust()
         except OutOfPagesError as e:
             logger.warning(f"KV pool adjust() failed: {e!r}")
-        finally:
-            if transceiver is not None:
-                transceiver.end_kv_pool_resize()
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:

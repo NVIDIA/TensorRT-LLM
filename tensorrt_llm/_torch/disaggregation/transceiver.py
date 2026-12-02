@@ -18,8 +18,9 @@ import time
 import traceback
 import uuid
 from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -1716,7 +1717,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return None
 
     def has_inflight_transfers(self) -> bool:
-        return bool(self._send_sessions or self._recv_sessions)
+        # A failed agent counts too: its recovery replaces the agent and re-registers every
+        # region, which a resize must not overlap. _agent_failed is set by the fence before
+        # recovery starts and cleared only by a completed one.
+        return bool(self._send_sessions or self._recv_sessions) or not self._local_agent_ready()
 
     def oldest_send_waiting_for_peer_s(self) -> float:
         now = time.monotonic()
@@ -1728,6 +1732,23 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             ),
             default=0.0,
         )
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Bracket ``adjust()`` as the base class does, holding the sender's descriptor lock and
+        then its writer gate, the order NIXL agent recovery and ``prepare_shutdown`` take them:
+        recovery replaces the agent and edits the registrations, so it must not overlap a resize.
+        """
+        sender = getattr(self._transfer_worker, "_sender", None)
+        with ExitStack() as locks:
+            if sender is not None:
+                locks.enter_context(sender._loaded_remote_agents_lock)
+                locks.enter_context(sender._agent_operation_gate.metadata())
+            self.begin_kv_pool_resize()
+            try:
+                yield
+            finally:
+                self.end_kv_pool_resize()
 
     def begin_kv_pool_resize(self) -> None:
         self._transfer_worker.begin_kv_pool_resize()
