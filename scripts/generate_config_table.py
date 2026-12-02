@@ -230,8 +230,8 @@ def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
         model_display_name, model_url = _model_display_and_url(entry.model)
         config_path = entry.config_path
         config_filename = os.path.basename(config_path)
-        config_github_url = f"https://github.com/NVIDIA/TensorRT-LLM/blob/main/{config_path}"
-        config_raw_url = f"https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/{config_path}"
+        config_github_url = _github_url(config_path)
+        config_raw_url = _raw_url(config_path)
         command = _serve_command(entry.model, config_path)
         rows.append(
             CuratedRow(
@@ -322,12 +322,8 @@ def build_rows(yaml_path: Path) -> list[RecipeRow]:
                 command = _serve_command(model, config_path)
 
                 config_filename = os.path.basename(config_path)
-                config_github_url = (
-                    f"https://github.com/NVIDIA/TensorRT-LLM/blob/main/{config_path}"
-                )
-                config_raw_url = (
-                    f"https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/{config_path}"
-                )
+                config_github_url = _github_url(config_path)
+                config_raw_url = _raw_url(config_path)
 
                 rows.append(
                     RecipeRow(

@@ -682,13 +682,13 @@ class KVCacheManager(BaseResourceManager):
             draft_loop_tokens = spec_config.dynamic_tree_max_topK * spec_config.max_draft_len
             self._kv_reserve_draft_tokens = max(self.max_total_draft_tokens,
                                                 draft_loop_tokens)
-        draft_lookahead = 0
+        draft_block_reserve = 0
         if self.is_draft:
-            from ..speculative.dflash import dflash_block_kv_lookahead
+            from ..speculative.dflash import dflash_block_kv_reserve
 
             # A DFlash-family drafter stores its noise block past its draft tokens.
-            draft_lookahead = dflash_block_kv_lookahead(spec_config)
-            self._kv_reserve_draft_tokens += draft_lookahead
+            draft_block_reserve = dflash_block_kv_reserve(spec_config)
+            self._kv_reserve_draft_tokens += draft_block_reserve
 
         # Resolve the per-layer window vector and clamp the pool windows to
         # the same max_seq_len bound, so their window keys agree.
@@ -848,11 +848,11 @@ class KVCacheManager(BaseResourceManager):
                 ) for pc in self.pool_configurations
             ]
 
-        if draft_lookahead:
+        if draft_block_reserve:
             # Native offset rows must also cover the noise block of each
             # in-flight step. Keep full windows full under the larger bound.
             full_window = self.max_seq_len
-            self.max_seq_len += draft_lookahead * (
+            self.max_seq_len += draft_block_reserve * (
                 1 if disable_overlap_scheduler else 2)
             if full_window in blocks_per_window:
                 blocks_per_window[self.max_seq_len] = blocks_per_window.pop(

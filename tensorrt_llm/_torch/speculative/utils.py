@@ -894,7 +894,7 @@ def get_disagg_handoff_kwargs(model_engine, kv_cache_manager,
             model_engine.model, "validate_disagg_generation_request", None)
         # The drafter's context travels only in draft layers the target's KV cache
         # manager owns; they move with the target's pages.
-        if (getattr(model_engine.model, "transfers_draft_kv_cache", False)
+        if (getattr(model_engine.model, "supports_draft_kv_transfer", False)
                 and not holds_draft):
             raise ValueError(
                 "the model's disaggregated handoff carries the drafter's context, "

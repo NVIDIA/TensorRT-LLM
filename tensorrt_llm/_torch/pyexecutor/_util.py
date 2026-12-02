@@ -2810,7 +2810,7 @@ class KvCacheCreator:
         if (final_build and kv_cache_manager is not None and self._is_disagg
                 and is_dflash and private_reason is not None
                 and not getattr(self._model_engine.model,
-                                "transfers_draft_kv_cache", False)):
+                                "supports_draft_kv_transfer", False)):
             # Standalone workers may accept generation requests without a declared role.
             role = os.environ.get("TRTLLM_DISAGG_ROLE", "").lower()
             if not role or role.startswith("gen"):
@@ -2985,7 +2985,7 @@ class KvCacheCreator:
             if setting == "0":
                 return "TRTLLM_AGG_SHARED_DRAFT_KV='0' selects a separate draft cache"
             if setting is None and not getattr(self._model_engine.model,
-                                               "transfers_draft_kv_cache",
+                                               "supports_draft_kv_transfer",
                                                False):
                 return "the target has not opted in to shared draft KV"
         return None

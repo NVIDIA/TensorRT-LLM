@@ -288,7 +288,7 @@ def _generation_request(record):
 def test_a_matching_record_is_accepted_and_imported():
     worker = _StubWorker()
     model = _bare_model(worker)
-    assert model.transfers_draft_kv_cache
+    assert model.supports_draft_kv_transfer
     req = _generation_request(_record())
     assert model.validate_disagg_generation_request(req) is None
     model.prepare_disagg_generation_request(req)
@@ -351,7 +351,7 @@ def test_a_record_that_does_not_fit_is_refused(record, match):
 
 def test_an_ordinary_worker_refuses_a_drafting_peer_and_accepts_its_own():
     model = _bare_model(None)
-    assert not model.transfers_draft_kv_cache
+    assert not model.supports_draft_kv_transfer
     assert "has no drafter" in model.validate_disagg_generation_request(
         _generation_request(_record())
     )

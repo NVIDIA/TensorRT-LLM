@@ -132,7 +132,7 @@ def test_aggregated_dflash_cache_policy(monkeypatch, setting, model_opt_in):
     )
     creator = _creator(is_disagg=False, target=target, draft=draft)
     if model_opt_in:
-        creator._model_engine.model.transfers_draft_kv_cache = True
+        creator._model_engine.model.supports_draft_kv_transfer = True
         target.pretrained_config.num_hidden_layers = 52
         draft.pretrained_config.num_hidden_layers = 5
         creator._mapping.tp_size = 4

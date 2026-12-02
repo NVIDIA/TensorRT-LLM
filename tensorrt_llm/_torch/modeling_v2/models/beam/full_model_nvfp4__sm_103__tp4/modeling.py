@@ -562,7 +562,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     # ------------------------------------------------------------ disaggregated handoff
 
     @property
-    def transfers_draft_kv_cache(self) -> bool:
+    def supports_draft_kv_transfer(self) -> bool:
         """Whether a disaggregated handoff can carry the drafter's context: its K/V, built
         from the target's prefill, live in the draft layers ``NUM_LAYERS..`` of the target's
         KV cache manager and move with the target's pages."""
@@ -622,7 +622,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
                         NUM_LAYERS,
                         NUM_LAYERS + int(self.draft_config.pretrained_config.num_hidden_layers),
                     ]
-                    if self.transfers_draft_kv_cache
+                    if self.supports_draft_kv_transfer
                     else None,
                 }
             ),
@@ -709,7 +709,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
                 f"has {req.prompt_len}"
             )
         draft = record.get("draft")
-        if self.transfers_draft_kv_cache:
+        if self.supports_draft_kv_transfer:
             if draft is None:
                 return None
             if not isinstance(draft, dict):

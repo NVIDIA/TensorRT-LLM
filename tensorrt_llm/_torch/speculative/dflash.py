@@ -564,7 +564,7 @@ def dflash_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) -
     return int(max_ctx) + max(int(block_size), int(max_draft_len) + 1)
 
 
-def dflash_block_kv_lookahead(spec_config: "DecodingBaseConfig | None") -> int:
+def dflash_block_kv_reserve(spec_config: "DecodingBaseConfig | None") -> int:
     """Draft-pool positions a DFlash-family drafter writes past a step's draft-token reserve.
 
     For a generation step a draft KV cache manager grows the request to ``history +
