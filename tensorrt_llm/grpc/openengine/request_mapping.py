@@ -484,6 +484,8 @@ def _validate_video_item(item: generation_pb2.MediaItem, index: int) -> None:
 async def _load_media_item(
     item: generation_pb2.MediaItem, media_io: Any, index: int, modality: str
 ) -> Any:
+    if item.uuid:
+        media_io = media_io.decoder
     source = item.WhichOneof("source")
     if source == "raw_bytes":
         try:

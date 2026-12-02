@@ -291,7 +291,6 @@ def test_apply_mm_hashes_with_uuids():
         mm_data, mm_uuids)
 
     assert len(hashes_partial["image"]) == 2
-    # First hash should be combined UUID+content (different from content-only)
     assert len(hashes_partial["image"][0]) == 64
     assert hashes_partial["image"][0] != hashes_no_uuid["image"][
         0]  # UUID changes hash
@@ -316,48 +315,19 @@ def test_apply_mm_hashes_with_uuids():
 
 
 @pytest.mark.cpu_only
-def test_apply_mm_hashes_uuid_content_combined():
-    """Test that UUID + content hashing ensures cache correctness.
-
-    This test verifies the key properties of combined UUID+content hashing:
-    1. Same UUID + same content = same hash (cache hit expected)
-    2. Same UUID + different content = different hash (no incorrect cache hit)
-    3. Different UUID + same content = different hash (user isolation)
-    """
-    import torch
-
-    # Create identical images
-    torch.manual_seed(42)
-    image_a = torch.randn(3, 224, 224)
-    image_a_copy = image_a.clone()  # Identical content
-
-    # Create a different image
-    torch.manual_seed(123)
-    image_b = torch.randn(3, 224, 224)
-
-    # Property 1: Same UUID + same content = same hash
-    mm_data_a = {"image": [image_a]}
-    mm_data_a_copy = {"image": [image_a_copy]}
-    mm_uuids = {"image": ["user-123-img"]}
-
-    hashes_a, _ = MultimodalHasher.apply_mm_hashes(mm_data_a, mm_uuids)
-    hashes_a_copy, _ = MultimodalHasher.apply_mm_hashes(mm_data_a_copy,
-                                                        mm_uuids)
-    assert hashes_a["image"][0] == hashes_a_copy["image"][0], \
-        "Same UUID + same content should produce identical hashes"
-
-    # Property 2: Same UUID + different content = different hash
-    mm_data_b = {"image": [image_b]}
-    hashes_b, _ = MultimodalHasher.apply_mm_hashes(mm_data_b, mm_uuids)
-    assert hashes_a["image"][0] != hashes_b["image"][0], \
-        "Same UUID + different content must produce different hashes"
-
-    # Property 3: Different UUID + same content = different hash (user isolation)
-    mm_uuids_user2 = {"image": ["user-456-img"]}
-    hashes_user2, _ = MultimodalHasher.apply_mm_hashes(mm_data_a,
-                                                       mm_uuids_user2)
-    assert hashes_a["image"][0] != hashes_user2["image"][0], \
-        "Different UUID + same content should produce different hashes"
+def test_apply_mm_hashes_uuid_and_processing_scope():
+    image = {"image": [b"first"]}
+    uuids = {"image": ["user-123-img"]}
+    first = MultimodalHasher.apply_mm_hashes(image, uuids, settings_digest=b"a")
+    assert first == MultimodalHasher.apply_mm_hashes({"image": [b"second"]},
+                                                     uuids,
+                                                     settings_digest=b"a")
+    assert first.hashes != MultimodalHasher.apply_mm_hashes(
+        image, uuids, settings_digest=b"b").hashes
+    assert first.hashes != MultimodalHasher.apply_mm_hashes(
+        image, {
+            "image": ["user-456-img"]
+        }, settings_digest=b"a").hashes
 
 
 def _make_video(frames, audio_samples=None, sample_rate=16000, metadata=None):
@@ -406,7 +376,7 @@ def test_apply_mm_hashes_video_audio_affects_hash():
         {"video": [_make_video(frames, audio_a)]}, mm_uuids)
     hashes_uuid_b, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, audio_b)]}, mm_uuids)
-    assert hashes_uuid_a["video"][0] != hashes_uuid_b["video"][0]
+    assert hashes_uuid_a["video"][0] == hashes_uuid_b["video"][0]
 
 
 @pytest.mark.cpu_only
@@ -809,11 +779,9 @@ def test_apply_mm_hashes_multiple_modalities():
 
     hashes, uuids_list = MultimodalHasher.apply_mm_hashes(mm_data, mm_uuids)
 
-    # Check hashes are 64-char hex strings (combined UUID+content hashes)
     assert len(hashes["image"][0]) == 64
     assert len(hashes["video"][0]) == 64
 
-    # Verify UUIDs change the hashes (UUID+content != content-only)
     assert hashes["image"][0] != hashes_no_uuid["image"][0]
     assert hashes["video"][0] != hashes_no_uuid["video"][0]
 

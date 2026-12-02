@@ -606,6 +606,7 @@ class MultimodalItemScheduler:
                     request.multimodal_hashes,
                     item_metadata.item_refs,
                     item_metadata.output_embedding_lengths,
+                    request.cache_salt,
                 )
             )
         )

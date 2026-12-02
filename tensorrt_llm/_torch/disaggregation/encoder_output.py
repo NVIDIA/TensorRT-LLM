@@ -26,7 +26,6 @@ from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 from tensorrt_llm.logger import logger
 
 
@@ -118,7 +117,7 @@ def _config_digest(llm: Any) -> str:
     if callable(image_config):
         image_config = image_config()
     elif image_processor is not None:
-        image_config = MultimodalHasher.processor_fingerprint(processor).hex()
+        image_config = processor.get_cache_fingerprint().hex()
     media_io = getattr(processor, "get_preferred_media_io_kwargs", None)
     media_io_kwargs = media_io() if media_io else {}
     _validate_media_io_kwargs(media_io_kwargs)

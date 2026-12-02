@@ -15,10 +15,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import accumulate
 from operator import itemgetter
-from pathlib import Path
 from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
                     Optional, Sequence, Tuple, Union, cast)
-from urllib.parse import urlparse
 
 import numpy as np
 import torch
@@ -738,7 +736,7 @@ class MultimodalInput:
     # ambiguous `multimodal_lengths` contract.
 
     multimodal_uuids: Optional[List[Optional[str]]] = None
-    """Optional caller UUIDs included in each item's content and settings digest.
+    """Optional caller UUIDs identifying item content for hashing with its processing settings.
 
     A ``None`` entry uses the item's content and settings alone. V1 cache
     events report a supplied UUID in ``hash``. V2 reports the digest in
@@ -762,6 +760,8 @@ class MultimodalInput:
 
     def __post_init__(self):
         """Validate input data structure and consistency."""
+        # The executor sets this on its local view after the wire handoff.
+        self.encoder_cache_salt: str | None = None
         # Validate multimodal_hashes
         if not isinstance(self.multimodal_hashes, list):
             raise TypeError("multimodal_hashes must be a list")
@@ -1442,37 +1442,11 @@ class MultimodalServerConfig():
         _validate_media_io_kwargs(self.media_io_kwargs)
 
 
-def _encoded_media_bytes(item: str | bytes | Path, modality: str) -> bytes:
-    """Resolve one encoded media source for both decoding and cache identity."""
-    if isinstance(item, bytes):
-        return item
-    from .media_io import (_MAX_RESPONSE_BYTES, _decode_base64_with_limit,
-                           _safe_read_local_file, _safe_request_get)
-
-    location = str(item)
-    parsed = urlparse(location)
-    if parsed.scheme in ("http", "https"):
-        return _safe_request_get(location).content
-    if parsed.scheme == "data":
-        spec, _, payload = parsed.path.partition(",")
-        mime, _, encoding = spec.partition(";")
-        if encoding != "base64" or (
-                mime and not mime.lower().startswith(modality + "/")):
-            raise ValueError(f"Expected a base64 {modality} data URI")
-        return _decode_base64_with_limit(payload)
-    if parsed.scheme in ("", "file"):
-        return _safe_read_local_file(location, max_bytes=_MAX_RESPONSE_BYTES)
-    raise ValueError(f"Unsupported media URL scheme: {parsed.scheme!r}")
-
-
 def apply_mm_hashes(mm_data: dict[str, Any],
                     mm_uuids: dict[str, list[str | None]] | None = None,
                     hash_lib=default_hasher) -> MMHashResult:
-    """Hash content values without processor settings. Strings are literal text."""
-    return MultimodalHasher.apply_mm_hashes(mm_data,
-                                            mm_uuids,
-                                            hash_lib,
-                                            _resolve_locators=False)
+    """Hash item UUIDs or content without processor settings. Strings are literal text."""
+    return MultimodalHasher.apply_mm_hashes(mm_data, mm_uuids, hash_lib)
 
 
 hexdigest_to_int32 = MultimodalHasher.hexdigest_to_int32

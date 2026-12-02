@@ -794,6 +794,7 @@ def _build_request_multimodal_input(
         mm_run_positions=request.multimodal_run_positions,
         mm_run_lengths=request.multimodal_run_lengths,
     )
+    multimodal_input.encoder_cache_salt = request.cache_salt
     if params is not None:
         params.multimodal_input = multimodal_input
     return multimodal_input
@@ -2204,6 +2205,7 @@ class MultimodalModelMixin:
             mm_input.multimodal_hashes,
             item_metadata.item_refs,
             item_metadata.output_embedding_lengths,
+            mm_input.encoder_cache_salt,
         )
 
     @classmethod
@@ -2212,6 +2214,7 @@ class MultimodalModelMixin:
         multimodal_hashes: Optional[Sequence[Sequence[int]]],
         item_refs: Sequence[tuple[str, int]],
         embedding_lengths: Sequence[int],
+        cache_salt: str | None = None,
     ) -> Optional[list[Hashable]]:
         """Build per-item cache keys from request-level item metadata.
 
@@ -2232,7 +2235,7 @@ class MultimodalModelMixin:
                 key="mm_encoder_cache_item_key_count_mismatch",
             )
             return None
-        return [
+        keys = [
             (modality, tuple(item_hash), int(embedding_length))
             for (modality, _), item_hash, embedding_length in zip(
                 item_refs,
@@ -2241,6 +2244,9 @@ class MultimodalModelMixin:
                 strict=True,
             )
         ]
+        if cache_salt is not None:
+            return [(cache_salt, key) for key in keys]
+        return keys
 
     @classmethod
     def partition_encoder_cache(
