@@ -750,6 +750,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._scratch_slot = 0
         # Greedy target sampling from this rank's LM-head columns, set up after load.
         self._vocab_sharded_sampler: Optional["VocabShardedSampler"] = None
+        # Fused target tokens cached by ``fused_target_head`` and consumed by ``_fused_accept``.
+        self._fused_target_tokens: Optional[torch.Tensor] = None
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
         # back-fill projection forked in this forward (_fork_backfill_projection).
         self._prep_fork_model: tuple = ()
@@ -863,6 +865,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         LM-head columns."""
         from .sharded_sampling import MAX_ROWS
 
+        self._fused_target_tokens = None
         if not self.samples_from_vocab_shards or not (
             spec_metadata.is_all_greedy_sample or spec_metadata.is_all_temperature_only
         ):
@@ -878,6 +881,103 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 and _fused_accept_applies(self, attn_metadata, spec_metadata, rows)
             )
         return rows <= MAX_ROWS and _fused_accept_applies(self, attn_metadata, spec_metadata, rows)
+
+    def takes_fused_target_head(self, lm_head: nn.Module, attn_metadata, spec_metadata) -> bool:
+        """Whether this replicated BF16 verify step skips logits materialization via fused
+        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from ..modules.embedding import LMHead
+
+        self._fused_target_tokens = None
+        if (
+            not IS_CUTLASS_DSL_AVAILABLE
+            or not isinstance(lm_head, LMHead)
+            or lm_head.has_any_quant
+            or lm_head.bias is not None
+            or lm_head.lora is not None
+            or lm_head.output_dtype not in (None, torch.bfloat16)
+            or lm_head.tp_mode == TensorParallelMode.ROW
+            or (lm_head.tp_mode == TensorParallelMode.COLUMN and lm_head.tp_size > 1)
+            or (self.mapping is not None and not self.mapping.is_last_pp_rank())
+        ):
+            return False
+        weight = lm_head.weight
+        if (
+            not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or weight.data_ptr() % 16 != 0
+            or weight.shape[0] < lm_head.num_embeddings
+            or weight.shape[1] % 8 != 0
+            or torch.cuda.get_device_capability(weight.device) not in ((10, 0), (10, 3))
+        ):
+            return False
+        rows = spec_metadata.gather_ids.shape[0]
+        if rows <= 0 or not _fused_accept_applies(self, attn_metadata, spec_metadata, rows):
+            return False
+        is_greedy = bool(spec_metadata.is_all_greedy_sample)
+        is_temp_only = (
+            not is_greedy
+            and bool(
+                spec_metadata.is_all_temperature_only
+                or getattr(spec_metadata, "temperature_only", False)
+            )
+            and not getattr(spec_metadata, "watermark_ready", False)
+            and getattr(spec_metadata, "temperatures", None) is not None
+            and getattr(spec_metadata, "seeds", None) is not None
+            and getattr(spec_metadata, "offsets", None) is not None
+        )
+        if not (is_greedy or is_temp_only):
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            from ..kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
+
+            if not is_bf16_argmax_ready(
+                rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+            ):
+                return False
+        return True
+
+    def fused_target_head(self, lm_head: nn.Module, spec_metadata):
+        """Return a callable that computes BF16 target tokens in the GEMM epilogue with zero
+        logits writeback and caches them for :meth:`_fused_accept`."""
+        rows = spec_metadata.gather_ids.shape[0]
+        is_temp_only = not spec_metadata.is_all_greedy_sample
+        if is_temp_only:
+            seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
+            seeds = seeds.contiguous()
+            offsets = offsets.contiguous()
+            temps = spec_metadata.temperatures[:rows].contiguous()
+        else:
+            temps = seeds = offsets = None
+
+        def _head_fn(normalized: torch.Tensor) -> torch.Tensor:
+            from ..kernels.blackwell.argmax_epilogue import (
+                bf16_head_argmax,
+                bf16_head_gumbel,
+                supports_bf16_argmax_head,
+            )
+
+            valid_n = lm_head.num_embeddings
+            if (
+                normalized.dim() != 2
+                or normalized.shape[0] != rows
+                or not supports_bf16_argmax_head(
+                    rows, valid_n, normalized.shape[1], normalized, lm_head.weight
+                )
+            ):
+                self._fused_target_tokens = None
+                return lm_head(normalized)
+            if is_temp_only:
+                tokens = bf16_head_gumbel(
+                    normalized, lm_head.weight, temps, seeds, offsets, valid_n=valid_n
+                )
+            else:
+                tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n)
+            self._fused_target_tokens = tokens
+            return normalized.new_empty((rows, 0))
+
+        return _head_fn
 
     def vocab_sharded_head(self, lm_head: nn.Module, spec_metadata):
         """With a group verify head, its logits: this rank's slice of the vocabulary for the rows of
@@ -1244,6 +1344,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         (``(position_ids, num_rows)`` of the step) the same launch also runs
         ``_advance_generation_state``, whose results follow the acceptance's.
         """
+        fused_tokens = getattr(self, "_fused_target_tokens", None)
+        if fused_tokens is not None:
+            self._fused_target_tokens = None
         num_gens = attn_metadata.num_seqs
         K = spec_metadata.runtime_draft_len
         # A group's slice holds the rows of every member of the group.
@@ -1262,7 +1365,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         device = logits.device
         draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, num_gens, device)
-        if group is not None:
+        if fused_tokens is not None and logits.shape[1] == 0 and not vocab_sharded:
+            target_tokens = fused_tokens
+        elif group is not None:
             target_tokens = group.sample(logits)
         elif vocab_sharded and spec_metadata.is_all_temperature_only:
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)

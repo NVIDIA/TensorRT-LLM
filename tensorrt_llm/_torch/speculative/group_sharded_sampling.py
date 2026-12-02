@@ -173,6 +173,41 @@ def _wait_kernel(flags_ptr, calls_ptr, NRANKS: tl.constexpr):
 
 
 @triton.jit
+def _publish_argmax_keys_kernel(
+    keys_ptr,
+    calls_ptr,
+    peers_ptr,
+    stats_offset,
+    max_total_rows,
+    rank,
+    total_rows,
+    NRANKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Decode ordered argmax keys into ``(val_bits, global_col)``, publish to peers, and zero keys."""
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < total_rows
+    key = tl.load(keys_ptr + row, mask=valid, other=0)
+    tl.store(keys_ptr + row, tl.zeros_like(key), mask=valid)
+    hi = ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    lo = (key & 0xFFFFFFFF).to(tl.uint32)
+    global_col = (0xFFFFFFFF - lo).to(tl.uint32)
+    is_nan = hi == 0xFFFFFFFF
+    is_pos = (hi & 0x80000000) != 0
+    val_bits = tl.where(
+        is_nan, 0x7FC00000, tl.where(is_pos, hi & 0x7FFFFFFF, (~hi) & 0xFFFFFFFF)
+    ).to(tl.uint32)
+    tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
+    entry0 = tag | val_bits.to(tl.uint64).to(tl.int64)
+    entry1 = tag | global_col.to(tl.uint64).to(tl.int64)
+    for m in tl.static_range(NRANKS):
+        base = (tl.load(peers_ptr + m).to(tl.uint64) + stats_offset).to(tl.pointer_type(tl.int64))
+        off = (rank * max_total_rows + row) * 2
+        tl.atomic_xchg(base + off, entry0, mask=valid, sem="relaxed", scope="sys")
+        tl.atomic_xchg(base + off + 1, entry1, mask=valid, sem="relaxed", scope="sys")
+
+
+@triton.jit
 def _slice_stats_kernel(
     logits_ptr,
     stride_row,
@@ -409,6 +444,22 @@ class GroupShardedVerify:
         self.slice_logits = torch.empty(
             (total, self.local_vocab), dtype=torch.bfloat16, device="cuda"
         )
+        self._local_keys: Optional[torch.Tensor] = None
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from ..kernels.blackwell.argmax_epilogue import supports_bf16_argmax_head
+
+            if supports_bf16_argmax_head(
+                total,
+                self.local_vocab,
+                self.hidden,
+                self.rows,
+                self.weight,
+                vocab_offset=self.vocab_offset,
+            ):
+                self._local_keys = torch.zeros((total,), dtype=torch.int64, device=weight.device)
+        self._fused_argmax_active = False
         self._count = 0
         self._sampled = False
 
@@ -504,8 +555,28 @@ class GroupShardedVerify:
             SAMPLED=sampled,
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
-        out = self.slice_logits[: g * count]
-        torch.mm(self.rows[: g * count], self.weight.t(), out=out)
+        total_rows = g * count
+        self._fused_argmax_active = False
+        if not sampled and self._local_keys is not None:
+            from ..kernels.blackwell.argmax_epilogue import (
+                bf16_head_argmax_keys,
+                is_bf16_argmax_ready,
+            )
+
+            if not torch.cuda.is_current_stream_capturing() or is_bf16_argmax_ready(
+                total_rows, self.local_vocab, self.weight.device, external_keys=True
+            ):
+                bf16_head_argmax_keys(
+                    self.rows[:total_rows],
+                    self.weight,
+                    self._local_keys,
+                    valid_n=self.local_vocab,
+                    vocab_offset=self.vocab_offset,
+                )
+                self._fused_argmax_active = True
+                return self.slice_logits[:total_rows, :0]
+        out = self.slice_logits[:total_rows]
+        torch.mm(self.rows[:total_rows], self.weight.t(), out=out)
         return out
 
     def sample(self, slice_logits: torch.Tensor) -> torch.Tensor:
@@ -515,27 +586,43 @@ class GroupShardedVerify:
         g = self.group_size
         total = g * count
         params = self.params[:total]
-        _slice_stats_kernel[(total, self.num_chunks)](
-            slice_logits,
-            slice_logits.stride(0),
-            params,
-            self.part_a,
-            self.part_b,
-            self.row_tickets,
-            self.calls,
-            self.peers,
-            self.layout["stats"],
-            g * self.max_rows,
-            self.local_vocab,
-            self.vocab_offset,
-            self.num_chunks,
-            self.rank,
-            GREEDY_TEMPERATURE_THRESHOLD,
-            NRANKS=g,
-            BLOCK=_BLOCK,
-            CHUNKS_PAD=self.chunks_pad,
-            NO_INDEX=_NO_INDEX,
-        )
+        if self._fused_argmax_active and slice_logits.shape[1] == 0:
+            self._fused_argmax_active = False
+            _publish_argmax_keys_kernel[(triton.cdiv(total, 128),)](
+                self._local_keys,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.rank,
+                total,
+                NRANKS=g,
+                BLOCK=128,
+                num_warps=4,
+            )
+        else:
+            self._fused_argmax_active = False
+            _slice_stats_kernel[(total, self.num_chunks)](
+                slice_logits,
+                slice_logits.stride(0),
+                params,
+                self.part_a,
+                self.part_b,
+                self.row_tickets,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.local_vocab,
+                self.vocab_offset,
+                self.num_chunks,
+                self.rank,
+                GREEDY_TEMPERATURE_THRESHOLD,
+                NRANKS=g,
+                BLOCK=_BLOCK,
+                CHUNKS_PAD=self.chunks_pad,
+                NO_INDEX=_NO_INDEX,
+            )
         out = torch.empty((count,), dtype=torch.int64, device=slice_logits.device)
         _select_kernel[(total,)](
             slice_logits,

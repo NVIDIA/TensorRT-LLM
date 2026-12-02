@@ -48,10 +48,24 @@ __all__ = [
     "argmax_fold_gumbel_row",
     "argmax_red_max",
     "argmax_tokens_from_keys",
+    "bf16_head_argmax",
+    "bf16_head_argmax_add_base",
+    "bf16_head_argmax_keys",
+    "bf16_head_gumbel",
+    "bf16_head_gumbel_keys",
     "i64_hi_u32",
     "i64_lo_u32",
+    "is_bf16_argmax_ready",
+    "is_mxfp8_argmax_ready",
     "ldg_bf16x8_4rows_to_smem",
     "ldg_bf16x8_to_smem",
+    "mxfp8_head_argmax",
+    "mxfp8_head_argmax_add_base",
+    "mxfp8_head_argmax_keys",
+    "mxfp8_head_gumbel",
+    "mxfp8_head_gumbel_keys",
+    "supports_bf16_argmax_head",
+    "supports_mxfp8_argmax_head",
 ]
 
 # Temperatures at or below this threshold degenerate to exact greedy argmax.
@@ -817,3 +831,712 @@ def argmax_add_base_fold_fast_row(
                 j = width - 1 - jj
                 idx = _pick(values[j], top, cutlass.Int32(j), idx)
         best[0] = _make_key_max_offset(top_key, col0 + idx, vocab_offset, best[0], n)
+
+
+# ------------------------------------------------------------------------------
+# Cached persistent-GEMM fused head launchers (zero logits writeback)
+# ------------------------------------------------------------------------------
+
+_COMPILED_HEADS: dict = {}
+_KEY_SCRATCH: dict[int, torch.Tensor] = {}
+_RETIRED_KEY_SCRATCH: list[torch.Tensor] = []
+
+
+def _pad(x: int, align: int) -> int:
+    return (x + align - 1) // align * align
+
+
+def _device_index(device: torch.device) -> int:
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
+def _gmem_ptr(tensor: torch.Tensor, dtype, align: int) -> cute.Pointer:
+    from cutlass.cute.runtime import make_ptr
+
+    return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+
+def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
+    idx = _device_index(device)
+    keys = _KEY_SCRATCH.get(idx)
+    if keys is None or keys.numel() < rows:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm up fused argmax head before CUDA graph capture")
+        if keys is not None:
+            _RETIRED_KEY_SCRATCH.append(keys)
+        keys = _KEY_SCRATCH[idx] = torch.zeros((max(rows, 4096),), dtype=torch.int64, device=device)
+    return keys
+
+
+def _supports_blackwell_cuda(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) in (
+        (10, 0),
+        (10, 3),
+    )
+
+
+def _select_bf16_spec(
+    rows: int, n: int, *, add_base: bool = False
+) -> tuple[tuple[int, int], tuple[int, int], bool, int]:
+    """Return ``(mma_tiler_mn, cluster_shape_mn, use_2cta, argmax_mslots)`` for BF16 heads."""
+    if add_base:
+        if rows <= 128:
+            return (128, 128), (1, 1), False, 0
+        return (256, 128), (2, 1), True, 0 if rows <= 256 else 8
+    if rows <= 128:
+        cluster = (1, 1) if (rows >= 64 or n < 256) else (1, 2)
+        return (128, 128), cluster, False, 0
+    if n <= 40000:
+        return (256, 128), (2, 1), True, 0 if rows <= 256 else 8
+    mslots = 0 if rows <= 256 else (16 if rows > 2048 else 8)
+    return (256, 256), (2, 1), True, mslots
+
+
+def _select_mxfp8_spec(
+    rows: int, n: int, *, gumbel: bool = False, add_base: bool = False
+) -> tuple[tuple[int, int], tuple[int, int], bool, bool, int]:
+    """Return ``(mma_tiler_mn, cluster_shape_mn, b_evict_first, wide_argmax_epi, argmax_mslots)``."""
+    if add_base:
+        if rows <= 128:
+            return (128, 128), (1, 1), True, False, 0
+        return (256, 128), (2, 1), False, False, 0 if rows <= 256 else 8
+    wide64 = (not gumbel) or (n % 64 == 0)
+    if n <= 40000:
+        if rows <= 128:
+            tiler, cluster, evict = (128, 128), (1, 1 if (rows >= 64 or n < 256) else 2), True
+        elif rows <= 512:
+            tiler, cluster, evict = (256, 128), (2, 1), True
+        elif rows <= 896:
+            tiler, cluster, evict = (256, 192), (2, 1), False
+        else:
+            tiler, cluster, evict = (256, 256), (2, 1), False
+    else:
+        if rows <= 128:
+            tiler, cluster, evict = (128, 128), (1, 1 if (rows >= 64 or n < 256) else 2), True
+        elif rows <= 256:
+            tiler, cluster, evict = (256, 256), (2, 1), True
+        elif rows <= 448:
+            tiler, cluster, evict = (128, 256), (1, 1), True
+        elif rows <= 896:
+            tiler, cluster, evict = (256, 256), (2, 1), True
+        elif rows <= 1152:
+            tiler, cluster, evict = (256, 256), (2, 1), False
+        elif rows <= 1664:
+            tiler, cluster, evict = (256, 256), (2, 1), True
+        else:
+            tiler, cluster, evict = (256, 256), (2, 1), False
+    mslots = 0 if rows <= tiler[0] else (16 if rows > 8 * tiler[0] else 8)
+    return tiler, cluster, evict, wide64, mslots
+
+
+def supports_bf16_argmax_head(
+    rows: int,
+    n: int,
+    k: int,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    vocab_offset: int = 0,
+) -> bool:
+    """Whether the BF16 persistent GEMM argmax/Gumbel epilogue accepts these operands."""
+    return (
+        rows > 0
+        and n > 0
+        and k > 0
+        and vocab_offset >= 0
+        and vocab_offset + n < (1 << 31)
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.shape == (rows, k)
+        and weight.shape[0] >= n
+        and weight.shape[1] == k
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+        and k % 8 == 0
+        and x.device == weight.device
+        and _supports_blackwell_cuda(x.device)
+    )
+
+
+def supports_mxfp8_argmax_head(
+    rows: int,
+    n: int,
+    k: int,
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    vocab_offset: int = 0,
+) -> bool:
+    """Whether the MXFP8 persistent GEMM argmax/Gumbel epilogue accepts these operands."""
+    return (
+        rows > 0
+        and n > 0
+        and k > 0
+        and vocab_offset >= 0
+        and vocab_offset + n < (1 << 31)
+        and act.dim() == 2
+        and weight.dim() == 2
+        and act.shape == (rows, k)
+        and weight.shape[0] >= n
+        and weight.shape[1] == k
+        and act.dtype == torch.float8_e4m3fn
+        and weight.dtype == torch.float8_e4m3fn
+        and act.is_contiguous()
+        and weight.is_contiguous()
+        and act.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+        and k % 128 == 0
+        and act.device == weight.device
+        and _supports_blackwell_cuda(act.device)
+    )
+
+
+def _bf16_cache_key(
+    mode: str, rows: int, n: int, device: torch.device
+) -> tuple[str, str, tuple[int, int], tuple[int, int], bool, int, int]:
+    tiler, cluster, use_2cta, mslots = _select_bf16_spec(rows, n, add_base=(mode == "base"))
+    return ("bf16", mode, tiler, cluster, use_2cta, mslots, _device_index(device))
+
+
+def _mxfp8_cache_key(
+    mode: str, rows: int, n: int, device: torch.device
+) -> tuple[str, str, tuple[int, int], tuple[int, int], bool, bool, int, int]:
+    tiler, cluster, evict, wide64, mslots = _select_mxfp8_spec(
+        rows, n, gumbel=(mode == "gumbel"), add_base=(mode == "base")
+    )
+    return ("mxfp8", mode, tiler, cluster, evict, wide64, mslots, _device_index(device))
+
+
+def is_bf16_argmax_ready(
+    rows: int,
+    n: int,
+    device: torch.device,
+    *,
+    gumbel: bool = False,
+    add_base: bool = False,
+    external_keys: bool = False,
+) -> bool:
+    """Return True when the compiled BF16 kernel and scratch buffer are ready for graph capture."""
+    mode = "gumbel" if gumbel else ("base" if add_base else "argmax")
+    if _bf16_cache_key(mode, rows, n, device) not in _COMPILED_HEADS:
+        return False
+    if external_keys:
+        return True
+    keys = _KEY_SCRATCH.get(_device_index(device))
+    return keys is not None and keys.numel() >= rows
+
+
+def is_mxfp8_argmax_ready(
+    rows: int,
+    n: int,
+    device: torch.device,
+    *,
+    gumbel: bool = False,
+    add_base: bool = False,
+    external_keys: bool = False,
+) -> bool:
+    """Return True when the compiled MXFP8 kernel and scratch buffer are ready for graph capture."""
+    mode = "gumbel" if gumbel else ("base" if add_base else "argmax")
+    if _mxfp8_cache_key(mode, rows, n, device) not in _COMPILED_HEADS:
+        return False
+    if external_keys:
+        return True
+    keys = _KEY_SCRATCH.get(_device_index(device))
+    return keys is not None and keys.numel() >= rows
+
+
+def _compile_bf16_head(mode: str, rows: int, n: int, device: torch.device, dims, ptrs):
+    import cuda.bindings.driver as cuda
+
+    from .dense_gemm_persistent import PersistentDenseGemmKernel
+
+    key = _bf16_cache_key(mode, rows, n, device)
+    compiled = _COMPILED_HEADS.get(key)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Compile the BF16 fused argmax GEMM before CUDA graph capture")
+        _, _, tiler, cluster, use_2cta, mslots, _ = key
+        gemm = PersistentDenseGemmKernel(
+            cutlass.Float32,
+            use_2cta,
+            tiler,
+            cluster,
+            use_tma_store=True,
+            argmax_out=True,
+            argmax_add_base=(mode == "base"),
+            argmax_gumbel=(mode == "gumbel"),
+            argmax_mslots=mslots,
+        )
+        max_clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
+        wrapper = {
+            "argmax": gemm.wrapper_argmax,
+            "base": gemm.wrapper_argmax_base,
+            "gumbel": gemm.wrapper_argmax_gumbel,
+        }[mode]
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        compiled = cute.compile(
+            wrapper, *dims, *ptrs, max_clusters, stream, options="--opt-level 2"
+        )
+        _COMPILED_HEADS[key] = compiled
+    return compiled
+
+
+def _compile_mxfp8_head(mode: str, rows: int, n: int, device: torch.device, dims, ptrs):
+    import cuda.bindings.driver as cuda
+
+    from .dense_blockscaled_gemm_persistent import Sm100BlockScaledPersistentDenseGemmKernel
+
+    key = _mxfp8_cache_key(mode, rows, n, device)
+    entry = _COMPILED_HEADS.get(key)
+    if entry is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Compile the MXFP8 fused argmax GEMM before CUDA graph capture")
+        _, _, tiler, cluster, evict, wide64, mslots, _ = key
+        alpha = torch.ones(1, dtype=torch.float32, device=device)
+        alpha_cute = cute.runtime.from_dlpack(alpha)
+        gemm = Sm100BlockScaledPersistentDenseGemmKernel(
+            32,
+            tiler,
+            cluster,
+            False,
+            argmax_out=True,
+            argmax_add_base=(mode == "base"),
+            argmax_gumbel=(mode == "gumbel"),
+            wide_argmax_epi=wide64,
+            b_evict_first=evict,
+            argmax_mslots=mslots,
+        )
+        max_clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
+        wrapper = {
+            "argmax": gemm.wrapper_argmax,
+            "base": gemm.wrapper_argmax_base,
+            "gumbel": gemm.wrapper_argmax_gumbel,
+        }[mode]
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        compiled = cute.compile(
+            wrapper, *dims, 1, *ptrs, alpha_cute, max_clusters, stream, options="--opt-level 2"
+        )
+        entry = _COMPILED_HEADS[key] = (compiled, alpha, alpha_cute)
+    return entry
+
+
+def _ensure_bf16_aligned(x: torch.Tensor) -> torch.Tensor:
+    if not x.is_contiguous() or x.data_ptr() % 16 != 0:
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
+def bf16_head_argmax_keys(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Fold greedy BF16 LM-head argmax keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``."""
+    import cuda.bindings.driver as cuda
+
+    x = _ensure_bf16_aligned(x)
+    rows, k = x.shape
+    n = weight.shape[0] if valid_n is None else int(valid_n)
+    if (
+        not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset)
+        or keys.dtype != torch.int64
+        or not keys.is_contiguous()
+        or keys.device != x.device
+        or keys.numel() < rows
+    ):
+        raise ValueError(
+            f"Unsupported BF16 head argmax operands: x={tuple(x.shape)} {x.dtype}, "
+            f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
+        )
+    dims = (cutlass.Int32(rows), cutlass.Int32(n), cutlass.Int32(k), cutlass.Int32(vocab_offset))
+    ptrs = (
+        _gmem_ptr(x, cutlass.BFloat16, 16),
+        _gmem_ptr(weight, cutlass.BFloat16, 16),
+        _gmem_ptr(keys, cutlass.Int64, 8),
+    )
+    compiled = _compile_bf16_head("argmax", rows, n, x.device, dims, ptrs)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled(*dims, *ptrs, stream)
+    return keys[:rows]
+
+
+def bf16_head_argmax(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    tokens: Optional[torch.Tensor] = None,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Compute exact ``int64`` greedy tokens of ``bf16(x @ weight[:valid_n].T)`` with zero logits."""
+    rows = x.shape[0]
+    keys = _key_scratch(rows, x.device)
+    bf16_head_argmax_keys(x, weight, keys, valid_n=valid_n, vocab_offset=vocab_offset)
+    return argmax_tokens_from_keys(keys[:rows], tokens)
+
+
+def bf16_head_gumbel_keys(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    temperatures: torch.Tensor,
+    seeds: torch.Tensor,
+    offsets: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Fold exact Block-32/64 Gumbel-Max BF16 keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``."""
+    import cuda.bindings.driver as cuda
+
+    x = _ensure_bf16_aligned(x)
+    rows, k = x.shape
+    n = weight.shape[0] if valid_n is None else int(valid_n)
+    if (
+        not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset)
+        or temperatures.dtype != torch.float32
+        or seeds.dtype != torch.int64
+        or offsets.dtype != torch.int64
+        or keys.dtype != torch.int64
+        or not (
+            temperatures.is_contiguous()
+            and seeds.is_contiguous()
+            and offsets.is_contiguous()
+            and keys.is_contiguous()
+        )
+        or temperatures.device != x.device
+        or seeds.device != x.device
+        or offsets.device != x.device
+        or keys.device != x.device
+        or min(temperatures.numel(), seeds.numel(), offsets.numel(), keys.numel()) < rows
+    ):
+        raise ValueError(
+            f"Unsupported BF16 head Gumbel operands: x={tuple(x.shape)} {x.dtype}, "
+            f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
+        )
+    dims = (cutlass.Int32(rows), cutlass.Int32(n), cutlass.Int32(k), cutlass.Int32(vocab_offset))
+    ptrs = (
+        _gmem_ptr(x, cutlass.BFloat16, 16),
+        _gmem_ptr(weight, cutlass.BFloat16, 16),
+        _gmem_ptr(keys, cutlass.Int64, 8),
+        _gmem_ptr(temperatures, cutlass.Float32, 4),
+        _gmem_ptr(seeds, cutlass.Int64, 8),
+        _gmem_ptr(offsets, cutlass.Int64, 8),
+    )
+    compiled = _compile_bf16_head("gumbel", rows, n, x.device, dims, ptrs)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled(*dims, *ptrs, stream)
+    return keys[:rows]
+
+
+def bf16_head_gumbel(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    temperatures: torch.Tensor,
+    seeds: torch.Tensor,
+    offsets: torch.Tensor,
+    tokens: Optional[torch.Tensor] = None,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Sample exact ``int64`` tokens from ``softmax(bf16(x @ weight[:valid_n].T) / T)``."""
+    rows = x.shape[0]
+    keys = _key_scratch(rows, x.device)
+    bf16_head_gumbel_keys(
+        x,
+        weight,
+        temperatures,
+        seeds,
+        offsets,
+        keys,
+        valid_n=valid_n,
+        vocab_offset=vocab_offset,
+    )
+    return argmax_tokens_from_keys(keys[:rows], tokens)
+
+
+def bf16_head_argmax_add_base(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    base: torch.Tensor,
+    tokens: Optional[torch.Tensor] = None,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Compute exact ``int64`` ``argmax(base + bf16(x @ weight[:valid_n].T))`` with zero logits."""
+    import cuda.bindings.driver as cuda
+
+    x = _ensure_bf16_aligned(x)
+    rows, k = x.shape
+    n = weight.shape[0] if valid_n is None else int(valid_n)
+    if (
+        not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset)
+        or base.dim() != 2
+        or base.dtype != torch.bfloat16
+        or base.device != x.device
+        or base.shape[0] != rows
+        or base.shape[1] < n
+        or base.stride(1) != 1
+    ):
+        raise ValueError(
+            f"Unsupported BF16 head add-base operands: x={tuple(x.shape)}, "
+            f"weight={tuple(weight.shape)}, base={tuple(base.shape)} {base.dtype}, valid_n={n}"
+        )
+    keys = _key_scratch(rows, x.device)
+    dims = (
+        cutlass.Int32(rows),
+        cutlass.Int32(n),
+        cutlass.Int32(k),
+        cutlass.Int64(base.stride(0)),
+        cutlass.Int32(vocab_offset),
+    )
+    ptrs = (
+        _gmem_ptr(x, cutlass.BFloat16, 16),
+        _gmem_ptr(weight, cutlass.BFloat16, 16),
+        _gmem_ptr(base, cutlass.BFloat16, 2),
+        _gmem_ptr(keys, cutlass.Int64, 8),
+    )
+    compiled = _compile_bf16_head("base", rows, n, x.device, dims, ptrs)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled(*dims, *ptrs, stream)
+    return argmax_tokens_from_keys(keys[:rows], tokens)
+
+
+def _validate_mxfp8_scales(
+    rows: int, weight_rows: int, k: int, act_scale: torch.Tensor, weight_scale: torch.Tensor, device
+) -> tuple[int, int, int]:
+    sf_m, sf_n, sf_k = _pad(rows, 128) // 128, _pad(weight_rows, 128) // 128, _pad(k // 32, 4) // 4
+    valid_dtypes = (torch.uint8, torch.float8_e8m0fnu)
+    if (
+        act_scale.dtype not in valid_dtypes
+        or weight_scale.dtype not in valid_dtypes
+        or not (act_scale.is_contiguous() and weight_scale.is_contiguous())
+        or act_scale.device != device
+        or weight_scale.device != device
+        or act_scale.data_ptr() % 16 != 0
+        or weight_scale.data_ptr() % 16 != 0
+        or act_scale.numel() < sf_m * 128 * sf_k * 4
+        or weight_scale.numel() < sf_n * 128 * sf_k * 4
+    ):
+        raise ValueError(
+            f"Unsupported MXFP8 scale tensors: act_scale={tuple(act_scale.shape)} "
+            f"{act_scale.dtype}, weight_scale={tuple(weight_scale.shape)} {weight_scale.dtype}"
+        )
+    return sf_m, sf_n, sf_k
+
+
+def mxfp8_head_argmax_keys(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Fold greedy MXFP8 LM-head argmax keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``."""
+    import cuda.bindings.driver as cuda
+
+    rows, k = act.shape
+    n = weight.shape[0] if valid_n is None else int(valid_n)
+    if (
+        not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset)
+        or keys.dtype != torch.int64
+        or not keys.is_contiguous()
+        or keys.device != act.device
+        or keys.numel() < rows
+    ):
+        raise ValueError(
+            f"Unsupported MXFP8 head argmax operands: act={tuple(act.shape)} {act.dtype}, "
+            f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
+        )
+    sf_m, sf_n, sf_k = _validate_mxfp8_scales(
+        rows, weight.shape[0], k, act_scale, weight_scale, act.device
+    )
+    dims = (rows, n, k, sf_m, sf_n, sf_k, cutlass.Int32(vocab_offset))
+    ptrs = (
+        _gmem_ptr(act, cutlass.Float8E4M3FN, 32),
+        _gmem_ptr(weight, cutlass.Float8E4M3FN, 32),
+        _gmem_ptr(act_scale, cutlass.Float8E8M0FNU, 16),
+        _gmem_ptr(weight_scale, cutlass.Float8E8M0FNU, 16),
+        _gmem_ptr(keys, cutlass.Int64, 8),
+    )
+    compiled, _, alpha_cute = _compile_mxfp8_head("argmax", rows, n, act.device, dims, ptrs)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled(*dims, *ptrs, alpha_cute, stream)
+    return keys[:rows]
+
+
+def mxfp8_head_argmax(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    tokens: Optional[torch.Tensor] = None,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Compute exact ``int64`` greedy tokens of an MXFP8 LM head with zero logits writeback."""
+    rows = act.shape[0]
+    keys = _key_scratch(rows, act.device)
+    mxfp8_head_argmax_keys(
+        act, act_scale, weight, weight_scale, keys, valid_n=valid_n, vocab_offset=vocab_offset
+    )
+    return argmax_tokens_from_keys(keys[:rows], tokens)
+
+
+def mxfp8_head_gumbel_keys(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    temperatures: torch.Tensor,
+    seeds: torch.Tensor,
+    offsets: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Fold exact Block-32/64 Gumbel-Max MXFP8 keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``."""
+    import cuda.bindings.driver as cuda
+
+    rows, k = act.shape
+    n = weight.shape[0] if valid_n is None else int(valid_n)
+    if (
+        not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset)
+        or temperatures.dtype != torch.float32
+        or seeds.dtype != torch.int64
+        or offsets.dtype != torch.int64
+        or keys.dtype != torch.int64
+        or not (
+            temperatures.is_contiguous()
+            and seeds.is_contiguous()
+            and offsets.is_contiguous()
+            and keys.is_contiguous()
+        )
+        or temperatures.device != act.device
+        or seeds.device != act.device
+        or offsets.device != act.device
+        or keys.device != act.device
+        or min(temperatures.numel(), seeds.numel(), offsets.numel(), keys.numel()) < rows
+    ):
+        raise ValueError(
+            f"Unsupported MXFP8 head Gumbel operands: act={tuple(act.shape)} {act.dtype}, "
+            f"weight={tuple(weight.shape)} {weight.dtype}, valid_n={n}, vocab_offset={vocab_offset}"
+        )
+    sf_m, sf_n, sf_k = _validate_mxfp8_scales(
+        rows, weight.shape[0], k, act_scale, weight_scale, act.device
+    )
+    dims = (rows, n, k, sf_m, sf_n, sf_k, cutlass.Int32(vocab_offset))
+    ptrs = (
+        _gmem_ptr(act, cutlass.Float8E4M3FN, 32),
+        _gmem_ptr(weight, cutlass.Float8E4M3FN, 32),
+        _gmem_ptr(act_scale, cutlass.Float8E8M0FNU, 16),
+        _gmem_ptr(weight_scale, cutlass.Float8E8M0FNU, 16),
+        _gmem_ptr(keys, cutlass.Int64, 8),
+        _gmem_ptr(temperatures, cutlass.Float32, 4),
+        _gmem_ptr(seeds, cutlass.Int64, 8),
+        _gmem_ptr(offsets, cutlass.Int64, 8),
+    )
+    compiled, _, alpha_cute = _compile_mxfp8_head("gumbel", rows, n, act.device, dims, ptrs)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled(*dims, *ptrs, alpha_cute, stream)
+    return keys[:rows]
+
+
+def mxfp8_head_gumbel(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    temperatures: torch.Tensor,
+    seeds: torch.Tensor,
+    offsets: torch.Tensor,
+    tokens: Optional[torch.Tensor] = None,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Sample exact ``int64`` tokens from an MXFP8 LM head via Block-32/64 Gumbel-Max."""
+    rows = act.shape[0]
+    keys = _key_scratch(rows, act.device)
+    mxfp8_head_gumbel_keys(
+        act,
+        act_scale,
+        weight,
+        weight_scale,
+        temperatures,
+        seeds,
+        offsets,
+        keys,
+        valid_n=valid_n,
+        vocab_offset=vocab_offset,
+    )
+    return argmax_tokens_from_keys(keys[:rows], tokens)
+
+
+def mxfp8_head_argmax_add_base(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    base: torch.Tensor,
+    tokens: Optional[torch.Tensor] = None,
+    *,
+    valid_n: Optional[int] = None,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Compute exact ``int64`` ``argmax(base + bf16(mxfp8_gemm))`` with zero logits writeback."""
+    import cuda.bindings.driver as cuda
+
+    rows, k = act.shape
+    n = weight.shape[0] if valid_n is None else int(valid_n)
+    if (
+        not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset)
+        or base.dim() != 2
+        or base.dtype != torch.bfloat16
+        or base.device != act.device
+        or base.shape[0] != rows
+        or base.shape[1] < n
+        or base.stride(1) != 1
+    ):
+        raise ValueError(
+            f"Unsupported MXFP8 head add-base operands: act={tuple(act.shape)}, "
+            f"weight={tuple(weight.shape)}, base={tuple(base.shape)} {base.dtype}, valid_n={n}"
+        )
+    sf_m, sf_n, sf_k = _validate_mxfp8_scales(
+        rows, weight.shape[0], k, act_scale, weight_scale, act.device
+    )
+    keys = _key_scratch(rows, act.device)
+    dims = (
+        rows,
+        n,
+        k,
+        sf_m,
+        sf_n,
+        sf_k,
+        cutlass.Int64(base.stride(0)),
+        cutlass.Int32(vocab_offset),
+    )
+    ptrs = (
+        _gmem_ptr(act, cutlass.Float8E4M3FN, 32),
+        _gmem_ptr(weight, cutlass.Float8E4M3FN, 32),
+        _gmem_ptr(act_scale, cutlass.Float8E8M0FNU, 16),
+        _gmem_ptr(weight_scale, cutlass.Float8E8M0FNU, 16),
+        _gmem_ptr(base, cutlass.BFloat16, 2),
+        _gmem_ptr(keys, cutlass.Int64, 8),
+    )
+    compiled, _, alpha_cute = _compile_mxfp8_head("base", rows, n, act.device, dims, ptrs)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled(*dims, *ptrs, alpha_cute, stream)
+    return argmax_tokens_from_keys(keys[:rows], tokens)

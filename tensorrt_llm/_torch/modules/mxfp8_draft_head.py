@@ -238,6 +238,15 @@ try:
         # Re-arm this rank's key buffer for the next head launch.
         tl.store(keys_ptr + offs, lowest, mask=mask)
 
+    @triton.jit
+    def _u64_keys_to_signed_kernel(u64_ptr, signed_ptr, rows, BLOCK: tl.constexpr):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < rows
+        key = tl.load(u64_ptr + offs, mask=mask, other=0)
+        tl.store(u64_ptr + offs, tl.zeros_like(key), mask=mask)
+        signed = key ^ (tl.full([BLOCK], 1, tl.int64) << 63)
+        tl.store(signed_ptr + offs, signed, mask=mask)
+
     _TRITON_OK = True
 except ImportError:  # pragma: no cover
     _TRITON_OK = False
@@ -280,35 +289,112 @@ class MXFP8DraftHead:
         # Rows past the real vocabulary (shard padding of the last rank) never win.
         valid = max(0, min(local_vocab, lm_head.num_embeddings - self.vocab_offset))
         self.values, self.scales = quantize_mxfp8_rows(weight.detach()[:valid].contiguous())
+        self._valid_vocab = valid
         self.k = weight.shape[1]
         self.mapping = mapping
         self.key_exchange = key_exchange
         self.keys = torch.full((MAX_ROWS,), INT64_MIN, dtype=torch.int64, device=weight.device)
         self.slice_blocks = default_slice_blocks(self.k)
         self.use_pdl = get_env_enable_pdl()
+        self._gemm_scales: Optional[torch.Tensor] = None
+        self._gemm_u64_keys: Optional[torch.Tensor] = None
+        self._gemm_signed_keys: Optional[torch.Tensor] = None
+        self._retired_gemm_keys: list[torch.Tensor] = []
+        self._gemm_supported = False
+        if (
+            self.k % 128 == 0
+            and valid > 0
+            and self.vocab_offset >= 0
+            and self.vocab_offset + valid < (1 << 31)
+            and self.values.data_ptr() % 32 == 0
+        ):
+            pad_rows = (-valid) % 128
+            scales_for_gemm = (
+                torch.nn.functional.pad(self.scales, (0, 0, 0, pad_rows))
+                if pad_rows
+                else self.scales
+            )
+            self._gemm_scales = torch.ops.trtllm.block_scale_interleave(scales_for_gemm)
+            cap = max(getattr(key_exchange, "MAX_ROWS", 0) or 0, 512)
+            self._gemm_u64_keys = torch.zeros((cap,), dtype=torch.int64, device=weight.device)
+            self._gemm_signed_keys = torch.full(
+                (cap,), INT64_MIN, dtype=torch.int64, device=weight.device
+            )
+            self._gemm_supported = True
         logger.info(
             f"MXFP8 draft head: rows {valid} of {local_vocab} (offset {self.vocab_offset}), K {self.k}, "
             f"{self.values.numel() / 2**20:.1f} MiB values + {self.scales.numel() / 2**20:.1f} MiB scales"
         )
 
     def supports(self, rows: int) -> bool:
-        return self.k % 512 == 0 and 0 < rows <= MAX_ROWS
+        if 0 < rows <= MAX_ROWS:
+            return self.k % 512 == 0
+        if rows > MAX_ROWS and getattr(self, "_gemm_supported", False):
+            if torch.cuda.is_current_stream_capturing():
+                from ..kernels.blackwell.argmax_epilogue import is_mxfp8_argmax_ready
+
+                return (
+                    self._gemm_u64_keys is not None
+                    and self._gemm_u64_keys.numel() >= rows
+                    and is_mxfp8_argmax_ready(
+                        rows, self._valid_vocab, self.values.device, external_keys=True
+                    )
+                )
+            return True
+        return False
 
     def local_keys(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's packed argmax keys ``[M]`` int64 (a view of the persistent key buffer)."""
         m = x.shape[0]
-        keys = self.keys[:m]
-        mxfp8_head_gemv(
-            x.contiguous(),
+        if m <= MAX_ROWS:
+            keys = self.keys[:m]
+            mxfp8_head_gemv(
+                x.contiguous(),
+                self.values,
+                self.scales,
+                keys.view(torch.int32).view(m, 2),
+                argmax=True,
+                vocab_offset=self.vocab_offset,
+                slice_blocks=self.slice_blocks,
+                use_pdl=self.use_pdl,
+            )
+            return keys
+        if not getattr(self, "_gemm_supported", False) or self._gemm_scales is None:
+            raise ValueError(
+                f"MXFP8DraftHead persistent GEMM path unsupported for M={m}, K={self.k}"
+            )
+        if self._gemm_u64_keys is None or self._gemm_u64_keys.numel() < m:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Warm up MXFP8DraftHead before CUDA graph capture")
+            if self._gemm_u64_keys is not None:
+                self._retired_gemm_keys.extend((self._gemm_u64_keys, self._gemm_signed_keys))
+            cap = max(m, 512)
+            self._gemm_u64_keys = torch.zeros((cap,), dtype=torch.int64, device=x.device)
+            self._gemm_signed_keys = torch.full(
+                (cap,), INT64_MIN, dtype=torch.int64, device=x.device
+            )
+        from ..kernels.blackwell.argmax_epilogue import mxfp8_head_argmax_keys
+
+        act, act_scale = torch.ops.trtllm.mxfp8_quantize(x.contiguous(), True)
+        mxfp8_head_argmax_keys(
+            act,
+            act_scale,
             self.values,
-            self.scales,
-            keys.view(torch.int32).view(m, 2),
-            argmax=True,
+            self._gemm_scales,
+            self._gemm_u64_keys,
+            valid_n=self._valid_vocab,
             vocab_offset=self.vocab_offset,
-            slice_blocks=self.slice_blocks,
-            use_pdl=self.use_pdl,
         )
-        return keys
+        signed = self._gemm_signed_keys[:m]
+        if _TRITON_OK:
+            block = 256
+            _u64_keys_to_signed_kernel[(triton.cdiv(m, block),)](
+                self._gemm_u64_keys, signed, m, BLOCK=block, num_warps=4
+            )
+        else:
+            signed.copy_(torch.bitwise_xor(self._gemm_u64_keys[:m], INT64_MIN))
+            self._gemm_u64_keys[:m].zero_()
+        return signed
 
     def sample(self, x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Greedy draft token ids ``[M]`` int32 (global vocabulary), identical on every TP rank; written into

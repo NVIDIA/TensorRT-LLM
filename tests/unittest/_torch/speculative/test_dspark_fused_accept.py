@@ -152,3 +152,107 @@ def test_capture_mean_matches_torch_mean():
     torch.mean(x, dim=1, out=want[:, hidden : 2 * hidden])
     dspark_capture_mean(x.view(rows, hc * hidden), capture[:, hidden : 2 * hidden])
     assert torch.equal(capture.view(torch.int16), want.view(torch.int16))
+
+
+@pytest.mark.parametrize("temperature_only", [False, True], ids=["greedy", "gumbel_temp"])
+def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
+    """Replicated BF16 DSv4DSparkWorker skips logits materialization in _verify_logits + _fused_accept."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Fused Blackwell persistent GEMM argmax/Gumbel requires SM100/SM103")
+    from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+    from tensorrt_llm.mapping import Mapping
+
+    num_gens, K, vocab, hidden = 4, 5, 4096, 1024
+    rows = num_gens * (K + 1)
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(8801 + int(temperature_only))
+    with torch.inference_mode():
+        mapping = Mapping(world_size=1, tp_size=1, rank=0)
+        lm_head = LMHead(vocab, hidden, dtype=torch.bfloat16, mapping=mapping).to(device)
+        lm_head.weight.copy_(
+            torch.randn((vocab, hidden), device=device, dtype=torch.bfloat16, generator=gen) * 0.05
+        )
+        worker = DSv4DSparkWorker(
+            SimpleNamespace(
+                max_draft_len=K,
+                spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+                use_rejection_sampling=False,
+                enable_penalty=False,
+            ),
+            mapping,
+        )
+        model = SimpleNamespace(
+            logits_processor=LogitsProcessor(allow_context_logits_plan=False),
+            lm_head=lm_head,
+            spec_worker=worker,
+            draft_model=None,
+        )
+        hidden_states = torch.randn(
+            (rows, hidden), device=device, dtype=torch.bfloat16, generator=gen
+        )
+        ref_logits = lm_head(hidden_states)
+        ref_argmax = torch.argmax(ref_logits, dim=-1)
+        draft = ref_argmax.view(num_gens, K + 1)[:, :K].to(torch.int32).clone()
+        draft[-1, 2:] += 1
+
+        attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0)
+        spec = SimpleNamespace(
+            runtime_draft_len=K,
+            draft_tokens=draft.reshape(-1),
+            gather_ids=torch.arange(rows, device=device),
+            is_ragged_verify=False,
+            is_cuda_graph=False,
+            use_rejection_sampling=False,
+            enable_penalty=False,
+            skip_verify_row_gather=False,
+            is_all_greedy_sample=not temperature_only,
+            is_all_temperature_only=False,
+            temperature_only=temperature_only,
+            watermark_ready=False,
+            temperatures=torch.full((rows,), 0.8 if temperature_only else 0.0, device=device),
+            seeds=torch.full((rows,), 4242, dtype=torch.int64, device=device),
+            offsets=torch.arange(rows, dtype=torch.int64, device=device),
+        )
+
+        def step():
+            logits, vocab_sharded = SpecDecOneEngineForCausalLM._verify_logits(
+                model, hidden_states, attn, spec
+            )
+            assert not vocab_sharded
+            # Zero-width placeholder proves no [rows, vocab] logits buffer was materialized.
+            assert logits.shape == (rows, 0)
+            return worker._fused_accept(logits, attn, spec, vocab_sharded=False)
+
+        accepted, num_accepted = step()
+        assert worker._fused_target_tokens is None
+        if not temperature_only:
+            want_accepted, want_num = worker._fused_accept(ref_logits, attn, spec)
+            assert torch.equal(accepted, want_accepted)
+            assert torch.equal(num_accepted, want_num)
+        else:
+            assert accepted.shape == (num_gens, K + 1)
+            assert torch.all((accepted >= 0) & (accepted < vocab))
+            assert torch.all((num_accepted >= 1) & (num_accepted <= K + 1))
+
+        # Capture and replay in a CUDA graph with updated inputs.
+        stream = torch.cuda.Stream()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(graph, stream=stream):
+                g_accepted, g_num = step()
+        new_hidden = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16, generator=gen)
+        hidden_states.copy_(new_hidden)
+        if temperature_only:
+            spec.offsets.add_(1024)
+        graph.replay()
+        torch.cuda.synchronize()
+        if not temperature_only:
+            want_accepted, want_num = worker._fused_accept(lm_head(new_hidden), attn, spec)
+            assert torch.equal(g_accepted, want_accepted)
+            assert torch.equal(g_num, want_num)
+        else:
+            assert torch.all((g_accepted >= 0) & (g_accepted < vocab))
+            assert torch.all((g_num >= 1) & (g_num <= K + 1))

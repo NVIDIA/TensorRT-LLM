@@ -1459,16 +1459,69 @@ class CompactTPArgmax:
                     "Compact DSpark TP argmax requires eager warmup for each graph shape"
                 )
             self._prepare_weights(head, markov)
+            batch = normalized.shape[0]
+            local_vocab = head.out_features
+            offset = rank * local_vocab
+            vocab = head.num_embeddings
+            if (
+                block_size == 1
+                and ranks == 1
+                and head.bias is None
+                and local_vocab == vocab
+                and get_sm_version() in (100, 103)
+            ):
+                from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+                if IS_CUTLASS_DSL_AVAILABLE:
+                    from ..kernels.blackwell.argmax_epilogue import (
+                        bf16_head_argmax_add_base,
+                        is_bf16_argmax_ready,
+                        is_mxfp8_argmax_ready,
+                        mxfp8_head_argmax_add_base,
+                        supports_bf16_argmax_head,
+                        supports_mxfp8_argmax_head,
+                    )
+
+                    x2d = normalized.reshape(batch, normalized.shape[-1])
+                    if self._head_fp8 is not None:
+                        _, values, swizzled = self._head_fp8
+                        act, act_scale = torch.ops.trtllm.mxfp8_quantize(x2d, True)
+                        if supports_mxfp8_argmax_head(batch, vocab, act.shape[1], act, values) and (
+                            not capturing
+                            or is_mxfp8_argmax_ready(batch, vocab, act.device, add_base=True)
+                        ):
+                            latent = torch.empty(
+                                (batch, markov.markov_rank), device=act.device, dtype=torch.bfloat16
+                            )
+                            tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
+                            bias = F.linear(latent, self._w2)
+                            tokens = mxfp8_head_argmax_add_base(
+                                act, act_scale, values, swizzled, bias, valid_n=vocab
+                            )
+                            if not capturing:
+                                self._warmed_shapes.add(warmup_key)
+                            return tokens.unsqueeze(1)
+                    elif supports_bf16_argmax_head(
+                        batch, vocab, x2d.shape[1], x2d, head.weight
+                    ) and (
+                        not capturing
+                        or is_bf16_argmax_ready(batch, vocab, x2d.device, add_base=True)
+                    ):
+                        latent = torch.empty(
+                            (batch, markov.markov_rank), device=x2d.device, dtype=torch.bfloat16
+                        )
+                        tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
+                        bias = F.linear(latent, self._w2)
+                        tokens = bf16_head_argmax_add_base(x2d, head.weight, bias, valid_n=vocab)
+                        if not capturing:
+                            self._warmed_shapes.add(warmup_key)
+                        return tokens.unsqueeze(1)
             base = self._fp8_head_logits(head, normalized)
             if base is None:
                 # Keep the shared target head's gather_output behavior unchanged.
                 base = head.apply_linear(normalized, head.bias)
             # The chain kernels read BF16 logits; a head with an FP32 output dtype is rounded here.
             base = base.to(torch.bfloat16)
-            batch = normalized.shape[0]
-            local_vocab = head.out_features
-            offset = rank * local_vocab
-            vocab = head.num_embeddings
             workspace = self.markov_workspace
             if (
                 ranks > 1
