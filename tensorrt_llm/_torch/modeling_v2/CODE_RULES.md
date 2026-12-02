@@ -25,8 +25,7 @@ below names where its code is, and the README's
   how to clean it up and which tests to run afterwards are decided by the author
   of the pull request and the model owner.
 - The rules apply to newly merged code. Code that was on the target branch
-  before these rules existed may not follow them and carries no exception
-  comments. When a
+  before these rules existed may not follow them. When a
   pull request changes such a file, the rules cover the code it adds or changes,
   not the rest of the file.
 - A pull request can also clean up code that predates the rules. Its description
@@ -73,33 +72,34 @@ Every layer below is written the same way:
 
 Where the rules say nothing, the author, the agent and the model owner decide.
 
-Exceptions apply to rules only. A piece of code that breaks a rule is allowed
-when both of these hold, and it needs no approval:
+Exceptions apply to rules only.
 
-1. It serves the purpose of its layer.
-2. An explicit comment at that place says that this is an exception, which
-   purpose it serves and why the rule does not fit there.
+- The cases listed under "Allowed exceptions" are allowed as they are. They are
+  the ones seen so far, not a closed list.
+- Code that breaks a rule in a way this document does not list is named in the
+  pull request description, with the reason. The model owner decides.
+- An exception that an automated check would fail on is an entry with its reason
+  in a table in the test file that makes the check. The test fails when an entry
+  is no longer needed. Three such tables exist, all in
+  `tests/unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py`:
+  `_WAIVED_ACCURACY_TARGETS` for ModelCores without accuracy tests,
+  `_NO_CI_STAGE` for unit tests that no CI stage can run, and
+  `_CONFINED_DYNAMIC_IMPORTS` for dynamic imports that CI test selection cannot
+  read but that stay inside one ModelCore.
 
-The comment starts with a fixed prefix, so that one search finds every exception
-in the code:
+Suggestion: mark a deliberate choice in the code where a later reader could take
+it for a mistake and undo it. The comment says why, and it starts with a fixed
+prefix, so that one search finds these places:
 
 ```python
-# MV2-EXCEPTION(<layer>): <which purpose it serves; why the rule does not fit here>
+# MV2-EXCEPTION(<layer>): <why the code is written this way>
 ```
 
 `<layer>` is one of `routing`, `modelcore`, `target`, `op`, `kernel`,
-`unit-test` and `accuracy-test`. A comment without a reason is not an exception.
-The cases listed under "Allowed exceptions" are the ones seen so far, not a
-closed list, and they need the comment too.
+`unit-test` and `accuracy-test`. Mark the places that matter, not every
+exception. A mark without a reason says nothing.
 
-Exceptions are recorded in one of two places:
-
-| Where the exception is | How it is recorded |
-|---|---|
-| In model code | An `MV2-EXCEPTION` comment next to the code. |
-| Where an automated check would fail | An entry with its reason in a table in the test file that makes the check. The test fails when an entry is no longer needed. Three such tables exist, all in `tests/unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py`: `_WAIVED_ACCURACY_TARGETS` for ModelCores without accuracy tests, `_NO_CI_STAGE` for unit tests that no CI stage can run, and `_CONFINED_DYNAMIC_IMPORTS` for dynamic imports that CI test selection cannot read but that stay inside one ModelCore. These entries carry no `MV2-EXCEPTION` comment. |
-
-Some things are never allowed, with or without a comment:
+Some things are never allowed:
 
 - The cases each layer lists as "Not an exception".
 - A regression in accuracy or acceptance length, that is, a failing accuracy
@@ -143,11 +143,6 @@ user does not meet the problem halfway through loading or while serving.
   with the reason. At that point there is no way back to Modeling V1, so keep
   such checks few. Raise an exception that carries the reason, not a bare
   `assert`.
-
-  ```python
-  # MV2-EXCEPTION(routing): this shape is known only after the weights are read, so the
-  # deployment is declined here with the reason; there is no fallback to V1 at this point
-  ```
 
 **Not an exception**
 
@@ -217,11 +212,6 @@ known in advance, and a performance test takes the same path as serving.
 - A value that is known only at a first use that can come after the warmup,
   such as a buffer sized by the first row count seen, can be fixed and stored at
   first use and stay unchanged after that.
-
-  ```python
-  # MV2-EXCEPTION(modelcore): the row count is known only at the first step; it is decided
-  # once here and no later step checks it again
-  ```
 
 **Not an exception**
 

@@ -55,8 +55,7 @@ Meets the rules:
 - A switch is read once, at import or in the constructor, and per-step code uses
   the value that was read.
 - The first step sizes a buffer by the row count it sees, stores it, and no
-  later step checks it again. This is an allowed exception and carries the
-  `MV2-EXCEPTION(modelcore)` comment.
+  later step checks it again. This is an allowed exception.
 
 Does not meet the rules:
 
@@ -137,7 +136,8 @@ Meets the rules:
 - A file that is identical in several ModelCores and keeps state of its own
   ModelCore in module-level variables: the logic moves to the family, and each
   ModelCore keeps a small file with only its state. Those small files are
-  identical and each carries the `MV2-EXCEPTION(kernel)` comment.
+  identical, and each says at the top which file it matches and why it is
+  separate.
 - A kernel copied from another family. Families cannot import each other, so
   each keeps its copy.
 
