@@ -498,10 +498,11 @@ MSA fixes at 16, times local KV heads), with one additional block reserved for
 writing. A larger factor
 holds more of each request's recently selected blocks on the GPU, so fewer
 decode steps wait for host fetches, at the cost of GPU memory per request. On a
-two-GPU GB300 generation worker serving a different 32K-token prompt for each
-request, the default factor of 2.0 kept the sparse cache hit rate between 87%
-and 88% from 64 concurrent requests up to the largest batch that fit, with NVFP4
-or FP8 KV cache. `host_history_size` optionally bounds the host history budget
+two-GPU GB300 generation worker with attention data parallelism, where each GPU
+holds all four of MiniMax-M3's KV heads, the default factor of 2.0 kept the
+sparse cache hit rate at about 92% from 64 concurrent requests up to the largest
+batch that fit, with NVFP4 or FP8 KV cache and a different 32K-token prompt for
+each request. `host_history_size` optionally bounds the host history budget
 in bytes;
 when unset, sizing follows the shared sparse offload memory planner. CUDA graphs
 reuse the same arena and page-table allocations across batch changes.
