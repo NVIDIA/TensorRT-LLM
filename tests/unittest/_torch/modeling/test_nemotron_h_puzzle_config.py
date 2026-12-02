@@ -52,6 +52,11 @@ def puzzle_fields() -> dict[str, object]:
     }
 
 
+# `puzzle_fields["layers_block_type"]` in the vocabulary transformers stores: it reads the
+# legacy "mamba" and "attention" as "linear_attention" and "full_attention".
+_LAYER_TYPES = ["linear_attention", "moe", "full_attention", "linear_attention", "moe"]
+
+
 def _assert_layer_fields(config: NemotronHPuzzleConfig) -> None:
     assert config.num_hidden_layers == 5
     assert config.hybrid_override_pattern == "ME*ME"
@@ -86,7 +91,7 @@ def test_puzzle_config_round_trip(tmp_path: Path, puzzle_fields: dict[str, objec
 
     assert type(restored) is NemotronHPuzzleConfig
     _assert_layer_fields(restored)
-    assert restored.layers_block_type == puzzle_fields["layers_block_type"]
+    assert restored.layers_block_type == _LAYER_TYPES
     assert restored.block_configs == puzzle_fields["block_configs"]
     assert restored.mtp_block_configs == puzzle_fields["mtp_block_configs"]
     assert restored.architectures == ["NemotronHPuzzleForCausalLM"]
@@ -101,4 +106,4 @@ def test_puzzle_config_accepts_legacy_pattern(puzzle_fields: dict[str, object]) 
     config = NemotronHPuzzleConfig.from_dict(fields)
 
     _assert_layer_fields(config)
-    assert config.layers_block_type == puzzle_fields["layers_block_type"]
+    assert config.layers_block_type == _LAYER_TYPES

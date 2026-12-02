@@ -363,10 +363,19 @@ class TransformersTokenizer(TokenizerBase):
         # with KeyError: '-' before the model is ever built.
         import tensorrt_llm._torch.configs  # noqa: F401
 
+        # Left to auto-detect, AutoTokenizer reads a directory's ``tekken.json``
+        # through MistralCommonBackend whenever mistral-common is installed,
+        # ignoring the tokenizer.json beside it. This wrapper loads the Hugging
+        # Face tokenizer files; a Mistral-native directory is read through
+        # MistralTokenizer instead (``_load_mistral_common_tokenizer`` and
+        # ``custom_tokenizer="mistral_common"``).
+        mistral_format = kwargs.pop('mistral_format', False)
         try:
             with _hf_remote_code_guard(kwargs.get('trust_remote_code', False)):
                 tokenizer = AutoTokenizer.from_pretrained(
-                    pretrained_model_dir, **kwargs)
+                    pretrained_model_dir,
+                    mistral_format=mistral_format,
+                    **kwargs)
         except Exception as e:
             # Three transformers 5.x regressions for model_types not
             # registered in CONFIG_MAPPING_NAMES. PreTrainedTokenizerFast reads
