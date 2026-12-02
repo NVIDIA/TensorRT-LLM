@@ -44,6 +44,8 @@ from .sampler.sampler_common import SampleType
 from .scheduler import ScheduledRequests
 
 if TYPE_CHECKING:
+    from ..attention.backends.sparse.qsa.prims_ts_core import \
+        PrimsTSGraphResources
     from ..modules.engram import EngramPreReplayHook
 
 
@@ -1346,7 +1348,7 @@ class CUDAGraphRunner:
             output = None
             graph_pool = self.memory_pool or torch.cuda.graph_pool_handle()
             num_hostfuncs = len(HOSTFUNC_USER_DATA_HANDLES)
-            qsa_resources: "prims_ts_core.PrimsTSGraphResources" = {}
+            qsa_resources: "PrimsTSGraphResources" = {}
             qsa_scope: contextlib.AbstractContextManager = contextlib.nullcontext(
             )
             if isinstance(self.sparse_config, QSASparseAttentionConfig):
