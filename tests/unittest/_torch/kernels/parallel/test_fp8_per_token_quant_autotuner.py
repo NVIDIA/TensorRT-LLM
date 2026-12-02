@@ -276,6 +276,17 @@ def test_cache_miss_uses_the_vectorized_kernel(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("value", ["warp", "warp-pdl", "auto"])
+def test_unknown_forced_tactic_raises(monkeypatch, value):
+    """A misspelled TRTLLM_FP8_QUANT_TACTIC must fail, not silently autotune."""
+    import tensorrt_llm  # noqa: F401
+
+    monkeypatch.setenv("TRTLLM_FP8_QUANT_TACTIC", value)
+    x = torch.randn(128, 3072, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="TRTLLM_FP8_QUANT_TACTIC"):
+        torch.ops.trtllm.tunable_fp8_per_token_quant(x)
+
+
 def _assert_quantized_parity(actual, expected):
     actual, expected = actual.float(), expected.float()
     error = actual - expected

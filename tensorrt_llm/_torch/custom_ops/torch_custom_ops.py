@@ -3995,21 +3995,23 @@ def tunable_fp8_per_token_quant(x: torch.Tensor) -> List[torch.Tensor]:
     """FP8 per-token quantization autotuned across TRTLLM, VECTORIZED and WARP_PDL.
 
     A token count the warmup did not profile runs VECTORIZED (the AutoTuner's -1).
-    TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized|warp_pdl forces a tactic;
-    TRTLLM_ENABLE_PDL=0 disables PDL for the warp kernel.
+    TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized|warp_pdl forces a tactic (any other
+    value raises ValueError); TRTLLM_ENABLE_PDL=0 disables PDL for the warp kernel.
 
     Returns:
         [qx, scale] — fp8_e4m3fn tensor + float32 per-token scales [..., 1]
     """
     runner = Fp8PerTokenQuantRunner()
 
-    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "").lower()
-    if forced == "trtllm":
-        best_tactic = Fp8PerTokenQuantTactic.TRTLLM
-    elif forced == "vectorized":
-        best_tactic = Fp8PerTokenQuantTactic.VECTORIZED
-    elif forced == "warp_pdl":
-        best_tactic = Fp8PerTokenQuantTactic.WARP_PDL
+    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "")
+    if forced:
+        try:
+            best_tactic = Fp8PerTokenQuantTactic[forced.upper()]
+        except KeyError:
+            accepted = ", ".join(t.name.lower() for t in Fp8PerTokenQuantTactic)
+            raise ValueError(
+                f"TRTLLM_FP8_QUANT_TACTIC={forced!r} is not a tactic; use one of "
+                f"{accepted}, or leave it unset to autotune") from None
     else:
         tuner = AutoTuner.get()
         _, best_tactic = tuner.choose_one(
