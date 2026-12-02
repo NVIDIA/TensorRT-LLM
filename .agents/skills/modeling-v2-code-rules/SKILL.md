@@ -1,6 +1,6 @@
 ---
 name: modeling-v2-code-rules
-description: Use when a TensorRT-LLM Modeling V2 pull request is being cleaned up for merge or reviewed. Covers checking code under tensorrt_llm/_torch/modeling_v2/ (routing, ModelCore, Target, ops, kernels) and its unit and accuracy tests against tensorrt_llm/_torch/modeling_v2/CODE_RULES.md, deciding whether something is a rule, a suggestion or an exception, writing MV2-EXCEPTION comments, and writing the pull request description. Do not use while Modeling V2 code is still being written or its performance explored. The rules do not apply before the clean-up.
+description: Use when a TensorRT-LLM Modeling V2 pull request is being cleaned up for merge or reviewed. Covers checking code under tensorrt_llm/_torch/modeling_v2/ (routing, ModelCore, Target, ops, kernels) and its unit and accuracy tests against tensorrt_llm/_torch/modeling_v2/CODE_RULES.md, deciding whether something is a rule, a suggestion or an exception, and writing the pull request description. Do not use while Modeling V2 code is still being written or its performance explored. The rules do not apply before the clean-up.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation
@@ -27,8 +27,9 @@ and ModelCores are organized differently, and the rules leave that open.
 ## Goal
 
 At merge, every rule in `CODE_RULES.md` holds for the code the pull request
-adds or changes, or the place that breaks a rule carries an `MV2-EXCEPTION`
-comment that says which purpose it serves and why the rule does not fit there.
+adds or changes. Where one does not, the place is an exception that
+`CODE_RULES.md` lists, or the pull request description names it with the reason,
+for the model owner to decide.
 The clean-up changes neither what the model computes nor which deployments run
 on Modeling V2. Its speed is information for the description, given when it was
 measured. Declining at routing a deployment that
@@ -37,8 +38,9 @@ used to fail later, at load or in its first step, is intended.
 ## What has to be true at the end
 
 1. Each layer the pull request touches was checked against the rules of that
-   layer. Every place that breaks a rule is fixed, or is an exception with its
-   comment, or is registered in the table of the check that would fail.
+   layer. Every place that breaks a rule is fixed, or is an exception the rules
+   list, or is registered in the table of the check that would fail, or is named
+   in the pull request description.
 2. Suggestions were left to the author and the model owner. Point them out when
    useful. Do not change code only to follow a suggestion, and do not report code
    that ignores a suggestion as a defect.
@@ -51,35 +53,38 @@ used to fail later, at load or in its first step, is intended.
 ## Bounds
 
 - Stay inside the pull request. Code that was on the target branch before the
-  rules existed is not covered by them. Do not rewrite it in passing. When the pull request
-  sets out to clean up such code, the parts its description names are in scope,
-  and only those.
+  rules existed is not covered by them. Do not rewrite it in passing. When the
+  pull request sets out to clean up such code, the parts its description names
+  are in scope, and only those.
 - A clean-up that changes what a step runs, such as which kernel is picked, a
   Target's `forward` or how weights are packed, has to be validated again in the
   way the model owner decides. Say so before making such a change.
 - Only the "Rules" bind. Function names, file names and layouts that appear in
   examples are not requirements. Do not add a function, a file or a table
   because an example has one.
-- Write `MV2-EXCEPTION` only where a rule is broken. Code that does not follow a
-  suggestion is not an exception, and neither is a kernel copy that was changed
-  in more than one parameter.
+- An `MV2-EXCEPTION` comment is a note for readers, not a permission. Write one
+  only where a later reader could take a deliberate choice for a mistake. Do not
+  mark every exception, and do not add one to make a place pass. Code that does
+  not follow a suggestion is not an exception, and neither is a kernel copy that
+  was changed in more than one parameter.
 - Judge code by what it does, not by a name, a length or a text pattern. Read
   the code and its tests before deciding that something breaks a rule, and
   before deleting or rewriting it.
 
 ## Exceptions
 
-An exception needs both parts: it serves the purpose of its layer, and a comment
-at that place says so.
+The exceptions that `CODE_RULES.md` lists are allowed as they are. A place that
+breaks a rule in another way goes into the pull request description, with the
+reason, and the model owner decides. Where an automated check would fail, the
+exception goes into the table of that check, with its reason. `CODE_RULES.md`
+names the tables; the entries a pull request adds are in its diff.
+
+Marking is a suggestion. Where a later reader could take a deliberate choice for
+a mistake and undo it, a comment says why:
 
 ```python
-# MV2-EXCEPTION(<layer>): <which purpose it serves; why the rule does not fit here>
+# MV2-EXCEPTION(<layer>): <why the code is written this way>
 ```
-
-Where an automated check would fail, the exception goes into the table of that
-check instead, with its reason. `CODE_RULES.md` names the tables. A search for
-`MV2-EXCEPTION` finds the exceptions in code; the entries a pull request adds to
-the tables are in its diff.
 
 ## Pull request description
 
@@ -94,7 +99,8 @@ item that does not apply.
   only names, sizes or the layout differ, why it is not a load-time parameter of
   that ModelCore.
 - Which kernels or ops were copied, from where, and why each copy is separate.
-- Every `MV2-EXCEPTION` in the pull request.
+- Every place where the code breaks a rule in a way the rules do not list, and
+  why.
 - For a pull request that cleans up code that predates the rules: which parts
   it brings in line, and which it leaves as they are.
 - Which accuracy case covers each feature, and which features are left
