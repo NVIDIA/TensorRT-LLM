@@ -52,7 +52,7 @@ def _mm_fields_conflict(bound,
 
 def warn_unkeyed_multimodal_request(reason: str) -> None:
     logger.warning_once(
-        f"Disabling KV block reuse for this multimodal request: {reason}",
+        f"This multimodal request runs without shared KV block reuse: {reason}",
         key="unkeyed_multimodal_request")
 
 

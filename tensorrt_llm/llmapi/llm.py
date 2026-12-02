@@ -1223,13 +1223,12 @@ class BaseLLM:
                  and _mm_fields_conflict(typed_layout, layout, vars(layout)))
                     or (mm_input is not None
                         and _mm_fields_conflict(mm_input, layout))):
-                if self.args.kv_cache_config.enable_block_reuse:
-                    raise ValueError(
-                        "Multimodal handoff differs from the processed prompt or item runs"
-                    )
-            elif (is_gen_only and mm_input is None and hashes
-                  and layout.multimodal_item_run_cu_offsets is not None
-                  and self.args.kv_cache_config.enable_block_reuse):
+                raise ValueError(
+                    "Multimodal handoff differs from the processed prompt or item runs"
+                )
+            if (is_gen_only and mm_input is None and hashes
+                    and layout.multimodal_item_run_cu_offsets is not None
+                    and self.args.kv_cache_config.enable_block_reuse):
                 supplied = MultimodalInput(multimodal_hashes=hashes,
                                            **{
                                                name: getattr(layout, name)

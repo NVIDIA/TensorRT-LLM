@@ -4060,7 +4060,7 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
 
 def test_qwen3vl_hash_failure_runs_without_reusing_blocks() -> None:
     root = llm_models_root()
-    model = root / "Qwen3" / "Qwen3-VL-8B-Instruct"
+    model = root / "Qwen3" / "Qwen3-VL-2B-Instruct"
     sampling = SamplingParams(max_tokens=2, temperature=0, return_perf_metrics=True)
     with LLM(
         model=model,

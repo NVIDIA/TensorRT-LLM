@@ -295,7 +295,9 @@ def test_context_result_preserves_multimodal_spans() -> None:
         assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
         assert restored.multimodal_input.multimodal_run_positions == [1, 3, 5]
     llm.args.kv_cache_config.enable_block_reuse = False
-    _, _, restored, _ = llm._preprocess([9], sampling_params, handoff)
+    with pytest.raises(ValueError, match="processed prompt"):
+        llm._preprocess([9], sampling_params, handoff)
+    _, _, restored, _ = llm._preprocess(ids, sampling_params, handoff)
     assert restored is None
 
 
