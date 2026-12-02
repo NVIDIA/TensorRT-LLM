@@ -12,10 +12,13 @@ import pytest
 import torch
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput
+from test_common.serve.routes import effective_routes
 
+from tensorrt_llm.executor.utils import context_length_exceeded_message
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.decision import routes
 from tensorrt_llm.serve.decision.openai import OpenAIDecisionRequest
-from tensorrt_llm.serve.decision.scoring import ReadResult
+from tensorrt_llm.serve.decision.scoring import DecisionRequestError, ReadResult
 from tensorrt_llm.serve.encode_batcher import QueueFullError
 from tensorrt_llm.serve.render import chat
 
@@ -137,24 +140,45 @@ def test_openai_order_optional_name_typed_options_and_usage(serve_env, scoring):
         "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
         "output_tokens_details": {"reasoning_tokens": 0},
     }
-    _, state, questions = scoring.await_args.args
-    assert state == [
-        {"role": "user", "content": "One."},
-        {"role": "user", "content": "Two."},
-    ]
+    _, _, state, questions = scoring.await_args.args
+    assert state == "One.\n\nTwo."
     assert questions[0].instructions == "Read.\nTrue?"
 
 
-def test_evidence_preserves_literal_strings_and_message_boundaries():
+def test_evidence_is_the_shared_text():
     def evidence(value):
         return OpenAIDecisionRequest(
             model="m", input=value, questions=[{"type": "predicate", "instructions": "True?"}]
         ).evidence()
 
     two = [{"role": "user", "content": "One"}, {"role": "user", "content": "Two"}]
-    assert evidence("One") == evidence(two[:1])
-    assert evidence(two) != evidence(json.dumps(two))
-    assert evidence(two) != evidence("One\n\nTwo")
+    assert evidence("One\nline") == "One\nline"
+    assert evidence(two[:1]) == "One"
+    assert evidence(two) == "One\n\nTwo"
+    assert evidence(json.dumps(two)) == json.dumps(two)
+
+
+@pytest.mark.parametrize(
+    ("config", "mounted"),
+    [
+        (AggConfig(), True),
+        (AggConfig(model_type="gpt_oss"), False),
+        (AggConfig(role=ServerRole.EMBEDDING), False),
+    ],
+    ids=["generation", "harmony", "embedding-without-decision-head"],
+)
+def test_endpoints_follow_the_model_readout(serve_env, config, mounted):
+    server = serve_env.build_openai_server(config)
+    paths = {path for path, _ in effective_routes(server.app)}
+    assert (
+        {"/v1/systemone", "/v1/decisions"} <= paths
+        if mounted
+        else not {
+            "/v1/systemone",
+            "/v1/decisions",
+        }
+        & paths
+    )
 
 
 def test_openai_returns_all_400_answers_in_order(serve_env, scoring):
@@ -193,7 +217,9 @@ def test_openai_rejects_duplicate_choice_values(serve_env, scoring, value):
     [([1, 2], "losslessly tokenizable"), ("Answer: <think>", "reasoning open")],
     ids=["token-ids-only", "open-reasoning"],
 )
-def test_openai_rejects_unusable_answer_position(serve_env, monkeypatch, template_output, message):
+def test_unusable_answer_position_is_a_server_fault(
+    serve_env, monkeypatch, caplog, template_output, message
+):
     server = serve_env.build_openai_server(AggConfig())
     server.tokenizer.tokenizer.add_tokens(["yes", "no"])
     monkeypatch.setattr(chat, "async_apply_chat_template", AsyncMock(return_value=template_output))
@@ -205,9 +231,10 @@ def test_openai_rejects_unusable_answer_position(serve_env, monkeypatch, templat
             "questions": [{"type": "predicate", "instructions": "Is it text?"}],
         },
     )
-    assert response.status_code == 400
+    assert response.status_code == 500
     error = response.json()["error"]
-    assert error["type"] == "invalid_request_error" and message in error["message"]
+    assert error["type"] == "server_error" and error["message"] == "Decision scoring failed."
+    assert message in caplog.text
     assert not server.generator.generate_calls
 
 
@@ -326,17 +353,21 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
         )
         assert malformed.status_code == 400
         assert ("detail" if route == "systemone" else "error") in malformed.json()
+        if route == "decisions":
+            assert malformed.json()["error"]["param"] is None
         wire = json.dumps(body).encode()
-        for coding, encoded in [
-            ("gzip", gzip.compress(wire)),
-            ("zstd", zstd.compress(wire)),
-        ]:
-            res = client.post(
-                f"/v1/{route}",
-                content=encoded,
-                headers={"content-type": "application/json", "content-encoding": coding},
-            )
-            assert res.status_code == 415, res.text
+        if route == "decisions":
+            # OpenAI Decisions defines no request compression; System One's is tested separately.
+            for coding, encoded in [
+                ("gzip", gzip.compress(wire)),
+                ("zstd", zstd.compress(wire)),
+            ]:
+                res = client.post(
+                    f"/v1/{route}",
+                    content=encoded,
+                    headers={"content-type": "application/json", "content-encoding": coding},
+                )
+                assert res.status_code == 415, res.text
         res = client.post(
             f"/v1/{route}",
             files=[
@@ -355,6 +386,68 @@ def test_excludes_other_wire_formats_and_unsupported_standard_features(serve_env
     assert recovered.json()["answers"]["q"] == {"type": "noul", "noul": 0.75}
 
 
+def _nested(depth):
+    value = "x"
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
+    server = serve_env.build_openai_server(AggConfig())
+    client = serve_env.client(server.app)
+    scoring.return_value = [ReadResult([0.75, 0.25], 1)]
+    body = {"model": server.model, "state": "x", "questions": {"q": {"type": "noul"}}}
+    wire = json.dumps(body).encode()
+
+    def post(content, encoding=None):
+        headers = {"content-type": "application/json"}
+        if encoding is not None:
+            headers["content-encoding"] = encoding
+        return client.post("/v1/systemone", content=content, headers=headers)
+
+    accepted = [
+        (wire, "identity"),
+        (gzip.compress(wire), "gzip"),
+        (gzip.compress(wire), "x-gzip"),
+        (gzip.compress(wire[:9]) + gzip.compress(wire[9:]), "gzip"),
+        (zstd.compress(wire), "zstd"),
+        (zstd.compress(wire[:9]) + zstd.compress(wire[9:]), "zstd"),
+        (json.dumps({**body, "state": _nested(64)}).encode(), None),
+    ]
+    for content, encoding in accepted:
+        res = post(content, encoding)
+        assert res.status_code == 200, (encoding, res.text)
+        assert res.json()["answers"]["q"] == {"type": "noul", "noul": 0.75}
+    assert scoring.await_count == len(accepted)
+
+    spaces = b" " * (9 << 20)
+    rejected = [
+        (zstd.compress(gzip.compress(wire)), "zstd", 415),
+        (gzip.compress(wire), "gzip, zstd", 415),
+        (wire, "br", 415),
+        (b" " * ((32 << 20) + 1), "br", 415),
+        (b"not gzip", "gzip", 400),
+        (gzip.compress(wire)[:-8], "gzip", 400),
+        (zstd.compress(wire)[:-4], "zstd", 400),
+        # A 16 MiB window exceeds the 8 MiB that System One allows.
+        (zstd.compress(spaces, options={zstd.CompressionParameter.window_log: 24}), "zstd", 400),
+        (gzip.compress(spaces * 4 + wire), "gzip", 413),
+        (b" " * ((32 << 20) + 1), None, 413),
+        (b"\xef\xbb\xbf" + wire, None, 400),
+        (wire.replace(b'"x"', b"NaN"), None, 400),
+        (wire.replace(b'"x"', b"1e400"), None, 400),
+        (wire.replace(b'"x"', b'"\\ud800"'), None, 400),
+        (wire.replace(b'"x"', b'"\xff"'), None, 400),
+        (json.dumps({**body, "state": _nested(65)}).encode(), None, 400),
+    ]
+    for content, encoding, status in rejected:
+        res = post(content, encoding)
+        assert res.status_code == status, (encoding, content[:32], res.text)
+        assert isinstance(res.json()["detail"], str)
+    assert scoring.await_count == len(accepted)
+
+
 def test_context_and_model_errors_keep_protocol_shape(serve_env, scoring):
     server = serve_env.build_openai_server(AggConfig())
     client = serve_env.client(server.app)
@@ -369,12 +462,29 @@ def test_context_and_model_errors_keep_protocol_shape(serve_env, scoring):
     res = client.post("/v1/decisions", json=oa)
     assert res.status_code == 404 and res.json()["error"]["code"] == "model_not_found"
     assert res.headers["x-request-id"]
-    scoring.side_effect = ValueError("maximum context length")
+    too_long = DecisionRequestError(context_length_exceeded_message(8, 9), context_length=True)
+    too_long.index = 0
+    scoring.side_effect = too_long
     res = client.post("/v1/decisions", json={**oa, "model": server.model})
-    assert res.status_code == 400 and "maximum context" in res.json()["error"]["message"]
+    assert res.status_code == 400
+    error = res.json()["error"]
+    assert (error["code"], error["param"]) == ("context_length_exceeded", "questions.0")
+    assert error["message"] == str(too_long)
+    res = client.post("/v1/systemone", json={**state, "model": server.model})
+    assert res.status_code == 400
+    assert res.json()["detail"] == {
+        "code": "max_tokens_exceeded",
+        "message": f"Question 'q': {too_long}",
+    }
     scoring.side_effect = QueueFullError("full")
     res = client.post("/v1/systemone", json={**state, "model": server.model})
-    assert res.status_code == 429 and res.json()["detail"] == "full"
+    assert res.status_code == 529 and res.json()["detail"] == "full"
+    res = client.post("/v1/decisions", json={**oa, "model": server.model})
+    assert res.status_code == 429 and res.json()["error"]["type"] == "rate_limit_error"
+    scoring.side_effect = ValueError("unsupported decision checkpoint configuration")
+    for route, body in [("systemone", state), ("decisions", oa)]:
+        res = client.post(f"/v1/{route}", json={**body, "model": server.model})
+        assert res.status_code == 500 and "checkpoint" not in res.text
 
 
 @pytest.mark.asyncio

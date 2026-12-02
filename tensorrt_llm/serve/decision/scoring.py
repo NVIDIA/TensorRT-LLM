@@ -9,22 +9,39 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
 import torch
 
-from tensorrt_llm.executor.utils import context_length_exceeded_message
+from tensorrt_llm.executor.utils import (
+    RequestError,
+    context_length_exceeded_message,
+    is_context_length_exceeded_message,
+)
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve.render.decisions import ReadQuestion, RenderedDecision, render_decisions
+from tensorrt_llm.serve.encode_batcher import InputTooLongError
+from tensorrt_llm.serve.render.decisions import (
+    DecisionRequestError,
+    ReadQuestion,
+    RenderedDecision,
+    render_decisions,
+)
 from tensorrt_llm.serve.render.resources import RenderResources
 
 if TYPE_CHECKING:
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
-__all__ = ["ReadQuestion", "ReadResult", "score_decision_questions"]
+__all__ = [
+    "DecisionReader",
+    "DecisionRequestError",
+    "ReadQuestion",
+    "ReadResult",
+    "decision_reader",
+    "score_decision_questions",
+]
 
 
 @dataclass
@@ -36,22 +53,70 @@ class ReadResult:
     cached_tokens: int = 0
 
 
-@lru_cache(maxsize=16)
+@dataclass(frozen=True)
+class DecisionReader:
+    """How a deployment reads candidate scores.
+
+    ``pplx`` holds the decision configuration of a checkpoint with a classification head. Without
+    it, the generation model's next-token logits are read within ``max_context`` tokens.
+    """
+
+    pplx: dict | None = None
+    max_context: int | None = None
+
+
 def _pplx_config(path: Path) -> dict | None:
     config_path = path / "decision_config.json"
     if not config_path.is_file():
         return None
-    with config_path.open() as handle:
-        config = json.load(handle)
-    if (
-        config.get("attention_mode") != "noncausal_full_attention"
-        or config.get("pooling") != "last"
-        or len(config.get("codes", ())) != 255
-        or len(config.get("token_ids", ())) != 255
-        or not (path / "readout.safetensors").is_file()
-    ):
+    try:
+        config = json.loads(config_path.read_text())
+        temperature = float(config["temperature"])
+        supported = (
+            config.get("attention_mode") == "noncausal_full_attention"
+            and config.get("pooling") == "last"
+            and len(config.get("codes", ())) == 255
+            and len(config.get("token_ids", ())) == 255
+            and 0 < temperature < math.inf
+            and (path / "readout.safetensors").is_file()
+        )
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"unreadable decision checkpoint configuration: {exc!r}") from exc
+    if not supported:
         raise ValueError("unsupported decision checkpoint configuration")
     return config
+
+
+def decision_reader(server: OpenAIServer) -> DecisionReader | None:
+    """Return how this server reads candidate scores, or None when it cannot serve decisions."""
+    if getattr(server, "use_harmony", False) or getattr(server, "tokenizer", None) is None:
+        return None
+    generator = server.generator
+    model_dir = getattr(generator, "_hf_model_dir", None)
+    try:
+        config = _pplx_config(Path(model_dir)) if model_dir else None
+    except ValueError as exc:
+        logger.warning(f"/v1/systemone and /v1/decisions are off: {exc}")
+        return None
+    if config is not None:
+        executor = getattr(generator, "_encoder_executor", None)
+        model_config = getattr(executor, "pretrained_config", None)
+        architectures = getattr(model_config, "architectures", None) or ()
+        if server.encode_batcher is None or "PplxDeciderForDecision" not in architectures:
+            logger.warning(
+                "/v1/systemone and /v1/decisions are off: serve this decision checkpoint "
+                "with trtllm-serve embeddings"
+            )
+            return None
+        return DecisionReader(pplx=config)
+    if server.encode_batcher is not None:
+        # An embedding checkpoint without a decision head.
+        return None
+    args = getattr(generator, "args", None)
+    max_context = getattr(args, "max_seq_len", None)
+    if max_context is not None:
+        max_context *= getattr(args, "context_parallel_size", 1)
+    return DecisionReader(max_context=max_context)
 
 
 def _distribution(logits: torch.Tensor, indices: list[int], temperature: float) -> list[float]:
@@ -97,44 +162,41 @@ async def _pplx_read(server, row: RenderedDecision, config: dict) -> ReadResult:
     indices = row.code_indices
     if indices is None or row.label_ids != [config["token_ids"][i] for i in indices]:
         raise ValueError("the tokenizer answer codes do not match the checkpoint readout")
-    result = await server.encode_batcher.submit(row.token_ids)
+    try:
+        result = await server.encode_batcher.submit(row.token_ids)
+    except InputTooLongError as exc:
+        raise DecisionRequestError(str(exc), context_length=True) from exc
     logits = result.logits.flatten()
     if logits.numel() != len(config["codes"]):
         raise RuntimeError("the checkpoint did not return the configured decision head")
-    temperature = float(config["temperature"])
-    if not 0 < temperature < math.inf:
-        raise ValueError("the decision head requires a finite positive temperature")
-    return ReadResult(_distribution(logits, indices, temperature), len(row.token_ids))
+    distribution = _distribution(logits, indices, float(config["temperature"]))
+    return ReadResult(distribution, len(row.token_ids))
 
 
 async def score_decision_questions(
-    server: OpenAIServer, state: Any, questions: list[ReadQuestion]
+    server: OpenAIServer, reader: DecisionReader, state: Any, questions: list[ReadQuestion]
 ) -> list[ReadResult]:
-    generator = server.generator
-    model_dir = generator._hf_model_dir
-    config = _pplx_config(Path(model_dir)) if model_dir else None
-    if config is not None:
-        executor = getattr(generator, "_encoder_executor", None)
-        architectures = getattr(getattr(executor, "pretrained_config", None), "architectures", ())
-        if server.encode_batcher is None or "PplxDeciderForDecision" not in (architectures or ()):
-            raise ValueError("serve this decision checkpoint with trtllm-serve embeddings")
-    elif server.encode_batcher is not None:
-        raise ValueError("this embedding checkpoint has no decision head")
+    config = reader.pplx
+    max_context = reader.max_context
 
-    max_context = generator.args.max_seq_len if config is None else None
-    if max_context is not None:
-        max_context *= generator.args.context_parallel_size
-
-    async def read(row: RenderedDecision) -> ReadResult:
+    async def read(index: int, row: RenderedDecision) -> ReadResult:
         try:
-            if config is None:
-                if max_context is not None and len(row.token_ids) >= max_context:
-                    raise ValueError(
-                        context_length_exceeded_message(max_context, len(row.token_ids))
-                    )
+            if config is not None:
+                return await _pplx_read(server, row, config)
+            if max_context is not None and len(row.token_ids) >= max_context:
+                raise DecisionRequestError(
+                    context_length_exceeded_message(max_context, len(row.token_ids)),
+                    context_length=True,
+                )
+            try:
                 return await _generate_read(server, row)
-            return await _pplx_read(server, row, config)
-        except Exception:
+            except RequestError as exc:
+                if not is_context_length_exceeded_message(str(exc)):
+                    raise
+                raise DecisionRequestError(str(exc), context_length=True) from exc
+        except Exception as exc:
+            if isinstance(exc, DecisionRequestError):
+                exc.index = index
             rendering.cancel()
             raise
 
@@ -145,7 +207,7 @@ async def score_decision_questions(
     try:
         with anyio.CancelScope() as rendering:
             async for row in rows:
-                pending.append(asyncio.create_task(read(row)))
+                pending.append(asyncio.create_task(read(len(pending), row)))
                 # Submit this row before starting the next render.
                 await asyncio.sleep(0)
         return await asyncio.gather(*pending)

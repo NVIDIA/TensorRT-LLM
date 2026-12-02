@@ -100,10 +100,11 @@ class OpenAIDecisionRequest(_Model):
     prompt_cache_key: None = None
     prompt_cache_options: None = None
 
-    def evidence(self) -> list[dict[str, str]]:
+    def evidence(self) -> str:
+        """The shared text: the input string, or each message's text separated by a blank line."""
         if isinstance(self.input, str):
-            return [{"role": "user", "content": self.input}]
-        return [{"role": m.role, "content": _text(m.content)} for m in self.input]
+            return self.input
+        return "\n\n".join(_text(m.content) for m in self.input)
 
 
 class PredicateAnswer(_Model):

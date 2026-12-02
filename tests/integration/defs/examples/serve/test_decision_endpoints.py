@@ -3,10 +3,11 @@
 
 """Live decision API contracts and checkpoint readout checks on a single GPU."""
 
-import inspect
+import gzip
 import json
 import math
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,17 @@ from defs.conftest import llm_models_root
 from defs.examples.serve.test_serve import _wait_for_server_ready
 from defs.trt_test_alternative import popen
 from openai import OpenAI
+from openai.types.decision import (
+    AnswerAnswerResourceChoice,
+    AnswerAnswerResourcePredicate,
+    AnswerAnswerResourceScore,
+)
 from transformers import AutoTokenizer
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 
 @dataclass
@@ -123,6 +134,9 @@ def check_openai_sdk(server):
 
     assert response._request_id
     predicate, choice, score = response.answers
+    assert isinstance(predicate, AnswerAnswerResourcePredicate)
+    assert isinstance(choice, AnswerAnswerResourceChoice)
+    assert isinstance(score, AnswerAnswerResourceScore)
     assert (predicate.type, predicate.name) == ("predicate", None)
     assert 0.5 < predicate.probability <= 1
     assert (choice.type, choice.name) == ("choice", "type")
@@ -143,17 +157,21 @@ def check_openai_sdk(server):
 
 
 def check_typesafe_sdk(server):
-    from typesafe_sdk import Choice, Noul, Score, TypeSafeClient
-
-    # SDK versions with optional request compression need it disabled for plain JSON.
-    options = (
-        {"compression": False}
-        if "compression" in inspect.signature(TypeSafeClient).parameters
-        else {}
+    from typesafe_sdk import (
+        Choice,
+        ChoiceAnswer,
+        Noul,
+        NoulAnswer,
+        Score,
+        ScoreAnswer,
+        TypeSafeClient,
     )
-    with TypeSafeClient(base_url=server.url, api_key="local", timeout=120, **options) as client:
+
+    state = {"team": "billing", "severity": "high", "notes": "Account record. " * 80}
+    # With zstd available, SDK 0.7.5 and later compress this body by default.
+    with TypeSafeClient(base_url=server.url, api_key="local", timeout=120) as client:
         result = client.system_one(
-            {"team": "billing", "severity": "high", "notes": "Account record. " * 80},
+            state,
             {
                 "urgent": Noul(instructions="Is the severity high?"),
                 "team": Choice(
@@ -163,11 +181,34 @@ def check_typesafe_sdk(server):
             },
         )
     assert result.model == server.model
-    assert result.answers["urgent"].noul > 0.5
-    assert result.answers["team"].choice == "billing"
+    urgent = result.answers["urgent"]
+    team = result.answers["team"]
     score = result.answers["severity"]
+    assert isinstance(urgent, NoulAnswer)
+    assert isinstance(team, ChoiceAnswer)
+    assert isinstance(score, ScoreAnswer)
+    assert urgent.noul > 0.5
+    assert team.choice == "billing"
     assert list(score.legend.values()) == ["low", "high"]
     assert score.score == pytest.approx(sum(int(i) * p for i, p in score.probabilities.items()))
+
+    body = {"model": server.model, "state": state, "questions": {"urgent": URGENCY}}
+    wire = json.dumps(body).encode()
+    answers = []
+    for encoding, content in [
+        (None, wire),
+        ("gzip", gzip.compress(wire)),
+        ("zstd", zstd.compress(wire)),
+    ]:
+        headers = {"content-type": "application/json"}
+        if encoding:
+            headers["content-encoding"] = encoding
+        response = requests.post(
+            f"{server.url}/v1/systemone", data=content, headers=headers, timeout=120
+        )
+        assert response.status_code == 200, (encoding, response.text)
+        answers.append(response.json()["answers"]["urgent"]["noul"])
+    assert answers == pytest.approx([answers[0]] * 3, abs=1e-3)
 
 
 class DecisionContracts:
@@ -205,7 +246,7 @@ class TestQwenDecisions(DecisionContracts):
             chat = client.chat.completions.create(
                 model=server.model, messages=[{"role": "user", "content": "Hello"}], max_tokens=2
             )
-        assert chat.usage.completion_tokens > 0
+        assert chat.usage is not None and chat.usage.completion_tokens > 0
 
     def test_systemone_concurrent(self, server):
         def read(team):
@@ -323,6 +364,7 @@ class TestPplxDecisions(DecisionContracts):
             {"role": "user", "content": [{"type": "text", "text": prompt}]},
         ]
         tokenizer = AutoTokenizer.from_pretrained(server.checkpoint)
+        assert tokenizer is not None
         encoded = tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
