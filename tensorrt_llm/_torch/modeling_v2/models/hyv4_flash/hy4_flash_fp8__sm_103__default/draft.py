@@ -17,7 +17,7 @@ import torch.nn as nn
 
 from . import weights as _weights
 from .dims import dims, draft_dims
-from .modeling import _INERT, MlaLayer, _rms
+from .modeling import _INERT, MlaLayer, _gemm, _rms
 from .ops.activation.flashinfer_silu_and_mul__r18 import flashinfer_silu_and_mul
 from .ops.attention.mla_rope_generation__mla_decode_prologue import mla_rope_generation
 from .ops.attention.thop_attention__mla_windowed import MLA_GENERATION, thop_attention
@@ -89,6 +89,11 @@ class Hyv4FlashDraft(nn.Module):
         # Rows per request the reused MLA layer reads off its host: the whole block.
         self.gen_width = self.dims.block_width
         self.layers = [MlaLayer(self, i) for i in range(self.dims.num_layers)]
+        #: Each layer's MLP GEMMs `(gate, up, down)`, chosen at load.
+        self._mlp_gemms = [
+            tuple(_gemm(self, f"l{i}_mlp_{part}") for part in ("gate", "up", "down"))
+            for i in range(self.dims.num_layers)
+        ]
         self._rope: dict | None = None
         # The target's logits processor and LM head, bound by the shell.
         self.logits_processor = None
@@ -152,26 +157,10 @@ class Hyv4FlashDraft(nn.Module):
         )
         return flat.view(-1, self.dims.heads_local, self.dims.qk_dim)
 
-    def _linear(self, x, weight, scale) -> torch.Tensor:
-        """Block-FP8 where the table declares scales, bf16 otherwise."""
-        w = self.w
-        if scale in w:
-            q, s = fp8_quantize_1x128(x)
-            return block_fp8_gemm(q, w[weight], s, w[scale], output_dtype=x.dtype)
-        return cublas_mm(x, w[weight].t())
-
     def _mlp(self, x: torch.Tensor, i: int) -> torch.Tensor:
         d = self.dims
-        up = flashinfer_silu_and_mul(
-            torch.cat(
-                [
-                    self._linear(x, f"l{i}_mlp_gate", f"l{i}_mlp_gate_scale"),
-                    self._linear(x, f"l{i}_mlp_up", f"l{i}_mlp_up_scale"),
-                ],
-                dim=-1,
-            )
-        )
-        out = self._linear(up, f"l{i}_mlp_down", f"l{i}_mlp_down_scale")
+        gate, up, down = self._mlp_gemms[i]
+        out = down(flashinfer_silu_and_mul(torch.cat([gate(x), up(x)], dim=-1)))
         return self._allreduce(out) if d.mlp_tp > 1 else out
 
     def _block_attention(

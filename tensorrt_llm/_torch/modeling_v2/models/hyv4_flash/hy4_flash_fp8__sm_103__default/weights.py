@@ -206,6 +206,20 @@ def _vis_qkv_b(d, i) -> list[tuple[str, slice]]:
     ]
 
 
+def _gate_up(module: str, inter: Callable[[Any], int]) -> Callable[..., list[tuple[str, slice]]]:
+    """The SwiGLU input projection as one weight: this rank's gate rows, then its up rows."""
+
+    def sources(d, i) -> list[tuple[str, slice]]:
+        n = inter(d)
+        prefix = f"model.layers.{i}.{module}"
+        return [
+            (f"{prefix}.gate_proj.weight", slice(0, n)),
+            (f"{prefix}.up_proj.weight", slice(n, 2 * n)),
+        ]
+
+    return sources
+
+
 def _sparse_layers(d) -> list[int]:
     return list(d.sparse_layers)
 
@@ -583,16 +597,9 @@ class Hyv4FlashUnifiedWeights(_WeightTable):
         ),
         # --- dense MLP (layer 0), intermediate split over the attention group ---
         W(
-            "dense_gate",
-            lambda d, i=None: (d.dense_inter, d.hidden),
-            "model.layers.{i}.mlp.gate_proj.weight",
-            cut=_rows(lambda d, i=None: (d.mlp_tp_rank, d.dense_inter)),
-            layers=_dense_layers,
-        ),
-        W(
-            "dense_up",
-            lambda d, i=None: (d.dense_inter, d.hidden),
-            "model.layers.{i}.mlp.up_proj.weight",
+            "dense_gate_up",
+            lambda d, i=None: (2 * d.dense_inter, d.hidden),
+            _gate_up("mlp", lambda d: d.dense_inter),
             cut=_rows(lambda d, i=None: (d.mlp_tp_rank, d.dense_inter)),
             layers=_dense_layers,
         ),
@@ -638,16 +645,9 @@ class Hyv4FlashUnifiedWeights(_WeightTable):
             layers=_moe_layers,
         ),
         W(
-            "shared_gate",
-            lambda d, i=None: (d.shared_inter, d.hidden),
-            "model.layers.{i}.mlp.shared_experts.gate_proj.weight",
-            cut=_rows(lambda d, i=None: (d.mlp_tp_rank, d.shared_inter)),
-            layers=_moe_layers,
-        ),
-        W(
-            "shared_up",
-            lambda d, i=None: (d.shared_inter, d.hidden),
-            "model.layers.{i}.mlp.shared_experts.up_proj.weight",
+            "shared_gate_up",
+            lambda d, i=None: (2 * d.shared_inter, d.hidden),
+            _gate_up("mlp.shared_experts", lambda d: d.shared_inter),
             cut=_rows(lambda d, i=None: (d.mlp_tp_rank, d.shared_inter)),
             layers=_moe_layers,
         ),

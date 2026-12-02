@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """HY4-Flash text core (42 gated-MLA layers, iHC streams, Engram, latent MoE) and its shell.
 
-Context is unabsorbed MLA (explicit K/V) and dense over the keys it is given: a sparse layer's
-context attends the whole chunk rather than its top-k. Decode is absorbed MLA over the paged pool;
-only sparse layers pass a selection.
+`PrefillTarget` runs every step with context rows, `DecodeTarget` every generation-only step; the
+core picks one by `num_contexts`. Context is unabsorbed MLA (explicit K/V) and dense over the keys
+it is given: a sparse layer's context attends the whole chunk rather than its top-k. Decode is
+absorbed MLA over the paged pool; a sparse layer's decode rows attend their most recent
+`index_topk` keys.
 """
 
 from __future__ import annotations
@@ -90,6 +92,39 @@ _INERT = dict(
 
 def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return flashinfer_rmsnorm(x, weight, eps)
+
+
+class _Fp8Gemm:
+    """`x @ w[weight].T` in block FP8: `x` quantized 1 x 128, the weight's own block scales."""
+
+    def __init__(self, host, weight: str) -> None:
+        self.host = host
+        self.weight = weight
+        self.scale = f"{weight}_scale"
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.host.w
+        q, s = fp8_quantize_1x128(x)
+        return block_fp8_gemm(q, w[self.weight], s, w[self.scale], output_dtype=x.dtype)
+
+
+class _Bf16Gemm:
+    """`x @ w[weight].T` in bf16."""
+
+    def __init__(self, host, weight: str) -> None:
+        self.host = host
+        self.weight = weight
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return cublas_mm(x, self.host.w[self.weight].t())
+
+
+def _gemm(host, weight: str) -> _Fp8Gemm | _Bf16Gemm:
+    """The projection's GEMM, chosen at load: block FP8 where the host's weight table declares a
+    scale for the weight, bf16 otherwise (the dense first layer)."""
+    if f"{weight}_scale" in host.w:
+        return _Fp8Gemm(host, weight)
+    return _Bf16Gemm(host, weight)
 
 
 def _hc_residual(post: torch.Tensor, block: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
@@ -294,8 +329,8 @@ class Indexer:
             index_topk=d.index_topk,
         )
         # The pool holds only this step's keys (no token-key cache yet), so a row whose prefix
-        # is partly cached (every decode row, every chunk after the first) attends its most
-        # recent `index_topk` keys instead.
+        # is partly cached (a mixed step's decode rows, every chunk after the first) attends its
+        # most recent `index_topk` keys instead.
         recent = _recent_rows(positions, d.index_topk)
         full = (slot + 1) >= (positions.to(torch.int64) + 1)
         return torch.where(full[:, None], packed, recent)
@@ -412,12 +447,7 @@ class LatentMoe:
     def _shared(self, x: torch.Tensor) -> torch.Tensor:
         w, i = self.core.w, self.layer
         return cublas_mm(
-            flashinfer_silu_and_mul(
-                cublas_mm(
-                    x,
-                    torch.cat([w[f"l{i}_shared_gate"], w[f"l{i}_shared_up"]], dim=0).t(),
-                )
-            ),
+            flashinfer_silu_and_mul(cublas_mm(x, w[f"l{i}_shared_gate_up"].t())),
             w[f"l{i}_shared_down"].t(),
         )
 
@@ -451,6 +481,8 @@ class MlaLayer:
         self.indexer = Indexer(core, layer) if self.geom.sparse else None
         #: Generation rows per request: 1, or the draft block width under speculation.
         self.gen_width = core.gen_width
+        self.gate_proj = _gemm(core, f"l{layer}_linear_gate")
+        self.o_proj = _gemm(core, f"l{layer}_o_proj")
 
     def _absorbed_q(self, q: torch.Tensor, q_roped_tail: torch.Tensor) -> torch.Tensor:
         """`[T, heads_local, 512 + 64]`: `q_nope @ k_b` with the roped tail appended."""
@@ -724,20 +756,178 @@ class MlaLayer:
     def epilogue(self, attn: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Sigmoid gate, `o_proj` and `post_proj_norm`, over the `v_dim`-wide output."""
         d, w, i = self.d, self.core.w, self.layer
-        gated = gated_attn_output(attn, self._linear(x, f"l{i}_linear_gate"))
-        out = self._linear(gated, f"l{i}_o_proj")
+        gated = gated_attn_output(attn, self.gate_proj(x))
+        out = self.o_proj(gated)
         if d.attn_tp > 1:
             out = self.core._allreduce(out)
         return _rms(out, w[f"l{i}_post_proj_norm"], d.rms_eps)
 
-    def _linear(self, x: torch.Tensor, weight: str) -> torch.Tensor:
-        """Block-FP8 where the weight has a scale, bf16 otherwise (layer 0)."""
-        w = self.core.w
-        scale = f"{weight}_scale"
-        if scale in w:
-            q, s = fp8_quantize_1x128(x)
-            return block_fp8_gemm(q, w[weight], s, w[scale], output_dtype=x.dtype)
-        return cublas_mm(x, w[weight].t())
+
+class DenseMlp:
+    """The dense first layer's SwiGLU MLP, intermediate split over the attention group, then
+    `post_fc2_norm`."""
+
+    def __init__(self, core: "Hyv4FlashCore", layer: int) -> None:
+        self.core = core
+        self.layer = layer
+        self.d = core.dims
+
+    def forward(self, x: torch.Tensor, md) -> torch.Tensor:
+        del md
+        d, w, i = self.d, self.core.w, self.layer
+        up = flashinfer_silu_and_mul(cublas_mm(x, w[f"l{i}_dense_gate_up"].t()))
+        out = cublas_mm(up, w[f"l{i}_dense_down"].t())
+        if d.mlp_tp > 1:
+            out = self.core._allreduce(out)
+        return _rms(out, w[f"l{i}_post_fc2_norm"], d.rms_eps)
+
+
+class _Layer:
+    """One decoder layer's parts, built at load: the Engram branch (Engram layers only), the MLA
+    with its indexer (sparse layers only) and the FFN (the dense MLP before `first_dense`, the
+    latent MoE after)."""
+
+    def __init__(self, core: "Hyv4FlashCore", i: int) -> None:
+        d = core.dims
+        self.core = core
+        self.index = i
+        self.theta = d.layers[i].theta
+        self.engram = EngramLayer(core, i) if i in d.engram_layers else None
+        self.mla = MlaLayer(core, i)
+        self.q_b_proj = _gemm(core, f"l{i}_q_b_proj")
+        self.ffn = DenseMlp(core, i) if i < d.first_dense else LatentMoe(core, i)
+
+    def attention_inputs(
+        self,
+        streams: torch.Tensor,
+        ngram_tokens: torch.Tensor | None,
+        engram_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """The Engram branch, the attention hyper-connection and input norm, the MLA projections.
+
+        Returns `(residual, gates, h, q_resid, q, latent)`: the streams the attention output is
+        added to, the mapping's gates, the normed input, the normed q-lora rows,
+        `[T, heads_local, qk_dim]` queries and the `[normed compressed_kv | k_pe]` latent rows.
+        """
+        d, w, i = self.core.dims, self.core.w, self.index
+        # HF adds the memory before the layer's hyper-connection reads the streams.
+        if self.engram is not None:
+            streams = streams + self.engram.forward(streams, ngram_tokens, engram_mask)
+        h, gates = ihc_mapping(
+            streams,
+            w[f"l{i}_hc_attn_fn"],
+            w[f"l{i}_hc_attn_base"],
+            w[f"l{i}_hc_attn_scale"],
+            d.hc_magnitude,
+            d.hc_eps,
+            d.rms_eps,
+        )
+        h = _rms(h, w[f"l{i}_input_layernorm"], d.rms_eps)
+        q_resid = _rms(cublas_mm(h, w[f"l{i}_q_a_proj"].t()), w[f"l{i}_q_a_layernorm"], d.rms_eps)
+        kv = cublas_mm(h, w[f"l{i}_kv_a_proj_with_mqa"].t())
+        latent = kv[:, : d.kv_lora + d.rope_dim]
+        latent[:, : d.kv_lora] = _rms(latent[:, : d.kv_lora], w[f"l{i}_kv_a_layernorm"], d.rms_eps)
+        q = self.q_b_proj(q_resid).view(-1, d.layers[i].heads_local, d.qk_dim)
+        return streams, gates, h, q_resid, q, latent
+
+    def finish(
+        self, attn: torch.Tensor, h: torch.Tensor, gates: torch.Tensor, residual: torch.Tensor, md
+    ) -> torch.Tensor:
+        """The attention epilogue and its residual, then the FFN hyper-connection, FFN and its
+        residual."""
+        d, w, i = self.core.dims, self.core.w, self.index
+        streams = _hc_residual(gates[..., d.hc_mult :], self.mla.epilogue(attn, h), residual)
+        h, gates = ihc_mapping(
+            streams,
+            w[f"l{i}_hc_mlp_fn"],
+            w[f"l{i}_hc_mlp_base"],
+            w[f"l{i}_hc_mlp_scale"],
+            d.hc_magnitude,
+            d.hc_eps,
+            d.rms_eps,
+        )
+        h = _rms(h, w[f"l{i}_post_attention_layernorm"], d.rms_eps)
+        return _hc_residual(gates[..., d.hc_mult :], self.ffn.forward(h, md), streams)
+
+
+class PrefillTarget:
+    """Steps with context rows. The context rows run unabsorbed MLA over their chunk; a mixed
+    step's generation rows decode after them. Sparse layers select keys with the indexer."""
+
+    def __init__(self, core: "Hyv4FlashCore") -> None:
+        self.core = core
+
+    def forward(
+        self,
+        md,
+        inputs_embeds: torch.Tensor,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        core = self.core
+        streams, row_batch, ngram_tokens, engram_mask = core.step_inputs(
+            md, inputs_embeds, input_ids, position_ids
+        )
+        picks, picks_rows = core.draft_picks(md, streams.device)
+        # A step's rows are the context requests' first, then one block per decoding request.
+        tc = int(md.num_ctx_tokens)
+        mixed = streams.shape[0] > tc
+        for layer in core.layers:
+            rope = core.rope[layer.theta]
+            residual, gates, h, q_resid, q, latent = layer.attention_inputs(
+                streams, ngram_tokens, engram_mask
+            )
+            packed = None
+            if layer.mla.indexer is not None:
+                selected = layer.mla.indexer.pool_and_select(
+                    q_resid, h, md, row_batch, position_ids
+                )
+                packed = core._pool_rows(md, layer.index, selected)
+                if picks is not None:
+                    picks.write(layer.index, packed, picks_rows)
+            attn = layer.mla.context_rows(q[:tc], latent[:tc], md, rope)
+            if mixed:
+                generation = layer.mla.generation_partial(
+                    q[tc:], latent[tc:], md, rope, None if packed is None else packed[tc:]
+                )
+                attn = torch.cat([attn, generation], dim=0)
+            streams = layer.finish(attn, h, gates, residual, md)
+        return core.head(streams)
+
+
+class DecodeTarget:
+    """Generation-only steps: absorbed MLA over the paged pool. Each row of a sparse layer attends
+    its most recent `index_topk` keys, the same rows on every sparse layer."""
+
+    def __init__(self, core: "Hyv4FlashCore") -> None:
+        self.core = core
+
+    def forward(
+        self,
+        md,
+        inputs_embeds: torch.Tensor,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        core = self.core
+        streams, _, ngram_tokens, engram_mask = core.step_inputs(
+            md, inputs_embeds, input_ids, position_ids
+        )
+        picks, picks_rows = core.draft_picks(md, streams.device)
+        recent = _recent_rows(position_ids, core.dims.index_topk)
+        for layer in core.layers:
+            rope = core.rope[layer.theta]
+            residual, gates, h, _, q, latent = layer.attention_inputs(
+                streams, ngram_tokens, engram_mask
+            )
+            packed = None
+            if layer.mla.indexer is not None:
+                packed = core._pool_rows(md, layer.index, recent)
+                if picks is not None:
+                    picks.write(layer.index, packed, picks_rows)
+            attn = layer.mla.generation_partial(q, latent, md, rope, packed)
+            streams = layer.finish(attn, h, gates, residual, md)
+        return core.head(streams)
 
 
 class Hyv4FlashCore(DecoderModel):
@@ -774,8 +964,13 @@ class Hyv4FlashCore(DecoderModel):
         )
         self._dp_group = list(m.tp_group)
         self._dp_pg = m.tp_group_pg.boxed() if mpi_disabled() else None
-        self._rope: dict[float, dict] | None = None
+        #: RoPE tables per theta, sized at the first step (see `forward`).
+        self.rope: dict[float, dict] | None = None
         self._engram_history = EngramHistory(self)
+        #: The layers' parts and the two Targets, built in `post_load_weights`.
+        self.layers: list[_Layer] = []
+        self._prefill: PrefillTarget | None = None
+        self._decode: DecodeTarget | None = None
         # This step's vision rows and the placeholder rows they replace, parked by the shell.
         self._vision: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -809,6 +1004,9 @@ class Hyv4FlashCore(DecoderModel):
         self._engram_constants()
         if self.dims.engram_layers:
             self._engram_history.allocate(self.w["final_norm"].device, self.dims.engram_pad_id)
+        self.layers = [_Layer(self, i) for i in range(self.dims.num_layers)]
+        self._prefill = PrefillTarget(self)
+        self._decode = DecodeTarget(self)
 
     def _engram_constants(self) -> None:
         """HF's `draw_hash_multipliers` (the checkpoint stores none) and the per-head moduli.
@@ -878,119 +1076,46 @@ class Hyv4FlashCore(DecoderModel):
             int(layer_offset),
         )
 
-    def _layer_forward(
-        self,
-        md,
-        i: int,
-        streams: torch.Tensor,
-        row_batch: torch.Tensor,
-        position_ids: torch.Tensor,
-        ngram_tokens: torch.Tensor | None,
-        engram_mask: torch.Tensor | None,
-        rope: dict,
-        picks: cache_manager.DraftPicks | None = None,
-        picks_rows: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """One decoder layer over `[T, hc, hidden]` residual streams."""
-        d, w = self.dims, self.w
-        geom = d.layers[i]
-
-        # HF adds the memory before the layer's hyper-connection reads the streams.
-        if i in d.engram_layers:
-            streams = streams + EngramLayer(self, i).forward(streams, ngram_tokens, engram_mask)
-        residual = streams
-        h, gates = ihc_mapping(
-            streams,
-            w[f"l{i}_hc_attn_fn"],
-            w[f"l{i}_hc_attn_base"],
-            w[f"l{i}_hc_attn_scale"],
-            d.hc_magnitude,
-            d.hc_eps,
-            d.rms_eps,
-        )
-        h = _rms(h, w[f"l{i}_input_layernorm"], d.rms_eps)
-
-        q_resid = _rms(cublas_mm(h, w[f"l{i}_q_a_proj"].t()), w[f"l{i}_q_a_layernorm"], d.rms_eps)
-        kv = cublas_mm(h, w[f"l{i}_kv_a_proj_with_mqa"].t())
-        latent = kv[:, : d.kv_lora + d.rope_dim]
-        latent[:, : d.kv_lora] = _rms(latent[:, : d.kv_lora], w[f"l{i}_kv_a_layernorm"], d.rms_eps)
-        q = self._expand_q(q_resid, i)
-        layer = MlaLayer(self, i)
-        # Only a sparse layer hands decode a selection; a windowed one decodes through the dense
-        # windowed entry.
-        packed = None
-        if geom.sparse:
-            selected = layer.indexer.pool_and_select(q_resid, h, md, row_batch, position_ids)
-            packed = self._pool_rows(md, i, selected)
-            if picks is not None:
-                picks.write(i, packed, picks_rows)
-        # A step's rows are the context requests' first, then one block per decoding request.
-        num_ctx = int(md.num_contexts)
-        tc = int(md.num_ctx_tokens) if num_ctx else 0
-        gen = h.shape[0] - tc
-        if tc and gen:
-            attn = torch.cat(
-                [
-                    layer.context_rows(q[:tc], latent[:tc], md, rope),
-                    layer.generation_partial(
-                        q[tc:],
-                        latent[tc:],
-                        md,
-                        rope,
-                        None if packed is None else packed[tc:],
-                    ),
-                ],
-                dim=0,
+    def step_inputs(
+        self, md, inputs_embeds: torch.Tensor, input_ids: torch.Tensor, position_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """`(streams, row_batch, ngram_tokens, engram_mask)`: the `[T, hc, hidden]` residual
+        streams, each row's request, and the Engram n-grams and mask (None without Engram)."""
+        d = self.dims
+        streams = inputs_embeds.unsqueeze(1).expand(-1, d.hc_mult, -1).contiguous()
+        row_batch = _row_batch(md)
+        ngram_tokens = engram_mask = None
+        if d.engram_layers:
+            # In-step predecessors first; the history fills the pads before the step's first row.
+            ngram_tokens = _ngram_tokens(
+                input_ids, position_ids, row_batch, d.engram_max_ngram, d.engram_pad_id
             )
-        elif tc:
-            attn = layer.context_rows(q, latent, md, rope)
-        else:
-            attn = layer.generation_partial(q, latent, md, rope, packed)
-        attn = layer.epilogue(attn, h)
-        streams = _hc_residual(gates[..., d.hc_mult :], attn, residual)
-
-        residual = streams
-        h, gates = ihc_mapping(
-            streams,
-            w[f"l{i}_hc_mlp_fn"],
-            w[f"l{i}_hc_mlp_base"],
-            w[f"l{i}_hc_mlp_scale"],
-            d.hc_magnitude,
-            d.hc_eps,
-            d.rms_eps,
-        )
-        h = _rms(h, w[f"l{i}_post_attention_layernorm"], d.rms_eps)
-        if i < d.first_dense:
-            h = self._dense_mlp(h, i)
-            h = _rms(h, w[f"l{i}_post_fc2_norm"], d.rms_eps)
-        else:
-            h = LatentMoe(self, i).forward(h, md)
-        return _hc_residual(gates[..., d.hc_mult :], h, residual)
-
-    def _expand_q(self, q_resid: torch.Tensor, i: int) -> torch.Tensor:
-        """`[T, heads_local, qk_dim]`: the unabsorbed query, block-FP8 `q_b` past the dense layer."""
-        d, w = self.dims, self.w
-        geom = d.layers[i]
-        if i >= d.first_dense:
-            q, s = fp8_quantize_1x128(q_resid)
-            flat = block_fp8_gemm(
-                q, w[f"l{i}_q_b_proj"], s, w[f"l{i}_q_b_proj_scale"], output_dtype=q_resid.dtype
+            history = self._engram_history.lookback(
+                md, input_ids, position_ids, row_batch, d.engram_pad_id
             )
-        else:
-            flat = cublas_mm(q_resid, w[f"l{i}_q_b_proj"].t())
-        return flat.view(-1, geom.heads_local, d.qk_dim)
+            if history is not None:
+                ngram_tokens[:, 1:] = torch.where(
+                    ngram_tokens[:, 1:] == d.engram_pad_id, history, ngram_tokens[:, 1:]
+                )
+            engram_mask = input_ids.view(-1) != d.engram_pad_id
+        return streams, row_batch, ngram_tokens, engram_mask
 
-    def _dense_mlp(self, x: torch.Tensor, i: int) -> torch.Tensor:
-        w, d = self.w, self.dims
-        up = flashinfer_silu_and_mul(
-            cublas_mm(x, torch.cat([w[f"l{i}_dense_gate"], w[f"l{i}_dense_up"]], dim=0).t())
+    def draft_picks(
+        self, md, device: torch.device
+    ) -> tuple[cache_manager.DraftPicks | None, torch.Tensor | None]:
+        """DFly2's picks state and the rows whose picks it keeps; `(None, None)` without DFly2.
+
+        The draft layers read the sparse layers' picks back from the cache manager.
+        """
+        d = self.dims
+        if not d.draft_source_layers:
+            return None, None
+        picks = md.kv_cache_manager.draft_picks(
+            d.draft_source_layers, d.index_topk, rows=d.max_num_tokens, device=device
         )
-        out = cublas_mm(up, w[f"l{i}_dense_down"].t())
-        if d.mlp_tp > 1:
-            out = self._allreduce(out)
-        return out
+        return picks, _picks_rows(md)
 
-    def _head(self, streams: torch.Tensor) -> torch.Tensor:
+    def head(self, streams: torch.Tensor) -> torch.Tensor:
         """`hc_head` then `model.norm`: the streams collapse to one hidden state."""
         d, w = self.dims, self.w
         h, _ = ihc_mapping(
@@ -1017,12 +1142,12 @@ class Hyv4FlashCore(DecoderModel):
         # The engine hands MRoPE models `[3, 1, N]` position ids; text positions are on every axis.
         if position_ids is not None and position_ids.dim() > 1:
             position_ids = position_ids[0].reshape(-1)
-        if self._rope is None:
+        if self.rope is None:
             # MV2-EXCEPTION(modelcore): the engine settles max_seq_len after the model is loaded,
             # so the RoPE tables are sized once, at the first step, from the length its metadata
             # carries; no later step rebuilds them
             positions = self.rope_positions(md)
-            self._rope = {
+            self.rope = {
                 theta: self._rope_tables(self.w["final_norm"].device, positions, theta)
                 for theta in sorted({g.theta for g in self.dims.layers})
             }
@@ -1034,48 +1159,8 @@ class Hyv4FlashCore(DecoderModel):
             inputs_embeds = inputs_embeds.index_copy(
                 0, mm_token_indices, rows.to(inputs_embeds.dtype)
             )
-        d = self.dims
-        streams = inputs_embeds.unsqueeze(1).expand(-1, d.hc_mult, -1).contiguous()
-        row_batch = _row_batch(md)
-        ngram_tokens = engram_mask = None
-        if d.engram_layers:
-            # In-step predecessors first; the history fills the pads before the step's first row.
-            ngram_tokens = _ngram_tokens(
-                input_ids, position_ids, row_batch, d.engram_max_ngram, d.engram_pad_id
-            )
-            history = self._engram_history.lookback(
-                md, input_ids, position_ids, row_batch, d.engram_pad_id
-            )
-            if history is not None:
-                ngram_tokens[:, 1:] = torch.where(
-                    ngram_tokens[:, 1:] == d.engram_pad_id, history, ngram_tokens[:, 1:]
-                )
-            engram_mask = input_ids.view(-1) != d.engram_pad_id
-        picks = None
-        picks_rows = None
-        if d.draft_source_layers:
-            # DFly2's draft layers read the sparse layers' picks back from the cache manager.
-            picks = md.kv_cache_manager.draft_picks(
-                d.draft_source_layers,
-                d.index_topk,
-                rows=d.max_num_tokens,
-                device=streams.device,
-            )
-            picks_rows = _picks_rows(md)
-        for i in range(d.num_layers):
-            streams = self._layer_forward(
-                md,
-                i,
-                streams,
-                row_batch,
-                position_ids,
-                ngram_tokens,
-                engram_mask,
-                self._rope[d.layers[i].theta],
-                picks,
-                picks_rows,
-            )
-        return self._head(streams)
+        target = self._decode if int(md.num_contexts) == 0 else self._prefill
+        return target.forward(md, inputs_embeds, input_ids, position_ids)
 
 
 class ModelingV2Hy4FlashFp8Sm103Default(DecoderModelForCausalLM):

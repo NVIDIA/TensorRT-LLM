@@ -77,8 +77,10 @@ class _Core:
             f"l{LAYER}_experts_gate_up_scale": torch.zeros(1),
             f"l{LAYER}_experts_down": torch.zeros(1),
             f"l{LAYER}_experts_down_scale": torch.zeros(1),
-            f"l{LAYER}_shared_gate": torch.full((SHARED_INTER, HIDDEN), 0.5),
-            f"l{LAYER}_shared_up": torch.zeros(SHARED_INTER, HIDDEN),
+            # Gate rows, then up rows.
+            f"l{LAYER}_shared_gate_up": torch.cat(
+                [torch.full((SHARED_INTER, HIDDEN), 0.5), torch.zeros(SHARED_INTER, HIDDEN)]
+            ),
             f"l{LAYER}_shared_down": torch.ones(LATENT, SHARED_INTER),
             f"l{LAYER}_combine_output_norm": torch.ones(LATENT),
         }
