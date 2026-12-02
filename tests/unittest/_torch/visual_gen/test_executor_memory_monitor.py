@@ -207,6 +207,7 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
             t0 = time.monotonic()
             bounded = gatherer.gather(timeout=0.05)
             assert time.monotonic() - t0 < 1.0
+            assert [r["rank"] for r in bounded] == [0, 1]
             assert all(
                 r["status"] == "unavailable" and "no report within" in r["reason"] for r in bounded
             )
