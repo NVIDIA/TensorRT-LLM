@@ -177,8 +177,8 @@ Does not meet the rules:
 Meets the rules:
 
 - One test function loads the model once and runs several checks in that load,
-  for example GSM8K, the acceptance length and a long-context check, and reports
-  every failure at the end.
+  for example GSM8K, MMMU, the acceptance length and a long-context check, and
+  reports every failure at the end.
 - The acceptance-length threshold is registered with a comment that says how it
   was derived, for example the measured value minus a margin.
 
