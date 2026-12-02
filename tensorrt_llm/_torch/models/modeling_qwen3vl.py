@@ -31,6 +31,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     vision_normalization_from_processor,
 )
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.inputs.video import uniform_video_frame_indices, video_sampling_enabled
 
 from ..._utils import async_tensor_h2d
 from ...inputs import (
@@ -221,15 +222,25 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         frame_budget: int,
     ) -> list[int]:
         """Use the checkpoint's sampler within the media I/O budget."""
+        if not video_sampling_enabled(video_processor, options):
+            return uniform_video_frame_indices(total_num_frames, frame_budget)
         component = copy.copy(video_processor)
-        component.max_frames = min(component.max_frames, frame_budget)
-        count = options.get("num_frames", component.num_frames)
+        min_frames = options.get("min_frames")
+        max_frames = options.get("max_frames")
+        component.max_frames = min(
+            component.max_frames if max_frames is None else max_frames, frame_budget
+        )
+        component.min_frames = min(
+            component.min_frames if min_frames is None else min_frames, component.max_frames
+        )
+        count = options.get("num_frames")
+        target_fps = options.get("fps")
+        if count is None and target_fps is None:
+            count = component.num_frames
         if count is not None:
             count = min(count, frame_budget)
         source = VideoMetadata(total_num_frames=total_num_frames, fps=source_fps)
-        return component.sample_frames(
-            metadata=source, num_frames=count, fps=options.get("fps")
-        ).tolist()
+        return component.sample_frames(metadata=source, num_frames=count, fps=target_fps).tolist()
 
     def __init__(
         self,
@@ -248,6 +259,9 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         )
         # Qwen3-VL keeps ``torch_dtype`` only on ``text_config`` under transformers 5.x.
         self._dtype = self.config.text_config.dtype
+        media_options = self.get_preferred_media_io_kwargs().get("video", {})
+        if media_options.get("num_frames") == media_options.get("fps") == -1:
+            self.processor.video_processor.do_sample_frames = False
 
     @classmethod
     def _build_temporal_block(

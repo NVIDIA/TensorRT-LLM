@@ -18,7 +18,6 @@ from concurrent.futures import Executor, ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from io import BytesIO
-from itertools import pairwise
 from pathlib import Path
 from stat import S_ISREG
 from types import MappingProxyType
@@ -48,7 +47,7 @@ from packaging.version import Version
 from PIL import Image
 
 from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
-from tensorrt_llm.inputs.video import uniform_video_frame_indices
+from tensorrt_llm.inputs.video import uniform_video_frame_indices, validate_video_frame_indices
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -853,12 +852,7 @@ def _select_video_frame_indices(
         return uniform_video_frame_indices(frame_count, frame_budget)
 
     indices = select_video_frames(frame_count, source_fps, frame_budget)
-    if not 0 < len(indices) <= frame_budget:
-        raise ValueError(f"Video frame selection must return between 1 and {frame_budget} indices.")
-    if any(not isinstance(i, int) or not 0 <= i < frame_count for i in indices) or any(
-        a > b for a, b in pairwise(indices)
-    ):
-        raise ValueError("Selected video frame indices must be ordered integers within the source.")
+    validate_video_frame_indices(indices, frame_count, frame_budget)
     return indices
 
 

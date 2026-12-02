@@ -425,7 +425,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         video_processor: Any,
         options: dict,
         total_num_frames: int,
-        source_fps: float,
+        source_fps: float | None,
         frame_budget: int,
     ) -> list[int]:
         from transformers.video_utils import VideoMetadata
@@ -436,13 +436,17 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             num_frames = video_processor.num_frames
             target_fps = video_processor.fps
         if num_frames is None and target_fps is not None:
+            if source_fps is None:
+                raise ValueError(
+                    "Gemma4 video FPS sampling requires source fps or duration in video_metadata"
+                )
             num_frames = max(1, int(total_num_frames / source_fps * target_fps))
         count = min(num_frames or frame_budget, frame_budget)
         source = VideoMetadata(total_num_frames=total_num_frames, fps=source_fps)
         # The half-open uniform sampler can produce an extra floating-point endpoint.
         return video_processor.sample_frames(source, num_frames=count)[:count].tolist()
 
-    def get_num_tokens_per_video(self, *, video, **kwargs) -> int:
+    def get_num_tokens_per_video(self, *, video, num_frames: int | None = None, **kwargs) -> int:
         # Gemma4 uses different token geometry for images and video frames, so the base class's
         # image-based fallback overestimates video tokens.
         # We therefore mirror the video processor's resize and patch-grid arithmetic without
@@ -476,7 +480,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         tokens_per_frame = (height // patch_size // pooling_kernel_size) * (
             width // patch_size // pooling_kernel_size
         )
-        return len(frames) * tokens_per_frame
+        return (len(frames) if num_frames is None else num_frames) * tokens_per_frame
 
     @property
     def _video_processor(self):
@@ -765,6 +769,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         image_position_ids = None
         pixel_values_videos = None
         video_position_ids = None
+        video_frame_counts = []
         input_features = None
         input_features_mask = None
         vision_normalizations: dict[str, VisionNormalization] = {}
@@ -800,8 +805,12 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             import re
 
             decoded, prepared = prepare_video_inputs(
-                videos, inputs.get("mm_processor_kwargs") or {}
+                videos,
+                inputs.get("mm_processor_kwargs") or {},
+                self._video_processor,
+                self.select_video_frames,
             )
+            video_frame_counts = [len(frames) for frames in decoded]
             norm_videos = []
             for frames in decoded:
                 if len(frames) == 0:
@@ -937,6 +946,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             input_features_mask,
             pixel_values_videos,
             video_position_ids,
+            video_frame_counts,
             vision_normalizations,
         )
 
@@ -954,6 +964,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             input_features_mask,
             pixel_values_videos,
             video_position_ids,
+            video_frame_counts,
             vision_normalizations,
         ) = self._preprocess(inputs)
         mm_inner: Dict = {}
@@ -981,8 +992,10 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             mm_inner["audio"] = audio_data
         if pixel_values_videos is not None:
             vp = video_position_ids
-            num_frames = [len(getattr(v, "frames", v)) for v in inputs["multi_modal_data"]["video"]]
-            video_data: Dict = {"pixel_values": pixel_values_videos, "num_frames": num_frames}
+            video_data: Dict = {
+                "pixel_values": pixel_values_videos,
+                "num_frames": video_frame_counts,
+            }
             if "video" in vision_normalizations:
                 video_data["vision_normalization"] = vision_normalizations["video"]
             if vp is not None:

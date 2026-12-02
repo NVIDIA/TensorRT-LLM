@@ -73,6 +73,16 @@ def test_invalid_container_clock_is_rejected_before_decode(
     forged.grab.assert_not_called()
 
 
+def test_descending_frame_selection_is_rejected_before_decode(sample_video_path: str) -> None:
+    capture = Mock(wraps=cv2.VideoCapture(sample_video_path))
+    with (
+        patch.object(cv2, "VideoCapture", return_value=capture),
+        pytest.raises(ValueError, match="ordered integers"),
+    ):
+        _load_video_by_cv2(sample_video_path, select_video_frames=lambda *_: [6, 2])
+    capture.grab.assert_not_called()
+
+
 def test_offline_video_default_and_explicit_tensor(sample_video_path: str) -> None:
     kwargs = dict(
         tokenizer=None,
@@ -109,9 +119,12 @@ def test_chat_video_url_applies_processor_sampling_before_decode(sample_video_pa
         processor=processor,
         mm_processor_kwargs={"videos_kwargs": {"num_frames": 4}},
     )
-    mm_data, _ = asyncio.run(media)
+    capture = Mock(wraps=cv2.VideoCapture(sample_video_path))
+    with patch.object(cv2, "VideoCapture", return_value=capture):
+        mm_data, _ = asyncio.run(media)
     assert mm_data is not None
     assert mm_data["video"][0].metadata["frames_indices"] == [0, 5, 10, 15]
+    assert capture.retrieve.call_count == 4
 
 
 def test_pt_format_returns_list_of_chw_tensors(sample_video_path: str) -> None:
@@ -286,6 +299,12 @@ def test_offline_loaders_match_serve_video_hash(
         video.update_hash(hasher)
         return hasher.hexdigest()
 
+    indices = [0, 2, 7, 15]
+
+    def select_frames(_source_count: int, _source_fps: float, _frame_budget: int) -> list[int]:
+        return indices
+
+    full = _load_video_by_cv2(sample_video_path, num_frames=-1, fps=-1)
     path = Path(sample_video_path)
     encoded = path.read_bytes()
     monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", len(encoded))
@@ -300,15 +319,20 @@ def test_offline_loaders_match_serve_video_hash(
             "tensorrt_llm.inputs.media_io._select_cv2_stream_buffered_backend", lambda: None
         )
 
-    serve = asyncio.run(VideoMediaIO(num_frames=10).async_load(source))
-    offline = load_video(source, num_frames=10)
-    offline_async = asyncio.run(async_load_video(source, num_frames=10))
+    serve = asyncio.run(
+        VideoMediaIO(num_frames=10, select_video_frames=select_frames).async_load(source)
+    )
+    offline = load_video(source, num_frames=10, select_video_frames=select_frames)
+    offline_async = asyncio.run(
+        async_load_video(source, num_frames=10, select_video_frames=select_frames)
+    )
 
     for video in (serve, offline, offline_async):
         assert isinstance(video.frames, np.ndarray)
         assert video.frames.dtype == np.uint8
-        assert video.frames.shape == (10, 64, 64, 3)
-        np.testing.assert_array_equal(video.frames, serve.frames)
+        assert video.frames.shape == (len(indices), 64, 64, 3)
+        np.testing.assert_array_equal(video.frames, full.frames[indices])
+        assert video.metadata["frames_indices"] == indices
         assert video.metadata == serve.metadata
     assert serve.raw_bytes_hash == default_hasher(encoded).hexdigest()
     assert offline.raw_bytes_hash == serve.raw_bytes_hash

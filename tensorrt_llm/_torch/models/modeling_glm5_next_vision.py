@@ -52,7 +52,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
-from ...inputs.video import prepare_video_inputs
+from ...inputs.video import prepare_video_inputs, video_sampling_options
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
@@ -1023,6 +1023,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             return self._tokenizer(text_prompt).input_ids, None
 
         # Caller-supplied float tensors are already scaled to [0, 1].
+        video_options = video_sampling_options(mm_processor_kwargs) if video_datas else {}
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
         if images and "do_rescale" not in mm_processor_kwargs:
@@ -1031,8 +1032,12 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         mm_processor_kwargs["images_kwargs"] = images_kwargs
         mm_processor_kwargs["videos_kwargs"] = videos_kwargs
         if video_datas:
-            if "do_sample_frames" not in mm_processor_kwargs:
-                videos_kwargs.setdefault("do_sample_frames", False)
+            if (
+                "do_sample_frames" not in video_options
+                and video_options.get("fps") is None
+                and video_options.get("num_frames") is None
+            ):
+                videos_kwargs["do_sample_frames"] = False
             videos, mm_processor_kwargs = prepare_video_inputs(
                 video_datas,
                 mm_processor_kwargs,

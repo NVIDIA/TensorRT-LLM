@@ -26,7 +26,11 @@ from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_multimodal_utils, modeling_qwen2vl, modeling_qwen3vl
 from tensorrt_llm._torch.models.checkpoints.hf.qwen3vl_weight_mapper import Qwen3VLHfWeightMapper
-from tensorrt_llm._torch.models.modeling_cosmos3_edge import Cosmos3EdgeVisionEncoder
+from tensorrt_llm._torch.models.modeling_cosmos3 import Cosmos3InputProcessor
+from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
+    Cosmos3EdgeInputProcessor,
+    Cosmos3EdgeVisionEncoder,
+)
 from tensorrt_llm._torch.models.modeling_exaone4_5 import Exaone4_5InputProcessor
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
@@ -1539,6 +1543,7 @@ def test_qwen_select_frames_on_source_timeline(model: str) -> None:
 
     processor = _make_qwen_media_processor(model)
     component = processor.processor.video_processor
+    component.num_frames = 6
     for total, budget, count in [(210, 17, 14), (240, 10, 10)]:
         source = VideoMetadata(total_num_frames=total, fps=30)
         expected = component.sample_frames(metadata=source, num_frames=count).tolist()
@@ -1555,6 +1560,59 @@ def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
     assert processor.select_video_frames(component, {}, 60, 30, 10) == uniform
     component.do_sample_frames = True
     assert processor.select_video_frames(component, {}, 60, 30, 10) == [0, 15, 30, 45]
+
+
+@pytest.mark.cpu_only
+def test_qwen3_video_selection_respects_disabled_sampling() -> None:
+    processor = _make_qwen_media_processor("qwen3")
+    component = processor.processor.video_processor
+    uniform = np.linspace(0, 59, 10, dtype=int).tolist()
+    assert (
+        processor.select_video_frames(
+            component, {"do_sample_frames": False, "num_frames": 4}, 60, 30, 10
+        )
+        == uniform
+    )
+    component.do_sample_frames = False
+    assert processor.select_video_frames(component, {}, 60, 30, 10) == uniform
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("processor_cls", [Cosmos3InputProcessor, Cosmos3EdgeInputProcessor])
+def test_cosmos3_prepares_all_video_frames_by_default(processor_cls) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
+    base = _make_qwen_media_processor("qwen3")
+    with patch.object(
+        modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=base.processor
+    ):
+        processor = processor_cls("unused", base.config, base.processor.tokenizer)
+
+    clip = VideoData(np.zeros((12, 32, 32, 3), dtype=np.uint8), {"fps": 30})
+    selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor)
+    assert selector is not None
+    assert selector(12, 30, 12) == list(range(12))
+    _, frames, _ = processor._prepare_video_inputs(None, [clip], {})
+    assert frames is not None and len(frames[0]) == 12
+    _, frames, _ = processor._prepare_video_inputs(None, [clip], {"num_frames": 4})
+    assert frames is not None and len(frames[0]) == 4
+
+
+@pytest.mark.cpu_only
+def test_qwen3_video_selection_uses_request_frame_limits() -> None:
+    from transformers.video_utils import VideoMetadata
+
+    processor = _make_qwen_media_processor("qwen3")
+    component = processor.processor.video_processor
+    source = VideoMetadata(total_num_frames=60, fps=30)
+    for options, budget, count in [
+        ({"fps": 1, "min_frames": 6}, 10, 6),
+        ({"fps": 6, "max_frames": 5}, 10, 5),
+        ({"fps": 1, "min_frames": 6}, 3, 3),
+    ]:
+        expected = component.sample_frames(metadata=source, num_frames=count).tolist()
+        assert processor.select_video_frames(component, options, 60, 30, budget) == expected
 
 
 @pytest.mark.cpu_only
@@ -1598,6 +1656,9 @@ def test_qwen_video_sampling_option_validation(nested: bool) -> None:
         frame_count({"do_sample_frames": "false"})
     with pytest.raises(ValueError, match="positive integer"):
         frame_count({"num_frames": -1})
+    for limit in ("min_frames", "max_frames"):
+        with pytest.raises(ValueError, match=limit):
+            frame_count({limit: 0})
     with pytest.raises(ValueError, match="temporal_patch_size must match"):
         frame_count({"temporal_patch_size": 1})
     assert frame_count({"temporal_patch_size": 2, "num_frames": 16}) == 8
@@ -1636,7 +1697,11 @@ def test_qwen2_5_video_cadence_after_incomplete_decode() -> None:
 
 @pytest.mark.cpu_only
 def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequest,
+        LlmRequestType,
+        SamplingConfig,
+    )
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
@@ -1657,18 +1722,23 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
     assert highest > len(ids)
     config = PretrainedConfig(max_position_embeddings=highest)
     model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=config))
-    executor = MagicMock(max_beam_width=1, _decode_only=False)
+    executor = MagicMock(max_beam_width=1, _decode_only=False, _kv_connector_moves_kv=False)
     executor.model_engine = SimpleNamespace(model=model, original_max_total_draft_tokens=0)
     executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
 
-    def admit(max_tokens: int, rank_prompt_len: int | None = None) -> None:
+    def admit(
+        max_tokens: int,
+        rank_prompt_len: int | None = None,
+        request_type: LlmRequestType = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION,
+    ) -> None:
         request = LlmRequest(
             request_id=1,
             max_new_tokens=max_tokens,
             input_tokens=ids[:rank_prompt_len],
-            sampling_config=SamplingConfig(1),
+            sampling_config=SamplingConfig(executor.max_beam_width),
             is_streaming=False,
+            llm_request_type=request_type,
             py_multimodal_data=data,
         )
         if rank_prompt_len is not None:
@@ -1683,10 +1753,22 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
     with pytest.raises(ValueError, match="M-RoPE positions"):
         admit(2, rank_prompt_len=len(ids) // 2)
     admit(1)
+    executor.kv_cache_transceiver = SimpleNamespace(pipeline_transfer_enabled=False)
+    generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    admit(1, request_type=generation_only)
+    executor.max_beam_width = 2
+    with pytest.raises(ValueError, match="M-RoPE positions"):
+        admit(1, request_type=generation_only)
+    executor.max_beam_width = 1
     config.max_position_embeddings += 3
     executor.model_engine.original_max_total_draft_tokens = 3
     with pytest.raises(ValueError, match="M-RoPE positions"):
         admit(2)
+    config.max_position_embeddings = None
+    admit(2)
+    config.max_position_embeddings = highest + 1
+    data["mrope_config"]["mrope_position_ids"] = torch.empty((3, 1, 0), dtype=torch.int32)
+    admit(1)
 
 
 @pytest.mark.cpu_only

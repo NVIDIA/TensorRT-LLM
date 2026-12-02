@@ -10124,9 +10124,18 @@ class PyExecutor:
             if mrope_config and model is not None:
                 text_config = model.model_config.pretrained_config.get_text_config(
                 )
-                validate_mrope_positions(
-                    request, mrope_config, text_config.max_position_embeddings,
-                    self.model_engine.original_max_total_draft_tokens)
+                table_size = getattr(text_config, "max_position_embeddings",
+                                     None)
+                if table_size is not None:
+                    validate_mrope_positions(
+                        request,
+                        mrope_config,
+                        table_size,
+                        self.model_engine.original_max_total_draft_tokens,
+                        can_finish_disagg_on_first_token=(
+                            self.kv_cache_transceiver is not None
+                            and not self._kv_connector_moves_kv),
+                    )
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:

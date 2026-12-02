@@ -359,9 +359,12 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if not video_sampling_enabled(video_processor, options):
             return uniform_video_frame_indices(total_num_frames, frame_budget)
         patch = video_processor.temporal_patch_size
-        count = options.get("num_frames", video_processor.num_frames)
+        count = options.get("num_frames")
+        target_fps = options.get("fps")
+        if count is None and target_fps is None:
+            count = video_processor.num_frames
         if count is not None:
-            if options.get("fps") is not None:
+            if target_fps is not None:
                 raise ValueError("num_frames and fps are mutually exclusive")
             count = round(count / patch) * patch
         else:
@@ -369,10 +372,15 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 raise ValueError(
                     "Qwen2 video FPS sampling requires a source FPS or duration"
                 )
-            target_fps = options.get("fps") or video_processor.fps or 2
+            if target_fps is None:
+                target_fps = video_processor.fps or 2
             count = total_num_frames / source_fps * target_fps
-            min_frames = options.get("min_frames") or video_processor.min_frames
-            max_frames = options.get("max_frames") or video_processor.max_frames
+            min_frames = options.get("min_frames")
+            max_frames = options.get("max_frames")
+            if min_frames is None:
+                min_frames = video_processor.min_frames
+            if max_frames is None:
+                max_frames = video_processor.max_frames
             count = min(max(count, min_frames), max_frames)
         count = max(1, math.floor(min(count, frame_budget) / patch) * patch)
         # Floating point arange can emit an extra endpoint at total_num_frames.
@@ -1467,10 +1475,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             video_data = [video_data]
         videos = [getattr(item, "frames", item)
                   for item in video_data] if video_data else None
+        frames = videos
         kwargs = dict(mm_processor_kwargs)
-        processor = _qwen_processor_for_media(self.processor, kwargs, images,
-                                              videos)
+        processor = self.processor
         if videos and getattr(processor, "video_processor", None) is not None:
+            frames, kwargs = prepare_video_inputs(video_data, kwargs,
+                                                  processor.video_processor,
+                                                  self.select_video_frames)
             patch = processor.video_processor.temporal_patch_size
             if kwargs.get("videos_kwargs",
                           {}).get("temporal_patch_size",
@@ -1479,10 +1490,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 raise ValueError(
                     f"Video temporal_patch_size must match the checkpoint value ({patch})"
                 )
-            videos, kwargs = prepare_video_inputs(video_data, kwargs,
-                                                  processor.video_processor,
-                                                  self.select_video_frames)
-        return processor, videos, kwargs
+        processor = _qwen_processor_for_media(processor, kwargs, images, videos)
+        return processor, frames, kwargs
 
     def _preprocess(self, text: str, mm_data: Dict[str, Any],
                     mm_processor_kwargs: Dict[str, Any]) -> Dict[str, Any]:
