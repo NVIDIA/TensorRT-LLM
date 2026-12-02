@@ -43,6 +43,7 @@ from tensorrt_llm._torch.models.checkpoints.model_streamer.model_loading import 
     _gather_node_tensor_names,
     _get_weight_source_map,
     _stream_batched_tensors,
+    load_weights_with_model_streamer,
 )
 from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading
 from tensorrt_llm._torch.models.checkpoints.mx.checkpoint_loader import MXCheckpointLoader
@@ -452,6 +453,7 @@ def _model_streamer_load(
     )
     loader = ModelLoader(
         llm_args=SimpleNamespace(
+            model="/checkpoint",
             load_format=LoadFormat.AUTO,
             lm_head_output_dtype="auto",
             checkpoint_io_policy=CheckpointIOPolicy.MODEL_STREAMER,
@@ -488,7 +490,7 @@ def _model_streamer_load(
     monkeypatch.setattr(
         model_streamer_loading,
         "_get_weight_source_map",
-        lambda _: {"weight": "/checkpoint/model.safetensors"},
+        lambda *_: {"weight": "/checkpoint/model.safetensors"},
     )
     streamed = []
 
@@ -542,6 +544,115 @@ def test_model_loader_streams_through_model_streamer(
     assert "weight_population_seconds" in loader.metrics
     assert loader.startup_metadata["checkpoint_loader_kind"] == "HfCheckpointLoader"
     assert loader.startup_metadata["load_format"] == "auto"
+
+
+def _fake_runai_streamer(monkeypatch: pytest.MonkeyPatch, bucket_files: list[str]) -> None:
+    """Install a `runai_model_streamer` whose bucket holds ``bucket_files``."""
+    monkeypatch.setitem(
+        sys.modules,
+        "runai_model_streamer",
+        SimpleNamespace(
+            list_safetensors=lambda uri: [f"{uri.rstrip('/')}/{name}" for name in bucket_files]
+        ),
+    )
+
+
+def _write_safetensors_index(directory: Path, weight_map: dict[str, str]) -> None:
+    (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+
+def test_object_storage_weight_source_map_points_at_the_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_safetensors_index(
+        tmp_path, {"embed": "model-1.safetensors", "head": "model-2.safetensors"}
+    )
+    _fake_runai_streamer(monkeypatch, ["model-1.safetensors", "model-2.safetensors"])
+
+    source_map = _get_weight_source_map("s3://bucket/ckpt/", str(tmp_path))
+
+    # The URI keeps its "//": it is never turned into a Path.
+    assert source_map == {
+        "embed": "s3://bucket/ckpt/model-1.safetensors",
+        "head": "s3://bucket/ckpt/model-2.safetensors",
+    }
+
+
+def test_object_storage_weight_source_map_needs_the_index_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_runai_streamer(monkeypatch, ["model.safetensors"])
+
+    with pytest.raises(FileNotFoundError, match=r"needs model\.safetensors\.index\.json"):
+        _get_weight_source_map("s3://bucket/ckpt", str(tmp_path))
+
+
+def test_object_storage_weight_source_map_needs_a_metadata_dir() -> None:
+    with pytest.raises(ValueError, match="local metadata directory"):
+        _get_weight_source_map("s3://bucket/ckpt")
+
+
+def test_object_storage_weight_source_map_rejects_files_missing_from_the_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_safetensors_index(
+        tmp_path, {"embed": "model-1.safetensors", "head": "model-2.safetensors"}
+    )
+    _fake_runai_streamer(monkeypatch, ["model-1.safetensors"])
+
+    with pytest.raises(FileNotFoundError, match=r"model-2\.safetensors"):
+        _get_weight_source_map("s3://bucket/ckpt", str(tmp_path))
+
+
+def test_model_streamer_maps_object_storage_checkpoint_with_local_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loader, _, model, streamed = _model_streamer_load(monkeypatch)
+    mapped = []
+
+    def get_weight_source_map(checkpoint_dir: str, metadata_dir: str | None = None):
+        mapped.append((checkpoint_dir, metadata_dir))
+        return {"weight": "s3://bucket/ckpt/model.safetensors"}
+
+    monkeypatch.setattr(model_streamer_loading, "_get_weight_source_map", get_weight_source_map)
+
+    load_weights_with_model_streamer(
+        model, "s3://bucket/ckpt", rank=0, world_size=1, metadata_dir="/metadata"
+    )
+
+    assert mapped == [("s3://bucket/ckpt", "/metadata")]
+    assert streamed == ["weight"]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected"),
+    [
+        # A local model streams from its own directory.
+        ("/checkpoint", ("/checkpoint", None)),
+        # An object-storage model streams from its URI. The checkpoint directory
+        # of the load is the local copy of its config and tokenizer files.
+        ("s3://bucket/ckpt", ("s3://bucket/ckpt", "/checkpoint")),
+    ],
+)
+def test_model_loader_streams_object_storage_uri_not_the_metadata_dir(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, expected: tuple[str, str | None]
+) -> None:
+    loader, checkpoint_loader, _, _ = _model_streamer_load(monkeypatch)
+    loader.llm_args.model = model_name
+    monkeypatch.setattr(checkpoint_loader, "get_initialized_weight_mapper", MagicMock())
+    monkeypatch.setattr(model_loader_module, "_release_checkpoint_page_cache", lambda dirs: None)
+    calls = []
+    monkeypatch.setattr(
+        model_streamer_loading,
+        "load_weights_with_model_streamer",
+        lambda model, checkpoint_dir, *, rank, world_size, metadata_dir=None: calls.append(
+            (checkpoint_dir, metadata_dir)
+        ),
+    )
+
+    loader.load("/checkpoint", checkpoint_loader)
+
+    assert calls == [expected]
 
 
 def test_weight_source_map_reads_the_index_or_the_shards(tmp_path: Path) -> None:
