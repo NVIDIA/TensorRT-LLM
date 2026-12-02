@@ -440,16 +440,17 @@ def _check_controller_lifecycle_contracts(moe) -> None:
             if ctrl.migrations_done == 1
             else f"ema={step_ema}: 1 fresh row was deferred after floor decay"
         )
+        ema_problem = None
         if step_ema > 0.0 and rank == 0:
             # Round 1 observed 4 -> decayed by 0.5 to 2; round 2 observes +1 -> 0.5 * 2 + 1 = 2.0,
             # then decayed by 0.5 to 1.0 after round 2 completes.
             expected_ema = 0.5 * (0.5 * (0.5 * world) + 1.0)
-            assert ctrl._tracker._ema is not None
-            got_ema = float(ctrl._tracker._ema[0, 0])
-            ok = abs(got_ema - expected_ema) < 1e-9
-            _assert_on_all_ranks(None if ok else f"ema={got_ema} != {expected_ema}")
-        else:
-            _assert_on_all_ranks(None)
+            ema = ctrl._tracker._ema
+            if ema is None:
+                ema_problem = "tracker has no EMA after two rounds"
+            elif abs(float(ema[0, 0]) - expected_ema) >= 1e-9:
+                ema_problem = f"ema={float(ema[0, 0])} != {expected_ema}"
+        _assert_on_all_ranks(ema_problem)
 
     # 2. Alternating workload under count_every_steps=2 must not trigger false readaptation;
     #    a true load shift must reopen every rank, reset_schedule must preserve a bounded
@@ -462,12 +463,12 @@ def _check_controller_lifecycle_contracts(moe) -> None:
         return SimpleNamespace(context_requests=[], generation_requests=live)
 
     s_ra = MoeWarmupPlacementConfig(
-        start_step=0,
+        start_step=2,
         interval_steps=2,
         max_migrations=1,
         min_rows=1,
         count_every_steps=2,
-        deadline_step=4,
+        deadline_step=6,
     )
     d_ra = mwp.OnlineDriftConfig(
         step_ema=0.5,
@@ -478,14 +479,14 @@ def _check_controller_lifecycle_contracts(moe) -> None:
         readapt_min_window_steps=6,
     )
     ra = make_ctrl(s_ra, d_ra)
-    for step in range(5):
+    for step in range(7):
         ra.on_step(step)
-        if step < 4:
+        if step < 6:
             ra.set_live_rows(reqs_with_gens(10 if step % 2 == 0 else 100), draft_len=0)
     _assert_on_all_ranks(None if ra.frozen and ra.active else "expected frozen with readapt active")
 
     # Unchanged alternating workload past cooldown + checks must stay frozen.
-    for step in range(5, 13):
+    for step in range(7, 15):
         ra.on_step(step)
         ra.set_live_rows(reqs_with_gens(10 if step % 2 == 0 else 100), draft_len=0)
     _assert_on_all_ranks(
@@ -493,7 +494,7 @@ def _check_controller_lifecycle_contracts(moe) -> None:
     )
 
     # Real 4x load shift on counted steps reopens all ranks together.
-    for step in range(13, 19):
+    for step in range(15, 21):
         ra.on_step(step)
         if ra.frozen:
             ra.set_live_rows(reqs_with_gens(40 if step % 2 == 0 else 100), draft_len=0)
@@ -505,14 +506,16 @@ def _check_controller_lifecycle_contracts(moe) -> None:
         else "failed to reopen all ranks on real load shift"
     )
 
-    # Executor restart during open readapt window preserves a bounded rebased deadline.
+    # Executor restart during open readapt window preserves a bounded rebased deadline,
+    # and a repeated reset before the next step is idempotent even with start_step > 0.
+    ra.reset_schedule()
+    deadline = ra._readapt_deadline
     ra.reset_schedule()
     _assert_on_all_ranks(
         None
-        if (not ra.frozen and ra._readapt_deadline is not None)
-        else "reset_schedule dropped active readapt deadline"
+        if (not ra.frozen and deadline is not None and ra._readapt_deadline == deadline)
+        else "reset_schedule dropped or extended active readapt deadline"
     )
-    deadline = ra._readapt_deadline
     assert deadline is not None
     for step in range(deadline + 1):
         ra.on_step(step)
@@ -528,6 +531,36 @@ def _check_controller_lifecycle_contracts(moe) -> None:
         ra.set_live_rows(reqs_with_gens(80), draft_len=0)
     _assert_on_all_ranks(
         None if (ra.frozen and ra._readapt_count == 1) else "reopened past max_readapts"
+    )
+
+    # 3. Frozen reset_schedule resets cooldown/buffer, and a low-ratio load drop reopens all ranks.
+    ra_low = make_ctrl(s_ra, d_ra)
+    for step in range(7):
+        ra_low.on_step(step)
+        if step < 6:
+            ra_low.set_live_rows(reqs_with_gens(100), draft_len=0)
+    ra_low.on_step(8)
+    ra_low.set_live_rows(reqs_with_gens(100), draft_len=0)
+    ra_low.reset_schedule()
+    _assert_on_all_ranks(
+        None
+        if (
+            ra_low.frozen
+            and ra_low._next_readapt_check == d_ra.readapt_cooldown_steps
+            and not ra_low._post_freeze_rows
+        )
+        else "frozen reset_schedule failed to reset readapt cooldown or buffer"
+    )
+    for step in range(0, 7):
+        ra_low.on_step(step)
+        if ra_low.frozen:
+            ra_low.set_live_rows(reqs_with_gens(40), draft_len=0)
+        else:
+            break
+    _assert_on_all_ranks(
+        None
+        if (not ra_low.frozen and ra_low._readapt_count == 1)
+        else "low-ratio load drop failed to reopen all ranks"
     )
 
 
@@ -631,16 +664,56 @@ def test_online_drift_rebalance_bijection_and_determinism() -> None:
     eff, _ = t.layer_load(0, num_experts, next_local.sum(axis=0))
     np.testing.assert_allclose(eff, np.full(num_experts, 0.5 * (0.5 * ep_size) + ep_size))
 
-    # Fail-closed validation rejects duplicate/missing experts and invalid drift bounds.
+    # Fail-closed validation rejects duplicate/missing experts, bad apply_plan inputs before any
+    # collective, and invalid drift bounds.
     bad_bijection = list(range(num_experts))
     bad_bijection[0] = bad_bijection[1]
     assert not mwp.is_valid_placement(bad_bijection, num_experts, spr, ep_size)
     bad_rep = list(range(num_experts)) + [0] * ep_size
     assert not mwp.is_valid_placement(bad_rep, num_experts, spr_rep, ep_size)
+
+    guard_ctrl = mwp.WarmupPlacementController(
+        MoeWarmupPlacementConfig(start_step=0, interval_steps=1), ep_rank=0, ep_size=ep_size
+    )
+    dummy_ref = weakref.ref(guard_ctrl)
+    guard_ctrl.layers = [
+        mwp._Layer(
+            index=0,
+            num_experts=num_experts,
+            top_k=6,
+            slots_per_rank=spr,
+            moe=dummy_ref,
+            balancer=None,
+            assign=list(range(num_experts)),
+            movable=True,
+        ),
+        mwp._Layer(
+            index=1,
+            num_experts=num_experts,
+            top_k=6,
+            slots_per_rank=spr_rep,
+            moe=dummy_ref,
+            balancer=None,
+            assign=list(range(num_experts)) + list(range(ep_size)),
+            replicated=True,
+            movable=True,
+        ),
+    ]
+    with pytest.raises(ValueError, match="plan length"):
+        guard_ctrl.apply_plan([None], step=0)
+    with pytest.raises(ValueError, match="invalid placement"):
+        guard_ctrl.apply_plan([bad_bijection, None], step=0)
+    with pytest.raises(ValueError, match="invalid placement"):
+        guard_ctrl.apply_plan([None, bad_rep], step=0)
+
     with pytest.raises(ValueError, match="step_ema"):
         mwp.OnlineDriftConfig(step_ema=1.0)
     with pytest.raises(ValueError, match="drift_alpha"):
         mwp.OnlineDriftConfig(drift_alpha=-0.1)
+    with pytest.raises(ValueError, match="readapt_ratio_low"):
+        mwp.OnlineDriftConfig(readapt_ratio_low=1.0)
+    with pytest.raises(ValueError, match="readapt_ratio_low"):
+        mwp.OnlineDriftConfig(readapt_ratio_low=0.0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
