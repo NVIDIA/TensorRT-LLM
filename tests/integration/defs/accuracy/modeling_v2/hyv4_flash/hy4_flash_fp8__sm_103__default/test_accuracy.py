@@ -64,8 +64,12 @@ _LAYOUTS = [
 # The Engram tables live in host memory beside the weights.
 _HOST_MEMORY_MB = 204800
 
-# Eight blocks of token ids no GSM8K prompt starts with: the cold run reuses nothing.
-_REUSE_PROMPT = list(range(1000, 1256))
+# Token ids no GSM8K prompt starts with, so the cold run reuses nothing. 513 tokens: with 512-token
+# chunks the cold run computes the last prompt row alone over 512 cached tokens, the same step the
+# warm run takes after reusing the first 512. Steps with other row counts pick other GEMM, MoE and
+# attention kernels, and their rounding can change a greedy token, so equal shapes are what make
+# identical tokens the expected result.
+_REUSE_PROMPT = list(range(2000, 2513))
 
 
 class TestModelingV2Hy4FlashFp8Sm103Default(LlmapiAccuracyTestHarness):
