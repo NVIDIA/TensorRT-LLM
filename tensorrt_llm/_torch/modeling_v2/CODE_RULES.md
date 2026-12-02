@@ -243,6 +243,11 @@ Optimizing one kind of step does not affect another.
   computation is not decided in `forward`. Picking a kernel by shape belongs in
   the op (see Op). Whether a kernel exists and what a switch is set to were fixed
   at load (see ModelCore).
+- `forward` or a module can choose between op sequences for the same part of
+  the model by the row count of the step, at boundaries fixed at load, when each
+  sequence is written out in execution order. This is the choice between Targets
+  by row count, written in one place. A choice between kernels for one op call
+  still belongs in the op.
 - Values of the step that are known only on the host, such as how many rows it
   has, are read before `forward`. A CUDA graph replays `forward` without running
   its Python, so an `if` in `forward` is evaluated once, at capture.
@@ -274,8 +279,9 @@ Optimizing one kind of step does not affect another.
 
 **Not an exception**
 
-- A kernel choice written in a module. Picking a kernel by shape belongs in the
-  op, and every other choice is made at load.
+- A kernel choice written in a module, other than a choice between op sequences
+  by row count. Picking a kernel by shape belongs in the op, and every other
+  choice is made at load.
 
 ## Op
 
@@ -302,6 +308,9 @@ numerical check is made at this layer.
 - A helper that runs once, at load, does not have to be an op, even when it is
   written in Triton or CuTe DSL. It then has no comparison with a reference;
   for code that runs once, that is not worth an op.
+- Kernels that the engine's own components run when a ModelCore calls them, such
+  as the logits head, sampling and the engine's speculative-decoding workers, are
+  not the ModelCore's kernels and need no op.
 - Every op has three things: `reference`, a reference implementation in plain
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
   with the reason it is there; and a test that runs the op on its `CELLS` and
@@ -315,7 +324,8 @@ numerical check is made at this layer.
 - An op handles one weight quantization format, such as FP8 or NVFP4. This is
   about the format of the weights, not the dtype of a tensor. When one of several
   kernels is picked by the input shape, the choice is written in the op, not in a
-  module.
+  module. A choice between op sequences by the row count of the step is the
+  Target's (see Target).
 - When a kernel accepts some inputs and computes a wrong result for them, the op
   rejects those inputs in `is_valid`.
 
