@@ -746,7 +746,12 @@ alphas / norm const, pre-zeroed accumulated output, routing tile == MMA tile
 M), so
 `TrtllmCutedslFusedFc12Mxfp8Impl` dispatches by SM to
 `trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell`
-(`Sm100Mxfp8FusedFc12MoeRunner`). Differences:
+(`Sm100Mxfp8FusedFc12MoeRunner`). The leaf's SM table
+(`TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs`, built from the
+`MXFP8_FUSED_FC12_{RUBIN,BLACKWELL}_SM_VERSIONS` the runners check) gives
+each SM its op, its CuTe DSL dependencies and whether the op fuses the input
+quantization; `sm_support`, `can_implement`, the dispatch and the tests'
+`mxfp8_fused_fc12_skip_reason` gate all read it. Differences:
 
 - The Rubin-only 128-datapath SFA descriptor is replaced by standard SM100
   block-scaled MMA with a shared-memory SFA repack; MXFP8 only.
@@ -766,7 +771,7 @@ M), so
   but the Blackwell kernel's workspace reset fuses neither: the op clears
   the output with a plain memset and quantizes raw input with
   `mxfp8_quantize` in separate launches. The leaf therefore keeps the native
-  quantizer on SM100/SM103 (`_fuses_input_quant` is SM107-only), and there is
+  quantizer on SM100/SM103 (`fuses_input_quant` is SM107-only), and there is
   no locality-domain variant.
 - **DSL build requirement.** `IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE`
   (true when `cutlass.memory`, `cutlass.tensor_utils`,

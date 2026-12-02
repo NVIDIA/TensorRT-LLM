@@ -7,7 +7,8 @@ import itertools
 import math
 import os
 from dataclasses import replace
-from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
+from typing import (Callable, ClassVar, Dict, List, Optional, Sequence, Tuple,
+                    Type)
 
 import torch
 
@@ -25,7 +26,8 @@ from ..cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
-    IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS,
+    IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS,
+    MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS, MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
     reserved_max_active_clusters, sm_reserve)
 from ..locality_domain.autotune import tune_locality_domain_concurrent
 from ..locality_domain.runtime import LocalityDomainRuntime
@@ -11375,9 +11377,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 (True, 0, 0, False),
                 (False, 0, 0, False),
             )
-            supported_sm_versions = (100, 103)
+            supported_sm_versions = MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS
             # The FC1 SFA gather fetches 16-byte chunks of scales per row.
             fc1_k_alignment = 16 * MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
+            # Test hook, None in production: called with (fc1_c, fc1_sfc)
+            # right after forward allocates them, so a test can poison the
+            # FC1 scratch the kernel must write before FC2 reads it.
+            fc1_scratch_hook: Optional[Callable[[torch.Tensor, torch.Tensor],
+                                                None]] = None
 
             def __init__(
                 self,
@@ -11639,6 +11646,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 fc1_sfc = torch.empty(m * interm_size // sf_vec,
                                       dtype=fc1_sfa.dtype,
                                       device=fc1_sfa.device)
+                # Read off the class, so the hook is not bound as a method.
+                fc1_scratch_hook = type(self).fc1_scratch_hook
+                if fc1_scratch_hook is not None:
+                    fc1_scratch_hook(fc1_c, fc1_sfc)
                 # Per-launch zeroed workspace: FC1->FC2 readiness counters (one
                 # per 128-row M tile) and the two L2-atomic work-ID counters on
                 # their own 128 B lines.
@@ -20702,10 +20713,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.swiglu_limit = swiglu_limit if swiglu_limit >= 0 else float(
                         "inf")
 
-                    if (sm_version := get_sm_version()) != 107:
+                    if (sm_version := get_sm_version()
+                        ) not in MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS:
                         raise ValueError(
-                            f"{self.__class__.kernel_class.__name__} supports SM 107 "
-                            f"(Rubin) only, but got SM {sm_version}")
+                            f"{self.__class__.kernel_class.__name__} supports SM "
+                            f"{MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS} (Rubin) only, "
+                            f"but got SM {sm_version}")
                     # tile_M == inst_M: 128 (1-CTA MMA) or 256 (2-CTA MMA).
                     if self.tile_size not in (128, 256):
                         raise ValueError(

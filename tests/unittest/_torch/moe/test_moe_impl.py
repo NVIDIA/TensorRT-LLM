@@ -1044,7 +1044,39 @@ def test_fc12_mxfp8_is_admitted_on_rubin_and_blackwell():
             problem, _single_rank_deployment(_fc12_mxfp8_environment(sm))
         ).eligible
     }
-    assert admitted == {100, 103, 107}
+    assert admitted == {100, 103, 107} == set(TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs)
+
+
+# Each SM's kernel copy and the CuTe DSL dependencies it needs, spelled out
+# rather than read from the leaf's SM table, so a wrong table entry fails here.
+_FC12_MXFP8_SM_DEPS = {
+    100: (MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,),
+    103: (MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,),
+    107: (MoEDep.CUTEDSL_RUBIN, MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN),
+}
+
+
+@pytest.mark.parametrize("sm", sorted(_FC12_MXFP8_SM_DEPS))
+def test_fc12_mxfp8_needs_exactly_its_sm_deps(sm):
+    """Each SM is eligible with only its own kernel's dependencies, and loses
+    eligibility (DEP_MISSING) without any one of them: Blackwell does not need
+    the Rubin helpers, and Rubin does not accept the Blackwell port alone."""
+    deps = _FC12_MXFP8_SM_DEPS[sm]
+    verdict = TrtllmCutedslFusedFc12Mxfp8Impl.can_implement(
+        _fc12_mxfp8_problem(),
+        _single_rank_deployment(_fc12_mxfp8_environment(sm, tuple(d.value for d in deps))),
+    )
+    assert verdict.eligible, verdict.detail
+    assert {dep for dep, _ in TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs[sm].deps} == set(deps)
+    for missing in deps:
+        verdict = TrtllmCutedslFusedFc12Mxfp8Impl.can_implement(
+            _fc12_mxfp8_problem(),
+            _single_rank_deployment(
+                _fc12_mxfp8_environment(sm, tuple(d.value for d in deps if d is not missing))
+            ),
+        )
+        assert verdict.reject_reason is MoERejectReason.DEP_MISSING, (missing, verdict)
+        assert f"SM{sm}" in verdict.detail
 
 
 @pytest.mark.parametrize(
@@ -1066,6 +1098,16 @@ def test_fc12_mxfp8_is_admitted_on_rubin_and_blackwell():
             ),
             MoERejectReason.DEP_MISSING,
             id="sm100-without-blackwell-port",
+        ),
+        pytest.param(
+            _fc12_mxfp8_problem(),
+            _single_rank_deployment(
+                _fc12_mxfp8_environment(
+                    sm=107, deps=(MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL.value,)
+                )
+            ),
+            MoERejectReason.DEP_MISSING,
+            id="sm107-with-only-blackwell-port",
         ),
         pytest.param(
             _fc12_mxfp8_problem(hidden_size=2304),

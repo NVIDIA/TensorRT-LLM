@@ -42,6 +42,7 @@ from _torch.moe.moe_test_utils import (
     create_test_param,
     get_backend_class,
     iter_base_test_configs,
+    mxfp8_fused_fc12_skip_reason,
     replay_tactics_and_check,
     should_skip_to_accelerate_ci,
     skip_if_insufficient_gpu_memory,
@@ -53,11 +54,7 @@ from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 
 from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, autotune
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _select_explicit_fallback_tactic
-from tensorrt_llm._torch.cute_dsl_utils import (
-    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
-    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
-    IS_CUTLASS_DSL_RUBIN_AVAILABLE,
-)
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -9208,20 +9205,12 @@ def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     cosine >= 0.9996. The statistics are logged so drifts are visible in the test report.
     """
     backend_type = MoeBackendType.CUTEDSL
-    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused FC1+FC2
-    # kernel needs Rubin with a CuTe DSL build that has the fused FC12
-    # submodules, or SM100/SM103 with the Blackwell port's helpers.
+    # The leaf's own gate (its SM table and CuTe DSL dependencies).
+    if (reason := mxfp8_fused_fc12_skip_reason()) is not None:
+        pytest.skip(reason)
     sm = get_sm_version()
-    if sm == 107:
-        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
-            pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
-    elif sm in (100, 103):
-        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
-            pytest.skip("MXFP8 on SM100/SM103 requires a CuTe DSL build with the Blackwell helpers")
-        if fused_input_quant:
-            pytest.skip("Only SM107 fuses the input quantization into the op")
-    else:
-        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 or SM100/SM103, got SM{sm}")
+    if fused_input_quant and not TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs[sm].fuses_input_quant:
+        pytest.skip(f"The SM{sm} op does not fuse the input quantization")
     dtype = torch.bfloat16
     skip_if_insufficient_gpu_memory(num_experts, hidden_size, intermediate_size, dtype)
 
