@@ -3,7 +3,7 @@
 """Response publication and allocation lifetime across independent transfer owners."""
 
 from copy import deepcopy
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import Mock
 
@@ -14,10 +14,12 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import NoopDis
 from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
     DisaggPPTerminationHandler,
 )
+from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
     PyExecutorRequestRegistry,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, executor_request_to_llm_request
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -185,6 +187,7 @@ def test_legacy_pause_starts_a_fresh_allocation_lifetime() -> None:
     executor._pause_requests([request])
     assert not request.py_request_terminated
     assert not request.py_request_resources_released
+    assert not request.py_request_termination_requested
     assert not request.py_request_pp_termination_agreed
     executor._terminate_request(request)
     assert mocks.resource_manager.free_resources.call_count == 2
@@ -293,3 +296,92 @@ def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
         mocks.resource_manager.free_resources.assert_called_once_with(request)
         assert handler._pending_termination == {}
         assert request.py_request_pp_termination_agreed
+
+
+@pytest.mark.parametrize("attention_dp", [False, True], ids=["immediate", "adp-deferred"])
+def test_failed_preemption_victim_terminates_after_connector_save(attention_dp: bool) -> None:
+    """A failed victim must retain terminal intent until response publication."""
+    executor, mocks = _executor()
+    executor.enable_attention_dp = attention_dp
+    executor.dist = SimpleNamespace(rank=0, world_size=2 if attention_dp else 1)
+    executor._kv_connector_failed = False
+    request = _request()
+    request_id = request.py_request_id
+    executor.active_requests = [request]
+    executor._fatal_error = None
+    executor._wait_for_model_engine_input_copy = Mock()
+    model = Mock(spec=["release_request_state"])
+    executor.model_engine = SimpleNamespace(model=model)
+    executor.force_terminate_ctx_for_partial_reuse = False
+    mocks.resource_manager.resource_managers = {}
+    transfers = AsyncTransferManager(mocks.resource_manager, should_store_blocks=False)
+    executor.async_transfer_manager = transfers
+    request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+    manager = mocks.kv_cache_manager
+    manager._pending_preemption = {request_id: request}
+    manager.is_preemption_pending = MethodType(KVCacheManagerV2.is_preemption_pending, manager)
+    manager.try_complete_preemption = MethodType(KVCacheManagerV2.try_complete_preemption, manager)
+    connector = executor.kv_connector_manager = Mock()
+    connector.capacity_only = False
+    # DMA has settled; the executor has not yet processed the preemption completion.
+    connector.get_pending_transfer_requests.return_value = {}
+    connector.has_pending_transfers.return_value = False
+    connector.defer_load_termination.return_value = False
+    connector.has_pending_load.return_value = False
+    connector.take_finished_load_terminations.return_value = []
+    connector.pop_failed_async_loads.return_value = []
+    connector.get_finished.return_value = [request]
+    pause = Mock(wraps=executor._pause_recompute_request)
+    executor._pause_recompute_request = pause
+    channel = executor._response_channel
+    result_queue = Mock()
+    channel.register([request_id], result_queue)
+    channel.release = Mock(wraps=channel.release)
+    mocks.enqueue_responses.side_effect = channel.publish
+
+    executor._handle_errors("failed during save", charge_budget=False)
+
+    if attention_dp:
+        assert not channel.responses
+        (pending,) = executor._pending_transfer_responses
+        pending_id, response = pending
+        assert pending_id == request_id
+        mocks.enqueue_responses.assert_not_called()
+    else:
+        (response,) = channel.responses[request_id]
+    assert response.error_msg == "failed during save"
+    assert not executor.active_requests
+    assert request_id in channel.result_wait_queues
+    mocks.resource_manager.free_resources.assert_not_called()
+    channel.release.assert_not_called()
+
+    executor._kv_connector_terminate_requests(synchronize=False)
+
+    pause.assert_not_called()
+    if attention_dp:
+        assert not request.py_request_terminated
+        assert request_id in channel.result_wait_queues
+        mocks.resource_manager.free_resources.assert_not_called()
+        channel.release.assert_not_called()
+        executor._flush_pending_transfer_responses()
+    assert request.py_request_terminated
+    assert request_id not in channel.result_wait_queues
+
+    connector.get_finished.return_value = []
+    executor._kv_connector_terminate_requests(synchronize=False)
+    executor._terminate_request(request)
+
+    pause.assert_not_called()
+    assert request.state == LlmRequestState.GENERATION_COMPLETE
+    assert request.py_request_terminated
+    assert not manager._pending_preemption
+    assert not transfers.requests_in_transfer()
+    assert request_id not in channel.result_wait_queues
+    channel.release.assert_called_once_with(request_id)
+    mocks.sampler.release_request.assert_called_once_with(request)
+    mocks.resource_manager.free_resources.assert_called_once_with(request)
+    mocks.release_multimodal_resources.assert_called_once_with(request)
+    model.release_request_state.assert_called_once_with(request_id)
+    assert channel.responses[request_id] == [response]
+    result_queue.put_response.remote.assert_called_once_with(request.py_client_id, response)
+    mocks.enqueue_responses.assert_called_once_with([(request_id, response)])
