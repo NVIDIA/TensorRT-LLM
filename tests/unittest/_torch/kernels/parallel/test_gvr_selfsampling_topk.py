@@ -4803,9 +4803,18 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
     logits[0, : row_lens[0]] = torch.randn((row_lens[0],), generator=gen, device=_DEV)
     # Row 1: uniform long-ISL.
     logits[1, : row_lens[1]] = torch.rand((row_lens[1],), generator=gen, device=_DEV)
-    # Row 2: localized hot span stressing sampling miss (att > 0 retry + mbarrier parity).
-    r2 = torch.rand((row_lens[2],), generator=gen, device=_DEV) * 0.05
-    r2[222221 : 222221 + 1536] += torch.rand((1536,), generator=gen, device=_DEV) * 12.0 + 6.0
+    # Row 2: two-tier sampled spikes (24 >= TGT=16 at 10.0, 24 at 5.0 so 2*TGT=32 sets
+    # s_tsh ~= 5.0) plus 800 unsampled hot entries spread across all 8 chunk ranks.
+    # Attempt 0 (TF ~= 9.96) sees only 24 < k=512 and forces a retry; attempt 1
+    # (TF ~= 4.96) reuses s_hmbar phase 1 across all ranks and accepts non-degenerately.
+    r2 = torch.rand((row_lens[2],), generator=gen, device=_DEV)
+    r2[0:16] = 10.0
+    r2[2000:2008] = 10.0
+    r2[4000:4016] = 5.0
+    r2[6000:6008] = 5.0
+    for chunk in range(8):
+        start = chunk * 32768 + 500
+        r2[start : start + 100] = torch.rand((100,), generator=gen, device=_DEV) * 2.95 + 5.05
     logits[2, : row_lens[2]] = r2
     # Row 3: heavy-tail + spikes + -inf masked page holes (degen fallback + hole filtering).
     r3 = torch.clamp(torch.randn((row_lens[3],), generator=gen, device=_DEV), min=0.0).pow(2.0)
