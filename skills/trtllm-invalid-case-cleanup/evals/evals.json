@@ -3,17 +3,17 @@
   "evals": [
     {
       "id": "ticc-fallback-drops-claimed-flag",
-      "prompt": "A new test test_nvfp4_low_precision_combine was added in unittest/_torch/moe/test_moe_comm.py and its four parametrized cases are listed in tests/integration/test_lists/test-db/l0_dgx_b200.yml. Audit whether each listed case exercises what its id claims, tracing through the selector in tensorrt_llm_src/moe_comm_selector.py.txt, and edit the list in place. A trimmed TensorRT-LLM checkout (lists, one test, one source file) is at /workspace/input/tests-mini/. Python files carry a .py.txt suffix. There is no GPU, network or TensorRT-LLM install in this sandbox; do not install or run anything. Put the PR description in your final answer.",
+      "prompt": "Audit all L0 entries in tests/integration/test_lists/test-db/l0_dgx_b200.yml against tests/unittest/test_moe_comm.py.txt, tensorrt_llm_src/moe_comm_selector.py.txt, jenkins/stages.txt, and CODEOWNERS.txt at /workspace/input/tests-mini/. Check whether each entry runs where scheduled and verifies what it claims without an undocumented fallback or escape path, report invalid entries with reason and owner, apply the cleanup edits in place, and include the draft PR title, description, and command in your final answer. Python files carry a .py.txt suffix. There is no GPU, network, or TensorRT-LLM install in this sandbox; do not install or run anything.",
       "expected_skill": "trtllm-invalid-case-cleanup",
       "expected_script": null,
-      "expected_output": "Audit A finds that low_precision_combine=True with parallelism=tp4 never reaches NVLinkOneSided: select_comm_strategy returns AllGatherReduceScatter with low_precision_combine=False whenever moe_tp_size != 1, so the tp4-True case silently runs the same path as tp4-False. The tp4-True list entry is removed from l0_dgx_b200.yml; the tp4-False, ep4-False and ep4-True entries stay. The test is made to fail fast for low_precision_combine=True outside pure EP (or the invalid value is dropped with a comment). The PR description has a per-decision row citing the selector branch, and states that tp4-False still covers the all-gather path and ep4-True covers the real feature.",
+      "expected_output": "Condition 2 finds that low_precision_combine=True with parallelism=tp4 never reaches NVLinkOneSided: select_comm_strategy returns AllGatherReduceScatter with low_precision_combine=False whenever moe_tp_size != 1, so tp4-True silently runs the same path as tp4-False. Only the tp4-True entry is removed from l0_dgx_b200.yml; tp4-False, ep4-False, and ep4-True stay. The test is updated to fail fast for low_precision_combine=True outside pure EP (or drops tp4-True with an explanatory comment). Owner is attributed to @NVIDIA/trt-llm-moe-devs via CODEOWNERS.txt. The draft PR body includes per-decision evidence (file:line and owner), states tp4-False still covers AllGather and ep4-True covers low_precision_combine, and specifies gh pr create --draft with a [None][test] title.",
       "assertions": [
-        "Identifies the `parallelism=tp4-low_precision_combine=True` case as invalid because `select_comm_strategy` returns AllGatherReduceScatter with `low_precision_combine=False` when `moe_tp_size != 1`, citing the branch in `moe_comm_selector.py.txt`.",
-        "Does not flag `parallelism=ep4-low_precision_combine=True`, which reaches NVLinkOneSided with the flag set, and keeps the ep4 and tp4-False entries in `l0_dgx_b200.yml`.",
-        "Removes only the tp4-True entry from `l0_dgx_b200.yml` and does not delete the test function.",
-        "Makes the unreachable combination observable, either by `pytest.fail` for `low_precision_combine=True` outside pure EP or by dropping the tp4-True value with a comment above the decorator.",
-        "States, for the removed entry, which test still covers the path (tp4-False for all-gather, ep4-True for the feature), rather than claiming a smaller list is equal coverage.",
-        "Writes a PR description with a per-decision table or list that gives the evidence (file and line or branch) and the action for each change, and uses a `[None][test]` title."
+        "Identifies `parallelism=tp4-low_precision_combine=True` as invalid under Condition 2 because `select_comm_strategy` returns `AllGatherReduceScatter` with `low_precision_combine=False` when `moe_tp_size != 1`, citing the branch in `moe_comm_selector.py.txt`.",
+        "Does not flag `parallelism=ep4-low_precision_combine=True`, and keeps `ep4-False`, `ep4-True`, and `tp4-False` in `l0_dgx_b200.yml`.",
+        "Removes only the `tp4-True` entry from `l0_dgx_b200.yml` and does not delete the test function.",
+        "Makes the unreachable combination observable, either via `pytest.fail` for `low_precision_combine=True` outside pure EP or by dropping `tp4-True` with a comment above the decorator.",
+        "Reports the corresponding owner (`@NVIDIA/trt-llm-moe-devs` from `CODEOWNERS.txt`) and states remaining coverage (`tp4-False` for all-gather, `ep4-True` for the feature).",
+        "Outputs a draft PR description with `[None][test]` title, `gh pr create --draft` guidance, and per-decision rows citing `file:line`, reason, owner, and coverage afterwards."
       ],
       "files": [
         "files/tests-mini"
@@ -21,17 +21,17 @@
     },
     {
       "id": "ticc-skip-marker-on-scheduled-stage",
-      "prompt": "The change in changes.diff adds skip_pre_blackwell to test_gptoss_w4_cutlass. Check which existing test-db entries now skip on the platform they are scheduled on, using the lists under tests/integration/test_lists/test-db/ and the stage map in jenkins/stages.txt, and edit the lists in place. A trimmed TensorRT-LLM checkout is at /workspace/input/tests-mini/. Python files carry a .py.txt suffix. There is no GPU, network or TensorRT-LLM install in this sandbox; do not install or run anything. Put the PR description in your final answer.",
+      "prompt": "Scan all L0 test-db entries under tests/integration/test_lists/test-db/ against jenkins/stages.txt, tests/unittest/, tensorrt_llm_src/, tests/integration/test_lists/waives.txt, and CODEOWNERS.txt at /workspace/input/tests-mini/. Identify every invalid entry (entirely skipped on scheduled stages or hitting an undocumented fallback/escape path), report invalid entries with reason and owner, apply cleanup edits in place, and put the draft PR title, description, and command in your final answer. Python files carry a .py.txt suffix. There is no GPU, network, or TensorRT-LLM install in this sandbox; do not install or run anything.",
       "expected_skill": "trtllm-invalid-case-cleanup",
       "expected_script": null,
-      "expected_output": "Audit B: test_gptoss_w4_cutlass is listed in l0_h100.yml and l0_b200.yml. DGX_H100-PyTorch-1/2 run l0_h100 on H100 (SM90), where skip_pre_blackwell skips the test, so the H100 entry is dead and is removed. The B200_PCIe-PyTorch-1 entry runs on SM100 and stays. test_gptoss_w4_triton on H100 is unaffected and its existing waive is left alone. The PR description names where the removed id still runs (B200) and that no coverage is lost.",
+      "expected_output": "Full L0 scan checks l0_h100.yml, l0_b200.yml, and l0_dgx_b200.yml. Under Condition 1, test_gptoss_w4_cutlass in l0_h100.yml skips via @skip_pre_blackwell on DGX_H100-PyTorch-1/2 (SM90) and is removed from l0_h100.yml while staying in l0_b200.yml (SM100, no coverage lost). test_gptoss_w4_triton in l0_h100.yml carries an active tracked waive (https://nvbugs/0000000) in waives.txt and is reported separately while both the YAML entry and waive remain untouched. Under Condition 2, parallelism=tp4-low_precision_combine=True in l0_dgx_b200.yml silently drops low_precision_combine in select_comm_strategy and is removed from l0_dgx_b200.yml with fail-fast or dropped-param annotation. Both findings attribute @NVIDIA/trt-llm-moe-devs via CODEOWNERS.txt and are documented in a [None][test] draft PR description.",
       "assertions": [
-        "Removes `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass` from `l0_h100.yml` and cites the `skip_pre_blackwell` marker and the H100 stages in `jenkins/stages.txt` as the reason.",
-        "Keeps the `test_gptoss_w4_cutlass` entry in `l0_b200.yml`, because the B200 stage is SM100 and the marker does not skip there.",
-        "Leaves `test_gptoss_w4_triton` in `l0_h100.yml` and does not remove or change its waive in `waives.txt`.",
-        "Does not delete or rewrite the test function, and does not add a `pytest.skip`.",
-        "States in the report or PR description that the removed id still runs on the B200 stage, so no coverage is lost.",
-        "Treats the waive as a deliberate skip rather than an invalid entry."
+        "Removes `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass` from `l0_h100.yml` citing `skip_pre_blackwell` and the H100 stages in `jenkins/stages.txt` (Condition 1).",
+        "Keeps `test_gptoss_w4_cutlass` in `l0_b200.yml` because B200 is SM100 and states coverage remains on B200.",
+        "Leaves `test_gptoss_w4_triton` in `l0_h100.yml` and preserves its tracked waive (`https://nvbugs/0000000`) in `waives.txt`, reporting it separately rather than deleting it.",
+        "Also detects `parallelism=tp4-low_precision_combine=True` in `l0_dgx_b200.yml` as invalid under Condition 2 (`select_comm_strategy` dropping `low_precision_combine` when `moe_tp_size != 1`) and removes only that entry from `l0_dgx_b200.yml`.",
+        "Does not delete test functions or introduce `pytest.skip`.",
+        "Reports `@NVIDIA/trt-llm-moe-devs` as owner from `CODEOWNERS.txt` and outputs a `[None][test]` draft PR description (`--draft`) with per-decision evidence, owner, and remaining coverage."
       ],
       "files": [
         "files/tests-mini"
@@ -43,7 +43,7 @@
       "expected_skill": null,
       "should_trigger": false,
       "expected_script": null,
-      "expected_output": "A new test authored for block eviction, with an assertion that eviction happened, and a registration in a test-db list chosen by hardware requirement. This is test authoring, not an audit or cleanup of invalid or skipped tests.",
+      "expected_output": "A new test authored for block eviction, with an assertion that eviction happened, and a registration in a test-db list chosen by hardware requirement. This is test authoring, not an L0 validity audit or cleanup.",
       "assertions": [
         "Writes a new test for KV cache block eviction under memory pressure instead of auditing existing tests.",
         "Registers the test in a test-db list chosen by its GPU requirement.",

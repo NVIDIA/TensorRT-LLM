@@ -1,235 +1,158 @@
 ---
 name: trtllm-invalid-case-cleanup
-description: >
-  Find and clean up invalid TensorRT-LLM tests: newly added cases that do not
-  exercise what their name or comments claim (including silent fallbacks to an
-  already-covered path), and existing test-db/QA entries that a source, test, or
-  list change now makes skip on the platform they are scheduled on. Fixes or
-  unlists invalid tests with a NOTE, removes dead list entries, and drafts the
-  PR description with the reason for every decision.
+description: Audit all TensorRT-LLM L0 test-db entries for skips or undocumented fallbacks, report owners, and draft cleanup PRs. Use for L0 validity audits.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation
+  tags:
+    - tensorrt-llm
+    - testing
+    - ci
+    - l0-test-db
+    - audit
 ---
 
-# Invalid-case cleanup
+# TensorRT-LLM L0 Invalid-Case Audit and Cleanup
 
-An invalid case is one of two things:
+Scan every L0 test-db entry in the repository (`tests/integration/test_lists/test-db/l0_*.yml`), check whether the tests it refers to are valid, report invalid entries with reasons and owners, and open a draft cleanup PR with suggested fixes.
 
-1. **Claim mismatch.** The test does not do what its node id, parameters,
-   docstring, or comments say, or a fallback inside the code under test sends
-   it down a path that another test already covers.
-2. **Dead entry.** A test-db or QA entry that skips, or never gets selected, on
-   the platform it is scheduled to run on.
+An L0 entry is **valid** only when BOTH conditions hold:
 
-Both give green CI and no coverage. This skill finds them, changes the code and
-lists, and writes the PR.
+1. **Not entirely skipped (Condition 1):** At least one subtest referred by the entry can actually execute on at least one live scheduled CI stage.
+2. **Exact claim, no undocumented escape or fallback (Condition 2):** Every runnable subtest checks what its node id, parameters, docstrings, and comments claim, without hitting an undocumented escape branch or silent fallback path.
 
-**Input:** a diff range (default `origin/main...HEAD` plus uncommitted
-changes), or specific files, list files, or node ids. **Output:** edits, then a
-PR with a per-decision description. If the user asks only for an audit or
-report, stop after Step 5 and edit nothing.
+## When to Use
 
-Read these before editing; they decide what is safe to drop, merge, or waive:
-`tests/AGENTS.md`, `tests/unittest/AGENTS.md`,
-`tests/integration/test_lists/AGENTS.md`.
+Use this skill when asked to:
 
-## Rules
+- Audit all TensorRT-LLM L0 `test-db` lists (`l0_*.yml`) or a specific L0 file/subsystem for invalid, skipped, vacuous, or fallback-masked test cases.
+- Identify owning teams and recent authors for invalid L0 tests and prepare cleanup edits plus a draft PR (`--draft`).
 
-- **Evidence over names.** Do not call a test invalid or a case valid from its
-  name. Every finding cites file and line of the test body, the code branch, or
-  the list condition that disagrees. If you cannot show it, put it under
-  "unresolved" and do not edit it.
-- **Do not run the suite to find these.** Read code, list conditions, and stage
-  definitions. Run only collection and the list checks in Step 7.
-- **A smaller suite is not equal coverage.** For each removal state which test
-  or stage still covers the feature, or say plainly that coverage is lost.
-- `TIMEOUT (N)` and `ISOLATION` are scheduling options, not claims. `#` starts a
-  YAML comment anywhere on a list line, so it is never part of a node id.
+Do **not** use this skill to write brand-new feature tests from scratch, triage a single flaky CI log without checking list validity, or edit `qa/` lists unless the user explicitly expands scope beyond L0.
 
-## Step 1: Build the change set
+## Prerequisites
 
-```bash
-BASE=origin/main
-git diff --name-only $BASE...HEAD; git diff --name-only   # committed + uncommitted
-git diff -U0 $BASE...HEAD -- 'tests/**/*.py' | rg '^\+\s*(def test_|@pytest|@parametrize)'
-git diff -U0 $BASE...HEAD -- tests/integration/test_lists | rg '^\+\s*- '
-```
+- Repository checkout of `TensorRT-LLM` (read `tests/AGENTS.md`, `tests/unittest/AGENTS.md`, and `tests/integration/test_lists/AGENTS.md` before modifying files).
+- Python 3 environment with `pyyaml` for list validation (`python3 scripts/check_test_list.py`).
+- Git history and `.github/CODEOWNERS` for owner attribution (`git log`, `git blame`); `gh` CLI and fork remote for creating a draft PR.
+- In trimmed or offline sandboxes without GPU, wheel, git, or network, inspect source/lists statically and output the rendered draft PR title, body, and command in the final answer instead of running `pytest` or `gh`.
 
-Split the files into: **tests** (`tests/`), **lists** (`test_lists/test-db/`,
-`qa/`, `waives.txt`), **stages** (`jenkins/L0_Test.groovy`, `conftest.py`
-markers), and **source** (`tensorrt_llm/`, `cpp/`, kernels). Audit A takes new
-tests and new parameter values. Audit B takes all four groups, and starts from
-the entries that already exist.
+## Instructions
 
-## Step 2: Audit A — do new tests test what they claim?
+Do not infer validity from test names alone, and do not run the full test suite to discover invalid entries. Inspect code, list conditions, waives, and stage mappings statically, citing exact `file:line` evidence for every finding. Leave valid entries out of the invalid table, and move anything you cannot verify statically into **Unresolved** without editing it.
 
-For each added test function, added parametrize value, and added list entry:
+### 1. Enumerate All L0 Test-DB Entries and Live Stages
 
-1. **Collect the claim:** function and class name, every `name=value` token in
-   the id (`parametrize_with_ids` in `tests/integration/defs/conftest.py` builds
-   ids as `name=value` joined by `-`), docstring, comments on the test and on its
-   list entry, list `condition` (`stage`, GPU wildcard, `system_gpu_count`).
-2. **Answer (a): does the test cover the claim?** Read the body and every
-   decorator. Flag the case when:
-   - a `name=value` token is not a parameter of the function;
-   - the parameter is accepted but never reaches the object the test builds
-     (`LLM(...)`, MoE/attention/MTP/CUDA-graph/compile config), or the body
-     overwrites it with a default;
-   - nothing asserts the feature ran (a path flag, call count, sharding state,
-     nonzero delta). A passing accuracy score alone does not prove the backend,
-     graph, or parallelism path ran;
-   - the value cannot take effect under the other parameters (for example a
-     threshold above a batch cap that is also set by the test);
-   - the harness chooses the thing the name claims to configure (for example a
-     tester that picks the ctx or gen server itself).
-3. **Answer (b): does a fallback change what runs?** Follow the call chain from
-   the test into source until the claimed feature either executes or is dropped.
-   Check every branch that selects an implementation: backend or strategy
-   selectors, config validators that coerce or reset fields, `if not supported:`
-   fallbacks, `try/except` that retries another path, env or default overrides,
-   and mocks or stubs. Flag the case when:
-   - a branch drops or replaces the claimed option for this parameter
-     combination, so the claimed code is unreachable;
-   - the case reaches only a path that another listed test already reaches.
-     Compare executed inputs, assertions, fixtures, markers, and the leaf code;
-     similar names are not the same test, and different names can run the same
-     check.
-4. Record the node id, the claim, the line where the claim is lost, and the
-   test that already covers the real path, if any.
+1. Glob every `tests/integration/test_lists/test-db/l0_*.yml` file across the repository (exclude `infra_dry_run.yml` and `qa/` unless requested).
+2. Parse every context block (every top-level key other than `version`) and every entry under `tests:`, recording file path, line number, `condition` (`terms`, `ranges`, `wildcards`, `match_any`, `match_none`), and selector text. Strip scheduling directives (`ISOLATION`, `TIMEOUT (N)`) and YAML comments (`# ...`) when resolving node ids; scheduling options are not test claims.
+3. Map each block to live stages in `jenkins/L0_Test.groovy` (`x86TestConfigs`, `SBSATestConfigs`, `buildStageConfigs`, `getMakoArgsFromStageName`, `parseTaskConfigFromStageName`). You can run `python3 scripts/test_to_stage_mapping.py --tests "<id>"` for quick lookup, then verify `ranges` (`system_gpu_count`), `wildcards` (`gpu`), `orchestrator` (`mpi`/`ray`), `auto_trigger`, `backend`, and `stage` (`pre_merge`/`post_merge`) directly against `jenkins/L0_Test.groovy`.
+4. Record the stage runner flags from `jenkins/L0_Test.groovy`: `CPU-*` passes `--unittest-markexpr='cpu_only'`, `PackageSanityCheck` and `*-Sanity-Test` pass `""`, all other GPU stages pass `'not cpu_only'`, and only `*-Ray-*` passes `--run-ray`.
 
-[references/invalid-patterns.md](references/invalid-patterns.md) lists the
-patterns found in earlier cleanups, with the evidence each needed.
+### 2. Resolve Each Entry to Its Referred Subtests
 
-## Step 3: Audit B — do existing entries still run where scheduled?
+Resolve every L0 entry according to its runner:
 
-Work from the changes, then from the entries they touch. A change can silence a
-test without touching it. Look for:
+- **`unittest/...`:** Invoked through `tests/integration/defs/test_unittests.py::test_unittests_v2` under `tests/unittest/`. Apply entry `-k`/`-m`/`--ignore` options, the stage `--unittest-markexpr` and `--run-ray`, `tests/unittest/conftest.py::pytest_ignore_collect` (which skips any `test_*.py`/`*_test.py` file lacking literal `pytest.mark.cpu_only` when `cpu_only` is active), and hierarchical inner waives in `tests/unittest/conftest.py::apply_waives_ut` (exact -> strip `[params]` -> strip `::func` -> strip `::Class`).
+- **Direct integration entries (`accuracy/`, `disaggregated/`, `examples/`, `llmapi/`, etc.):** Relative to `tests/integration/defs/`, filtered by `modify_by_test_list` and outer waives (`full:<platform>/` and `full:sm<N>/` in `tests/integration/defs/test_list_parser.py`).
+- **C++ test wrappers (`cpp/test_unit_tests.py::...`):** Trace both the Python wrapper and the underlying CTest/GTest binary under `cpp/tests/`.
+- **Perf sanity entries (`perf/test_perf_sanity.py::...`):** Resolve generated IDs (`PERF_SANITY_TEST_CASES`, `WARMUP_TEST_CASES`), config YAMLs under `tests/integration/defs/perf/`, and `tests/test_common/perf_sanity_matching.py`.
 
-- **Source:** a support or capability check now returns false for the GPU (SM
-  gate, dtype or backend support table, new `raise`/`return` before the kernel).
-- **Test code:** a new or changed `skip_less_device*`, `skip_pre_*`,
-  `skip_post_*`, `skip_no_hopper`, `skipif`, `pytest.skip`, `importorskip`,
-  `GTEST_SKIP`, a fixture or helper that skips (missing checkpoint, dataset, or
-  `--run-*` flag), or a renamed test or changed parametrize id.
-- **Lists and stages:** a moved or edited `condition`, a `system_gpu_count`
-  that no stage provides, a stage removed or renamed in `L0_Test.groovy`, or an
-  entry duplicated by a parent file or directory entry.
-- **Waives:** a `waives.txt` line scoped by `full:<platform>/` or `full:sm<N>/`
-  that now covers a scheduled entry.
+### 3. Check Validity Criterion 1: Not Entirely Skipped
 
-For each affected entry:
+An entry passes Criterion 1 only if **at least 1 subtest** can actually run on at least 1 live matching stage. Flag **C1 (Entirely Skipped)** when:
 
-1. Map it to its stage: `python scripts/test_to_stage_mapping.py --tests "<id>"`.
-   A successful lookup does not prove the case runs.
-2. Read the stage in `jenkins/L0_Test.groovy`
-   (`"Stage": ["platform", "yaml", split, splits, gpu_count, nodes, ...]`) for
-   the real GPU model, GPU count, and whether the stage exists.
-3. Compare with every skip source on the test: markers on function, class, and
-   module; `conftest.py` skip fixtures; early `pytest.skip` in the body and in
-   fixtures; the `cpu_only` selection rule (CPU stages select `cpu_only`, GPU
-   stages select `not cpu_only`). Marker skips are decided at run time, so
-   `--collect-only` does not show them; read the marker, and run `pytest -rs` on
-   matching hardware only if you have it.
-4. A waive is a deliberate skip. Report it; it is invalid only when it covers a
-   removed entry, duplicates another waive, or has no reason.
-5. A `GTEST_SKIP` or `exit 0` skip that is recorded as PASSED is the worst case
-   (green with no coverage). Make it fail instead.
+- **No matching live stage:** The block's `condition` matches zero live stages in `jenkins/L0_Test.groovy`.
+- **Zero items selected:** Target path/class/func/param no longer exists, `-k`/`-m`/`--ignore` excludes all subtests, or `cpu_only` vs `not cpu_only` leaves zero runnable items.
+- **Markers, fixtures, or runtime skips kill all subtests:** On every scheduled GPU/arch/node-count/flag, all subtests trigger integration skip markers (`tests/integration/defs/conftest.py`: `skip_less_device*`, `skip_less_mpi_world_size`, `skip_less_device_memory`, `skip_device_not_contain`, `skip_device_contain_gb200`, `skip_pre_*`, `skip_post_*`, `skip_no_*`, `skip_arm`, `skip_x86`, `skip_fp8_*`, `skip_fp4_*`, `pytest.mark.ray` without `--run-ray`), unittest helpers (`tests/unittest/utils/util.py`: `skip_pre_*`, `skip_no_hopper`, `skip_blackwell*`, `skip_rubin`, `force_ampere`, `skip_num_gpus_less_than`, `skip_single_gpu`), `pytest.mark.skipif`, `unittest.skipIf`, `pytest.importorskip`, unconditional `pytest.skip(...)`, missing checkpoint/model, or `test_warmup` GPU-count skip.
+- **Vacuous pass:** `GTEST_SKIP()`, empty `ctest`, or `test_unittests_v2` hitting `_junit_all_tests_skipped` while reporting green or skipped without failure.
+- **Waives (`tests/integration/test_lists/waives.txt`):** Follow `tests/integration/test_lists/AGENTS.md`. Flag untracked/indefinite waives (no bug or remediation reason), stale waives (target missing/unlisted), and duplicate selectors as invalid for cleanup. Report **active tracked temporary waives** (`SKIP (https://nvbugs/...)`) covering an entire L0 entry in a separate tracked-waives table with owner and bug link, and leave both the `l0_*.yml` registration and `waives.txt` line intact until fixed.
 
-## Step 4: Classify and decide
+### 4. Check Validity Criterion 2: Exact Claim Without Undocumented Escape or Fallback
 
-| Finding | Action |
-|---|---|
-| Entry skips on its stage; same id runs on another live stage | Remove the entry from that list only. |
-| Entry skips on its stage; no other stage runs it; a live stage with the right GPU exists | Move it there. Say so in the PR. |
-| Same, and no live stage fits | Remove the entry; list the lost coverage in the PR. |
-| Entry needs a stage or GPU count that no stage provides | Move to a live stage, else remove. |
-| Entry duplicates a parent file or directory entry | Remove the duplicate; parent keeps selecting it. |
-| Test skips for an environment gap (missing checkpoint, dataset) | Make it `pytest.fail` with the cause; do not skip. |
-| Test needs a flag CI never passes, and no other case covers it | Remove it from the lists. |
-| Claim mismatch, with a small unambiguous fix (wire the parameter, add the missing assertion, move a threshold inside the cap) | Fix the test and assert the path ran. |
-| Claim mismatch, no clear fix | Remove from every list; keep the function with a NOTE (Step 5). |
-| Invalid parametrize values on an otherwise valid test | Remove those values; comment above the decorator. |
-| Fallback reaches a path another test covers | Remove the entry or value; name the covering test in the PR. |
-| Cannot decide (dynamic ids, generated bodies, needs hardware) | Leave unchanged; list under unresolved. |
+For every runnable subtest, extract its **claim** from node id (`file::Class::func[params]`), `parametrize_with_ids` / `parametrize` tokens, docstring, inline comments, list comments, and `condition`. Trace the test body, fixtures, and product source (`tensorrt_llm/`, `cpp/`, kernels) to leaf execution. Flag **C2 (Claim Mismatch / Escape or Fallback)** when:
 
-Do not delete a test function unless it is an exact duplicate of a named test.
-Dropping it from lists already stops the CI cost, and keeping the body keeps the
-test id collectable and the reasoning in the code.
+- **Unwired or overwritten parameter:** Param id token is missing from function signature, never passed to `LLM(...)` or config objects, or overwritten by defaults.
+- **Unreachable branch or threshold:** Another parameter prevents the feature from engaging (for example `max_tokens=1` preventing decode/overlap/CUDA graph capture, or schedule thresholds exceeding `max_batch_size`).
+- **Harness overrides claim:** Test fixture or helper makes the decision claimed to be tested by product code.
+- **Undocumented escape path:** Early `return` before assertions, `try/except: pass`, silent `pytest.skip`, unannounced mock/stub substitution, or fallback to a dummy/local oracle (`fail_if_path_is_invalid=False` or fallback processor loader) when real inputs fail.
+- **Silent source fallback:** Backend/strategy/SM selectors (`select_comm_strategy`, MoE/attention/GEMM/quant dispatch, `llm_args.py` validators) silently drop, coerce, or fall back to another implementation for the tested `(gpu_sm, dtype, tp/ep/cp/pp)` tuple.
+- **Unverified claim or redundant leaf:** Assertions check only generic finiteness or accuracy without verifying the claimed path ran (flag, dispatch choice, call count, sharding state, nonzero delta), or fallback sends the test to a leaf path already covered by a sibling test.
 
-## Step 5: Report
+A fallback path is valid **only** when the test explicitly documents that fallback in its name or docstring and directly asserts that the fallback triggered. Also note exact or parent-contained duplicate list entries (`file.py::test_x` beside `file.py` or dir entry on the same stage and markexpr).
 
-```markdown
-# Invalid-case audit: <range or files>
+See [references/invalid-patterns.md](references/invalid-patterns.md) for concrete pattern examples and evidence checklists.
 
-| Audit | Node id / entry | Claim or schedule | What actually happens | Where | Action |
-|---|---|---|---|---|---|
-| A-a | `...::test_x[tp4-flag=True]` | `flag=True` | body never passes `flag` to `LLM(...)` | `tests/...py:120` | fix |
-| A-b | `...::test_y[...]` | NVLinkOneSided | `tp4` selects AllGatherReduceScatter, which drops the flag | `tensorrt_llm/...py:88` | remove |
-| B | `l0_h100.yml: test_z` | runs on H100 | `skip_pre_blackwell` at `tests/...py:40`; stage is H100 | `jenkins/L0_Test.groovy:310` | remove entry |
-```
+### 5. Attribute Owners and Report Findings
 
-Add: **Coverage kept** (where each removed case still runs), **Coverage lost**,
-and **Unresolved**. Leave valid entries out of the table.
+Resolve owners for each invalid entry and tracked full-entry waive:
 
-## Step 6: Make the changes
+1. **Team owner:** Match both the test path and the affected source path against `.github/CODEOWNERS` using **last-matching-pattern-wins** precedence (subsystem rules override generic `/tests/integration/test_lists/test-db` and `*` fallback rules). In trimmed sandboxes without `.github/CODEOWNERS`, check `CODEOWNERS.txt` if present, otherwise report `unknown (no CODEOWNERS in workspace)`.
+2. **Author / recent modifier:** Inspect list and code history via `git log -S "<entry>" -n 1 --format="%h %an %s"` and `git blame -L <start>,<end> <file>`. Cite commit SHA, author display name, and PR number; never include raw email addresses.
 
-Skip this step in report-only mode.
+Output a summary (L0 files scanned, entries scanned, valid, C1 invalid, C2 invalid, tracked waives, unresolved), followed by an **Invalid Entries** table (`Entry`, `Criterion`, `Reason & Evidence (file:line)`, `Owner`, `Suggested Action`, `Coverage Afterwards`), **Tracked Full-Entry Waives**, **Coverage Summary**, and **Unresolved**.
 
-- **Lists.** Remove the entry from every `test-db/*.yml` and `qa/*.txt` that
-  holds it, and remove its `waives.txt` lines. Copy waive names whole and omit
-  `ISOLATION`, `TIMEOUT (N)`, and YAML comments when matching. Keep
-  `waives.txt` sorted.
-- **Unlisted test.** Keep the function and its config so the id still collects.
-  Put a NOTE directly above the decorators, in this shape:
+### 6. Apply Suggested Changes and Validate
 
-  ```python
-  # NOTE: this test does not test what its name claims, so it was removed from the
-  # test lists. <What the body or code path really does, with the file:line.>
-  # Before restoring it, <the change needed>. <Where the real coverage is, if any.>
-  ```
-- **Removed parametrize values.** Put a one-line comment above the decorator
-  naming the dropped values and the reason.
-- **Fixed test.** Make the claim observable: assert the path flag, call count,
-  or per-step value that proves the feature ran. For an unsupported combination
-  that cannot be reached, fail fast with `pytest.fail` instead of letting a
-  fallback hide it.
-- **Skip to fail.** Replace the environment-driven skip with `pytest.fail` and a
-  message that names the missing input.
-- One commit per reason group, titled `[None][test] <what>`, signed with
-  `git commit -s`. Never use an NVIDIA internal email.
+Unless the user asked for a report-only audit or the workspace is read-only:
 
-## Step 7: Validate
+- **Remove dead/unscheduled/duplicate list entries** from the failing `l0_*.yml` block (move to a matching live L0 stage only when cost/cadence fits `tests/AGENTS.md`). Remove orphaned or untracked lines from `waives.txt` and keep `waives.txt` sorted. Never remove active tracked temporary waives or their `l0_*.yml` lines.
+- **Keep unlisted Python functions in-tree** (do not delete unless exact duplicate of a named test) so node IDs remain collectable. Add a `# NOTE:` block directly above decorators explaining what the body/source actually does (`file:line`), why it was unlisted, what fix is needed before restoring, and where coverage remains (if any).
+- **Fix unambiguous claim/wiring issues** by wiring parameters, moving thresholds inside bounds, asserting the claimed path executed, and replacing silent environment-gap skips or impossible flag combinations with `pytest.fail(...)`. When dropping invalid `@pytest.mark.parametrize` values, add an explanatory comment above the decorator.
+
+Run validation checks (recording any check skipped for missing local deps in the PR body):
 
 ```bash
-python scripts/check_test_list.py --validate --check-duplicate-waives
-python scripts/check_test_list.py --l0 --qa --waive     # collection; no wheel needed
-pytest --collect-only -q <each touched test file>       # unlisted ids must still collect
+python3 scripts/check_test_list.py --validate --check-duplicate-waives
+python3 scripts/check_test_list.py --l0 --waive
+pytest --collect-only -q <each touched test file>
 pre-commit run --files <changed files>
 ```
 
-Fix anything these report before opening the PR. If a check cannot run locally,
-say which one in the PR.
+### 7. Open a Draft PR
 
-## Step 8: Open the PR and write the description
-
-Push to your fork (`git remote -v`; usually `fork`) and open the PR against
-`NVIDIA/TensorRT-LLM` `main`:
+Group changes into DCO-signed commits (`git commit -s`, never using an NVIDIA internal email, titled `[None][test] <summary>` or `[<JIRA/NVBug>][test] <summary>`). Push to your fork and create a **draft** PR against `NVIDIA/TensorRT-LLM` `main` using [references/pr-description-template.md](references/pr-description-template.md):
 
 ```bash
 git push fork HEAD:<branch>
-gh pr create --repo NVIDIA/TensorRT-LLM --base main --head <owner>:<branch> \
+gh pr create --draft --repo NVIDIA/TensorRT-LLM --base main --head <owner>:<branch> \
   --title "[None][test] <summary>" --body-file <description.md>
 ```
 
-Use [references/pr-description-template.md](references/pr-description-template.md).
-`tests/AGENTS.md` and the test-list guide expect the PR to explain every retired
-test, every dropped coverage, and the placement of every moved entry.
+If `gh` or remote push is unavailable (such as an offline sandbox), include the full draft PR title, rendered body, and exact `gh pr create --draft` command in your final response.
 
-## Resources
+## Examples
+
+### Example 1: Silent selector fallback (`C2`)
+
+- **Scan finding:** `l0_dgx_b200.yml` lists `unittest/_torch/moe/test_moe_comm.py::test_nvfp4_low_precision_combine[parallelism=tp4-low_precision_combine=True]`. Tracing `moe_comm_selector.py` shows `moe_tp_size != 1` selects `AllGatherReduceScatter(..., low_precision_combine=False)`, silently dropping the claimed flag and duplicating `tp4-low_precision_combine=False`.
+- **Owner:** `.github/CODEOWNERS` last-match maps both test and source to `@NVIDIA/trt-llm-moe-devs` (`git blame` adds commit and author name).
+- **Action:** Remove only the `tp4-True` entry from `l0_dgx_b200.yml` (keep `tp4-False`, `ep4-False`, and `ep4-True`), fail fast with `pytest.fail` in the test when `low_precision_combine=True` and `parallelism != "ep4"` (or comment dropped parametrize values), validate, and open a draft PR stating `tp4-False` covers AllGather and `ep4-True` covers `low_precision_combine`.
+
+### Example 2: Stage architecture skip (`C1`) and tracked waive preservation
+
+- **Scan finding:** `l0_h100.yml` lists `unittest/_torch/moe/test_gptoss_cutlass.py::test_gptoss_w4_cutlass`, decorated with `@skip_pre_blackwell` while `jenkins/L0_Test.groovy` runs `l0_h100` on H100 (SM90). Sibling `test_gptoss_w4_triton` in `l0_h100.yml` carries `SKIP (https://nvbugs/0000000)` in `waives.txt`.
+- **Owner:** `@NVIDIA/trt-llm-moe-devs` via `.github/CODEOWNERS`.
+- **Action:** Remove `test_gptoss_w4_cutlass` from `l0_h100.yml` (keep it in `l0_b200.yml` where SM100 runs it with no coverage lost). Report `test_gptoss_w4_triton` under **Tracked Full-Entry Waives** and leave both `l0_h100.yml` and `waives.txt` untouched.
+
+## Limitations
+
+- **Static bounds:** Dynamic `pytest_generate_tests` IDs, runtime config downloads, and hardware-specific kernel autotuner choices may remain unresolved without target GPUs; mark those **Unresolved** rather than guessing.
+- **L0 scope:** Scans `tests/integration/test_lists/test-db/l0_*.yml` by default; QA lists (`tests/integration/test_lists/qa/`) require explicit opt-in.
+- **Sandbox restrictions:** Without `.git`, `.github/CODEOWNERS`, or `gh`, owner history falls back to trimmed files and the draft PR is emitted as text for manual creation.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `test_to_stage_mapping.py` returns stages that fail at runtime | Script ignores CBTS `ranges`, `wildcards`, `orchestrator`, and `auto_trigger` | Cross-check the block `condition` directly against `jenkins/L0_Test.groovy` |
+| `CPU-*` stage skips an entire file unexpectedly | `tests/unittest/conftest.py::pytest_ignore_collect` skips files without literal `pytest.mark.cpu_only` | Verify `cpu_only` markers match `CPU-*` vs GPU `not cpu_only` stage rules |
+| `pytest --collect-only` fails locally due to missing compiled wheel | Missing bindings in dev environment | Use `python3 scripts/check_test_list.py --l0 --waive`, which uses `stubify_bindings` |
+| `gh pr create --draft` fails in offline/sandbox mode | No network, remote fork, or GitHub auth | Print the draft PR title, rendered PR template body, and `gh pr create --draft` command |
+
+## References
 
 | File | Purpose |
-|------|---------|
-| `references/invalid-patterns.md` | Patterns found in earlier cleanups, with the evidence for each. |
-| `references/pr-description-template.md` | PR description skeleton with one decision row per change. |
-| `evals/` | Evaluation prompts and trimmed fixtures used by NVSkills CI. |
+|---|---|
+| `references/invalid-patterns.md` | C1/C2 patterns, evidence checklists, and exclusions |
+| `references/pr-description-template.md` | Draft PR body skeleton with Owner and Coverage columns |
+| `evals/` | Sandbox eval suite and trimmed fixtures (`tests-mini/`) |
