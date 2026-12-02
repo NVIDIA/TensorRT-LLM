@@ -27,10 +27,6 @@ from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.sampling_params import SamplingParams
 
 _DEFAULT_IMAGE_PLACEHOLDER = "<|kimi_image_placeholder|>"
-_RESERVED_MEDIA_TOKENS = frozenset(
-    {"<|media_begin|>", "<|media_content|>", "<|media_end|>", "<|media_pad|>"}
-)
-_PREFERRED_SENTINEL_TOKENS = ("<|sep|>", "<|end_of_msg|>", "<|open|>", "<|close|>")
 
 
 def as_pil_image(image: Union[Image.Image, torch.Tensor, np.ndarray]) -> Image.Image:
@@ -83,55 +79,17 @@ def _single_token_id(tokenizer: Any, token_str: str, added: Dict[str, int]) -> O
     return ids[0] if len(ids) == 1 else None
 
 
-def _select_sentinel(
-    tokenizer: Any, image_placeholder: str, pad_id: int, added: Dict[str, int]
-) -> Optional[Tuple[str, int]]:
-    inner = _unwrap_tokenizer(tokenizer)
-    if inner is None:
-        return None
-    try:
-        empty_ids = set(inner.encode("", add_special_tokens=True))
-    except (AttributeError, TypeError):
-        empty_ids = set()
-
-    raw_specials = getattr(inner, "all_special_tokens", None)
-    special_tokens = (
-        [t for t in raw_specials if isinstance(t, str)]
-        if isinstance(raw_specials, (list, tuple))
-        else []
-    )
-    vocab = set(added) | set(special_tokens)
-    ordered = [t for t in _PREFERRED_SENTINEL_TOKENS if t in vocab] + sorted(
-        vocab - set(_PREFERRED_SENTINEL_TOKENS)
-    )
-    for token_str in ordered:
-        if not token_str or token_str in _RESERVED_MEDIA_TOKENS or token_str in image_placeholder:
-            continue
-        tok_id = _single_token_id(inner, token_str, added)
-        if tok_id is None or tok_id == pad_id or tok_id in empty_ids:
-            continue
-        try:
-            doubled = list(inner.encode(token_str + token_str, add_special_tokens=False))
-        except (AttributeError, TypeError):
-            continue
-        if doubled == [tok_id, tok_id]:
-            return token_str, tok_id
-    return None
-
-
 def _extract_raw_image_blocks(
     processor: Any,
     tokenizer: Any,
     medias: List[Dict[str, Any]],
     image_placeholder: str,
-    pad_id: int,
 ) -> Tuple[Any, List[List[int]]]:
     num_images = len(medias)
     added = _added_vocab(tokenizer)
     begin_id = _single_token_id(tokenizer, "<|media_begin|>", added)
     end_id = _single_token_id(tokenizer, "<|media_end|>", added)
 
-    # Fast single-pass extraction using Kimi's <|media_begin|>...<|media_end|> framing.
     if begin_id is not None and end_id is not None and begin_id != end_id:
         processed = processor(
             medias=medias, text=image_placeholder * num_images, return_tensors="pt"
@@ -151,15 +109,6 @@ def _extract_raw_image_blocks(
                 idx += 1
         if len(spans) == num_images:
             return processed, spans
-
-    if (sentinel := _select_sentinel(tokenizer, image_placeholder, pad_id, added)) is not None:
-        sep_str, sep_id = sentinel
-        dummy_text = sep_str + sep_str.join([image_placeholder] * num_images) + sep_str
-        processed = processor(medias=medias, text=dummy_text, return_tensors="pt")
-        raw_ids = processed["input_ids"][0].tolist()
-        seps = [i for i, tok in enumerate(raw_ids) if tok == sep_id]
-        if len(seps) == num_images + 1:
-            return processed, [raw_ids[seps[i] + 1 : seps[i + 1]] for i in range(num_images)]
 
     raise ValueError(
         f"Could not extract {num_images} image token block(s) from Kimi image processor output"
@@ -274,7 +223,7 @@ class KimiK3TokenIdExpansionMixin:
 
         medias = [{"type": "image", "image": as_pil_image(img)} for img in images]
         processed, blocks = _extract_raw_image_blocks(
-            self._processor, getattr(self, "_tokenizer", None), medias, image_placeholder, pad_id
+            self._processor, getattr(self, "_tokenizer", None), medias, image_placeholder
         )
         grid_thws = processed.get("grid_thws", processed.get("image_grid_thw"))
         if grid_thws is None or len(grid_thws) != len(images):
