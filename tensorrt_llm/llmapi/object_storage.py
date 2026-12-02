@@ -59,7 +59,7 @@ _WEIGHT_PATTERNS = [
     "*.msgpack",
     "*.ckpt",
     "*.npz",
-    "*.ot",
+    "*.ot",  # codespell:ignore ot
 ]
 
 # File systems that are shared between nodes. The lock that makes concurrent

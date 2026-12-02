@@ -18,16 +18,20 @@ def _maybe_download_model(
 ) -> str:
     """Resolve a model path. If it's a local directory, return it.
 
+    If it's an object-storage URI (`s3://`, `gs://` or `az://`), return it
+    unchanged: the LLM API copies its config files itself.
+
     If it's a Hugging Face Hub ID, download only the config file
     (`model_index.json` or `config.json`) and return its directory.
 
     Args:
-        model_name_or_path: Local path or Hugging Face Hub model ID
+        model_name_or_path: Local path, object-storage URI or Hugging Face Hub model ID
         local_dir: Local directory to save the downloaded file (if any)
         download: Whether to download from Hugging Face Hub when needed
 
     Returns:
-        Local directory path that contains the downloaded config file, or the original local directory.
+        Local directory path that contains the downloaded config file, or the original local
+        directory or object-storage URI.
     """
     if os.path.exists(model_name_or_path):
         logger.info("Model already exists locally")

@@ -498,7 +498,7 @@ Hugging Face loaders read the config, tokenizer and remote-code files from a
 local directory. TRT-LLM therefore copies every file except the weights
 (`*.safetensors`, `*.bin`, `*.pt`, `*.pth`, `*.tensors`) and other formats that
 hold a whole model (`*.gguf`, `*.onnx`, `*.onnx_data`, `*.h5`, `*.msgpack`,
-`*.ckpt`, `*.npz`, `*.ot`) to a metadata cache directory on each node, before it
+`*.ckpt`, `*.npz`, `*.ot`) to a metadata cache directory on each node, before it <!-- codespell:ignore ot -->
 builds the config and the tokenizer. Config and tokenizer loading use that copy.
 Weight loading keeps the original URI.
 

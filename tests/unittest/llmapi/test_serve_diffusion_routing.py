@@ -28,6 +28,8 @@ import pytest
 from tensorrt_llm.commands import utils as commands_utils
 from tensorrt_llm.commands.utils import get_is_diffusion_only_model
 
+pytestmark = pytest.mark.cpu_only
+
 # `is_diffusers_model_path` only checks for `_diffusers_version`, and
 # `has_registered_llm_architecture` only reads `architectures`, so the minimal
 # fixtures below carry just those single fields.
@@ -63,10 +65,12 @@ def test_dual_checkpoint_prefers_registered_model(tmp_path):
 
 
 @pytest.mark.parametrize("uri", ["s3://bucket/model", "gs://bucket/model", "az://container/model"])
-def test_object_storage_uri_routes_to_the_llm_without_a_hub_download(uri, monkeypatch):
+def test_object_storage_uri_routes_to_the_llm_without_a_hub_download(
+    uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # An object-storage URI is not a Hugging Face Hub ID: serving it must not try
     # to download a config from the Hub, and it is never a diffusion checkpoint.
-    def fail_download(*args, **kwargs):
+    def fail_download(*args: object, **kwargs: object) -> None:
         raise AssertionError("a Hub download was attempted for an object-storage URI")
 
     monkeypatch.setattr(commands_utils, "download_hf_partial", fail_download)

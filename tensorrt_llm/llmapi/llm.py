@@ -68,10 +68,10 @@ from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
                        validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
 from .mpi_session import MpiPoolSession, external_mpi_comm_available
+from .object_storage import is_object_storage_uri
 from .startup_checks import (check_architecture_registered,
                              check_quantization_compute_capability,
                              check_visible_gpus)
-from .object_storage import is_object_storage_uri
 from .thinking_budget import add_thinking_budget_logits_processor
 from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
@@ -1757,8 +1757,7 @@ class BaseLLM:
 
     def _try_load_generation_config(
             self) -> Optional[transformers.GenerationConfig]:
-        return ModelLoader.load_hf_generation_config(
-            self._config_model_path())
+        return ModelLoader.load_hf_generation_config(self._config_model_path())
 
     def _try_load_generation_config_explicit_values(self) -> dict[str, Any]:
         if self.args.backend != "pytorch" or self.args.generation_config != "auto":

@@ -106,8 +106,8 @@ def _object_storage_loader(monkeypatch, tmp_path, *, attached=False):
                         lambda: 0)
     pull = MagicMock(return_value=tmp_path)
     monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.pull_metadata", pull)
-    llm_args = SimpleNamespace(
-        parallel_config=SimpleNamespace(is_multi_gpu=False))
+    llm_args = SimpleNamespace(parallel_config=SimpleNamespace(
+        is_multi_gpu=False))
     return CachedModelLoader(llm_args, is_attached_frontend=attached), pull
 
 
@@ -126,8 +126,7 @@ def test_cached_model_loader_pulls_object_storage_metadata(
 
 
 @pytest.mark.cpu_only
-def test_cached_model_loader_passes_the_force_pull_token(
-        monkeypatch, tmp_path):
+def test_cached_model_loader_passes_the_force_pull_token(monkeypatch, tmp_path):
     loader, pull = _object_storage_loader(monkeypatch, tmp_path)
     monkeypatch.setenv("TRTLLM_OBJECT_STORAGE_FORCE_PULL", "1")
     monkeypatch.setenv("TRTLLM_OBJECT_STORAGE_PULL_TOKEN", "launch-token")
@@ -143,8 +142,8 @@ def test_attached_model_loader_pulls_object_storage_metadata_in_process(
     loader, pull = _object_storage_loader(monkeypatch, tmp_path, attached=True)
     # An attached frontend has no MPI session to submit work to.
     monkeypatch.setattr(
-        loader, "_submit_to_all_workers", lambda *args, **kwargs:
-        pytest.fail("An attached frontend has no MPI session"))
+        loader, "_submit_to_all_workers", lambda *args, **kwargs: pytest.fail(
+            "An attached frontend has no MPI session"))
     model = _ModelWrapper("s3://bucket/model")
 
     assert loader._download_hf_model_if_needed(model) == tmp_path
