@@ -35,9 +35,7 @@ namespace kernels
 template <int32_t TileSizePerCtaQ, int32_t HeadDimPerCta, typename DtypeO, typename DtypePartialO>
 __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha::KernelParams const params,
     bool isTokenSparse, bool groupsTokensHeadsQ, bool supportsVarSparseMlaTopKLens, float softmaxPScale,
-    int32_t numCtasForReduction, trtllm::dev::fast_mod_div numCtasForReductionDivisor, int32_t numCtasForAllHeads,
-    int32_t headDimV, int32_t numHeadDimCtasV, trtllm::dev::fast_mod_div numHeadDimCtasVDivisor,
-    trtllm::dev::fast_mod_div maxNumCtasQDivisor, trtllm::dev::fast_mod_div numHeadsQPerKvDivisor)
+    int32_t numCtasForReduction, int32_t numCtasForAllHeads, int32_t headDimV, int32_t numHeadDimCtasV)
 {
 
 // Wait for the primary kernel before any device-memory parameter or partial-buffer loads.
@@ -58,14 +56,14 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
     int32_t const batchIdx{static_cast<int32_t>(blockIdx.z)};
     // The headCtaIdxO.
     int32_t const headCtaIdxO{static_cast<int32_t>(blockIdx.y)};
-    // The headGrpIdxO.
-    int32_t const headGrpIdxO{headCtaIdxO / numHeadDimCtasVDivisor};
     // The headDimCtaIdxV.
-    int32_t const headDimCtaIdxV{headCtaIdxO - headGrpIdxO * numHeadDimCtasV};
-    // The ctaIdx for the reduction work.
-    int32_t const ctaIdxForReduction{static_cast<int32_t>(blockIdx.x) / maxNumCtasQDivisor};
+    int32_t const headDimCtaIdxV{static_cast<int32_t>(blockIdx.y % numHeadDimCtasV)};
+    // The headGrpIdxO.
+    int32_t const headGrpIdxO{static_cast<int32_t>(blockIdx.y / numHeadDimCtasV)};
     // The ctaIdxQ.
-    int32_t const ctaIdxQ{static_cast<int32_t>(blockIdx.x) - ctaIdxForReduction * params.mMaxNumCtasQ};
+    int32_t const ctaIdxQ{static_cast<int32_t>(blockIdx.x % params.mMaxNumCtasQ)};
+    // The ctaIdx for the reduction work.
+    int32_t const ctaIdxForReduction{static_cast<int32_t>(blockIdx.x / params.mMaxNumCtasQ)};
     // The numHeadsQPerKvCta.
     int32_t const numHeadsQPerKvCta{min(params.mNumHeadsQPerKv, TileSizePerCtaQ)};
     // The headIdxO.
@@ -156,7 +154,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
     int32_t numSlices{(numValidRows + NumRowsPerSlice - 1) / NumRowsPerSlice};
 
     // The number of slices that each CTA will process.
-    int32_t numSlicesPerCta{(numSlices + numCtasForReduction - 1) / numCtasForReductionDivisor};
+    int32_t numSlicesPerCta{(numSlices + numCtasForReduction - 1) / numCtasForReduction};
     // The start slice index for the current CTA.
     int32_t startSliceIdx{ctaIdxForReduction * numSlicesPerCta};
     // The end slice index for the current CTA.
@@ -191,8 +189,8 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         // If grouping both tokens and headsQ, map validRowIdx into tokenIdx and headIdxInGrp.
         if (groupsTokensHeadsQ)
         {
-            int32_t tokenIdx{validRowIdx / numHeadsQPerKvDivisor};
-            int32_t headIdxInGrp{validRowIdx - tokenIdx * params.mNumHeadsQPerKv};
+            int32_t const tokenIdx{validRowIdx / params.mNumHeadsQPerKvDivisor};
+            int32_t const headIdxInGrp{validRowIdx - tokenIdx * params.mNumHeadsQPerKv};
             localHeadIdxO = headIdxInGrp;
             softmaxStatsRowIdx = tokenIdx * params.mNumHeadsQ + headIdxInGrp;
             gmemStoreOffset = int64_t(softmaxStatsRowIdx) * headDimV + headDimIdx;
@@ -206,7 +204,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2) fmhaReductionKernel(fmha:
         // the host mirror mScaleSoftmaxLog2 never saw the dequant scales. Reading the host mirror is
         // therefore correct only when dequantQ * dequantKv == 1, and silently raises the per-CtaKv
         // weights to that product otherwise. Prefer the device scale whenever it is available; an
-        // earlier kernel writes it, so it is read after the wait.
+        // earlier kernel writes it, so it relies on the PDL wait at kernel entry.
         float const softmaxScaleLog2
             = params.ptrScaleSoftmaxLog2 != nullptr ? *params.ptrScaleSoftmaxLog2 : params.mScaleSoftmaxLog2;
 
@@ -436,9 +434,7 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelP
     config.numAttrs = 1;
 
     // Select the kernel function pointer.
-    void (*kernel)(fmha::KernelParams const, bool, bool, bool, float, int32_t, trtllm::dev::fast_mod_div, int32_t,
-        int32_t, int32_t, trtllm::dev::fast_mod_div, trtllm::dev::fast_mod_div, trtllm::dev::fast_mod_div)
-        = nullptr;
+    void (*kernel)(fmha::KernelParams const, bool, bool, bool, float, int32_t, int32_t, int32_t, int32_t) = nullptr;
     if (headDimPerCtaV == 64)
     {
         SELECT_FMHA_REDUCTION_KERNEL_WITH_HEAD_DIM_PER_CTA(64);
@@ -459,14 +455,10 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, fmha::KernelP
     // Launch the kernel.
     bool const hasVarSparseMlaTopKLens = isDynamicTokenSparse(static_cast<SparseType>(kernelMeta.mSparseAttn))
         && params.ptrSparseMlaTopKLens != nullptr;
-    trtllm::dev::fast_mod_div const numCtasForReductionDivisor(numCtasForReduction);
-    trtllm::dev::fast_mod_div const numHeadDimCtasVDivisor(numHeadDimCtasV);
-    trtllm::dev::fast_mod_div const maxNumCtasQDivisor(params.mMaxNumCtasQ);
-    trtllm::dev::fast_mod_div const numHeadsQPerKvDivisor(std::max(1, params.mNumHeadsQPerKv));
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, params,
-        isTokenSparse(static_cast<SparseType>(kernelMeta.mSparseAttn)), kernelMeta.mGroupsTokensHeadsQ,
-        hasVarSparseMlaTopKLens, softmaxPScale, numCtasForReduction, numCtasForReductionDivisor, numCtasForAllHeads,
-        kernelMeta.mHeadDimV, numHeadDimCtasV, numHeadDimCtasVDivisor, maxNumCtasQDivisor, numHeadsQPerKvDivisor));
+    TLLM_CUDA_CHECK(
+        cudaLaunchKernelEx(&config, kernel, params, isTokenSparse(static_cast<SparseType>(kernelMeta.mSparseAttn)),
+            kernelMeta.mGroupsTokensHeadsQ, hasVarSparseMlaTopKLens, softmaxPScale, numCtasForReduction,
+            numCtasForAllHeads, kernelMeta.mHeadDimV, numHeadDimCtasV));
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
