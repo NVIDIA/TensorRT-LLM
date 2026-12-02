@@ -278,6 +278,8 @@ def materialize_recipe(template: str, drafter_dir: str) -> tuple[str, dict[str, 
     scale_file = config.get("beam_kv_cache_scale_file")
     if isinstance(scale_file, str) and scale_file:
         config["beam_kv_cache_scale_file"] = str((Path(template).parent / scale_file).resolve())
+    # Request counters only for the QA run, preserving the public recipe defaults.
+    config["per_request_spec_decode_stats"] = True
     text = yaml.safe_dump(config, sort_keys=False)
     settings = {key: value for key, value in config.items() if key != "speculative_config"}
     settings["speculative_config"] = {

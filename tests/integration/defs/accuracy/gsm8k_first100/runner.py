@@ -220,6 +220,7 @@ def run_first100(
 
     identity_extra = {
         "recipe_template_sha256": recipe["template_sha256"],
+        "per_request_spec_decode_stats": True,
         "serve_command": deployment.serve_command("<TARGET>", "<CONFIG>"),
         "server_environment": {
             **deployment.SERVER_ENV,
@@ -266,6 +267,7 @@ def run_first100(
             managed=managed,
             max_seq_len=recipe["max_seq_len"],
             min_correct=criterion["min_correct"] if criterion is not None else None,
+            min_acceptance_length=criterion.get("min_acceptance_length") if criterion else None,
             identity_extra=identity_extra,
             attempt_extra={
                 "mode": mode,

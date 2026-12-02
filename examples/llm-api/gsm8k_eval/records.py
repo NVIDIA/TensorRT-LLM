@@ -94,6 +94,11 @@ def interpret_reply(
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         return ERROR, f"malformed reply: {error}", fields
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
+    stats = choices[0].get("speculative_decoding")
+    if isinstance(stats, dict):
+        fields["speculative_decoding"] = {
+            key: stats.get(key) for key in ("num_spec_steps", "total_accepted_draft_tokens")
+        }
     finish = choices[0].get("finish_reason")
     fields.update(
         content=content,
@@ -173,6 +178,7 @@ def make_record(
         "reasoning_chars": None,
         "reasoning_sha256": None,
         "usage": None,
+        "speculative_decoding": None,
         "prompt_tokens": None,
         "completion_tokens": None,
         "parsed_answer": score.parsed,
@@ -352,7 +358,29 @@ def summarize(
     def ids(predicate) -> list[str]:
         return [q["id"] for q in per_question if predicate(q)]
 
+    counters = [
+        state.completed[p.id].get("speculative_decoding")
+        for p in problems
+        if p.id in state.completed
+    ]
+    valid = [
+        c
+        for c in counters
+        if isinstance(c, dict)
+        and type(c.get("num_spec_steps")) is int
+        and c["num_spec_steps"] > 0
+        and type(c.get("total_accepted_draft_tokens")) is int
+        and c["total_accepted_draft_tokens"] >= 0
+    ]
+    steps = sum(c["num_spec_steps"] for c in valid)
+    accepted = sum(c["total_accepted_draft_tokens"] for c in valid)
     return {
+        "speculative_decoding": {
+            "requests_with_counters": len(valid),
+            "num_spec_steps": steps,
+            "total_accepted_draft_tokens": accepted,
+            "mean_acceptance_length": 1 + accepted / steps if steps else None,
+        },
         "protocol_id": protocol_id,
         "distinct_completed": len(completed),
         "status_counts": dict(sorted(counts.items())),
@@ -389,7 +417,11 @@ def check_min_correct(min_correct: Optional[int], total: int) -> None:
         raise ValueError(f"min_correct must be an integer in [0, {total}], got {min_correct!r}")
 
 
-def verdict(summary: Mapping[str, Any], min_correct: Optional[int] = None) -> dict[str, Any]:
+def verdict(
+    summary: Mapping[str, Any],
+    min_correct: Optional[int] = None,
+    min_acceptance_length: Optional[float] = None,
+) -> dict[str, Any]:
     """Pass/fail of one run.
 
     Every run requires exactly the selected questions to hold completed replies, with no
@@ -408,6 +440,16 @@ def verdict(summary: Mapping[str, Any], min_correct: Optional[int] = None) -> di
             problems.append(f"{len(summary[key])} question(s) {label}: {', '.join(summary[key])}")
     mode = "measurement" if min_correct is None else "regression"
     result: dict[str, Any] = {"mode": mode, "operational_ok": not problems, "problems": problems}
+    if min_acceptance_length is not None:
+        stats = summary["speculative_decoding"]
+        measured = stats["mean_acceptance_length"]
+        if stats["requests_with_counters"] != summary["total"] or measured is None:
+            problems.append("missing valid DFlash counters on one or more scored requests")
+        elif measured < min_acceptance_length:
+            problems.append(
+                f"DFlash acceptance length {measured:.4f} is below {min_acceptance_length}"
+            )
+        result["min_acceptance_length"] = min_acceptance_length
     if min_correct is None:
         result["threshold"] = None
         result["passed"] = not problems

@@ -530,6 +530,47 @@ def test_completed_run_score_threshold(tmp_path):
         records.verdict(summary, min_correct=3)
 
 
+@pytest.mark.parametrize(
+    "second,expected",
+    [
+        ({"num_spec_steps": 3, "total_accepted_draft_tokens": 0}, 2.0),
+        (None, None),
+        ({"num_spec_steps": 0, "total_accepted_draft_tokens": 0}, None),
+    ],
+)
+def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path, second, expected):
+    problems = [_problem(0), _problem(1)]
+    ledger = _ledger(tmp_path / "ledger.jsonl", problems)
+    ledger.append(_record(problems[0], status=records.ERROR))
+    for problem, stats in zip(
+        problems, [{"num_spec_steps": 1, "total_accepted_draft_tokens": 4}, second]
+    ):
+        payload = json.loads(_payload())
+        payload["choices"][0]["speculative_decoding"] = stats
+        status, error, fields = records.interpret_reply(200, json.dumps(payload))
+        assert status == records.OK and error is None
+        ledger.append(
+            records.make_record(
+                problem,
+                {"model": "served", "messages": []},
+                status,
+                error,
+                fields,
+                identity="run",
+                attempt=1,
+                started_at="t0",
+                finished_at="t1",
+                latency_s=1,
+            )
+        )
+    summary = records.summarize(ledger.load(), problems, protocol.PROTOCOL_ID)
+    assert records.verdict(summary, 2)["passed"]
+    assert records.verdict(summary, 2, 2.0)["passed"] == (expected is not None)
+    assert not records.verdict(summary, 2, 2.01)["passed"]
+    if expected is not None:
+        assert summary["speculative_decoding"]["mean_acceptance_length"] == expected
+
+
 def test_reasoning_only_reply_is_a_visible_parse_failure():
     record = _record(_problem(0), content=None)
     assert (record["status"], record["parse_status"], record["correct"]) == (
