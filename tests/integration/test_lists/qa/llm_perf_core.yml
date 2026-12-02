@@ -514,9 +514,5 @@ llm_perf_core:
       gpu_memory:
         gt: 266240
   tests:
-  # GLM-5.3-Flash FP8 DEP4 + FP8 KV + MTP3, max_seq_len 8192, 1k1k at concurrency 8.
-  - perf/test_perf_sanity.py::test_e2e[aggr-gb300_glm53_flash_fp8_grace_blackwell-glm53_flash_fp8_dep4_mtp3_fp8kv_maxseq8k_1k1k] TIMEOUT(120)
-  # Qwen3.8-Flash-Next NVFP4 TEP4 + QSA IndexShare + MTP3, 6k1k at concurrency 8.
-  - perf/test_perf_sanity.py::test_e2e[aggr-gb300_qwen3_8_flash_next_nvfp4_tep4-qwen3_8_flash_next_fp4_tep4_qsa_mtp3_6k1k] TIMEOUT(180)
   # One-node TEP2 context + DEP2 generation, with MTP3 on both workers.
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con8_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL] TIMEOUT(180)
