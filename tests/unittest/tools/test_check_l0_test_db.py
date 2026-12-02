@@ -84,10 +84,51 @@ def _issues(head_groovy, base_yamls, head_yamls):
     return cov.find_list_issues(head_groovy, head_yamls, _added(base_yamls, head_yamls))
 
 
+_CPU_GROOVY = """
+x86TestConfigs = [
+    "CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 4],
+]
+"""
+
+
+def _cpu_yaml(tests, distro="ubuntu*"):
+    body = "\n".join(f"  - {test}" for test in tests)
+    return f"""version: 0.0.1
+l0_cpu:
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 0
+        lte: 0
+    wildcards:
+      linux_distribution_name: {distro}
+    terms:
+      stage: pre_merge
+      backend: generic
+      orchestrator: mpi
+  tests:
+{body}
+"""
+
+
 def test_added_entry_on_a_live_stage_passes():
     base = {"l0_demo.yml": _yaml(["unittest/old.py"])}
     head = {"l0_demo.yml": _yaml(["unittest/old.py", "unittest/new.py"])}
     assert _issues(_GROOVY, base, head) == []
+
+
+def test_added_cpu_entry_under_ubuntu_is_live():
+    base = {"l0_cpu.yml": _cpu_yaml(["unittest/old.py"])}
+    head = {"l0_cpu.yml": _cpu_yaml(["unittest/old.py", "unittest/new.py"])}
+    assert _issues(_CPU_GROOVY, base, head) == []
+
+
+def test_added_cpu_entry_under_rhel_is_not_live():
+    head = {"l0_cpu.yml": _cpu_yaml(["unittest/new.py"], distro="rhel*")}
+    issues = _issues(_CPU_GROOVY, {}, head)
+    assert len(issues) == 1
+    assert "unittest/new.py" in issues[0]
+    assert "no live L0 stage selects" in issues[0]
 
 
 def test_added_entry_on_a_commented_out_stage_fails():
@@ -443,6 +484,42 @@ def test_existing_duplicate_stays_allowed_when_the_diff_adds_another_test():
             ["unittest/shared.py"],
         )
     }
+    assert _duplicates(base, head) == []
+
+
+def _h100_block(tests, stage="pre_merge"):
+    body = "\n".join(f"  - {test}" for test in tests)
+    return f"""- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+      - '*h100*'
+    terms:
+      stage: {stage}
+      backend: pytorch
+  tests:
+{body}
+"""
+
+
+def test_adding_the_same_entry_on_h100_leaves_an_a10_pre_post_duplicate_alone():
+    base = {"l0_demo.yml": _pre_post_yaml(["unittest/shared.py"], ["unittest/shared.py"])}
+    head = {"l0_demo.yml": base["l0_demo.yml"] + _h100_block(["unittest/shared.py"])}
+    assert _duplicates(base, head) == []
+
+
+def test_adding_the_same_entry_on_h100_leaves_an_a10_repeat_alone():
+    base = _a10_blocks(("pre_merge", ["unittest/a.py", "unittest/a.py"]))
+    head = {"l0_demo.yml": base["l0_demo.yml"] + _h100_block(["unittest/a.py"])}
+    assert _duplicates(base, head) == []
+
+
+def test_adding_the_same_entry_on_h100_leaves_an_a10_overlap_alone():
+    base = _a10_blocks(("pre_merge", ["unittest/a.py", "unittest/a.py::t"]))
+    head = {"l0_demo.yml": base["l0_demo.yml"] + _h100_block(["unittest/a.py"])}
     assert _duplicates(base, head) == []
 
 
@@ -954,6 +1031,24 @@ def test_a_file_added_beside_its_directory_is_redundant():
     [issue] = _duplicates(base, head)
     assert "'unittest/a/test_x.py'" in issue
     assert "is contained by" in issue
+
+
+def test_a_pre_merge_entry_contained_only_by_a_post_merge_entry_is_acceptable():
+    head = _a10_blocks(
+        ("pre_merge", ["unittest/a.py::test_x"]),
+        ("post_merge", ["unittest/a.py"]),
+    )
+    assert _duplicates({}, head) == []
+
+
+def test_a_pre_merge_entry_contained_on_its_own_stage_is_still_redundant():
+    head = _a10_blocks(
+        ("pre_merge", ["unittest/a.py::test_x"]),
+        ("pre_merge", ["unittest/a.py"]),
+        ("post_merge", ["unittest/a.py"]),
+    )
+    issues = _duplicates({}, head)
+    assert any("unittest/a.py::test_x" in issue and "is contained by" in issue for issue in issues)
 
 
 def test_containment_across_pre_and_post_merge_of_one_mako_is_redundant():

@@ -74,7 +74,8 @@ options, so ``X -k "a"`` and ``X -k "b"`` are different entries. It fails when:
    ``--import-mode``, compare only with the same options, and a ``--ignore`` keeps
    an entry from covering what it ignores. Adding ``X`` over listed ``X[a]`` entries
    reports those entries. Two entries written differently that select the same tests
-   are reported as one overlap.
+   are reported as one overlap. A pre-merge entry covered only by a post-merge
+   entry is acceptable.
 """
 
 from __future__ import annotations
@@ -88,7 +89,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -448,6 +449,18 @@ def _edited_block_entries(
     return found
 
 
+def _stage_terms(slots, key, mako) -> set[str]:
+    """``pre_merge`` / ``post_merge`` values of the blocks that run ``key`` on ``mako``."""
+    return {term for _stem, _condition, term in slots.get((key, mako), {})}
+
+
+def _pre_covered_only_by_post(slots, covered, covering, mako) -> bool:
+    """A pre-merge entry covered only by a post-merge entry is acceptable."""
+    return _stage_terms(slots, covered, mako) == {"pre_merge"} and _stage_terms(
+        slots, covering, mako
+    ) == {"post_merge"}
+
+
 def _where(key: str, slots: dict, positions: dict, index: YAMLIndex) -> str:
     """Where an entry is listed: its text, line and file, for a message."""
     for stem, condition, _term in sorted(slots):
@@ -458,7 +471,7 @@ def _where(key: str, slots: dict, positions: dict, index: YAMLIndex) -> str:
 
 
 def _overlap_issues(
-    judged: set[str],
+    judged: set[tuple],
     slots: dict[tuple, dict[tuple[str, str, str], set[str]]],
     positions: dict[tuple[str, int], list[tuple[int, str]]],
     index: YAMLIndex,
@@ -466,13 +479,17 @@ def _overlap_issues(
     """Report each judged entry that another entry runs, or that runs other entries.
 
     Entries are compared only when some stage runs both, so ``slots`` is grouped by
-    mako. Entries with the same text are left to the repeat checks.
+    mako. ``judged`` holds ``(entry, mako)``, so an entry is compared only on a mako
+    where this diff added it. Entries with the same text are left to the repeat checks.
 
     * A judged entry that another covers (``_covers``) is redundant: one report per
       entry, naming what already runs it. Two entries that select the same tests but
       are written differently are reported the same way, once.
     * A judged entry that covers others makes those redundant: one report per entry,
       listing them, so adding ``X`` over six listed ``X[a]`` is one report.
+
+    A pre-merge entry covered only by a post-merge entry is not redundant. Coverage
+    on the same stage, and a post-merge entry covered by a pre-merge entry, still is.
     """
     by_mako: dict[tuple, dict[str, dict]] = defaultdict(dict)
     for (key, mako), key_slots in slots.items():
@@ -482,7 +499,9 @@ def _overlap_issues(
     absorbs: dict[str, dict[str, tuple]] = defaultdict(dict)  # entry -> {entry it covers: mako}
     same: set[frozenset[str]] = set()
     for mako, entries in sorted(by_mako.items()):
-        for key in sorted(judged.intersection(entries)):
+        # ``judged`` is ``(entry, mako)``. The same text on another mako is not here.
+        scoped = {key for key in entries if (key, mako) in judged}
+        for key in sorted(scoped):
             mine = _parse_entry(key)
             for other in sorted(entries):
                 if other == key:
@@ -494,10 +513,13 @@ def _overlap_issues(
                         same.add(frozenset((key, other)))
                         runs[key].setdefault(other, mako)
                 elif other_covers:
-                    runs[key].setdefault(other, mako)
-                elif key_covers and other not in judged:
+                    if not _pre_covered_only_by_post(slots, key, other, mako):
+                        runs[key].setdefault(other, mako)
+                elif key_covers and (other, mako) not in judged:
                     # A judged ``other`` reports this pair as its own ``runs`` entry.
-                    absorbs[key].setdefault(other, mako)
+                    # A pre-merge entry covered only by this post-merge entry is acceptable.
+                    if not _pre_covered_only_by_post(slots, other, key, mako):
+                        absorbs[key].setdefault(other, mako)
 
     def mako_text(mako: tuple) -> str:
         return ", ".join(f"{name}={value}" for name, value in mako)
@@ -536,6 +558,35 @@ def _overlap_issues(
     return issues
 
 
+def _makos_by_block_entry(
+    slots: dict[tuple, dict[tuple[str, str, str], set[str]]],
+) -> dict[tuple[str, str, str], set[tuple]]:
+    """Map ``(test list, condition, entry)`` to the makos whose stages run it.
+
+    The mako is the one ``_stage_slots`` records, with ``stage`` already removed, so
+    a pre-merge block and its post-merge twin share one.
+    """
+    found: dict[tuple[str, str, str], set[tuple]] = defaultdict(set)
+    for (entry, mako), slot_map in slots.items():
+        for stem, condition, _term in slot_map:
+            found[(stem, condition, entry)].add(mako)
+    return found
+
+
+def _added_mako_keys(judged, blocks, makos_by_block_entry) -> set[tuple]:
+    """``(entry, mako)`` of each judged line, on the makos its own block runs."""
+    block_of = {(block.yaml_stem, block.block_index): _block_key(block) for block in blocks}
+    keys = set()
+    for _name, stem, block_index, _line, raw in judged:
+        entry = _entry_key(raw)
+        identity = block_of.get((stem, block_index))
+        if not entry or identity is None:
+            continue
+        for mako in makos_by_block_entry.get((*identity, entry), ()):
+            keys.add((entry, mako))
+    return keys
+
+
 def find_duplicate_issues(
     head_groovy: str,
     head_yamls: dict[str, str],
@@ -543,38 +594,38 @@ def find_duplicate_issues(
 ) -> list[str]:
     """Return the duplicates of the entries on ``added`` lines, one report per entry.
 
-    Each added entry is looked up among every entry the live stages in ``head_groovy``
-    run now, not only among the added ones. Entries compare by ``_entry_key``:
+    Each added entry is looked up among entries that run for its mako aside from
+    ``stage``, not only among the added ones. Entries compare by ``_entry_key``:
     ``TIMEOUT`` is ignored and ``-k`` is kept.
 
     1. An entry listed more than once in one block.
-    2. An entry that two blocks both run for the same mako aside from ``stage``,
-       through two blocks of one stage or through a pre-merge and a post-merge
-       stage. The mako covers gpu type, gpu count, backend, orchestrator and
+    2. An entry that two blocks both run for the same mako aside from ``stage``.
+       The mako covers gpu type, gpu count, backend, orchestrator and
        auto_trigger, so a different value on any of them is not a duplicate.
 
     The entries judged are those on added lines, and all the entries of a block whose
     condition has an added line, because that edit can make the block overlap another.
 
-    Each report names every occurrence with its line. A duplicate among entries
-    that no added line touches is not reported.
+    Each report names every occurrence with its line. A duplicate is reported only
+    when one of its occurrences was added on that same mako.
     """
     head_index = _index_from_texts(head_yamls)
     judged = _added_entries(head_yamls, added) + _edited_block_entries(head_yamls, added)
-    added_keys = {key for *_, raw in judged if (key := _entry_key(raw))}
+    all_slots = _stage_slots(_stages_from_text(head_groovy), head_index)
+    by_block = _makos_by_block_entry(all_slots)
+    # ``(entry, mako)`` of the judged lines.
+    added_keys = _added_mako_keys(judged, head_index.blocks, by_block)
     if not added_keys:
         return []
 
-    repeats = [
-        (block_key_and_entry, count, block_index)
-        for block_key_and_entry, (count, block_index) in sorted(
-            _repeats_in_block(head_index).items()
-        )
-        if count > 1 and block_key_and_entry[2] in added_keys
-    ]
-    all_slots = _stage_slots(_stages_from_text(head_groovy), head_index)
+    repeats = []
+    for block_key, (count, block_index) in sorted(_repeats_in_block(head_index).items()):
+        entry = block_key[2]
+        on_added_mako = any((entry, mako) in added_keys for mako in by_block.get(block_key, ()))
+        if count > 1 and on_added_mako:
+            repeats.append((block_key, count, block_index))
     head_slots = _repeated_slots(all_slots)
-    new_slots = sorted(slot for slot in head_slots if slot[0] in added_keys)
+    new_slots = sorted(slot for slot in head_slots if slot in added_keys)
     positions = _entry_positions(head_yamls)
     overlaps = _overlap_issues(added_keys, all_slots, positions, head_index)
     if not repeats and not new_slots and not overlaps:
@@ -629,6 +680,17 @@ def _condition_text(condition: str) -> str:
     return ", ".join(parts) or "no condition"
 
 
+def _stage_as_rendered(stage):
+    """Stage carrying the mako ``renderTestDB`` adds before it matches.
+
+    A ``CPU-`` stage is rendered with ``linux_distribution_name=ubuntu``.
+    Liveness matches the rendered value, on a copy of the stage.
+    """
+    if not stage.name.startswith("CPU-"):
+        return stage
+    return replace(stage, mako={**stage.mako, "linux_distribution_name": "ubuntu"})
+
+
 def find_list_issues(
     head_groovy: str,
     head_yamls: dict[str, str],
@@ -655,7 +717,8 @@ def find_list_issues(
 
     def is_live(block) -> bool:
         return any(
-            stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
+            stage.yaml_stem == block.yaml_stem
+            and block_matches_stage(block, _stage_as_rendered(stage))
             for stage in stages
         )
 
