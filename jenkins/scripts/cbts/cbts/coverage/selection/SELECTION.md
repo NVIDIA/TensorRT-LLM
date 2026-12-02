@@ -55,7 +55,7 @@ of:
 |---|---|
 | Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
 | Shared pytest state | changed symbols reach non-function/unknown-scope fixtures, session/collection hooks, cached helpers, unresolved decorators, or explicit persistent-state mutations; local and imported dependencies are followed |
-| File without attributed coverage | `file_has_touch_rows(cf)` is false — absent, uninstrumented, or recorded only under the empty test context, so "who touches it" is unknown rather than empty |
+| Runtime file without attributed coverage | `file_has_touch_rows(cf)` is false — absent, uninstrumented, or recorded only under the empty test context. Runtime impact remains unknown and declines; an opted-in pure import obligation can use sanity instead. |
 | **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
 | Unparsable source | the AST walk failed, so lines cannot be mapped to qualnames |
@@ -110,6 +110,11 @@ sanity passes. Reliably bounded changes keep their known affected tests instead.
 coverage callers without the import-sanity rule retain the original conservative import gates.
 
 ## 5. Full impact resolution
+
+The original bound below is attempted first. With import sanity enabled, an unresolved
+import bound retries only the file's runtime qualnames under the same runtime gates;
+package sanity covers the unresolved import obligation. Without that opt-in, the
+original decline behavior remains.
 
 ```
 for each residual file:
