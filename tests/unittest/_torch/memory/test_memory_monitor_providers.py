@@ -393,8 +393,19 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         assert reg.collect_all([deep_ep], device_index=1) == []
         # Provider holds only the size record, never the wrapper/Buffer itself.
         assert all(m is not deep_ep_wrapper for m in deep_ep.members())
-        del deep_ep_wrapper
+
+        # If a replacement Buffer allocation fails, the stale size record is cleared immediately.
+        with monkeypatch.context() as m:
+
+            class _FailingBuffer(_FakeBuffer):
+                def __init__(self, *_a, **_kw):
+                    raise RuntimeError("alloc failed")
+
+            m.setattr(deep_ep_utils, "Buffer", _FailingBuffer, raising=False)
+            with pytest.raises(RuntimeError, match="alloc failed"):
+                deep_ep_wrapper.reserve(hidden_size=4096, hidden_dtype=deep_ep_utils.torch.bfloat16)
         assert not deep_ep.available() and deep_ep.collect() == []
+        del deep_ep_wrapper
 
         pools.mark_released(["kv_cache"])
         reg.end_executor(second)
@@ -402,8 +413,11 @@ def test_registrations_belong_to_their_executor(monkeypatch):
 
         # end_executor must wait for an in-flight background OOM report before clearing
         # this executor's registered providers (KV cache + component groups).
+        import time
+
         kv_mgr = FakeKvManager(kv_stats(128 * MB, 0, 0))
-        reg.register_provider(KvCacheProviderV2(kv_mgr, role="main"))
+        with reg.building_executor(first):
+            reg.register_provider(KvCacheProviderV2(kv_mgr, role="main"))
         report_started = threading.Event()
         release_report = threading.Event()
         collected_in_report = []
@@ -428,16 +442,20 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             assert bg_thread is not None and report_started.wait(2.0)
             ender = threading.Thread(target=reg.end_executor, args=(first,))
             ender.start()
-            deadline = threading.Event()
-            while triggers._armed is not None and not deadline.wait(0.01):
-                pass
-            release_report.set()
-            ender.join(timeout=5.0)
-            bg_thread.join(timeout=5.0)
+            try:
+                wait_until = time.monotonic() + 5.0
+                while triggers._armed is not None and time.monotonic() < wait_until:
+                    time.sleep(0.01)
+                assert triggers._armed is None, "end_executor did not disarm before timeout"
+            finally:
+                release_report.set()
+                ender.join(timeout=5.0)
+                bg_thread.join(timeout=5.0)
             assert not ender.is_alive() and not bg_thread.is_alive()
         assert any(e.category is Category.KV_CACHE_POOL for e in collected_in_report), (
             "in-flight OOM report must still see this executor's KV cache provider"
         )
+        assert not [p for p in reg.default_providers() if isinstance(p, KvCacheProviderV2)]
 
         assert kv_sizes() == []
         assert not [p for p in reg.default_providers() if isinstance(p, reg.ComponentProvider)]

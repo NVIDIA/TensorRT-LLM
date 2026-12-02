@@ -95,6 +95,7 @@ class VariableLengthBuffer:
                 num_rdma_bytes = max(num_rdma_bytes, self.buffer.num_rdma_bytes)
             del self.buffer  # Destruct before Construct
             self.buffer = None
+            self._monitor_record = None
             self.buffer = Buffer(None,
                                  num_nvl_bytes,
                                  num_rdma_bytes,
@@ -180,6 +181,7 @@ class VariableLengthLowLatencyBuffer:
             assert num_experts % world_size == 0
             del self.buffer  # Destruct before Construct
             self.buffer = None
+            self._monitor_record = None
             self.buffer = Buffer(None,
                                  0,
                                  num_rdma_bytes,

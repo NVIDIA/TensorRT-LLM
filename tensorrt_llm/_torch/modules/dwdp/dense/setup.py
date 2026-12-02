@@ -601,10 +601,15 @@ class _DenseSetup:
             if self._device is not None and self._device.type == "cuda":
                 from tensorrt_llm._torch.memory.monitor import providers
 
+                device_index = (
+                    torch.cuda.current_device()
+                    if self._device.index is None
+                    else self._device.index
+                )
                 providers.register_component(
                     providers.DwdpDenseWeightsProvider,
                     self._runtime,
-                    self._device.index,
+                    device_index,
                 )
             payload = store.export()
         except Exception as exc:  # a local failure must reach collective #2, never skip it
