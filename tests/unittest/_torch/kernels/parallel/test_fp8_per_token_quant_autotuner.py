@@ -343,7 +343,7 @@ def test_warp_fp8_quant_reference(dtype, enable_pdl):
     rows = torch.cuda.get_device_properties(0).multi_processor_count * 16 + 1
     x = torch.randn(rows, 3072, device="cuda", dtype=dtype)
     x[0].zero_()
-    x[1].fill_(1e-8)
+    x[1].fill_(1e-6)  # The smallest fp16 subnormal is 6e-8, so 1e-8 would round to zero.
     x[2].fill_(32)
     expected_scale = (x.float().abs().amax(-1, keepdim=True) / 448).clamp_min(1 / (448 * 512))
     expected_q = (x.float() / expected_scale).clamp(-448, 448).to(torch.float8_e4m3fn)

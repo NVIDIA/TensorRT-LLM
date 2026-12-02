@@ -322,12 +322,12 @@ def test_cute_dsl_tactic_only_for_swizzled_nvfp4(sf_use_ue8m0, is_sf_swizzled_la
 
 
 @skip_no_flashinfer_cute_dsl
-@pytest.mark.parametrize("m,k", [(1, 3072), (4177, 3072), (4177, 9216)])
-def test_cute_dsl_tactic_matches_trtllm_bitwise(m, k):
-    """FP4 data and swizzled scales, padding rows included, equal the TRTLLM tactic's."""
+@pytest.mark.parametrize("shape", [(1, 3072), (4177, 3072), (4177, 9216), (2, 2089, 3072)])
+def test_cute_dsl_tactic_matches_trtllm_bitwise(shape):
+    """FP4 data and swizzled scales, padding rows and N-D shapes included, equal the TRTLLM tactic's."""
     torch.manual_seed(0)
-    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
-    x[-1, :16].zero_()
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    x.view(-1, shape[-1])[-1, :16].zero_()
     global_scale = _nvfp4_global_scale(x)
     actual = _quantize(x, global_scale, Fp4QuantTactic.FLASHINFER_CUTE_DSL)
     expected = _quantize(x, global_scale, Fp4QuantTactic.TRTLLM)

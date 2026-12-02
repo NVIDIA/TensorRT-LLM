@@ -3796,10 +3796,10 @@ def _fp4_quantize_dispatch(input: torch.Tensor, input_scale: torch.Tensor,
             # environment says, so the output matches the TRTLLM tactic.
             nvfp4_4over6=None,
         )
-        _, expected_sf_shape = fp4_utils.get_fp4_shape(input.shape,
-                                                       scaling_vector_size,
-                                                       True)
-        return act_fp4, act_sf.reshape(expected_sf_shape)
+        # The CuTe DSL kernel flattens the leading dims; restore them like the other tactics.
+        output_shape, expected_sf_shape = fp4_utils.get_fp4_shape(
+            input.shape, scaling_vector_size, True)
+        return act_fp4.reshape(output_shape), act_sf.reshape(expected_sf_shape)
     else:
         return torch.ops.trtllm.fp4_quantize(input, input_scale,
                                              scaling_vector_size, sf_use_ue8m0,
