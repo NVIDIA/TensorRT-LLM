@@ -593,6 +593,15 @@ class DecoderInputPreparer:
 
         mrope_position_deltas_cache = resolve_mrope_position_deltas_cache(self.model)
         if mrope_position_deltas_cache is None:
+            # The host builds the MRoPE positions from each delta, so marking the slot is
+            # enough for the request to replay a CUDA graph.
+            for request in padded_requests.generation_requests:
+                if (
+                    request.py_seq_slot is not None
+                    and not request.is_dummy
+                    and self._decode_mrope_position_delta(request) is not None
+                ):
+                    request.py_mrope_delta_cache_slot = request.py_seq_slot
             return
 
         mrope_seed_seq_slots = []
