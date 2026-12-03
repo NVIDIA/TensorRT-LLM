@@ -166,8 +166,22 @@ delivered frames.
 
 The generic `load_video()` helper selects uniform frames by default. A caller
 with model context, such as the Video-MME evaluator, binds the checkpoint's
-rule with `INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor)`
+rule and the request's options with
+`INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs)`
 and passes it as `select_video_frames` to `load_video()`.
+
+The sampling options in `mm_processor_kwargs` (`fps`, `num_frames`,
+`min_frames`, `max_frames` and `do_sample_frames`) choose frames within the
+loader's `num_frames` and `fps` budget at two points: when the loader decodes
+the video with a bound selector (trtllm-serve's chat route,
+`default_multimodal_input_loader(mm_processor_kwargs=...)`,
+`async_build_multimodal_prompt(input_processor=...)`, or `load_video()` as
+above), and in preprocessing for a complete clip: one that holds every source
+frame in order, or carries neither a source frame count nor source indices.
+They have no effect on a clip that is already sampled. A
+`video_metadata` record that sets only `fps`, `duration`, `width` or `height`
+updates the decoder's record. A record with `total_num_frames` or
+`frames_indices` replaces it.
 
 ## Onboarding a Model
 
