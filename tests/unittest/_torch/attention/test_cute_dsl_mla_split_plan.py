@@ -231,10 +231,10 @@ def test_runner_variable_split_matches_uniform_split(
         )
 
 
-def _plan_runner_forward_factory(batch_size: int, seq_len_q: int, num_heads: int):
-    """Build inputs and a ``run(split_kv)`` closure for a uniform-split
-    comparison case; KV slots 0..page_size*blocks-1 hold distinct random
-    values, so any dropped split changes the result."""
+def _plan_runner_forward_factory(
+    batch_size: int, seq_len_q: int, num_heads: int, *, uniform_attention: bool = False
+):
+    """Build a uniform-split runner with random inputs or a known output of 0.5."""
     import cutlass
 
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLNVMlaDecodeBlackwellRunner
@@ -245,12 +245,20 @@ def _plan_runner_forward_factory(batch_size: int, seq_len_q: int, num_heads: int
     blocks_per_sequence = 1024
     num_pages = batch_size * blocks_per_sequence
     softmax_scale = 1.0 / math.sqrt(latent_dim + rope_dim)
-    q_storage = (
-        torch.randn(batch_size, seq_len_q, num_heads, latent_dim + rope_dim, device=device) * 0.1
-    ).to(torch.float8_e4m3fn)
-    cache_storage = (
-        torch.randn(num_pages, page_size, latent_dim + rope_dim, device=device) * 0.1
-    ).to(torch.float8_e4m3fn)
+    q_shape = (batch_size, seq_len_q, num_heads, latent_dim + rope_dim)
+    cache_shape = (num_pages, page_size, latent_dim + rope_dim)
+    if uniform_attention:
+        q_storage = torch.zeros(q_shape, device=device)
+        cache_storage = torch.zeros(cache_shape, device=device)
+        # Zero queries give uniform weights. Only the upper half of each
+        # request's KV pages contributes to the mean of the latent values.
+        cache_by_request = cache_storage.view(batch_size, blocks_per_sequence, page_size, -1)
+        cache_by_request[:, blocks_per_sequence // 2 :, :, :latent_dim] = 1.0
+    else:
+        q_storage = torch.randn(q_shape, device=device) * 0.1
+        cache_storage = torch.randn(cache_shape, device=device) * 0.1
+    q_storage = q_storage.to(torch.float8_e4m3fn)
+    cache_storage = cache_storage.to(torch.float8_e4m3fn)
     q_latent = q_storage[..., :latent_dim].permute(2, 3, 1, 0)
     q_rope = q_storage[..., latent_dim:].permute(2, 3, 1, 0)
     c_latent = cache_storage[..., :latent_dim].permute(1, 2, 0)
@@ -358,11 +366,13 @@ def test_runner_multi_row_split_reduces_over_one_band() -> None:
     _assert_matches_unsplit(out, ref_out, stats, ref_stats)
 
 
-def test_runner_64_slot_uniform_split_matches_unsplit() -> None:
-    """A single long request uses the fp8 kernel's full 64-slot uniform split
-    (the cap widened in this change); with no ``block_split_kvs`` every slot
-    must contribute, and the result must match the unsplit reference."""
-    run = _plan_runner_forward_factory(1, 1, 128)
+@pytest.mark.parametrize("uniform_attention", [False, True], ids=["random-kv", "upper-half-kv"])
+def test_runner_64_slot_uniform_split_matches_unsplit(uniform_attention: bool) -> None:
+    """Compare the full FP8 grid to unsplit, including a check for upper slots."""
+    run = _plan_runner_forward_factory(1, 1, 128, uniform_attention=uniform_attention)
     ref_out, ref_stats = run(1)
     out, stats = run(64)
+    if uniform_attention:
+        # Slots 32–63 hold all the nonzero values of the uniform average.
+        torch.testing.assert_close(out, torch.full_like(out, 0.5), rtol=0, atol=0)
     _assert_matches_unsplit(out, ref_out, stats, ref_stats)
