@@ -186,11 +186,16 @@ class MMLU(Evaluator):
         subject_sizes: dict[str, int],
         num_samples: Optional[int],
     ) -> dict[str, int]:
+        """Allocate a total sample budget across subjects.
+
+        Distributes equal base shares in rounds, capping subjects that reach
+        their available row count and redistributing any unused quota to the
+        remaining active subjects. Any leftover remainder (< active count) is
+        assigned deterministically to the first active subjects in dict order
+        (alphabetical for ``SUBJECT_TO_SUBCATEGORIES``).
+        """
         if num_samples is None:
             return dict(subject_sizes)
-        if num_samples < 0:
-            raise ValueError(
-                f"num_samples must be non-negative, got {num_samples}.")
 
         quotas = {subject: 0 for subject in subject_sizes}
         remaining = min(num_samples, sum(subject_sizes.values()))
@@ -322,8 +327,12 @@ class MMLU(Evaluator):
             logger.info(
                 f"Average accuracy {acc:.2f} ({len(corrections)}) - {cat}")
 
-        weighted_acc = (float(np.mean(all_corrections) *
-                              100) if all_corrections else 0.0)
+        if all_corrections:
+            weighted_acc = float(np.mean(all_corrections) * 100)
+        else:
+            logger.warning(
+                "No MMLU samples were evaluated; returning 0.0 accuracy.")
+            weighted_acc = 0.0
         logger.info(
             f"MMLU weighted average accuracy: {weighted_acc:.2f} ({len(all_corrections)})"
         )

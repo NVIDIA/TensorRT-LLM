@@ -20,9 +20,11 @@ import warnings
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
+import tensorrt_llm.evaluate.mmlu as mmlu_module
 from tensorrt_llm.evaluate.mmlu import MMLU
 
 pytestmark = pytest.mark.cpu_only
@@ -129,13 +131,18 @@ def test_mmlu_compute_score_handles_partial_and_empty_subjects_without_nan_warni
     evaluator = MMLU(dataset_path=str(tmp_path), num_samples=1, num_fewshot=1)
     fake_output = SimpleNamespace(outputs=[SimpleNamespace(text="A")])
 
-    with warnings.catch_warnings(record=True) as caught:
+    with (
+        warnings.catch_warnings(record=True) as caught,
+        mock.patch.object(mmlu_module.logger, "warning") as mock_warning,
+    ):
         warnings.simplefilter("always", RuntimeWarning)
         partial_score = evaluator.compute_score([fake_output], ["A"], ["abstract_algebra"])
+        assert mock_warning.call_count == 0
         empty_score = evaluator.compute_score([], [], None)
 
     assert partial_score == 100.0
     assert empty_score == 0.0
+    mock_warning.assert_called_once()
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
 
     with pytest.raises(ValueError, match="subjects"):
