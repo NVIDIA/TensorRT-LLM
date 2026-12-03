@@ -95,15 +95,22 @@ def test_mark_engine_dead_is_idempotent():
     assert r.queue.empty()
 
 
+@pytest.mark.parametrize("final_response_arrived", [False, True])
 @pytest.mark.parametrize("state", ["healthy", "graceful", "dead", "fatal"])
-def test_cancellation_preserves_live_worker_shutdown(state: str) -> None:
-    """Only a terminal executor suppresses cancellation of worker requests."""
+def test_cancellation_preserves_live_worker_shutdown(
+    state: str, final_response_arrived: bool
+) -> None:
+    """Only a terminal executor suppresses cancellation of worker requests.
+
+    An abort after the final response removed the request from ``_results``
+    still reaches the worker, which can release retained context-phase KV.
+    """
     proxy = _bare_proxy()
     proxy._fatal_error = RuntimeError("worker failed") if state == "fatal" else None
     proxy._engine_dead = state == "dead"
     proxy.doing_shutdown = state == "graceful"
     proxy._error_queue = _queue.Queue()
-    proxy._results = {42: _FakeResult()}
+    proxy._results = {} if final_response_arrived else {42: _FakeResult()}
     proxy.request_queue = IpcQueue(is_server=True)
     proxy._request_sender = proxy_module._RequestSender(
         proxy.request_queue, proxy._error_queue, batching=False

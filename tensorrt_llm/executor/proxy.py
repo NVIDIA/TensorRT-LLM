@@ -728,9 +728,11 @@ class GenerationExecutorProxy(GenerationExecutor):
     def abort_request(self, request_id: int) -> None:
         """Abort a request by sending a cancelling request to the request queue.
 
-        A no-op once the engine is dead, for an unknown request, or when the
-        cancellation is refused because shutdown has begun (shutdown cancels
-        or stops the remaining requests itself).
+        A no-op once the engine is dead, or when the cancellation is refused
+        because shutdown has begun (shutdown cancels or stops the remaining
+        requests itself). A request whose final response already arrived is
+        still cancelled on the worker, which can release its retained
+        context-phase KV.
 
         Args:
             request_id (int): The id of the request to abort.
@@ -741,8 +743,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         if self._engine_dead or self._fatal_error is not None:
             return
-        if request_id not in self._results:
-            return
+        # Also forward an abort that arrives after the final response: the
+        # worker can still release a context-only request's retained KV.
         # NOTE, it just sends a cancelling request to the request queue, but it
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
