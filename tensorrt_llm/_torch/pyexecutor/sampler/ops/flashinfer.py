@@ -402,6 +402,29 @@ def warmup_sampling_module() -> None:
         )
 
 
+def queue_sampling_module_build() -> None:
+    """In a KernelBuilder rehearsal, queue the build of flashinfer's sampling kernels, which
+    ``warmup_sampling_module`` loads, on the rank's worker processes, so that they build while
+    the checkpoint loads; elsewhere, nothing.
+
+    The top-k kernels stay with ``warmup_topk_module``: their cold build takes minutes, which
+    the rehearsal's join would wait for.
+    """
+    if not IS_FLASHINFER_AVAILABLE:
+        return
+    try:
+        from flashinfer.jit.sampling import gen_sampling_module
+    except ImportError as e:
+        logger.warning(
+            f"flashinfer's sampling module spec is not where expected; the warmup builds the "
+            f"module instead. {type(e).__name__}: {e}"
+        )
+        return
+    from tensorrt_llm._torch.flashinfer_utils import queue_flashinfer_module_build
+
+    queue_flashinfer_module_build("sampling", gen_sampling_module)
+
+
 _topk_module_ready: Optional[bool] = None
 
 
