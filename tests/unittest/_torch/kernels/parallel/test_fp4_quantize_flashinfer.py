@@ -305,7 +305,9 @@ def _nvfp4_global_scale(x: torch.Tensor) -> torch.Tensor:
     return (448.0 * 6.0 / x.float().abs().amax()).reshape(1)
 
 
-def _quantize(x: torch.Tensor, global_scale: torch.Tensor, tactic: int):
+def _quantize(
+    x: torch.Tensor, global_scale: torch.Tensor, tactic: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     return _fp4_quantize_dispatch(x, global_scale, 16, False, True, tactic)
 
 
@@ -314,7 +316,9 @@ def _quantize(x: torch.Tensor, global_scale: torch.Tensor, tactic: int):
     "sf_use_ue8m0,is_sf_swizzled_layout,expected",
     [(False, True, True), (True, True, False), (False, False, False)],
 )
-def test_cute_dsl_tactic_only_for_swizzled_nvfp4(sf_use_ue8m0, is_sf_swizzled_layout, expected):
+def test_cute_dsl_tactic_only_for_swizzled_nvfp4(
+    sf_use_ue8m0: bool, is_sf_swizzled_layout: bool, expected: bool
+) -> None:
     x = torch.randn(128, 3072, dtype=torch.bfloat16, device="cuda")
     runner = Fp4QuantKernelRunner(16, sf_use_ue8m0, is_sf_swizzled_layout)
     tactics = runner.get_valid_tactics([x, _nvfp4_global_scale(x)], profile=None)
@@ -323,7 +327,7 @@ def test_cute_dsl_tactic_only_for_swizzled_nvfp4(sf_use_ue8m0, is_sf_swizzled_la
 
 @skip_no_flashinfer_cute_dsl
 @pytest.mark.parametrize("shape", [(1, 3072), (4177, 3072), (4177, 9216), (2, 2089, 3072)])
-def test_cute_dsl_tactic_matches_trtllm_bitwise(shape):
+def test_cute_dsl_tactic_matches_trtllm_bitwise(shape: tuple[int, ...]) -> None:
     """FP4 data and swizzled scales, padding rows and N-D shapes included, equal the TRTLLM tactic's."""
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
@@ -336,13 +340,13 @@ def test_cute_dsl_tactic_matches_trtllm_bitwise(shape):
 
 
 @skip_no_flashinfer_cute_dsl
-def test_cute_dsl_tactic_graph_replay():
+def test_cute_dsl_tactic_graph_replay() -> None:
     """Replays read the input and the device global scale written after capture."""
     torch.manual_seed(0)
     x = torch.randn(4177, 3072, dtype=torch.bfloat16, device="cuda")
     global_scale = _nvfp4_global_scale(x)
 
-    def run():
+    def run() -> tuple[torch.Tensor, torch.Tensor]:
         return _quantize(x, global_scale, Fp4QuantTactic.FLASHINFER_CUTE_DSL)
 
     stream = torch.cuda.Stream()
