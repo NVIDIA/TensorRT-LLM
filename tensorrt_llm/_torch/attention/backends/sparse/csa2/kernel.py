@@ -8305,7 +8305,9 @@ def stage_selected_rows(
         and main_pool.stride(0) % 16 == 0
     )
     if sm103_stage_ok:
-        need_compact = compact or (not reuse) or scratch.get("_csa2_sm103_cd_token") != token
+        need_compact = (
+            compact or (not reuse) or scratch.get("_csa2_stage_format") != ("sm103", token)
+        )
         staged = metadata._csa2_staged_scales
         slot = metadata.__dict__.get("_csa2_staged_slot", 0)
         use_pdl = _pdl()
@@ -8324,10 +8326,11 @@ def stage_selected_rows(
                 "CSA2 staged Q rescale needs a contiguous 16-byte aligned E4M3 Q and an FP32 scale",
             )
         if need_compact:
-            # Invalidate prior staging identity before mutating compact buffers so a
-            # failed dequant cannot leave stale state eligible for reuse.
+            # Mark scratch as SM103-encoded and invalidate prior staging identity before
+            # mutating compact buffers so neither a failed dequant nor a subsequent
+            # fallback layer with compact=False can misread SM103-encoded scratch.
             metadata._csa2_staged_group = None
-            scratch.pop("_csa2_sm103_cd_token", None)
+            scratch["_csa2_stage_format"] = ("sm103", token)
             req_c = requests if requests.is_contiguous() else requests.contiguous()
             vis_c = visible if visible.is_contiguous() else visible.contiguous()
             torch.ops.trtllm.csa2_stage_compact_dedup_sm103(
@@ -8381,10 +8384,15 @@ def stage_selected_rows(
         )
         metadata._csa2_staged_slot = 1 - slot
         metadata._csa2_staged_group = token
-        scratch["_csa2_sm103_cd_token"] = token
         return
 
+    stage_format = scratch.get("_csa2_stage_format")
+    if isinstance(stage_format, tuple) and stage_format[0] == "sm103":
+        # An earlier layer wrote SM103-encoded tags/row_slots and skipped counts/refs;
+        # force fallback compaction so StageDequantKernel never reads SM103 scratch.
+        compact = True
     if compact:
+        scratch["_csa2_stage_format"] = ("fallback", token)
         _launch(
             ("stage_compact", fp8, has_main, premapped, device.index),
             lambda: ns.StageCompactKernel(fp8, has_main, premapped),

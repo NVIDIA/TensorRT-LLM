@@ -2889,6 +2889,41 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
     rf_bank = torch.cat([rf_pri.view(-1, 512), rf_ext.view(-1, 512)], dim=0)
     assert torch.equal(sm_bank[sm_idx[1]], rf_bank[rf_idx[1]])
 
+    # A fallback layer with compact=False sharing the same SM103-compacted scratch must
+    # recompact into fallback format rather than misreading SM103-encoded tags/row_slots.
+    scratch["counts"].fill_(1)
+    scratch["refs"].fill_(0)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False, raising=False
+        )
+        stage_selected_rows(
+            swa_pool,
+            swa_slots,
+            main_pool,
+            scratch["main_slots"],
+            meta,
+            scratch,
+            compact=False,
+            main_logical=main_logical,
+            main_mapping=(table, page_size, 1024, requests, visible),
+            kv_scale_orig_quant=quant,
+            kv_scale_quant_orig=deq,
+            q_scale_quant_orig=q_deq,
+            softmax_scale=0.125,
+            dedup=True,
+            bank_extra=count * 128,
+        )
+    fb_bank = torch.cat(
+        [
+            meta.swa_pool.view(torch.uint8).view(-1, 512),
+            meta.extra_pool.view(torch.uint8).view(-1, 512),
+        ],
+        dim=0,
+    )
+    assert torch.equal(meta.prepared_lens, rf_lens)
+    assert torch.equal(fb_bank[meta.prepared_indices[1]], rf_bank[rf_idx[1]])
+
     # Direct buffer extent rejection check: primary=[1, 127, 512] must be rejected, [1, 128, 512] ok.
     bad_primary = torch.empty((1, 127, 512), dtype=torch.float8_e4m3fn, device=device)
     ok_primary = torch.empty((1, 128, 512), dtype=torch.float8_e4m3fn, device=device)
