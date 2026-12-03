@@ -11,7 +11,9 @@ Run the same selected case on both nodes, with LLM_MODELS_ROOT set::
         python -m pytest stress_test/disaggregated/test_multinode.py \
         --output-dir=/path/to/results -sv
 
-Worker settings and phase timeouts come from each case's YAML.
+Worker settings and timeouts come from each case's YAML. All phases share
+one case budget, including reserved time for server teardown and log archival.
+A longer pytest timeout provides the outer safety limit.
 Node 0 owns the context worker, frontend and client; node 1 owns the generation
 worker. The nodes need HTTP and NIXL/UCX connectivity and a shared working
 filesystem for collecting all process logs.
@@ -101,6 +103,10 @@ class _StressConfig:
         data["stress"] = _Workload(**data["stress"])
         config = cls(**data)
         phases = {
+            "case",
+            "pytest",
+            "cleanup",
+            "coordination",
             "worker_startup",
             "frontend_startup",
             "stress",
@@ -113,21 +119,35 @@ class _StressConfig:
             type(value) is not int or value <= 0 for value in config.timeouts.values()
         ):
             raise ValueError("Timeouts must specify a positive integer for every phase")
+        if (
+            not 2 * 60 + config.timeouts["peer_completion"]
+            < config.timeouts["cleanup"]
+            < config.timeouts["case"]
+            < config.timeouts["pytest"]
+        ):
+            raise ValueError(
+                "Timeouts must reserve cleanup within case, with a longer pytest safety limit"
+            )
         return config
 
     @property
     def test_timeout(self) -> int:
-        # Include sequential readiness waits, both warmup requests, both completion
-        # waits, setup handshakes, writer shutdown, and an archival margin.
-        return (
-            sum(self.timeouts.values())
-            + self.timeouts["worker_startup"]
-            + self.timeouts["warmup"]
-            + self.timeouts["peer_completion"]
-            + 2 * 300
-            + 2 * 60
-            + 600
-        )
+        return self.timeouts["pytest"]
+
+
+@dataclass(frozen=True)
+class _TimeBudget:
+    deadline: float
+    timeouts: dict[str, int]
+
+    def timeout(self, phase: str) -> int:
+        remaining = int(self.deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Case work budget exhausted during {phase}; "
+                f"{self.timeouts['cleanup']}s reserved for cleanup"
+            )
+        return min(self.timeouts[phase], remaining)
 
 
 def _load_stress_config(test_name: str) -> _StressConfig:
@@ -221,9 +241,11 @@ class _Cluster:
     model_path: str
     artifacts: Path
     config: _StressConfig
+    budget: _TimeBudget
     succeeded: bool = False
 
     def check_local(self) -> None:
+        self.budget.timeout("case")
         for server in (self.worker, self.frontend):
             if server is not None:
                 from test_common.http_utils import fail_if_proc_died
@@ -236,6 +258,7 @@ class _Cluster:
         check_peer(self.connection)
 
     def check_logs(self) -> None:
+        self.budget.timeout("case")
         from defs.disaggregated.test_disaggregated import scan_logs_for_fatal_errors
 
         servers = [server for server in (self.worker, self.frontend) if server is not None]
@@ -250,6 +273,8 @@ class _Cluster:
 def disagg_cluster(
     request: pytest.FixtureRequest, output_dir: str, stress_config: _StressConfig
 ) -> Iterator[_Cluster]:
+    timeouts = stress_config.timeouts
+    budget = _TimeBudget(time.monotonic() + timeouts["case"] - timeouts["cleanup"], timeouts)
     from defs.common import resolve_llm_model_path
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
     from test_common.http_utils import wait_for_endpoint_ready
@@ -257,15 +282,23 @@ def disagg_cluster(
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
     rank, hosts = slurm_topology(os.environ)
-    timeouts = stress_config.timeouts
     model_path = resolve_llm_model_path(stress_config.model)
     test_name = re.sub(r"[^A-Za-z0-9._-]+", "_", request.node.name)[:200]
     artifacts = Path(output_dir) / "disagg-logs" / test_name
     artifacts.mkdir(parents=True, exist_ok=True)
     log_root = Path.cwd() / "disagg-logs"
     with (
-        peer_connection(rank, hosts[0], CONTROL_PORT, request.node.nodeid, log_root) as connection,
-        shared_log_directory(rank, connection, log_root) as work_dir,
+        peer_connection(
+            rank,
+            hosts[0],
+            CONTROL_PORT,
+            request.node.nodeid,
+            log_root,
+            timeout=budget.timeout("coordination"),
+        ) as connection,
+        shared_log_directory(
+            rank, connection, log_root, timeout=budget.timeout("coordination")
+        ) as work_dir,
     ):
         with log_writer_stack(
             rank, connection, work_dir, timeouts["peer_completion"], destination=artifacts
@@ -288,20 +321,29 @@ def disagg_cluster(
                     )
                 )
                 cluster = _Cluster(
-                    rank, hosts, connection, worker, None, model_path, artifacts, stress_config
+                    rank,
+                    hosts,
+                    connection,
+                    worker,
+                    None,
+                    model_path,
+                    artifacts,
+                    stress_config,
+                    budget,
                 )
                 assert worker.log_path is not None
                 generation_ready = False
 
                 def check_startup_peer() -> None:
                     nonlocal generation_ready
+                    budget.timeout("worker_startup")
                     allowed = b"R" if rank == 0 and not generation_ready else b""
                     if check_peer(connection, allowed=allowed):
                         generation_ready = True
 
                 wait_for_endpoint_ready(
                     f"http://127.0.0.1:{worker.port}/health",
-                    timeout=timeouts["worker_startup"],
+                    timeout=budget.timeout("worker_startup"),
                     server_proc=worker.proc,
                     check_files=[worker.log_path],
                     health_check=check_startup_peer,
@@ -309,7 +351,7 @@ def disagg_cluster(
                 if rank == 0:
                     if not generation_ready:
                         wait_for_signal(
-                            connection, b"R", timeouts["worker_startup"], cluster.check_local
+                            connection, b"R", budget.timeout("worker_startup"), cluster.check_local
                         )
                     cluster.frontend = servers.enter_context(
                         RemoteDisaggOpenAIServer(
@@ -319,17 +361,17 @@ def disagg_cluster(
                             env=_worker_env(stress_config),
                             log_path=str(work_dir / "disagg_server.log"),
                             wait_ready=False,
-                            server_start_timeout=timeouts["frontend_startup"],
+                            server_start_timeout=budget.timeout("frontend_startup"),
                         )
                     )
                     assert cluster.frontend.log_path is not None
                     wait_for_endpoint_ready(
                         f"http://127.0.0.1:{FRONTEND_PORT}/health",
-                        timeout=timeouts["frontend_startup"],
+                        timeout=budget.timeout("frontend_startup"),
                         server_proc=cluster.frontend.proc,
                         additional_server_procs=[(worker.proc, "Context worker")],
                         check_files=[cluster.frontend.log_path, worker.log_path],
-                        health_check=lambda: check_peer(connection),
+                        health_check=cluster.check,
                     )
                 else:
                     connection.sendall(b"R")
@@ -341,24 +383,13 @@ def disagg_cluster(
 
 def _run_stress_test(cluster: _Cluster) -> None:
     """Drive the configured stress load and post-stress server accuracy checks."""
-    timeouts = cluster.config.timeouts
+    budget = cluster.budget
     workload = cluster.config.stress
     if cluster.rank == 1:
         wait_for_signal(
             cluster.connection,
             b"D",
-            timeouts["warmup"]
-            + sum(
-                timeouts[phase]
-                for phase in (
-                    "worker_startup",
-                    "frontend_startup",
-                    "warmup",
-                    "stress",
-                    "accuracy",
-                    "post_stress_warmup",
-                )
-            ),
+            budget.timeout("case"),
             cluster.check_local,
         )
         cluster.check_local()
@@ -374,7 +405,13 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
 
     server = ServerConfig(host=cluster.hosts[0], port=FRONTEND_PORT)
-    assert warmup_inference(server.url, cluster.model_path, timeout=timeouts["warmup"])
+    for _ in range(2):
+        assert warmup_inference(
+            server.url,
+            cluster.model_path,
+            timeout=budget.timeout("warmup"),
+            num_warmup_requests=1,
+        )
     artifacts = cluster.artifacts / "aiperf"
     cmd = create_aiperf_command(
         cluster.model_path,
@@ -390,7 +427,7 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
     cmd.extend(workload.extra_args)
     assert run_aiperf_process(
-        cmd, time.time(), timeouts["stress"], server, health_check=cluster.check
+        cmd, time.time(), budget.timeout("stress"), server, health_check=cluster.check
     )
     enforce_aiperf_error_rate(
         str(artifacts),
@@ -409,18 +446,20 @@ def _run_stress_test(cluster: _Cluster) -> None:
         cluster.model_path,
         tokenizer,
         cluster.artifacts / "gsm8k",
-        timeout=timeouts["accuracy"],
+        timeout=budget.timeout("accuracy"),
     )
     assert warmup_inference(
         server.url,
         cluster.model_path,
-        timeout=timeouts["post_stress_warmup"],
+        timeout=budget.timeout("post_stress_warmup"),
         num_warmup_requests=1,
     )
     cluster.check()
     cluster.check_logs()
     cluster.connection.sendall(b"D")
-    wait_for_signal(cluster.connection, b"P", timeouts["peer_completion"], cluster.check_local)
+    wait_for_signal(
+        cluster.connection, b"P", budget.timeout("peer_completion"), cluster.check_local
+    )
 
 
 @pytest.mark.timeout(_load_stress_config("test_deepseek_v41_flash_1p1d_dep4").test_timeout)
