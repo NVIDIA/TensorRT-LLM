@@ -3234,6 +3234,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 f"k is None={k is None}, v is None={v is None}, "
                 f"latent_cache is None={latent_cache is None}.")
 
+        is_helix_generation = (metadata._helix_runtime is not None
+                               and metadata.num_contexts == 0)
+        if softmax_stats_tensor is not None and not is_helix_generation:
+            raise NotImplementedError(
+                "FlashInfer returns softmax statistics only for HELIX generation."
+            )
+
         # Query
         q = q.view(-1, self.num_heads, self.head_dim)
 
@@ -3323,7 +3330,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 f"KV cache dtype {kv_cache.dtype} does not match k/v dtype {k.dtype}/{v.dtype}"
             )
 
-            if metadata._helix_runtime is not None and num_contexts == 0:
+            if is_helix_generation:
                 append_helix_kv_cache(
                     k, v, kv_cache, metadata.batch_indices, metadata.positions,
                     metadata.get_paged_kv_indices_for_layer(self.layer_idx),
@@ -3341,8 +3348,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                     kv_last_page_len=metadata.paged_kv_last_page_len,
                     kv_layout=metadata.kv_layout)
 
-        if (softmax_stats_tensor is not None
-                or (metadata._helix_runtime is not None and num_contexts == 0)):
+        if is_helix_generation:
             plan = metadata.plan(
                 self.num_heads,
                 self.num_kv_heads,

@@ -87,6 +87,116 @@ def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
     return stats[..., 0] + stats[..., 1].log()
 
 
+@pytest.mark.parametrize("num_contexts, attention_window_size", [
+    pytest.param(0, None, id="decode"),
+    pytest.param(0, 4, id="decode-window"),
+    pytest.param(1, None, id="mixed"),
+])
+@torch.inference_mode()
+def test_softmax_statistics_require_helix_generation(
+        num_contexts: int, attention_window_size: Optional[int]) -> None:
+    num_heads, num_kv_heads, head_dim, page_size = 4, 2, 128, 32
+    sequence_lengths = [3, 1] if num_contexts else [1, 1]
+    num_rows = sum(sequence_lengths)
+    request_ids = [0, 1]
+    cached_tokens = 4
+    mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=128,
+                      enable_block_reuse=False,
+                      host_cache_size=0),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=page_size,
+        max_seq_len=64,
+        max_batch_size=2,
+        mapping=mapping,
+        dtype=tensorrt_llm.bindings.DataType.BF16,
+    )
+    try:
+        manager.add_dummy_requests(
+            request_ids,
+            [cached_tokens + length for length in sequence_lengths])
+        metadata = FlashInferAttentionMetadata(
+            seq_lens=torch.tensor(sequence_lengths, dtype=torch.int32),
+            num_contexts=num_contexts,
+            request_ids=request_ids,
+            max_num_requests=2,
+            max_num_tokens=num_rows,
+            kv_cache_manager=manager,
+            kv_cache_params=KVCacheParams(
+                use_cache=True, num_cached_tokens_per_seq=[cached_tokens] * 2),
+            mapping=mapping,
+            kv_layout="HND",
+        )
+        with model_extra_attrs({}):
+            metadata.prepare()
+        cache = manager.get_buffers(0, kv_layout=metadata.kv_layout)
+        assert cache is not None
+        cache.normal_(generator=generator)
+        expected_cache = cache.clone()
+        query = torch.randn((num_rows, num_heads * head_dim),
+                            dtype=torch.bfloat16,
+                            device="cuda",
+                            generator=generator)
+        key = torch.randn((num_rows, num_kv_heads * head_dim),
+                          dtype=torch.bfloat16,
+                          device="cuda",
+                          generator=generator)
+        value = torch.randn(key.shape,
+                            dtype=torch.bfloat16,
+                            device="cuda",
+                            generator=generator)
+        statistics = torch.full((num_rows, num_heads, 2),
+                                float("nan"),
+                                device="cuda")
+        attention = FlashInferAttention(layer_idx=0,
+                                        num_heads=num_heads,
+                                        head_dim=head_dim,
+                                        num_kv_heads=num_kv_heads,
+                                        flashinfer_backend="fa2")
+        with mock.patch(
+                "tensorrt_llm._torch.attention.backends.flashinfer._append_paged_kv_cache",
+                wraps=flashinfer_backend._append_paged_kv_cache
+        ) as append, pytest.raises(NotImplementedError,
+                                   match="only for HELIX generation"):
+            attention.forward(query,
+                              key,
+                              value,
+                              metadata,
+                              forward_args=AttentionForwardArgs(
+                                  softmax_stats_tensor=statistics,
+                                  attention_window_size=attention_window_size))
+        append.assert_not_called()
+        torch.testing.assert_close(cache, expected_cache, atol=0, rtol=0)
+        assert torch.isnan(statistics).all()
+
+        output = attention.forward(query,
+                                   key,
+                                   value,
+                                   metadata,
+                                   attention_window_size=attention_window_size)
+        assert output.shape == (num_rows, num_heads * head_dim)
+        assert torch.isfinite(output).all()
+        row = 0
+        for length, pages in zip(sequence_lengths,
+                                 manager.get_batch_cache_indices(request_ids)):
+            for offset in range(length):
+                position = cached_tokens + offset
+                page, slot = pages[position // page_size], position % page_size
+                expected_cache[page, 0, :, slot].copy_(key[row].view(
+                    num_kv_heads, head_dim))
+                expected_cache[page, 1, :, slot].copy_(value[row].view(
+                    num_kv_heads, head_dim))
+                row += 1
+        torch.testing.assert_close(cache, expected_cache, atol=0, rtol=0)
+    finally:
+        manager.shutdown()
+
+
 @skip_pre_blackwell
 @pytest.mark.parametrize("scenario", [
     pytest.param(_HelixCase(rank=0, position=64), id="active"),
