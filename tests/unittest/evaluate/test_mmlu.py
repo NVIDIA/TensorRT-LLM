@@ -137,3 +137,8 @@ def test_mmlu_compute_score_handles_partial_and_empty_subjects_without_nan_warni
     assert partial_score == 100.0
     assert empty_score == 0.0
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    with pytest.raises(ValueError, match="subjects"):
+        evaluator.compute_score([fake_output], ["A"])
+    with pytest.raises(ValueError, match="subjects"):
+        evaluator.compute_score([fake_output], ["A"], None)

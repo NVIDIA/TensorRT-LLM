@@ -270,6 +270,10 @@ class MMLU(Evaluator):
                       references: List[str],
                       subjects: Optional[List[str]] = None) -> float:
         if subjects is None:
+            if outputs or references:
+                raise ValueError(
+                    "subjects must be provided when outputs or references are "
+                    "non-empty.")
             subjects = []
         subject_corrections = {
             key: []
