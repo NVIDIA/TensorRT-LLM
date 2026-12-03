@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import types
 from unittest.mock import Mock
 
@@ -55,8 +56,6 @@ IDENTITY = {"version": 1, "parts": {"target_manifest": "1" * 64, "kv_cache_scale
 
 
 def _digest(identity: dict) -> str:
-    import json
-
     return hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -215,12 +214,15 @@ def _bare_model(worker=None):
 
 
 def test_loaded_workers_compute_the_same_identity_and_detect_changed_scales(tmp_path):
-    for name in (
-        "config.json",
-        "hf_quant_config.json",
-        "model.safetensors.index.json",
-        "tokenizer.json",
-    ):
+    recipe = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+        "ignore": ["lm_head"],
+    }
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"quantization_config": recipe}))
+    for name in ("model.safetensors.index.json", "tokenizer.json"):
         (tmp_path / name).write_text("{}")
     drafter = tmp_path / "drafter"
     drafter.mkdir()
@@ -274,6 +276,19 @@ def test_loaded_workers_compute_the_same_identity_and_detect_changed_scales(tmp_
         PeerRegistrar.validate_cache_identity_compatible(
             _rank_info(sender), _rank_info(worker_identity(4.0))
         )
+
+    changed_recipe = {**recipe, "ignore": ["lm_head", "model.layers.*.self_attn.*"]}
+    config.write_text(json.dumps({"quantization_config": changed_recipe}))
+    with pytest.raises(ValueError, match=r"\['target_manifest'\]"):
+        PeerRegistrar.validate_cache_identity_compatible(
+            _rank_info(sender), _rank_info(worker_identity(2.0))
+        )
+
+    # The matching sidecar overrides the differing inline recipe on the receiving worker.
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps(recipe))
+    PeerRegistrar.validate_cache_identity_compatible(
+        _rank_info(sender), _rank_info(worker_identity(2.0))
+    )
 
 
 def _generation_request(record):
