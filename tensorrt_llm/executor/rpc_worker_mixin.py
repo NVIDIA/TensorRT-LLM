@@ -24,7 +24,7 @@ from ..llmapi.utils import logger_debug
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
-from .utils import ErrorResponse, RequestError
+from .utils import ErrorResponse, RequestError, event_loop_terminated_message
 
 
 class RpcWorkerMixin:
@@ -279,7 +279,7 @@ class RpcWorkerMixin:
         ]
         if not client_ids:
             return
-        error_msg = f"Event loop terminated with error: {error}"
+        error_msg = event_loop_terminated_message(error)
         logger.error_once(
             f"Failing RPC requests after executor error: {error}",
             key=("rpc-executor-error", id(self.engine), error_msg),

@@ -33,6 +33,7 @@ from tensorrt_llm.executor.utils import (
     EngineDeadError,
     RequestError,
     context_length_exceeded_message,
+    event_loop_terminated_message,
 )
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
 from tensorrt_llm.serve import openai_server as openai_server_module
@@ -645,9 +646,13 @@ def test_chat_stream_cancelled_by_a_disconnect_logs_no_error(monkeypatch, server
     ("failure", "client_message"),
     [
         (EngineDeadError(RuntimeError("worker rank 3 (pid 4242) exited")), "Internal server error"),
+        (
+            RequestError(event_loop_terminated_message(RuntimeError("rank 3 (pid 4242) died"))),
+            "Internal server error",
+        ),
         (RequestError("worker rank 3 (pid 4242) rejected the request"), None),
     ],
-    ids=["internal_failure", "request_error"],
+    ids=["internal_failure", "engine_failure", "request_error"],
 )
 def test_chat_stream_logs_a_failure_and_ends_with_an_error_event(
     monkeypatch, server_logger, failure, client_message, route, steps
@@ -655,7 +660,8 @@ def test_chat_stream_logs_a_failure_and_ends_with_an_error_event(
     """A failed generation is logged, and the stream ends with an error event and [DONE].
 
     A completion stream ends the same way, because HTTP 200 was already sent. The event carries
-    a request error's message, and a generic message for an internal failure.
+    a request error's message, and a generic message for an internal failure, including the
+    RequestError every pending request fails with when the executor's event loop dies.
     """
 
     async def run():

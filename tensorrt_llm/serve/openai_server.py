@@ -50,7 +50,8 @@ from tensorrt_llm.executor.request import (DEFAULT_REQUEST_PRIORITY,
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          RequestError,
-                                         is_context_length_exceeded_message)
+                                         is_context_length_exceeded_message,
+                                         is_event_loop_terminated_message)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
@@ -381,14 +382,17 @@ def _stop_after_first_tool_call(sampling_params: SamplingParams,
 def _stream_error_event(error: Exception) -> str:
     """Return the SSE error event for a stream whose request failed.
 
-    The object carries the message of a RequestError, which the executor
-    reports for this request alone. Any other exception is an internal failure
-    whose text can hold internal detail, such as a dead worker's rank and
+    The object carries the message of a RequestError the executor reports for
+    this request alone. Any other failure, including the RequestError every
+    pending request fails with when the executor's event loop dies, is internal
+    and its text can hold internal detail, such as a dead worker's rank and
     process ID: the client receives a generic message, and the caller logs the
     exception.
     """
-    message = (str(error)
-               if isinstance(error, RequestError) else "Internal server error")
+    message = str(error)
+    if (not isinstance(error, RequestError)
+            or is_event_loop_terminated_message(message)):
+        message = "Internal server error"
     error_data = json.dumps({
         "error": {
             "message": message,
