@@ -147,14 +147,14 @@ node's ranks are not in the deployment (check `--rejoin-node`, `--nodes` and the
   received nothing runs again as submitted. A streaming request whose client received tokens continues as a new
   request whose prompt is the original prompt plus the tokens already sent, with `max_tokens` and `min_tokens` reduced
   by them, so the client's stream goes on with only new tokens and finishes normally. That holds when the request
-  has one sequence (`n` and `best_of` are 1, no beam search) and uses no guided decoding, logits processor, prompt
-  logprobs, context or generation logits, routed experts or additional model outputs, and has no multimodal input and
-  no disaggregated parameters. Any other request that already streamed output cannot continue: it fails with HTTP 503
-  and the error code `rank_failure`, or its started stream ends with an error event of that code, and the client
-  discards the output and sends the request again. A request that was resubmitted runs again after each later rank
-  failure, except a disaggregated request, which runs again once. On `/v1/messages` the response is HTTP 503 with the
-  error type `overloaded_error` (not the 529 that Anthropic's API uses for that type), and a started stream's error
-  event has that type.
+  has one sequence (`n` and `best_of` are 1, no beam search) and uses no guided decoding, logits processor, logprobs,
+  prompt logprobs, context or generation logits, routed experts or additional model outputs, and has no multimodal input
+  and no disaggregated parameters. Any other request that already streamed output cannot continue: it fails with
+  HTTP 503 and the error code `rank_failure`, or its started stream ends with an error event of that code, and the
+  client discards the output and sends the request again. A request that was resubmitted runs again after each later
+  rank failure, except a disaggregated request, which runs again once. On `/v1/messages` the response is HTTP 503
+  with the error type `overloaded_error` (not the 529 that Anthropic's API uses for that type), and a started stream's
+  error event has that type.
 - Requests with `n > 1`, `best_of > 1` or `use_beam_search` are rejected with HTTP 400.
 - `GET /health` answers 200 while the deployment serves, degraded or not. Once the deployment cannot recover, the
   server starts shutting down after its next status refresh (once a second) and store read (up to 1 s), so about 2 s

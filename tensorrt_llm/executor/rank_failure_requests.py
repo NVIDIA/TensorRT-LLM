@@ -53,7 +53,9 @@ def can_continue(request: "GenerationRequest") -> bool:
 
     A continuation is a new request whose prompt is the prompt plus the tokens the client
     received. That holds a streaming request with one sequence; it does not hold the state of
-    beams, grammars or logits processors, prompt outputs, or multimodal and disaggregated inputs.
+    beams, grammars or logits processors, the cumulative log probability that logprobs report
+    (a continuation's restarts at 0 and replaces the client's), prompt outputs, or multimodal
+    and disaggregated inputs.
     """
     params = request.sampling_params
     return (
@@ -64,6 +66,7 @@ def can_continue(request: "GenerationRequest") -> bool:
         and not params._decoder_output_token_prefix
         and params.guided_decoding is None
         and params.logits_processor is None
+        and params.logprobs is None
         and params.prompt_logprobs is None
         and not params.return_context_logits
         and not params.return_generation_logits
