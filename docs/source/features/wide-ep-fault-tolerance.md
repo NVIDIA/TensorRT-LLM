@@ -158,7 +158,7 @@ node's ranks are not in the deployment (check `--rejoin-node`, `--nodes` and the
 - No replacement of a `given_up` rank starts automatically. A rank is given up when its replacements failed 3 times
   in a row, when a replacement cannot start at all (exit status 78, for example because its TensorRT-LLM version or
   checkpoint differs from the deployment's), when its GPU stays in use or a killed replacement does not end for
-  10 min, or when its node supervisor is gone. A node's ranks return to `pending` once its supervisor is started
+  30 min, or when its node supervisor is gone. A node's ranks return to `pending` once its supervisor is started
   again. Until then, requests pinned to such a rank (`attention_dp_rank` without `attention_dp_relax`) fail with HTTP
   400. Requests pinned to a `pending` rank fail with HTTP 503 `rank_failure`. A streamed request has already
   received HTTP 200, so it gets an error event instead, without an error code for a `given_up` rank.
@@ -232,7 +232,7 @@ record was read, and `last_change_pause_seconds` once a membership change ended.
 - After a failure, serving pauses until the survivors have removed the failed ranks, and their output throughput is
   lower while degraded, because each survivor carries more requests. A rejoin pauses serving again for one membership
   change.
-- A replacement takes minutes to rejoin, and one with no startup progress for 10 min is killed and retried. A rank
+- A replacement takes minutes to rejoin, and one with no startup progress for 30 min is killed and retried. A rank
   whose replacements fail 3 times in a row is given up. A failure before the deployment first serves ends it.
 - Fault tolerance lowers throughput while no rank fails.
 - Fault tolerance runs only the fence path of the NVLink one-sided all-to-all. With a BF16 combine, the default
