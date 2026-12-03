@@ -35,11 +35,11 @@ converge towards a balanced placement, and a round on unchanged traffic moves al
 With ``min_round_gain`` a round whose plan lowers the planner's estimate (slowest rank over the
 mean, averaged over layers) by fewer percentage points moves nothing. With ``decay < 1`` the
 counters are scaled by it after every round, moved or not, so later rounds follow recent traffic.
-By default the planner also runs online drift-aware load tracking on rank 0
-(``OnlineDriftConfig``): per-check-interval counter increments are exponentially smoothed
-(``step_ema``) and extrapolated along their round-to-round distribution delta (``drift_alpha``),
-requiring zero offline calibration files. Optional post-freeze re-adaptation (``max_readapts > 0``)
-watches EP-wide live-row shifts after freeze and re-opens bounded placement rounds when load shifts.
+By default the planner also applies first-order distribution drift extrapolation on rank 0
+(``OnlineDriftConfig.drift_alpha``) across multi-round updates while preserving the configured
+``decay`` and ``min_rows`` counter semantics; opt-in per-round increment EMA (``step_ema``) and
+post-freeze re-adaptation (``max_readapts > 0``, watching the EP sum of per-rank mean live rows per
+counted forward) are configured through ``OnlineDriftConfig``.
 With a large ``max_migrations``, no ``deadline_step`` and ``min_pos >= 2`` (a request's first
 decode step never counts) the placement follows the served decode traffic for the whole run;
 ``count_every_steps`` then counts one forward in that many, to keep the per-step host work of the
@@ -142,18 +142,34 @@ class RouteCounters(NamedTuple):
     row_offset: int  # the launch's first row in the forward
 
 
+def _require_int(name: str, value: object, minimum: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{_LOG} {name} must be an int >= {minimum}, got {value!r}")
+
+
 @dataclasses.dataclass(frozen=True)
 class OnlineDriftConfig:
     """Typed parameters for online drift-aware load tracking and optional post-freeze re-adaptation.
 
-    ``step_ema`` exponentially averages per-check-interval counter increments on rank 0 (``0.0``
-    disables EMA and uses the raw counters directly). ``drift_alpha`` extrapolates each layer's
-    normalized routing distribution one step along its round-to-round delta (``0.0`` disables
-    extrapolation). ``max_readapts > 0`` monitors post-freeze EP-wide live-row shifts and re-opens
-    bounded placement rounds when load moves outside ``(readapt_ratio_low, readapt_ratio_high)``.
+    Attributes:
+        step_ema: Opt-in per-planned-round exponential smoothing factor over counter increments on
+            rank 0 (``0.0`` disables EMA and plans directly on the decayed counters).
+        drift_alpha: First-order extrapolation gain applied to each layer's round-to-round
+            normalized routing distribution delta (``0.0`` disables extrapolation).
+        max_readapts: Maximum number of post-freeze re-adaptation windows (``0`` disables
+            post-freeze monitoring).
+        readapt_cooldown_steps: Steps after freeze (or frozen restart) before the first post-freeze
+            live-row ratio check.
+        readapt_check_interval: Steps between subsequent post-freeze live-row ratio checks.
+        readapt_ratio_high: Upper ratio of post-freeze EP mean live rows per counted forward to the
+            frozen baseline that triggers re-adaptation (must be > 1).
+        readapt_ratio_low: Lower ratio of post-freeze EP mean live rows per counted forward to the
+            frozen baseline that triggers re-adaptation (must be in (0, 1)).
+        readapt_min_window_steps: Minimum step span of a re-opened re-adaptation window before its
+            deadline refreezes placement.
     """
 
-    step_ema: float = 0.5
+    step_ema: float = 0.0
     drift_alpha: float = 0.4
     max_readapts: int = 0
     readapt_cooldown_steps: int = 48
@@ -167,16 +183,9 @@ class OnlineDriftConfig:
             raise ValueError(f"{_LOG} step_ema must be in [0, 1), got {self.step_ema}")
         if not (math.isfinite(self.drift_alpha) and self.drift_alpha >= 0.0):
             raise ValueError(f"{_LOG} drift_alpha must be >= 0, got {self.drift_alpha}")
-        if self.max_readapts < 0:
-            raise ValueError(f"{_LOG} max_readapts must be >= 0, got {self.max_readapts}")
-        if self.readapt_cooldown_steps < 1:
-            raise ValueError(
-                f"{_LOG} readapt_cooldown_steps must be >= 1, got {self.readapt_cooldown_steps}"
-            )
-        if self.readapt_check_interval < 1:
-            raise ValueError(
-                f"{_LOG} readapt_check_interval must be >= 1, got {self.readapt_check_interval}"
-            )
+        _require_int("max_readapts", self.max_readapts, 0)
+        _require_int("readapt_cooldown_steps", self.readapt_cooldown_steps, 1)
+        _require_int("readapt_check_interval", self.readapt_check_interval, 1)
         if not (math.isfinite(self.readapt_ratio_high) and self.readapt_ratio_high > 1.0):
             raise ValueError(
                 f"{_LOG} readapt_ratio_high must be > 1, got {self.readapt_ratio_high}"
@@ -185,10 +194,7 @@ class OnlineDriftConfig:
             raise ValueError(
                 f"{_LOG} readapt_ratio_low must be in (0, 1), got {self.readapt_ratio_low}"
             )
-        if self.readapt_min_window_steps < 1:
-            raise ValueError(
-                f"{_LOG} readapt_min_window_steps must be >= 1, got {self.readapt_min_window_steps}"
-            )
+        _require_int("readapt_min_window_steps", self.readapt_min_window_steps, 1)
 
     @property
     def uses_ema(self) -> bool:
@@ -245,45 +251,54 @@ class _OnlineLoadTracker:
         self._prev_glob = None
         self._prev_prob.clear()
 
-    def observe(self, glob: np.ndarray) -> None:
-        """Fold the newly counted routes since the previous check into the per-layer EMA."""
+    def preview_ema(self, glob: np.ndarray) -> Optional[np.ndarray]:
+        """Compute the updated per-layer EMA for a candidate round without mutating tracker state."""
         if not self.uses_ema:
-            return
+            return None
         if self._prev_glob is None:
             delta = glob.astype(np.float64)
         else:
             delta = np.maximum(glob - self._prev_glob, 0).astype(np.float64)
-        self._prev_glob = glob.copy()
-        if delta.any():
-            if self._ema is None:
-                self._ema = delta
-            else:
-                self._ema = self.config.step_ema * self._ema + delta
+        if not delta.any():
+            return self._ema
+        if self._ema is None:
+            return delta
+        return self.config.step_ema * self._ema + delta
 
     def layer_load(
-        self, layer_index: int, num_experts: int, glob: np.ndarray
+        self,
+        layer_index: int,
+        num_experts: int,
+        glob: np.ndarray,
+        ema: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-        """Return ``(effective_load, cur_prob)`` for planning ``layer_index``."""
-        if self.uses_ema and self._ema is not None:
-            ema_row = self._ema[layer_index, :num_experts]
-            raw = ema_row if ema_row.any() else glob[layer_index, :num_experts].astype(np.float64)
+        """Return ``(effective_load, cur_prob)`` for planning ``layer_index``.
+
+        Always returns a freshly owned float64 array so planners cannot mutate ``self._ema``."""
+        src_ema = self._ema if ema is None else ema
+        if self.uses_ema and src_ema is not None:
+            ema_row = src_ema[layer_index, :num_experts]
+            if ema_row.any():
+                raw = ema_row.copy()
+            else:
+                raw = glob[layer_index, :num_experts].astype(np.float64)
         else:
             raw = glob[layer_index, :num_experts].astype(np.float64)
         if not raw.any():
             return raw, None
         return predict_drifted_load(raw, self._prev_prob.get(layer_index), self.config.drift_alpha)
 
-    def on_counters_decayed(self, decayed_glob: Optional[np.ndarray], decay: float = 1.0) -> None:
-        """Synchronize the baseline snapshot and EMA weight with the post-decay counters."""
-        if not self.uses_ema:
-            return
-        if decayed_glob is not None:
-            self._prev_glob = decayed_glob
-        if decay < 1.0 and self._ema is not None:
-            self._ema = self._ema * decay
-
-    def commit_probs(self, next_prob: Dict[int, np.ndarray]) -> None:
-        """Record the normalized distributions observed in a completed planning round."""
+    def commit_round(
+        self,
+        ema_next: Optional[np.ndarray],
+        post_round_glob: np.ndarray,
+        next_prob: Dict[int, np.ndarray],
+    ) -> None:
+        """Commit EMA, post-decay counter baseline, and layer distributions after a round."""
+        if self.uses_ema:
+            if ema_next is not None:
+                self._ema = ema_next
+            self._prev_glob = post_round_glob.copy()
         if self.uses_drift and next_prob:
             self._prev_prob.update(next_prob)
 
@@ -291,6 +306,12 @@ class _OnlineLoadTracker:
 # ----------------------------------------------------------------------------------- schedule
 
 NONE, CHECK, LAST = 0, 1, 2
+
+
+def _advance_boundary(step: int, anchor: int, interval: int) -> int:
+    """First grid point ``anchor + k * interval`` strictly past ``step``."""
+    k = (step - anchor) // interval + 1
+    return anchor + k * interval
 
 
 def schedule_action(
@@ -302,8 +323,7 @@ def schedule_action(
     if settings.deadline_step is not None and step >= settings.deadline_step:
         return LAST, next_check
     if step >= next_check:
-        k = (step - settings.start_step) // settings.interval_steps + 1
-        return CHECK, settings.start_step + k * settings.interval_steps
+        return CHECK, _advance_boundary(step, settings.start_step, settings.interval_steps)
     return NONE, next_check
 
 
@@ -471,7 +491,7 @@ def target_copies(lam: np.ndarray, weight: _Weight, ep_size: int, total_slots: i
     the coldest experts, which are rarely active. Deterministic."""
     lam = np.asarray(lam, dtype=np.float64)
     copies = np.ones(lam.size, dtype=np.int64)
-    per_copy = np.asarray(weight(lam), dtype=np.float64)
+    per_copy = np.array(weight(lam), dtype=np.float64, copy=True)
     total = float(per_copy.sum())
     bound = max(total / ep_size, float(per_copy.max()))
     for _ in range(total_slots - lam.size):
@@ -598,8 +618,11 @@ def plan_layer_swaps(
         # shift[p, i, j]: load moving from rank his[p] to rank los[p] by swapping slots i and j; the
         # first best pair in (heavy, light, i, j) order wins.
         shift = weight[his][:, :, None] - weight[los][:, None, :]
+        load_hi = loads[his][:, None, None]
+        load_lo = loads[los][:, None, None]
+        relief = load_hi - np.maximum(load_hi - shift, load_lo + shift)
         rem = gap[pair_hi, pair_lo][:, None, None] - shift
-        ok = (shift > thr) & (rem > thr)
+        ok = relief > thr
         if holds is not None:
             # A copy may not join a rank that already holds its expert.
             ok &= (~holds[los[:, None], experts[his]])[:, :, None] & (
@@ -740,12 +763,17 @@ class WarmupPlacementController:
 
     Collectives of a round run in the same order on every rank: counter allreduce, live-row
     allreduce (``planner="cost"``), plan broadcast, prepare vote, checksum allreduce (first round),
-    slot transfers, failure count, counter peak. The round's device buffers are reserved before the
-    vote, and a rank-local error before it skips the round everywhere; after the vote errors are
-    fatal.
+    slot transfers, failure count, counter peak, retained-rows allreduce (``decay < 1``), and
+    post-decay histogram reduce to rank 0 (``decay < 1`` with EMA enabled). On freeze with
+    readaptation armed, ``_freeze`` reduces the baseline live-row mean to rank 0, and each
+    post-freeze readaptation check reduces the current live-row mean to rank 0 and broadcasts the
+    reopen decision. The round's device buffers are reserved before the vote, and a rank-local error
+    before it skips the round everywhere; after the vote errors are fatal.
 
     ``num_target_layers``: the target model's decoder layers, or None when unknown; a ``"main"``
-    layer at or past it is a draft (MTP) layer."""
+    layer at or past it is a draft (MTP) layer.
+    ``drift_config``: optional ``OnlineDriftConfig`` for drift extrapolation, opt-in per-round EMA,
+    and post-freeze readaptation (defaults to ``OnlineDriftConfig()``)."""
 
     def __init__(
         self,
@@ -999,6 +1027,7 @@ class WarmupPlacementController:
             if (
                 self.frozen
                 and self._can_readapt()
+                and self._step >= 0
                 and self._step % self.settings.count_every_steps == 0
             ):
                 self._post_freeze_rows.append(real_rows_of(requests, draft_len))
@@ -1048,50 +1077,53 @@ class WarmupPlacementController:
         self._mask_slot = (self._mask_slot + 1) % len(self._mask_ring)
 
     # ------------------------------------------------------------------ schedule
+    def _mean_live_rows_ep(self, samples: Sequence[int]) -> Optional[float]:
+        """Sum of per-rank mean live rows per counted forward on rank 0 (None on other ranks)."""
+        from mpi4py import MPI
+
+        assert self._comm is not None
+        local = float(np.mean(samples)) if samples else 0.0
+        tot = self._comm.reduce(local, op=MPI.SUM, root=0)
+        return None if tot is None else float(tot)
+
     def _next_action(self, step: int) -> int:
         if self._readapt_deadline is not None:
             if step >= self._readapt_deadline:
                 return LAST
             if step >= self._next_check:
                 anchor = self._counting_since if self._counting_since is not None else step
-                k = (step - anchor) // self.settings.interval_steps + 1
-                self._next_check = anchor + k * self.settings.interval_steps
+                self._next_check = _advance_boundary(step, anchor, self.settings.interval_steps)
                 return CHECK
             return NONE
         action, self._next_check = schedule_action(self.settings, step, self._next_check)
         return action
 
     def _maybe_readapt(self, step: int) -> None:
-        """Re-open placement rounds when EP-wide live rows shift past the configured bounds."""
+        """Re-open placement rounds when EP mean live rows per counted forward shift past bounds."""
         if (
             not self._can_readapt()
             or self._next_readapt_check is None
             or step < self._next_readapt_check
-            or self._comm is None
-            or self._hist is None
-            or self._flag is None
         ):
             return
-        from mpi4py import MPI
+        assert self._comm is not None and self._hist is not None and self._flag is not None
 
-        interval = self.drift_config.readapt_check_interval
-        k = (step - self._next_readapt_check) // interval + 1
-        self._next_readapt_check += k * interval
-        cur_local = float(np.mean(self._post_freeze_rows)) if self._post_freeze_rows else 0.0
-        cur_tot = self._comm.reduce(cur_local, op=MPI.SUM, root=0)
+        self._next_readapt_check = _advance_boundary(
+            step, self._next_readapt_check, self.drift_config.readapt_check_interval
+        )
+        cur_tot = self._mean_live_rows_ep(self._post_freeze_rows)
         trigger = False
         ratio = 0.0
-        if (
-            self.ep_rank == 0
-            and self._frozen_ep_rows > 0.0
-            and cur_tot is not None
-            and cur_tot > 0.0
-        ):
-            ratio = float(cur_tot) / self._frozen_ep_rows
-            trigger = (
-                ratio >= self.drift_config.readapt_ratio_high
-                or ratio <= self.drift_config.readapt_ratio_low
-            )
+        if self.ep_rank == 0 and cur_tot is not None and cur_tot > 0.0:
+            if self._frozen_ep_rows <= 0.0:
+                ratio = math.inf
+                trigger = True
+            else:
+                ratio = cur_tot / self._frozen_ep_rows
+                trigger = (
+                    ratio >= self.drift_config.readapt_ratio_high
+                    or ratio <= self.drift_config.readapt_ratio_low
+                )
         if not self._comm.bcast(trigger, root=0):
             return
         self._readapt_count += 1
@@ -1110,11 +1142,11 @@ class WarmupPlacementController:
             self.drift_config.readapt_min_window_steps, 3 * self.settings.interval_steps
         )
         self._next_readapt_check = None
-        if self.ep_rank == 0:
+        if self.ep_rank == 0 and cur_tot is not None:
             logger.info(
-                f"{_LOG} concurrency shift detected at step {step} "
-                f"(EP rows {self._frozen_ep_rows:.0f} -> {float(cur_tot):.0f}, ratio={ratio:.2f}x): "
-                f"re-adapting placement (readapt #{self._readapt_count}, "
+                f"{_LOG} live-row shift detected at step {step} "
+                f"(EP mean rows/forward {self._frozen_ep_rows:.0f} -> {cur_tot:.0f}, "
+                f"ratio={ratio:.2f}x): re-adapting placement (readapt #{self._readapt_count}, "
                 f"deadline={self._readapt_deadline})"
             )
 
@@ -1147,7 +1179,9 @@ class WarmupPlacementController:
         self._step = -1
         if self.frozen:
             if self._can_readapt() and self._next_readapt_check is not None:
-                self._next_readapt_check = self.drift_config.readapt_cooldown_steps
+                self._next_readapt_check = max(
+                    self.settings.start_step, self.drift_config.readapt_cooldown_steps
+                )
                 self._post_freeze_rows.clear()
             return
         assert self._flag is not None and self._hist is not None
@@ -1159,7 +1193,7 @@ class WarmupPlacementController:
         self._next_check = self.settings.start_step + self.settings.interval_steps
         if self._readapt_deadline is not None and prev_step >= 0:
             first_unrun = max(self.settings.start_step, prev_step + 1)
-            remaining = max(1, self._readapt_deadline - first_unrun)
+            remaining = max(0, self._readapt_deadline - first_unrun)
             self._readapt_deadline = self.settings.start_step + remaining
         self._rows_at_last_round = 0
         self._tracker.reset()
@@ -1176,8 +1210,6 @@ class WarmupPlacementController:
         local = self._hist.cpu().numpy().astype(np.int64)
         glob = np.empty_like(local)
         self._comm.Allreduce(local, glob, op=MPI.SUM)
-        if self.ep_rank == 0:
-            self._tracker.observe(glob)
         first = self.layers[0]
         rows = int(glob[0, : first.num_experts].sum()) // max(1, first.top_k)
         fresh = rows - self._rows_at_last_round
@@ -1199,14 +1231,18 @@ class WarmupPlacementController:
         self._check_movable(step)
         cost = self._cost_inputs(step, glob) if self.settings.planner == "cost" else None
         plan, note = None, ""
+        ema_next: Optional[np.ndarray] = None
         next_prob: Dict[int, np.ndarray] = {}
         if self.ep_rank == 0:
+            ema_next = self._tracker.preview_ema(glob)
             plan, before, after = [], 0.0, 0.0
             for layer in self.layers:
                 if not layer.movable:
                     plan.append(None)
                     continue
-                load, cur_prob = self._tracker.layer_load(layer.index, layer.num_experts, glob)
+                load, cur_prob = self._tracker.layer_load(
+                    layer.index, layer.num_experts, glob, ema=ema_next
+                )
                 if cur_prob is None:
                     # Without counts every expert ties, and the copies would go to the lowest ids.
                     plan.append(None)
@@ -1256,10 +1292,9 @@ class WarmupPlacementController:
         if plan is None:
             decayed_glob = self._decay_counters(rows, local)
             if self.ep_rank == 0:
-                # Use configured settings.decay for float64 EMA forgetting (decoupled from int32
-                # overflow halving); decayed_glob already matches the exact post-decay counter base.
-                self._tracker.on_counters_decayed(decayed_glob, decay=self.settings.decay)
-                self._tracker.commit_probs(next_prob)
+                self._tracker.commit_round(
+                    ema_next, glob if decayed_glob is None else decayed_glob, next_prob
+                )
             logger.info(
                 f"{_LOG} step {step}: the plan gains less than {self.settings.min_round_gain} "
                 f"points; the placement stays, {(time.perf_counter() - t0) * 1e3:.0f} ms{note}"
@@ -1275,8 +1310,9 @@ class WarmupPlacementController:
         moved, nbytes = applied
         decayed_glob = self._decay_counters(rows, local)
         if self.ep_rank == 0:
-            self._tracker.on_counters_decayed(decayed_glob, decay=self.settings.decay)
-            self._tracker.commit_probs(next_prob)
+            self._tracker.commit_round(
+                ema_next, glob if decayed_glob is None else decayed_glob, next_prob
+            )
         self.migrations_done += 1
         logger.info(
             f"{_LOG} round {self.migrations_done}/{self.settings.max_migrations} at step {step}"
@@ -1432,12 +1468,9 @@ class WarmupPlacementController:
         self.frozen = True
         self._readapt_deadline = None
         if self._can_readapt() and self._comm is not None:
-            from mpi4py import MPI
-
-            local_r = float(np.mean(self._live_rows[0])) if self._live_rows[0] else 0.0
-            tot_r = self._comm.reduce(local_r, op=MPI.SUM, root=0)
-            if self.ep_rank == 0:
-                self._frozen_ep_rows = float(tot_r)
+            tot_r = self._mean_live_rows_ep(self._live_rows[0])
+            if self.ep_rank == 0 and tot_r is not None:
+                self._frozen_ep_rows = tot_r
             self._next_readapt_check = step + self.drift_config.readapt_cooldown_steps
             self._post_freeze_rows.clear()
         else:
@@ -1745,7 +1778,7 @@ def on_executor_restart() -> None:
 
 
 def active() -> bool:
-    """Whether a controller still counts (cheap; for per-step hooks)."""
+    """Whether any controller still needs per-step live-row inputs (counting or readapt-armed)."""
     return any(c.active for c in list(_controllers))
 
 
