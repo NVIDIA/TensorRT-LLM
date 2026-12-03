@@ -307,9 +307,10 @@ def disagg_cluster(
                     health_check=check_startup_peer,
                 )
                 if rank == 0:
-                    wait_for_signal(
-                        connection, b"R", timeouts["worker_startup"], cluster.check_local
-                    )
+                    if not generation_ready:
+                        wait_for_signal(
+                            connection, b"R", timeouts["worker_startup"], cluster.check_local
+                        )
                     cluster.frontend = servers.enter_context(
                         RemoteDisaggOpenAIServer(
                             ctx_servers=[f"{hosts[0]}:{CTX_PORT}"],
