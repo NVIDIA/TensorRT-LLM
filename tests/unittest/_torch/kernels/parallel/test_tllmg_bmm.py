@@ -49,12 +49,17 @@ def bmm_deep_seek_fp8_reference(
     dq_sf_b: torch.Tensor,
     tile_size: int,
 ) -> torch.Tensor:
-    sf_a = dq_sf_a.reshape(K // tile_size, B,
-                           M).permute(1, 2, 0).repeat_interleave(tile_size,
-                                                                 dim=2)
-    sf_b = dq_sf_b.repeat_interleave(tile_size,
-                                     dim=1).repeat_interleave(tile_size, dim=2)
-    return torch.bmm(a * sf_a, (b * sf_b).transpose(1, 2))
+    num_k_blocks = K // tile_size
+    a_blocks = a.view(B, M, num_k_blocks, tile_size)
+    b_blocks = b.view(B, N, num_k_blocks, tile_size)
+    sf_a = dq_sf_a.reshape(num_k_blocks, B, M).permute(1, 2, 0)
+    sf_b = dq_sf_b.repeat_interleave(tile_size, dim=1)
+    c = torch.zeros((B, M, N), dtype=torch.float32, device=a.device)
+    for kb in range(num_k_blocks):
+        tmp = torch.bmm(a_blocks[:, :, kb, :], b_blocks[:, :,
+                                                        kb, :].transpose(1, 2))
+        c += (sf_a[:, :, kb].unsqueeze(2) * sf_b[:, :, kb].unsqueeze(1)) * tmp
+    return c
 
 
 def fp8_bmm_reference(a_fp8: torch.Tensor, b_fp8: torch.Tensor,
