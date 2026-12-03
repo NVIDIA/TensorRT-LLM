@@ -22,11 +22,12 @@
 //
 // Each helper reads plain integers, integer sequences, and contiguous CPU NumPy buffers, writes
 // only caller-provided output buffers, and declines via its return status (0, -1, or None) on
-// unexpected shapes, dtypes, layouts, or overflow conditions so the Python path can decide.
+// bounds, overlap, or overflow conditions so the Python path can decide. Typed ndarray parameters
+// use noconvert() and raise TypeError on dtype/layout mismatch (handled by the Python wrappers).
 // Integer arithmetic follows NumPy int64 / int32 semantics without signed-overflow UB.
 //
-// Helpers intentionally retain the GIL: each call runs in microseconds on the forward-prep
-// critical path, where releasing and reacquiring the GIL would add overhead and invite contention.
+// Helpers must hold the GIL because they access CPython objects (nb::handle, PyList/PyTuple,
+// PyLong). Do not add gil_scoped_release.
 
 #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 
@@ -101,6 +102,63 @@ inline bool checkedAddSize(size_t a, size_t b, size_t& out)
 inline bool checkedMulSize(size_t a, size_t b, size_t& out)
 {
     return !__builtin_mul_overflow(a, b, &out);
+}
+
+inline bool buffersOverlap(void const* a, size_t aBytes, void const* b, size_t bBytes)
+{
+    if (aBytes == 0U || bBytes == 0U)
+    {
+        return false;
+    }
+    uintptr_t const aStart = reinterpret_cast<uintptr_t>(a);
+    uintptr_t const bStart = reinterpret_cast<uintptr_t>(b);
+    return aStart < bStart + bBytes && bStart < aStart + aBytes;
+}
+
+// Check whether every column in [colBegin, colEnd) is mapped either in the base host row
+// (col < effectiveLimit && page[col] != bad) or in the optional SWA scratch range.
+inline bool hostPageRangeMapped(int32_t const* page, int64_t colBegin, int64_t colEnd, int64_t effectiveLimit,
+    int64_t bad, bool rowHasScratch, int64_t scratchBegin, int64_t scratchEnd)
+{
+    if (colEnd > effectiveLimit)
+    {
+        int64_t const tailBegin = std::max(colBegin, effectiveLimit);
+        if (!rowHasScratch || scratchBegin > tailBegin || colEnd > scratchEnd)
+        {
+            return false;
+        }
+    }
+    int64_t const checkEnd = std::min(colEnd, effectiveLimit);
+    if (colBegin >= checkEnd)
+    {
+        return true;
+    }
+    if (!rowHasScratch || scratchEnd <= colBegin || scratchBegin >= checkEnd)
+    {
+        for (int64_t c = colBegin; c < checkEnd; ++c)
+        {
+            if (page[c] == bad)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (int64_t c = colBegin; c < scratchBegin; ++c)
+    {
+        if (page[c] == bad)
+        {
+            return false;
+        }
+    }
+    for (int64_t c = std::max(colBegin, scratchEnd); c < checkEnd; ++c)
+    {
+        if (page[c] == bad)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline bool fitsInt32(int64_t value)
@@ -200,14 +258,14 @@ public:
         {
             return readTuple(ptr);
         }
-        if (nb::try_cast<I64Array>(obj, mBorrowedI64, false))
+        if (nb::try_cast<I64Array>(obj, mBorrowedI64, /*convert=*/false))
         {
             mData = mBorrowedI64.data();
             mSize = mBorrowedI64.shape(0);
             return true;
         }
         I32Array a32;
-        if (nb::try_cast<I32Array>(obj, a32, false))
+        if (nb::try_cast<I32Array>(obj, a32, /*convert=*/false))
         {
             size_t const n = a32.shape(0);
             int64_t* const dst = allocate(n);
@@ -424,12 +482,13 @@ int pageCheck(nb::handle startsObj, nb::handle lengthsObj, nb::handle floorsObj,
     {
         return 1;
     }
+    // Host table layout: [numPools, capacity * maxBeamWidth, kvFactor, maxBlocksPerSeq].
     int64_t const pools = static_cast<int64_t>(host.shape(0));
     int64_t const rows = static_cast<int64_t>(host.shape(1));
-    int64_t const beams = static_cast<int64_t>(host.shape(2));
+    int64_t const kvFactor = static_cast<int64_t>(host.shape(2));
     int64_t const columns = static_cast<int64_t>(host.shape(3));
     int64_t const limit = std::min(pageCount, columns);
-    if (limit <= 0 || beams <= 0 || batchRows.size() < n)
+    if (limit <= 0 || kvFactor <= 0 || batchRows.size() < n)
     {
         return 0;
     }
@@ -437,21 +496,13 @@ int pageCheck(nb::handle startsObj, nb::handle lengthsObj, nb::handle floorsObj,
     int32_t const* const table = host.data();
     int64_t const* const groupPools = groupPoolsArr.data();
     int64_t const* const groupOf = groupOfArr.data();
-    size_t const rowStride = static_cast<size_t>(beams) * static_cast<size_t>(columns);
+    size_t const rowStride = static_cast<size_t>(kvFactor) * static_cast<size_t>(columns);
     size_t const poolStride = static_cast<size_t>(rows) * rowStride;
     for (size_t e = 0; e < numEntries; ++e)
     {
         int64_t const group = groupOf[e];
-        if (group < 0 || static_cast<size_t>(group) >= numGroups)
-        {
-            return 0;
-        }
-        int64_t pool = groupPools[e];
-        if (pool < 0)
-        {
-            pool += pools;
-        }
-        if (pool < 0 || pool >= pools)
+        int64_t const pool = groupPools[e];
+        if (group < 0 || static_cast<size_t>(group) >= numGroups || pool < 0 || pool >= pools)
         {
             return 0;
         }
@@ -465,46 +516,16 @@ int pageCheck(nb::handle startsObj, nb::handle lengthsObj, nb::handle floorsObj,
             {
                 continue;
             }
-            int64_t row = batchRows[r];
-            if (row < 0)
-            {
-                row += rows;
-            }
-            if (row < 0 || row >= rows)
-            {
-                return 0;
-            }
+            int64_t const row = batchRows[r];
             int64_t endCol = 0;
-            if (!checkedAddI64(c0, cn, endCol) || endCol > limit)
+            if (row < 0 || row >= rows || c0 < 0 || !checkedAddI64(c0, cn, endCol))
             {
                 return 0;
             }
             int32_t const* const base = poolBase + static_cast<size_t>(row) * rowStride;
-            if (c0 >= 0)
+            if (!hostPageRangeMapped(base, c0, endCol, limit, bad, false, 0, 0))
             {
-                for (int64_t c = c0; c < endCol; ++c)
-                {
-                    if (base[c] == bad)
-                    {
-                        return 0;
-                    }
-                }
-            }
-            else
-            {
-                // Negative indices wrap once against columns, matching NumPy indexing.
-                if (c0 < -columns)
-                {
-                    return 0;
-                }
-                for (int64_t c = c0; c < endCol; ++c)
-                {
-                    int64_t const index = c < 0 ? c + columns : c;
-                    if (base[index] == bad)
-                    {
-                        return 0;
-                    }
-                }
+                return 0;
             }
         }
     }
@@ -587,7 +608,7 @@ nb::tuple mirrorUploads(I64Array rowsArr, I64Array epochsArr, I64Array versionsA
     int64_t const* const pools = poolsArr.data();
     int64_t const hostPools = static_cast<int64_t>(host.shape(0));
     int64_t const hostRows = static_cast<int64_t>(host.shape(1));
-    int64_t const beams = static_cast<int64_t>(host.shape(2));
+    int64_t const kvFactor = static_cast<int64_t>(host.shape(2));
     int64_t const width = static_cast<int64_t>(host.shape(3));
     for (size_t p = 0; p < numPools; ++p)
     {
@@ -616,13 +637,48 @@ nb::tuple mirrorUploads(I64Array rowsArr, I64Array epochsArr, I64Array versionsA
             return fallback;
         }
     }
-    if (!fitsInt32(words) || (words > 0 && beams <= 0))
+    if (!fitsInt32(words) || (words > 0 && kvFactor <= 0))
     {
         return fallback;
     }
     if (static_cast<int64_t>(outData.shape(0)) < words)
     {
         return nb::make_tuple(-2, words);
+    }
+
+    // Reject output buffers aliasing any input buffer read during writing.
+    size_t const hostBytes = host.size() * sizeof(int32_t);
+    size_t const poolsBytes = numPools * sizeof(int64_t);
+    size_t const nI64Bytes = n * sizeof(int64_t);
+    size_t const kI64Bytes = k * sizeof(int64_t);
+    size_t const metaBytes = k * kMetaStride * sizeof(int32_t);
+    size_t const dataBytes = static_cast<size_t>(words) * sizeof(int32_t);
+    std::array<std::pair<void const*, size_t>, 6> const inRanges = {{
+        {rows, nI64Bytes},
+        {epochs, nI64Bytes},
+        {versions, nI64Bytes},
+        {live, nI64Bytes},
+        {pools, poolsBytes},
+        {host.data(), hostBytes},
+    }};
+    std::array<std::pair<void const*, size_t>, 7> const outRanges = {{
+        {outUploadRows.data(), nI64Bytes},
+        {outRefreshed.data(), kI64Bytes},
+        {outEpochs.data(), kI64Bytes},
+        {outVersions.data(), kI64Bytes},
+        {outLive.data(), kI64Bytes},
+        {outMeta.data(), metaBytes},
+        {outData.data(), dataBytes},
+    }};
+    for (auto const& outR : outRanges)
+    {
+        for (auto const& inR : inRanges)
+        {
+            if (buffersOverlap(outR.first, outR.second, inR.first, inR.second))
+            {
+                return fallback;
+            }
+        }
     }
 
     int64_t* const uploadRows = outUploadRows.data();
@@ -659,7 +715,7 @@ nb::tuple mirrorUploads(I64Array rowsArr, I64Array epochsArr, I64Array versionsA
     int64_t* const epochsOut = outEpochs.data();
     int64_t* const versionsOut = outVersions.data();
     int64_t* const liveOut = outLive.data();
-    size_t const rowStride = static_cast<size_t>(beams) * static_cast<size_t>(width);
+    size_t const rowStride = static_cast<size_t>(kvFactor) * static_cast<size_t>(width);
     size_t const poolStride = static_cast<size_t>(hostRows) * rowStride;
     int64_t offset = 0;
     for (size_t j = 0; j < k; ++j)
@@ -724,8 +780,23 @@ int64_t rowChangesTasks(I64Array recEpochArr, I64Array recVersionArr, I64Array r
     int64_t const* const mirrorRows = mirrorRowsArr.data();
     int64_t const* const uploadRows = uploadRowsArr.data();
 
-    // NumPy evaluates both branches of its selection, indexing element 0 of batch arrays whenever
-    // at least one task exists. Decline atomically before writing if the batch arrays are empty.
+    // Decline atomically before writing if any task is needed while batch arrays are empty, or if
+    // outTasks aliases any input array.
+    size_t const outTaskBytes = tasksRequired * sizeof(int32_t);
+    size_t const totalBytes = total * sizeof(int64_t);
+    size_t const cBytes = c * sizeof(int64_t);
+    void const* const outTaskPtr = outTasks.data();
+    if (buffersOverlap(outTaskPtr, outTaskBytes, recEpoch, totalBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, recVersion, totalBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, recLive, totalBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, epochs, cBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, versions, cBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, live, cBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, mirrorRows, cBytes)
+        || buffersOverlap(outTaskPtr, outTaskBytes, uploadRows, cBytes))
+    {
+        return -1;
+    }
     bool const emptyBatchArrays = (c == 0U || mirrorRowsArr.shape(0) == 0U || uploadRowsArr.shape(0) == 0U);
     for (size_t r = 0; r < total; ++r)
     {
@@ -830,7 +901,8 @@ int packLaunch(I32Out out, I64Array header, I64Table tables, I64Array order, I32
     bool const hasUploads = !uploadsObj.is_none();
     if (hasUploads)
     {
-        if (!nb::try_cast<I32Table>(uploadsObj, uploads, false) || !nb::try_cast<I32Array>(dataObj, data, false))
+        if (!nb::try_cast<I32Table>(uploadsObj, uploads, /*convert=*/false)
+            || !nb::try_cast<I32Array>(dataObj, data, /*convert=*/false))
         {
             return 0;
         }
@@ -861,6 +933,21 @@ int packLaunch(I32Out out, I64Array header, I64Table tables, I64Array order, I32
         return 0;
     }
 
+    // Reject output buffer overlapping any input buffer (prevents memcpy UB and read corruption).
+    int32_t* const packed = out.data();
+    size_t const outBytes = wordsU * sizeof(int32_t);
+    if (buffersOverlap(packed, outBytes, header.data(), headerWords * sizeof(int32_t))
+        || buffersOverlap(packed, outBytes, tables.data(), tableWords * sizeof(int32_t))
+        || buffersOverlap(packed, outBytes, order.data(), order.shape(0) * sizeof(int64_t))
+        || buffersOverlap(packed, outBytes, lanes.data(), lanesWords * sizeof(int32_t))
+        || buffersOverlap(packed, outBytes, tasks.data(), tasksWords * sizeof(int32_t))
+        || (hasUploads
+            && (buffersOverlap(packed, outBytes, uploads.data(), uploadsWords * sizeof(int32_t))
+                || buffersOverlap(packed, outBytes, data.data(), dataWords * sizeof(int32_t)))))
+    {
+        return 0;
+    }
+
     bool const hasOrder = order.shape(0) != 0U;
     if (hasOrder)
     {
@@ -874,7 +961,6 @@ int packLaunch(I32Out out, I64Array header, I64Table tables, I64Array order, I32
         }
     }
 
-    int32_t* const packed = out.data();
     if (headerWords > 0U)
     {
         std::memcpy(packed, header.data(), headerWords * sizeof(int32_t));
@@ -974,6 +1060,19 @@ nb::object hostLengths(nb::handle promptObj, nb::handle cachedObj, I32Array seqL
     int32_t* const kvOut = outKv.data();
     int32_t* const hostKvOut = outHostKv.data();
     int32_t* const typesOut = outRequestTypes.data();
+    size_t const nI32Bytes = n * sizeof(int32_t);
+    size_t const nI64Bytes = n * sizeof(int64_t);
+    if (buffersOverlap(promptOut, nI32Bytes, promptData, nI64Bytes)
+        || buffersOverlap(promptOut, nI32Bytes, cachedData, nI64Bytes)
+        || buffersOverlap(kvOut, nI32Bytes, promptData, nI64Bytes)
+        || buffersOverlap(kvOut, nI32Bytes, cachedData, nI64Bytes)
+        || buffersOverlap(hostKvOut, nI32Bytes, promptData, nI64Bytes)
+        || buffersOverlap(hostKvOut, nI32Bytes, cachedData, nI64Bytes)
+        || buffersOverlap(typesOut, nI32Bytes, promptData, nI64Bytes)
+        || buffersOverlap(typesOut, nI32Bytes, cachedData, nI64Bytes))
+    {
+        return nb::none();
+    }
     int32_t maxHostKv = std::numeric_limits<int32_t>::min();
     for (size_t i = 0; i < ctxCount; ++i)
     {
@@ -1037,6 +1136,10 @@ nb::object rngOffsets(
     }
 
     int64_t* const out = mirror.data();
+    if (buffersOverlap(countData, n * sizeof(int64_t), out, (rowsU + total) * sizeof(int64_t)))
+    {
+        return nb::none();
+    }
     int64_t* flat = out + rowsU;
     uint64_t const baseU = static_cast<uint64_t>(base);
     uint64_t const stepU = static_cast<uint64_t>(step);
@@ -1204,7 +1307,8 @@ int intervalsMapped(HostTable host, nb::handle hostPoolsObj, nb::handle scratchP
     ScratchRanges scratch;
     bool const hasScratch = !scratchObj.is_none();
     if (hasScratch
-        && (!nb::try_cast<ScratchRanges>(scratchObj, scratch, false) || scratch.shape(2) != kScratchRangeWidth))
+        && (!nb::try_cast<ScratchRanges>(scratchObj, scratch, /*convert=*/false)
+            || scratch.shape(2) != kScratchRangeWidth))
     {
         return 0;
     }
@@ -1222,18 +1326,19 @@ int intervalsMapped(HostTable host, nb::handle hostPoolsObj, nb::handle scratchP
     {
         return 1;
     }
+    // Host table layout: [numPools, capacity * maxBeamWidth, kvFactor, maxBlocksPerSeq].
     int64_t const pools = static_cast<int64_t>(host.shape(0));
     int64_t const rows = static_cast<int64_t>(host.shape(1));
-    int64_t const beams = static_cast<int64_t>(host.shape(2));
+    int64_t const kvFactor = static_cast<int64_t>(host.shape(2));
     int64_t const columns = static_cast<int64_t>(host.shape(3));
     int64_t const effectiveLimit = std::min(limit, columns);
-    if (effectiveLimit <= 0 || beams <= 0)
+    if (effectiveLimit <= 0 || kvFactor <= 0)
     {
         return 0;
     }
 
     int32_t const* const data = host.data();
-    size_t const rowStride = static_cast<size_t>(beams) * static_cast<size_t>(columns);
+    size_t const rowStride = static_cast<size_t>(kvFactor) * static_cast<size_t>(columns);
     size_t const poolStride = static_cast<size_t>(rows) * rowStride;
     int64_t const scratchPoolsCount = hasScratch ? static_cast<int64_t>(scratch.shape(0)) : 0;
     int64_t const scratchRowsCount = hasScratch ? static_cast<int64_t>(scratch.shape(1)) : 0;
@@ -1285,48 +1390,11 @@ int intervalsMapped(HostTable host, nb::handle hostPoolsObj, nb::handle scratchP
                 rowHasScratch = scratchBegin < scratchEnd;
             }
 
-            // Columns at or beyond effectiveLimit can only be satisfied by the SWA scratch range.
-            if (colEnd > effectiveLimit)
-            {
-                int64_t const tailBegin = std::max(colBegin, effectiveLimit);
-                if (!rowHasScratch || scratchBegin > tailBegin || colEnd > scratchEnd)
-                {
-                    return 0;
-                }
-            }
-
-            int64_t const checkEnd = std::min(colEnd, effectiveLimit);
-            if (colBegin >= checkEnd)
-            {
-                continue;
-            }
             int32_t const* const page = poolBase + static_cast<size_t>(hostRow) * rowStride;
-            if (!rowHasScratch || scratchEnd <= colBegin || scratchBegin >= checkEnd)
+            if (!hostPageRangeMapped(
+                    page, colBegin, colEnd, effectiveLimit, bad, rowHasScratch, scratchBegin, scratchEnd))
             {
-                for (int64_t c = colBegin; c < checkEnd; ++c)
-                {
-                    if (page[c] == bad)
-                    {
-                        return 0;
-                    }
-                }
-            }
-            else
-            {
-                for (int64_t c = colBegin; c < scratchBegin; ++c)
-                {
-                    if (page[c] == bad)
-                    {
-                        return 0;
-                    }
-                }
-                for (int64_t c = std::max(colBegin, scratchEnd); c < checkEnd; ++c)
-                {
-                    if (page[c] == bad)
-                    {
-                        return 0;
-                    }
-                }
+                return 0;
             }
         }
     }
@@ -1337,9 +1405,9 @@ int intervalsMapped(HostTable host, nb::handle hostPoolsObj, nb::handle scratchP
 
 void initBindings(nb::module_& m)
 {
-    m.doc() = "Native host helpers for CSA2 and forward metadata preparation.";
-    // Every array parameter uses noconvert() so mismatched dtypes or non-contiguous layouts raise
-    // TypeError (letting the Python wrapper fall back) rather than allocating temporary copies.
+    // Typed nb::ndarray parameters use noconvert() so mismatched dtypes or non-contiguous layouts
+    // raise TypeError (caught by Python wrappers) instead of silently copying. Sequence parameters
+    // typed as nb::handle accept Python sequences or contiguous int32/int64 arrays via SmallInt64View.
     m.def("page_check", &pageCheck, nb::arg("starts"), nb::arg("lengths"), nb::arg("floors"), nb::arg("allocated"),
         nb::arg("owner_starts"), nb::arg("owner_ends"), nb::arg("ratios").noconvert(),
         nb::arg("group_pools").noconvert(), nb::arg("group_of").noconvert(), nb::arg("batch_rows"),

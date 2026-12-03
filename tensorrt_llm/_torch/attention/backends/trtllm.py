@@ -1961,6 +1961,32 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             step_inputs.copy_(self.kv_lens_cuda[:self.num_seqs],
                               maybe_pin_memory(kv_lens[:self.num_seqs]))
 
+    def _get_native_host_views(
+        self,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """Return cached CPU NumPy views of the four host length output buffers."""
+        prompt_t = self.prompt_lens_cpu
+        kv_t = self.kv_lens
+        totals_t = self.host_total_kv_lens
+        types_t = self.host_request_types
+        cached = getattr(self, "_native_host_views", None)
+        if (cached is not None and cached[0][0] is prompt_t
+                and cached[0][1] is kv_t and cached[0][2] is totals_t
+                and cached[0][3] is types_t):
+            return cached[1]
+        if (prompt_t.device.type != "cpu" or kv_t.device.type != "cpu"
+                or totals_t.device.type != "cpu"
+                or types_t.device.type != "cpu"):
+            return None
+        views = (
+            prompt_t.numpy(),
+            kv_t.numpy(),
+            totals_t.numpy(),
+            types_t.numpy(),
+        )
+        self._native_host_views = ((prompt_t, kv_t, totals_t, types_t), views)
+        return views
+
     def _try_native_host_lengths(self) -> Optional[Tuple[int, torch.Tensor]]:
         """Compute per-sequence host length buffers via native ``host_prep.host_lengths``.
 
@@ -1972,16 +1998,14 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         seq_lens_kv = self.seq_lens_kv
         if (self.kv_cache_manager is None or kv_cache_params is None
                 or not kv_cache_params.use_cache or self.enable_flash_mla
-                or self.enable_helix
-                or getattr(self, "fp4_mla_state", None) is not None
+                or self.enable_helix or self.fp4_mla_state is not None
                 or num_seqs == 0 or seq_lens_kv is None
                 or seq_lens_kv.device.type != "cpu"
                 or seq_lens_kv.dtype != torch.int32
-                or self.prompt_lens_cpu.device.type != "cpu"
-                or self.kv_lens.device.type != "cpu"
-                or self.host_total_kv_lens.device.type != "cpu"
-                or self.host_request_types.device.type != "cpu"
                 or not host_prep.available()):
+            return None
+        views = self._get_native_host_views()
+        if views is None:
             return None
         prompt_lens = self.prompt_lens
         cached = kv_cache_params.num_cached_tokens_per_seq
@@ -1999,6 +2023,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 or not isinstance(cached, (list, tuple, np.ndarray))
                 or len(prompt_lens) != num_seqs or len(cached) != num_seqs):
             return None
+        out_prompt, out_host_kv, out_totals, out_request_types = views
         kv = np.empty(num_seqs, dtype=np.int32)
         max_kv_len = host_prep.host_lengths(
             prompt_lens,
@@ -2006,11 +2031,11 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             seq_lens_kv.numpy(),
             self.num_contexts,
             kv_cache_params.num_extra_kv_tokens,
-            self.prompt_lens_cpu.numpy(),
+            out_prompt,
             kv,
-            self.kv_lens.numpy(),
-            self.host_total_kv_lens.numpy(),
-            self.host_request_types.numpy(),
+            out_host_kv,
+            out_totals,
+            out_request_types,
         )
         if max_kv_len is None:
             return None
@@ -2069,11 +2094,13 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self._upload_prompt_lens_h2d()
 
             # number of tokens in the kv cache for each sequence in the batch
+            kv_cache_params = self.kv_cache_params
             cached_token_lens = torch.tensor(
-                self.kv_cache_params.num_cached_tokens_per_seq,
+                kv_cache_params.num_cached_tokens_per_seq,
                 dtype=torch.int,
                 device='cpu',
-            ) if self.kv_cache_params.use_cache else None
+            ) if (kv_cache_params is not None
+                  and kv_cache_params.use_cache) else None
 
             self._prepare_helix_context_slots(cached_token_lens)
 
