@@ -12,7 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from tensorrt_llm.serve.tool_parser.core_types import StructureInfo, _GetInfoFunc
+import json
+from typing import List
+
+from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
+from tensorrt_llm.serve.tool_parser.core_types import (
+    StreamingParseResult,
+    StructureInfo,
+    _GetInfoFunc,
+)
 from tensorrt_llm.serve.tool_parser.qwen3_tool_parser import Qwen3ToolParser
 
 
@@ -29,6 +38,34 @@ class KExaoneToolParser(Qwen3ToolParser):
         super().__init__()
         self.bot_token = "<tool_call>"  # nosec B105
         self.eot_token = "</tool_call>"  # nosec B105
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        if self.bot_token not in text:
+            return super().detect_and_parse(text, tools)
+
+        # Decode each JSON call before looking for the closing tag, so a
+        # "</tool_call>" inside a string argument does not end the call.
+        idx = text.find(self.bot_token)
+        normal_text = text[:idx].strip()
+        decoder = json.JSONDecoder()
+        calls = []
+        while idx != -1:
+            start = idx + len(self.bot_token)
+            body = text[start:]
+            offset = len(body) - len(body.lstrip())
+            try:
+                parsed_call, end = decoder.raw_decode(body, offset)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Failed to parse JSON part: {body}, JSON parse error: {str(e)}")
+                idx = text.find(self.bot_token, start)
+                continue
+            close = text.find(self.eot_token, start + end)
+            if close == -1 or text[start + end : close].strip():
+                idx = text.find(self.bot_token, start)
+                continue
+            calls.extend(self.parse_base_json(parsed_call, tools))
+            idx = text.find(self.bot_token, close + len(self.eot_token))
+        return StreamingParseResult(normal_text=normal_text, calls=calls)
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
