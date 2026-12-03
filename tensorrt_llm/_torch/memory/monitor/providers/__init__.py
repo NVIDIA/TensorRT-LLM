@@ -33,7 +33,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from threading import RLock
+from threading import Event, RLock, local
 from typing import Protocol, TypeVar, runtime_checkable
 
 from tensorrt_llm.logger import logger
@@ -137,13 +137,26 @@ def register_component(
         for owner, provider in _registered:
             if (
                 owner is current
-                and isinstance(provider, provider_type)
+                and type(provider) is provider_type
                 and provider.device_index == device_index
             ):
-                provider.add(component)
+                try:
+                    provider.add(component)
+                except TypeError:
+                    logger.warning(
+                        f"memory monitor: {type(component).__name__} cannot be weakly "
+                        f"referenced by {provider_type.__name__}; skipping registration"
+                    )
                 return
         group = provider_type(device_index)
-        group.add(component)
+        try:
+            group.add(component)
+        except TypeError:
+            logger.warning(
+                f"memory monitor: {type(component).__name__} cannot be weakly "
+                f"referenced by {provider_type.__name__}; skipping registration"
+            )
+            return
         _registered.append((current, group))
 
 
@@ -173,23 +186,31 @@ class ExecutorToken:
     the first one's reports.
     """
 
-    __slots__ = ("monitored",)
+    __slots__ = ("monitored", "_ended", "_gen")
 
-    def __init__(self, monitored: bool) -> None:
+    def __init__(self, monitored: bool, *, _gen: int = 0) -> None:
         self.monitored = monitored
+        self._ended = False
+        self._gen = _gen
 
     def __repr__(self) -> str:
         return f"ExecutorToken(monitored={self.monitored})"
 
 
-#: The executor being built; registrations made meanwhile belong to it.
-_current_executor: ExecutorToken | None = None
 #: The executor the monitor follows, from its creation to its shutdown.
 _monitored: ExecutorToken | None = None
-#: Monitored tokens currently inside :func:`end_executor` (while joining report
-#: threads outside ``_registry_lock``); new registrations for them are ignored
-#: rather than falling through to ``owner=None``.
-_ending_executors: set[ExecutorToken] = set()
+#: Monotonic generation incremented by :func:`clear_registered_providers` so
+#: stale thread-local unmonitored tokens from prior test runs are ignored.
+_generation: int = 0
+#: Thread-local unmonitored token for the thread that called :func:`begin_executor`
+#: while another executor was already monitored; never clobbers ``_monitored``
+#: for other threads.
+_thread_state = local()
+#: Monitored tokens currently inside :func:`end_executor` mapped to their
+#: completion event (so concurrent ``end_executor(token)`` callers wait until
+#: teardown completes, and new registrations for ending tokens are ignored
+#: rather than falling through to ``owner=None``).
+_ending_executors: dict[ExecutorToken, Event] = {}
 
 
 _building: ContextVar[ExecutorToken | None] = ContextVar("monitor_building_executor", default=None)
@@ -198,15 +219,13 @@ _building: ContextVar[ExecutorToken | None] = ContextVar("monitor_building_execu
 @contextmanager
 def building_executor(token: ExecutorToken) -> Iterator[None]:
     """Keep registrations with this construction when other executors start concurrently."""
-    global _current_executor
     previous = _building.set(token)
     try:
         yield
     finally:
         _building.reset(previous)
-        with _registry_lock:
-            if _current_executor is token and token is not _monitored:
-                _current_executor = _monitored
+        if getattr(_thread_state, "unmonitored", None) is token:
+            _thread_state.unmonitored = None
 
 
 def begin_executor() -> ExecutorToken:
@@ -217,12 +236,13 @@ def begin_executor() -> ExecutorToken:
     Providers registered while it is being built belong to it. Pass the
     token to :func:`end_executor` at shutdown.
     """
-    global _current_executor, _monitored
+    global _monitored
     with _registry_lock:
-        token = ExecutorToken(monitored=_monitored is None)
+        token = ExecutorToken(monitored=_monitored is None, _gen=_generation)
         if token.monitored:
             _monitored = token
-        _current_executor = token
+        else:
+            _thread_state.unmonitored = token
     if not token.monitored:
         logger.warning(
             "memory monitor: another executor in this process is monitored, so this "
@@ -233,12 +253,19 @@ def begin_executor() -> ExecutorToken:
 
 
 def current_executor() -> ExecutorToken | None:
-    """The token of the executor being built, or the last executor begun, if any."""
+    """The token of the executor being built on this thread, or the monitored executor."""
     building = _building.get()
     if building is not None:
         return building
     with _registry_lock:
-        return _current_executor
+        local_unmonitored = getattr(_thread_state, "unmonitored", None)
+        if (
+            local_unmonitored is not None
+            and not local_unmonitored._ended
+            and local_unmonitored._gen == _generation
+        ):
+            return local_unmonitored
+        return _monitored
 
 
 def executor_monitored(token: ExecutorToken | None = None) -> bool:
@@ -277,18 +304,23 @@ def end_executor(token: ExecutorToken) -> None:
     this process is then monitored. Safe to call more than once and for an
     executor that is not monitored.
     """
-    global _current_executor, _monitored
+    global _monitored
     # Imported here: both modules build on this package.
     from .. import tagging, triggers
 
     with _registry_lock:
         if token is not _monitored:
-            if _current_executor is token:
-                _current_executor = _monitored
+            token._ended = True
+            if getattr(_thread_state, "unmonitored", None) is token:
+                _thread_state.unmonitored = None
             return
-        if token in _ending_executors:
-            return
-        _ending_executors.add(token)
+        in_flight = _ending_executors.get(token)
+        if in_flight is None:
+            done = Event()
+            _ending_executors[token] = done
+    if in_flight is not None:
+        in_flight.wait()
+        return
     try:
         # Disarm first: a report still being built reads this executor's providers.
         # Outside the lock: the report threads joined here take it in default_providers().
@@ -296,13 +328,13 @@ def end_executor(token: ExecutorToken) -> None:
     finally:
         tagging.forget_startup_of(token)
         with _registry_lock:
-            _ending_executors.discard(token)
+            token._ended = True
             _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
             if _monitored is token:
                 _monitored = None
-            if _current_executor is token:
-                _current_executor = _monitored
+            _ending_executors.pop(token, None)
         pools.forget_released_tags()
+        done.set()
 
 
 def register_provider(provider: MonitorProvider) -> None:
@@ -346,12 +378,13 @@ def unregister_providers_of(component: object) -> None:
 
 def clear_registered_providers() -> None:
     """Drop every registration and executor token, of every executor."""
-    global _current_executor, _monitored
+    global _generation, _monitored
     with _registry_lock:
         _registered.clear()
         _ending_executors.clear()
-        _current_executor = None
+        _generation += 1
         _monitored = None
+        _thread_state.unmonitored = None
 
 
 def default_providers() -> list[MonitorProvider]:

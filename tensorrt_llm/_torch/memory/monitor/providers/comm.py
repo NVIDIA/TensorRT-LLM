@@ -53,9 +53,11 @@ class SymmMemProvider(ComponentProvider[torch.Tensor]):
     category = Category.COMM_SYMM_MEM
 
     def collect(self) -> list[Entry]:
-        buffers = {
-            buffer.data_ptr(): buffer.numel() * buffer.element_size() for buffer in self.members()
-        }
+        buffers: dict[int, int] = {}
+        for buffer in self.members():
+            ptr = buffer.data_ptr()
+            size = buffer.numel() * buffer.element_size()
+            buffers[ptr] = max(buffers.get(ptr, 0), size)
         if not buffers:
             return []
         return [

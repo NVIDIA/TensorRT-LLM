@@ -57,7 +57,8 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
         symm.torch_symm_mem, "rendezvous", lambda *args: SimpleNamespace(multicast_ptr=1)
     )
     buffers = [torch.empty(8 * MB, dtype=torch.uint8), torch.empty(2 * MB, dtype=torch.uint8)]
-    allocations = [buffers[0], buffers[0].view(-1), buffers[1]]
+    # A smaller view at offset 0 of buffers[0] must not overwrite the 8 MiB size.
+    allocations = [buffers[0], buffers[0][: 1 * MB], buffers[1]]
     monkeypatch.setattr(symm.torch_symm_mem, "empty", lambda *args, **kwargs: allocations.pop(0))
     token = providers.begin_executor()
     modules = [

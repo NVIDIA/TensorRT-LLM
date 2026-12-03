@@ -63,17 +63,8 @@ class DeepEpProvider(ComponentProvider[_DeepEpSizeRecord]):
     category = Category.COMM_DEEPEP
 
     def collect(self) -> list[Entry]:
-        total = 0
-        has_buffer = False
-        for record in self.members():
-            nvl = getattr(record, "num_nvl_bytes", None)
-            rdma = getattr(record, "num_rdma_bytes", None)
-            if nvl is None and rdma is None:
-                continue
-            has_buffer = True
-            total += int(nvl or 0)
-            total += int(rdma or 0)
-        if not has_buffer:
+        total = sum(record.num_nvl_bytes + record.num_rdma_bytes for record in self.members())
+        if total <= 0:
             return []
         return [
             Entry(

@@ -505,10 +505,12 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             for owner, p in reg._registered
         )
 
+        # Non-weakrefable components warn and do not abort allocation.
+        reg.register_component(reg.DwdpDenseWeightsProvider, object(), 0)
+
         # Standalone empty ComponentProvider groups (owner=None) are pruned once their
         # members are garbage collected.
         with monkeypatch.context() as m:
-            m.setattr(reg, "_current_executor", None)
             m.setattr(reg, "_monitored", None)
             ephemeral = _FakeDenseRuntime()
             reg.register_component(reg.DwdpDenseWeightsProvider, ephemeral, 3)
@@ -524,8 +526,9 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             )
 
         # end_executor must wait for an in-flight background OOM report before clearing
-        # this executor's registered providers (KV cache + component groups), and must
-        # reject concurrent registrations while teardown is in flight (no owner=None leak).
+        # this executor's registered providers (KV cache + component groups), block a
+        # concurrent end_executor(first) until teardown finishes, and reject concurrent
+        # registrations while teardown is in flight (no owner=None leak).
         import time
 
         kv_mgr = FakeKvManager(kv_stats(128 * MB, 0, 0))
@@ -557,18 +560,23 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             bg_thread = triggers._background_report
             assert bg_thread is not None and report_started.wait(2.0)
             ender = threading.Thread(target=reg.end_executor, args=(first,))
+            second_ender = threading.Thread(target=reg.end_executor, args=(first,))
             ender.start()
             try:
                 wait_until = time.monotonic() + 5.0
                 while triggers._armed is not None and time.monotonic() < wait_until:
                     time.sleep(0.01)
                 assert triggers._armed is None, "end_executor did not disarm before timeout"
+                second_ender.start()
+                second_ender.join(timeout=0.05)
+                assert second_ender.is_alive(), "concurrent end_executor must wait for teardown"
                 reg.register_component(reg.DwdpDenseWeightsProvider, during_teardown_dense, 0)
             finally:
                 release_report.set()
                 ender.join(timeout=5.0)
+                second_ender.join(timeout=5.0)
                 bg_thread.join(timeout=5.0)
-            assert not ender.is_alive() and not bg_thread.is_alive()
+            assert not ender.is_alive() and not second_ender.is_alive() and not bg_thread.is_alive()
         assert any(e.category is Category.KV_CACHE_POOL for e in collected_in_report), (
             "in-flight OOM report must still see this executor's KV cache provider"
         )

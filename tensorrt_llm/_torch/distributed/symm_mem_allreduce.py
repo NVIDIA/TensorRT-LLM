@@ -161,7 +161,6 @@ class SymmetricMemoryAllReduce(nn.Module):
                 self.buffer = None
                 return
 
-            self.disabled = False
             from tensorrt_llm._torch.memory.monitor import providers
 
             buf_device_index = (
@@ -172,6 +171,7 @@ class SymmetricMemoryAllReduce(nn.Module):
                 self.buffer,
                 buf_device_index,
             )
+            self.disabled = False
             logger.info(
                 f"SymmetricMemoryAllReduce (MULTIMEM) initialized: "
                 f"world_size={self.world_size}, "
@@ -180,6 +180,7 @@ class SymmetricMemoryAllReduce(nn.Module):
             )
 
         except Exception as e:
+            self.disabled = True
             self.buffer = None
             logger.warning(f"SymmetricMemoryAllReduce initialization failed: {e}")
             return

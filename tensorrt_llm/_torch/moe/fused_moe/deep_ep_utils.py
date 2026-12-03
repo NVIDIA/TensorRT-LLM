@@ -65,7 +65,7 @@ class VariableLengthBuffer:
         register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
         self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
         self.buffer = None
-        self._monitor_record: Optional[_DeepEpSizeRecord] = None
+        self._monitor_record: _DeepEpSizeRecord | None = None
 
     def __del__(self):
         self.comm.Free()
@@ -159,7 +159,7 @@ class VariableLengthLowLatencyBuffer:
         self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
         self.buffer = None
         self.num_experts = None
-        self._monitor_record: Optional[_DeepEpSizeRecord] = None
+        self._monitor_record: _DeepEpSizeRecord | None = None
 
     def __del__(self):
         self.comm.Free()
