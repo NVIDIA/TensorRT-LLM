@@ -565,6 +565,28 @@ def test_empty_image_bucket_preserves_hashing_for_next_request() -> None:
     assert image["multimodal_input"].multimodal_lengths == [2]
 
 
+class _TwoImageFakeProcessor(_KwargsHashFakeProcessor):
+    def __call__(self, inputs, sampling_params):
+        return [10, 101, 102, 20, 101, 102, 30], {"multimodal_data": {}}
+
+
+def test_tuple_image_bucket_hashes_each_image_like_a_list() -> None:
+    wrapped = create_input_processor_with_hash(_TwoImageFakeProcessor())
+    images, uuids = [torch.zeros(1), torch.ones(1)], ["first", None]
+    inputs = [
+        {
+            "prompt": "two images",
+            "multi_modal_data": {"image": bucket(images)},
+            "multi_modal_uuids": {"image": bucket(uuids)},
+        }
+        for bucket in (list, tuple)
+    ]
+    from_list, from_tuple = (wrapped(item, None)[1]["multimodal_input"] for item in inputs)
+    assert from_tuple.multimodal_hashes == from_list.multimodal_hashes
+    assert from_tuple.multimodal_uuids == uuids
+    assert from_tuple.multimodal_lengths == [2, 2]
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     ("modality", "caller", "decoded", "kinds"),

@@ -1461,7 +1461,7 @@ def create_input_processor(
 def _mm_data_to_counts(mm_data: Dict[str, Any]) -> Dict[str, int]:
     """Normalize multimodal data to per-key counts (each value as list length)."""
     mm_items = {
-        k: (v if isinstance(v, list) else [v])
+        k: (v if isinstance(v, (list, tuple)) else [v])
         for k, v in mm_data.items()
     }
     return {k: len(v) for k, v in mm_items.items()}

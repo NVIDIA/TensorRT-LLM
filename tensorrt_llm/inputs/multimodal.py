@@ -1488,7 +1488,7 @@ def apply_mm_hashes(mm_data: Dict[str, Any],
         return hasher.hexdigest()
 
     mm_items = {
-        modality: items if isinstance(items, list) else [items]
+        modality: items if isinstance(items, (list, tuple)) else [items]
         for modality, items in mm_data.items()
     }
 
@@ -1499,7 +1499,7 @@ def apply_mm_hashes(mm_data: Dict[str, Any],
         modality_uuids = None
         if mm_uuids is not None and modality in mm_uuids:
             modality_uuids = mm_uuids[modality]
-            if not isinstance(modality_uuids, list):
+            if not isinstance(modality_uuids, (list, tuple)):
                 modality_uuids = [modality_uuids]
             if len(modality_uuids) != len(items):
                 raise ValueError(
@@ -1581,7 +1581,7 @@ def find_mm_token_lengths(
     give the token counts directly.
     """
     mm_items = {
-        modality: items if isinstance(items, list) else [items]
+        modality: items if isinstance(items, (list, tuple)) else [items]
         for modality, items in mm_data.items()
     }
     metadata = get_multimodal_item_metadata(multimodal_data)
