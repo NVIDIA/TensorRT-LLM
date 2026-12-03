@@ -14,5 +14,6 @@
 # limitations under the License.
 
 from .pipeline_cosmos3 import Cosmos3OmniMoTPipeline
+from .pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
 
-__all__ = ["Cosmos3OmniMoTPipeline"]
+__all__ = ["Cosmos3MultiviewPipeline", "Cosmos3OmniMoTPipeline"]
