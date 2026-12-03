@@ -1341,18 +1341,12 @@ def test_media_io_rejects_representation_overrides(image_llm, monkeypatch, sourc
             request_mapping._media_io_for_model(llm, "image", media_io.ImageMediaIO)
 
 
-class _FakeMediaIo:
-    @property
-    def decoder(self) -> "_FakeMediaIo":
-        return self
-
-
 @pytest.mark.asyncio
 async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
     llm, _ = image_llm
     created_with = []
 
-    class _ImageIo(_FakeMediaIo):
+    class _ImageIo:
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append((defaults, runtime))
@@ -1423,7 +1417,7 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
         async def async_load_bytes(self, data):
             return np.full((1, 1, 3), data[0], dtype=np.uint8)
 
-    class _VideoIo(_FakeMediaIo):
+    class _VideoIo:
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("video", defaults, runtime))
@@ -1435,7 +1429,7 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
                 metadata={"source": source},
             )
 
-    class _AudioIo(_FakeMediaIo):
+    class _AudioIo:
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("audio", defaults, runtime))
@@ -2657,7 +2651,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
             calls.append(data)
             return np.zeros((1, 1, 3), dtype=np.uint8)
 
-    monkeypatch.setattr(request_mapping, "ImageMediaIO", ImageIo)
+    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", ImageIo)
     received = []
     prepared_state = {}
     restored_state = []
@@ -2774,7 +2768,10 @@ async def test_encoder_prefill_rejects_unusable_decode_state_and_reclaims_inputs
     inputs = PreprocessedInputs(
         prompt_token_ids=[1, 2, 3, 4, 5, 6],
         multimodal_params=SimpleNamespace(
-            multimodal_input=None, release_handles=lambda: released.append(True)
+            multimodal_input=None,
+            # Qwen3-VL decode needs the captured mRoPE state.
+            multimodal_data={"mrope_config": {"mrope_position_deltas": 0}},
+            release_handles=lambda: released.append(True),
         ),
     )
 
@@ -2985,7 +2982,7 @@ async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch)
 
     monkeypatch.setattr(
         request_mapping,
-        "ImageMediaIO",
+        "_InputImageMediaIO",
         SimpleNamespace(
             create=lambda *_a: SimpleNamespace(async_load_bytes=lambda d: load_img(None, d))
         ),

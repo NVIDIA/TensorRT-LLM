@@ -613,7 +613,7 @@ class BaseMultimodalInputProcessor(ABC):
         before delegating to `_attach_multimodal_embeddings_impl`. Subclasses
         override `_attach_multimodal_embeddings_impl` (not this wrapper).
 
-        Each key covers the supplied UUID or embedding tensor, plus the item's metadata.
+        Each attached item's cache key covers its embedding tensor and metadata.
         """
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
@@ -1757,9 +1757,6 @@ def create_input_processor_with_hash(
                     isinstance(item, (bytes, str, Path, _DecodedMedia))
                     for item in items):
                 continue
-            item_uuids = (uuids or {}).get(modality)
-            if not isinstance(item_uuids, list):
-                item_uuids = [item_uuids] * len(items)
             loader = None
             if modality in ("image", "audio") and any(
                     isinstance(item, (bytes, str, Path)) for item in items):
@@ -1769,14 +1766,13 @@ def create_input_processor_with_hash(
                 loader = _INPUT_MEDIA_IO[modality].create(
                     preferences.get(modality), None)
             sources, values = [], []
-            for item, uuid in zip(items, item_uuids):
+            for item in items:
                 source = item
                 if isinstance(item, (bytes, str, Path)):
                     source = read_media_bytes(item)
                     if loader:
-                        decoder = loader if uuid is None else loader.decoder
-                        source = decoder.load_bytes(source)
-                    elif uuid is None:
+                        source = loader.load_bytes(source)
+                    else:
                         encoded_videos[len(values)] = source
                 sources.append(source)
                 values.append(source.value if isinstance(source, _DecodedMedia

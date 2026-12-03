@@ -35,7 +35,11 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     maybe_prefetch_mm_encoder_for_next_iter,
 )
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    SamplingConfig,
+    is_unkeyed_request,
+)
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -134,7 +138,7 @@ def _make_cacheable_request(
 ) -> LlmRequest:
     if item_hash is None:
         item_hash = [1, 2, 3, 4, 5, 6, 7, 8]
-    return LlmRequest(
+    request = LlmRequest(
         request_id=request_id,
         max_new_tokens=1,
         input_tokens=[0] * num_tokens,
@@ -151,7 +155,12 @@ def _make_cacheable_request(
         multimodal_positions=[0],
         multimodal_lengths=[num_tokens],
         multimodal_uuids=[None],
+        multimodal_item_run_cu_offsets=[0, 1],
+        multimodal_run_positions=[0],
+        multimodal_run_lengths=[num_tokens],
     )
+    assert not is_unkeyed_request(request)
+    return request
 
 
 def _make_two_item_cacheable_request(
@@ -160,7 +169,7 @@ def _make_two_item_cacheable_request(
 ) -> LlmRequest:
     tokens_per_item = 4
     num_tokens = len(item_hashes) * tokens_per_item
-    return LlmRequest(
+    request = LlmRequest(
         request_id=request_id,
         max_new_tokens=1,
         input_tokens=[0] * num_tokens,
@@ -181,7 +190,12 @@ def _make_two_item_cacheable_request(
         multimodal_positions=list(range(0, num_tokens, tokens_per_item)),
         multimodal_lengths=[tokens_per_item] * len(item_hashes),
         multimodal_uuids=[None] * len(item_hashes),
+        multimodal_item_run_cu_offsets=list(range(len(item_hashes) + 1)),
+        multimodal_run_positions=list(range(0, num_tokens, tokens_per_item)),
+        multimodal_run_lengths=[tokens_per_item] * len(item_hashes),
     )
+    assert not is_unkeyed_request(request)
+    return request
 
 
 def _make_metadata_only_request(request_id: int, num_tokens: int) -> LlmRequest:

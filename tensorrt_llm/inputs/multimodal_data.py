@@ -77,16 +77,10 @@ class _ProcessorSettings:
     rescale: dict[str, bool | list[bool]] = field(default_factory=dict)
 
 
-class _EmbeddingWithMetadata(NamedTuple):
-    embedding: torch.Tensor
-    metadata: dict[str, Any]
-
-
 class MultimodalHasher:
     """Build content hashes for multimodal requests and attached embeddings."""
 
-    # Version the two identity formats independently for rolling upgrades.
-    _HASH_SCHEME_TAG = {"content": b"trtllm.mm.hash.v1", "uuid": b"trtllm.mm.hash.uuid.v2"}
+    _HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
     # Hashers known to accept any bytes-like buffer in `update`. Payload views are
     # passed to these without a copy; other hashers receive `bytes`.
     _BUFFER_HASHER_TYPES = (
@@ -148,7 +142,9 @@ class MultimodalHasher:
         cls, video: "VideoData", source_hash: str | None
     ) -> Iterator[_Chunk | BaseModalityData]:
         yield b"<video>"
-        yield from cls._iter_serialized_item(_video_sampling_metadata(video))
+        yield from cls._iter_serialized_item(
+            {k: video.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in video.metadata}
+        )
         if source_hash is None:
             for frame in video.frames:
                 yield b"<frame>"
@@ -180,12 +176,6 @@ class MultimodalHasher:
             yield b"<settings>"
             yield from cls._iter_serialized_item(scope)
             yield from cls._iter_serialized_item(modality)
-        if uuid is not None:
-            yield cls._HASH_SCHEME_TAG["uuid"]
-            yield from cls._iter_serialized_item((modality, uuid))
-            if isinstance(item, _EmbeddingWithMetadata):
-                yield from cls._iter_serialized_item(item.metadata)
-            return
         video_source = None
         if isinstance(item, _DecodedMedia):
             if isinstance(item.value, VideoData):
@@ -195,7 +185,10 @@ class MultimodalHasher:
                 yield b"<decoder>"
                 yield from cls._iter_serialized_item(item.decoder_settings)
                 item = item.source_digest
-        yield cls._HASH_SCHEME_TAG["content"]
+        if uuid is not None:
+            yield b"<uuid-v2>"
+            yield from cls._iter_serialized_item(uuid)
+        yield cls._HASH_SCHEME_TAG
         if isinstance(item, BaseModalityData):
             yield from cls._modality_chunks(item, video_source)
         else:
@@ -442,12 +435,10 @@ class MultimodalHasher:
                 sizes = data.get(name)
                 if sizes is not None and len(sizes) == len(items):
                     geometry[name] = sizes
-            uuids = (inputs.get("multi_modal_uuids") or {}).get(modality)
             conventions = {}
             for i, item in enumerate(items):
-                video = item if isinstance(item, VideoData) else None
-                if video is not None:
-                    item = video.frames
+                if isinstance(item, VideoData):
+                    item = item.frames
                 frames = item if modality == "video" and isinstance(item, (list, tuple)) else [item]
                 formats = [_DecodedMedia.format(frame) for frame in frames]
                 if len(items) > 1:
@@ -465,14 +456,6 @@ class MultimodalHasher:
                     data.get("vision_normalization") is not None,
                     {k: sizes[i] for k, sizes in geometry.items()},
                 ]
-                uuid = uuids[i] if isinstance(uuids, list) else uuids
-                if video is not None and uuid is not None:
-                    options.append(
-                        (
-                            _video_sampling_metadata(video),
-                            video.audio.sample_rate if video.audio else None,
-                        )
-                    )
                 if settings is not None and modality in settings.rescale:
                     scale = settings.rescale[modality]
                     options.append({"do_rescale": scale[i] if isinstance(scale, list) else scale})
@@ -500,7 +483,7 @@ class MultimodalHasher:
         multimodal_uuids: dict[str, list[str | None]] | None,
         processor_kwargs: dict[str, Any],
     ) -> MMHashResult:
-        """Key attached embeddings by their UUID or values, metadata and processing settings.
+        """Key attached embeddings by their values, metadata and processing settings.
 
         item_metadata maps embeddings in prompt order to modality-local entries in
         attached_items and multimodal_uuids. processor and processor_kwargs identify
@@ -509,9 +492,9 @@ class MultimodalHasher:
         from .multimodal import split_multimodal_embedding_items
 
         if isinstance(embeddings, torch.Tensor):
-            if not multimodal_uuids:
-                embeddings = cls._to_host(embeddings)
-            embeddings = torch.split(embeddings, item_metadata.output_embedding_lengths)
+            embeddings = torch.split(
+                cls._to_host(embeddings), item_metadata.output_embedding_lengths
+            )
         item_extras = {
             modality: split_multimodal_embedding_items(items)[1]
             for modality, items in attached_items.items()
@@ -523,7 +506,7 @@ class MultimodalHasher:
             extras = item_extras.get(modality, [])
             extra = extras[index] if index < len(extras) else {}
             items_by_modality.setdefault(modality, []).append(
-                _EmbeddingWithMetadata(embedding, extra) if extra else embedding
+                (embedding, extra) if extra else embedding
             )
         scope = cls._settings_digest(processor, processor_kwargs, b"<attached embeddings>")
         return cls.apply_mm_hashes(items_by_modality, multimodal_uuids, settings_digest=scope)
@@ -553,11 +536,10 @@ class MultimodalHasher:
     ) -> MMHashResult:
         """Hash each item in its processing context and retain original event UUIDs.
 
-        A UUID identifies the item's content and skips hashing its bytes. Reusing
-        a UUID for different content can reuse another item's KV within the same
-        cache salt. Without a UUID the digest uses the encoded source or typed
-        content. Strings are literal text. The processing scope can be common or
-        indexed by (modality, index).
+        Each digest includes the encoded source or typed content and any caller
+        UUID. Strings are literal text. A processing scope may be common to all
+        items or indexed by (modality, local index) for item-specific processor
+        settings.
         """
         mm_hashes: dict[str, list[str]] = {}
         mm_uuids_by_key: dict[str, list[str | None]] = {}
@@ -676,7 +658,7 @@ class VideoData(BaseModalityData):
             (e.g. `VideoMediaIO`); `None` when the `VideoData` is
             constructed from a frame list directly. Request preprocessing uses
             this digest only for private loader results. For videos supplied
-            by the caller, it hashes the current frames unless a UUID identifies the item.
+            by the caller, it hashes the current frames.
     """
 
     frames: list[Image.Image] | list[torch.Tensor] | np.ndarray
@@ -692,9 +674,3 @@ class VideoData(BaseModalityData):
 
     def update_hash(self, hasher: ContentHasher) -> None:
         MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self, None))
-
-
-def _video_sampling_metadata(video: VideoData) -> dict[str, Any]:
-    return {
-        key: video.metadata[key] for key in _VIDEO_HASH_METADATA_FIELDS if key in video.metadata
-    }

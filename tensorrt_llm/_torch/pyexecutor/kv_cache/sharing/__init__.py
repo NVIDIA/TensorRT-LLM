@@ -121,9 +121,9 @@ def attach_lender(manager: "KVCacheManagerV2", *, scope: bytes, staging: Staging
           blocks, and resume as ``ResumeBounds`` states, keeping what ``Lender`` states for
           such a pair.
         - Block names and the multimodal encoder cache use the item digest from the input
-          processor. It covers the item's processing settings and its content or caller-supplied
-          UUID. A caller that supplies a UUID must change it whenever the content changes.
-          Use a distinct ``cache_salt`` per tenant to isolate both KV blocks and encoder outputs.
+          processor. It covers the item's processing settings, its content and any
+          caller-supplied UUID. Use a distinct ``cache_salt`` per tenant to isolate both KV
+          blocks and encoder outputs.
         - Under ``SaveHiddenStatesDecodingConfig`` a fetch restores only this manager's KV blocks,
           so the hidden states saved for a resumed request pair its whole prompt with the rows of
           the tokens it computed, then stale rows, misaligned as after the manager's own prefix

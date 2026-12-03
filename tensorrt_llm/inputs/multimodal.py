@@ -736,7 +736,7 @@ class MultimodalInput:
     # ambiguous `multimodal_lengths` contract.
 
     multimodal_uuids: Optional[List[Optional[str]]] = None
-    """Optional caller UUIDs identifying item content for hashing with its processing settings.
+    """Optional caller UUIDs included in each item's content and settings digest.
 
     A ``None`` entry uses the item's content and settings alone. V1 cache
     events report a supplied UUID in ``hash``. V2 reports the digest in
@@ -1445,7 +1445,7 @@ class MultimodalServerConfig():
 def apply_mm_hashes(mm_data: dict[str, Any],
                     mm_uuids: dict[str, list[str | None]] | None = None,
                     hash_lib=default_hasher) -> MMHashResult:
-    """Hash item UUIDs or content without processor settings. Strings are literal text."""
+    """Hash content values without processor settings. Strings are literal text."""
     return MultimodalHasher.apply_mm_hashes(mm_data, mm_uuids, hash_lib)
 
 

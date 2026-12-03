@@ -223,7 +223,7 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
     assert changed["multimodal_input"].multimodal_hashes[1] != hashes[1]
 
 
-def test_qwen3_vl_attached_embedding_uuid_identifies_its_content() -> None:
+def test_qwen3_vl_attached_embedding_uuid_is_hashed_with_content() -> None:
     hidden_size = 8
     config = _make_qwen3_vl_config(hidden_size)
     embedding_width = hidden_size * (
@@ -266,7 +266,8 @@ def test_qwen3_vl_attached_embedding_uuid_identifies_its_content() -> None:
     assert with_uuid.multimodal_uuids == ["user-a"]
     assert with_uuid.multimodal_hashes != plain.multimodal_hashes
     assert other_uuid.multimodal_hashes != with_uuid.multimodal_hashes
-    assert other_embedding.multimodal_hashes == with_uuid.multimodal_hashes
+    # The UUID is hashed with the content; it does not replace it.
+    assert other_embedding.multimodal_hashes != with_uuid.multimodal_hashes
     assert from_token_ids.multimodal_uuids == ["user-a"]
     assert from_token_ids.multimodal_hashes == with_uuid.multimodal_hashes
 
@@ -375,8 +376,10 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
             }
         }, torch.cat([first, second]))
     changed = _attach(processor, inputs, [first, second + 1])[1]
-    assert (changed["multimodal_input"].multimodal_hashes ==
-            multimodal_input.multimodal_hashes)
+    assert (changed["multimodal_input"].multimodal_hashes[0] ==
+            multimodal_input.multimodal_hashes[0])
+    assert (changed["multimodal_input"].multimodal_hashes[1]
+            != multimodal_input.multimodal_hashes[1])
     # Images of different sizes keep their own row counts.
     uneven = _attach(processor, inputs,
                      [first[:2], second])[1]["multimodal_input"]

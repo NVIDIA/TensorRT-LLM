@@ -345,9 +345,8 @@ def _assert_streamed_hash_matches_reference(
 ) -> None:
     reference = hash_lib()
     if uuid is not None:
-        reference.update(b"trtllm.mm.hash.uuid.v2" + _reference_serialize((modality, uuid)))
-    else:
-        reference.update(_reference_content(item))
+        reference.update(b"<uuid-v2>" + _reference_serialize(uuid))
+    reference.update(_reference_content(item))
 
     uuids = None if uuid is None else {modality: [uuid]}
     hashes, actual_uuids = MultimodalHasher.apply_mm_hashes(
@@ -482,13 +481,6 @@ def test_bfloat16_hash_above_numpy_rank_limit() -> None:
     assert result.hashes["image"] == [
         "6589aa7e415dbcb87aefceb14b6e1ff210693588805663e13c2a4b354b67c533"
     ]
-
-
-def test_uuid_identity_does_not_read_a_path(tmp_path: Path) -> None:
-    uuids: dict[str, list[str | None]] = {"image": ["client"]}
-    assert MultimodalHasher.apply_mm_hashes(
-        {"image": [tmp_path / "missing"]}, uuids
-    ) == MultimodalHasher.apply_mm_hashes({"image": [b"content"]}, uuids)
 
 
 @pytest.mark.parametrize("hash_items", [apply_mm_hashes, MultimodalHasher.apply_mm_hashes])

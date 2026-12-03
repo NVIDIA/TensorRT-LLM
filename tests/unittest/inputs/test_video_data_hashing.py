@@ -52,23 +52,6 @@ def test_frame_walk_fallback_serializes_every_frame(mocker):
     assert _tensor_serialize_calls(spy) == 3
 
 
-def test_video_uuid_skips_content_hashing(monkeypatch):
-    video = _make_video()
-    media = {"video": [video]}
-    uuids = {"video": ["clip"]}
-    original = MultimodalHasher.apply_mm_hashes(media)
-    identified = MultimodalHasher.apply_mm_hashes(media, uuids)
-
-    video.frames[0].fill_(1)
-    assert MultimodalHasher.apply_mm_hashes(media) != original
-
-    def fail_read(self):
-        pytest.fail("UUID hashing read the video frames")
-
-    monkeypatch.setattr(VideoData, "frames", property(fail_read), raising=False)
-    assert MultimodalHasher.apply_mm_hashes(media, uuids) == identified
-
-
 def test_source_anchor_hash_stable_across_frame_content():
     """Frame contents must not affect the digest when source anchor is set.
 
