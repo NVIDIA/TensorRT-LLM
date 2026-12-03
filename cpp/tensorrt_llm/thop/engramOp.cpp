@@ -215,6 +215,8 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
     TORCH_CHECK(residualOut.is_cuda() && residualOut.scalar_type() == at::kBFloat16 && residualOut.is_contiguous()
             && residualOut.sizes() == hiddenIn.sizes(),
         "engram_fused_gate_collapse_norm: residual_out must be contiguous CUDA BF16 [B, 4, 5120]");
+    TORCH_CHECK(residualOut.data_ptr() != hiddenIn.data_ptr(),
+        "engram_fused_gate_collapse_norm: residual_out must not alias hidden_in");
 
     if (yBf16.has_value())
     {
