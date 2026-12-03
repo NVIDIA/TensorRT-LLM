@@ -13335,14 +13335,22 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
         self._commit(stream, prompt)
         for _ in range(64):
             probe = self.manager.create_kv_cache(input_tokens=prompt)
-            counts, _ = _introspection.active_page_stats(probe)
-            probe.close()
-            if (
-                counts[GPU_LEVEL] == 0
-                and counts[self.HOST_LEVEL] == 0
-                and counts[self.DISK_LEVEL] > 0
-            ):
-                return
+            try:
+                counts, _ = _introspection.active_page_stats(probe)
+                if (
+                    counts[GPU_LEVEL] == 0
+                    and counts[self.HOST_LEVEL] == 0
+                    and counts[self.DISK_LEVEL] > 0
+                ):
+                    # Wait for fenced host->disk eviction writes to settle before returning so
+                    # subsequent tests that pause DiskIoPool cannot deadlock on an in-flight write.
+                    import torch
+
+                    self.assertEqual(probe.poll_disk_reads(wait=True), DiskReadStatus.OK)
+                    torch.cuda.synchronize()
+                    return
+            finally:
+                probe.close()
             filler = [self.next_token() for _ in range(512 * self.TOKENS_PER_BLOCK)]
             self._commit(stream, filler)
         self.fail("the prefix never reached the disk tier")

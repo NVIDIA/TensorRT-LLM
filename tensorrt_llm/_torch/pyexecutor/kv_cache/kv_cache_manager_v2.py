@@ -167,6 +167,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from ..scheduler.scheduler import DiskReadError
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -7028,8 +7029,13 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
 
         if not kv_cache.is_active:
-            if not kv_cache.resume(self._stream.cuda_stream):
-                return False
+            try:
+                if not kv_cache.resume(self._stream.cuda_stream):
+                    return False
+            except RuntimeError as error:
+                if self._disk_tier_enabled and "Disk read failed" in str(error):
+                    raise DiskReadError(str(error)) from error
+                raise
             if self._disk_tier_enabled:
                 self._check_resumed_disk_reads(req.py_request_id, kv_cache)
             self._restore_page_index_bufs(req.py_request_id, kv_cache)
@@ -7292,15 +7298,21 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache.is_active:
             return True
         stream = self._cache_stream(req_id)
-        if not (
-            kv_cache.resume(stream)
-            if optional_reuse_groups is None and optional_reuse_endpoints is None
-            else kv_cache.resume(
-                stream,
-                optional_reuse_groups=optional_reuse_groups,
-                optional_reuse_endpoints=optional_reuse_endpoints,
+        try:
+            resumed = (
+                kv_cache.resume(stream)
+                if optional_reuse_groups is None and optional_reuse_endpoints is None
+                else kv_cache.resume(
+                    stream,
+                    optional_reuse_groups=optional_reuse_groups,
+                    optional_reuse_endpoints=optional_reuse_endpoints,
+                )
             )
-        ):
+        except RuntimeError as error:
+            if self._disk_tier_enabled and "Disk read failed" in str(error):
+                raise DiskReadError(str(error)) from error
+            raise
+        if not resumed:
             return False
         if self._disk_tier_enabled:
             self._check_resumed_disk_reads(req_id, kv_cache)
@@ -7319,7 +7331,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if status == DiskReadStatus.PENDING:
             status = kv_cache.poll_disk_reads(wait=True)
         if status == DiskReadStatus.FAILED:
-            raise RuntimeError(
+            raise DiskReadError(
                 f"KV cache disk read failed for request {req_id}; its reused KV cannot be used"
             )
 

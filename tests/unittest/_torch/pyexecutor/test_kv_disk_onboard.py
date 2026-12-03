@@ -57,13 +57,18 @@ pytestmark = pytest.mark.cpu_only
 class _FakeKvCache:
     """Answers poll_disk_reads() from a script; the last status repeats."""
 
-    def __init__(self, statuses, prefetch_result=True, prefetch_error=None):
+    def __init__(self, statuses, prefetch_result=True, prefetch_error=None, is_active=True):
         self.statuses = list(statuses)
         self.prefetch_result = prefetch_result
         self.prefetch_error = prefetch_error
         self.prefetch_targets = []
         self.poll_wait_args = []
         self.closed = False
+        self.is_active = is_active
+        self.resume_result = True
+
+    def resume(self, stream):
+        return self.resume_result
 
     def prefetch(self, target):
         self.prefetch_targets.append(target)
@@ -251,10 +256,8 @@ def test_check_resumed_disk_reads_waits_on_pending_and_raises_on_failure():
 
 
 def test_try_allocate_generation_rejects_failed_resumed_disk_read():
-    """Resuming a suspended generation cache must check disk reads before returning True."""
-    failed_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.FAILED])
-    failed_cache.is_active = False
-    failed_cache.resume = Mock(return_value=True)
+    """Resuming a suspended generation cache routes disk read failures through lost-KV handling."""
+    failed_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.FAILED], is_active=False)
     manager = _manager()
     manager._stream = SimpleNamespace(cuda_stream=0)
     manager._restore_page_index_bufs = Mock()
@@ -264,6 +267,18 @@ def test_try_allocate_generation_rejects_failed_resumed_disk_read():
         manager.try_allocate_generation(_request(5))
     assert failed_cache.poll_wait_args == [False, True]
     manager._restore_page_index_bufs.assert_not_called()
+
+    # KVCacheV2Scheduler._try_allocate_generation must catch DiskReadError into _lost_kv_error
+    # instead of letting it escape the scheduling loop.
+    failed_cache_2 = _FakeKvCache([DiskReadStatus.FAILED], is_active=False)
+    manager.kv_cache_map[6] = failed_cache_2
+    scheduler = KVCacheV2Scheduler.__new__(KVCacheV2Scheduler)
+    scheduler.kv_cache_manager = manager
+    scheduler._joint_draft_manager = None
+    scheduler._lost_kv_error = None
+    assert scheduler._try_allocate_generation(_request(6)) is False
+    assert isinstance(scheduler._lost_kv_error, RuntimeError)
+    assert "disk read failed for request 6" in str(scheduler._lost_kv_error)
 
 
 def test_cancel_free_and_shutdown_close_pending_onboard_caches():

@@ -1664,17 +1664,14 @@ void StorageManager::addRetainedCopy(Page& page, CacheLevel level, PoolGroupInde
     }
     catch (...)
     {
-        // Without its map entry the node would outlive the page; give the slot back instead.
+        // Without its map entry the node would outlive the page; wait for any in-flight write first so neither the
+        // host source slot nor the disk destination slot can be reused while a worker is still accessing them.
         auto& failedCopy = mRetainedCopies.back();
-        if (failedCopy.ioTicket && failedCopy.ioTicket->query() == DiskReadStatus::kPending)
+        if (failedCopy.ioTicket)
         {
-            mDeferredReleases.push_back(
-                DeferredRelease{level, pgIdx, std::move(failedCopy.slot), std::move(failedCopy.ioTicket)});
+            static_cast<void>(failedCopy.ioTicket->wait());
         }
-        else
-        {
-            mLevels.at(level).storage->release(pgIdx, std::move(failedCopy.slot));
-        }
+        mLevels.at(level).storage->release(pgIdx, std::move(failedCopy.slot));
         mRetainedCopies.pop_back();
         throw;
     }

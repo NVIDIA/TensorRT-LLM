@@ -36,6 +36,7 @@ from ..llm_request import (
 from . import ctx_decoder_batch
 from .prefix_wait_planner import PrefixWaitPlanner
 from .scheduler import (
+    DiskReadError,
     RemoteTailPhase,
     RequestList,
     RequestScheduler,
@@ -187,10 +188,10 @@ class KVCacheV2Scheduler(RequestScheduler):
     assignment into one unified loop.
     """
 
-    # The RemoteMemError a resume raised because the request's KV pages were on a remote cache level that failed: set
-    # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
+    # The RemoteMemError/DiskReadError a resume raised because the request's KV pages were lost on a failed
+    # remote/disk tier: set by _try_allocate_generation and context/disagg-gen-init admissions, consumed by
     # _on_lost_kv_cache.
-    _lost_kv_error: Optional[RemoteMemError] = None
+    _lost_kv_error: Optional[Exception] = None
     # (request, error message) of requests that lost KV pages and cannot recompute them; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
@@ -1170,7 +1171,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         action, tokens, chunking_flag = self._try_schedule_context(
                             req, budget, preempt_for_pages, token_cap
                         )
-                    except RemoteMemError as error:
+                    except (RemoteMemError, DiskReadError) as error:
                         # Raised by its cache's resume, before anything was taken for it.
                         self._lost_kv_error = error
                         action = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
@@ -1638,9 +1639,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gets no transfer and no paired-reuse path here.
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
-        except RemoteMemError as error:
-            # Its prefix match resumed pages a failed remote cache level took with it: drop the match, and the next
-            # pass matches again without them.
+        except (RemoteMemError, DiskReadError) as error:
+            # Its prefix match resumed pages a failed remote/disk cache level took with it: drop the match, and the
+            # next pass matches again without them.
             self._lost_kv_error = error
             return self._on_lost_kv_cache(req, set(), []), 0
         if not prepared:
@@ -2587,8 +2588,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
                 return False
-        except RemoteMemError as error:
-            # Its resume read pages a failed remote cache level took with it: no room brings them back.
+        except (RemoteMemError, DiskReadError) as error:
+            # Its resume read pages a failed remote/disk cache level took with it: no room brings them back.
             self._lost_kv_error = error
             return False
 
@@ -2615,6 +2616,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         error, self._lost_kv_error = self._lost_kv_error, None
         if not self.recover_lost_kv_per_rank:
+            if isinstance(error, DiskReadError):
+                raise DiskReadError(
+                    f"Request {req.py_request_id} lost KV pages to a failed disk read on this rank, whose "
+                    f"TP/CP/PP peers schedule in lock step and did not see the failure; stopping the executor"
+                ) from error
             raise RemoteMemError(
                 f"Request {req.py_request_id} lost KV pages to a failed remote cache level on this rank, whose "
                 f"TP/CP/PP peers schedule in lock step and did not see the failure; stopping the executor"
