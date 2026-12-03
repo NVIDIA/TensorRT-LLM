@@ -13582,28 +13582,6 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
-    def _emit_model_dispatch_diagnostics(
-            self, scheduled_requests: ScheduledRequests) -> None:
-        capture_all = disagg_diagnostics.qualification_capture_enabled()
-        for request in scheduled_requests.all_requests():
-            with disagg_diagnostics.suppress_diagnostic_errors():
-                side = disagg_diagnostics.get_request_side(request)
-                if side is None:
-                    continue
-                # Qualification needs every dispatch, including an erroneous
-                # repeat after cancellation. Bound the ordinary sink to one
-                # event per Python request without retaining the request or ID.
-                if not capture_all:
-                    if getattr(request, "_disagg_diagnostics_dispatched",
-                               False) is True:
-                        continue
-                    request._disagg_diagnostics_dispatched = True
-                disagg_diagnostics.emit_request_event("request_model_dispatch",
-                                                      request,
-                                                      side=side,
-                                                      rank=self.global_rank,
-                                                      dist=self.dist)
-
     @record_workflow_scope("trtllm::forward",
                            metadata_factory=_forward_workflow_metadata)
     def _forward_step(
@@ -13774,6 +13752,28 @@ class PyExecutor:
                 self._kv_connector_fail(error_msg)
             self._handle_errors(error_msg)
             return None
+
+    def _emit_model_dispatch_diagnostics(
+            self, scheduled_requests: ScheduledRequests) -> None:
+        capture_all = disagg_diagnostics.qualification_capture_enabled()
+        for request in scheduled_requests.all_requests():
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                side = disagg_diagnostics.get_request_side(request)
+                if side is None:
+                    continue
+                # Qualification needs every dispatch, including an erroneous
+                # repeat after cancellation. Bound the ordinary sink to one
+                # event per Python request without retaining the request or ID.
+                if not capture_all:
+                    if getattr(request, "_disagg_diagnostics_dispatched",
+                               False) is True:
+                        continue
+                    request._disagg_diagnostics_dispatched = True
+                disagg_diagnostics.emit_request_event("request_model_dispatch",
+                                                      request,
+                                                      side=side,
+                                                      rank=self.global_rank,
+                                                      dist=self.dist)
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):
