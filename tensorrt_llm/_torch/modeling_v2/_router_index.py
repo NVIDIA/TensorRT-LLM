@@ -379,6 +379,32 @@ def _check_eplb_mode(target: type, config: "ModelConfig") -> None:
         )
 
 
+def _check_mla_rope_hadamard(target: type, config: "ModelConfig") -> None:
+    """Raise ``NoTarget`` for an MLA model under ``TRTLLM_MLA_ROPE_HADAMARD=1`` unless ``target`` implements it.
+
+    The switch changes what the built-in MLA RoPE kernels store for the RoPE part of the keys and
+    queries (``tensorrt_llm._torch.attention.mla_rope_hadamard``), and every kernel that writes or
+    reads that part has to agree. A target whose own kernels apply the RoPE claims an MLA deployment
+    under the switch only when its class attribute ``MLA_ROPE_HADAMARD`` is true.
+    """
+    from tensorrt_llm._torch.attention.mla_rope_hadamard import (
+        MLA_ROPE_HADAMARD_ENV,
+        mla_rope_hadamard_enabled,
+    )
+
+    if not mla_rope_hadamard_enabled() or getattr(target, "MLA_ROPE_HADAMARD", False):
+        return
+    pretrained_config = config.pretrained_config
+    text_config = getattr(pretrained_config, "text_config", None)
+    if getattr(pretrained_config, "kv_lora_rank", None) or getattr(
+        text_config, "kv_lora_rank", None
+    ):
+        raise NoTarget(
+            f"{MLA_ROPE_HADAMARD_ENV}=1 mixes the RoPE part of the MLA keys and queries, and "
+            f"{target.__name__} does not implement the mixing"
+        )
+
+
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
     """Decide which modeling_v2 target, if any, this deployment builds.
 
@@ -408,6 +434,7 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
         if target is not None:
             _check_eplb_mode(target, config)
             _refuse_unhonored_moe_tactics(config, target, arch)
+            _check_mla_rope_hadamard(target, config)
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None

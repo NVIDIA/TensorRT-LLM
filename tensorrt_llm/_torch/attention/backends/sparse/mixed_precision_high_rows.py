@@ -13,6 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ...mla_rope_hadamard import MLA_ROPE_HADAMARD_ENV, mla_rope_hadamard_enabled
 from ..mixed_precision_rows import copy_rows
 
 if TYPE_CHECKING:
@@ -213,6 +214,11 @@ def store_mixed_precision_high_rows(
             flattens to one dimension; a context token's position is its KV position.
         is_generation: Whether to store the generation tokens instead of the context tokens.
     """
+    if mla_rope_hadamard_enabled():
+        raise NotImplementedError(
+            f"{MLA_ROPE_HADAMARD_ENV}=1 is not supported with a mixed-precision KV cache: "
+            "its high pool rotates the generation tokens' k_pe without the RoPE mixing"
+        )
     num_ctx = metadata.num_ctx_tokens
     num_rows = latent_cache.shape[0] if is_generation else num_ctx
     if num_rows == 0:

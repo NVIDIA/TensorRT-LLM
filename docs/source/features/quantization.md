@@ -139,6 +139,32 @@ The setting changes the values stored in the KV cache, so servers that exchange
 KV caches, such as the context and generation servers of a disaggregated
 deployment, must use the same one.
 
+#### MLA RoPE Mixing for Quantized KV Caches
+
+The RoPE part of an MLA key has 64 coordinates, and a few of them, the
+low-frequency pairs, carry most of each attention score. When the KV cache
+stores this part in FP8 (an FP8 KV cache, or the `fp8rope` records of an NVFP4
+KV cache), the rounding errors of these few coordinates add up instead of
+averaging out.
+
+`TRTLLM_MLA_ROPE_HADAMARD=1` makes the MLA RoPE kernels of the TRTLLM attention
+backend multiply the rotated RoPE part of every query head and of every key by
+one orthogonal matrix, an 8 × 8 Hadamard matrix scaled by 1/√8 over the
+coordinates {j, j + 8, …, j + 56}, before it is stored or quantized. The
+attention scores do not change in exact arithmetic, while the rounding error is
+spread over the head. The size and the format of the KV cache do not change. The
+switch is off by default.
+
+It applies to models with a 512 + 64 MLA latent (DeepSeek-V3 family, GLM-5) on
+the built-in model implementations. While it is set, a Modeling V2 ModelCore of
+such a model is not used: `modeling_v2: auto` falls back to the built-in
+implementation and `require` fails. The paths that apply the RoPE outside these
+kernels fail with an error instead of mixing two bases: the DeepSeek-V4 latent,
+the fused kv-norm and in-place MLA RoPE kernels, and the high pool of a
+mixed-precision KV cache. The setting changes the values stored in the KV cache,
+so servers that exchange KV caches, such as the context and generation servers
+of a disaggregated deployment, must use the same one.
+
 #### NVFP4_PLUS MoE from MXFP4 Checkpoints
 
 On Rubin (SM107), the routed experts of an MXFP4 checkpoint can run as NVFP4_PLUS:
