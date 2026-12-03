@@ -687,7 +687,8 @@ class GenerationExecutor(ABC):
         # for TP1 to avoid the large overhead of IPC.
         # WAR: Developers can enable this manually, this will be easier for TP1
         # debugging. We will introduce a better solution in the future.
-        if return_logits or enable_worker_single_process_for_tp1():
+        if ((return_logits or enable_worker_single_process_for_tp1())
+                and offload_frontend_dir is None):
             logger.warning(
                 "Using single process worker for TP1, this may hurt streaming generation performance."
             )

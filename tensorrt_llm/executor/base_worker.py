@@ -60,7 +60,7 @@ from .postproc_worker import (PackedPostprocBucket, PackedPostprocDelivery,
                               PostprocWorker)
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .result import GenerationResult
-from .shm_postproc_relay import load_r0_nogil
+from .shm_postproc_relay import PartialBatchPushError, load_r0_nogil
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
@@ -688,8 +688,18 @@ class BaseWorker(GenerationExecutor):
             with self._results_lock:
                 self._client_id_to_request_id[client_id] = request_id
                 if len(self._client_id_to_request_id) > 65536:
-                    self._client_id_to_request_id.pop(
-                        next(iter(self._client_id_to_request_id)), None)
+                    active_reqs = getattr(self.engine, "active_requests", None)
+                    active_ids = ({
+                        getattr(r, "py_request_id", None)
+                        for r in active_reqs
+                    } if active_reqs else set())
+                    for old_cid, old_rid in list(
+                            self._client_id_to_request_id.items()):
+                        if old_cid == client_id or old_rid in active_ids:
+                            continue
+                        self._client_id_to_request_id.pop(old_cid, None)
+                        if len(self._client_id_to_request_id) <= 65536:
+                            break
             self._handle_background_error()
             return None
 
@@ -735,6 +745,8 @@ class BaseWorker(GenerationExecutor):
             enqueued = True
         finally:
             if not enqueued:
+                if meta_table is not None:
+                    meta_table.erase_cid(int(client_id))
                 self._results.pop(client_id, None)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
@@ -1849,7 +1861,61 @@ class AwaitResponseHelper:
         pp_qs = worker.postproc_queues if postproc_batches is not None else None
         shm_relay = (getattr(pp_qs[0], "_relay", None)
                      if pp_qs and hasattr(pp_qs[0], "_relay") else None)
-        shm_no_fp_items = [] if shm_relay is not None else None
+        shm_no_fp_items: Optional[List[tuple[int,
+                                             bytes]]] = ([] if shm_relay
+                                                         is not None else None)
+        shm_no_fp_fins: List[List[int]] = []
+
+        def _retire_final_cids(fin_cids: List[int]) -> None:
+            if not fin_cids:
+                return
+            with worker._results_lock:
+                for fcid in fin_cids:
+                    worker._results.pop(fcid, None)
+                    worker._client_id_to_request_id.pop(fcid, None)
+
+        def _emit_relay_failure_errors(failed_cids: List[int],
+                                       exc: Exception) -> None:
+            if not failed_cids:
+                return
+            err_msg = str(exc)
+            errs = []
+            for fcid in failed_cids:
+                req_id = worker._client_id_to_request_id.get(fcid, -1)
+                errs.append(ErrorResponse(fcid, err_msg, req_id))
+                pop_result(fcid)
+            if worker.frontend_result_queues is not None:
+                for lane, lane_errs in enumerate(
+                        bucket_responses_by_frontend(
+                            errs, len(worker.frontend_result_queues))):
+                    if lane_errs:
+                        worker.frontend_result_queues[lane].put(lane_errs)
+            elif worker.result_queue is not None:
+                worker.result_queue.put(errs)
+
+        def _flush_shm_no_fp() -> None:
+            if shm_relay is None or not shm_no_fp_items:
+                return
+            items = list(shm_no_fp_items)
+            fins = list(shm_no_fp_fins)
+            shm_no_fp_items.clear()
+            shm_no_fp_fins.clear()
+            try:
+                shm_relay.send_packed_batch(items)
+            except PartialBatchPushError as exc:
+                for cids in fins[:exc.committed]:
+                    _retire_final_cids(cids)
+                uncommitted = [
+                    cid for cids in fins[exc.committed:] for cid in cids
+                ]
+                _emit_relay_failure_errors(uncommitted, exc)
+                raise
+            except Exception as exc:
+                all_uncommitted = [cid for cids in fins for cid in cids]
+                _emit_relay_failure_errors(all_uncommitted, exc)
+                raise
+            for cids in fins:
+                _retire_final_cids(cids)
 
         idx = 0
         n_in = len(responses)
@@ -1862,6 +1928,7 @@ class AwaitResponseHelper:
                         and 0 <= response.wid < len(postproc_batches)):
                     can_passthrough = False
                     fp_out = None
+                    fin_cids: List[int] = []
                     if meta_tbl is not None:
                         cpp_ok, cpp_fidx, cpp_fin = meta_tbl.scan_packed_meta(
                             response.meta)
@@ -1880,11 +1947,7 @@ class AwaitResponseHelper:
                                                   res.disaggregated_params,
                                                   res._streaming)))
                             if cpp_fin:
-                                with worker._results_lock:
-                                    for fcid in cpp_fin:
-                                        worker._results.pop(fcid, None)
-                                        worker._client_id_to_request_id.pop(
-                                            fcid, None)
+                                fin_cids = list(cpp_fin)
                     else:
                         first_params = []
                         to_pop = []
@@ -1915,25 +1978,37 @@ class AwaitResponseHelper:
                                 res = results_get(response.meta[r_idx][0])
                                 if res is not None:
                                     res._params_transmitted = True
-                            for cid in to_pop:
-                                pop_result(cid)
+                            fin_cids = to_pop
                             fp_out = first_params if first_params else None
 
                     if can_passthrough:
                         if shm_relay is not None and shm_no_fp_items is not None:
+                            # Preserve strict per-wid FIFO order if an earlier fallback
+                            # bucket buffered standard items in postproc_batches[wid].
+                            if postproc_batches[response.wid]:
+                                _flush_shm_no_fp()
+                                assert pp_qs is not None
+                                pp_qs[response.wid].put(
+                                    postproc_batches[response.wid])
+                                postproc_batches[response.wid] = []
                             if not fp_out:
                                 shm_no_fp_items.append(
                                     (response.wid, response.raw_rsps))
+                                shm_no_fp_fins.append(fin_cids)
                             else:
-                                if shm_no_fp_items:
-                                    shm_relay.send_packed_batch(shm_no_fp_items)
-                                    shm_no_fp_items.clear()
-                                shm_relay.send_packed(response.wid,
-                                                      response.raw_rsps, fp_out)
+                                _flush_shm_no_fp()
+                                try:
+                                    shm_relay.send_packed(
+                                        response.wid, response.raw_rsps, fp_out)
+                                except Exception as exc:
+                                    _emit_relay_failure_errors(fin_cids, exc)
+                                    raise
+                                _retire_final_cids(fin_cids)
                         else:
                             postproc_batches[response.wid].append(
                                 PackedPostprocDelivery(response.raw_rsps,
                                                        fp_out))
+                            _retire_final_cids(fin_cids)
                         continue
 
                 # Fallback: unpack and process each LlmResponse via the stock path.
@@ -1964,14 +2039,17 @@ class AwaitResponseHelper:
             else:
                 response = _maybe_wrap_response(worker, response)
 
+            if shm_relay is not None and shm_no_fp_items:
+                # Flush queued packed items before appending an unpacked postproc
+                # item so the relay receives responses in strict drain order.
+                _flush_shm_no_fp()
+
             _send_rsp(worker,
                       response,
                       postproc_batches=postproc_batches,
                       rsp_batch=rsp_batch)
 
-        if shm_relay is not None and shm_no_fp_items:
-            shm_relay.send_packed_batch(shm_no_fp_items)
-            shm_no_fp_items.clear()
+        _flush_shm_no_fp()
 
         for response in packed:
             # A packed batch has no client_id to shard by: the other ranks pack
@@ -2095,6 +2173,9 @@ def _get_params_for_first_rsp(
     assert res is not None
     if not res._params_transmitted:
         res._params_transmitted = True
+        meta_table = getattr(worker, "_request_meta_table", None)
+        if meta_table is not None:
+            meta_table.mark_transmitted(int(client_id))
         return res.sampling_params, res.postproc_params, res.disaggregated_params
     return None, None, None
 

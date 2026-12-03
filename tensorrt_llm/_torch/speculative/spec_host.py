@@ -94,9 +94,10 @@ def scan_sample2(
     rows: list[Any] | None = None,
     count: int = 0,
     check_verify_len: bool = True,
+    check_outputs: bool = True,
 ) -> tuple[list[int], tuple[Any, ...] | None, bool, bool, bool]:
     """Run ``bindings.internal.spec_host.scan_sample2``."""
-    return _module.scan_sample2(requests, rows, count, check_verify_len)
+    return _module.scan_sample2(requests, rows, count, check_verify_len, check_outputs)
 
 
 def pack_slots(requests: list[Any], count: int, dest_addr: int) -> int:

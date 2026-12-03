@@ -19,7 +19,7 @@ from ..llmapi.tokenizer import TransformersTokenizer, load_hf_tokenizer
 from ..llmapi.utils import print_traceback_on_error
 from ..logger import logger
 from ..sampling_params import SamplingParams
-from .ipc import ZeroMqQueue
+from .ipc import HmacVerificationError, ZeroMqQueue
 from .postprocessor_hook import (end_post_processor_hook,
                                  load_post_processor_hook)
 from .request import PostprocArgs, PostprocParams
@@ -432,9 +432,57 @@ class PostprocWorker:
                 )
             return (sp, pp, dp, st)
 
+        def _maybe_wrap_direct_prompt_logprobs(rsp, sp, prompt_token_ids):
+            result = getattr(rsp, "result", None)
+            if (sp is None or prompt_token_ids is None
+                    or getattr(sp, "prompt_logprobs", None) is None
+                    or result is None):
+                return rsp
+            context_logits = getattr(result, "context_logits", None)
+            compact_rows = getattr(result, "context_prompt_logprob_rows", None)
+            if context_logits is None and compact_rows is None:
+                return rsp
+            import torch
+
+            from .logprobs import (LogProbsResult, compute_prompt_logprobs,
+                                   prompt_logprobs_from_reduced)
+            from .utils import ResponseWrapper
+
+            cpp_res = result.get_result()
+            if cpp_res is None:
+                return rsp
+            first_gen_tok = cpp_res.output_token_ids[0][:1]
+            if not first_gen_tok:
+                return rsp
+            shifted_prompt = list(prompt_token_ids[1:]) + list(first_gen_tok)
+            simple_fmt = getattr(sp, "prompt_logprobs_simple_format", False)
+            if compact_rows is not None:
+                rows = torch.cat(compact_rows)
+                tail = getattr(result, "context_prompt_last_logprobs", None)
+                if rows.shape[0] + 1 == len(
+                        shifted_prompt) and tail is not None:
+                    rows = torch.cat([
+                        rows,
+                        tail.to(device=rows.device,
+                                dtype=rows.dtype).unsqueeze(0),
+                    ])
+                    lp = LogProbsResult(prompt=prompt_logprobs_from_reduced(
+                        rows, shifted_prompt, sp.prompt_logprobs, simple_fmt))
+                    return ResponseWrapper(rsp, lp)
+                return rsp
+            lp = compute_prompt_logprobs(
+                sp.prompt_logprobs,
+                context_logits,
+                shifted_prompt,
+                simple_prompt_logprobs=simple_fmt,
+            )
+            return ResponseWrapper(rsp, lp)
+
         async def _handle_direct_rsp(rsp, batch):
             pre_reg = self.__dict__.setdefault("_pre_reg_fp", {})
             pending_map = self.__dict__.setdefault("_pending_direct", {})
+            locally_finished = self.__dict__.setdefault(
+                "_locally_finished_client_ids", OrderedDict())
             if isinstance(rsp, ErrorResponse):
                 batch.append(rsp)
                 self._end_record(rsp.client_id, "error")
@@ -442,37 +490,47 @@ class PostprocWorker:
                 pending_map.pop(rsp.client_id, None)
                 return
             cid = rsp.client_id
-            if cid in self._records:
+            if cid in self._records or cid in locally_finished:
                 await handle_single_input(_reconstruct_fast_pp_input_short(rsp),
                                           batch)
                 return
             fp = pre_reg.pop(cid, None)
             if fp is not None:
-                sp, pp, dp, st = fp
+                sp, pp, dp, st, prompt_ids = fp
+                wrapped = _maybe_wrap_direct_prompt_logprobs(
+                    rsp, sp, prompt_ids)
                 await handle_single_input(
-                    _reconstruct_fast_pp_input_full(rsp, sp, pp, dp, st), batch)
+                    _reconstruct_fast_pp_input_full(wrapped, sp, pp, dp, st),
+                    batch)
                 return
             pending_map.setdefault(cid, []).append(rsp)
 
         async def _handle_reg_fp_msg(msg, batch):
             pre_reg = self.__dict__.setdefault("_pre_reg_fp", {})
             pending_map = self.__dict__.setdefault("_pending_direct", {})
-            _, cid, sp, pp, dp, st = msg
-            fp = _decode_reg_fp(sp, pp, dp, st)
+            if len(msg) >= 7:
+                _, cid, sp, pp, dp, st, prompt_ids = msg[:7]
+            else:
+                _, cid, sp, pp, dp, st = msg
+                prompt_ids = None
+            dec_sp, dec_pp, dec_dp, dec_st = _decode_reg_fp(sp, pp, dp, st)
+            fp = (dec_sp, dec_pp, dec_dp, dec_st, prompt_ids)
             pending = pending_map.pop(cid, None)
             if pending:
-                dec_sp, dec_pp, dec_dp, dec_st = fp
                 for idx_p, rsp in enumerate(pending):
                     if idx_p == 0 and cid not in self._records:
+                        wrapped = _maybe_wrap_direct_prompt_logprobs(
+                            rsp, dec_sp, prompt_ids)
                         await handle_single_input(
                             _reconstruct_fast_pp_input_full(
-                                rsp, dec_sp, dec_pp, dec_dp, dec_st), batch)
+                                wrapped, dec_sp, dec_pp, dec_dp, dec_st), batch)
                     else:
                         await handle_single_input(
                             _reconstruct_fast_pp_input_short(rsp), batch)
             else:
                 pre_reg[cid] = fp
 
+        _MAX_META_DRAIN_PER_TURN = 64
         direct_pipe = getattr(self, "_direct_pull_pipe", None)
         meta_pipe = getattr(self, "_meta_pull_pipe", None)
         if direct_pipe is not None and meta_pipe is not None:
@@ -486,26 +544,51 @@ class PostprocWorker:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     batch = []
-                    # Drain pre-registered metadata (REG_FP) before direct responses.
+                    # Drain pre-registered metadata (REG_FP) with a per-turn bound
+                    # BEFORE scheduling the next single t_meta reader task so ready
+                    # direct responses or legacy shutdowns are never starved and two
+                    # coroutines never read meta_pipe concurrently.
                     if t_meta in done:
-                        m_in = t_meta.result()
-                        t_meta = asyncio.create_task(meta_pipe.get_async())
+                        try:
+                            m_in = t_meta.result()
+                        except HmacVerificationError as hmac_err:
+                            logger.warning(
+                                f"PostprocWorker dropped unauthenticated metadata frame: {hmac_err}"
+                            )
+                            m_in = []
                         for item in (m_in
                                      if isinstance(m_in, list) else [m_in]):
                             if type(item
                                     ) is tuple and item and item[0] == "REG_FP":
                                 await _handle_reg_fp_msg(item, batch)
-                        while (getattr(meta_pipe, "socket", None) is not None
+                        drained_meta = 1
+                        while (drained_meta < _MAX_META_DRAIN_PER_TURN and
+                               getattr(meta_pipe, "socket", None) is not None
                                and meta_pipe.socket.get(zmq.EVENTS)
                                & zmq.POLLIN):
-                            m_in = await meta_pipe.get_async()
+                            try:
+                                m_in = await meta_pipe.get_async()
+                            except HmacVerificationError as hmac_err:
+                                logger.warning(
+                                    f"PostprocWorker dropped unauthenticated metadata frame: {hmac_err}"
+                                )
+                                drained_meta += 1
+                                continue
                             for item in (m_in
                                          if isinstance(m_in, list) else [m_in]):
                                 if type(item) is tuple and item and item[
                                         0] == "REG_FP":
                                     await _handle_reg_fp_msg(item, batch)
+                            drained_meta += 1
+                        t_meta = asyncio.create_task(meta_pipe.get_async())
                     if t_dir in done:
-                        d_in = t_dir.result()
+                        try:
+                            d_in = t_dir.result()
+                        except HmacVerificationError as hmac_err:
+                            logger.warning(
+                                f"PostprocWorker dropped unauthenticated direct frame: {hmac_err}"
+                            )
+                            d_in = []
                         t_dir = asyncio.create_task(direct_pipe.get_async())
                         for item in (d_in
                                      if isinstance(d_in, list) else [d_in]):
@@ -521,7 +604,13 @@ class PostprocWorker:
                             elif item is not None:
                                 await handle_single_input(item, batch)
                     if t_leg in done:
-                        l_in = t_leg.result()
+                        try:
+                            l_in = t_leg.result()
+                        except HmacVerificationError as hmac_err:
+                            logger.warning(
+                                f"PostprocWorker dropped unauthenticated legacy frame: {hmac_err}"
+                            )
+                            l_in = []
                         t_leg = asyncio.create_task(self._pull_pipe.get_async())
                         for inp in (l_in if isinstance(l_in, list) else [l_in]):
                             if inp is None:

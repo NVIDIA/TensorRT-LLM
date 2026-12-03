@@ -60,6 +60,38 @@ _SHM_SEQ = itertools.count(1)
 _EXT_LOCK = threading.Lock()
 _EXT_SENTINEL = object()
 _EXT_MOD: Any = _EXT_SENTINEL
+_LIVE_ALIVE_WFD_LOCK = threading.Lock()
+_LIVE_ALIVE_WFD_BOXES: list[list[int | None]] = []
+
+
+def _close_alive_wfds_after_fork() -> None:
+    """Close inherited relay parent-liveness write FDs in forked children.
+
+    Without this hook, forked PostprocWorkers inherit ``alive_wfd`` and hold the
+    pipe open even if Rank 0 dies with SIGKILL, preventing EOF in the relay child.
+    """
+    for box in list(_LIVE_ALIVE_WFD_BOXES):
+        fd = box[0]
+        if fd is not None:
+            box[0] = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    _LIVE_ALIVE_WFD_BOXES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_alive_wfds_after_fork)
+
+
+class PartialBatchPushError(RuntimeError):
+    """Raised when ``send_packed_batch`` commits only a prefix of its items."""
+
+    def __init__(self, committed: int, total: int) -> None:
+        super().__init__(f"ShmPostprocRelay short batch write {committed}/{total}")
+        self.committed = committed
+        self.total = total
 
 
 def load_r0_nogil() -> Any:
@@ -147,6 +179,11 @@ def _finalize_relay(
     wfd = alive_wfd_box[0]
     alive_wfd_box[0] = None
     if wfd is not None:
+        with _LIVE_ALIVE_WFD_LOCK:
+            try:
+                _LIVE_ALIVE_WFD_BOXES.remove(alive_wfd_box)
+            except ValueError:
+                pass
         try:
             os.close(wfd)
         except OSError:
@@ -190,28 +227,34 @@ class ShmPostprocRelay:
             and ppw_bind[0].startswith("tcp://")
         )
 
-        ready_rfd, ready_wfd = os.pipe()
-        alive_rfd, alive_wfd = os.pipe()
-        self._alive_wfd_box[0] = alive_wfd
-        os.set_inheritable(ready_wfd, True)
-        os.set_inheritable(alive_rfd, True)
-
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(_MPI_ENV_PREFIXES)}
-        clean_env["CUDA_VISIBLE_DEVICES"] = ""
-        clean_env["TLLM_DISABLE_MPI"] = "1"
-        clean_env["TRT_LLM_NO_LIB_INIT"] = "1"
-
-        cfg = json.dumps(
-            {
-                "shm_name": self._shm_name,
-                "num_workers": int(num_workers),
-                "bind_tcp": bind_tcp,
-                "use_hmac": True,
-                "ready_fd": ready_wfd,
-                "parent_alive_fd": alive_rfd,
-            }
-        )
+        ready_rfd = -1
+        ready_wfd = -1
+        alive_rfd = -1
+        alive_wfd = -1
         try:
+            ready_rfd, ready_wfd = os.pipe()
+            alive_rfd, alive_wfd = os.pipe()
+            self._alive_wfd_box[0] = alive_wfd
+            with _LIVE_ALIVE_WFD_LOCK:
+                _LIVE_ALIVE_WFD_BOXES.append(self._alive_wfd_box)
+            os.set_inheritable(ready_wfd, True)
+            os.set_inheritable(alive_rfd, True)
+
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith(_MPI_ENV_PREFIXES)}
+            clean_env["CUDA_VISIBLE_DEVICES"] = ""
+            clean_env["TLLM_DISABLE_MPI"] = "1"
+            clean_env["TRT_LLM_NO_LIB_INIT"] = "1"
+
+            cfg = json.dumps(
+                {
+                    "shm_name": self._shm_name,
+                    "num_workers": int(num_workers),
+                    "bind_tcp": bind_tcp,
+                    "use_hmac": True,
+                    "ready_fd": ready_wfd,
+                    "parent_alive_fd": alive_rfd,
+                }
+            )
             self._proc = subprocess.Popen(
                 [sys.executable, "-u", child_script, cfg],
                 pass_fds=(ready_wfd, alive_rfd),
@@ -219,20 +262,37 @@ class ShmPostprocRelay:
                 close_fds=True,
             )
         except Exception:
-            os.close(ready_rfd)
-            os.close(ready_wfd)
-            os.close(alive_rfd)
+            if ready_rfd >= 0:
+                try:
+                    os.close(ready_rfd)
+                except OSError:
+                    pass
+                ready_rfd = -1
+            if ready_wfd >= 0:
+                try:
+                    os.close(ready_wfd)
+                except OSError:
+                    pass
+                ready_wfd = -1
+            if alive_rfd >= 0:
+                try:
+                    os.close(alive_rfd)
+                except OSError:
+                    pass
+                alive_rfd = -1
             self.close()
             raise
         finally:
-            try:
-                os.close(ready_wfd)
-            except OSError:
-                pass
-            try:
-                os.close(alive_rfd)
-            except OSError:
-                pass
+            if ready_wfd >= 0:
+                try:
+                    os.close(ready_wfd)
+                except OSError:
+                    pass
+            if alive_rfd >= 0:
+                try:
+                    os.close(alive_rfd)
+                except OSError:
+                    pass
 
         try:
             line = self._read_ready_line(ready_rfd, startup_timeout_s)
@@ -329,7 +389,7 @@ class ShmPostprocRelay:
         with self._push_lock:
             pushed = self._writer.push_packed_batch(items)
             if pushed != len(items):
-                raise RuntimeError(f"ShmPostprocRelay short batch write {pushed}/{len(items)}")
+                raise PartialBatchPushError(pushed, len(items))
 
     def send_generic(self, wid: int, obj: Any) -> None:
         self._ensure_alive()
@@ -341,10 +401,14 @@ class ShmPostprocRelay:
                     f"ShmPostprocRelay generic push failed (wid={wid}, len={len(wire)})"
                 )
 
-    def send_quit(self, wid: int) -> None:
+    def send_quit(self, wid: int) -> bool:
         with self._push_lock:
-            if not self._closed_box[0]:
-                self._writer.push_frame(wid, KIND_QUIT_WID, b"", None)
+            if self._closed_box[0]:
+                return False
+            if self._writer.push_frame(wid, KIND_QUIT_WID, b"", None, 5000):
+                return True
+            logger.warning(f"ShmPostprocRelay failed to deliver quit sentinel for worker {wid}")
+            return False
 
     def close(self) -> None:
         if self._finalizer is not None:

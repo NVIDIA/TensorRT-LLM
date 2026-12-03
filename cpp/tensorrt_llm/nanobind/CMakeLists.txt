@@ -61,10 +61,12 @@ else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
 endif()
 
-# Override nanobind's default -Os with -O3 for host hot-loop bindings.
+# Override nanobind's default -Os with -O3 for host hot-loop bindings in
+# non-Debug builds.
 if(NOT MSVC)
-  set_source_files_properties(specHost/specHost.cpp executor/r0HostAccel.cpp
-                              PROPERTIES COMPILE_OPTIONS "-O3")
+  set_source_files_properties(
+    specHost/specHost.cpp executor/r0HostAccel.cpp
+    PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 endif()
 
 # SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its

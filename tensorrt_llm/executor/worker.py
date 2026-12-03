@@ -15,7 +15,6 @@
 
 import functools
 import gc
-import json
 import os
 import pickle  # nosec B403
 import sys
@@ -42,7 +41,7 @@ from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
 from .base_worker import (BaseWorker, _init_hf_modules, pack_final_responses,
                           pack_postproc_buckets)
-from .ipc import FusedIpcQueue, IpcQueue
+from .ipc import FusedIpcQueue, HmacVerificationError, IpcQueue
 from .postproc_worker import PostprocWorker, postproc_worker_main
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
@@ -50,7 +49,8 @@ from .rpc_worker_mixin import RpcWorkerMixin
 from .shm_postproc_relay import ShmPostprocRelay
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, WorkerCommIpcAddrs,
-                    _check_collective_rpc_guard, _resolve_offload_ip)
+                    _check_collective_rpc_guard, _resolve_offload_ip,
+                    _write_private_json)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -372,14 +372,26 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 self.engine.wait_shutdown()
 
 
-def _incoming_requests(request_queue: IpcQueue):
+def _incoming_requests(request_queue: IpcQueue,
+                       *,
+                       ignore_hmac_errors: bool = False):
     """Yield the proxy's requests until its shutdown sentinel arrives.
 
     With TRTLLM_PROXY_BATCH_REQUESTS=1 the proxy sends a burst of requests as
     one list of pickled requests. ``request_queue.get()`` has already
     authenticated that message, and with it every payload inside.
     """
-    while (msg := request_queue.get()) is not None:
+    while True:
+        try:
+            msg = request_queue.get()
+        except HmacVerificationError as exc:
+            if ignore_hmac_errors:
+                logger.warning(
+                    f"Rank 0 dropped unauthenticated request frame: {exc}")
+                continue
+            raise
+        if msg is None:
+            break
         if isinstance(msg, list):
             for payload in msg:
                 yield pickle.loads(payload)  # nosec B301
@@ -443,9 +455,11 @@ def worker_main(
 
     logger_debug(f"Worker {mpi_rank()} entering worker_main...\n", "green")
 
+    request_queue: Optional[IpcQueue] = None
     result_queue: Optional[IpcQueue] = None
     result_queues: Optional[List[IpcQueue]] = None
     resource_governor_queue: Optional[IpcQueue] = None
+    postproc_worker_pool: Optional[ProcessPoolExecutor] = None
 
     postproc_worker_config = postproc_worker_config or PostprocWorkerConfig()
 
@@ -576,10 +590,26 @@ def worker_main(
                 q.put(None)
         else:
             assert result_queues is not None
-            for q in result_queues:
-                q.put(None)
+            failed_quit_wids = []
+            for wid, q in enumerate(result_queues):
+                if shm_relay is not None:
+                    if not shm_relay.send_quit(wid):
+                        failed_quit_wids.append(wid)
+                else:
+                    q.put(None)
             if shm_relay is not None:
                 shm_relay.close()
+            if failed_quit_wids and postproc_worker_pool is not None:
+                logger.warning(
+                    f"Failed to deliver quit sentinel to PostprocWorker(s) "
+                    f"{failed_quit_wids}; terminating pool processes.")
+                procs = getattr(postproc_worker_pool, "_processes", None)
+                if procs:
+                    for proc in list(procs.values()):
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
 
     postprocess_worker_futures = []
     if is_leader and postproc_worker_config.enabled and offload_ep_path is None:
@@ -689,12 +719,13 @@ def worker_main(
         )
 
     if direct_ppw_file is not None:
-        if is_leader:
-            worker._direct_postproc_enabled = True
         set_direct_fn = getattr(worker.engine,
                                 "set_direct_postproc_endpoints_file", None)
         if set_direct_fn is not None:
             set_direct_fn(direct_ppw_file)
+        if is_leader:
+            worker._direct_postproc_enabled = bool(
+                getattr(worker.engine, "uses_direct_postproc", False))
 
     # Optionally disable GC (default: not disabled)
     if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
@@ -720,6 +751,7 @@ def worker_main(
 
                 if offload_ep_path is not None:
                     node_ip = _resolve_offload_ip()
+                    assert request_queue is not None
                     req_port = request_queue.address[0].rsplit(":", 1)[1]
                     assert worker.rpc_server is not None
                     rpc_port = worker.rpc_server.address.rsplit(":", 1)[1]
@@ -728,18 +760,23 @@ def worker_main(
                         q.address[1].hex() if q.address[1] is not None else "",
                     ] for q in (result_queues or [])]
                     ep_payload = {
-                        "gen_ip": node_ip,
-                        "request_addr": f"tcp://{node_ip}:{req_port}",
-                        "rpc_addr": f"tcp://{node_ip}:{rpc_port}",
-                        "ppw_feedin_addrs": ppw_addrs,
+                        "gen_ip":
+                        node_ip,
+                        "request_addr":
+                        f"tcp://{node_ip}:{req_port}",
+                        "rpc_addr":
+                        f"tcp://{node_ip}:{rpc_port}",
+                        "ppw_feedin_addrs":
+                        ppw_addrs,
+                        "direct_postproc_active":
+                        bool(getattr(worker, "_direct_postproc_enabled",
+                                     False)),
                     }
-                    ep_tmp = f"{offload_ep_path}.{os.getpid()}.tmp"
-                    with open(ep_tmp, "w", encoding="utf-8") as ep_handle:
-                        json.dump(ep_payload, ep_handle)
-                    os.replace(ep_tmp, offload_ep_path)
+                    _write_private_json(offload_ep_path, ep_payload)
                     logger.info(
                         f"Rank 0 bound offloaded frontend TCP endpoints on {node_ip}: "
-                        f"req={req_port} rpc={rpc_port} ppw={len(ppw_addrs)}")
+                        f"req={req_port} rpc={rpc_port} ppw={len(ppw_addrs)} "
+                        f"direct_ppw={ep_payload['direct_postproc_active']}")
 
                 # Send ready signal with confirmation
                 ready_msg = (ready_signal, None, worker_process_identities)
@@ -758,7 +795,10 @@ def worker_main(
                     # Parse each received request while the executor waits on the GPU.
                     request_queue.parse_gate = worker.engine.wait_for_intake_window
 
-                for req in _incoming_requests(request_queue):
+                assert request_queue is not None
+                for req in _incoming_requests(request_queue,
+                                              ignore_hmac_errors=offload_ep_path
+                                              is not None):
                     if isinstance(req, CancellingRequest):
                         worker.abort_request(req.id)
                     elif isinstance(req, StartProfileRequest):

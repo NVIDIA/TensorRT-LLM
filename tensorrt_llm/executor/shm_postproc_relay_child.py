@@ -22,6 +22,7 @@ parent triggers clean socket and IPC-directory teardown.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import hmac
 import json
@@ -32,6 +33,7 @@ import signal
 import struct
 import sys
 import tempfile
+import time
 
 import zmq
 
@@ -72,24 +74,84 @@ def encode_packed_no_fp_list(chunks: list[bytes]) -> bytes:
     return _P5_HEAD + struct.pack("<Q", len(body)) + body
 
 
-def _send_with_optional_hmac(sock: zmq.Socket, wire: bytes, hmac_key: bytes | None) -> None:
-    if hmac_key is not None:
-        sig = hmac.new(hmac_key, wire, hashlib.sha256).digest()
-        sock.send(wire + sig)
-    else:
-        sock.send(wire)
+_PR_SET_PDEATHSIG = 1
+_SOCKET_SNDHWM = 4096
+_SOCKET_SNDTIMEO_MS = 100
+_PEER_SEND_DEADLINE_S = 10.0
+
+
+def _set_pdeathsig_best_effort() -> None:
+    """Ask the Linux kernel to send SIGTERM if our parent process exits."""
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+    except Exception:
+        pass
 
 
 def _parent_pipe_closed(alive_fd: int | None) -> bool:
     if alive_fd is None:
         return False
     try:
-        readable, _, _ = select.select([alive_fd], [], [], 0.0)
-        if readable:
-            data = os.read(alive_fd, 64)
-            return len(data) == 0
+        poller = select.poll()
+        poller.register(alive_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        events = poller.poll(0)
+        if events:
+            _, mask = events[0]
+            if mask & (select.POLLHUP | select.POLLERR):
+                return True
+            if mask & select.POLLIN:
+                data = os.read(alive_fd, 64)
+                return len(data) == 0
     except OSError:
         return True
+    return False
+
+
+def _send_with_optional_hmac(
+    sock: zmq.Socket,
+    wire: bytes,
+    hmac_key: bytes | None,
+    *,
+    wid: int,
+    dead_wids: set[int],
+    alive_fd: int | None,
+    reader: object | None,
+) -> bool:
+    if wid in dead_wids:
+        return False
+    payload = (
+        wire + hmac.new(hmac_key, wire, hashlib.sha256).digest() if hmac_key is not None else wire
+    )
+    try:
+        sock.send(payload, flags=zmq.NOBLOCK)
+        return True
+    except zmq.Again:
+        pass
+
+    deadline = time.monotonic() + _PEER_SEND_DEADLINE_S
+    while time.monotonic() < deadline:
+        if _parent_pipe_closed(alive_fd):
+            return False
+        if reader is not None and getattr(reader, "is_closed_and_empty", lambda: False)():
+            return False
+        try:
+            sock.send(payload)
+            return True
+        except zmq.Again:
+            continue
+        except zmq.ZMQError:
+            dead_wids.add(wid)
+            return False
+    dead_wids.add(wid)
+    print(
+        f"[shm_postproc_relay_child] PostprocWorker lane {wid} stalled for "
+        f">{_PEER_SEND_DEADLINE_S:.1f}s; marking lane dead to protect peer workers.",
+        file=sys.stderr,
+        flush=True,
+    )
     return False
 
 
@@ -109,10 +171,12 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    _set_pdeathsig_best_effort()
 
     ipc_dir: tempfile.TemporaryDirectory[str] | None = None
     zctx: zmq.Context | None = None
     socks: list[zmq.Socket] = []
+    dead_wids: set[int] = set()
     reader = None
 
     try:
@@ -126,7 +190,8 @@ def main() -> None:
 
         for i in range(num_workers):
             sock = zctx.socket(zmq.PAIR)
-            sock.setsockopt(zmq.SNDHWM, 0)
+            sock.setsockopt(zmq.SNDHWM, _SOCKET_SNDHWM)
+            sock.setsockopt(zmq.SNDTIMEO, _SOCKET_SNDTIMEO_MS)
             sock.setsockopt(zmq.LINGER, 1000)
             if bind_tcp:
                 sock.bind("tcp://0.0.0.0:*")
@@ -160,7 +225,13 @@ def main() -> None:
                 chunks = pending_no_fp.pop(w, None)
                 if chunks:
                     _send_with_optional_hmac(
-                        socks[w], encode_packed_no_fp_list(chunks), hmac_keys[w]
+                        socks[w],
+                        encode_packed_no_fp_list(chunks),
+                        hmac_keys[w],
+                        wid=w,
+                        dead_wids=dead_wids,
+                        alive_fd=parent_alive_fd,
+                        reader=reader,
                     )
 
             for wid, kind, b1, _b2 in recs:
@@ -168,10 +239,26 @@ def main() -> None:
                     pending_no_fp.setdefault(wid, []).append(b1)
                 elif kind == KIND_RAW_ZMQ_WIRE:
                     flush_wid(wid)
-                    _send_with_optional_hmac(socks[wid], b1, hmac_keys[wid])
+                    _send_with_optional_hmac(
+                        socks[wid],
+                        b1,
+                        hmac_keys[wid],
+                        wid=wid,
+                        dead_wids=dead_wids,
+                        alive_fd=parent_alive_fd,
+                        reader=reader,
+                    )
                 elif kind == KIND_QUIT_WID:
                     flush_wid(wid)
-                    _send_with_optional_hmac(socks[wid], _P5_QUIT_WIRE, hmac_keys[wid])
+                    _send_with_optional_hmac(
+                        socks[wid],
+                        _P5_QUIT_WIRE,
+                        hmac_keys[wid],
+                        wid=wid,
+                        dead_wids=dead_wids,
+                        alive_fd=parent_alive_fd,
+                        reader=reader,
+                    )
                 elif kind == KIND_SHUTDOWN_ALL:
                     stop_all = True
             for w in list(pending_no_fp.keys()):

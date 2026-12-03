@@ -305,14 +305,21 @@ class GenerationExecutorProxy(GenerationExecutor):
             offload_frontend_dir
             if offload_frontend_dir and self._num_frontends > 1 else None)
         self._offload_gen_fe: bool = self._offload_frontend_dir is not None
+        if self._offload_gen_fe and not postproc_worker_config.enabled:
+            self._cleanup_multi_frontend_ipc_dir()
+            raise ValueError(
+                "Offloaded generation frontends require "
+                "num_postprocess_workers > 0 so attached frontends receive "
+                "responses on their local IPC result lanes.")
         self._offload_ip: Optional[str] = None
         self._offload_endpoints_path: Optional[str] = None
         self._offload_direct_ppw_file: Optional[str] = None
         self._offload_request_addr: Optional[str] = None
         self._offload_launcher_result_addr: Optional[str] = None
         self._offload_ppw_feedin_addrs: List[List[str]] = []
+        self._offload_direct_postproc_active: bool = False
         self._direct_ppw_meta_queues: Optional[List[IpcQueue]] = None
-        self._direct_ppw_meta_lock: Optional[threading.Lock] = None
+        self._direct_ppw_meta_lock: threading.Lock = threading.Lock()
 
         # Generate RPC address and key for stats RPC
         if self._offload_gen_fe:
@@ -355,6 +362,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._offload_request_addr = ep["request_addr"]
             self.rpc_addr = ep["rpc_addr"]
             self._offload_ppw_feedin_addrs = ep["ppw_feedin_addrs"]
+            self._offload_direct_postproc_active = bool(
+                ep.get("direct_postproc_active", False))
             self.request_queue = IpcQueue(
                 (self._offload_request_addr, self._multi_frontend_hmac),
                 is_server=False,
@@ -366,7 +375,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.info(
                 "Offloaded generation frontend proxy bound to Rank-0 TCP endpoints: "
                 f"req={self._offload_request_addr} rpc={self.rpc_addr} "
-                f"ppw={len(self._offload_ppw_feedin_addrs)}")
+                f"ppw={len(self._offload_ppw_feedin_addrs)} "
+                f"direct_ppw={self._offload_direct_postproc_active}")
 
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
@@ -741,6 +751,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._offload_launcher_result_addr,
                 "ppw_feedin_addrs":
                 list(self._offload_ppw_feedin_addrs),
+                "direct_postproc_active":
+                self._offload_direct_postproc_active,
                 "num_frontends":
                 self._num_frontends,
                 "hmac_key":
@@ -1288,26 +1300,36 @@ class GenerationExecutorProxy(GenerationExecutor):
         dmq = getattr(self, "_direct_ppw_meta_queues", None)
         if dmq is not None:
             return dmq
+        if not getattr(self, "_offload_direct_postproc_active", False):
+            return None
         direct_file = getattr(self, "_offload_direct_ppw_file", None)
         if not direct_file or not os.path.isfile(direct_file):
             return None
-        try:
-            with open(direct_file, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-            addrs = [(a, bytes.fromhex(h))
-                     for a, h in payload["ppw_direct_addrs"]]
-        except (OSError, ValueError, KeyError):
-            return None
-        self._direct_ppw_meta_queues = [
-            IpcQueue(
-                addr,
-                is_server=False,
-                socket_type=zmq.PUSH,
-                name=f"launcher_direct_ppw_meta_{i}",
-            ) for i, addr in enumerate(addrs)
-        ]
-        self._direct_ppw_meta_lock = threading.Lock()
-        return self._direct_ppw_meta_queues
+        lock = getattr(self, "_direct_ppw_meta_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._direct_ppw_meta_lock = lock
+        with lock:
+            dmq = getattr(self, "_direct_ppw_meta_queues", None)
+            if dmq is not None:
+                return dmq
+            try:
+                with open(direct_file, "r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+                addrs = [(a, bytes.fromhex(h))
+                         for a, h in payload["ppw_direct_addrs"]]
+            except (OSError, ValueError, KeyError):
+                return None
+            queues = [
+                IpcQueue(
+                    addr,
+                    is_server=False,
+                    socket_type=zmq.PUSH,
+                    name=f"launcher_direct_ppw_meta_{i}",
+                ) for i, addr in enumerate(addrs)
+            ]
+            self._direct_ppw_meta_queues = queues
+            return queues
 
     def _send_request(self, request) -> None:
         """Send a request to the rank-0 worker.
@@ -1333,8 +1355,17 @@ class GenerationExecutorProxy(GenerationExecutor):
                     getattr(dp_out, "ctx_request_id", None),
                     getattr(dp_out, "disagg_request_id", None),
                 )
-            meta_msg = ("REG_FP", request.id, sp_out, request.postproc_params,
-                        dp_out, request.streaming)
+            prompt_ids = (request.prompt_token_ids if
+                          (sp_out is not None and getattr(
+                              sp_out, "prompt_logprobs", None) is not None) else
+                          None)
+            if prompt_ids is not None:
+                meta_msg: tuple = ("REG_FP", request.id, sp_out,
+                                   request.postproc_params, dp_out,
+                                   request.streaming, prompt_ids)
+            else:
+                meta_msg = ("REG_FP", request.id, sp_out,
+                            request.postproc_params, dp_out, request.streaming)
             with self._direct_ppw_meta_lock:
                 dmq[wid].put(meta_msg)
             if request.postproc_params is not None:

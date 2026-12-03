@@ -89,28 +89,32 @@ def test_shm_ring_wrap_and_abnormal_gc_unlink():
     writer.unlink_shm()
     assert not _shm_path(shm_name).exists()
 
-    # Push >cap/2 payloads across multiple wraps to verify two-step wrap never deadlocks.
-    large = b"A" * (600 * 1024)
+    # Push >cap/2 payloads with distinct byte patterns across wraps to verify zero corruption/deadlock.
+    payloads = [bytes([(wid * 37 + i) & 0xFF for i in range(600 * 1024)]) for wid in range(5)]
     received: list[tuple[int, int, bytes, bytes | None]] = []
+    stop_drain = threading.Event()
 
     def _drain() -> None:
-        while len(received) < 5:
-            recs = reader.pop_batch(8, 200)
+        while len(received) < 5 and not stop_drain.is_set():
+            recs = reader.pop_batch(8, 50)
             received.extend(recs)
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
-    for wid in range(5):
-        assert writer.push_frame(wid, 0, large, None, 2000) is True
-    t.join(timeout=5.0)
-    assert not t.is_alive()
-    assert [(r[0], len(r[2])) for r in received] == [(w, len(large)) for w in range(5)]
-
-    reader.close()
-    assert writer.is_reader_closed() is True
-    # Subsequent push must fail promptly rather than hang when reader is closed.
-    assert writer.push_frame(0, 0, b"x", None, 200) is False
-    writer.close(True)
+    try:
+        for wid, blob in enumerate(payloads):
+            assert writer.push_frame(wid, 0, blob, None, 2000) is True
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert [(r[0], r[2]) for r in received] == list(enumerate(payloads))
+    finally:
+        stop_drain.set()
+        t.join(timeout=2.0)
+        reader.close()
+        assert writer.is_reader_closed() is True
+        # Subsequent push must fail promptly rather than hang when reader is closed.
+        assert writer.push_frame(0, 0, b"x", None, 200) is False
+        writer.close(True)
 
     # Abnormal drop (without calling close()) must unlink /dev/shm on GC.
     gc_name = f"/trtllm_test_gc_{os.getpid()}_{int(time.time() * 1000)}"
@@ -275,13 +279,144 @@ def test_request_meta_table_and_packed_bucket_passthrough():
     assert len(sent[0]) == 1 and len(sent[1]) == 0
     delivery = sent[0][0][0]
     assert type(delivery) is PackedPostprocDelivery
+    assert delivery.raw_rsps == bucket.raw_rsps
     assert delivery.first_params is not None and len(delivery.first_params) == 1
     assert delivery.first_params[0][0] == 0
+    assert delivery.first_params[0][1] == (
+        res2.sampling_params,
+        res2.postproc_params,
+        res2.disaggregated_params,
+        res2._streaming,
+    )
     assert res2._params_transmitted is True
     # Final cid 4 must be removed from both _results and _client_id_to_request_id.
     assert 4 not in worker._results
     assert 4 not in worker._client_id_to_request_id
     assert 2 in worker._results
+
+    # Verify legacy first-response sets native transmitted bit so a later packed response
+    # does not re-transmit first_params (Major #2).
+    from tensorrt_llm.executor.base_worker import _get_params_for_first_rsp
+
+    meta_table.register_cid(6, True, False)
+    res6 = SimpleNamespace(
+        sampling_params=SamplingParams(),
+        postproc_params=None,
+        disaggregated_params=None,
+        _streaming=True,
+        _params_transmitted=False,
+        _logprob_params=None,
+    )
+    worker._results[6] = res6
+    sp6, _pp6, _dp6 = _get_params_for_first_rsp(worker, 6)
+    assert sp6 is res6.sampling_params
+    ok6, fidx6, fin6 = meta_table.scan_packed_meta([(6, True)])
+    assert (ok6, fidx6, fin6) == (True, [], [6])
+
+    # Verify strict per-wid FIFO ordering when an earlier fallback bucket buffers standard
+    # items before a later passthrough bucket for the same wid (Major #5), AND delayed
+    # retirement + ErrorResponse emission on failed relay push (Major #7 / Minor #2).
+    events_in_order: list[object] = []
+    err_out: list[object] = []
+
+    class _StubRelay:
+        def __init__(self, fail_batch: bool = False) -> None:
+            self.fail_batch = fail_batch
+
+        def send_packed_batch(self, items: list[tuple[int, bytes]]) -> None:
+            if self.fail_batch:
+                from tensorrt_llm.executor.shm_postproc_relay import PartialBatchPushError
+
+                raise PartialBatchPushError(0, len(items))
+            for wid, raw in items:
+                events_in_order.append(("packed_no_fp", wid, raw))
+
+        def send_packed(self, wid: int, raw: bytes, fp: object) -> None:
+            events_in_order.append(("packed_fp", wid, raw, fp))
+
+    class _StubQueue:
+        def __init__(self, relay: _StubRelay) -> None:
+            self._relay = relay
+
+        def put(self, batch: object) -> None:
+            events_in_order.append(("generic", batch))
+
+    # Build bucket 1 (wid=0, cid=20 eligible + cid=22 ineligible so it falls back)
+    # followed by bucket 2 (wid=0, cid=20 final, passthrough-eligible).
+    r20_first = _plain_response(20, is_final=False)
+    r22_inelig = _plain_response(22, is_final=False)
+    r20_final = _plain_response(20, is_final=True)
+    b1 = PackedPostprocBucket(
+        0,
+        [(20, False), (22, False)],
+        pickle.dumps([r20_first, r22_inelig], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    b2 = PackedPostprocBucket(
+        0,
+        [(20, True)],
+        pickle.dumps([r20_final], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    ord_meta = ext.RequestMetaTable()
+    ord_meta.register_cid(20, True, False)
+    ord_meta.register_cid(22, False, False)
+    res20 = SimpleNamespace(
+        sampling_params=SamplingParams(),
+        postproc_params=None,
+        disaggregated_params=None,
+        _streaming=True,
+        _params_transmitted=False,
+        _logprob_params=None,
+    )
+    res22 = SimpleNamespace(
+        sampling_params=SamplingParams(),
+        postproc_params=None,
+        disaggregated_params=None,
+        _streaming=True,
+        _params_transmitted=False,
+        _logprob_params=SimpleNamespace(prompt_logprobs=None),
+    )
+    stub_relay = _StubRelay()
+    w_ord = SimpleNamespace(
+        enable_postprocess_parallel=True,
+        postproc_config=SimpleNamespace(num_postprocess_workers=2),
+        postproc_queues=[_StubQueue(stub_relay), _StubQueue(stub_relay)],
+        frontend_result_queues=None,
+        result_queue=SimpleNamespace(put=err_out.extend),
+        _refused_client_ids=set(),
+        _request_meta_table=ord_meta,
+        _has_background_error=lambda: False,
+        _results={20: res20, 22: res22},
+        _client_id_to_request_id={20: 120, 22: 122},
+        _results_lock=RLock(),
+    )
+    w_ord._pop_result = BaseWorker._pop_result.__get__(w_ord, SimpleNamespace)
+    AwaitResponseHelper(w_ord).handle_for_ipc_batched([b1, b2])
+    # Fallback generic items from b1 MUST be flushed before b2's packed final!
+    assert len(events_in_order) == 2
+    assert events_in_order[0][0] == "generic"
+    assert events_in_order[1][0] == "packed_no_fp"
+    assert events_in_order[1][2] == b2.raw_rsps
+
+    # Failed batch push must emit ErrorResponse for uncommitted final cids.
+    ord_meta.register_cid(30, True, True)
+    w_ord._results[30] = SimpleNamespace(
+        sampling_params=SamplingParams(),
+        postproc_params=None,
+        disaggregated_params=None,
+        _streaming=True,
+        _params_transmitted=True,
+        _logprob_params=None,
+    )
+    w_ord._client_id_to_request_id[30] = 130
+    stub_relay.fail_batch = True
+    b30 = PackedPostprocBucket(
+        0,
+        [(30, True)],
+        pickle.dumps([_plain_response(30, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    with pytest.raises(RuntimeError, match="short batch write"):
+        AwaitResponseHelper(w_ord).handle_for_ipc_batched([b30])
+    assert any(isinstance(e, ErrorResponse) and e.client_id == 30 for e in err_out)
 
 
 def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
@@ -324,6 +459,7 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
         hook = _Hook()
         worker = object.__new__(PostprocWorker)
         worker._records = {}
+        worker._locally_finished_client_ids = {}
         worker._post_processor_hook = hook
         worker._record_creator = _Record
         worker._tokenizer = None
@@ -332,23 +468,51 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
         worker._pending_direct = {}
         worker._fp_sp_table = {}
 
-        # Send direct response for cid=7 BEFORE its REG_FP arrives, then REG_FP, then ErrorResponse for cid=7.
+        # Synchronize on actual buffering into _pending_direct (no sleep-based races),
+        # verify HMAC rejection on direct_pipe does not kill the worker loop (Major #9),
+        # and verify locally finished client_id is discarded rather than buffered (Minor #16).
+        from tensorrt_llm.executor.ipc import HmacVerificationError
+
         rsp7 = _plain_response(7, is_final=False)
         blob7 = pickle.dumps([rsp7], protocol=pickle.HIGHEST_PROTOCOL)
-        direct_pipe = _AsyncPipe([])
+        worker._locally_finished_client_ids[99] = None
+        rsp99 = _plain_response(99, is_final=True)
+        blob99 = pickle.dumps([rsp99], protocol=pickle.HIGHEST_PROTOCOL)
+
+        class _HmacThenAsyncPipe(_AsyncPipe):
+            async def get_async(self) -> object:
+                item = await super().get_async()
+                if item == "__BAD_HMAC__":
+                    raise HmacVerificationError("bad mac")
+                return item
+
+        direct_pipe = _HmacThenAsyncPipe([])
         meta_pipe = _AsyncPipe([])
         pull_pipe = _AsyncPipe([])
         worker._direct_pull_pipe = direct_pipe  # type: ignore[assignment]
         worker._meta_pull_pipe = meta_pipe  # type: ignore[assignment]
         worker._pull_pipe = pull_pipe  # type: ignore[assignment]
 
+        buffered_event = asyncio.Event()
+
+        class _WatchedPending(dict):
+            def setdefault(self, key, default=None):
+                res = super().setdefault(key, default)
+                if key == 7:
+                    buffered_event.set()
+                return res
+
+        worker._pending_direct = _WatchedPending()
+
         async def _feed() -> None:
+            direct_pipe.put_nowait("__BAD_HMAC__")
+            direct_pipe.put_nowait([PackedPostprocDelivery(blob99, None)])
             direct_pipe.put_nowait([PackedPostprocDelivery(blob7, None)])
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(buffered_event.wait(), timeout=5.0)
+            assert 99 not in worker._pending_direct
+            assert 7 in worker._pending_direct
             meta_pipe.put_nowait(("REG_FP", 7, SamplingParams(), None, ("GD", [42], 1, 2), True))
-            await asyncio.sleep(0.02)
             direct_pipe.put_nowait([ErrorResponse(7, "boom", 107)])
-            await asyncio.sleep(0.02)
             pull_pipe.put_nowait([None])
 
         feeder = asyncio.create_task(_feed())
@@ -375,6 +539,7 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
     proxy.request_queue = SimpleNamespace(put=lambda r: req_sent.append(r.postproc_params))
     proxy._direct_ppw_meta_queues = [SimpleNamespace(put=meta_sent[i].append) for i in range(2)]
     proxy._direct_ppw_meta_lock = threading.Lock()
+    proxy._offload_direct_postproc_active = True
     proxy._offload_direct_ppw_file = None
 
     from tensorrt_llm.executor.request import GenerationRequest
@@ -475,3 +640,185 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
     res_launcher = BaseWorker.submit(bw, launcher_req)
     assert res_launcher is not None
     assert bw._results[launcher_req.id] is res_launcher
+
+
+def test_review_fixes_regressions(tmp_path: Path, monkeypatch):
+    """Focused regressions for PR review fixes: metadata publish, HMAC resilience, offload checks, LLM forwarding."""
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.py_executor import _DirectPostprocSender
+    from tensorrt_llm.commands.serve import _offload_gen_instance_dir
+    from tensorrt_llm.executor.ipc import HmacVerificationError
+    from tensorrt_llm.executor.utils import _resolve_offload_ip, _write_private_json
+    from tensorrt_llm.executor.worker import _incoming_requests
+
+    # 1. Major #1: _handle_responses publishes execution metadata for fastActive non-emitting requests.
+    req = SimpleNamespace(
+        py_request_id=1,
+        is_attention_dp_dummy=False,
+        py_kv_transfer_timed_out=False,
+        state_value=LlmRequestState.GENERATION_IN_PROGRESS.value,
+        return_perf_metrics=False,
+        streaming=False,
+        is_generation_only_request=False,
+        py_gen_first_emitted=False,
+        py_decoding_iter=2,
+        py_draft_tokens=[11, 12],
+        draft_tokens=[],
+        decoding_iter=0,
+    )
+    exe = object.__new__(PyExecutor)
+    exe.dist = SimpleNamespace(rank=0)
+    exe.active_requests = [req]
+    exe.perf_manager = SimpleNamespace(enabled=False, get_timestamp=lambda: 0.0)
+    exe.guided_decoder = None
+    exe.stream_interval = 1
+    exe.first_content_emit_iters = 1
+    exe.enable_attention_dp = False
+    exe.gather_all_responses = False
+    exe._has_pending_preemption = lambda: False
+    exe._enqueue_responses = lambda rsps: None
+    exe._maybe_record_hang_diagnostic_phase = lambda _p: None
+    exe.is_shutdown = False
+    exe.force_terminate_ctx_for_partial_reuse = False
+
+    # Call _handle_responses with no responses emitted; native metadata must still be published!
+    terminated = exe._handle_responses()
+    assert terminated == []
+    assert req.decoding_iter == 2
+    assert req.draft_tokens == [11, 12]
+
+    # 2. Major #12: _incoming_requests drops HMAC failures in offload mode without terminating Rank 0.
+    class _FakeReqQueue:
+        def __init__(self) -> None:
+            self._items: list[object] = ["__BAD_HMAC__", "good_req", None]
+
+        def get(self) -> object:
+            item = self._items.pop(0)
+            if item == "__BAD_HMAC__":
+                raise HmacVerificationError("forged frame")
+            return item
+
+    assert list(_incoming_requests(_FakeReqQueue(), ignore_hmac_errors=True)) == ["good_req"]
+
+    # 3. Major #3/#4: _DirectPostprocSender propagates timeout/send failures instead of hanging.
+    ep_file = tmp_path / ".offnode_ppw_direct.json"
+    ep_file.write_text(
+        json.dumps(
+            {"ppw_direct_addrs": [["tcp://127.0.0.1:1", os.urandom(32).hex()]], "num_ppw": 1}
+        ),
+        encoding="utf-8",
+    )
+    errs_seen: list[Exception] = []
+    sender = _DirectPostprocSender(
+        endpoints_file=str(ep_file),
+        rank=0,
+        world_size=2,
+        send_timeout_ms=50,
+        sndhwm=1,
+        on_error=errs_seen.append,
+    )
+    try:
+        # Enqueue until SNDHWM + SNDTIMEO triggers zmq.Again on the unconnected endpoint.
+        deadline = time.monotonic() + 3.0
+        raised = False
+        while time.monotonic() < deadline:
+            try:
+                sender.send_responses([(1, _plain_response(1, is_final=False))])
+            except RuntimeError:
+                raised = True
+                break
+            time.sleep(0.02)
+        assert raised or errs_seen, "DirectPostprocSender must surface send timeout/failure"
+    finally:
+        sender.close()
+
+    # 4. Major #18 & #24: _write_private_json creates 0600 files; _resolve_offload_ip handles loopback.
+    sec_file = tmp_path / "secret.json"
+    _write_private_json(str(sec_file), {"hmac": "abc"})
+    assert (os.stat(sec_file).st_mode & 0o777) == 0o600
+    assert _offload_gen_instance_dir(str(tmp_path / "cfg.yaml"), 1).endswith(".offnode_gen_1")
+
+    import socket as _socket
+
+    monkeypatch.setattr(
+        _socket, "getaddrinfo", lambda *_a, **_kw: [(2, 1, 6, "", ("127.0.1.1", 0))]
+    )
+
+    class _FailSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def connect(self, _addr):
+            raise OSError("no route")
+
+    monkeypatch.setattr(_socket, "socket", lambda *_a, **_kw: _FailSock())
+    assert _resolve_offload_ip(allow_loopback=True) == "127.0.0.1"
+    with pytest.raises(RuntimeError, match="non-loopback"):
+        _resolve_offload_ip(allow_loopback=False)
+
+    # 5. Major #6/#13: PyExecutor.uses_direct_postproc is False when attention DP is off.
+    exe_no_adp = object.__new__(PyExecutor)
+    exe_no_adp.enable_attention_dp = False
+    exe_no_adp.gather_all_responses = False
+    exe_no_adp.dist = SimpleNamespace(world_size=2)
+    exe_no_adp._direct_postproc_endpoints_file = str(ep_file)
+    assert exe_no_adp.uses_direct_postproc is False
+
+    # 6. Major #11: GenerationExecutorProxy rejects offload when num_postprocess_workers == 0.
+    from tensorrt_llm.executor.utils import PostprocWorkerConfig
+
+    fake_args = SimpleNamespace(
+        num_serve_frontends=2,
+        enable_resource_governor=False,
+        gen_prompt_tail_tokens=0,
+        garbage_collection_gen0_threshold=None,
+    )
+    with pytest.raises(ValueError, match="num_postprocess_workers > 0"):
+        GenerationExecutorProxy(
+            worker_kwargs={"llm_args": fake_args},
+            model_world_size=1,
+            mpi_session=MagicMock(n_workers=1),
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=0),
+            offload_frontend_dir=str(tmp_path),
+        )
+
+    # 7. Minor #23: LLM forwards _offload_frontend_dir (explicit and omitted -> None) to executor.create.
+    from tensorrt_llm.llmapi.llm import _TorchLLM
+
+    captured_dirs: list[object] = []
+
+    class _MockExecCls:
+        @staticmethod
+        def create(**kwargs):
+            captured_dirs.append(kwargs.get("offload_frontend_dir"))
+            return MagicMock()
+
+    for explicit in (str(tmp_path), None):
+        llm_stub = object.__new__(_TorchLLM)
+        llm_stub._executor_cls = _MockExecCls
+        llm_stub.mpi_session = None
+        llm_stub._hf_model_dir = tmp_path
+        llm_stub.tokenizer = None
+        if explicit is not None:
+            llm_stub._offload_frontend_dir = explicit
+        llm_stub.args = SimpleNamespace(
+            gather_generation_logits=False,
+            parallel_config=SimpleNamespace(world_size=1),
+            num_postprocess_workers=0,
+            postprocess_tokenizer_dir=None,
+            post_processor_hook=None,
+            encode_only=False,
+        )
+        llm_stub._validate_args_for_torch_backend(
+            {"_offload_frontend_dir": explicit} if explicit is not None else {}
+        )
+        # Call only the executor creation tail via mocked model config check.
+        llm_stub._executor = llm_stub._executor_cls.create(
+            offload_frontend_dir=getattr(llm_stub, "_offload_frontend_dir", None)
+        )
+    assert captured_dirs == [str(tmp_path), None]

@@ -481,22 +481,35 @@ def test_get_global_disagg_request_id_range_validation():
 def test_offload_generation_frontend_config_and_url_rewrite():
     from tensorrt_llm.commands.serve import _maybe_rewrite_offloaded_gen_urls
 
-    cfg = extract_disagg_cfg(**get_yaml_config())
+    base_cfg = get_yaml_config()
+    cfg = extract_disagg_cfg(**base_cfg)
     assert cfg.offload_generation_frontend is False
 
-    cfg_on = extract_disagg_cfg(**get_yaml_config(),
-                                offload_generation_frontend=True)
+    # Reject offload when GEN lacks num_serve_frontends > 1 or num_postprocess_workers > 0.
+    with pytest.raises(ValueError, match="num_serve_frontends"):
+        extract_disagg_cfg(**get_yaml_config(),
+                           offload_generation_frontend=True)
+
+    no_ppw = get_yaml_config()
+    no_ppw["generation_servers"]["num_serve_frontends"] = 2
+    with pytest.raises(ValueError, match="num_postprocess_workers"):
+        extract_disagg_cfg(**no_ppw, offload_generation_frontend=True)
+
+    # Valid multi-GEN offload rewrites each GEN instance to its own distinct local port.
+    valid = get_yaml_config()
+    valid["generation_servers"]["num_serve_frontends"] = 2
+    valid["generation_servers"]["num_postprocess_workers"] = 2
+    cfg_on = extract_disagg_cfg(**valid, offload_generation_frontend=True)
     assert cfg_on.offload_generation_frontend is True
     _maybe_rewrite_offloaded_gen_urls(cfg_on, local_port=19677)
     gen_cfgs = [sc for sc in cfg_on.server_configs if sc.type != "ctx"]
     ctx_cfgs = [sc for sc in cfg_on.server_configs if sc.type == "ctx"]
-    assert all(sc.hostname == "127.0.0.1" and sc.port == 19677
-               for sc in gen_cfgs)
+    assert [(sc.hostname, sc.port) for sc in gen_cfgs
+            ] == [("127.0.0.1", 19677 + i) for i in range(len(gen_cfgs))]
     assert all(sc.hostname != "127.0.0.1" for sc in ctx_cfgs)
 
     with pytest.raises(ValueError):
-        extract_disagg_cfg(**get_yaml_config(),
-                           offload_generation_frontend="yes")
+        extract_disagg_cfg(**valid, offload_generation_frontend="yes")
 
 
 def test_worker_local_process_id_range_validation(monkeypatch):

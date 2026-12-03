@@ -713,6 +713,42 @@ def _offload_rewrite_serve_argv(
     return out
 
 
+def _offload_gen_instance_dir(config_file: str, gen_idx: int) -> str:
+    """Return the per-GEN-instance offload rendezvous directory."""
+    return os.path.join(os.path.dirname(os.path.abspath(config_file)),
+                        f".offnode_gen_{gen_idx}")
+
+
+def _run_offload_attached_frontend() -> None:
+    """Entrypoint for an offloaded GEN attached frontend launched from disaggregated_mpi_worker."""
+    spec_raw = os.environ.pop("TLLM_OFFLOAD_FE_SPEC", None)
+    if not spec_raw:
+        raise RuntimeError(
+            "TLLM_OFFLOAD_FE_SPEC is required for offloaded attached frontend")
+    spec = json.loads(spec_raw)
+    disagg_config = parse_disagg_config_file(spec["disagg_config_file"])
+    instance_idx = int(spec["instance_idx"])
+    server_cfg = disagg_config.server_configs[instance_idx]
+    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = _DISAGG_SERVER_ROLES.get(
+        server_cfg.type, "")
+    llm_args = _build_llm_args_from_disagg_server_cfg(server_cfg.other_args)
+    llm_args = {k: v for k, v in llm_args.items() if k != "router"}
+    llm_args["gpus_per_node"] = int(spec["gpus_per_node"])
+    launch_kwargs: dict[str, Any] = {
+        "allow_request_chat_template":
+        disagg_config.allow_request_chat_template,
+        "multi_frontend_enabled": True,
+    }
+    internal_disagg_auth_key = getattr(disagg_config,
+                                       "internal_request_auth_key", None)
+    if internal_disagg_auth_key is not None:
+        launch_kwargs["internal_disagg_auth_key"] = internal_disagg_auth_key
+    launch_server(host=spec["host"],
+                  port=int(spec["port"]),
+                  llm_args=llm_args,
+                  **launch_kwargs)
+
+
 def _maybe_rewrite_offloaded_gen_urls(
         disagg_cfg: DisaggServerConfig,
         local_port: int = _OFFLOAD_GEN_FRONTEND_DEFAULT_PORT) -> None:
@@ -720,16 +756,49 @@ def _maybe_rewrite_offloaded_gen_urls(
     if not getattr(disagg_cfg, "offload_generation_frontend", False):
         return
     rewritten = []
+    gen_idx = 0
     for sc in disagg_cfg.server_configs:
         if sc.type != "ctx":
+            other = sc.other_args or {}
+            num_fe = other.get("num_serve_frontends", 1)
+            if not isinstance(num_fe, int) or isinstance(num_fe,
+                                                         bool) or num_fe <= 1:
+                gen_idx += 1
+                continue
+            target_port = local_port + gen_idx
             old = f"{sc.hostname}:{sc.port}"
             sc.hostname = "127.0.0.1"
-            sc.port = local_port
-            rewritten.append(f"{old}->127.0.0.1:{local_port}")
+            sc.port = target_port
+            rewritten.append(f"{old}->127.0.0.1:{target_port}")
+            gen_idx += 1
     if rewritten:
         logger.info(
             f"Offloaded generation frontend active on {socket.gethostname()}: "
             f"rewrote GEN URL(s) {', '.join(rewritten)}")
+
+
+def _start_offload_gen_managers(
+    disagg_cfg: DisaggServerConfig,
+    config_file: Optional[str],
+    base_port: int = _OFFLOAD_GEN_FRONTEND_DEFAULT_PORT,
+) -> list["_OffloadGenFrontendManager"]:
+    """Start one offloaded frontend supervisor per generation server instance."""
+    if not getattr(disagg_cfg, "offload_generation_frontend",
+                   False) or not config_file:
+        return []
+    managers: list[_OffloadGenFrontendManager] = []
+    gen_idx = 0
+    for sc in disagg_cfg.server_configs:
+        if sc.type != "ctx":
+            inst_dir = _offload_gen_instance_dir(config_file, gen_idx)
+            mgr = _OffloadGenFrontendManager(
+                os.path.join(inst_dir, _OFFLOAD_ATTACH_FILENAME),
+                base_port + gen_idx,
+            )
+            mgr.start()
+            managers.append(mgr)
+            gen_idx += 1
+    return managers
 
 
 class _OffloadGenFrontendManager:
@@ -764,6 +833,35 @@ class _OffloadGenFrontendManager:
         from tensorrt_llm.llmapi.mpi_session import split_mpi_env
         env, _ = split_mpi_env()
         return env
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    def _register_proc(self, proc: subprocess.Popen) -> bool:
+        """Register ``proc`` under ``self._lock``; terminate immediately if stopping."""
+        with self._lock:
+            if self._stop_event.is_set():
+                stopped = True
+            else:
+                self._procs.append(proc)
+                stopped = False
+        if stopped:
+            self._terminate_proc(proc)
+            return False
+        return True
 
     @staticmethod
     def _wait_ready(procs: list[subprocess.Popen],
@@ -825,9 +923,14 @@ class _OffloadGenFrontendManager:
             tok_dir = manifest.get("tokenizer_dir")
             pp_hook = manifest.get("post_processor_hook")
             ppw_feedins = attach.get("ppw_feedin_addrs", [])
+            direct_active = bool(attach.get("direct_postproc_active", False))
 
             ipc_dir = tempfile.mkdtemp(prefix="trtllm_offload_gen_fe_")
             with self._lock:
+                if self._stop_event.is_set():
+                    import shutil as _shutil
+                    _shutil.rmtree(ipc_dir, ignore_errors=True)
+                    return
                 self._ipc_dir = ipc_dir
 
             result_addrs = [attach["launcher_result_addr"]] + [
@@ -861,7 +964,8 @@ class _OffloadGenFrontendManager:
                 for idx in range(len(ppw_feedins))
             ]
 
-            ppw_procs, ppw_rfds = [], []
+            ppw_procs: list[subprocess.Popen] = []
+            ppw_rfds: list[int] = []
             feedout_pairs = [[a, attach["hmac_key"]] for a in result_addrs]
             ppw_cmd = [
                 sys.executable,
@@ -869,36 +973,59 @@ class _OffloadGenFrontendManager:
                 "from tensorrt_llm.executor.postproc_worker import "
                 "_run_offnode_postproc_worker; _run_offnode_postproc_worker()",
             ]
-            for idx, (f_addr, f_hmac) in enumerate(ppw_feedins):
-                rfd, wfd = os.pipe()
-                ppw_rfds.append(rfd)
-                env = dict(base_env)
-                spec = {
-                    "feedin_addr": f_addr,
-                    "feedin_hmac": f_hmac,
-                    "feedout_addrs": feedout_pairs,
-                    "tokenizer_dir": tok_dir,
-                    "post_processor_hook": pp_hook,
-                    "direct_pull_hmac": attach["hmac_key"],
-                    "direct_port_file": ppw_port_files[idx],
-                    "meta_ipc_addr": ppw_meta_addrs[idx],
-                }
-                env["TLLM_OFFNODE_PPW_SPEC"] = json.dumps(spec)
-                env["TLLM_PPW_READY_FD"] = str(wfd)
-                try:
-                    proc = subprocess.Popen(ppw_cmd, env=env,
-                                            pass_fds=[wfd])  # nosec B603
-                finally:
-                    os.close(wfd)
-                ppw_procs.append(proc)
-                with self._lock:
-                    self._procs.append(proc)
-                logger.info(
-                    f"Spawned offloaded PostprocWorker {idx} (pid={proc.pid})")
+            try:
+                for idx, (f_addr, f_hmac) in enumerate(ppw_feedins):
+                    if self._stop_event.is_set():
+                        return
+                    rfd, wfd = os.pipe()
+                    ppw_rfds.append(rfd)
+                    env = dict(base_env)
+                    spec = {
+                        "feedin_addr":
+                        f_addr,
+                        "feedin_hmac":
+                        f_hmac,
+                        "feedout_addrs":
+                        feedout_pairs,
+                        "tokenizer_dir":
+                        tok_dir,
+                        "post_processor_hook":
+                        pp_hook,
+                        "direct_pull_hmac":
+                        attach["hmac_key"] if direct_active else None,
+                        "direct_port_file":
+                        ppw_port_files[idx] if direct_active else None,
+                        "meta_ipc_addr":
+                        ppw_meta_addrs[idx] if direct_active else None,
+                    }
+                    env["TLLM_OFFNODE_PPW_SPEC"] = json.dumps(spec)
+                    env["TLLM_PPW_READY_FD"] = str(wfd)
+                    try:
+                        proc = subprocess.Popen(ppw_cmd,
+                                                env=env,
+                                                pass_fds=[wfd])  # nosec B603
+                    finally:
+                        os.close(wfd)
+                    if not self._register_proc(proc):
+                        return
+                    ppw_procs.append(proc)
+                    logger.info(
+                        f"Spawned offloaded PostprocWorker {idx} (pid={proc.pid})"
+                    )
+                if ppw_procs:
+                    wait_rfds = list(ppw_rfds)
+                    ppw_rfds.clear()
+                    self._wait_ready(ppw_procs, wait_rfds, "PostprocWorker")
+            finally:
+                for fd in ppw_rfds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
-            if ppw_procs:
-                self._wait_ready(ppw_procs, ppw_rfds, "PostprocWorker")
-                from tensorrt_llm.executor.utils import _resolve_offload_ip
+            if ppw_procs and direct_active:
+                from tensorrt_llm.executor.utils import (_resolve_offload_ip,
+                                                         _write_private_json)
                 client_ip = _resolve_offload_ip()
                 direct_addrs = []
                 for pf in ppw_port_files:
@@ -908,49 +1035,92 @@ class _OffloadGenFrontendManager:
                         f"tcp://{client_ip}:{direct_port}", attach["hmac_key"]
                     ])
                 os.makedirs(os.path.dirname(self._direct_ppw_file),
+                            mode=0o700,
                             exist_ok=True)
-                df_tmp = f"{self._direct_ppw_file}.{os.getpid()}.tmp"
-                with open(df_tmp, "w", encoding="utf-8") as df_handle:
-                    json.dump(
+                with self._lock:
+                    if self._stop_event.is_set():
+                        return
+                    _write_private_json(
+                        self._direct_ppw_file,
                         {
                             "ppw_direct_addrs": direct_addrs,
                             "num_ppw": len(direct_addrs),
-                        }, df_handle)
-                os.replace(df_tmp, self._direct_ppw_file)
-                self._published_direct_file = True
+                        },
+                    )
+                    self._published_direct_file = True
                 fe_attach_info["ppw_meta_addrs"] = ppw_meta_addrs
                 logger.info(
                     f"Published {self._direct_ppw_file} with {len(direct_addrs)} "
                     f"direct TCP PULL PPW endpoints on {client_ip}")
 
             fe_attach_json = json.dumps(fe_attach_info)
-            rewritten = _offload_rewrite_serve_argv(
-                manifest["serve_argv"],
-                host="127.0.0.1",
-                port=self._local_port,
-                gpus_per_node=gpus_per_node,
-            )
-            fe_cmd = [sys.executable, *rewritten]
-            fe_procs, fe_rfds = [], []
-            for fid in range(1, num_frontends):
-                rfd, wfd = os.pipe()
-                fe_rfds.append(rfd)
-                env = dict(base_env)
-                env["TLLM_EXECUTOR_ATTACH_INFO"] = fe_attach_json
-                env["TLLM_EXECUTOR_FRONTEND_ID"] = str(fid)
-                env["TLLM_FRONTEND_READY_FD"] = str(wfd)
-                try:
-                    proc = subprocess.Popen(fe_cmd, env=env,
-                                            pass_fds=[wfd])  # nosec B603
-                finally:
-                    os.close(wfd)
-                fe_procs.append(proc)
-                with self._lock:
-                    self._procs.append(proc)
-                logger.info(
-                    f"Spawned offloaded GEN frontend {fid} (pid={proc.pid})")
+            disagg_launch = manifest.get("disagg_launch")
+            if disagg_launch is not None:
+                fe_cmd = [
+                    sys.executable,
+                    "-c",
+                    "from tensorrt_llm.commands.serve import "
+                    "_run_offload_attached_frontend; "
+                    "_run_offload_attached_frontend()",
+                ]
+                fe_spec_json = json.dumps({
+                    "disagg_config_file":
+                    disagg_launch["disagg_config_file"],
+                    "instance_idx":
+                    disagg_launch["instance_idx"],
+                    "host":
+                    "127.0.0.1",
+                    "port":
+                    self._local_port,
+                    "gpus_per_node":
+                    gpus_per_node,
+                })
+            else:
+                rewritten = _offload_rewrite_serve_argv(
+                    manifest["serve_argv"],
+                    host="127.0.0.1",
+                    port=self._local_port,
+                    gpus_per_node=gpus_per_node,
+                )
+                fe_cmd = [sys.executable, *rewritten]
+                fe_spec_json = None
 
-            self._wait_ready(fe_procs, fe_rfds, "GEN frontend")
+            fe_procs: list[subprocess.Popen] = []
+            fe_rfds: list[int] = []
+            try:
+                for fid in range(1, num_frontends):
+                    if self._stop_event.is_set():
+                        return
+                    rfd, wfd = os.pipe()
+                    fe_rfds.append(rfd)
+                    env = dict(base_env)
+                    env["TLLM_EXECUTOR_ATTACH_INFO"] = fe_attach_json
+                    env["TLLM_EXECUTOR_FRONTEND_ID"] = str(fid)
+                    env["TLLM_FRONTEND_READY_FD"] = str(wfd)
+                    if fe_spec_json is not None:
+                        env["TLLM_OFFLOAD_FE_SPEC"] = fe_spec_json
+                    try:
+                        proc = subprocess.Popen(fe_cmd, env=env,
+                                                pass_fds=[wfd])  # nosec B603
+                    finally:
+                        os.close(wfd)
+                    if not self._register_proc(proc):
+                        return
+                    fe_procs.append(proc)
+                    logger.info(
+                        f"Spawned offloaded GEN frontend {fid} (pid={proc.pid})"
+                    )
+                if fe_procs:
+                    wait_fe_rfds = list(fe_rfds)
+                    fe_rfds.clear()
+                    self._wait_ready(fe_procs, wait_fe_rfds, "GEN frontend")
+            finally:
+                for fd in fe_rfds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
             logger.info(
                 f"Offloaded GEN frontends ready on 127.0.0.1:{self._local_port}: "
                 f"{len(fe_procs)} frontends + {len(ppw_procs)} PostprocWorkers "
@@ -1018,7 +1188,8 @@ def launch_server(
         report_addr: Optional[str] = None,
         enable_runtime_control_endpoints: bool = False,
         runtime_control_api_key: Optional[str] = None,
-        offload_frontend_dir: Optional[str] = None) -> None:
+        offload_frontend_dir: Optional[str] = None,
+        offload_disagg_launch: Optional[dict[str, Any]] = None) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -1149,8 +1320,10 @@ def launch_server(
             offload_attach_path = None
             try:
                 if multi_frontend.is_launcher and offload_frontend_dir is not None:
+                    from tensorrt_llm.executor.utils import _write_private_json
                     from tensorrt_llm.llmapi.engine_client.proxy import \
                         GenerationExecutorProxy
+                    os.makedirs(offload_frontend_dir, mode=0o700, exist_ok=True)
                     offload_attach_path = os.path.join(
                         offload_frontend_dir, _OFFLOAD_ATTACH_FILENAME)
                     executor = llm._executor
@@ -1170,15 +1343,14 @@ def launch_server(
                         llm.args.post_processor_hook,
                         "serve_argv":
                         list(sys.argv),
+                        "disagg_launch":
+                        offload_disagg_launch,
                         "gen_host":
                         socket.gethostname(),
                         "gen_port":
                         port,
                     }
-                    tmp_att = f"{offload_attach_path}.{os.getpid()}.tmp"
-                    with open(tmp_att, "w", encoding="utf-8") as mf_handle:
-                        json.dump(manifest, mf_handle)
-                    os.replace(tmp_att, offload_attach_path)
+                    _write_private_json(offload_attach_path, manifest)
                     logger.info(
                         f"Published offloaded GEN frontend attach manifest {offload_attach_path} "
                         f"on {socket.gethostname()}")
@@ -3073,20 +3245,13 @@ def disaggregated(
             gc.disable()
 
         set_lifecycle_phase("serving")
-        offload_mgr: Optional[_OffloadGenFrontendManager] = None
-        if disagg_cfg.offload_generation_frontend and config_file:
-            offload_dir = os.path.dirname(os.path.abspath(config_file))
-            offload_mgr = _OffloadGenFrontendManager(
-                os.path.join(offload_dir, _OFFLOAD_ATTACH_FILENAME),
-                _OFFLOAD_GEN_FRONTEND_DEFAULT_PORT,
-            )
-            offload_mgr.start()
+        offload_mgrs = _start_offload_gen_managers(disagg_cfg, config_file)
         try:
             uvloop.run(server(disagg_cfg.hostname, disagg_cfg.port,
                               sockets=[s]))
         finally:
-            if offload_mgr is not None:
-                offload_mgr.stop()
+            for mgr in offload_mgrs:
+                mgr.stop()
 
 
 def _launch_disagg_fleet(disagg_cfg, config_file, metadata_server_config_file,
@@ -3258,7 +3423,7 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
     # startup.
     coord_socket = None
     fleet = []
-    offload_mgr: Optional[_OffloadGenFrontendManager] = None
+    offload_mgrs: list[_OffloadGenFrontendManager] = []
     # The socket lives in a new directory that only this user can enter; the
     # permissions uvicorn sets on the socket file itself do not widen that.
     coord_uds_dir = _make_coordinator_uds_dir(public_port) if use_uds else None
@@ -3285,13 +3450,7 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
                                           coord_port,
                                           policy="ipv4"))
 
-        if disagg_cfg.offload_generation_frontend and config_file:
-            offload_dir = os.path.dirname(os.path.abspath(config_file))
-            offload_mgr = _OffloadGenFrontendManager(
-                os.path.join(offload_dir, _OFFLOAD_ATTACH_FILENAME),
-                _OFFLOAD_GEN_FRONTEND_DEFAULT_PORT,
-            )
-            offload_mgr.start()
+        offload_mgrs = _start_offload_gen_managers(disagg_cfg, config_file)
 
         # 1. Launch the delegating fleet pointed at the implicit coordinator we start
         #    below (port-1 for TCP; UDS for the hot path). Workers hold
@@ -3359,8 +3518,8 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         asyncio.run(_serve_and_monitor())
     finally:
-        if offload_mgr is not None:
-            offload_mgr.stop()
+        for mgr in offload_mgrs:
+            mgr.stop()
         if coord_socket is not None:
             coord_socket.close()
         for process in fleet:
@@ -3806,8 +3965,16 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
         "multi_frontend_enabled": offload_gen,
     }
     if offload_gen:
-        launch_kwargs["offload_frontend_dir"] = os.path.dirname(
-            os.path.abspath(disagg_config_file))
+        idx_int = int(instance_idx)
+        gen_idx = sum(1 for sc in disagg_config.server_configs[:idx_int]
+                      if sc.type != "ctx")
+        offload_dir = _offload_gen_instance_dir(disagg_config_file, gen_idx)
+        os.makedirs(offload_dir, mode=0o700, exist_ok=True)
+        launch_kwargs["offload_frontend_dir"] = offload_dir
+        launch_kwargs["offload_disagg_launch"] = {
+            "disagg_config_file": os.path.abspath(disagg_config_file),
+            "instance_idx": idx_int,
+        }
     internal_disagg_auth_key = getattr(disagg_config,
                                        "internal_request_auth_key", None)
     if internal_disagg_auth_key is not None:

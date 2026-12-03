@@ -562,6 +562,22 @@ def extract_disagg_cfg(
         check_output_length_prediction_schedule(config)
     config.offload_generation_frontend = validate_config_bool(
         offload_generation_frontend, "offload_generation_frontend")
+    if config.offload_generation_frontend:
+        gen_cfgs = [sc for sc in config.server_configs if sc.type != "ctx"]
+        for idx, sc in enumerate(gen_cfgs):
+            other = sc.other_args or {}
+            num_fe = other.get("num_serve_frontends", 1)
+            num_ppw = other.get("num_postprocess_workers", 0)
+            if not isinstance(num_fe, int) or isinstance(num_fe,
+                                                         bool) or num_fe <= 1:
+                raise ValueError(
+                    f"offload_generation_frontend requires num_serve_frontends > 1 "
+                    f"on generation server {idx}, got {num_fe!r}.")
+            if not isinstance(num_ppw, int) or isinstance(num_ppw,
+                                                          bool) or num_ppw <= 0:
+                raise ValueError(
+                    f"offload_generation_frontend requires num_postprocess_workers > 0 "
+                    f"on generation server {idx}, got {num_ppw!r}.")
     _warn_if_subagent_affinity_inactive(config)
     return config
 

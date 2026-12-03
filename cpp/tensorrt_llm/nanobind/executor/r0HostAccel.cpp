@@ -562,9 +562,13 @@ private:
         size_t const tailRem = mCap - off;
 
         // Two-step wrap guarantees the ring never needs more than max(tailRem, recBytes) <= mCap free bytes.
+        // Share a single timeout budget across both waits so wrapping never doubles timeoutMs.
+        auto const startTime
+            = (timeoutMs > 0) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        int remTimeoutMs = timeoutMs;
         if (tailRem < recBytes + sizeof(RecordHdr))
         {
-            if (!waitForSpace(wp, tailRem, timeoutMs))
+            if (!waitForSpace(wp, tailRem, remTimeoutMs))
             {
                 return false;
             }
@@ -575,9 +579,17 @@ private:
             mHdr->writePos.store(wp, std::memory_order_release);
             mHdr->notifySeq.fetch_add(1U, std::memory_order_release);
             futexWakeOne(&mHdr->notifySeq);
+            if (timeoutMs > 0)
+            {
+                auto const elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - startTime)
+                                           .count();
+                int64_t const left = static_cast<int64_t>(timeoutMs) - elapsedMs;
+                remTimeoutMs = left > 0 ? static_cast<int>(left) : 0;
+            }
         }
 
-        if (!waitForSpace(wp, recBytes, timeoutMs))
+        if (!waitForSpace(wp, recBytes, remTimeoutMs))
         {
             return false;
         }

@@ -822,7 +822,7 @@ int updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedUp
         }
         if (endObj.get() != Py_None)
         {
-            if (PyLong_Check(endObj.get()))
+            if (PyLong_CheckExact(endObj.get()))
             {
                 int overflow = 0;
                 long long const endId = PyLong_AsLongLongAndOverflow(endObj.get(), &overflow);
@@ -1193,7 +1193,8 @@ int lookupOptionalAttr(PyObject* obj, PyObject* name, PyObject** out)
 #endif
 }
 
-nb::tuple scanSampleImpl(PyObject* requests, PyObject* rows, int64_t count, bool useInstanceDict, bool checkVerifyLen)
+nb::tuple scanSampleImpl(
+    PyObject* requests, PyObject* rows, int64_t count, bool useInstanceDict, bool checkVerifyLen, bool checkOutputs)
 {
     if (!PyList_CheckExact(requests))
     {
@@ -1377,7 +1378,7 @@ nb::tuple scanSampleImpl(PyObject* requests, PyObject* rows, int64_t count, bool
                     anyVerify = val != nullptr && val != Py_None;
                 }
 
-                if (!anyLogits)
+                if (checkOutputs && !anyLogits)
                 {
                     PyObject* const c = PyDict_GetItemWithError(exactDict, names.scanField[kScanReturnContextLogits]);
                     PyObject* const g
@@ -1416,7 +1417,7 @@ nb::tuple scanSampleImpl(PyObject* requests, PyObject* rows, int64_t count, bool
                     }
                 }
 
-                if (!anyAdditional)
+                if (checkOutputs && !anyAdditional)
                 {
                     PyObject* const ao = PyDict_GetItemWithError(exactDict, names.scanField[kScanAdditionalOutputs]);
                     if (ao != nullptr)
@@ -1522,7 +1523,7 @@ nb::tuple scanSampleImpl(PyObject* requests, PyObject* rows, int64_t count, bool
             }
         }
 
-        if (!anyLogits)
+        if (checkOutputs && !anyLogits)
         {
             PyRef ctxLogits = attrGet(req.get(), exactDict, names.scanField[kScanReturnContextLogits]);
             if (!ctxLogits)
@@ -1546,7 +1547,7 @@ nb::tuple scanSampleImpl(PyObject* requests, PyObject* rows, int64_t count, bool
             anyLogits = truthy != 0;
         }
 
-        if (!anyAdditional)
+        if (checkOutputs && !anyAdditional)
         {
             PyRef addOut = attrGet(req.get(), exactDict, names.scanField[kScanAdditionalOutputs]);
             if (!addOut)
@@ -1563,12 +1564,12 @@ nb::tuple scanSampleImpl(PyObject* requests, PyObject* rows, int64_t count, bool
 
 nb::tuple scanSample(nb::handle requests)
 {
-    return scanSampleImpl(requests.ptr(), Py_None, 0, false, true);
+    return scanSampleImpl(requests.ptr(), Py_None, 0, false, true, true);
 }
 
-nb::tuple scanSample2(nb::handle requests, nb::handle rows, int64_t count, bool checkVerifyLen)
+nb::tuple scanSample2(nb::handle requests, nb::handle rows, int64_t count, bool checkVerifyLen, bool checkOutputs)
 {
-    return scanSampleImpl(requests.ptr(), rows.ptr(), count, true, checkVerifyLen);
+    return scanSampleImpl(requests.ptr(), rows.ptr(), count, true, checkVerifyLen, checkOutputs);
 }
 
 int64_t packSlots(nb::handle requestsObj, int64_t count, uintptr_t destAddr)
@@ -1799,7 +1800,7 @@ void initBindings(nb::module_& m)
     m.def("scan_sample", &scanSample, nb::arg("requests"), "One-pass request scan for speculative sampling launch.");
 
     m.def("scan_sample2", &scanSample2, nb::arg("requests"), nb::arg("rows").none() = nb::none(), nb::arg("count") = 0,
-        nb::arg("check_verify_len") = true,
+        nb::arg("check_verify_len") = true, nb::arg("check_outputs") = true,
         "Request scan with direct instance-dict reads and optional staged-slot match.");
 
     m.def("pack_slots", &packSlots, nb::arg("requests"), nb::arg("count"), nb::arg("dest_addr"),

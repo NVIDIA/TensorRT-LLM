@@ -358,3 +358,77 @@ def test_r0_nogil_spec_stats_and_in_prog_filter():
     )
     assert fast == [steady_stream, steady_nonstream]
     assert slow == [emit_stream, first_iter_nonstream]
+
+
+def test_spec_host_int_subclass_end_id_and_sampler_only_scan():
+    """Verify int-subclass py_end_id uses Python equality and check_outputs=False skips output attrs."""
+    from tensorrt_llm._torch.speculative import spec_host
+
+    assert spec_host.available()
+
+    class AliasEndId(int):
+        def __eq__(self, other):
+            return other == 7
+
+    req = LlmRequest(
+        request_id=0,
+        seq_slot=0,
+        max_new_tokens=16,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        is_streaming=False,
+        end_id=END_ID,
+    )
+    req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    req.py_end_id = AliasEndId(5)
+
+    sampler = SpecSampler.__new__(SpecSampler)
+    sampler.max_seq_len = MAX_SEQ_LEN
+    sampler.draft_len = DRAFT_LEN
+    sampler.max_accepted_path_len = DRAFT_LEN + 1
+
+    before_calls = spec_host.counters()["native_calls"]
+    state = SampleStateSpec(
+        requests=[req],
+        device=None,
+        host=SampleStateTensorsSpec(
+            new_tokens=torch.tensor([[[3]], [[7]], [[5]], [[9]]], dtype=torch.int32),
+            new_tokens_lens=torch.tensor([4], dtype=torch.int32),
+            next_draft_tokens=torch.tensor([[10, 11, 12]], dtype=torch.int32),
+        ),
+        sampler_event=SimpleNamespace(synchronize=lambda: None),
+        runtime_draft_len=DRAFT_LEN,
+        draft_lens=[DRAFT_LEN],
+    )
+    sampler.update_requests(state)
+    # Native path must run and stop at token 7 (matching AliasEndId.__eq__), not token 5.
+    assert spec_host.counters()["native_calls"] > before_calls
+    assert req.get_tokens(0) == [1, 2, 3, 7]
+    assert req.state == LlmRequestState.GENERATION_COMPLETE
+
+    # check_outputs=False must never touch py_additional_outputs or logits properties.
+    class GuardedOutputRequest(LlmRequest):
+        @property
+        def py_additional_outputs(self):
+            raise RuntimeError("sampler scan must not touch py_additional_outputs")
+
+        @py_additional_outputs.setter
+        def py_additional_outputs(self, _value):
+            pass
+
+    g_req = GuardedOutputRequest(
+        request_id=1,
+        seq_slot=3,
+        max_new_tokens=8,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        is_streaming=False,
+        end_id=END_ID,
+    )
+    g_req.py_draft_tokens = [4, 5]
+    lens, slots, any_verify, any_logits, any_add = spec_host.scan_sample2(
+        [g_req], None, 0, check_verify_len=False, check_outputs=False
+    )
+    assert lens == [2]
+    assert slots == (3,)
+    assert (any_verify, any_logits, any_add) == (False, False, False)

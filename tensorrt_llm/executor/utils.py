@@ -56,23 +56,52 @@ _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY: bytes | None = None
 _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
-def _resolve_offload_ip() -> str:
-    """Resolve a non-loopback IPv4 address for this node."""
+def _resolve_offload_ip(*, allow_loopback: bool = True) -> str:
+    """Resolve a non-loopback IPv4 address for off-node cluster peers."""
     try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip and not ip.startswith("127."):
-            return ip
-    except OSError:
-        pass
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("10.0.0.1", 80))
-            ip = sock.getsockname()[0]
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in infos:
+            ip = info[4][0]
             if ip and not ip.startswith("127."):
                 return ip
     except OSError:
         pass
+    for probe_ip in ("10.0.0.1", "172.16.0.1", "192.168.0.1", "1.1.1.1"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe_ip, 80))
+                ip = sock.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+        except OSError:
+            continue
+    if not allow_loopback:
+        raise RuntimeError(
+            "Unable to resolve a non-loopback IPv4 address for offloaded "
+            "generation frontend communication.")
+    logger.warning(
+        "Unable to resolve a non-loopback IPv4 address for offloaded "
+        "generation frontend; falling back to 127.0.0.1 (single-node only).")
     return "127.0.0.1"
+
+
+def _write_private_json(path: str, payload: Any) -> None:
+    """Atomically write ``payload`` as owner-only (0600) JSON to ``path``."""
+    import json
+
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp_path, path)
 
 
 def _scrub_process_env_value(key_name: str, value: str) -> None:

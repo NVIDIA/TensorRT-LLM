@@ -953,7 +953,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if type(sampling_requests) is list and spec_host.available():
             try:
                 scanned = spec_host.scan_sample2(
-                    sampling_requests, None, 0, check_verify_len=check_verify_len
+                    sampling_requests,
+                    None,
+                    0,
+                    check_verify_len=check_verify_len,
+                    check_outputs=False,
                 )
             except AttributeError:
                 scanned = None
