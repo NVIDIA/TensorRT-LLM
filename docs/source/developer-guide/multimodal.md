@@ -154,6 +154,12 @@ for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
+The processor accepts dense FP16, BF16 and FP32 embeddings. Every value must
+be finite and have an absolute value at most 1024.
+`trtllm-serve` also limits the serialized embeddings of one request to
+`TRTLLM_MM_EMBEDS_MAX_BYTES` (256 MiB by default). The LLM API accepts larger
+in-process tensors.
+
 ## Onboarding a Model
 
 Follow [Adding a New Model](../models/adding-new-model.md) for model definition,
