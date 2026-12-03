@@ -132,8 +132,9 @@ def _kernel_class():
                 Int32(page).ir_value(loc=loc, ip=ip),
                 Int32(mbar).ir_value(loc=loc, ip=ip),
             ],
+            "{\n.reg .b64 pol;\ncreatepolicy.fractional.L2::evict_first.b64 pol, 1.0;\n"
             "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes"
-            " [$0], [$1, {0, 0, $2}], [$3];",
+            ".L2::cache_hint [$0], [$1, {0, 0, $2}], [$3], pol;\n}",
             "r, l, r, r",
             loc=loc,
             ip=ip,
@@ -148,8 +149,9 @@ def _kernel_class():
                 Int32(page).ir_value(loc=loc, ip=ip),
                 Int32(mbar).ir_value(loc=loc, ip=ip),
             ],
+            "{\n.reg .b64 pol;\ncreatepolicy.fractional.L2::evict_first.b64 pol, 1.0;\n"
             "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes"
-            " [$0], [$1, {0, $2}], [$3];",
+            ".L2::cache_hint [$0], [$1, {0, $2}], [$3], pol;\n}",
             "r, l, r, r",
             loc=loc,
             ip=ip,
@@ -478,6 +480,18 @@ def _kernel_class():
             griddepcontrol_wait()
             griddepcontrol_launch_dependents()
 
+            context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
+            ntiles = 2 * ((context + 2 * TILE - 1) // (2 * TILE))
+            base_n = ntiles // num_ctas
+            rem_n = ntiles % num_ctas
+            eb = bidx
+            em = Int32(1)
+            if bidx >= rem_n:
+                eb = rem_n
+                em = Int32(0)
+            t_start = bidx * base_n + eb
+            t_end = t_start + base_n + em
+
             if warp == LOAD_WARP0:
                 table = table_ptr.toint()
                 tmap = tmap_ptr.toint()
@@ -486,20 +500,18 @@ def _kernel_class():
                     tensormap_acquire(tmap + 128)
                 kv_base = sKV.iterator.toint()
                 sfa_base = sSFA.toint()
-                context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
                 num_pages = (context + PAGE_ROWS - 1) // PAGE_ROWS
-                ntiles = 2 * ((context + 2 * TILE - 1) // (2 * TILE))
                 k0 = Int32(0)
-                p_first = 2 * (bidx + (lane // 2) * num_ctas) + (lane % 2)
+                p_first = 2 * t_start + lane
                 entry = Int32(0)
-                if p_first < table_len:
+                if t_start < t_end and p_first < table_len:
                     entry = ld_global_i32(table + Int64(p_first) * 4)
                 i = Int32(0)
-                t = bidx
-                while t < ntiles:
+                t = t_start
+                while t < t_end:
                     if i - k0 >= 16:
                         k0 = i
-                        p_next = 2 * (bidx + (k0 + lane // 2) * num_ctas) + (lane % 2)
+                        p_next = 2 * (t_start + k0) + lane
                         entry = Int32(0)
                         if p_next < table_len:
                             entry = ld_global_i32(table + Int64(p_next) * 4)
@@ -522,11 +534,9 @@ def _kernel_class():
                         tma_load_scales(sf_dst, tmap + 128, c0, full)
                         tma_load_scales(sf_dst + PAGE_ROWS * 4, tmap + 128, c1, full)
                     i = i + 1
-                    t = t + num_ctas
+                    t = t + 1
 
             if warp == MMA_WARP:
-                context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
-                ntiles = 2 * ((context + 2 * TILE - 1) // (2 * TILE))
                 tCrA = tiled_mma.make_fragment_A(sKV)
                 tCrB = tiled_mma.make_fragment_B(sQ)
                 acc_layout = tiled_mma.make_fragment_C(
@@ -543,8 +553,8 @@ def _kernel_class():
                     )
                     self._s2t(copy_atom_s2t, sfb_chunk, cute.make_tensor(sfb_tmem, tmem_sfb_layout))
                 i = Int32(0)
-                t = bidx
-                while t < ntiles:
+                t = t_start
+                while t < t_end:
                     s = i % stages
                     a = i % acc_stages
                     cute.arch.mbarrier_wait(bars + kv_full + s, (i // stages) % 2)
@@ -596,11 +606,12 @@ def _kernel_class():
                         tcgen05.commit(bars + acc_full + a)
                         tcgen05.commit(bars + kv_empty + s)
                     i = i + 1
-                    t = t + num_ctas
+                    t = t + 1
 
             if warp < MMA_WARP:
                 wg = warp // 4
                 sub = warp % 4
+                half_page = sub // 2
                 et = tidx
                 q_base = sQ.iterator.toint()
                 q_src = q_ptr.toint()
@@ -632,7 +643,12 @@ def _kernel_class():
                         row_w.append(scale_weight(bits, hh < RELU_FMA_HEADS))
                     weights.append(row_w)
                 limit = []
+                v_cache = []
+                k0_v = Int32(0)
+                valid_cols = (width + PAGE_ROWS - 1) // PAGE_ROWS
                 if cutlass.const_expr(self.mask):
+                    v_base = valid_ptr.toint()
+                    vp_first = 2 * t_start + lane
                     for rr in cutlass.range_constexpr(half):
                         rc = wg * half + rr
                         if rc > rows - 1:
@@ -641,16 +657,34 @@ def _kernel_class():
                         if lim > width:
                             lim = width
                         limit.append(lim)
-                context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
-                ntiles = 2 * ((context + 2 * TILE - 1) // (2 * TILE))
+                        vc = Int32(1)
+                        if t_start < t_end and (wg * half + rr) < rows and vp_first < valid_cols:
+                            vc = ld_global_u8(
+                                v_base + Int64(wg * half + rr) * valid_stride + Int64(vp_first)
+                            )
+                        v_cache.append(vc)
                 out = out_ptr.toint()
                 i = Int32(0)
-                t = bidx
-                while t < ntiles:
+                t = t_start
+                while t < t_end:
+                    if cutlass.const_expr(self.mask):
+                        if i - k0_v >= 16:
+                            k0_v = i
+                            vp_next = 2 * (t_start + k0_v) + lane
+                            v_base = valid_ptr.toint()
+                            for rr in cutlass.range_constexpr(half):
+                                er_v = wg * half + rr
+                                vc = Int32(1)
+                                if er_v < rows and vp_next < valid_cols:
+                                    vc = ld_global_u8(
+                                        v_base + Int64(er_v) * valid_stride + Int64(vp_next)
+                                    )
+                                v_cache[rr] = vc
                     a = i % acc_stages
                     cute.arch.mbarrier_wait(bars + acc_full + a, (i // acc_stages) % 2)
                     tcgen05_after_thread_sync()
                     col = t * TILE + sub * 32 + lane
+                    v_lane = 2 * (i - k0_v) + half_page
                     for rr in cutlass.range_constexpr(half):
                         er = wg * half + rr
                         if er < rows:
@@ -662,14 +696,9 @@ def _kernel_class():
                                 cute.arch.mbarrier_arrive(bars + acc_empty + a)
                             bits = head_sum_f32(acc, weights[rr])
                             if cutlass.const_expr(self.mask):
-                                if col < limit[rr]:
-                                    vbyte = (
-                                        valid_ptr.toint()
-                                        + Int64(er) * valid_stride
-                                        + Int64(col // PAGE_ROWS)
-                                    )
-                                    if ld_global_u8(vbyte) == 0:
-                                        bits = Uint32(0xFF800000)
+                                page_valid = cute.arch.shuffle_sync(v_cache[rr], v_lane)
+                                if col < limit[rr] and page_valid == 0:
+                                    bits = Uint32(0xFF800000)
                             if Int64(col) < out_stride:
                                 st_global_f32(out + (Int64(er) * out_stride + Int64(col)) * 4, bits)
                         else:
@@ -677,7 +706,7 @@ def _kernel_class():
                                 tcgen05_before_thread_sync()
                                 cute.arch.mbarrier_arrive(bars + acc_empty + a)
                     i = i + 1
-                    t = t + num_ctas
+                    t = t + 1
 
             cute.arch.sync_threads()
             if warp == MMA_WARP:
@@ -766,7 +795,7 @@ def page_tensor_map(pages: torch.Tensor) -> torch.Tensor:
             [drv.cuuint32_t(1)] * len(dims),
             drv.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE,
             swizzle,
-            drv.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+            drv.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_NONE,
             drv.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
         )
         if err != drv.CUresult.CUDA_SUCCESS:
