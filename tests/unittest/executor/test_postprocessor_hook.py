@@ -3,6 +3,7 @@
 """Unit tests for the trtllm-serve post-processing hook."""
 
 import logging
+from typing import Optional
 
 import pytest
 
@@ -33,6 +34,7 @@ class _FakeResult:
         has_abort=False,
         streaming=True,
         post_processor_hook=None,
+        disaggregated_params: Optional[DisaggregatedParams] = None,
     ):
         self.outputs = outputs
         self.id = req_id
@@ -42,6 +44,7 @@ class _FakeResult:
         # Per-instance hook ownership: the detok read site reads
         # this attribute rather than a process global.
         self._post_processor_hook = post_processor_hook
+        self.disaggregated_params: Optional[DisaggregatedParams] = disaggregated_params
         self.abort_called = 0
         if has_abort:
             self.abort = self._abort
