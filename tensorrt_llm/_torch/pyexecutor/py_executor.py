@@ -6035,19 +6035,22 @@ class PyExecutor:
                 manager.update_context_resources(scheduled_batch)
             context_commits.append((manager, commit_ends))
 
-    def _accept_or_discard_previous_batch(self) -> None:
+    def _accept_or_discard_previous_batch(self) -> bool:
         """Accept the previous step, or discard it if rank failure recovery aborted it.
 
         Only a step run under rank failure recovery waits for acceptance, once.
         Accepting it commits its context chunks for reuse.
+
+        Returns:
+            Whether it discarded the previous step.
         """
         batch = self.previous_batch
         if (batch is None or self.rank_failure_recovery is None
                 or batch.context_commits is None):
-            return
+            return False
         if not self.rank_failure_recovery.accept_step(batch):
             self._discard_previous_batch()
-            return
+            return True
         context_commits, batch.context_commits = batch.context_commits, None
         if any(commit_ends for _, commit_ends in context_commits):
             # A commit can rewrite host page-index rows that the current
@@ -6056,6 +6059,7 @@ class PyExecutor:
             for manager, commit_ends in context_commits:
                 manager.commit_context_blocks(batch.scheduled_requests,
                                               commit_ends)
+        return False
 
     def _terminate_attention_dp_dummy_requests(self) -> None:
         """Terminate every local attention-DP dummy without assuming its position.
@@ -8780,9 +8784,10 @@ class PyExecutor:
                 # Staged responses go out now, so the response threads work
                 # while this thread waits on the sampler event below.
                 self.flush_staged_responses()
-                if (should_process_previous_batch
-                        and self.rank_failure_recovery is not None):
-                    self._accept_or_discard_previous_batch()
+                previous_batch_discarded = (
+                    should_process_previous_batch
+                    and self.rank_failure_recovery is not None
+                    and self._accept_or_discard_previous_batch())
                 if self.previous_batch is not None and should_process_previous_batch:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
@@ -8855,7 +8860,14 @@ class PyExecutor:
                     ), self.perf_manager.record_perf_events(
                             None, gpu_sample_end) as sample_timing:
                         with self._step_scope(scheduled_batch, phase="sample"):
-                            if self.guided_decoder is not None:
+                            # The step behind a discarded step is discarded
+                            # too, and recompute gives its requests new grammar
+                            # matchers. Guiding it would feed each matcher the
+                            # token it accepted for the discarded step a second
+                            # time, which it can reject, failing a request that
+                            # continues by recompute.
+                            if (self.guided_decoder is not None
+                                    and not previous_batch_discarded):
                                 # add_batch must be called again to have updated new tokens.
                                 self.guided_decoder.add_batch(scheduled_batch)
                                 guided_decoder_failed_requests = self.guided_decoder.execute(
