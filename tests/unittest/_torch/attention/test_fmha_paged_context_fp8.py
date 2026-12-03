@@ -288,11 +288,18 @@ def _native_context_forward(q_lens, last_rows_only, head_dim_per_stage_kv):
         qkv = torch.randn(sum(q_lens), (num_heads + 2) * _HEAD_DIM, generator=g, device="cuda").to(
             torch.bfloat16
         )
-        with torch.no_grad():
+        with (
+            torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof,
+            torch.no_grad(),
+        ):
             out = attn.forward(qkv, None, None, metadata)
+            torch.cuda.synchronize()
         # Without an output scaling factor the backend returns the output alone.
         assert isinstance(out, torch.Tensor)
-        torch.cuda.synchronize()
+        names = {e.key for e in prof.key_averages()}
+        assert any(n.endswith("ContextStageKv256E4") for n in names) == bool(
+            head_dim_per_stage_kv
+        ), names
         cache = buffers.clone()
     finally:
         manager.shutdown()

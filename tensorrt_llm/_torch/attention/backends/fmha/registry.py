@@ -129,6 +129,11 @@ def _expand_fmha_lib_name(name: str) -> tuple[str, ...]:
     """The libraries one TLLM_FMHA_LIBS entry names: itself, or a group's members."""
     if name in FMHA_LIB_GROUPS:
         return FMHA_LIB_GROUPS[name]
+    if name == "flashinfer_trtllm_gen":
+        raise ValueError(
+            "FMHA library 'flashinfer_trtllm_gen' was removed from TLLM_FMHA_LIBS; "
+            "its layers now run on 'trtllm_gen'."
+        )
     if name not in FMHA_LIBS:
         raise ValueError(f"Unknown FMHA library {name!r} in TLLM_FMHA_LIBS.")
     return (name,)

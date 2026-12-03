@@ -157,6 +157,15 @@ public:
         derived().enqueueGeneration(p, *fmha);
     }
 
+    /// Prepares this call's generation phase and grows its workspace as `runGeneration()` does,
+    /// without launching.
+    void prepareGenerationWorkspace(PhasedFmha<Derived>* fmha, FmhaParams& p)
+    {
+        TLLM_CHECK_WITH_INFO(fmha != nullptr,
+            "The attention op does not list the requested FMHA library for the key: %s", toString().c_str());
+        prepare(p, /*isGen=*/true, *fmha);
+    }
+
     /// Runner construction, scratch allocation and workspace growth are illegal while a
     /// stream is capturing; warmup must have exercised the phase first.
     static void checkNotCapturing(char const* what)

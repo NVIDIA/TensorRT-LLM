@@ -843,11 +843,12 @@ The FMHA package is split by role:
   `flash_mla.py`, `xqa.py`, `fmha_v2.py`, `mmha.py`, `unfused.py`);
   `NativeFmha` in `fmha/native.py` holds the checks they share, and
   `fmha/fallback.py` holds the wrapper over them.
-  The trtllm-gen cubin table carries dense paged-KV kernels for 32-token pages
-  only. For any other page size the trtllm-gen runner generates the context
-  and generation kernels with NVRTC (`TllmGenFmhaKernel::shouldUseNvrtc()`),
-  except over an NVFP4 KV cache, and the TRTLLM-Gen JIT warmup compiles the
-  context ones before serving starts.
+  The main trtllm-gen cubin table carries dense paged-KV kernels for 32-token
+  pages (and the stage-KV cubin table carries 64-token staged context kernels).
+  For any other page size or missing dense variant, the trtllm-gen runner
+  generates the context and generation kernels with NVRTC
+  (`TllmGenFmhaKernel::shouldUseNvrtc()`), including over an NVFP4 KV cache
+  (which keeps its precompiled 32-token-page cubins where present).
 - `fmha/registry.py` owns `TLLM_FMHA_LIBS` parsing and library ordering.
 
 ##### 3.2.2.7 FP4 MLA

@@ -28,6 +28,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2Trtl
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 _NEEDS_GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -119,6 +120,35 @@ def test_paged_context_without_fused_kernel_is_declined():
 
 
 @_NEEDS_GPU
+def test_no_library_error_names_tllm_fmha_libs_when_trtllm_gen_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-fallback")
+    with native_batch(
+        torch.bfloat16, num_contexts=1, num_generations=0, chunked_prefill=True
+    ) as batch:
+        attn, metadata, qkv = batch
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "chunked_prefill requires a fused paged-context FMHA kernel.*"
+                "TLLM_FMHA_LIBS='-fallback' excludes 'trtllm_gen'"
+            ),
+        ):
+            attn.forward(qkv, None, None, metadata)
+    with native_batch(torch.bfloat16, num_contexts=0, num_generations=2) as batch:
+        attn, metadata, qkv = batch
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "No TRT-LLM attention FMHA library supports this request.*"
+                "TLLM_FMHA_LIBS='-fallback' excludes 'trtllm_gen'"
+            ),
+        ):
+            attn.forward(qkv, None, None, metadata)
+
+
+@_NEEDS_GPU
 def test_unfused_context_without_paged_context_is_admitted():
     with native_batch(_UNFUSED_DTYPE, num_contexts=1, num_generations=0) as batch:
         assert _is_supported(UnfusedFmha, batch)
@@ -151,6 +181,44 @@ def test_trtllm_gen_serves_page_sizes_outside_the_cubin_table(
         tokens_per_block=tokens_per_block,
     ) as batch:
         assert _is_supported(TrtllmGenFmha, batch)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
+    reason="trtllm-gen NVFP4-KV kernels need an SM100-family GPU",
+)
+@pytest.mark.parametrize("tokens_per_block", [16, 32, 64])
+@pytest.mark.parametrize(
+    "num_contexts,num_generations", [(1, 0), (0, 2)], ids=["paged_prefill", "generation"]
+)
+def test_trtllm_gen_serves_nvfp4_kv_across_page_sizes(
+    tokens_per_block: int, num_contexts: int, num_generations: int
+) -> None:
+    quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo=QuantAlgo.NVFP4)
+    with native_batch(
+        torch.bfloat16,
+        num_contexts=num_contexts,
+        num_generations=num_generations,
+        chunked_prefill=True,
+        tokens_per_block=tokens_per_block,
+        head_dim=128,
+        quant_config=quant_config,
+    ) as batch:
+        attn, _, qkv = batch
+        scales = torch.ones(3, dtype=torch.float32, device=qkv.device)
+        output = torch.empty(
+            (qkv.shape[0], attn.num_heads * attn.head_dim),
+            dtype=torch.float8_e4m3fn,
+            device=qkv.device,
+        )
+        assert _is_supported(
+            TrtllmGenFmha,
+            batch,
+            output=output,
+            out_scale=torch.ones(1, dtype=torch.float32, device=qkv.device),
+            kv_scale_orig_quant=scales,
+            kv_scale_quant_orig=scales,
+        )
 
 
 @_NEEDS_GPU

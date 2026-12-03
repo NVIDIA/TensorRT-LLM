@@ -65,6 +65,8 @@ class _ContextLayer(SimpleNamespace):
     rope_params = _ContextRope()
     q_scaling = 1.0
     predicted_tokens_per_seq = 1
+    context_fmha_head_dim_per_stage_kv = 0
+    context_last_rows_only = False
     is_mla_enable = False
     skip_correction_threshold = 0.0
     uses_spcompress = False

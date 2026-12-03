@@ -35,6 +35,16 @@ from ....modules.fla.op import gdc_wait_with_memory_clobber
 from .phased import FmhaParams
 
 LOG2E = 1.4426950408889634
+# [context, generation] KV totals for segment_attention: only context attention reads them, and supplying
+# them keeps MHA::prepareInputs from summing meta.kv_lens_runtime over b * segments rows.
+_KV_TOTALS = torch.zeros(2, dtype=torch.int32)
+
+
+@triton.jit
+def _seg_pdl_wait_kernel(_anchor):
+    """Ensure the preceding prep grid's seg_table / seg_lens writes are visible before the PDL-launched
+    trtllm-gen FMHA reads them ahead of its own griddepcontrol.wait."""
+    gdc_wait_with_memory_clobber()
 
 
 @triton.jit
@@ -115,8 +125,8 @@ def _seg_prep_kernel(
     g = rem % G
     src = q + (r * QL + t).to(tl.int64) * q_stride_tok + (kvh * G + g) * q_stride_head + dd
     tl.store(seg_q + pid.to(tl.int64) * HH * D + e, tl.load(src, mask=em), mask=em)
-    # No early trigger: the trtllm-gen FMHA after this kernel may read seg_table / seg_lens before its dependency wait,
-    # so it starts only once this grid has finished.
+    # segment_attention launches _seg_pdl_wait_kernel before the PDL-enabled trtllm-gen FMHA so seg_table / seg_lens
+    # are visible before the FMHA's pre-wait reads.
 
 
 @triton.jit
@@ -300,14 +310,14 @@ def segment_attention(
     """trtllm-gen decode of every segment as a one-token request of seg_q's folded heads, with its base-2 LSE.
 
     Runs the layer's native trtllm-gen generation (``params``, the call the segments split) on the prepared folded
-    query over the segment page table. The FMHA may read the segment tables / lengths, which the kernel right before
-    it writes, before its dependency wait; that kernel therefore does not trigger its dependents early, and the FMHA
-    starts once it has finished.
+    query over the segment page table. Because the PDL-launched FMHA reads the segment tables / lengths before its
+    own dependency wait, ``_seg_pdl_wait_kernel`` waits on the preceding prep grid first so those writes are visible.
     """
     num_requests, num_heads, _ = seg_q.shape
     assert counter.numel() * counter.element_size() >= 4 * num_requests * num_heads, (
         "multi-CTA counter buffer too small for the segment attention call"
     )
+    _seg_pdl_wait_kernel[(1,)](seg_lens, num_warps=1, launch_pdl=True)
     thop.trtllm_gen_run_generation(
         dataclasses.replace(
             params,
@@ -322,6 +332,7 @@ def segment_attention(
             output=seg_out,
             sequence_lengths=seg_lens,
             context_lengths=None,
+            host_total_kv_lens=_KV_TOTALS,
             num_tokens=num_requests,
             batch_size=num_requests,
             num_requests=num_requests,

@@ -168,9 +168,44 @@ def _fp8_scales(sm_scale: float, device_index: int) -> Tuple[torch.Tensor, torch
     return scales
 
 
+# Per device: cached SM count for sizing multi-CTA KV counters without driver queries on the hot path.
+_SM_COUNTS: Dict[int, int] = {}
+# Per device: zero-initialized multi-CTA KV counters; replaced tensors stay alive for captured graphs.
+_MULTI_CTAS_KV_COUNTERS: Dict[int, torch.Tensor] = {}
+_RETIRED_MULTI_CTAS_KV_COUNTERS: List[torch.Tensor] = []
+
+
+def _multi_ctas_kv_counter(
+    device_index: int, num_heads: int, max_num_sequences: int
+) -> torch.Tensor:
+    """Zero-initialized int32 multi-CTA KV counters sized like AttentionVariant::getMultiCtasKvCounter.
+
+    Allocated only outside CUDA graph capture so it never sits in a graph's private memory pool;
+    when an eager call needs more counters, the previous tensor is retired and kept alive for any
+    graph that captured its address.
+    """
+    sm_count = _SM_COUNTS.get(device_index)
+    if sm_count is None:
+        sm_count = torch.cuda.get_device_properties(device_index).multi_processor_count
+        _SM_COUNTS[device_index] = sm_count
+    needed = ((max(num_heads * max_num_sequences, sm_count) + 7) // 8) * 8
+    counter = _MULTI_CTAS_KV_COUNTERS.get(device_index)
+    if counter is None or counter.numel() < needed:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "The MiniMax-M3 dense decode multi-CTA KV counter must be allocated before CUDA "
+                "graph capture: run the call eagerly first."
+            )
+        if counter is not None:
+            _RETIRED_MULTI_CTAS_KV_COUNTERS.append(counter)
+        counter = torch.zeros(needed, dtype=torch.int32, device=torch.device("cuda", device_index))
+        _MULTI_CTAS_KV_COUNTERS[device_index] = counter
+    return counter
+
+
 # Per device: the workspace of eager calls, which the native op grows as calls need more.
 _EAGER_WORKSPACES: Dict[int, torch.Tensor] = {}
-# Per device: the workspace of calls under CUDA graph capture, never grown once a graph has captured it.
+# Per device: the workspace of calls under CUDA graph capture, allocated outside capture and never moved.
 _GRAPH_WORKSPACES: Dict[int, torch.Tensor] = {}
 # Graph workspaces a larger one replaced; the graphs captured on them still read them.
 _RETIRED_GRAPH_WORKSPACES: List[torch.Tensor] = []
@@ -181,26 +216,35 @@ def _standalone_workspace(device_index: int) -> torch.Tensor:
 
     The native op grows its workspace outside capture with ``resize_``, which
     moves the storage. A captured graph keeps the addresses it recorded, so
-    graphs never share the eager workspace: under capture a call takes a graph
-    workspace at least as large as the eager one, which the eager call of the
-    same shape (the warmup before capture) has grown to what the call needs.
-    A graph workspace is never passed outside capture, so it never moves; when
-    the eager workspace outgrows it, a new one replaces it and the old one is
-    kept for the graphs that captured it.
+    graphs never share the eager workspace: eager calls prepare a non-graph-pool
+    graph workspace (``_sync_graph_workspace``) at least as large as the eager
+    one, and capture calls read that workspace without allocating inside any
+    graph's private memory pool.
     """
+    if torch.cuda.is_current_stream_capturing():
+        graph = _GRAPH_WORKSPACES.get(device_index)
+        if graph is None or graph.numel() == 0:
+            raise RuntimeError(
+                "The MiniMax-M3 dense decode graph workspace must be allocated before CUDA graph "
+                "capture: run the call eagerly first."
+            )
+        return graph
     eager = _EAGER_WORKSPACES.get(device_index)
     if eager is None:
         eager = torch.empty((0,), dtype=torch.uint8, device=torch.device("cuda", device_index))
         _EAGER_WORKSPACES[device_index] = eager
-    if not torch.cuda.is_current_stream_capturing():
-        return eager
+    return eager
+
+
+def _sync_graph_workspace(device_index: int, eager: torch.Tensor) -> None:
+    """Keep the non-graph-pool graph workspace on device_index at least as large as eager."""
+    if eager.numel() == 0:
+        return
     graph = _GRAPH_WORKSPACES.get(device_index)
     if graph is None or graph.numel() < eager.numel():
         if graph is not None:
             _RETIRED_GRAPH_WORKSPACES.append(graph)
-        graph = torch.empty_like(eager)
-        _GRAPH_WORKSPACES[device_index] = graph
-    return graph
+        _GRAPH_WORKSPACES[device_index] = torch.empty_like(eager)
 
 
 def minimax_m3_trtllm_gen_dense_decode(
@@ -280,6 +324,9 @@ def minimax_m3_trtllm_gen_dense_decode(
     # The op names the activation dtype by its fused-QKV input; the kernel reads
     # only the prepared query, so a query already in FP8 is named by the output.
     activation = q if q.dtype in (torch.bfloat16, torch.float16) else output
+    capturing = torch.cuda.is_current_stream_capturing()
+    workspace = _standalone_workspace(device_index)
+    counter = _multi_ctas_kv_counter(device_index, num_heads, max(int(max_num_requests), batch))
     # M3 dense layers are fully causal: a window covering both the page table
     # and the length bound never slides.
     window = max(int(subpage_table.shape[-1]) * tokens_per_block, int(max_seq_len))
@@ -292,7 +339,7 @@ def minimax_m3_trtllm_gen_dense_decode(
                 attention_input_type=AttentionInputType.generation_only,
                 is_fused_qkv=True,
             ),
-            workspace=_standalone_workspace(device_index),
+            workspace=workspace,
             qkv_input=activation.reshape(num_tokens, num_heads * head_dim),
             output=output.view(num_tokens, num_heads, head_dim),
             sequence_lengths=seq_lens,
@@ -313,8 +360,11 @@ def minimax_m3_trtllm_gen_dense_decode(
             prepared_bmm1_scale=bmm1_scale,
             prepared_bmm2_scale=bmm2_scale,
             kv_block_table=subpage_table,
+            multi_ctas_kv_counter=counter,
         )
     )
+    if not capturing:
+        _sync_graph_workspace(device_index, workspace)
 
 
 __all__ = ["minimax_m3_trtllm_gen_dense_decode"]

@@ -401,8 +401,9 @@ def test_cuda_graph_replay_tracks_inputs():
 
 
 def test_standalone_graph_workspace_never_moves(monkeypatch):
-    """The modeling_v2 dense decode hands graphs their own workspace: an eager call that grows the eager workspace
-    leaves the one a graph captured in place, and a capture after that growth takes a new, larger one."""
+    """The modeling_v2 dense decode prepares its graph workspace outside capture (never in a graph's private pool),
+    refuses capture without prior eager warmup, and retires replaced graph workspaces so captured pointers stay
+    alive."""
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.attention import (
         m3_trtllm_gen_dense_decode as standalone,
     )
@@ -416,8 +417,12 @@ def test_standalone_graph_workspace_never_moves(monkeypatch):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
         return standalone._standalone_workspace(device_index)
 
+    with pytest.raises(RuntimeError, match="before CUDA graph capture"):
+        workspace(True)
+
     eager = workspace(False)
     eager.resize_(1024)  # what the native op does on an eager call that needs more
+    standalone._sync_graph_workspace(device_index, eager)
     graph = workspace(True)
     assert graph is not eager and graph.numel() == 1024
     assert workspace(True) is graph
@@ -425,11 +430,84 @@ def test_standalone_graph_workspace_never_moves(monkeypatch):
 
     assert workspace(False) is eager
     eager.resize_(4096)
+    standalone._sync_graph_workspace(device_index, eager)
     larger = workspace(True)
     assert larger is not graph and larger.numel() == 4096
     assert graph.data_ptr() == graph_ptr
     retired = standalone._RETIRED_GRAPH_WORKSPACES
     assert len(retired) == 1 and retired[0] is graph
+
+
+@pytest.mark.skipif(not _is_sm100f(), reason="trtllm-gen decode kernels are SM100/SM103 only")
+def test_cuda_graph_replay_survives_counter_and_workspace_growth():
+    """Growing the multi-CTA KV counter and standalone workspace on a larger eager call after capture must keep
+    the captured small-batch graph's buffers alive and valid on replay, including across two independent graphs."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.attention.m3_trtllm_gen_dense_decode import (
+        minimax_m3_trtllm_gen_dense_decode as standalone_dense_decode,
+    )
+
+    small_lens = [PAGE_SIZE * 2, PAGE_SIZE * 3]
+    q_s, pool_s, bt_s, sl_s = _make_pool_inputs(small_lens, 8, 1, 1, 9, torch.bfloat16, seed=13)
+    out_s = torch.zeros_like(q_s, dtype=torch.bfloat16)
+    stub_s = _StubManager(pool_s, 9)
+
+    large_lens = [PAGE_SIZE * 2] * 32
+    q_l, pool_l, bt_l, sl_l = _make_pool_inputs(large_lens, 8, 1, 1, 9, torch.bfloat16, seed=17)
+    out_l = torch.zeros_like(q_l, dtype=torch.bfloat16)
+    stub_l = _StubManager(pool_l, 9)
+
+    def run_small():
+        standalone_dense_decode(
+            q_s,
+            stub_s,
+            0,
+            bt_s,
+            sl_s,
+            sm_scale=SM_SCALE,
+            output=out_s,
+            decode_query_len=1,
+            max_seq_len=PAGE_SIZE * 3,
+            max_num_requests=2,
+        )
+
+    run_small()
+    torch.cuda.synchronize()
+    graphs = []
+    for _ in range(2):
+        g = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(g):
+                run_small()
+        torch.cuda.current_stream().wait_stream(stream)
+        graphs.append(g)
+
+    # Destroy the first graph, then grow counters/workspaces via a much larger eager batch.
+    del graphs[0]
+    standalone_dense_decode(
+        q_l,
+        stub_l,
+        0,
+        bt_l,
+        sl_l,
+        sm_scale=SM_SCALE,
+        output=out_l,
+        decode_query_len=1,
+        max_seq_len=PAGE_SIZE * 2,
+        max_num_requests=64,
+    )
+    torch.cuda.synchronize()
+
+    q_s.copy_(torch.randn_like(q_s, dtype=torch.float32).to(torch.bfloat16))
+    graphs[0].replay()
+    torch.cuda.synchronize()
+    replayed = out_s.clone()
+
+    out_s.zero_()
+    run_small()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(replayed.float(), out_s.float(), rtol=2e-2, atol=2e-2)
 
 
 def test_fp8_scales_are_created_only_eagerly(monkeypatch):

@@ -311,6 +311,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
             or metadata.num_contexts != 0
             or metadata.beam_width != 1
             or metadata.is_cross
+            or (metadata.use_spec_decoding and metadata.is_spec_dec_tree)
             or forward_args.attention_sinks is not None
             or forward_args.output is None
             or not self._use_fp8_context_fmha(
@@ -354,6 +355,8 @@ class GqaDecodeFmha(TrtllmGenFmha):
             meta.num_contexts != 0
             or params.is_cross
             or params.qkv_input is None
+            or params.use_spec_decoding
+            or (meta.use_spec_decoding and meta.is_spec_dec_tree)
             or (
                 params.spec_decoding_generation_lengths is not None
                 and attn.predicted_tokens_per_seq > 1
@@ -363,6 +366,10 @@ class GqaDecodeFmha(TrtllmGenFmha):
             or not self._use_fp8_context_fmha(fwd.output, fwd.attention_input_type)
         ):
             return False
+        params.multi_processor_count = self._min_kv_split_sm_count(params.batch_size)
+        # Grow params.workspace to the native generation requirement before preprocess takes non-owning
+        # from_blob views into it.
+        thop.trtllm_gen_prepare_generation_workspace(params)
         rope_params = attn.rope_params
         q, kv_pool, block_tables, kv_scale_pool, bmm1_scale, bmm2_scale, *_ = (
             thop.trtllm_gen_generation_preprocess(
@@ -608,7 +615,9 @@ class GqaDecodeFmha(TrtllmGenFmha):
             or num_tokens % num_seqs != 0
         ):
             return None
-        if metadata.is_spec_decoding_enabled and attn.predicted_tokens_per_seq > 1:
+        if (metadata.is_spec_decoding_enabled and attn.predicted_tokens_per_seq > 1) or (
+            metadata.use_spec_decoding and metadata.is_spec_dec_tree
+        ):
             return None
         seq_lens = metadata.kv_lens_cuda_runtime
         if seq_lens is None or seq_lens.dtype != torch.int32 or not seq_lens.is_contiguous():
@@ -975,7 +984,15 @@ class GqaKvReplicaFusedFmha(_GqaKvReplicaFmha):
         return qkv_out, gate_out
 
     def _run_kv_replica(
-        self, params, exchange, q, kv_pool, block_tables, bmm1_scale, bmm2_scale, gate
+        self,
+        params: FmhaParams,
+        exchange: object,
+        q: torch.Tensor,
+        kv_pool: torch.Tensor,
+        block_tables: torch.Tensor,
+        bmm1_scale: torch.Tensor,
+        bmm2_scale: torch.Tensor,
+        gate: Optional[torch.Tensor],
     ) -> None:
         rows, hq, d = q.shape
         plan = params.fwd.kv_append
@@ -1041,7 +1058,15 @@ class GqaKvReplicaFmha(_GqaKvReplicaFmha):
         return segment_requests * q_len * group_heads <= self._counter_slots(metadata)
 
     def _run_kv_replica(
-        self, params, exchange, q, kv_pool, block_tables, bmm1_scale, bmm2_scale, gate
+        self,
+        params: FmhaParams,
+        exchange: object,
+        q: torch.Tensor,
+        kv_pool: torch.Tensor,
+        block_tables: torch.Tensor,
+        bmm1_scale: torch.Tensor,
+        bmm2_scale: torch.Tensor,
+        gate: Optional[torch.Tensor],
     ) -> None:
         rows, hq, d = q.shape
         num_segments = self._num_segments(params.num_requests, params.input_seq_length)

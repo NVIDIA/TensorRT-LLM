@@ -3099,6 +3099,20 @@ void trtllmGenRunGeneration(FmhaParams& p)
     runDualVariant<&MHA::trtllmGen, &MLA::trtllmGen>(p, /*isGen=*/true);
 }
 
+void trtllmGenPrepareGenerationWorkspace(FmhaParams& p)
+{
+    if (p.attn.is_mla_enable)
+    {
+        auto& op = getOp<MLA>(p);
+        op.prepareGenerationWorkspace(op.trtllmGen(), p);
+    }
+    else
+    {
+        auto& op = getOp<MHA>(p);
+        op.prepareGenerationWorkspace(op.trtllmGen(), p);
+    }
+}
+
 bool fmhaV2IsSupported(FmhaParams& p, bool isGen)
 {
     return isDualVariantSupported<&MHA::fmhaV2, &MLA::fmhaV2>(p, isGen);

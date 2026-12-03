@@ -141,6 +141,18 @@ def test_unknown_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
         registry.get_enabled_fmha_lib_classes()
 
 
+@pytest.mark.parametrize(
+    "value", ["flashinfer_trtllm_gen", "-flashinfer_trtllm_gen", "+flashinfer_trtllm_gen"]
+)
+def test_removed_flashinfer_trtllm_gen_env_names_trtllm_gen(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("TLLM_FMHA_LIBS", value)
+
+    with pytest.raises(ValueError, match="was removed.*run on 'trtllm_gen'"):
+        registry.get_enabled_fmha_lib_classes()
+
+
 def test_empty_delta_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+")
 

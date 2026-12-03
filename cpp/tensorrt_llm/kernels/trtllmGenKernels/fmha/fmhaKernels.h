@@ -160,7 +160,7 @@ public:
     using KernelParams = fmha::KernelParams;
     using StageKvKernelMeta = TllmGenFmhaStageKvKernelMetaInfo;
 
-    // The only page size of the dense paged-KV kernels in the cubin table; NVRTC generates the others.
+    // Page size of the dense paged-KV cubin table (stage-KV cubins carry their own page size); NVRTC generates others.
     static constexpr int kCubinNumTokensPerPage = 32;
 
 private:
@@ -272,14 +272,14 @@ public:
         }
     }
 
-    // NVRTC for the configurations shouldUseNvrtc picks and for caller-fixed options the cubin tables do not hold.
+    // Caller-fixed staged kernels come from the stage-KV cubin table; other kernels follow shouldUseNvrtc.
     bool usesNvrtc(RunnerParams const& params, FmhaOptions const& options) const
     {
-        if (shouldUseNvrtc(options))
+        if (params.mHeadDimPerStageKv > 0)
         {
-            return true;
+            return findCubinKernel(options, params.mHeadDimPerStageKv) == nullptr;
         }
-        return params.mHeadDimPerStageKv > 0 && findCubinKernel(options, params.mHeadDimPerStageKv) == nullptr;
+        return shouldUseNvrtc(options);
     }
 
     // Whether run() would compile the kernel it selects for these params (their batch, lengths and SM count) with
@@ -310,33 +310,31 @@ public:
             return false;
         }
 #endif // TLLM_RUBIN_FEATURES
-       // The page size is part of the kernel hash, and the cubin table carries dense paged-KV
-       // kernels for kCubinNumTokensPerPage only. Generate the context and KeepsMmaAb generation
-       // kernels of any other page size for the actual cache layout. NVFP4 KV keeps the cubin
-       // path, as for SwapsMmaAb below.
-        if ((isContextKernel(options.mFmhaKernelType) || isKeepsMmaAbForGenerationKernel(options.mFmhaKernelType))
-            && !isTokenSparse(options.mSparseType) && isPagedKv(options.mQkvLayout)
-            && options.mNumTokensPerPage != kCubinNumTokensPerPage && options.mDtypeKv != tg::Dtype::E2m1)
+       // Dynamic sparse MLA uses cubin as a compiler issue in NVRTC path.
+       // This constraint can be removed when CUDA version upgrades to 13.2 or later.
+        if (isDynamicTokenSparse(options.mSparseType))
         {
-            return true;
-        }
-        // The cubin table does not carry every context and KeepsMmaAb generation variant the selector
-        // can pick (e.g. FP8-KV spec-decoding generation with tileSizeQ=64). Generate the missing ones.
-        if ((isContextKernel(options.mFmhaKernelType) || isKeepsMmaAbForGenerationKernel(options.mFmhaKernelType))
-            && !isTokenSparse(options.mSparseType) && options.mDtypeKv != tg::Dtype::E2m1 && !hasCubinKernel(options))
-        {
-            return true;
+            return false;
         }
         // Sparse MQA/GQA uses NVRTC path for now because no model really uses it.
         if (isStaticTokenSparse(options.mSparseType) && !options.mIsMlaGen)
         {
             return true;
         }
-        // Dynamic sparse MLA uses cubin as a compiler issue in NVRTC path.
-        // This constraint can be removed when CUDA version upgrades to 13.2 or later.
-        if (isDynamicTokenSparse(options.mSparseType))
+        // The page size is part of the kernel hash, and the cubin table carries dense paged-KV
+        // kernels for kCubinNumTokensPerPage only. Generate the kernels of any other page size
+        // for the actual cache layout.
+        if (!isTokenSparse(options.mSparseType) && isPagedKv(options.mQkvLayout)
+            && options.mNumTokensPerPage != kCubinNumTokensPerPage)
         {
-            return false;
+            return true;
+        }
+        // The cubin table does not carry every dense context or generation variant the selector
+        // can pick (e.g. FP8-KV spec-decoding generation with tileSizeQ=64, or non-cubin NVFP4-KV
+        // variants). Generate the missing ones; NVFP4 KV keeps its precompiled cubins where present.
+        if (!isTokenSparse(options.mSparseType) && !hasCubinKernel(options))
+        {
+            return true;
         }
         return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
             && options.mDtypeKv != tg::Dtype::E2m1;
@@ -1575,14 +1573,6 @@ private:
         if (options.mIsExportingCubin)
         {
             writeCompileDef("-DTLLM_EXPORT_CUBIN");
-        }
-
-        // Set compile flags for E2M1 KV kernel benchmark.
-        // NOTE(tizheng): This is to be removed after compiler fixes PTX exposure of QMUL4. See Fp4Utils.h for details.
-        if (options.mChecksResults == 0 && options.mDtypeKv == tg::Dtype::E2m1)
-        {
-            TLLM_LOG_INFO("Forcing -DTLLM_BENCHMARK_E2M1_KV_CACHE for E2m1 Kv. The results are not correct.");
-            writeCompileDef("-DTLLM_BENCHMARK_E2M1_KV_CACHE");
         }
 
         // SwapsMmaAb NVRTC kernels already emit __launch_bounds__; avoid a CUDA 13 .reqntid/.maxntid conflict.

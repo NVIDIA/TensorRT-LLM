@@ -425,15 +425,6 @@ def _check_kv_replica_fused_partial(q_len: int, lens: list) -> None:
 KV_REPLICAS, LOCAL_HEADS = 2, 8
 
 
-@pytest.mark.parametrize(
-    "max_batch,tokens_per_gen_step,softmax_bytes",
-    [
-        # batch 512: 1024 FMHA requests of 16 folded heads (NVBug 7046451)
-        (512, 1, 34603008),
-        # with three draft tokens: 512 requests of 64 folded heads
-        (512, 4, 68157440),
-    ],
-)
 def test_kv_replica_admission_respects_counter_capacity() -> None:
     """A real library admits eight-token calls at capacity, but not ten-token calls; ordinary decode admits both."""
     max_batch = 512
@@ -487,6 +478,7 @@ def test_kv_replica_admission_respects_counter_capacity() -> None:
                     dtype=torch.float8_e4m3fn,
                     device="cuda",
                 ),
+                attention_window_size=metadata.max_seq_len,
                 attention_input_type=AttentionInputType.generation_only,
                 is_fused_qkv=True,
             )
@@ -581,6 +573,83 @@ def test_segmented_declines_calls_its_counters_cannot_hold() -> None:
     assert not GqaSegmentedFmha._counter_fits(2, 8, 64, metadata)
     assert GqaSegmentedFmha._counter_fits(1, 8, 64, metadata)
     assert GqaSegmentedFmha._counter_fits(2, 1, 64, metadata)
+
+
+def test_gqa_decode_declines_spec_dec_tree() -> None:
+    """Dedicated GQA decode kernels build linear-causal draft blocks and prepared-query generation rejects spec-dec
+    lengths, so dynamic-tree verification steps decline the dedicated libraries and kv_append_plan."""
+    setup = GqaDecodeSetup(
+        kv_replicas=KV_REPLICAS,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        tokens_per_gen_step=4,
+    )
+    layer = _gqa_layer(LOCAL_HEADS, setup)
+    dedicated = [
+        lib
+        for lib in layer._fmha_manager.fmha_libs
+        if type(lib) in (GqaKvReplicaFmha, GqaSplitKvFmha, GqaSegmentedFmha)
+    ]
+    ordinary = next(lib for lib in layer._fmha_manager.fmha_libs if type(lib) is GqaDecodeFmha)
+    assert len(dedicated) >= 2
+    batch, q_len = 2, 4
+    metadata = SimpleNamespace(
+        num_contexts=0,
+        num_generations=batch,
+        beam_width=1,
+        is_cross=False,
+        is_spec_decoding_enabled=True,
+        use_spec_decoding=True,
+        is_spec_dec_tree=True,
+        is_cuda_graph=False,
+        max_num_requests=batch,
+        tokens_per_block=PAGE,
+        kv_cache_block_offsets=object(),
+        host_kv_cache_pool_pointers=object(),
+        host_kv_cache_pool_mapping=object(),
+        kv_cache_manager=object(),
+        get_mixed_precision_kv_view=lambda _idx: None,
+    )
+    qkv = torch.empty(
+        batch * q_len, (LOCAL_HEADS + 2) * HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    forward_args = AttentionForwardArgs(
+        output=torch.empty(
+            batch * q_len, LOCAL_HEADS * HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+        ),
+        attention_window_size=PAGE,
+        attention_input_type=AttentionInputType.generation_only,
+        is_fused_qkv=True,
+    )
+    for lib in dedicated:
+        assert not lib.is_supported(qkv, None, None, metadata, forward_args)
+    assert ordinary.kv_append_plan(metadata, batch * q_len) is None
+
+
+def test_run_preprocessed_grows_workspace_before_preprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plan-less calls grow params.workspace to the full native generation size before preprocess builds from_blob
+    views into it, so the subsequent native launch does not resize and free the backing storage."""
+    from tensorrt_llm._torch.attention.backends.fmha import gqa_decode
+
+    monkeypatch.setattr(GqaDecodeFmha, "kv_append_plan", lambda self, metadata, num_tokens: None)
+    prep_fn = gqa_decode.thop.trtllm_gen_generation_preprocess
+    run_fn = gqa_decode.thop.trtllm_gen_run_generation
+    workspace_ptrs: list[tuple[int, int]] = []
+
+    def recording_preprocess(qkv_input, workspace, *args):
+        workspace_ptrs.append((workspace.data_ptr(), workspace.numel()))
+        return prep_fn(qkv_input, workspace, *args)
+
+    def recording_run(params) -> None:
+        assert workspace_ptrs
+        run_fn(params)
+        assert (params.workspace.data_ptr(), params.workspace.numel()) == workspace_ptrs[-1]
+
+    monkeypatch.setattr(gqa_decode.thop, "trtllm_gen_generation_preprocess", recording_preprocess)
+    monkeypatch.setattr(gqa_decode.thop, "trtllm_gen_run_generation", recording_run)
+    _generation_step(True, [900, 3000], 1)
+    assert workspace_ptrs
 
 
 def test_min_kv_split_batch_is_the_largest_captured_graph_batch() -> None:
