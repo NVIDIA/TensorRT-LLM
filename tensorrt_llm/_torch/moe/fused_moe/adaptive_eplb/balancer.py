@@ -25,6 +25,7 @@ import torch.distributed as dist
 
 import tensorrt_llm
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
@@ -98,7 +99,7 @@ def nvlink_domain_error(comm: object) -> tuple[str | None, int]:
         try:
             info = pynvml.c_nvmlGpuFabricInfoV_t()  # pynvml structures take no keyword arguments
             info.version = pynvml.nvmlGpuFabricInfo_v2
-            handle = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
+            handle = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(torch.cuda.current_device()))
             pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
         finally:
             pynvml.nvmlShutdown()
@@ -121,6 +122,7 @@ def calibration_identity(
     """What a calibration holds for: the GPU, the EP group, its slots and the decode kernels."""
     return dict(
         device=torch.cuda.get_device_name(),
+        nvml_device_lookup="cuda_uuid",
         sm=get_sm_version(),
         sm_count=torch.cuda.get_device_properties().multi_processor_count,
         ep_size=int(ep_size),

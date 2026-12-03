@@ -103,7 +103,7 @@ from ....cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ....model_config import _DEEPSEEK_V4_ARCHITECTURES as _V4_ARCHITECTURES
 from ....model_config import _DEEPSEEK_V41_ARCHITECTURES as _V41_ARCHITECTURES
 from ....model_config import ModelConfig
-from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor
+from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor, get_device_uuid
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -1311,7 +1311,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
         pynvml.nvmlInit()
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
+            handle = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(torch.cuda.current_device()))
             return pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
         finally:
             pynvml.nvmlShutdown()

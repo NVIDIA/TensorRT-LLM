@@ -1009,11 +1009,17 @@ class MnnvlMemory:
             record.pending_comm = None
 
     @staticmethod
+    def _nvml_device_handle(dev_id: int):
+        from tensorrt_llm._torch.utils import get_device_uuid
+
+        return pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(dev_id))
+
+    @staticmethod
     @functools.cache
     def support_nvlink(dev_id: int, need_all_up: bool = True):
         # Do not rely on other modules having initialized NVML as an import side effect.
         MnnvlMemory._ensure_nvml_initialized()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(dev_id)
+        handle = MnnvlMemory._nvml_device_handle(dev_id)
         link_count = pynvml.NVML_NVLINK_MAX_LINKS
         active_links = 0
         available_links = 0
@@ -1066,9 +1072,10 @@ class MnnvlMemory:
 
         try:
             MnnvlMemory._ensure_nvml_initialized()
-            self_handle = pynvml.nvmlDeviceGetHandleByIndex(dev_id)
+            self_handle = MnnvlMemory._nvml_device_handle(dev_id)
+            self_index = pynvml.nvmlDeviceGetIndex(self_handle)
             for peer_id in range(pynvml.nvmlDeviceGetCount()):
-                if peer_id == dev_id:
+                if peer_id == self_index:
                     continue
                 peer_handle = pynvml.nvmlDeviceGetHandleByIndex(peer_id)
                 if (

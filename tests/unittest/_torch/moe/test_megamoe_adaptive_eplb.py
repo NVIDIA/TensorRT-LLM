@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import pynvml
 import pytest
 import torch
 
@@ -15,6 +16,18 @@ from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami.geometry import Bund
 pytestmark = pytest.mark.cpu_only
 
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
+
+
+def test_clock_uses_the_visible_devices_uuid(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid="GPU-B")
+    )
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByUUID", {"GPU-B": 1}.__getitem__)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetMaxClockInfo", lambda h, clock: [1200, 2400][h])
+    assert IMPL.max_sm_clock_mhz() == 2400
 
 
 def test_slot_weight_planes_are_the_quant_methods_live_planes():

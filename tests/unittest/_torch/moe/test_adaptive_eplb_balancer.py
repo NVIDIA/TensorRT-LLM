@@ -303,7 +303,7 @@ def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), *, captur
 def _calibration(bucket_fields=None, **identity) -> str:
     """A calibration of buckets of 8 and 16 tokens per GPU for the fakes of :func:`_prepare`."""
     mine = dict(device="NVIDIA GB300", sm=103, sm_count=152, ep_size=EP_SIZE, hosts=1, top_k=2)
-    mine.update(num_slots=NUM_SLOTS, tile_rows={"8": 8, "16": 8})
+    mine.update(nvml_device_lookup="cuda_uuid", num_slots=NUM_SLOTS, tile_rows={"8": 8, "16": 8})
     doc = dict(zip(("schema", "version"), module.CALIBRATION))
     doc.update(identity=dict(dict(mine, tactics={"8": "a", "16": "a"}), **identity))
     doc.update(rates=dict(hbm_bytes_per_s=4e12, fp4_dense_flops_per_s=1e16))
@@ -384,6 +384,9 @@ def test_without_a_time_model_adaptive_eplb_stays_off(monkeypatch):
     "broken",
     [
         lambda doc: [doc],
+        lambda doc: dict(
+            doc, identity={k: v for k, v in doc["identity"].items() if k != "nvml_device_lookup"}
+        ),
         lambda doc: dict(doc, identity=dict(doc["identity"], tactics=["a"])),
         lambda doc: dict(doc, measurement="a version"),
         lambda doc: dict(doc, buckets=[]),
@@ -483,15 +486,18 @@ def test_the_ep_group_must_be_one_nvlink_domain(views, why):
     assert got is None if why is None else why in got
 
 
-def test_the_nvml_fabric_query_fills_this_gpus_view(monkeypatch):
+@pytest.mark.parametrize("uuid", ["aaaa", "GPU-aaaa"])
+def test_the_nvml_fabric_query_fills_this_gpus_view(monkeypatch, uuid):
     sent, done = [], module.pynvml.NVML_GPU_FABRIC_STATE_COMPLETED
 
     def fabric_info(handle, info):  # the real pynvml structure, filled as NVML fills it
+        assert handle == "GPU-aaaa"
         info._obj.clusterUuid[:2], info._obj.cliqueId, info._obj.state = (7, 9), 5, done
 
     monkeypatch.setattr(module.pynvml, "nvmlInit", lambda: None)
     monkeypatch.setattr(module.pynvml, "nvmlShutdown", lambda: None)
-    monkeypatch.setattr(module.pynvml, "nvmlDeviceGetHandleByIndex", lambda index: "gpu")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid=uuid))
+    monkeypatch.setattr(module.pynvml, "nvmlDeviceGetHandleByUUID", lambda uuid: uuid)
     monkeypatch.setattr(module.pynvml, "nvmlDeviceGetGpuFabricInfoV", fabric_info)
     monkeypatch.setattr(module.MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
