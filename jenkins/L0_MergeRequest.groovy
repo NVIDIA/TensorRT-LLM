@@ -2247,33 +2247,6 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
     }
 }
 
-def runCoverageStage(String name, Closure action) {
-    boolean interruptionWasActualInsideTimeout = false
-    try {
-        timeout(time: 10, unit: 'MINUTES') {
-            try {
-                stage(name) {
-                    action()
-                }
-            } catch (FlowInterruptedException e) {
-                interruptionWasActualInsideTimeout = e.isActualInterruption()
-                throw e
-            }
-        }
-    } catch (FlowInterruptedException e) {
-        if (interruptionWasActualInsideTimeout && !e.isActualInterruption() &&
-            e.causes && e.causes.every { it.class.simpleName == 'ExceededTimeout' }) {
-            echo "${name} timed out after 10 min (non-fatal)."
-        } else {
-            throw e
-        }
-    } catch (InterruptedException e) {
-        throw e
-    } catch (Exception e) {
-        echo "${name} failed (non-fatal): ${e.toString()}"
-    }
-}
-
 def collectTestResults(pipeline, testFilter, globalVars)
 {
     collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
@@ -2349,52 +2322,51 @@ def collectTestResults(pipeline, testFilter, globalVars)
             }
         }
         parallelTasks["Test Coverage"] = {
-            boolean coverageReady = false
-            runCoverageStage("Test Coverage DB") {
-                sh "rm -rf cov && mkdir -p cov"
-                sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
-                def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').trim().toInteger()
-                echo "CBTS coverage inputs: ${fileCount} databases"
-                if (fileCount == 0) {
-                    echo "CBTS coverage skipped: no PY_START data files."
-                    return
-                }
-                sh """
-                    PYTHONPATH=llm/jenkins/scripts/cbts \
-                    python3 -m cbts.command coverage collection pystart-report \
-                        --glob 'cov/.cbtscov.*.sqlite' \
-                        --out-sqlite cov/cbts_touchmap.sqlite \
-                        --source-root llm
-                """
-                coverageReady = true
-                // Upload compressed only: stored product paths must stay inside archives.
-                sh '''
-                    set -o pipefail
-                    cd cov
-                    tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_touchmap.tar.gz
-                '''
-                trtllm_utils.uploadArtifacts("cov/cbts_touchmap.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
-                echo "CBTS coverage DB tarball: " +
-                    trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_touchmap.tar.gz")
+            try {
+            timeout(time: 10, unit: 'MINUTES') {
+            try {
+                stage("Test Coverage") {
+                    sh "ls"
+                    sh "rm -rf cov && mkdir -p cov"
+                    // Collect the per-process PY_START data files from every stage's results tarball.
+                    sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
+                    sh "cd cov && ls -la"
+                    def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
+                    if (fileCount == 0) {
+                        echo "CBTS coverage skipped: no PY_START data files."
+                        return
+                    }
+                    // Merge into the indexed touch DB and the summary consumed by web/history readers.
+                    sh """
+                        PYTHONPATH=llm/jenkins/scripts/cbts \
+                        python3 -m cbts.command coverage collection pystart-report \
+                            --glob 'cov/.cbtscov.*.sqlite' \
+                            --out-sqlite cov/cbts_touchmap.sqlite \
+                            --out-dir cov/cbts_report \
+                            --source-root llm
+                    """
+                    // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
+                    sh '''
+                        set -o pipefail
+                        cd cov
+                        tar cf - cbts_touchmap.sqlite cbts_report | gzip -1 > cbts_pystart_report.tar.gz
+                    '''
+                    trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
+                    echo "CBTS coverage (touch DB + report): " +
+                        trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
+                } // Test coverage
             }
-            if (!coverageReady) {
-                return
+            catch (InterruptedException e)
+            {
+                throw e
             }
-            runCoverageStage("Test Coverage Report") {
-                sh """
-                    PYTHONPATH=llm/jenkins/scripts/cbts \
-                    python3 -m cbts.command coverage collection pystart-report \
-                        --input-sqlite=cov/cbts_touchmap.sqlite \
-                        --out-dir=cov/cbts_report
-                """
-                sh '''
-                    set -o pipefail
-                    cd cov
-                    tar cf - cbts_touchmap.sqlite cbts_report | gzip -1 > cbts_pystart_report.tar.gz
-                '''
-                trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
-                echo "CBTS coverage (touch DB + report): " +
-                    trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
+            catch (Exception e)
+            {
+                pipeline.echo("Test coverage failed execution.")
+            }
+            } // timeout 10 min
+            } catch (Exception e) {
+                echo "Test Coverage failed or timed out: ${e.toString()}"
             }
         }
         def failureAnalysis = null

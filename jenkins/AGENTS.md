@@ -29,12 +29,12 @@ as `1500m`: it is also passed directly to the native thread-count variables.
 Apply these startup limits only to `CPU-` test stages. GPU-stage thread policy
 is outside this setting's scope; a shared pod CPU limit is not a per-rank budget.
 
-## Coverage artifacts
+## Coverage reports
 
-- Publish a tarball containing the compact coverage DB before rendering HTML. Report generation
-  must open that DB read-only; report failure must not invalidate the published tarball.
-- Run synchronous AI failure analysis after result-artifact tasks complete so its request
-  cannot consume their Jenkins timeout windows.
+- Keep `cbts_pystart_report.tar.gz` and its `cbts_touchmap.sqlite` and
+  `cbts_report/index.html` members: the selector, web publisher, and history reader consume them.
+- Generate only the summary by default; use `pystart-report --out-dir=<dir> --full-html`
+  when per-file pages are needed. Run synchronous AI analysis after artifact tasks complete.
 
 ## Stage maintenance
 
