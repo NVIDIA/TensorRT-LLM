@@ -69,12 +69,11 @@ def test_one_architecture_is_the_target_and_is_exported(jit, monkeypatch, capabi
     ids=["sm100_and_sm103", "sm90", "sm120", "no_gpu"],
 )
 def test_other_devices_keep_the_portable_image(jit, monkeypatch, capabilities):
-    with monkeypatch.context() as device_patch:
-        fake_gpus(device_patch, *capabilities)
-        assert jit._resolve_jit_target() is None
-        assert os.environ[ARCH_ENV] == ""
-        assert jit._jit_base() == jit.CACHE_BASE
-        assert len(gencodes(jit, jit._jit_base() / "plan")) == 3
+    fake_gpus(monkeypatch, *capabilities)
+    assert jit._resolve_jit_target() is None
+    assert os.environ[ARCH_ENV] == ""
+    assert jit._jit_base() == jit.CACHE_BASE
+    assert len(gencodes(jit, jit._jit_base() / "plan")) == 3
 
 
 def test_a_cuda_error_keeps_the_portable_image(jit, monkeypatch):
