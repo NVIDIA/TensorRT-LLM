@@ -199,6 +199,10 @@ class RxSessionBase(_SessionBase):
         super().__init__(args)
         self._receiver = receiver
 
+    def kv_write_verified(self) -> bool:
+        """Whether the receiver can attest writes to every published destination byte."""
+        return False
+
     @abstractmethod
     def receive(self, chunk: Chunk, expected_write_bytes: Optional[int] = None) -> None:
         """Post where one piece is to land. ``chunk`` carries destination blocks here, the mirror
