@@ -48,6 +48,29 @@ CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 # =============================================================================
 
 
+DenoiseStep = Annotated[int, Field(ge=0, strict=True)]
+
+
+class LinearQuantConfig(QuantConfig):
+    """Linear quantization configuration with per-step quantization exclusions."""
+
+    ignore_steps: List[DenoiseStep] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Denoising step numbers at which Linear layers run without quantization; "
+            "0 is the first step. Requires a BF16/FP16 checkpoint and load-time weight "
+            "quantization. Cannot be combined with layer exclusions."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_step_quant_algo(self) -> "LinearQuantConfig":
+        if self.ignore_steps and self.quant_algo is None:
+            raise ValueError("ignore_steps requires an explicit quant_algo")
+        return self
+
+
 class QuantAttentionConfig(StrictBaseModel):
     """Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).
 
@@ -55,8 +78,9 @@ class QuantAttentionConfig(StrictBaseModel):
 
     Bare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is
     backend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V
-    on SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. Unsupported recipes are rejected
-    by AttentionConfig's validator with a ValueError.
+    on SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. CUTEDSL runs NVFP4 Q/K with FP8 V,
+    or with NVFP4 V on SM120, as DeCo-Attention when deco_attention is set. Unsupported
+    recipes are rejected by AttentionConfig's validator with a ValueError.
     """
 
     qk_dtype: Literal["bf16", "int8", "fp8", "mxfp8", "nvfp4"] = Field(
@@ -108,8 +132,8 @@ class QuantAttentionConfig(StrictBaseModel):
         status="prototype",
         description=(
             "Subtract the per-channel V mean before quantizing V and add it back to the output. "
-            "SageAttention only; applied where the attention runs on the PrimTS kernels, while "
-            "the trtllm-gen kernels quantize V without it."
+            "SageAttention only; requires the PrimTS kernels, and attention calls they cannot "
+            "serve raise an error."
         ),
     )
     vc_attention: bool = Field(
@@ -130,6 +154,35 @@ class QuantAttentionConfig(StrictBaseModel):
             "Fraction of tokens VC-Attention appends as V repair rows instead of restoring "
             "tile means; 0 restores the means. 0.005 to 0.02 are the useful range, 0.005 is the "
             "fastest setting measured at unchanged quality. vc_attention only."
+        ),
+    )
+    deco_attention: bool = Field(
+        False,
+        status="prototype",
+        description=(
+            "Run the recipe as DeCo-Attention on the CUTEDSL backend. nvfp4 Q/K are "
+            "Hadamard-rotated and carry compensation channels for the first-order "
+            "quantization error of the scores; V is smoothed over blocks of keys and quantized "
+            "to fp8, or to nvfp4 on SM120. Self-attention with head dimension 128."
+        ),
+    )
+    ignore: List[str] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Attention module paths excluded from attention quantization at every step. "
+            "Uses the same glob and re: patterns as Linear exclude_modules; paths may be "
+            "relative to a transformer or qualified by its component name. Cannot be combined "
+            "with nonempty Linear or attention ignore_steps lists."
+        ),
+    )
+    ignore_steps: List[DenoiseStep] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Denoising step numbers at which attention runs without quantization, using the "
+            "selected backend's BF16/FP16 path; 0 is the first step. Linear and attention "
+            "can specify different steps. Cannot be combined with layer exclusions."
         ),
     )
 
@@ -214,6 +267,12 @@ class AttentionConfig(StrictBaseModel):
                 ("fp8", "fp8"),
             },
         }
+        # trtllm-gen dense FP8 context attention serves the per-tensor FP8 recipe on Rubin.
+        DENSE_FP8_RECIPES = {
+            107: {
+                ("fp8", "fp8", (0, 0, 0)),
+            },
+        }
         # Other recipes verify the hardware at corresponding backend implementations.
         CUDNN_RECIPES = {
             ("fp8", "fp8", (0, 0, 0)),
@@ -232,6 +291,13 @@ class AttentionConfig(StrictBaseModel):
             ("nvfp4", "fp8", (0, 0, 0)),
             ("nvfp4", "nvfp4", (0, 0, 0)),
         }
+        # DeCo-Attention quantizes Q/K to NVFP4 with compensation channels and runs the PV in
+        # FP8, or in NVFP4 on SM120 (the backend checks the hardware). Its preparation sets
+        # every scaling granularity, so the block sizes stay 0.
+        DECO_ATTENTION_RECIPES = {
+            ("nvfp4", "fp8", (0, 0, 0)),
+            ("nvfp4", "nvfp4", (0, 0, 0)),
+        }
 
         if self.quant_attention_config is None:
             return self
@@ -239,6 +305,10 @@ class AttentionConfig(StrictBaseModel):
         q_config = self.quant_attention_config
         block_sizes = (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size)
         recipe = (q_config.qk_dtype, q_config.v_dtype, block_sizes)
+        if q_config.deco_attention and self.backend != "CUTEDSL":
+            raise ValueError(
+                f"deco_attention is a CUTEDSL backend option, got backend='{self.backend}'."
+            )
         if self.backend == "TRTLLM":
             sm_version = get_sm_version()
             if q_config.vc_attention:
@@ -256,10 +326,12 @@ class AttentionConfig(StrictBaseModel):
                 recipes = VC_ATTENTION_RECIPES.get(sm_version, set())
                 family = "VC-Attention"
             else:
-                recipes = SAGE_RECIPES.get(sm_version, set()) | PRIMSTS_RECIPES.get(
-                    sm_version, set()
+                recipes = (
+                    SAGE_RECIPES.get(sm_version, set())
+                    | PRIMSTS_RECIPES.get(sm_version, set())
+                    | DENSE_FP8_RECIPES.get(sm_version, set())
                 )
-                family = "SAGE and PrimTS"
+                family = "SAGE, PrimTS and dense FP8"
             if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
@@ -292,12 +364,16 @@ class AttentionConfig(StrictBaseModel):
                 f"got backend='{self.backend}'."
             )
         elif self.backend == "CUTEDSL":
-            if recipe not in CUTEDSL_RECIPES:
+            if q_config.deco_attention:
+                recipes, family = DECO_ATTENTION_RECIPES, "DeCo-Attention recipes"
+            else:
+                recipes, family = CUTEDSL_RECIPES, "recipes"
+            if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='CUTEDSL'. Supported recipes "
+                    f"for backend='CUTEDSL'. Supported {family} "
                     f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
-                    f"{sorted(CUTEDSL_RECIPES)}."
+                    f"{sorted(recipes)}."
                 )
         elif self.backend == "CUDNN":
             if recipe not in CUDNN_RECIPES:
@@ -359,9 +435,12 @@ class AttentionConfig(StrictBaseModel):
         # so accepting a recipe there would silently ignore user configuration.
         # SkipSoftmax is part of the dense path itself and can compose.
         # VC-Attention is a dense recipe of the PrimTS kernels and is not
-        # composed with any sparse algorithm.
+        # composed with any sparse algorithm. DeCo-Attention has its own dense
+        # kernels, which take no sparse configuration either.
         if self.quant_attention_config.vc_attention:
             raise ValueError("vc_attention does not compose with sparse_attention_config.")
+        if self.quant_attention_config.deco_attention:
+            raise ValueError("deco_attention does not compose with sparse_attention_config.")
         if self.backend == "TRTLLM":
             return self
         algorithm = self.sparse_attention_config.algorithm
@@ -961,7 +1040,7 @@ class VisualGenArgs(StrictBaseModel):
         description="HuggingFace Hub revision (branch, tag, or commit SHA) to download.",
     )
 
-    quant_config: Union[QuantConfig, Dict[str, Any]] = Field(
+    quant_config: Union[QuantConfig, LinearQuantConfig, Dict[str, Any]] = Field(
         default_factory=QuantConfig,
         status="prototype",
         description=(
@@ -1030,6 +1109,45 @@ class VisualGenArgs(StrictBaseModel):
         ),
     )
 
+    @field_validator("quant_config", mode="before")
+    @classmethod
+    def _validate_quant_ignore_steps(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "ignore_steps" in value:
+            LinearQuantConfig(
+                quant_algo=value.get("quant_algo"), ignore_steps=value["ignore_steps"]
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_quant_ignore_combinations(self) -> "VisualGenArgs":
+        linear_quant_ignore_steps = (
+            self.quant_config.get("ignore_steps", [])
+            if isinstance(self.quant_config, dict)
+            else getattr(self.quant_config, "ignore_steps", [])
+        )
+        recipe = self.attention_config.quant_attention_config
+        attention_quant_ignore_steps = recipe.ignore_steps if recipe is not None else []
+        linear_ignore = (
+            self.quant_config.get("ignore") or self.quant_config.get("exclude_modules")
+            if isinstance(self.quant_config, dict)
+            else getattr(self.quant_config, "exclude_modules", None)
+        )
+        attention_ignore = recipe.ignore if recipe is not None else []
+        if (linear_ignore or attention_ignore) and (
+            linear_quant_ignore_steps or attention_quant_ignore_steps
+        ):
+            raise ValueError(
+                "ignore and ignore_steps are mutually exclusive across Linear and attention "
+                "quantization; choose either layer or step quantization exclusions."
+            )
+        if (
+            linear_quant_ignore_steps or attention_quant_ignore_steps
+        ) and self.cache_config is not None:
+            raise ValueError("ignore_steps cannot be combined with diffusion step caching")
+        if linear_quant_ignore_steps and self.runtime_lora_config is not None:
+            raise ValueError("Linear ignore_steps cannot be combined with runtime LoRA fusion")
+        return self
+
     @model_validator(mode="before")
     @classmethod
     def _normalize_quant_config(cls, data: Any) -> Any:
@@ -1094,6 +1212,7 @@ class VisualGenArgs(StrictBaseModel):
 
 
 __all__ = [
+    "LinearQuantConfig",
     "QuantAttentionConfig",
     "SparseAttentionConfig",
     "SkipSoftmaxAttentionConfig",

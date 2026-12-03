@@ -1265,6 +1265,7 @@ def test_idle_fleet_polls_saves_without_new_traffic(outcome: str) -> None:
         executor.max_num_active_requests = 2
         executor._release_transfer = MagicMock()
         executor._kv_connector_config.transfer_timeout_sec = 0.05
+        executor._num_embeddings = 1234
         executors.append(executor)
     if outcome != "empty":
         executors[1].kv_connector_manager.request_finished(_request(42), [3])
@@ -1399,7 +1400,6 @@ def test_control_drain_keeps_owner_collectives_aligned(loading_rank: int) -> Non
         executor.control_requests = [SimpleNamespace(control_requires_drain=True)]
         executor.control_request_barrier = MagicMock()
         executor.control_action_done = MagicMock()
-        executor._pop_sleep_wakeup_abort = MagicMock(return_value=None)
         executor.request_accumulated = []
         executor._disable_mpi = False
         executor.waiting_queue = MagicMock()
@@ -1414,6 +1414,7 @@ def test_control_drain_keeps_owner_collectives_aligned(loading_rank: int) -> Non
         executor.max_num_active_requests = 2
         executor._release_transfer = MagicMock()
         executor._terminate_request = MagicMock()
+        executor._num_embeddings = 1234
         executors.append(executor)
 
     owner = executors[loading_rank]

@@ -452,6 +452,9 @@ def test_rx_session_process_aux_completes_at_expected_transfers():
     assert session._aux_status != TaskStatus.TRANSFERRED
 
     session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    assert session._aux_status != TaskStatus.TRANSFERRED
+
+    session.process_aux_agent_result(1, AgentResult.SUCCESS)
     assert session._aux_status == TaskStatus.TRANSFERRED
 
 
@@ -1278,6 +1281,7 @@ def _make_transfer_state_transceiver(session=None, rid: int = 42):
 
     sessions = {rid: session} if session is not None else {}
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._pending_rank_info_admissions = None
     transceiver._context_first_ownership = False
     transceiver._wait_reqs = {}

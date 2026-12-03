@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 from setuptools import find_namespace_packages, find_packages, setup
+from setuptools.command.build_py import build_py
 from setuptools.dist import Distribution
 
 
@@ -168,13 +169,14 @@ if constraints_file.exists():
 if on_windows:
     package_data = [
         'libs/th_common.dll', 'libs/tensorrt_llm.dll', 'bindings.*.pyd',
-        "include/**/*"
+        "include/**/*", 'libs/libth_visual_gen_*.dll'
     ]
 else:
     package_data = [
         'libs/libtensorrt_llm.so',
         'libs/libth_common.so',
         'libs/libth_modeling_v2_*.so',
+        'libs/libth_visual_gen_*.so',
         'libs/libtensorrt_llm_ucx_wrapper.so',
         'libs/libdecoder_attention_0.so',
         'libs/libtensorrt_llm_nixl_wrapper.so',
@@ -203,6 +205,7 @@ else:
     ]
 
 package_data += [
+    'libs/visual_gen_native.json',
     'bindings/*.pyi',
     'bindings/**/*.pyi',
     'evaluate/lm_eval_tasks/**/*',
@@ -211,7 +214,19 @@ package_data += [
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
+    'grpc/openengine/proto/trtllm/openengine/v1/*.proto',
 ]
+
+# MSA packages staged under 3rdparty/ by scripts/build_wheel.py from the msa_vllm
+# FetchContent tree (the MiniMax-M3.1 Q8KV8 index scorer and BF16X sparse
+# prefill). Optional in precompiled installs: a wheel built before them lacks
+# them, and the MiniMax-M3.1 paths that use them then report them unavailable.
+# extract_from_precompiled lists the same names locally.
+MSA_VLLM_PACKAGES = {
+    "fmha_sm100_q8kv8": ['*.py', 'src/**/*', 'LICENSE', 'NOTICE'],
+    "fmha_sm100_prefill_bf16x":
+    ['*.py', 'csrc/**/*', 'LICENSE', 'NOTICE', 'README.md'],
+}
 
 
 def download_precompiled(workspace: str, version: str) -> str:
@@ -236,14 +251,83 @@ def download_precompiled(workspace: str, version: str) -> str:
         return wheel_path
 
 
-def should_skip_precompiled_package_data(filename: str) -> bool:
-    """Return True for source-owned package data kept from local checkout.
+def is_visual_gen_native_artifact(name: str) -> bool:
+    return name == "visual_gen_native.json" or (
+        name.startswith("libth_visual_gen_") and name.endswith((".so", ".dll")))
 
-    Precompiled wheels own native bits. Source owns configuration/telemetry schemas and the
-    OpenEngine contract. Skip those wheel files so Python-only edits layer over
-    old wheels and tracked bindings from the current checkout remain authoritative.
+
+def stage_visual_gen_native_libs(src, dst: Path, *, link: bool = False) -> None:
+    """Stage the native manifest and its libraries from a directory or a zipfile.Path."""
+    import json
+    import shutil
+    import tempfile
+
+    manifest = src / "visual_gen_native.json"
+    names = []
+    if manifest.is_file():
+        libraries = {
+            entry["library"]
+            for entry in json.loads(manifest.read_text()).values()
+        }
+        for name in sorted(libraries):
+            if not re.fullmatch(r"libth_visual_gen_[A-Za-z0-9_]+\.(?:so|dll)",
+                                name):
+                raise ValueError(
+                    f"Invalid VisualGen library name {name!r} in {manifest}")
+            if not (src / name).is_file():
+                raise FileNotFoundError(
+                    f"Missing VisualGen library {src / name} listed in {manifest}"
+                )
+            names.append(name)
+        names.append(manifest.name)
+
+    if names:
+        dst.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dst) as tmp:
+            for name in names:
+                target = Path(tmp) / name
+                if link:
+                    target.symlink_to((src / name).absolute())
+                elif isinstance(src, Path):
+                    shutil.copy2(src / name, target)
+                else:
+                    with (src /
+                          name).open("rb") as inp, target.open("wb") as out:
+                        shutil.copyfileobj(inp, out)
+            for name in names:
+                os.replace(Path(tmp) / name, dst / name)
+    if dst.is_dir():
+        for old in dst.iterdir():
+            if is_visual_gen_native_artifact(
+                    old.name) and old.name not in names:
+                old.unlink()
+
+
+class BuildPy(build_py):
+
+    def run(self):
+        super().run()
+        if not self.dry_run and not self.editable_mode:
+            # Incremental setuptools builds retain package data from earlier native configurations.
+            source = Path(self.get_package_dir("tensorrt_llm")) / "libs"
+            stage_visual_gen_native_libs(
+                source,
+                Path(self.build_lib) / "tensorrt_llm/libs")
+
+
+def should_skip_precompiled_package_data(filename: str) -> bool:
+    """Return True for package data handled separately from precompiled file globs.
+
+    Precompiled wheels own native bits. Source owns configuration/telemetry schemas, the
+    OpenEngine contract and the kernel sources compiled at run time. Skip those wheel files so
+    Python-only edits layer over old wheels and tracked bindings from the current checkout
+    remain authoritative.
     """
     filename = filename.replace("\\", "/")
+    prefix = "tensorrt_llm/libs/"
+    if filename.startswith(prefix) and is_visual_gen_native_artifact(
+            filename[len(prefix):]):
+        return True
     if filename.startswith(
         ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/")):
         return filename.endswith(".json")
@@ -270,8 +354,9 @@ def warn_on_build_skew(precompiled_location: str) -> None:
         "setup.py",
         "scripts/build_wheel.py",
         "requirements.txt",
-        # modeling_v2 families keep their native code with their Python code.
-        ":(glob)tensorrt_llm/_torch/modeling_v2/models/**/csrc/**"
+        ":(glob)tensorrt_llm/_torch/modeling_v2/models/**/csrc/**",
+        ":(glob)tensorrt_llm/_torch/visual_gen/modeling_v2/catalog/**/csrc/**",
+        ":(glob)tensorrt_llm/_torch/visual_gen/modeling_v2/models/**/csrc/**",
     ]
 
     def head_of(checkout: str) -> str | None:
@@ -345,6 +430,10 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
     from urllib.request import urlretrieve
 
     from setuptools.errors import SetupError
+
+    # The packages of MSA_VLLM_PACKAGES, listed here so this function stays
+    # self-contained (tests run it outside this module).
+    msa_vllm_packages = ("fmha_sm100_q8kv8", "fmha_sm100_prefill_bf16x")
 
     # Only a local directory can be linked; a wheel or a URL has no build tree
     # to point at.
@@ -461,6 +550,25 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 shutil.rmtree(dst_fmha)
             shutil.copytree(source_fmha, dst_fmha)
 
+        for msa_package in msa_vllm_packages:
+            source_msa = os.path.join(precompiled_location, "3rdparty",
+                                      msa_package)
+            dst_msa = os.path.join("3rdparty", msa_package)
+            if os.path.islink(dst_msa):
+                os.unlink(dst_msa)
+            elif os.path.isdir(dst_msa):
+                shutil.rmtree(dst_msa)
+            if not os.path.isdir(source_msa):
+                continue
+            if link_artifacts:
+                print(f"Linking {msa_package} from local directory: "
+                      f"{source_msa}")
+                os.symlink(source_msa, dst_msa)
+            else:
+                print(f"Copying {msa_package} from local directory: "
+                      f"{source_msa}")
+                shutil.copytree(source_msa, dst_msa)
+
         source_nccl_extensions = os.path.join(precompiled_location, "3rdparty",
                                               "nccl_extensions")
         if os.path.isdir(source_nccl_extensions):
@@ -492,6 +600,9 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
         else:
             print("Precompiled directory does not contain embedded NCCL-EP "
                   "packages; continuing without NCCL-EP.")
+        stage_visual_gen_native_libs(Path(source_tensorrt_llm) / "libs",
+                                     Path("tensorrt_llm/libs"),
+                                     link=link_artifacts)
         return
 
     # Handle local file or remote URL
@@ -539,6 +650,12 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
             os.unlink(dst_fmha)
         elif os.path.isdir(dst_fmha):
             shutil.rmtree(dst_fmha)
+        for msa_package in msa_vllm_packages:
+            dst_msa = os.path.join("3rdparty", msa_package)
+            if os.path.islink(dst_msa):
+                os.unlink(dst_msa)
+            elif os.path.isdir(dst_msa):
+                shutil.rmtree(dst_msa)
         dst_nccl_extensions = os.path.join("3rdparty", "nccl_extensions")
         if os.path.islink(dst_nccl_extensions):
             os.unlink(dst_nccl_extensions)
@@ -556,7 +673,9 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
 
             # Top-level MSA package in the wheel; stage under 3rdparty for
             # setuptools package_dir, matching scripts/build_wheel.py.
-            if file.filename.startswith("fmha_sm100/"):
+            if file.filename.startswith(
+                    tuple(f"{name}/"
+                          for name in ("fmha_sm100", *msa_vllm_packages))):
                 print(
                     f"Extracting and including {file.filename} from precompiled wheel."
                 )
@@ -593,6 +712,8 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 f"Extracting and including {file.filename} from precompiled wheel."
             )
             wheel.extract(file)
+        stage_visual_gen_native_libs(zipfile.Path(wheel, "tensorrt_llm/libs/"),
+                                     Path("tensorrt_llm/libs"))
 
 
 precompiled: str | None = os.getenv("TRTLLM_USE_PRECOMPILED")
@@ -626,6 +747,12 @@ packages += find_packages(include=["triton_kernels", "triton_kernels.*"])
 # CMake FetchContent tree (same packaging role as tensorrt_llm/deep_ep).
 package_dirs = {"fmha_sm100": "3rdparty/fmha_sm100"}
 packages += ["fmha_sm100"]
+msa_vllm_package_data = {}
+for msa_package, msa_package_patterns in MSA_VLLM_PACKAGES.items():
+    if Path("3rdparty", msa_package).is_dir():
+        package_dirs[msa_package] = f"3rdparty/{msa_package}"
+        packages += [msa_package]
+        msa_vllm_package_data[msa_package] = msa_package_patterns
 
 # NCCL-EP is staged from the source-built nccl-extensions wheel under
 # 3rdparty/. Its ``nccl`` package is a namespace shared with nccl4py, so
@@ -694,14 +821,17 @@ setup(
         "Programming Language :: Python :: 3.12",
     ],
     distclass=BinaryDistribution,
+    cmdclass={"build_py": BuildPy},
     options=get_build_state_options(),
-    license="Apache License 2.0",
+    license="NVIDIA Software License Agreement, Apache License 2.0, and others",
     keywords="nvidia tensorrt deeplearning inference",
     package_data={
         'tensorrt_llm':
         package_data,
         'triton_kernels': ['LICENSE', 'VERSION', 'README.md'],
         'fmha_sm100': [
+            'LICENSE',
+            'NOTICE',
             '*.py',
             'csrc/**/*',
             'cute/**/*',
@@ -709,6 +839,7 @@ setup(
             'cutlass/tools/util/include/**/*',
             'cutlass/LICENSE.txt',
         ],
+        **msa_vllm_package_data,
         **nccl_extensions_package_data,
     },
     license_files=get_license(),

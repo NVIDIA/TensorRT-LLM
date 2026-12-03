@@ -14,6 +14,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     CSA2CacheRole,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+from tensorrt_llm._torch.attention.backends.sparse.csa2.page_table_bounds import PageTableBounds
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     read_index_rows,
@@ -21,6 +22,10 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
 )
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import _CacheReuseAdapterV2
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import DataType, SamplingConfig
@@ -88,6 +93,87 @@ def test_encoder_replay_passes_cold_storage_to_base(
         )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("entrypoint", ["initialize", "size"])
+@pytest.mark.parametrize(
+    "replay_window,tokens_per_block,encoder_replay,block_reuse,rejected",
+    [
+        (140, 128, None, True, False),
+        (140, 128, True, True, False),
+        (255, 256, True, True, True),
+        (256, 256, True, True, False),
+        (257, 256, True, True, False),
+        (140, 256, True, True, True),
+        (140, 256, None, True, True),
+        (140, 256, False, True, False),
+        (140, 256, True, False, False),
+        (140, 256, None, False, False),
+    ],
+)
+def test_encoder_replay_window_covers_block(
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    replay_window: int,
+    tokens_per_block: int,
+    encoder_replay: bool | None,
+    block_reuse: bool,
+    rejected: bool,
+) -> None:
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
+    monkeypatch.setenv("TRTLLM_V41_ENCODER_REPLAY", "1")
+    monkeypatch.setenv("TRTLLM_V41_BOUNDED_REPLAY_TOKENS", str(replay_window))
+    config = KvCacheConfig(enable_block_reuse=block_reuse)
+    layout = CSA2Layout((0, 1, 1), (1,), (1,))
+
+    class BackendReached(Exception):
+        pass
+
+    def initialize_backend(manager: CSA2CacheManager, *_args: object, **_kwargs: object) -> None:
+        assert manager._decoder_replay_window == replay_window
+        assert manager._encoder_replay_enabled == (encoder_replay is not False)
+        raise BackendReached
+
+    def estimate_cache(*args: object, **_kwargs: object) -> None:
+        assert args[2] == replay_window
+        assert args[3] == (encoder_replay is not False)
+        raise BackendReached
+
+    monkeypatch.setattr(CSA2CacheManager.__bases__[0], "__init__", initialize_backend)
+    monkeypatch.setattr(cache_module, "_cache_size_layer_components", estimate_cache)
+    monkeypatch.setattr(CSA2Layout, "from_hf_config", lambda _config: layout)
+    with pytest.raises(ValueError if rejected else BackendReached) as error:
+        if entrypoint == "initialize":
+            CSA2CacheManager(
+                config,
+                CacheType.SELFKONLY,
+                num_layers=3,
+                tokens_per_block=tokens_per_block,
+                mapping=Mapping(),
+                layout=layout,
+                encoder_replay=encoder_replay,
+            )
+        else:
+            model = SimpleNamespace(
+                pretrained_config=None,
+                get_num_attention_layers=lambda: 3,
+                extra_attrs={}
+                if encoder_replay is None
+                else {"csa2_encoder_replay": encoder_replay},
+            )
+            CSA2CacheManager.get_cache_size_per_token(
+                model,
+                Mapping(),
+                tokens_per_block=tokens_per_block,
+                max_num_tokens=448,
+                kv_cache_config=config,
+            )
+    if rejected:
+        assert "replay_window >= tokens_per_block" in str(error.value)
+        assert f"replay_window={replay_window}, tokens_per_block={tokens_per_block}" in str(
+            error.value
+        )
+
+
 def test_disabled_layer_mask_rejected_before_allocation():
     with pytest.raises(ValueError, match="disabled layers in layer_mask"):
         CSA2CacheManager(
@@ -99,6 +185,48 @@ def test_disabled_layer_mask_rejected_before_allocation():
             layout=CSA2Layout((0, 0), (), ()),
             layer_mask=[True, False],
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("resumed", [False, True])
+def test_disagg_encoder_receive_stops_publication_before_transfer(monkeypatch, resumed):
+    manager = object.__new__(CSA2CacheManager)
+    manager._encoder_replay_enabled = True
+    manager._encoder_optional_groups = (0, 1)
+    events = []
+    cache = SimpleNamespace(
+        num_committed_tokens=0,
+        reuse_status=[SimpleNamespace(complete=False), SimpleNamespace(complete=False)],
+        stop_committing=lambda: events.append("stop"),
+    )
+
+    def resume(self, request_id, current, groups):
+        assert request_id == 7 and current is cache and groups == []
+        events.append("resume")
+        return resumed
+
+    monkeypatch.setattr(CSA2CacheManager, "_resume_and_restore", resume)
+    req = SimpleNamespace(py_request_id=7, is_disagg_generation_init_state=True)
+    assert manager._resume_context_cache(req, cache) == resumed
+    assert events == (["resume", "stop"] if resumed else ["resume"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("encoder_replay,received", [(True, True), (True, False), (False, True)])
+def test_disagg_encoder_receive_never_republishes_during_decode(
+    monkeypatch, encoder_replay, received
+):
+    manager = object.__new__(CSA2CacheManager)
+    manager._encoder_replay_enabled = encoder_replay
+    req = SimpleNamespace(is_generation_only_request=received)
+    published = []
+    base = CSA2CacheManager.__bases__[0]
+    monkeypatch.setattr(base, "try_commit_blocks", lambda self, request: published.append(request))
+    monkeypatch.setattr(base, "_can_commit_generation_blocks", lambda self, request: True)
+    manager.try_commit_blocks(req)
+    expected = not (encoder_replay and received)
+    assert manager._can_commit_generation_blocks(req) == expected
+    assert published == ([req] if expected else [])
 
 
 @pytest.fixture
@@ -142,6 +270,149 @@ def allocate(manager, request_id, tokens, capacity):
     assert manager._resume_and_restore(request_id, cache)
     assert cache.resize(capacity)
     return cache
+
+
+@skip_pre_blackwell
+def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monkeypatch):
+    from transformers import PretrainedConfig
+
+    from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
+        build_page_table_from_manager,
+    )
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+    from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import layer_ids_of
+    from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
+
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
+    pretrained = PretrainedConfig(
+        model_type="deepseek_v41",
+        hidden_size=512,
+        num_attention_heads=1,
+        num_hidden_layers=2,
+        vocab_size=8192,
+        compress_ratios=[0, 1],
+        kv_source_layer_ids=[1],
+        index_source_layer_ids=[1],
+        candidate_source_layer_id=None,
+        candidate_topk_blocks=2048,
+        candidate_block_size=8,
+        index_topk=512,
+        sliding_window=128,
+    )
+    model_config = ModelConfig(pretrained_config=pretrained)
+    config = KvCacheConfig(
+        max_gpu_total_bytes=64 << 20,
+        host_cache_size=0,
+        enable_block_reuse=True,
+        enable_swa_scratch_reuse=True,
+        dtype="fp8",
+        avg_seq_len=512,
+    )
+    mapping = Mapping()
+    draft_specs = tuple(
+        KVCacheLayerSpec(
+            global_layer_id=2 + stage,
+            owner=KVCacheLayerOwner.DRAFT,
+            dtype=DataType.BF16,
+            num_kv_heads=1,
+            head_dim=512,
+            buffer_roles=(Role.KEY,),
+            sliding_window_size=129,
+        )
+        for stage in range(3)
+    )
+    sizing = dict(tokens_per_block=128, spec_config=None, kv_cache_config=config)
+    for bounded_replay in ("0", "1"):
+        with monkeypatch.context() as mode:
+            mode.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", bounded_replay)
+            assert CSA2CacheManager.draft_layers_share_pool_group(
+                model_config, mapping, layer_specs=draft_specs, **sizing
+            ) == (bounded_replay == "1")
+            if bounded_replay == "0":
+                _, windows, _ = CSA2CacheManager._cache_sizing_components(
+                    model_config,
+                    mapping,
+                    layer_specs=draft_specs,
+                    **{**sizing, "spec_config": DSparkDecodingConfig(max_draft_len=5)},
+                )
+                assert windows[-len(draft_specs) :] == [129 + 5] * len(draft_specs)
+    target_layers, full_tokens = CSA2CacheManager._get_per_request_layer_tokens(
+        model_config, mapping, max_seq_len=1024, **sizing
+    )
+    all_layers, draft_full_tokens = CSA2CacheManager._get_per_request_layer_tokens(
+        model_config, mapping, max_seq_len=1024, layer_specs=draft_specs, **sizing
+    )
+    assert draft_full_tokens == full_tokens
+    assert all_layers[: len(target_layers)] == target_layers
+    draft_layers = all_layers[len(target_layers) :]
+    assert len(draft_layers) == len(draft_specs)
+    assert all(
+        size == 1024 and 128 < retained == intercept < full_tokens
+        for size, retained, intercept in draft_layers
+    )
+
+    manager = _create_kv_cache_manager(
+        model_engine=None,
+        model_config=model_config,
+        kv_cache_manager_cls=CSA2CacheManager,
+        kv_cache_config=config,
+        sparse_attention_config=CSA2SparseAttentionConfig(),
+        spec_config=None,
+        kv_connector_manager=None,
+        tokens_per_block=128,
+        max_seq_len=1024,
+        max_batch_size=1,
+        max_num_tokens=512,
+        mapping=mapping,
+        max_beam_width=1,
+        dtype=torch.bfloat16,
+        layer_specs=draft_specs,
+    )
+    try:
+        assert manager.get_draft_kv_cache_view() is manager
+        assert manager.pp_layers == [0, 1]
+        assert manager.draft_layer_ids == (2, 3, 4)
+        names = layer_ids_of(manager)
+        for layer in manager.draft_layer_ids:
+            assert names[manager.layer_offsets[layer]][1] == layer
+        for group, layers in enumerate(manager.impl.layer_grouping):
+            assert manager.get_disagg_global_layer_ids(group) == [
+                names[int(layer)][0] for layer in layers
+            ]
+        requests = manager.add_dummy_requests(
+            [42], token_nums=[512], draft_kv_cache_manager=manager
+        )
+        assert requests is not None
+        cache = manager.kv_cache_map[42]
+        for layer in manager.draft_layer_ids:
+            assert manager.get_layer_cache_spec(layer).reuse_policy == ReusePolicy.PRIVATE
+            assert manager.get_layer_cache_spec(layer).sliding_window_size == 129
+            buffer = manager.get_buffers(layer, kv_layout="HND")
+            assert buffer.dtype == torch.bfloat16
+            assert tuple(buffer.shape[1:]) == (1, 1, 128, 512)
+            assert len(manager.get_batch_cache_indices([42], layer)[0]) == cache.num_blocks
+
+        def advertised_draft_buffers():
+            table = build_page_table_from_manager(manager)
+            return sum(
+                len(view.buffer_entries)
+                for group in table.layer_groups
+                for view in group.pool_views
+                if Role.KEY in view.pool_role
+            )
+
+        assert advertised_draft_buffers() == len(manager.draft_layer_ids)
+        assert str(Role.KEY) not in manager.page_table_spec().untransferred_roles
+        manager.bounded_replay_on_generation = True
+        assert advertised_draft_buffers() == 0
+        assert str(Role.KEY) in manager.page_table_spec().untransferred_roles
+    finally:
+        for request_id in list(manager.kv_cache_map):
+            manager.free_resources(SimpleNamespace(py_request_id=request_id))
+        manager.shutdown()
 
 
 @skip_pre_blackwell
@@ -425,10 +696,10 @@ def _metadata(manager, request, metadata=None):
 
 
 @pytest.mark.cpu_only
-def test_swa_publication_is_scoped_transaction_with_exact_request_and_destination():
+def test_swa_publication_is_scoped_transaction_with_exact_request_and_destination(monkeypatch):
     manager = CSA2CacheManager.__new__(CSA2CacheManager)
     manager._swa_publication_token = manager._swa_publication = None
-    manager._block_offsets_live = {}
+    manager._block_offsets_live = PageTableBounds(track_overlaps=True)
     manager.pp_layers = [0, 1]
     manager.max_blocks_per_seq = 4
     state = {"fail": False, "offset": 0}
@@ -450,7 +721,9 @@ def test_swa_publication_is_scoped_transaction_with_exact_request_and_destinatio
         ).reshape(2, len(request_ids), 4)
         if swa_out is not None:
             swa_out.copy_(manager._batch_page_tables[: swa_out.shape[0], :, : swa_out.shape[2]])
+        return np.full(len(request_ids), 3, dtype=np.int64)
 
+    monkeypatch.setattr(manager, "_wait_for_page_table_conversion", lambda: None)
     manager.compute_batch_page_tables = compute
     destination = torch.full((2, 4, 2, 4), 99, dtype=torch.int32)
     ids = [3, 3, 1]  # Repeated padding IDs retain packed row order.
@@ -695,8 +968,11 @@ def test_prune_only_physical_swa_groups(limit: int | None) -> None:
 @pytest.mark.parametrize("tokens_per_block", [128, 256])
 @pytest.mark.parametrize("remote_tail", [False, True])
 def test_static_sizing_removes_only_swa_reservation(
-    tokens_per_block: int, remote_tail: bool
+    monkeypatch: pytest.MonkeyPatch, tokens_per_block: int, remote_tail: bool
 ) -> None:
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
+    monkeypatch.setenv("TRTLLM_V41_ENCODER_REPLAY", "1")
+    monkeypatch.setenv("TRTLLM_V41_BOUNDED_REPLAY_TOKENS", str(max(140, tokens_per_block)))
     layout = _context_only_layout()
     text_config = SimpleNamespace(
         compress_ratios=layout.compress_ratios,
@@ -716,7 +992,7 @@ def test_static_sizing_removes_only_swa_reservation(
     full = CSA2CacheManager.get_cache_size_per_token(
         model, Mapping(), tokens_per_block=tokens_per_block, max_batch_size=32
     )
-    # Remote-tail retention adds a 128-row lookback to the 141-row replay window.
+    # Remote-tail retention adds a 128-row lookback to the replay window.
     extra_pages = int(remote_tail)
     assert full[0] == ordinary[0]
     assert full[1] - ordinary[1] == 20 * extra_pages * tokens_per_block * 528 * 32
@@ -759,11 +1035,13 @@ def test_logical_page_tables_and_null_pointers(monkeypatch) -> None:
             [[r + layer, 88] + [BAD_PAGE_INDEX] * 6 for r in request_ids] for layer in range(20)
         ]
         swa_out.copy_(torch.tensor(tables, dtype=torch.int32))
+        return np.full(len(request_ids), 2, dtype=np.int64)
 
+    monkeypatch.setattr(manager, "_wait_for_page_table_conversion", lambda: None)
     manager.compute_batch_page_tables = compute
     destination = torch.full((40, 2, 2, 8), 99, dtype=torch.int32)
     manager._swa_publication_token = manager._swa_publication = None
-    manager._block_offsets_live = {}
+    manager._block_offsets_live = PageTableBounds(track_overlaps=True)
     manager.copy_batch_block_offsets(destination, [1], 1, 1, 1)
     assert destination[:20, 0, 0, 0].tolist() == list(range(1, 21))
     assert torch.all(destination[20:] == BAD_PAGE_INDEX)
