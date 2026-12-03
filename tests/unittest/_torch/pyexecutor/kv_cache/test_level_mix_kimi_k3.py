@@ -749,9 +749,10 @@ def test_recurrent_state_stays_in_gpu_level_0(mode, host_lo, low_format, warning
         effective = manager._level_mix_effective
         assert (effective.mode, effective.low_format, effective.reasons) == (mode, low_format, ())
         assert native.read_in_place_level == 1 and manager._first_level_below_gpu == 2
-        # first N / last N with a host that holds low precision only: gpu.hi has no deeper level of its
-        # precision and ends its chain, so suspending a request frees nothing (as with a GPU only).
-        ends_chain = mode == "first_last_n" and host_lo == 1.0
+        # first N / last N with a host that holds low precision only (SCOPE item 26): what memory pressure takes
+        # out of gpu.hi is quantized into gpu.lo, the pressure cell of cold page without re-quantization. gpu.hi
+        # no longer ends its chain in any of the three layouts.
+        ends_chain = False
         assert manager.can_evict == (not ends_chain) and manager._gpu_hi_ends_chain == ends_chain
         assert [group for group in (state_group, mla_group) if native.is_read_in_place_layer_group(group)] == [
             mla_group
@@ -800,14 +801,10 @@ def test_recurrent_state_stays_in_gpu_level_0(mode, host_lo, low_format, warning
                 ("gpu.lo", "host.lo", "plain copy"),
             ]
         else:
-            # Memory pressure lowers a precision only in the mode that is built on it (cold page without
-            # re-quantization). With first N / last N and a host that holds low precision only, level 0 ends
-            # its chain: its pages are never quantized by memory pressure (the transition matrix).
-            first_hop = (
-                ("gpu.hi", "gpu.lo", "encode to low precision")
-                if mode == "no_requant_cold_page"
-                else ("gpu.hi", "drop", "dropped")
-            )
+            # Memory pressure lowers a precision in the mode that is built on it (cold page without
+            # re-quantization), and with first N / last N on a host that holds low precision only (SCOPE item
+            # 26: the same pressure cell): level-0 pages are quantized into the low GPU level.
+            first_hop = ("gpu.hi", "gpu.lo", "encode to low precision")
             assert route(mla_group)[:2] == [first_hop, ("gpu.lo", "host.lo", "plain copy")]
         assert rules[state_group]["read_at"] == ["gpu.hi"] and rules[mla_group]["read_at"] == ["gpu.hi", "gpu.lo"]
         assert rules[mla_group]["reader"] and not rules[state_group]["reader"]
@@ -1092,6 +1089,17 @@ def test_memory_pressure_sends_mla_pages_through_the_low_gpu_level_and_state_pas
         native = manager.impl
         assert manager._level_mix_mover.policy is None and manager._level_mix_mover.reader is not None
         result = _round_trip(manager, seed=31, tail_tokens=tail_tokens)
+        if tail_tokens:
+            # SCOPE item 25: nothing is decoded. The prompt ends inside a block; that block is not quantized (a
+            # request could still write it) and is dropped when memory pressure takes it, and the recurrent
+            # state can be restored only from the snapshot the first request left at the prompt's END. So the
+            # request reuses nothing and computes the prompt again. (Before: the whole prompt was reused, with
+            # one decode of the block it ends in.)
+            assert len(result.prompt) == 4 * BLOCK + tail_tokens
+            assert result.reused == 0 and result.by_level == [0, 0, 0] and result.state_pages_restored == 0
+            assert _ops(manager, mla_group)["DECODE_LOW"] == 0 and tuple(native.device_level_moves())[1] == 0
+            _finish(manager, result)
+            return
         blocks = result.reused // BLOCK
         assert result.reused == len(result.prompt) == 4 * BLOCK + tail_tokens
         # Every reused token came from the host level; the state snapshot came back into level 0.

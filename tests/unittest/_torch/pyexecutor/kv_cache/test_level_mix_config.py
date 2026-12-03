@@ -433,11 +433,12 @@ def test_tiers_precisions_and_routes_of_each_plan():
     assert [type(tier).__name__ for tier in tiers] == ["GpuCacheTierConfig", "HostCacheTierConfig"]
     assert precisions == [HIGH, LOW] and not tiers[0].read_in_place
     assert handed(routes) == ([1, none], [(0, 1, "PRESSURE"), (1, 0, "RETURN")])
-    # no_requant_cold_page: [gpu.hi, gpu.lo, host.lo]. gpu.hi -> gpu.lo pressure; the low levels -> gpu.hi return.
+    # no_requant_cold_page: [gpu.hi, gpu.lo, host.lo]. The ONE cell gpu.hi -> gpu.lo pressure; no cell from a low
+    # level into gpu.hi (SCOPE item 25).
     plan = _plan({"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.25}, _tiers())
     tiers, precisions, routes = wiring.level_plan_tiers(_tiers(), plan)
     assert precisions == [HIGH, LOW, LOW]
-    assert handed(routes) == ([1, 2, none], [(0, 1, "PRESSURE"), (1, 0, "RETURN"), (2, 0, "RETURN")])
+    assert handed(routes) == ([1, 2, none], [(0, 1, "PRESSURE")])
     assert [int(tier.quota) for tier in tiers] == [3 << 28, 1 << 28, 2 << 30]
     assert [bool(getattr(tier, "read_in_place", False)) for tier in tiers] == [False, True, False]
     assert plan.hot_pressure is HotPressure.DEMOTE_FIRST and plan.pressure_order == ((1, 2), (2,), ())
@@ -467,11 +468,11 @@ def test_tiers_precisions_and_routes_of_each_plan():
     plan = _plan(_first_last_n(gpu=0.5, host=0.5, rules={"hot_pressure": "demote_first"}), _tiers())
     tiers, precisions, routes = wiring.level_plan_tiers(_tiers(), plan)
     assert routes.hot_pressure == HotPressurePreference.DEMOTE_FIRST
-    # The user's preference lets memory pressure quantize into gpu.lo (the cell is the method's own, so: both),
-    # and a low page a request must still write returns to gpu.hi decoded.
+    # The user's preference lets memory pressure quantize into gpu.lo (the cell is the method's own, so: both);
+    # no cell leads from a low level back into gpu.hi (SCOPE item 25).
     assert handed(routes) == (
         [1, 3, none, none],
-        [(0, 1, "BOTH"), (0, 2, "FORBIDDEN"), (1, 0, "RETURN"), (3, 0, "RETURN")],
+        [(0, 1, "BOTH"), (0, 2, "FORBIDDEN")],
     )
     assert plan.pressure_order[0] == (1, 3)
     # A user route: host.hi drops its pages, gpu.lo's go straight to the disk.
@@ -554,14 +555,14 @@ def test_nothing_configured_builds_mains_tiers():
             1,
         ),
         (
-            # A host that holds low precision only: memory pressure never lowers a precision unless the method
-            # defines that cell, and this method moves blocks by transfer: gpu.hi has no deeper level of its
-            # precision and ends its chain. Low pages go gpu.lo -> host.lo.
+            # A host that holds low precision only (SCOPE item 26): what memory pressure takes out of gpu.hi can
+            # only be stored in low precision, so it is quantized into gpu.lo (the pressure cell of cold page
+            # without re-quantization). Low pages go gpu.lo -> host.lo.
             _first_last_n(),
             f"first_last_n:{FIRST_N}:{LAST_N}",
             ("gpu.hi", "gpu.lo", "host.lo"),
             [HIGH, LOW, LOW],
-            [None, 2, None],
+            [1, 2, None],
             1,
         ),
         (

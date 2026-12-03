@@ -61,7 +61,7 @@ def requested_level_mix(kv_cache_config: Optional[object], method: Optional[obje
             # the method's own (gpu.hi, host.lo, disk.lo; main's page), with the shares the user wrote.
             from .level_mix_old_configs import cold_page_layout
 
-            return cold_page_layout(kv_cache_config)
+            return cold_page_layout(kv_cache_config, getattr(method, "config", None))
         # No level method, or a method object the level-mix runtime builds from another configuration (the
         # cold-page method with main's window): the layout is what level_mix says.
         if written is not None and getattr(written, "mode", "written by hand") is None:

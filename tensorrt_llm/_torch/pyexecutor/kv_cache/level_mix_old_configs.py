@@ -50,6 +50,9 @@ MIXED_DTYPE = "mixed_dtype"
 COLD_PAGE = "cold_page"
 #: Main's algorithm name of cold-page compression.
 COLD_PAGE_ALGORITHM = "quantization_for_cold_page"
+#: The option of main's cold-page compression that keeps quantized pages on the GPU (the cold page without
+#: re-quantization): its levels are gpu.hi, gpu.lo, host.lo (and disk.lo).
+KEEP_ON_GPU_OPTION = "keep_quantized_on_gpu"
 #: The sparse attention families whose model is built with another KV type under main's mixed dtype (their own
 #: pool holds the low format), so the route must be known before the model is loaded.
 SPARSE_FAMILIES = ("dsa", "deepseek_v4")
@@ -280,7 +283,7 @@ def cold_page_reasons(llm_args: object, model_config: Optional[object]) -> list:
             llm_args,
             model_config,
             configuration=f"kv_cache_compression_config.algorithm={COLD_PAGE_ALGORITHM!r}",
-            low_gpu_level=False,
+            low_gpu_level=keeps_quantized_on_gpu(compression),
             cold_page_window=getattr(compression, "mixed_precision_high_window", None) is not None,
         )
     )
@@ -377,7 +380,12 @@ def mains_mixed_precision_kv(kv_cache_config: Optional[object], method: Optional
     return mixed
 
 
-def cold_page_layout(kv_cache_config: Optional[object]) -> object:
+def keeps_quantized_on_gpu(compression: Optional[object]) -> bool:
+    """Whether main's cold-page configuration asks for the cold page without re-quantization."""
+    return _is_cold_page(compression) and bool(getattr(compression, KEEP_ON_GPU_OPTION, False))
+
+
+def cold_page_layout(kv_cache_config: Optional[object], compression: Optional[object] = None) -> object:
     """The level layout of main's cold-page compression on the level path, in the spelling the level-mix code
     reads: mode ``cold_page`` (gpu.hi, host.lo, disk.lo; with the window host.hi and disk.hi as well) and the
     page format ``cold_page_blob`` = main's own codec, on every model family. The shares the user wrote in
@@ -387,20 +395,26 @@ def cold_page_layout(kv_cache_config: Optional[object]) -> object:
 
     from .level_mix import COLD_PAGE_BLOB
 
+    keep_on_gpu = keeps_quantized_on_gpu(compression)
     written = _level_mix_written(kv_cache_config)
     shares = {}
     if written is not None:
+        names = ("gpu_lo_fraction", "host_lo_fraction", "disk_lo_fraction")
         shares = {
             name: getattr(written, name)
-            for name in ("host_lo_fraction", "disk_lo_fraction")
+            for name in (names if keep_on_gpu else names[1:])
             if getattr(written, name, None) is not None
         }
-        if getattr(written, "gpu_lo_fraction", None):
+        if not keep_on_gpu and getattr(written, "gpu_lo_fraction", None):
             raise ValueError(
                 f"kv_cache_config.level_mix.gpu_lo_fraction={written.gpu_lo_fraction:g} is given, but "
                 f"kv_cache_compression_config.algorithm={COLD_PAGE_ALGORITHM!r} builds no low-precision GPU "
                 "level: what leaves the GPU is quantized. Remove it."
             )
+    if keep_on_gpu:
+        # gpu.lo holds the model family's own records, read in place; memory pressure quantizes a page into it
+        # once, and it moves below the GPU and back by plain copies (level_mix_matrix.method_cells).
+        return KvLevelMixConfig(mode="no_requant_cold_page", **shares)
     return KvLevelMixConfig(mode="cold_page", low_format=COLD_PAGE_BLOB, **shares)
 
 

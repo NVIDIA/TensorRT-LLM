@@ -534,7 +534,10 @@ def test_deepseek_v4_default_routes_and_reuse(native_builds):
                 "RAW_COPY": 0, "ENCODE_HIGH": 0, "ENCODE_LOW": left, "DECODE_HIGH": 0, "DECODE_LOW": 0
             }
             assert (int(low.total), int(low.evicted_blocks), int(low.restored_blocks)) == (0, 0, 0)
-            assert _in_use(host) == left, "every sliding-window page that left level 0 is on the host"
+            # Every sliding-window page that left level 0 is on the host, but for the first prompt's partial
+            # last block: memory pressure does not quantize a block a request could still write (its history
+            # page is dropped instead, SCOPE item 25), and a block is given up with all its pages.
+            assert left - 1 <= _in_use(host) <= left
         hot, low, host = (_pool(native, level, history) for level in range(3))
         # The history: converted once into gpu.lo, copied from there to the host.
         assert pushed[history]["ENCODE_LOW"] == int(hot.evicted_blocks) == demoted > 0 and promoted == 0
@@ -547,12 +550,13 @@ def test_deepseek_v4_default_routes_and_reuse(native_builds):
         back = {group: _moved(native, group) for group in range(len(others) + 1)}
         print(f"DeepSeek-V4 default, reuse of {reused} tokens: pages moved per layer group {back}")
         assert reused >= 5 * TOKENS
-        # The history is read in gpu.lo: plain copies host -> gpu.lo, at most the partly reused block decoded.
+        # The history is read in gpu.lo: plain copies host -> gpu.lo, nothing decoded (a prefix that ends inside a
+        # low block is reused up to the block boundary).
         level0 = list(cache.get_base_page_indices(history))[:5]
         level1 = list(cache.get_in_place_page_indices(history))[:5]
         assert all(slot >= 0 for slot in level1) and all(slot < 0 for slot in level0), (level0, level1)
         assert back[history]["RAW_COPY"] - pushed[history]["RAW_COPY"] >= 5
-        assert back[history]["DECODE_LOW"] <= 1
+        assert back[history]["DECODE_LOW"] == 0 and int(native.device_level_moves()[1]) == 0
         reader = mover.reader
         tables = codec._Tables(torch.device("cuda"))
         rows = TOKENS // 4
@@ -650,8 +654,10 @@ def test_deepseek_v4_two_levels_without_a_host(option, log_lines):
 
 @needs_sm100
 def test_deepseek_v4_option_off_keeps_todays_split(native_builds):
-    """``gpu_lo_only_read_in_place: false``: every layer group has its share of gpu.lo and a sliding-window page
-    that leaves level 0 is copied into gpu.lo first, as before the option existed. One native build."""
+    """``gpu_lo_only_read_in_place: false``: every layer group has its share of gpu.lo. One native build. Since
+    SCOPE item 25 nothing leads from gpu.lo back into gpu.hi, and a sliding-window page is locked at gpu.hi: memory
+    pressure does not put it into gpu.lo (it could never be used again). A page nobody holds is dropped from
+    gpu.hi instead. (Before: it was copied into gpu.lo and on to the host, and came back gpu.lo -> gpu.hi.)"""
     manager = _dsv4_manager(
         _dsv4_kv({"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.04, OPTION: False}),
         codec.LevelMixRecordCodecProvider(),
@@ -670,12 +676,15 @@ def test_deepseek_v4_option_off_keeps_todays_split(native_builds):
         _dsv4_fillers(manager, 12)
         moved = {group: _moved(native, group) for group in others}
         print(f"DeepSeek-V4 option off, after 12 fillers: sliding-window layer groups {moved}")
+        dropped = {
+            int(group): int(count) for level, group, count in native.get_level_counters()["dropped"] if int(level) == 0
+        }
         for group in others:
             low = _pool(native, 1, group)
-            # Into gpu.lo (counted as an encode: the page's bytes are copied), then a plain copy to the host.
-            assert moved[group]["ENCODE_LOW"] == int(_pool(native, 0, group).evicted_blocks) > 0
-            assert moved[group]["RAW_COPY"] == int(low.evicted_blocks) > 0
-            assert _in_use(low) == int(low.total)
+            assert moved[group] == {"RAW_COPY": 0, "ENCODE_HIGH": 0, "ENCODE_LOW": 0, "DECODE_HIGH": 0, "DECODE_LOW": 0}
+            assert int(_pool(native, 0, group).evicted_blocks) == 0 and _in_use(low) == 0
+            assert dropped.get(group, 0) > 0, dropped
+        assert int(native.device_level_moves()[1]) == 0
     finally:
         manager.shutdown()
 
@@ -839,6 +848,17 @@ class _NativeLevels:
         if self.skipped is not None:
             self.native.shutdown()
             self.config.cache_tier_skipped_layer_groups = self.skipped
+            # As ``KVCacheManagerV2`` does: a layer group that passes the low GPU level by is locked at level
+            # 0, so the low levels below the GPU return to level 0 for its pages (gpu.lo never does).
+            from dataclasses import replace
+
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_api import matrix_routes
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_matrix import with_unread_returns
+
+            matrix = with_unread_returns(self.plan.matrix)
+            if matrix is not self.plan.matrix:
+                self.plan = replace(self.plan, matrix=matrix)
+                self.config.level_routes = matrix_routes(self.plan, self.config.level_routes)
             self.native = build()
         wiring.check_native_levels(self.native, self.plan)
         self.caches = []

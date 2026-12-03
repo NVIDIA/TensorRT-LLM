@@ -1102,22 +1102,21 @@ def _warnings_of(manager):
 
 @needs_gpu
 @pytest.mark.parametrize("family", ["glm52", "dsv4", "k3"])
-def test_one_warning_when_gpu_hi_has_no_pressure_successor_below_the_gpu(family, log):
-    """First N / last N with ``host_lo_fraction: 1.0`` (gpu.hi, gpu.lo, host.lo): the layout is built as asked
-    (nobody refuses it), and ONE start-up warning says that every page pressure pushes out of gpu.hi is dropped,
-    that nothing of such a prompt can be reused, and what to configure to keep those pages (a host.hi share).
-    The four-level layout, two GPU levels without a host, the cold page and nothing configured say nothing."""
+def test_no_warning_about_dropped_pages_with_a_low_only_host(family, log):
+    """First N / last N with ``host_lo_fraction: 1.0`` (gpu.hi, gpu.lo, host.lo). Since SCOPE item 26 the pages
+    memory pressure takes out of gpu.hi are quantized into gpu.lo (the pressure cell of cold page without
+    re-quantization), so gpu.hi has a pressure successor and nothing is dropped: the start-up warning "every page
+    pressure pushes out of gpu.hi is dropped" of this layout is gone. The four-level layout, two GPU levels
+    without a host, the cold page and nothing configured say nothing either."""
     fam = C.FAMILIES[family]
     low_host = dict(fam.level_mix("first_last_n"), host_lo_fraction=1.0)
     manager = C.build(family, "first_last_n", level_mix=low_host)
     try:
-        assert C.levels(manager) == ("gpu.hi", "gpu.lo", "host.lo") and manager._gpu_hi_ends_chain
-        (warning,) = _warnings_of(manager)
-        assert "a level below the GPU exists (host.lo), but pages of gpu.hi " + NO_SUCCESSOR in warning
-        assert "is DROPPED" in warning and "nothing of such a prompt can be reused" in warning
-        assert "kv_cache_config.level_mix.host_lo_fraction below 1" in warning
-        logged = [line for line in log.lines if NO_SUCCESSOR in line]
-        assert len(logged) == 1 and logged[0].startswith("WARNING Level-mix rules of "), logged
+        assert C.levels(manager) == ("gpu.hi", "gpu.lo", "host.lo") and not manager._gpu_hi_ends_chain
+        assert manager._level_plan.matrix.rows()[0][:2] == [".", "B enc"], manager._level_plan.matrix.table()
+        assert int(manager.impl.eviction_successor(0)) == 1
+        assert _warnings_of(manager) == []
+        assert not [line for line in log.lines if NO_SUCCESSOR in line]
     finally:
         manager.shutdown()
     C.reset_switch()

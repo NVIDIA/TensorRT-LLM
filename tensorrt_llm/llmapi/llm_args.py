@@ -6000,6 +6000,27 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "sliding-window layer keeps the same tokens (its window is this value plus "
         "one, with the same sink pages): the high layers would share that layer's "
         "page group, which the cold-page codec cannot split.")
+    keep_quantized_on_gpu: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "True: under GPU memory pressure, quantize full committed pages into a "
+        "low-precision GPU cache level that attention reads in place, instead of "
+        "quantizing them on the way to the host. A quantized page is never decoded "
+        "back: it moves between the low-precision GPU, host and disk levels by plain "
+        "copies, so each page is quantized once. The low-precision format is the "
+        "model's own attention-readable format. Requires KV cache manager V2 and a "
+        "host cache; kv_cache_config.level_mix.gpu_lo_fraction sets the share of the "
+        "GPU KV cache budget given to the low-precision GPU level.")
+
+    @model_validator(mode="after")
+    def validate_keep_quantized_on_gpu(
+            self) -> 'ColdPageQuantizationCompressionConfig':
+        if self.keep_quantized_on_gpu and self.mixed_precision_high_window is not None:
+            raise ValueError(
+                "keep_quantized_on_gpu cannot be combined with "
+                "mixed_precision_first_n / mixed_precision_last_n.")
+        return self
 
     @property
     def mixed_precision_high_window(self) -> Optional[tuple[int, int]]:

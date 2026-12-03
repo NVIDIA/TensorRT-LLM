@@ -99,9 +99,12 @@ COLD_PAGE = [[".", "P enc"], ["R dec", "."]]
 NO_REQUANT = [[".", "P enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
 # mixed precision / hot-cold define: gpu.hi -> gpu.lo algorithm, quantize. Nothing brings a low page back up.
 TWO_LEVELS = [[".", "A enc"], ["-", "."]]
-# a host that holds low precision only: the method defines no pressure cell, so gpu.hi ends its chain (a
-# level-0 page is never quantized by memory pressure); low pages go gpu.lo -> host.lo and return into gpu.lo
-LOW_HOST = [[".", "A enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
+# a host that holds low precision only (SCOPE item 26): the pages the method keeps high are quantized when memory
+# pressure takes them (gpu.hi -> gpu.lo, BOTH next to the algorithm's cell); low pages go gpu.lo -> host.lo and
+# return into gpu.lo; nothing returns to gpu.hi
+LOW_HOST = [[".", "B enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
+# DeepSeek-V4, cold page without re-quantization: host.lo -> gpu.hi for the layer groups not read in gpu.lo
+NO_REQUANT_WINDOWS = [[".", "P enc", "-"], ["-", ".", "P copy"], ["R dec", "R copy", "."]]
 FOUR_LEVELS = [
     [".", "A enc", "P pack", "-"],
     ["-", ".", "-", "P copy"],
@@ -125,10 +128,10 @@ FOUR_LEVELS = [
             [1, 2, None],
             KvLevelPolicy,
         ),
-        # Mixed precision: memory pressure never lowers a precision inside the GPU. Two levels: nothing below,
-        # both levels end their chain. With a host that holds low precision only, gpu.hi leaves the GPU directly.
+        # Mixed precision. Two levels: nothing below, both levels end their chain. With a host that holds low
+        # precision only, what memory pressure takes out of gpu.hi is quantized into gpu.lo (SCOPE item 26).
         (_two_levels(), 0, ("gpu.hi", "gpu.lo"), TWO_LEVELS, [None, None], FirstLastNPolicy),
-        (_first_last_n(), 64 << 20, ("gpu.hi", "gpu.lo", "host.lo"), LOW_HOST, [None, 2, None], FirstLastNPolicy),
+        (_first_last_n(), 64 << 20, ("gpu.hi", "gpu.lo", "host.lo"), LOW_HOST, [1, 2, None], FirstLastNPolicy),
         (
             _first_last_n(host=0.5),
             64 << 20,
@@ -435,7 +438,7 @@ def test_layer_groups_of_deepseek_v4_have_their_own_level_rules():
     manager = _dsv4_manager(kv_cache_config, codec.LevelMixRecordCodecProvider())
     try:
         api = ManagerLevelApi(manager)
-        assert api.matrix.rows() == NO_REQUANT
+        assert api.matrix.rows() == NO_REQUANT_WINDOWS
         groups = api.layer_groups()
         read = [group for group in groups if "gpu.lo" in group.read_levels]
         other = [group for group in groups if "gpu.lo" not in group.read_levels]

@@ -98,7 +98,9 @@ def _lrs(**fields):
 # return to the shallowest level of its own precision a request reads it in, main's prefetch.
 TWO = [[".", "A enc"], ["-", "."]]
 # A host that holds low precision only: gpu.hi has no deeper level of its precision and ENDS its chain.
-LOW_HOST = [[".", "A enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
+# A host that holds low precision only (SCOPE item 26): the pages the method keeps high are quantized when memory
+# pressure takes them (gpu.hi -> gpu.lo, BOTH next to the algorithm's cell); nothing returns to gpu.hi.
+LOW_HOST = [[".", "B enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
 FOUR = [
     [".", "A enc", "P pack", "-"],
     ["-", ".", "-", "P copy"],
@@ -187,8 +189,10 @@ def test_native_matrix_is_the_plans_matrix_in_every_mode_and_layout(case, tmp_pa
         handed = _check_handed_matrix(manager, names, table)
         print(f"\n{case}: handed cells {handed}; successors {_successors(manager.impl)}")
         if level_mix["mode"] in ("first_last_n", "policy"):
-            # The ONE cell the method defines; no pressure cell of its own, no cell back up into gpu.hi.
-            assert handed == [(0, 1, "algorithm")]
+            # The ONE cell the method defines, no cell back up into gpu.hi. With a host that holds low precision
+            # only memory pressure takes the same cell (SCOPE item 26): BOTH.
+            low_only_host = "host.lo" in names and "host.hi" not in names
+            assert handed == [(0, 1, "both" if low_only_host else "algorithm")]
             assert manager.impl.transition(CacheLevel(1), CacheLevel(0))[0].name == "FORBIDDEN"
         ends = _successors(manager.impl)[0] is None
         assert manager._gpu_hi_ends_chain == ends
@@ -350,11 +354,12 @@ def test_a_returning_low_page_is_not_decoded_when_the_low_gpu_level_is_full(monk
 
 
 @needs_gpu
-def test_memory_pressure_never_quantizes_a_level_0_page_with_a_low_only_host(monkeypatch):
-    """gpu.hi, gpu.lo, host.lo with first N / last N. A request is suspended and gpu.hi is put under pressure by
-    other prompts. Its kept head and tail blocks stay in gpu.hi (held pages stay where the chain ends); pages of
-    prompts nobody holds are dropped from gpu.hi, none is encoded on the way out. When the request comes back,
-    its blocks are where they were: head and tail in gpu.hi, the moved middle in gpu.lo."""
+def test_memory_pressure_quantizes_the_kept_pages_with_a_low_only_host(monkeypatch):
+    """gpu.hi, gpu.lo, host.lo with first N / last N (SCOPE item 26: "after being compressed only the low
+    precision remains; lv1 is read directly"). A request is suspended and gpu.hi is put under pressure by other
+    prompts. The full committed blocks the method kept high are quantized when memory pressure takes them
+    (gpu.hi -> gpu.lo, once) and go on to the host by plain copies; nothing is dropped, nothing is decoded. When
+    the request comes back, its committed blocks are read in gpu.lo and the block it still writes is in gpu.hi."""
     logger.set_level("error")
     _set_switch(monkeypatch, f"first_last_n:{FIRST_N}:{LAST_N}", low_fraction="0.3")
     manager = _dsa_manager(
@@ -363,8 +368,8 @@ def test_memory_pressure_never_quantizes_a_level_0_page_with_a_low_only_host(mon
     )
     try:
         mover, native = manager._level_mix_mover, manager.impl
-        assert mover.level_names == ("gpu.hi", "gpu.lo", "host.lo") and manager._gpu_hi_ends_chain
-        assert not manager.can_evict and not manager.has_cache_tier_below_gpu
+        assert mover.level_names == ("gpu.hi", "gpu.lo", "host.lo") and not manager._gpu_hi_ends_chain
+        assert manager.can_evict
         level0 = _level_blocks(manager, 0)
         kept = FIRST_N // BLOCK + LAST_N // BLOCK
         pages = _Pages(manager, 20261222)
@@ -390,19 +395,25 @@ def test_memory_pressure_never_quantizes_a_level_0_page_with_a_low_only_host(mon
         moved = _moved(native)
         dropped = sum(int(count) for level, _, count in native.get_level_counters()["dropped"] if int(level) == 0)
         print(f"low-only host: {fillers} fillers; moved by cause {moved}; dropped from gpu.hi {dropped}")
-        assert dropped > 0  # gpu.hi was under pressure
-        # Out of gpu.hi only by the policy's transfer; nothing left it by memory pressure, nothing went to host.lo.
-        assert [key for key in moved if key[0] == 0] == [(0, 1, "ALGORITHM")], moved
+        assert dropped == 0, "a page memory pressure takes out of gpu.hi is quantized, not dropped"
+        # Out of gpu.hi by the policy's transfer and by memory pressure (the kept blocks), into low precision.
+        out_of_hot = {key: pages for key, pages in moved.items() if key[0] == 0}
+        assert moved.get((0, 1, "ALGORITHM"), 0) > 0 and moved.get((0, 1, "PRESSURE"), 0) > 0, moved
+        assert all(key[2] in ("ALGORITHM", "PRESSURE") for key in out_of_hot), moved
+        assert not [key for key in moved if key[1] == 0], moved  # nothing came back into gpu.hi
         ops = mover.state()["migration_op_pages"]
-        assert ops["ENCODE_LOW"] == moved[(0, 1, "ALGORITHM")] and ops["DECODE_LOW"] == 0
+        assert ops["ENCODE_LOW"] == sum(out_of_hot.values()) and ops["DECODE_LOW"] == 0  # each page once
 
         assert manager.try_allocate_generation(request_a) and manager.is_request_active(1)
         table0, table1 = pages.check([1], blocks_a + 1, exact=False)
         in_low = [block for block in range(blocks_a + 1) if table1[0, block] >= 0]
-        assert in_low == list(range(FIRST_N // BLOCK, blocks_a - LAST_N // BLOCK)), in_low
-        # Head and tail: in gpu.hi with the bytes that were written (never encoded).
-        pages.check([1], FIRST_N // BLOCK)
+        # The middle the algorithm moved, and whatever of the kept head and tail memory pressure took: read in
+        # gpu.lo. The block the request still writes is in gpu.hi.
+        assert set(range(FIRST_N // BLOCK, blocks_a - LAST_N // BLOCK)) <= set(in_low), in_low
+        assert len(in_low) > blocks_a - FIRST_N // BLOCK - LAST_N // BLOCK, in_low
+        assert table0[0, blocks_a] >= 0 and blocks_a not in in_low
         assert mover.state()["migration_op_pages"]["DECODE_LOW"] == 0
+        assert tuple(native.device_level_moves())[1] == 0
         manager.free_resources(request_a)
     finally:
         manager.shutdown()
