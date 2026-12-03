@@ -59,7 +59,8 @@ from ..inputs import (PromptInputs, TokensPrompt, create_input_processor,
                       create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
 from ..logger import logger
-from ..sampling_params import LogitsProcessor, SamplingParams
+from ..sampling_params import (GuidedDecodingParams, LogitsProcessor,
+                               SamplingParams)
 from ..scheduling_params import SchedulingParams
 from ._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
 from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
@@ -154,15 +155,35 @@ class EncoderOutput:
     prompt: Optional[str] = None
 
 
+def _has_active_guided_decoding(guided_decoding: GuidedDecodingParams) -> bool:
+    return bool(guided_decoding.json_object) or any(
+        field is not None for field in (
+            guided_decoding.json,
+            guided_decoding.regex,
+            guided_decoding.grammar,
+            guided_decoding.structural_tag,
+        ))
+
+
 def _validate_guided_decoding_backend(
     args: BaseLlmArgs,
     sampling_params: SamplingParams,
     *,
     allow_unenforced_guided_decoding: bool = False,
 ) -> None:
-    if (sampling_params.guided_decoding is None
-            or allow_unenforced_guided_decoding
-            or args.guided_decoding_backend is not None):
+    guided_decoding = sampling_params.guided_decoding
+    if (guided_decoding is None or args.guided_decoding_backend is not None):
+        return
+    if allow_unenforced_guided_decoding:
+        if _has_active_guided_decoding(guided_decoding):
+            logger.warning_once(
+                "Guided decoding was requested without "
+                "`guided_decoding_backend` configured; the constraint will not "
+                "be enforced and the output will be unconstrained. Set "
+                "`guided_decoding_backend` to 'xgrammar' (or 'llguidance' for "
+                "non-structural-tag guides) to enforce guided decoding.",
+                key="unenforced_guided_decoding_without_backend",
+            )
         return
     guided_params = sampling_params._get_guided_decoding_params()
     if guided_params is None:
@@ -988,7 +1009,6 @@ class BaseLLM:
             len(prompt_token_ids),
             sampling_params,
             is_gen_only=is_gen_only,
-            allow_unenforced_guided_decoding=_allow_unenforced_guided_decoding,
         )
         if _postproc_params:
             _postproc_params.postproc_args.num_prompt_tokens = len(
@@ -1743,19 +1763,8 @@ class BaseLLM:
         if reason is not None:
             raise RequestError(reason)
 
-    def _check_arguments(
-            self,
-            prompt_len: int,
-            sampling_params: SamplingParams,
-            is_gen_only: bool,
-            *,
-            allow_unenforced_guided_decoding: bool = False) -> None:
-
-        _validate_guided_decoding_backend(
-            self.args,
-            sampling_params,
-            allow_unenforced_guided_decoding=allow_unenforced_guided_decoding,
-        )
+    def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
+                         is_gen_only: bool) -> None:
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.

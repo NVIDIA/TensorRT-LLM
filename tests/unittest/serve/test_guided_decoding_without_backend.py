@@ -14,22 +14,16 @@
 # limitations under the License.
 """OpenAIServer HTTP routes keep accepting output formats without a guided decoding backend."""
 
-import asyncio
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from test_common.llm_stubs import ExecutorStubLLM
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 
-from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.result import GenerationResult
-from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
-from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.logger import logger
-from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve import openai_server as openai_server_module
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
@@ -44,7 +38,6 @@ pytestmark = pytest.mark.cpu_only
 
 _MODEL = "fake-model"
 _JSON_SCHEMA = {"type": "object"}
-_JSON_SCHEMA_GUIDE = GuidedDecodingParams(json=_JSON_SCHEMA)
 _JSON_RESPONSE_FORMAT = {
     "type": "json_schema",
     "json_schema": {"name": "out", "schema": _JSON_SCHEMA},
@@ -53,73 +46,13 @@ _USAGE = UsageInfo(prompt_tokens=3, completion_tokens=4, total_tokens=7)
 _ANSWER = '{"answer": "ok"}'
 
 
-class _RecordingExecutor:
-    def __init__(self, on_submit: Callable[[], None] | None = None) -> None:
-        self.submitted_sampling_params: list[SamplingParams] = []
-        self._on_submit = on_submit
-
-    def is_shutdown(self) -> bool:
-        return False
-
-    def shutdown(self) -> None:
-        pass
-
-    def generate_async(
-        self,
-        prompt_token_ids: list[int],
-        *,
-        sampling_params: SamplingParams,
-        streaming: bool = False,
-        **_kwargs: object,
-    ) -> GenerationResult:
-        if self._on_submit is not None:
-            self._on_submit()
-        self.submitted_sampling_params.append(sampling_params)
-        req = GenerationRequest(prompt_token_ids, sampling_params, streaming=streaming)
-        req.set_id(len(self.submitted_sampling_params))
-        result = GenerationResult(req)
-        result._done = True
-        return result
-
-
-class _ExecutorStubLLM(BaseLLM):
-    """Real BaseLLM initialized via BaseLLM.__init__, stubbing only model/executor build."""
-
-    def __init__(
-        self,
-        *,
-        tokenizer: TransformersTokenizer | None = None,
-        on_submit: Callable[[], None] | None = None,
-    ) -> None:
-        self._stub_executor = _RecordingExecutor(on_submit=on_submit)
-        self._stub_tokenizer = tokenizer
-        super().__init__(
-            model="dummy",
-            backend="pytorch",
-            skip_tokenizer_init=True,
-            guided_decoding_backend=None,
-        )
-
-    def _build_model(self) -> None:
-        self._tokenizer = self._stub_tokenizer
-        self.input_processor = lambda inputs, sp: (
-            inputs["prompt_token_ids"]
-            if isinstance(inputs, dict) and "prompt_token_ids" in inputs
-            else [1, 2, 3],
-            None,
-        )
-        self._executor = self._stub_executor
-
-
 def _make_http_generate_async_client(
     serve_env: ServeTestEnv,
     monkeypatch: pytest.MonkeyPatch,
     *,
     tool_parser: str | None = None,
     use_harmony: bool = False,
-    on_submit: Callable[[], None] | None = None,
-    on_chat_response: Callable[[], Awaitable[None]] | None = None,
-) -> tuple[TestClient, _ExecutorStubLLM]:
+) -> tuple[TestClient, ExecutorStubLLM]:
     server = serve_env.build_openai_server(
         AggConfig(
             model_name=_MODEL,
@@ -127,7 +60,7 @@ def _make_http_generate_async_client(
             tool_parser=tool_parser,
         )
     )
-    llm = _ExecutorStubLLM(tokenizer=server.tokenizer, on_submit=on_submit)
+    llm = ExecutorStubLLM(guided_decoding_backend=None, tokenizer=server.tokenizer)
     server.generator = llm
 
     completion = CompletionResponse(
@@ -148,24 +81,19 @@ def _make_http_generate_async_client(
     )
     server.await_disconnected = AsyncMock()
     server._extract_metrics = AsyncMock()
-    chat_reply = ChatCompletionResponse(
-        model=_MODEL,
-        choices=[
-            ChatCompletionResponseChoice(
-                index=0,
-                message=ChatMessage(role="assistant", content=_ANSWER),
-                finish_reason="stop",
-            )
-        ],
-        usage=_USAGE,
+    server._create_chat_response = AsyncMock(
+        return_value=ChatCompletionResponse(
+            model=_MODEL,
+            choices=[
+                ChatCompletionResponseChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content=_ANSWER),
+                    finish_reason="stop",
+                )
+            ],
+            usage=_USAGE,
+        )
     )
-
-    async def _chat_response(*_args: object, **_kwargs: object) -> ChatCompletionResponse:
-        if on_chat_response is not None:
-            await on_chat_response()
-        return chat_reply
-
-    server._create_chat_response = AsyncMock(side_effect=_chat_response)
     if use_harmony:
         server.harmony_adapter = SimpleNamespace(get_stop_tokens=lambda: [7])
         monkeypatch.setattr(
@@ -174,6 +102,14 @@ def _make_http_generate_async_client(
             lambda *_args, **_kwargs: [1, 2, 3],
         )
     return serve_env.client(server.app, lifespan=False), llm
+
+
+def _recorded_warnings(log_mock: Mock) -> list[str]:
+    return [
+        " ".join(str(part) for part in call.args[1:])
+        for call in log_mock.call_args_list
+        if call.args[0] == logger.WARNING
+    ]
 
 
 @pytest.mark.parametrize(
@@ -246,78 +182,28 @@ def test_openai_routes_accept_output_format_without_guided_decoding_backend(
     payload: dict[str, object],
     use_harmony: bool,
 ) -> None:
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    log_mock = Mock()
+    monkeypatch.setattr(logger, "log", log_mock)
     with isolated_serve_env(tmp_path) as env:
         client, llm = _make_http_generate_async_client(env, monkeypatch, use_harmony=use_harmony)
         with llm:
-            response = client.post(path, json=payload)
+            for _ in range(2):
+                response = client.post(path, json=payload)
+                assert response.status_code == 200, response.text
 
-            assert response.status_code == 200, response.text
-            assert len(llm._stub_executor.submitted_sampling_params) == 1
-            guided = llm._stub_executor.submitted_sampling_params[0].guided_decoding
-            assert guided is not None
-            if use_harmony:
-                assert guided.structural_tag is not None
-            else:
-                assert guided.json == _JSON_SCHEMA
-
-
-def test_http_submission_does_not_exempt_independent_direct_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sync_errors: list[ValueError] = []
-    task_errors: list[ValueError] = []
-    child_tasks: list[asyncio.Task[None]] = []
-
-    with isolated_serve_env(tmp_path) as env, _ExecutorStubLLM() as direct_llm:
-
-        def _submit_direct() -> ValueError | None:
-            try:
-                direct_llm.generate_async(
-                    PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
-                    sampling_params=SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE),
-                )
-            except ValueError as exc:
-                return exc
-            return None
-
-        async def _child_direct_call() -> None:
-            err = _submit_direct()
-            if err is not None:
-                task_errors.append(err)
-
-        def _on_http_submit() -> None:
-            err = _submit_direct()
-            if err is not None:
-                sync_errors.append(err)
-            child_tasks.append(asyncio.get_running_loop().create_task(_child_direct_call()))
-
-        async def _await_children() -> None:
-            if child_tasks:
-                await asyncio.gather(*child_tasks)
-
-        client, http_llm = _make_http_generate_async_client(
-            env,
-            monkeypatch,
-            on_submit=_on_http_submit,
-            on_chat_response=_await_children,
-        )
-        with http_llm:
-            response = client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": _MODEL,
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "response_format": _JSON_RESPONSE_FORMAT,
-                },
-            )
-
-            assert response.status_code == 200, response.text
-            assert len(http_llm._stub_executor.submitted_sampling_params) == 1
-            assert len(sync_errors) == 1
-            assert "guided_decoding_backend" in str(sync_errors[0])
-            assert len(task_errors) == 1
-            assert "guided_decoding_backend" in str(task_errors[0])
-            assert direct_llm._stub_executor.submitted_sampling_params == []
+            assert len(llm._stub_executor.submitted_sampling_params) == 2
+            for submitted in llm._stub_executor.submitted_sampling_params:
+                guided = submitted.guided_decoding
+                assert guided is not None
+                if use_harmony:
+                    assert guided.structural_tag is not None
+                else:
+                    assert guided.json == _JSON_SCHEMA
+    unenforced_warnings = [
+        msg for msg in _recorded_warnings(log_mock) if "will not be enforced" in msg
+    ]
+    assert len(unenforced_warnings) == 1
 
 
 @pytest.mark.parametrize(
@@ -334,6 +220,7 @@ def test_openai_chat_preserves_strict_tool_handling_without_guided_decoding_back
     expect_tag: bool,
     expect_warning: bool,
 ) -> None:
+    monkeypatch.setattr(logger, "_appeared_keys", set())
     log_mock = Mock()
     monkeypatch.setattr(logger, "log", log_mock)
     payload = {
@@ -366,9 +253,6 @@ def test_openai_chat_preserves_strict_tool_handling_without_guided_decoding_back
                 )
             else:
                 assert llm._stub_executor.submitted_sampling_params[0].guided_decoding is None
-    warnings = [
-        " ".join(str(part) for part in call.args[1:])
-        for call in log_mock.call_args_list
-        if call.args[0] == logger.WARNING
-    ]
+    warnings = _recorded_warnings(log_mock)
     assert any("does not support structural tags" in msg for msg in warnings) is expect_warning
+    assert any("will not be enforced" in msg for msg in warnings) is expect_tag

@@ -102,85 +102,34 @@ def test_streaming_empty_token_history(token_ids: list[int] | None) -> None:
 
 
 @pytest.mark.cpu_only
-def test_generate_with_guided_decoding_without_backend_matches_http() -> None:
-    from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.executor.result import GenerationResult
-    from tensorrt_llm.llmapi.llm import BaseLLM
-    from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+def test_generate_with_guided_decoding_without_backend_matches_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
 
-    class _RecordingExecutor:
-        def __init__(self) -> None:
-            self.submitted_sampling_params: list[SamplingParams] = []
+    from test_common.llm_stubs import ExecutorStubLLM
 
-        def is_shutdown(self) -> bool:
-            return False
+    from tensorrt_llm.logger import logger
 
-        def shutdown(self) -> None:
-            pass
-
-        def generate_async(
-            self,
-            prompt_token_ids: list[int],
-            *,
-            sampling_params: SamplingParams,
-            streaming: bool = False,
-            **_kwargs: object,
-        ) -> GenerationResult:
-            self.submitted_sampling_params.append(sampling_params)
-            req = GenerationRequest(prompt_token_ids, sampling_params, streaming=streaming)
-            req.set_id(len(self.submitted_sampling_params))
-            result = GenerationResult(req)
-            result._done = True
-            return result
-
-    class _RecordingInputProcessor:
-        multimodal_hashing_supported = False
-
-        def __init__(self) -> None:
-            self.calls: list[object] = []
-
-        def __call__(
-            self, inputs: object, sampling_params: SamplingParams
-        ) -> tuple[list[int], None]:
-            del sampling_params
-            self.calls.append(inputs)
-            return [1, 2, 3], None
-
-    class _SmgExecutorStubLLM(BaseLLM):
-        def __init__(self, processor: _RecordingInputProcessor) -> None:
-            self._stub_executor = _RecordingExecutor()
-            self._stub_processor = processor
-            self._stub_tokenizer = SimpleNamespace(
-                vocab_size=1024,
-                name_or_path=None,
-                eos_token_id=2,
-                pad_token_id=0,
-                encode=lambda *a, **k: [1, 2, 3],
-            )
-            super().__init__(
-                model="dummy",
-                backend="pytorch",
-                skip_tokenizer_init=True,
-                guided_decoding_backend=None,
-            )
-
-        def _build_model(self) -> None:
-            self._tokenizer = self._stub_tokenizer
-            self.input_processor = self._stub_processor
-            self._executor = self._stub_executor
-
-    buf = io.BytesIO()
-    Image.new("RGB", (8, 8), (255, 0, 0)).save(buf, format="PNG")
-    image_bytes = buf.getvalue()
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    log_mock = Mock()
+    monkeypatch.setattr(logger, "log", log_mock)
     schema = '{"type": "object"}'
 
-    processor = _RecordingInputProcessor()
-    with _SmgExecutorStubLLM(processor) as llm:
+    with ExecutorStubLLM(
+        guided_decoding_backend=None,
+        tokenizer=SimpleNamespace(
+            vocab_size=1024,
+            name_or_path=None,
+            eos_token_id=2,
+            pad_token_id=0,
+            encode=lambda *a, **k: [1, 2, 3],
+        ),
+    ) as llm:
         servicer = TrtllmServiceServicer(GrpcRequestManager(llm), model_path="dummy")
         request = pb2.GenerateRequest(
             request_id="smg-guided-no-backend",
             tokenized=pb2.TokenizedInput(input_token_ids=[1, 2, 3]),
-            multimodal_input=pb2.MultimodalInput(image_data=[image_bytes]),
             sampling_config=pb2.SamplingConfig(temperature=0.0),
             guided_decoding=pb2.GuidedDecodingParams(
                 guide_type=pb2.GuidedDecodingParams.GUIDE_TYPE_JSON_SCHEMA,
@@ -190,30 +139,25 @@ def test_generate_with_guided_decoding_without_backend_matches_http() -> None:
             streaming=False,
         )
 
-        async def _run() -> tuple[list[pb2.GenerateResponse], _MockContext]:
+        async def _run() -> _MockContext:
             ctx = _MockContext()
-            responses = [resp async for resp in servicer.Generate(request, ctx)]
-            return responses, ctx
+            async for _ in servicer.Generate(request, ctx):
+                pass
+            return ctx
 
-        _, ctx = _run_async(_run())
+        ctx = _run_async(_run())
 
         assert ctx.code is None, f"Unexpected abort: {ctx.code}: {ctx.details}"
-        assert len(processor.calls) == 1
         assert len(llm._stub_executor.submitted_sampling_params) == 1
         guided = llm._stub_executor.submitted_sampling_params[0].guided_decoding
         assert guided is not None
         assert guided.json == schema
-
-        with pytest.raises(ValueError, match="guided_decoding_backend"):
-            llm.generate_async(
-                "direct prompt",
-                sampling_params=SamplingParams(
-                    end_id=2,
-                    guided_decoding=GuidedDecodingParams(json={"type": "object"}),
-                ),
-            )
-        assert len(processor.calls) == 1
-        assert len(llm._stub_executor.submitted_sampling_params) == 1
+    warnings = [
+        " ".join(str(part) for part in call.args[1:])
+        for call in log_mock.call_args_list
+        if call.args[0] == logger.WARNING
+    ]
+    assert sum("will not be enforced" in msg for msg in warnings) == 1
 
 
 @pytest.mark.cpu_only

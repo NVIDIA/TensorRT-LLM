@@ -16,23 +16,22 @@ import asyncio
 import copy
 import json
 import pickle
-from collections.abc import Callable, Mapping
 from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
+from test_common.llm_stubs import ExecutorStubLLM, RecordingInputProcessor
 
-from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.result import GenerationResult
-from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
     add_thinking_budget_logits_processor,
 )
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import (
     MAX_TOP_LOGPROBS,
     GuidedDecodingParams,
@@ -721,130 +720,80 @@ _JSON_SCHEMA_GUIDE = GuidedDecodingParams(json={"type": "object"})
         ),
     ],
 )
-def test_check_arguments_rejects_each_active_guide_without_backend(
+def test_generate_async_rejects_each_active_guide_without_backend(
     guided_decoding: GuidedDecodingParams,
     suggest_llguidance: bool,
 ) -> None:
-    llm = _TestLLM(guided_decoding_backend=None)
-    sampling_params = SamplingParams(guided_decoding=guided_decoding)
-
-    with pytest.raises(ValueError, match="guided_decoding_backend") as exc_info:
-        llm._check_arguments(
-            prompt_len=1,
-            sampling_params=sampling_params,
-            is_gen_only=False,
-        )
+    sampling_params = SamplingParams(end_id=2, guided_decoding=guided_decoding)
+    with ExecutorStubLLM(guided_decoding_backend=None) as llm:
+        with pytest.raises(ValueError, match="guided_decoding_backend") as exc_info:
+            llm.generate_async(
+                PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
+                sampling_params=sampling_params,
+            )
+        assert llm._stub_executor.submitted_sampling_params == []
     message = str(exc_info.value)
     assert "'xgrammar'" in message
     assert ("'llguidance'" in message) is suggest_llguidance
 
 
-def test_check_arguments_accepts_noop_guided_decoding_without_backend() -> None:
-    llm = _TestLLM(guided_decoding_backend=None)
-    sampling_params = SamplingParams(guided_decoding=GuidedDecodingParams())
+def test_generate_async_accepts_noop_guided_decoding_without_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    log_mock = Mock()
+    monkeypatch.setattr(logger, "log", log_mock)
+    noop_params = SamplingParams(end_id=2, guided_decoding=GuidedDecodingParams())
+    empty_schema_params = SamplingParams(end_id=2, guided_decoding=GuidedDecodingParams(json={}))
 
-    llm._check_arguments(
-        prompt_len=1,
-        sampling_params=sampling_params,
-        is_gen_only=False,
-    )
-
-
-def test_check_arguments_accepts_guided_decoding_with_backend() -> None:
-    llm = _TestLLM(guided_decoding_backend="xgrammar")
-    sampling_params = SamplingParams(guided_decoding=_JSON_SCHEMA_GUIDE)
-
-    llm._check_arguments(
-        prompt_len=1,
-        sampling_params=sampling_params,
-        is_gen_only=False,
-    )
-
-
-class _RecordingExecutor:
-    def __init__(self) -> None:
-        self.submitted_sampling_params: list[SamplingParams] = []
-        self.scheduling_params: list[SchedulingParams | None] = []
-        self.submitted_multimodal_params: list[MultimodalParams | None] = []
-
-    def is_shutdown(self) -> bool:
-        return False
-
-    def shutdown(self) -> None:
-        pass
-
-    def generate_async(
-        self,
-        prompt_token_ids: list[int],
-        *,
-        sampling_params: SamplingParams,
-        streaming: bool = False,
-        multimodal_params: MultimodalParams | None = None,
-        scheduling_params: SchedulingParams | None = None,
-        **_kwargs: object,
-    ) -> GenerationResult:
-        self.submitted_sampling_params.append(sampling_params)
-        self.scheduling_params.append(scheduling_params)
-        self.submitted_multimodal_params.append(multimodal_params)
-        req = GenerationRequest(prompt_token_ids, sampling_params, streaming=streaming)
-        req.set_id(len(self.submitted_sampling_params))
-        result = GenerationResult(req)
-        result._done = True
-        return result
-
-
-class _RecordingInputProcessor:
-    multimodal_hashing_supported = False
-
-    def __init__(self) -> None:
-        self.calls: list[object] = []
-
-    def __call__(self, inputs: object, sampling_params: SamplingParams) -> tuple[list[int], None]:
-        del sampling_params
-        self.calls.append(inputs)
-        return [1, 2, 3], None
-
-
-class _ExecutorStubLLM(BaseLLM):
-    """Real BaseLLM initialized via BaseLLM.__init__, stubbing only model/executor build."""
-
-    def __init__(
-        self,
-        *,
-        guided_decoding_backend: str | None = None,
-        tokenizer: SimpleNamespace | None = None,
-        input_processor: (
-            Callable[[object, SamplingParams], tuple[list[int], Mapping[str, object] | None]] | None
-        ) = None,
-    ) -> None:
-        self._stub_executor = _RecordingExecutor()
-        self._stub_tokenizer = tokenizer
-        self._stub_input_processor = input_processor
-        super().__init__(
-            model="dummy",
-            backend="pytorch",
-            skip_tokenizer_init=True,
-            guided_decoding_backend=guided_decoding_backend,
+    def _unenforced_warning_count() -> int:
+        return sum(
+            "will not be enforced" in " ".join(str(part) for part in call.args[1:])
+            for call in log_mock.call_args_list
+            if call.args[0] == logger.WARNING
         )
 
-    def _build_model(self) -> None:
-        self._tokenizer = self._stub_tokenizer
-        if self._stub_input_processor is not None:
-            self.input_processor = self._stub_input_processor
-        else:
-            self.input_processor = lambda inputs, sp: (
-                inputs["prompt_token_ids"]
-                if isinstance(inputs, dict) and "prompt_token_ids" in inputs
-                else [1, 2, 3],
-                None,
-            )
-        self._executor = self._stub_executor
+    with ExecutorStubLLM(guided_decoding_backend=None) as llm:
+        llm.generate_async(
+            PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
+            sampling_params=noop_params,
+        )
+        llm.generate_async(
+            PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
+            sampling_params=noop_params,
+            _allow_unenforced_guided_decoding=True,
+        )
+        assert len(llm._stub_executor.submitted_sampling_params) == 2
+        assert _unenforced_warning_count() == 0
+
+        monkeypatch.setattr(
+            SamplingParams,
+            "_get_guided_decoding_params",
+            Mock(side_effect=AssertionError("bypass admission must not convert guide")),
+        )
+        llm.generate_async(
+            PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
+            sampling_params=empty_schema_params,
+            _allow_unenforced_guided_decoding=True,
+        )
+        assert len(llm._stub_executor.submitted_sampling_params) == 3
+        assert _unenforced_warning_count() == 1
+
+
+def test_generate_async_accepts_guided_decoding_with_backend() -> None:
+    sampling_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
+    with ExecutorStubLLM(guided_decoding_backend="xgrammar") as llm:
+        llm.generate_async(
+            PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
+            sampling_params=sampling_params,
+        )
+        assert len(llm._stub_executor.submitted_sampling_params) == 1
 
 
 def test_generate_async_rejects_guided_decoding_without_backend_before_preprocess() -> None:
-    processor = _RecordingInputProcessor()
+    processor = RecordingInputProcessor()
     sampling_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
-    with _ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
+    with ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
         for prompt in (
             "hello",
             {"prompt": "describe", "multi_modal_data": {"image": [object()]}},
@@ -856,9 +805,9 @@ def test_generate_async_rejects_guided_decoding_without_backend_before_preproces
 
 
 def test_preprocess_rejects_guided_decoding_without_backend_before_export() -> None:
-    processor = _RecordingInputProcessor()
+    processor = RecordingInputProcessor()
     sampling_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
-    with _ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
+    with ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
         with pytest.raises(ValueError, match="guided_decoding_backend"):
             llm.preprocess(
                 {"prompt": "describe", "multi_modal_data": {"image": [object()]}},
@@ -885,7 +834,7 @@ def test_generate_async_preserves_caller_owned_preprocessed_handles_on_rejection
             del inputs, sampling_params
             return [1, 2, 3], {"multimodal_data": {"image": expected_image.clone()}}
 
-    with _ExecutorStubLLM(
+    with ExecutorStubLLM(
         guided_decoding_backend=None, input_processor=_MultimodalExportProcessor()
     ) as llm:
         prepared = llm.preprocess(
@@ -919,7 +868,7 @@ def test_generate_async_preserves_positional_scheduling_params_and_rejects_guide
 ):
     scheduling = SchedulingParams(attention_dp_rank=1)
     preprocessed = PreprocessedInputs(prompt_token_ids=[1, 2, 3])
-    with _ExecutorStubLLM(guided_decoding_backend=None) as llm:
+    with ExecutorStubLLM(guided_decoding_backend=None) as llm:
         llm.generate_async(
             preprocessed,
             SamplingParams(end_id=2),
