@@ -41,12 +41,12 @@ There are some other useful environment variables that may help when encounterin
   launches with parallel graph launches or uncaptured NCCL calls on the same communicator.
   TensorRT-LLM keeps NCCL's default (`1`, enabled) on common NCCL communicators because serving
   workloads can capture multiple CUDA graphs and mix captured graphs with eager collectives.
-  Setting `NCCL_GRAPH_MIXING_SUPPORT=0` disables graph-mixing support (note that this disables
-  mixing rather than selecting `ncclConfig_t::graphUsageMode = 1`) and can reduce captured-graph
-  NCCL launch overhead, but is safe only when the workload guarantees no parallel graph launches
-  on unserialized streams and no uncaptured NCCL calls while a graph launch is outstanding
-  (generation-only serving does not by itself guarantee nonoverlapping launches). For more details,
-  see the [NCCL_GRAPH_MIXING_SUPPORT documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-graph-mixing-support).
+  Setting `NCCL_GRAPH_MIXING_SUPPORT=0` turns graph-mixing support off (mapping to NCCL mode `0`
+  rather than single-graph mode `1`; both disable mixing, so `=0` is not safer than mode `1`) and
+  can reduce captured-graph NCCL launch overhead, but is safe only when the workload guarantees no
+  parallel graph launches on unserialized streams and no uncaptured NCCL calls while a graph launch
+  is outstanding (generation-only serving does not by itself guarantee nonoverlapping launches). For
+  more details, see the [NCCL_GRAPH_MIXING_SUPPORT documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-graph-mixing-support).
 
 * `UCX_MAX_RNDV_RAILS`: With the default value `2`, UCX attempts to use two InfiniBand (IB) NIC devices per GPU for Rendezvous (RNDV) transfers. When both the context and generation instances enable tensor- and expert-parallel (TEP), multiple TP ranks may transfer KV cache concurrently. Because each TP rank can use up to two NIC devices, some NIC devices can be shared across GPUs, causing contention and reduced throughput. Setting `UCX_MAX_RNDV_RAILS=1` can reduce contention in this case.
 
