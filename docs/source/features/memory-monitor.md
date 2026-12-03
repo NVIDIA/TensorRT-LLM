@@ -302,7 +302,8 @@ pool, followed by consistency checks between independent readings.
     CUDA IPC buffers (such as the custom allreduce workspace and the TP peer
     buffers of the low-latency all-gather and sharded sampling), NVLS and
     multicast workspaces (including the fused GEMM+allreduce one),
-    symmetric-memory allreduce workspaces, MNNVL buffers, DeepEP buffers,
+    symmetric-memory buffers (allreduce workspaces and MegaMoE symmetric
+    staging/profiling buffers), MNNVL buffers, DeepEP buffers,
     userbuffers (the torch.compile allreduce buffers, at their registered,
     multicast-rounded size) and Ulysses all-to-all slots.
   * *CUDA and library overhead* is what no component accounts for: the CUDA

@@ -70,6 +70,18 @@ def _register_fake():
     ) -> None:
         return None
 
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_submit_fused")
+    def _(handle: int, routes: torch.Tensor, spin_cycles: int) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_wait_routes")
+    def _(handle: int, stream: int) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_join")
+    def _(handle: int) -> None:
+        return None
+
     @torch.library.register_fake("trtllm::allreduce")
     def allreduce(
         input: torch.Tensor,
@@ -728,6 +740,39 @@ def _register_fake():
               reserved_sms: int = 0):
             return _fp4_quantize_fake(input, global_scale, sf_vec_size,
                                       sf_use_ue8m0, swizzled_layout)
+
+    if hasattr(torch.ops.trtllm.fp4_quantize, "into"):
+
+        @torch.library.register_fake("trtllm::fp4_quantize.into")
+        def _(input: torch.Tensor,
+              globalScale: Optional[torch.Tensor],
+              out: torch.Tensor,
+              out_sf: torch.Tensor,
+              isSfSwizzledLayout: bool = True,
+              reserved_sms: int = 0) -> None:
+            return None
+
+    @torch.library.register_fake("trtllm::megamoe_stage_routes")
+    def _(ids: torch.Tensor,
+          weights: torch.Tensor,
+          ids_out: torch.Tensor,
+          weights_out: torch.Tensor,
+          live_row_word: Optional[torch.Tensor] = None,
+          live_ids: bool = True,
+          rest: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::megamoe_stage_inputs")
+    def _(x: torch.Tensor,
+          global_scale: torch.Tensor,
+          x_fp4: torch.Tensor,
+          x_sf: torch.Tensor,
+          ids: torch.Tensor,
+          weights: torch.Tensor,
+          ids_out: torch.Tensor,
+          weights_out: torch.Tensor,
+          live_row_word: Optional[torch.Tensor] = None) -> None:
+        return None
 
     @torch.library.register_fake("trtllm::fp4_quantize_with_reorder_residual")
     def _(
