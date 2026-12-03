@@ -245,7 +245,7 @@ def evaluate(llm, profile, out: Path):
     blue = shape("square", PAIR_SIZE, "blue")
     green = shape("triangle", PAIR_SIZE, "green")
     tall_blue = shape("square", (168, 280), "blue")
-    fixtures = Path(__file__).parents[3] / "test_input_files"
+    fixtures = Path(__file__).parents[4] / "test_input_files"
     merlion = Image.open(fixtures / "merlion.png").convert("RGB")
     hockey = Image.open(fixtures / "pexels-ron-lach-8975010.jpg").convert("RGB")
     full = profile == "full"
