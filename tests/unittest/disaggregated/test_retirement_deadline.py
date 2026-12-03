@@ -748,11 +748,13 @@ def test_submitted_observer_sees_rooted_status_outside_ownership_lock(
         assert sender._begin_task_operation(task, 7)
         assert sender._submit_transfer(task, 7, request) == (True, None)
         diagnostics.emit_event("qualification_checkpoint", side="ctx", request_id=4)
+        diagnostics._flush_diagnostic_sink_for_tests()
         assert records[-1]["capture_errors"] == 0
         assert observed == [(4, 0, 7, 0)]
         status.wait.assert_called_once()
         assert task._physical_operations[7].state is PhysicalOperationState.BACKEND_DONE
     finally:
+        diagnostics._reset_diagnostic_sink_for_tests()
         diagnostics.install_qualification_observers(None)
 
 

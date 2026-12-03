@@ -43,6 +43,12 @@ _PAIRS = (
     # This starts at the final-chunk handoff, not the beginning of prefill.
     ("ctx_final_handoff_to_release", "ctx_send_ready", "ctx_source_kv_released", ()),
     (
+        "request_resource_release",
+        "request_resource_release_started",
+        "request_resources_released",
+        ("local_request_id",),
+    ),
+    (
         "executor_timeout_window",
         "transfer_timeout_started",
         "transfer_timeout_observed",
@@ -67,6 +73,10 @@ _EVENTS = {event for _, start, end, _ in _PAIRS for event in (start, end)} | {
     "gen_decode_ready",
     "transfer_cancel_requested",
     "ctx_source_unpinned",
+    "logical_cancellation_accepted",
+    "retirement_fatal",
+    "request_model_dispatch",
+    "request_response_enqueued",
 }
 _INTEGER_FIELDS = (
     "pid",
@@ -129,9 +139,9 @@ def _valid_record(record: object) -> bool:
     owner = record.get("timeout_owner")
     if owner is not None and (not isinstance(owner, str) or not owner):
         return False
-    for field in (*_INTEGER_FIELDS, "request_id"):
+    for field in (*_INTEGER_FIELDS, "request_id", "local_request_id"):
         value = record.get(field)
-        limit = (1 << (64 if field == "request_id" else 63)) - 1
+        limit = (1 << (64 if field in ("request_id", "local_request_id") else 63)) - 1
         if value is not None and (type(value) is not int or not 0 <= value <= limit):
             return False
     return True

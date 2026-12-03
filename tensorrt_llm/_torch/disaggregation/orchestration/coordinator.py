@@ -1480,9 +1480,14 @@ class DisaggTransferCoordinator:
         if request.py_request_id in self._transfers.requests_in_transfer():
             self._context_cancellation_drains.add(request.py_request_id)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            disagg_diagnostics.emit_request_event(
-                "logical_cancellation_accepted", request, side="ctx", dist=self._dist
-            )
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                disagg_diagnostics.emit_request_event(
+                    "logical_cancellation_accepted",
+                    request,
+                    side="ctx",
+                    dist=self._dist,
+                    transceiver_inflight=self._transceiver.has_inflight_transfer(request),
+                )
         return True
 
     def inflight_cancel_active(self) -> bool:
@@ -1596,7 +1601,7 @@ class DisaggTransferCoordinator:
                     request,
                     side="gen",
                     dist=self._dist,
-                    native_transfer_owned=self._transceiver.has_inflight_transfer(request),
+                    transceiver_inflight=self._transceiver.has_inflight_transfer(request),
                 )
         return outcome
 

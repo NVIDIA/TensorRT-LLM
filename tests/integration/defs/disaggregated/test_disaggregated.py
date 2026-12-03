@@ -43,9 +43,9 @@ from defs.conftest import (get_sm_version, llm_models_root, skip_arm,
                            skip_pre_hopper)
 from defs.deepseek_v41_gsm8k import GSM8K_TEST_TIMEOUT
 from defs.trt_test_alternative import check_call, check_output, print_info
-from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
-                               run_ctx_worker, run_disagg_server,
-                               run_gen_worker, terminate,
+from disagg_test_utils import (ProcessWrapper, context_first_bf16_profile,
+                               resolve_server_start_timeout, run_ctx_worker,
+                               run_disagg_server, run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
 from test_common.disagg_timeout import configure_weight_loading
 from test_common.error_utils import is_benign_line
@@ -1595,35 +1595,9 @@ def test_disaggregated_context_first_bf16_ownership(
     model_root = resolve_llm_model_path("Qwen3/Qwen3-0.6B")
     setup_model_symlink(llm_venv, model_root, "Qwen3/Qwen3-0.6B")
     env = llm_venv._new_env.copy()
-    env.update({
-        "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT": "1",
-        "TRTLLM_DISAGG_NO_RETRY": "1",
-        "TRTLLM_USE_PY_NIXL_KVCACHE": "0",
-        "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
-        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP": "0",
-        "TRTLLM_DISAGG_LAYERWISE": "0",
-        "TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE": "0",
-    })
-    worker_config = {
-        "dtype": "bfloat16",
-        "tensor_parallel_size": 2,
-        "pipeline_parallel_size": 1,
-        "context_parallel_size": 1,
-        "enable_attention_dp": False,
-        "kv_cache_config": {
-            "use_kv_cache_manager_v2": True,
-            "free_gpu_memory_fraction": 0.2,
-            "enable_partial_reuse": False,
-        },
-        "cache_transceiver_config": {
-            "backend": "NIXL",
-            "transceiver_runtime": "PYTHON",
-            "kv_transfer_timeout_ms": 60000,
-            "kv_cache_bounce_size_mb": 0,
-            "agent_bounce_buffer_enable": False,
-            "enable_pipelined_transfer": False,
-        },
-    }
+    profile_env, worker_config = context_first_bf16_profile(
+        2, transfer_timeout_ms=60000)
+    env.update(profile_env)
     run_disaggregated_test(
         disaggregated_example_root,
         "overlap_transceiver_runtime_python",
