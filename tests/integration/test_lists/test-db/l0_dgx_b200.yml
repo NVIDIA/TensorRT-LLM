@@ -158,6 +158,7 @@ l0_dgx_b200:
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu/test_kv_cache_reset_events_streaming.py
     - unittest/_torch/ray_orchestrator/multi_gpu/test_mnnvl_allreduce.py
+    - unittest/_torch/ray_orchestrator/multi_gpu/test_deep_ep_meta_init.py
     - unittest/_torch/ray_orchestrator/multi_gpu/test_llm_update_weights_multi_gpu.py::test_llm_update_weights_qwen35_35b_mxfp8_pcg
     - unittest/_torch/ray_orchestrator/single_gpu/test_partial_loading.py
     - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_genpp2

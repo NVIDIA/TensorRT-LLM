@@ -67,16 +67,21 @@ def create_model_with_meta_tensors(
     # To ensure the fallback code in the except block uses the original, un-corrupt config,
     # we make a deepcopy here.
     config_copy = copy.deepcopy(config)
-    try:
-        with MetaInitMode():
-            model = AutoModelForCausalLM.from_config(config_copy)
-        return model, config_copy, True
-    except RuntimeInitError:
-        raise
-    except Exception:
-        logger.info(f"Fallback to regular model init: {traceback.format_exc(limit=10)}")
-        model = AutoModelForCausalLM.from_config(config)
-        return model, config, False
+    from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import buffer_pool
+
+    # A meta-build failure may leave layers in cycles collected at different
+    # times per rank. Retain their buffers so the rebuild reuses them everywhere.
+    with buffer_pool.pinned():
+        try:
+            with MetaInitMode():
+                model = AutoModelForCausalLM.from_config(config_copy)
+            return model, config_copy, True
+        except RuntimeInitError:
+            raise
+        except Exception:
+            logger.info(f"Fallback to regular model init: {traceback.format_exc(limit=10)}")
+            model = AutoModelForCausalLM.from_config(config)
+            return model, config, False
 
 
 def allocate_model_on_cuda(

@@ -26,12 +26,32 @@ from typing import List, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
-from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import buffer_pool, deep_ep_installed
-from tensorrt_llm._utils import local_mpi_size
+from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import (
+    DeepEPBootstrapError,
+    buffer_pool,
+    deep_ep_installed,
+    deep_ep_preflight,
+    get_deep_ep_group,
+)
+from tensorrt_llm._utils import get_sm_version, local_mpi_size, mpi_disabled, torch_comm
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .base import Communication
+
+
+def _ep_ranks_per_node(node_ips: list[str]) -> int:
+    """DeepEP assigns consecutive blocks of up to eight EP ranks to NVLink domains."""
+    block_size = min(len(node_ips), 8)
+    if not block_size or len(node_ips) % block_size:
+        return 0
+    hosts = set()
+    for start in range(0, len(node_ips), block_size):
+        block = node_ips[start : start + block_size]
+        if len(set(block)) != 1 or block[0] in hosts:
+            return 0
+        hosts.add(block[0])
+    return block_size
 
 
 class DeepEP(Communication):
@@ -55,51 +75,62 @@ class DeepEP(Communication):
         expert_size_per_partition: int = 0,
         use_cuda_graph: bool = False,
     ):
-        super().__init__(mapping)
+        with deep_ep_preflight(mapping):
+            super().__init__(mapping)
 
-        # Check if DeepEP is feasible for the given number of ranks
-        if not self._is_deepep_feasible(mapping.moe_ep_size):
-            raise RuntimeError(
-                f"DeepEP is not feasible for {mapping.moe_ep_size} ranks. "
-                f"DeepEP supports: "
-                f"1) Intranode: 2, 4, or 8 ranks; "
-                f"2) Internode: 2, 4, 8, or 16 nodes with 8 ranks per node."
+            # Check if DeepEP is feasible for the given number of ranks
+            local_size = None
+            if mpi_disabled():
+                ep_ranks = torch.distributed.get_process_group_ranks(get_deep_ep_group(mapping))
+                node_ips = [torch_comm().cluster_info[r][0] for r in ep_ranks]
+                local_size = _ep_ranks_per_node(node_ips)
+            if not self._is_deepep_feasible(mapping.moe_ep_size, local_size):
+                raise RuntimeError(
+                    f"DeepEP is not feasible for {mapping.moe_ep_size} ranks. "
+                    f"DeepEP supports: "
+                    f"1) Intranode: 2, 4, or 8 ranks; "
+                    f"2) Internode: 2, 4, 8, or 16 nodes with 8 ranks per node."
+                )
+
+            # Intranode kernel (`notify_dispatch` in intranode.cu) asserts
+            # `num_experts % num_ranks == 0` and
+            # `num_experts / num_ranks <= kNumThreads (= 128)`. With EPLB,
+            # `num_experts` is `num_slots`, so raise early if the constraint is
+            # violated so the caller can fall back to another strategy.
+            if num_slots % mapping.moe_ep_size != 0:
+                raise RuntimeError(
+                    f"DeepEP intranode kernel requires num_slots ({num_slots}) "
+                    f"to be divisible by moe_ep_size ({mapping.moe_ep_size})."
+                )
+            slots_per_rank = num_slots // mapping.moe_ep_size
+            if slots_per_rank > self.INTRANODE_MAX_EXPERTS_PER_RANK:
+                raise RuntimeError(
+                    f"DeepEP intranode kernel supports at most "
+                    f"{self.INTRANODE_MAX_EXPERTS_PER_RANK} experts per rank, but "
+                    f"num_slots={num_slots} / moe_ep_size={mapping.moe_ep_size} = "
+                    f"{slots_per_rank}."
+                )
+
+            # Store needed parameters
+            self.num_slots = num_slots
+            self.hidden_size = hidden_size
+            self.weight_dtype = weight_dtype
+            self.quant_config = quant_config
+
+            self.expert_size_per_partition = expert_size_per_partition
+            self.use_cuda_graph = use_cuda_graph
+            self.enable_postquant_alltoall = (
+                os.environ.get("TRTLLM_MOE_POST_QUANT_ALLTOALLV", "1") == "1"
             )
-
-        # Intranode kernel (`notify_dispatch` in intranode.cu) asserts
-        # `num_experts % num_ranks == 0` and
-        # `num_experts / num_ranks <= kNumThreads (= 128)`. With EPLB,
-        # `num_experts` is `num_slots`, so raise early if the constraint is
-        # violated so the caller can fall back to another strategy.
-        if num_slots % mapping.moe_ep_size != 0:
-            raise RuntimeError(
-                f"DeepEP intranode kernel requires num_slots ({num_slots}) "
-                f"to be divisible by moe_ep_size ({mapping.moe_ep_size})."
-            )
-        slots_per_rank = num_slots // mapping.moe_ep_size
-        if slots_per_rank > self.INTRANODE_MAX_EXPERTS_PER_RANK:
-            raise RuntimeError(
-                f"DeepEP intranode kernel supports at most "
-                f"{self.INTRANODE_MAX_EXPERTS_PER_RANK} experts per rank, but "
-                f"num_slots={num_slots} / moe_ep_size={mapping.moe_ep_size} = "
-                f"{slots_per_rank}."
-            )
-
-        # Store needed parameters
-        self.num_slots = num_slots
-        self.hidden_size = hidden_size
-        self.weight_dtype = weight_dtype
-        self.quant_config = quant_config
-
-        self.expert_size_per_partition = expert_size_per_partition
-        self.use_cuda_graph = use_cuda_graph
-        self.enable_postquant_alltoall = (
-            os.environ.get("TRTLLM_MOE_POST_QUANT_ALLTOALLV", "1") == "1"
-        )
 
         # Initialize DeepEP buffer
-        self.deep_ep_buffer = buffer_pool.get_buffer(mapping)
-        self.deep_ep_buffer.reserve(hidden_size, weight_dtype)
+        try:
+            self.deep_ep_buffer = buffer_pool.get_buffer(mapping)
+            self.deep_ep_buffer.reserve(hidden_size, weight_dtype)
+        except Exception as exc:
+            raise DeepEPBootstrapError(
+                "DeepEP collective setup failed; backend fallback is unsafe"
+            ) from exc
 
         # Invalid token expert ID: TRTLLM-gen kernels only support -1 for invalid tokens.
         self.invalid_token_expert_id = -1
@@ -121,10 +152,10 @@ class DeepEP(Communication):
         DeepEP requires NVLink connectivity between all GPUs
         (NUM_MAX_NVL_PEERS=8 hardcoded in upstream configs.cuh).
         """
-        return deep_ep_installed and MnnvlMemory.supports_mnnvl()
+        return deep_ep_installed and get_sm_version() >= 90 and MnnvlMemory.supports_mnnvl()
 
     @staticmethod
-    def _is_deepep_feasible(num_ranks: int) -> bool:
+    def _is_deepep_feasible(num_ranks: int, local_size: Optional[int] = None) -> bool:
         """
         Check if DeepEP is feasible for the given number of ranks
 
@@ -133,18 +164,23 @@ class DeepEP(Communication):
         2. Internode: 2, 4, 8, or 16 nodes with 8 ranks per node
         """
         NUM_INTRANODE_SUPPORTED_RANKS = {2, 4, 8}
-        REQUIRED_LOCAL_MPI_SIZE = 8
+        REQUIRED_LOCAL_SIZE = 8
         NUM_INTERNODE_SUPPORTED_RDMA_RANKS = {2, 4, 8, 16}
-        mpi_size = local_mpi_size()
+        # Non-MPI callers validate the realized EP rank placement before
+        # supplying the number of ranks per NVLink domain.
+        if local_size is None:
+            local_size = local_mpi_size()
 
         # Intranode cases
-        if num_ranks == mpi_size and num_ranks in NUM_INTRANODE_SUPPORTED_RANKS:
+        if num_ranks == local_size and num_ranks in NUM_INTRANODE_SUPPORTED_RANKS:
             return True
 
         # Internode cases
-        if mpi_size != REQUIRED_LOCAL_MPI_SIZE:
+        if local_size != REQUIRED_LOCAL_SIZE:
             return False
-        num_rdma_nodes = num_ranks // mpi_size
+        if num_ranks % local_size != 0:
+            return False
+        num_rdma_nodes = num_ranks // local_size
         return num_rdma_nodes in NUM_INTERNODE_SUPPORTED_RDMA_RANKS
 
     def supports_post_quant_dispatch(self) -> bool:
