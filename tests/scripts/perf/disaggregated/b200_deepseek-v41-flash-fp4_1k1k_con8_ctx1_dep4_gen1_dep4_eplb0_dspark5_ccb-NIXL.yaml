@@ -7,6 +7,7 @@
 # The accepted draft length is pinned to 2.51 of 5, as in the aggregated
 # DeepSeek-V4.1-Flash NVFP4 perf-sanity configs.
 metadata:
+  architecture: DeepseekV4ForCausalLM
   model_name: deepseek_v41_flash_nvfp4_dspark
   precision: fp4
   supported_gpus:
