@@ -25,6 +25,8 @@ from typing import Optional
 from unittest.mock import Mock
 
 import pytest
+from test_common.host_cache_manager import make_host_cache_manager
+from test_common.llm_request_stubs import make_llm_request_stub
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
@@ -48,8 +50,11 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
 )
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm.bindings import LlmRequestState, SamplingConfig
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -170,6 +175,7 @@ def _make_transceiver(
             failed,
             completed,
             quiesced,
+            set(),
         )
     )
     return transceiver
@@ -350,7 +356,7 @@ def test_timeout_description_selects_local_session_without_polling(context: bool
     session.wait_complete = Mock(side_effect=AssertionError("timeout description must not poll"))
     transceiver = _make_transceiver({16: session} if context else {})
     transceiver._recv_sessions = {} if context else {16: session}
-    req = SimpleNamespace(
+    req = make_llm_request_stub(
         py_request_id=16,
         request_id=16,
         py_disaggregated_params=None,
@@ -452,7 +458,9 @@ def test_context_transfer_status_retires_quiesced_cancelled_session() -> None:
     req = _FakeRequest()
     transceiver = _make_transceiver({18: session}, {18: req})
 
-    completed, failed = transceiver.check_context_transfer_status(at_least_request_num=0)
+    status = transceiver.check_context_transfer_status(at_least_request_num=0)
+    completed, failed = status
+    assert status.cancelled_request_ids == (18,)
 
     assert completed == []
     assert failed == []
@@ -500,6 +508,7 @@ def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
 
 def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = False
     transceiver._gen_need_sync = True
     transceiver._init_gen_idle_poll(False)
@@ -507,7 +516,7 @@ def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:
     transceiver._recv_reqs = {}
     transceiver._gen_consensus = Mock(return_value=[])
     transceiver._build_to_process = Mock(return_value=[])
-    transceiver._gen_consensus_outcome = Mock(return_value=([], [], [], set()))
+    transceiver._gen_consensus_outcome = Mock(return_value=([], [], [], set(), set()))
     transceiver._close_failed_sessions = Mock()
 
     status = transceiver.check_gen_transfer_status(at_least_request_num=0)
@@ -545,34 +554,98 @@ def test_consensus_outcome_uses_single_batched_allgather() -> None:
     assert new_quiesced == [7]
 
 
-def test_ctx_tp_consensus_does_not_complete_when_peer_times_out() -> None:
+@pytest.mark.parametrize("peer_failed", [False, True])
+def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed) -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    req = SimpleNamespace(py_kv_transfer_timed_out=False, py_kv_transfer_committed_cause=None)
+    transceiver._send_sessions = {}
+    transceiver._send_reqs = {21: req}
     transceiver._ctx_need_tp_sync = True
     transceiver._ctx_need_pp_sync = False
     transceiver._dist = SimpleNamespace(
-        tp_allgather=lambda payload: [payload, [[], [], [], []]],
+        tp_allgather=lambda payload: [
+            payload,
+            [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]],
+        ],
     )
 
-    cancelled, failed, completed, quiesced = transceiver._ctx_consensus_outcome(
+    cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
         [21], [], [], [21], [21]
     )
 
     assert cancelled == []
-    assert failed == []
+    assert failed == ([21] if peer_failed else [])
+    # The agreed timeout is accounting only; this rank's deadline did not expire.
+    assert req.py_kv_transfer_committed_cause == ("timeout" if peer_failed else None)
+    assert req.py_kv_transfer_timed_out is False
     assert completed == []
-    assert quiesced == []
+    assert quiesced == ([21] if peer_failed else [])
+
+
+@pytest.mark.parametrize("observed_here", [True, False], ids=["observed-here", "observed-on-peer"])
+def test_ctx_tp_vote_spreads_an_executor_observed_deadline(observed_here) -> None:
+    """A completed send counts the deadline one rank's executor observed on every rank."""
+    sent = []
+    req = SimpleNamespace(
+        py_kv_transfer_timed_out=observed_here, py_kv_transfer_committed_cause=None
+    )
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._send_sessions = {21: SimpleNamespace(timed_out=False)}
+    transceiver._send_reqs = {21: req}
+    transceiver._ctx_need_tp_sync = True
+    transceiver._ctx_need_pp_sync = False
+
+    def tp_allgather(payload):
+        sent.append(payload)
+        # Both writers finished; only one rank's executor saw the deadline expire.
+        return [payload, [[], [], [21], [21], [] if observed_here else [21]]]
+
+    transceiver._dist = SimpleNamespace(tp_allgather=tp_allgather)
+
+    cancelled, failed, completed, quiesced, backend_failed = transceiver._ctx_consensus_outcome(
+        [21], [], [], [21], [21]
+    )
+
+    assert sent == [[[], [], [21], [21], [21] if observed_here else []]]
+    assert (cancelled, failed, completed, quiesced) == ([], [], [21], [21])
+    assert backend_failed == set()
+    # Every rank counts the agreed timeout; only the observing rank keeps the
+    # executor flag that arms its timeout cleanup.
+    assert req.py_kv_transfer_committed_cause == "timeout"
+    assert req.py_kv_transfer_timed_out is observed_here
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_ctx_consensus_keeps_failure_evidence_with_cancel(local_failure) -> None:
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._send_sessions = {}
+    transceiver._send_reqs = {}
+    transceiver._ctx_need_tp_sync = True
+    transceiver._ctx_need_pp_sync = False
+    transceiver._dist = SimpleNamespace(
+        tp_allgather=lambda payload: [payload, [[21], [], [], [21], []]],
+    )
+
+    cancelled, failed, completed, quiesced, backend_failed = transceiver._ctx_consensus_outcome(
+        [21], [], [21] if local_failure else [], [] if local_failure else [21], [21]
+    )
+
+    assert (cancelled, failed, completed, quiesced) == ([21], [], [], [21])
+    assert backend_failed == ({21} if local_failure else set())
 
 
 def test_ctx_pp_consensus_does_not_complete_when_peer_times_out() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._send_sessions = {}
+    transceiver._send_reqs = {}
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = True
     transceiver._dist = SimpleNamespace(
         tp_allgather=Mock(side_effect=AssertionError("TP allgather must be skipped")),
-        pp_allgather=lambda payload: [payload, [[], [], [], []]],
+        pp_allgather=lambda payload: [payload, [[], [], [], [], []]],
     )
 
-    cancelled, failed, completed, quiesced = transceiver._ctx_consensus_outcome(
+    cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
         [22], [], [], [22], [22]
     )
 
@@ -609,7 +682,7 @@ def test_ctx_consensus_fastpath_skips_when_idle(monkeypatch) -> None:
     transceiver._dist.allreduce = Mock(return_value=0)
     transceiver._ctx_consensus = Mock(return_value=[])
     transceiver._build_to_process = Mock(return_value=[])
-    transceiver._ctx_consensus_outcome = Mock(return_value=([], [], [], []))
+    transceiver._ctx_consensus_outcome = Mock(return_value=([], [], [], [], set()))
     transceiver._transfer_worker = _FakeTransferWorker()
     transceiver._close_failed_sessions = Mock()
 
@@ -856,11 +929,11 @@ def test_tx_session_first_send_anchors_deadline_once(monkeypatch) -> None:
     )
 
     assert session._deadline_monotonic_s is None
-    session.send(Mock(is_last=False))
+    session.send((Mock(is_last=False)))
     assert session._deadline_monotonic_s == 12.0
 
     clock.advance(0.5)
-    session.send(Mock(is_last=False))
+    session.send((Mock(is_last=False)))
     assert session._deadline_monotonic_s == 12.0
     assert sender.dispatch_task.call_count == 2
     session.close()
@@ -910,15 +983,23 @@ def _construct_worker_config(
     monkeypatch.setattr(
         KvCacheTransceiverV2,
         "_broadcast_instance_name",
-        lambda _self: "ctx",
+        (lambda _self: "ctx"),
     )
     monkeypatch.setattr(
         KvCacheTransceiverV2,
         "_broadcast_context_endpoint",
-        lambda _self: "endpoint",
+        (lambda _self: "endpoint"),
     )
-    monkeypatch.setattr(KvCacheTransceiverV2, "_init_sync_policy", lambda _self: None)
-    monkeypatch.setattr(KvCacheTransceiverV2, "_exchange_rank_info", lambda _self: None)
+    monkeypatch.setattr(
+        KvCacheTransceiverV2,
+        "_init_sync_policy",
+        (lambda _self: None),
+    )
+    monkeypatch.setattr(
+        KvCacheTransceiverV2,
+        "_exchange_rank_info",
+        (lambda _self: None),
+    )
     # Everything the constructor can reach, not only what it reaches with these values: the
     # world-size and helix reads sit behind an env check, a monkeypatch and `cp_size == 1`.
     mapping = SimpleNamespace(
@@ -936,7 +1017,7 @@ def _construct_worker_config(
     KvCacheTransceiverV2(
         mapping=mapping,
         dist=Mock(allgather=Mock(side_effect=allgather or (lambda value: [value] * world_size))),
-        kv_cache_manager=Mock(spec=KVCacheManagerV2, max_batch_size=4, is_disagg=False),
+        kv_cache_manager=make_host_cache_manager(max_batch_size=4),
         cache_transceiver_config=cache_config,
     )
 
@@ -994,14 +1075,27 @@ def test_transceiver_activates_fail_stop_only_for_ownership_bridge(
     """Only an opt-in bridge with a qualified executor world enables fail-stop."""
     from tensorrt_llm._torch.disaggregation import transceiver as transceiver_module
 
+    def _mock_bridge_profile(
+        mapping: Mapping,
+        kv_cache_manager: KVCacheManagerV2,
+        cache_transceiver_config: CacheTransceiverConfig,
+        *,
+        enabled: bool | None = None,
+    ) -> bool:
+        return ownership_enabled
+
     monkeypatch.setattr(
         transceiver_module,
         "_validate_fp4_mla_bridge_profile",
-        lambda *_args: ownership_enabled,
+        _mock_bridge_profile,
     )
     communicator = Mock()
     qualify_world = Mock(return_value=communicator)
-    monkeypatch.setattr(transceiver_module, "_retirement_executor_comm", qualify_world)
+    monkeypatch.setattr(
+        transceiver_module,
+        "_retirement_executor_comm",
+        (qualify_world),
+    )
     config = _construct_worker_config(monkeypatch, _make_cache_config())
     assert config.enforce_physical_ownership is ownership_enabled
     callback = config.quiescence_fatal_callback
@@ -1069,7 +1163,7 @@ def test_transceiver_rejects_unset_transfer_timeout() -> None:
         KvCacheTransceiverV2(
             mapping=Mock(),
             dist=Mock(),
-            kv_cache_manager=Mock(spec=KVCacheManagerV2),
+            kv_cache_manager=make_host_cache_manager(),
             cache_transceiver_config=cache_config,
         )
 
@@ -1090,12 +1184,14 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
     )
     worker._sender = Mock()
     worker._aux_buffer = Mock()
-    request = SimpleNamespace(
-        py_disaggregated_params=Mock(),
-        py_request_id=41,
-        prompt_len=128,
-        py_beam_width=1,
+    request = LlmRequest(
+        request_id=41,
+        max_new_tokens=1,
+        input_tokens=[0] * 128,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
     )
+    request.py_disaggregated_params = DisaggregatedParams(disagg_request_id=41)
 
     worker.create_tx_session(request)
 
@@ -1275,7 +1371,7 @@ def test_check_context_runs_consensus_after_a_send() -> None:
     transceiver._ever_had_send_session = True
     transceiver._ctx_need_tp_sync = True
     transceiver._ctx_consensus = Mock(return_value=[])
-    transceiver._ctx_consensus_outcome = Mock(return_value=([], [], [], []))
+    transceiver._ctx_consensus_outcome = Mock(return_value=([], [], [], [], set()))
 
     transceiver.check_context_transfer_status(0)
     transceiver._ctx_consensus.assert_called_once()
@@ -1482,7 +1578,7 @@ class _RecvFetch:
 
 
 def _gen_request(rid: int) -> SimpleNamespace:
-    return SimpleNamespace(
+    return make_llm_request_stub(
         py_request_id=rid,
         request_id=rid,
         state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
@@ -1490,6 +1586,7 @@ def _gen_request(rid: int) -> SimpleNamespace:
         set_kv_cache_transfer_start=lambda _t: None,
         set_kv_cache_transfer_end=lambda _t: None,
         set_kv_cache_size=lambda _s: None,
+        set_kv_cache_transfer_local_size=lambda _s: None,
     )
 
 
@@ -1498,6 +1595,7 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
     ranks = []
     for rank in range(world_size):
         transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver._init_receive_cancellation_state()
         transceiver._ever_had_recv_session = True
         transceiver._gen_need_sync = True
         transceiver._gen_allgather = collective.allgather_for(rank)
@@ -1725,6 +1823,9 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
     transceiver.request_and_receive_sync(request)
 
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
+    # The expired wait committed a timeout, which the request keeps for accounting.
+    assert session.timed_out is True
+    assert request.py_kv_transfer_timed_out is True
     assert closes == []
     assert session.status == SessionStatus.CANCELLED
     assert transceiver._recv_sessions == {rid: session}

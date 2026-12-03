@@ -116,6 +116,7 @@ def test_admission_failure_delivers_one_error_and_cleans_up_once():
         py_request_id=7,
         request_id=7,
         py_client_id=17,
+        is_finished=False,
         context_current_position=0,
         context_remaining_length=100,
     )

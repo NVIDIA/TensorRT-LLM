@@ -763,6 +763,18 @@ class BaseMultimodalInputProcessor(ABC):
         return MULTIMODAL_PLACEHOLDER_REGISTRY.get_content_format(
             model_type) != ContentFormat.PASSTHROUGH
 
+    def get_alternative_placeholder_token_ids(
+            self, modality: str) -> Tuple[Tuple[int, ...], ...]:
+        """Return additional valid placeholder token-ID sequences for tokenized prompts.
+
+        Consulted by OpenEngine placeholder validation on tokenized requests.
+        When one of the returned sequences is present in ``prompt_token_ids``,
+        it takes precedence over the raw-text placeholder registered in
+        ``MULTIMODAL_PLACEHOLDER_REGISTRY`` and must account for every item of
+        that modality.
+        """
+        return ()
+
     def get_mm_token_ids(self) -> Optional[Tensor]:
         """Token IDs for a logical multimodal unit; include framing tokens for one contiguous span per unit.
 
@@ -1406,8 +1418,14 @@ def create_input_processor(
                 .get(model_cls)
         except (RuntimeError, ConfigInputError,
                 UnsupportedError):  # unregistered model
-            logger.info("Unregistered model, using DefaultInputProcessor")
-            input_processor_cls = None
+            # An architecture served only by modeling_v2 has no zoo class to
+            # key the registry by; its family declares the processor.
+            from tensorrt_llm._torch.modeling_v2._router_index import \
+                modeling_v2_input_processor
+            model_cls = None
+            input_processor_cls = modeling_v2_input_processor(config)
+            if input_processor_cls is None:
+                logger.info("Unregistered model, using DefaultInputProcessor")
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 kwargs["vision_gpu_normalize"] = kwargs[
