@@ -4,12 +4,12 @@
 
 pytest-split's ``least_duration`` algorithm balances every test on its own, so the tests of one
 model in a stage spread over its shards. Tests of one model that run back to back in one pytest
-session hand each other the MPI worker pool (``test_common/session_reuse.py``) with the kernels it
-built and tuned, and find the weights in the page cache; spread over shards, each of them builds
-those again.
+session find its weights in the page cache, and those of one size hand each other the MPI worker
+pool of that size (``test_common/session_reuse.py``) with the kernels it built and tuned; spread
+over shards, each of them builds those again.
 
 With ``--split-by-model``, ``least_duration`` balances units instead of tests. The tests that load
-one model (as ``session_prefetcher`` finds it) form one unit, cut in list order into pieces no
+one model (``session_prefetcher.model_ref_of``) form one unit, cut in list order into pieces no
 longer than a shard's even share of the stage; every other test is a unit of its own. Units go to
 the shard with the least recorded time, longest first, as tests do in ``least_duration``, and a
 shard runs its units in the order of their first test in the list. The partition depends only on
@@ -17,10 +17,18 @@ the collected tests, their recorded durations and the number of shards, so every
 computes the same one.
 """
 
-import heapq
-from typing import Callable, Dict, List, Optional, Sequence
+from __future__ import annotations
 
-from test_common.session_prefetcher import _model_dir_of
+import heapq
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
+
+import pytest
+
+from test_common.session_prefetcher import model_ref_of
+
+if TYPE_CHECKING:
+    from pytest_split.algorithms import TestGroup
 
 OPTION = "--split-by-model"
 # Share of its recorded duration that a test takes when it follows a test of its model in a shard.
@@ -29,7 +37,7 @@ OPTION = "--split-by-model"
 FOLLOWER_DURATION_FACTOR = 0.85
 
 
-def add_option(parser) -> None:
+def add_option(parser: pytest.Parser) -> None:
     """Register ``--split-by-model`` with pytest."""
     parser.addoption(
         OPTION,
@@ -39,15 +47,15 @@ def add_option(parser) -> None:
     )
 
 
-def _model_key(item) -> Optional[str]:
-    """The model directory ``item`` loads, or None when it declares none."""
-    model_dir = _model_dir_of(item)
-    return model_dir if isinstance(model_dir, str) and model_dir else None
+def _model_key(item: pytest.Item) -> str | None:
+    """The model ``item`` loads, or None when it declares none."""
+    model = model_ref_of(item)
+    return model if isinstance(model, str) and model else None
 
 
 def build_units(
-    keys: Sequence[Optional[str]], durations: Sequence[float], splits: int
-) -> List[List[int]]:
+    keys: Sequence[str | None], durations: Sequence[float], splits: int
+) -> list[list[int]]:
     """Group test indices into the units that shards receive whole.
 
     Args:
@@ -58,18 +66,19 @@ def build_units(
     Returns:
         Units as lists of test indices in list order: the tests of one model, cut into pieces no
         longer than ``sum(durations) / splits`` (a single longer test stays one piece), and one unit
-        per test without a model.
+        per test without a model. When that gives fewer units than shards but there are at least
+        as many tests as shards, one unit per test instead, so that no shard is left empty.
     """
     share = sum(durations) / splits
-    units: List[List[int]] = []
-    by_model: Dict[str, List[int]] = {}
+    units: list[list[int]] = []
+    by_model: dict[str, list[int]] = {}
     for index, key in enumerate(keys):
         if key is None:
             units.append([index])
         else:
             by_model.setdefault(key, []).append(index)
     for indices in by_model.values():
-        piece: List[int] = []
+        piece: list[int] = []
         piece_duration = 0.0
         for index in indices:
             if piece and piece_duration + durations[index] > share:
@@ -78,12 +87,14 @@ def build_units(
             piece.append(index)
             piece_duration += durations[index]
         units.append(piece)
+    if len(units) < splits <= len(keys):
+        return [[index] for index in range(len(keys))]
     return units
 
 
 def assign_units(
-    units: List[List[int]], durations: Sequence[float], names: Sequence[str], splits: int
-) -> List[List[int]]:
+    units: list[list[int]], durations: Sequence[float], names: Sequence[str], splits: int
+) -> list[list[int]]:
     """Place units on shards the way ``least_duration`` places tests.
 
     Units are taken longest first, ties broken by the name of their first test and then by their
@@ -98,7 +109,7 @@ def assign_units(
     order = sorted(range(len(units)), key=lambda u: (-unit_durations[u], names[units[u][0]]))
     heap = [(0.0, shard) for shard in range(splits)]
     heapq.heapify(heap)
-    per_shard: List[List[int]] = [[] for _ in range(splits)]
+    per_shard: list[list[int]] = [[] for _ in range(splits)]
     for unit in order:
         load, shard = heapq.heappop(heap)
         per_shard[shard].append(unit)
@@ -111,10 +122,10 @@ def assign_units(
 
 def split_by_model(
     splits: int,
-    items: list,
-    durations: Dict[str, float],
-    model_key: Callable[[object], Optional[str]] = _model_key,
-):
+    items: list[pytest.Item],
+    durations: dict[str, float],
+    model_key: Callable[[pytest.Item], str | None] = _model_key,
+) -> list[TestGroup]:
     """``least_duration`` over units of one model's tests; returns pytest-split's ``TestGroup`` list.
 
     Tests without a recorded duration count the mean of the recorded ones, and ties go by
@@ -141,7 +152,7 @@ def split_by_model(
     return groups
 
 
-def expected_durations(units: List[List[int]], durations: Sequence[float]) -> List[float]:
+def expected_durations(units: list[list[int]], durations: Sequence[float]) -> list[float]:
     """Per test, the duration expected when it runs in its unit.
 
     Recorded durations come from runs where a test usually started cold. A test that runs right
@@ -157,8 +168,12 @@ def expected_durations(units: List[List[int]], durations: Sequence[float]) -> Li
     return expected
 
 
-def install_if_enabled(config) -> bool:
+def install_if_enabled(config: pytest.Config) -> bool:
     """Route pytest-split's ``least_duration`` through :func:`split_by_model` under the option.
+
+    pytest-split 0.11.0 splits with ``Algorithms["least_duration"].value(splits, items,
+    durations)``, an instance of ``LeastDurationAlgorithm``, so replacing that class's ``__call__``
+    reroutes it. The original ``__call__`` comes back when the session ends.
 
     Returns:
         Whether the split now keeps the tests of one model together.
@@ -167,8 +182,16 @@ def install_if_enabled(config) -> bool:
         return False
     from pytest_split import algorithms
 
-    def _call(self, splits, items, durations):
+    original = algorithms.LeastDurationAlgorithm.__call__
+
+    def _call(
+        self: algorithms.LeastDurationAlgorithm,
+        splits: int,
+        items: list[pytest.Item],
+        durations: dict[str, float],
+    ) -> list[TestGroup]:
         return split_by_model(splits, items, durations)
 
     algorithms.LeastDurationAlgorithm.__call__ = _call
+    config.add_cleanup(lambda: setattr(algorithms.LeastDurationAlgorithm, "__call__", original))
     return True
