@@ -1178,6 +1178,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             logprobs_mode)  # handle passed a raw string
         self.py_disaggregated_params = None
         self.py_disagg_handoff: Optional[dict] = None
+        self.py_disagg_draft_skipped_blocks: Optional[dict[int, int]] = None
         self.py_conversation_params = None
         # Prompt tokens beyond the conversation's previous turn, set by the
         # conversation-aware attention-DP router; None when not estimated.

@@ -135,6 +135,7 @@ def test_python_runtime_accepts_v2_manager(monkeypatch: pytest.MonkeyPatch) -> N
         cache_identity=None,
         context_state_exporter=None,
         context_state_validator=None,
+        verify_draft_page_reuse=False,
     )
     assert not any(
         "deprecated" in str(argument)
