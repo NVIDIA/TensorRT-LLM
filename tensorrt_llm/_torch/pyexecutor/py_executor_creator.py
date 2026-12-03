@@ -8,7 +8,7 @@ import importlib
 import os
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -60,7 +60,7 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
-from ..models.modeling_utils import timing_metric
+from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
@@ -69,7 +69,7 @@ from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     create_py_executor_instance, create_py_executor_resources,
                     instantiate_sampler, is_agg_helix, is_disagg_enabled,
                     is_mla)
-from .config_utils import (is_decode_only, is_hybrid_linear, is_minimax_m3,
+from .config_utils import (is_decode_only, is_minimax_m3,
                            resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
@@ -133,7 +133,8 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
     reuse tied to chunked prefill, the only combination validated with
     their recurrent-state snapshots.
     """
-    if is_hybrid_linear(pretrained_config) and not enable_chunked_prefill:
+    if declares_recurrent_state(
+            pretrained_config) and not enable_chunked_prefill:
         return ("hybrid linear-attention models reuse FP4 MLA cache blocks "
                 "only with chunked prefill; set enable_chunked_prefill=True")
     return None
@@ -219,7 +220,7 @@ class _ExecutorMemoryMonitor:
         ExecutorMemoryType.EXTRA_RESOURCES:
         "reduce max_num_tokens",
         ExecutorMemoryType.MODEL_EXTRA:
-        "reduce max_num_tokens",
+        "reduce encoder_max_num_tokens (defaults to max_num_tokens) and/or max_num_tokens",
     }
 
     def _maybe_explain_if_oom(self, e: Exception, *,
@@ -803,11 +804,13 @@ def _create_py_executor_impl(
         A fully initialized PyExecutor instance.
     """
     creation_metrics: dict[str, float] = {}
-    with timing_metric("total_py_executor_creation_seconds", creation_metrics):
+    with timing_metric("total_py_executor_creation_seconds",
+                       creation_metrics), ExitStack() as startup_cleanup:
         py_executor = _create_py_executor(
             llm_args=llm_args,
             _startup_timer=_startup_timer,
             model_engine_slot=_model_engine_slot,
+            startup_cleanup=startup_cleanup,
             creation_metrics=creation_metrics,
             checkpoint_dir=checkpoint_dir,
             tokenizer=tokenizer,
@@ -822,6 +825,7 @@ def _create_py_executor(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
     model_engine_slot: list[Optional[ModelEngine]],
+    startup_cleanup: ExitStack,
     creation_metrics: dict[str, float],
     checkpoint_dir: Optional[str] = None,
     tokenizer: Optional[TokenizerBase] = None,
@@ -1113,7 +1117,9 @@ def _create_py_executor(
             else:
                 restore_mode = sleep_config.restore_modes[current_stage]
                 with virtual_memory_scope(stage, restore_mode) as memory_pool:
-                    vm_pools[stage] = memory_pool
+                    # Repeated stages can retain startup tensors from distinct
+                    # pools; transfer every pool owner to executor teardown.
+                    vm_pools.setdefault(stage, []).append(memory_pool)
                     yield
 
     with allocation_scope(ExecutorMemoryType.MODEL_ENGINE_MAIN):
@@ -1301,7 +1307,7 @@ def _create_py_executor(
     else:
         ctx_chunk_config = None
 
-    if kv_cache_config.enable_block_reuse and is_hybrid_linear(config):
+    if kv_cache_config.enable_block_reuse and declares_recurrent_state(config):
         # Snapshot boundaries come from expect_snapshot_points.  The unit is
         # only used to align chunks shortened by the scheduling budget.
         ctx_chunk_config = (ContextChunkingPolicy.FORCE_CHUNK, tokens_per_block)
@@ -1483,7 +1489,7 @@ def _create_py_executor(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
     is_disagg = is_disagg_enabled(cache_transceiver_config)
-    is_hybrid = is_hybrid_linear(
+    is_hybrid = declares_recurrent_state(
         model_engine.model.model_config.pretrained_config)
 
     if is_disagg and is_hybrid:
@@ -1532,11 +1538,14 @@ def _create_py_executor(
         skip_est=skip_est,
         is_disagg=is_disagg,
     )
+    startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
     if not skip_est:
         log_memory_usage("after loading weights")
 
-    estimating_kv_cache = kv_cache_creator.try_prepare_estimation()
+    estimating_kv_cache = kv_cache_creator.try_prepare_estimation(
+        encoder_profile_scope=functools.partial(allocation_scope,
+                                                ExecutorMemoryType.MODEL_EXTRA))
 
     # Resources each executor owns are named for the final executor only.
     monitor_startup.set_sizing_pass(estimating_kv_cache)

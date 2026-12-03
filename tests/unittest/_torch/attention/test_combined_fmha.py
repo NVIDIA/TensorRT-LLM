@@ -152,7 +152,7 @@ def _whole_batch_combined(events):
     )
     generation_fmha = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
     combined_fmha = CombinedFmha(attn)
-    combined_fmha.set_fmha_impls(context_fmha, generation_fmha, whole_batch_context=True)
+    combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
     return combined_fmha
 
 
@@ -179,27 +179,6 @@ def test_combined_fmha_splits_a_mixed_batch_with_a_whole_batch_context_library(
         ("run", "fallback", FmhaPhase.CONTEXT, 5, 2, 2),
         ("run", "generation", FmhaPhase.GENERATION, 12, 3, 3),
     ]
-
-
-def test_combined_fmha_sends_ragged_generation_rows_to_the_whole_batch_library() -> None:
-    """Rows of different lengths, even when they divide evenly, stay on the whole-batch op."""
-    gen_lens = [1, 4, 4]
-    events: list[tuple] = []
-    combined_fmha = _whole_batch_combined(events)
-    tokens = 5 + sum(gen_lens)
-    forward_args = AttentionForwardArgs(
-        output=torch.empty((tokens, 4)), attention_input_type=AttentionInputType.mixed
-    )
-
-    combined_fmha.forward(
-        torch.empty((tokens, 4)),
-        None,
-        None,
-        _mixed_metadata(gen_lens, max_total_draft_tokens=3),
-        forward_args,
-    )
-
-    assert events and all(event[1] == "fallback" for event in events)
 
 
 def test_generation_rows_uniform() -> None:

@@ -699,19 +699,24 @@ def _build_kda_v2_manager(prompt_end_offset, enable_branch_snapshot=False, polic
             additional_snapshot_offsets_from_end=[prompt_end_offset],
         ),
     )
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     return KimiK3Sm107MidchunkCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=8,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.bfloat16,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.bfloat16,
+        ),
         kv_cache_config=kv_cache_config,
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -890,19 +895,24 @@ def test_the_size_estimate_counts_the_replay_buffers_per_state_slot(monkeypatch)
 
 
 def _build_kda_replay_manager(cls, num_spec=3, num_heads=2, head_dim=64):
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     return cls(
-        mamba_d_state=head_dim,
-        mamba_d_conv=4,
-        mamba_num_heads=num_heads,
-        mamba_n_groups=num_heads,
-        mamba_head_dim=head_dim,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=head_dim,
+            conv_kernel=4,
+            num_heads=num_heads,
+            n_groups=num_heads,
+            head_dim=head_dim,
+            mamba_layer_mask=[True, True],
+            target_full_attention_layer_mask=[False, False],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=128, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=0,
         num_kv_heads=0,
         head_dim=head_dim,
         tokens_per_block=32,
