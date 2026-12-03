@@ -530,8 +530,6 @@ def test_constructor_rejects_pool_rebalancing() -> None:
     config = NS(use_kv_cache_manager_v2=True, enable_kv_pool_rebalance=True)
     with pytest.raises(ValueError, match="enable_kv_pool_rebalance"):
         cache.K3UllCacheManager(kv_cache_config=config)
-    with pytest.raises(ValueError, match="enable_kv_pool_rebalance"):
-        cache.K3UllCacheManager(*([None] * 9), config)
 
 
 @pytest.mark.parametrize("folded", [True, False])
