@@ -165,6 +165,26 @@ cache_transceiver_config:
 
 `kv_transfer_timeout_ms` bounds the KV transfer wait. The default is `60000`. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.
 
+Native multimodal encoder outputs can be published and consumed independently of
+serving protocols. The current path is validated for single-rank Qwen3-VL
+image encoding. `tensorrt_llm._torch.disaggregation.encoder_output` defines the
+input context, encoded-media reference, and local output ownership helpers.
+`NixlEncoderCache` in `encoder_nixl` transfers outputs across hosts using NIXL;
+the caller supplies the peer-transfer callback. Consumers validate the original
+input and model identity before preparing native `MultimodalParams`.
+A claimed output is single-use. Unclaimed outputs can be released idempotently;
+uncertain transfers quarantine their buffers until process exit; normal close
+does not reclaim them.
+Receive quotas bound in-flight and quarantined transfers, not tensors retained
+by successfully admitted generation requests.
+
+Single-rank context workers keep polling pending native sends during shutdown.
+Ordinary idle workers retain their configured polling interval.
+With the C++ transceiver, setting `kv_transfer_timeout_ms: null` removes the
+transfer deadline; an orphaned send can then keep shutdown waiting indefinitely.
+The sender-future polling interval does not impose an overall deadline. Use a
+finite transfer timeout when a bounded transfer wait is required.
+
 ```{warning}
 The C++ cache transceiver (`transceiver_runtime: CPP`, or `null`) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use the Python transceiver, the default, with `backend: NIXL` and KV cache manager V2 on both the context and the generation worker.
 
@@ -401,6 +421,45 @@ generation_servers:
 ```{note}
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
 ```
+
+### DeepSeek-V4.1 DSpark context KV
+
+For ordinary native KV transfer, enable the same DSpark configuration on both
+context and generation workers, with KV cache manager V2 and the Python/NIXL
+transceiver:
+
+```yaml
+context_servers:
+  speculative_config: &dspark
+    decoding_type: DSpark
+    max_draft_len: 5
+  cache_transceiver_config: &transceiver
+    backend: NIXL
+    transceiver_runtime: PYTHON
+generation_servers:
+  speculative_config: *dspark
+  cache_transceiver_config: *transceiver
+```
+
+The context worker computes draft KV, and generation reads those pages directly
+from the target's KV cache manager after transfer. With decoder bounded replay,
+the pages are request-private and context rebuilds the retained draft window
+after a prefix hit. With decoder bounded replay disabled, the draft pages
+can participate in prefix reuse.
+
+Launch context ranks with `--server_role context`, or set
+`TRTLLM_DISAGG_ROLE=context` before creating a context worker in Python or when
+launching the ranks separately. Without an MoE load balancer
+(`moe_config.load_balancer`), context workers omit the draft head and MoE weights.
+Context workers skip DSpark confidence scheduling. Generation workers can enable
+it with a cost table calibrated for their topology and CUDA graph sizes.
+
+With `bounded_replay_on_generation: false` (the default), a generation-only
+DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
+the mismatched layout at handoff. To migrate, enable the same DSpark configuration
+on both roles or disable it on both, and run the same TensorRT-LLM release on every
+worker. Restart generation workers after updating the context workers because
+generation caches the failed handshake per context endpoint.
 
 ### DeepSeek-V4.1 context decoder weights
 
