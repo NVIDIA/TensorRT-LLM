@@ -644,8 +644,9 @@ def test_encoder_media_requires_portable_rotary_and_embeddings(llm):
         submit(llm, PreprocessedInputs([0, 91, 91, 0]), disagg)
 
 
+@pytest.mark.parametrize("with_media", [True, False], ids=["media", "ids-only"])
 @pytest.mark.parametrize("conflict", [False, True])
-def test_raw_python_media_uses_encoder_prompt_and_checks_expanded_ids(llm, conflict):
+def test_raw_python_inputs_use_encoder_prompt_and_check_expanded_ids(llm, conflict, with_media):
     from tensorrt_llm.inputs.multimodal import (
         MultimodalInputLayout,
         apply_mm_hashes,
@@ -664,11 +665,10 @@ def test_raw_python_media_uses_encoder_prompt_and_checks_expanded_ids(llm, confl
         multimodal_positions=[1, 2],
         multimodal_embedding_lengths=[1, 1],
     )
-    inputs = {
-        "multi_modal_uuids": uuids,
-        "multi_modal_data": media,
-        "prompt_token_ids": [99, 91, 91, 0] if conflict else [91, 91],
-    }
+    # A caller may resend its unexpanded prompt, with or without its media.
+    inputs = {"prompt_token_ids": [99, 91, 91, 0] if conflict else [91, 91]}
+    if with_media:
+        inputs.update(multi_modal_uuids=uuids, multi_modal_data=media)
     if conflict:
         with pytest.raises(ValueError, match="conflict"):
             submit(llm, inputs, disagg)
@@ -676,6 +676,45 @@ def test_raw_python_media_uses_encoder_prompt_and_checks_expanded_ids(llm, confl
     mm = submit(llm, inputs, disagg)
     mm.to_tensor("multimodal_data")
     assert mm.multimodal_data["multimodal_embed_mask_cumsum"].tolist() == [0, 1, 2, 2]
+
+
+@pytest.mark.parametrize("case", ["video-first", "missing-video", "extra-image"])
+def test_raw_python_mixed_media_follows_encoder_item_order(llm, case):
+    from tensorrt_llm.inputs.multimodal import (
+        MultimodalInputLayout,
+        apply_mm_hashes,
+        hexdigest_to_int32,
+    )
+
+    llm.input_processor = EncoderHandoffProcessor()
+    disagg = image_handoff()
+    media = {"image": [torch.tensor([10])], "video": [torch.tensor([30])]}
+    hashes = apply_mm_hashes(media, None).hashes
+    # The prompt holds the video before the image.
+    disagg.multimodal_input["multimodal_hashes"] = [
+        hexdigest_to_int32(hashes["video"][0]),
+        hexdigest_to_int32(hashes["image"][0]),
+    ]
+    disagg.multimodal_input["multimodal_uuids"] = None
+    disagg.multimodal_input_layout = MultimodalInputLayout(
+        prompt_token_ids=[0, 91, 91, 0],
+        multimodal_lengths=[1, 1],
+        multimodal_positions=[1, 2],
+        multimodal_embedding_lengths=[1, 1],
+        item_types=[1, 0],
+    )
+    if case == "missing-video":
+        del media["video"]
+    elif case == "extra-image":
+        media["image"].append(torch.tensor([20]))
+    inputs = {"prompt_token_ids": [91, 91], "multi_modal_data": media}
+    if case != "video-first":
+        with pytest.raises(ValueError, match="do not match the encoder items"):
+            submit(llm, inputs, disagg)
+        assert not llm._executor.requests
+        return
+    mm = submit(llm, inputs, disagg)
+    assert mm.multimodal_input.multimodal_hashes == disagg.multimodal_input["multimodal_hashes"]
 
 
 @pytest.mark.parametrize("prepared", [False, True])

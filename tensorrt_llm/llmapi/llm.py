@@ -42,6 +42,7 @@ from tensorrt_llm.inputs.multimodal import (MultimodalInput,
                                             _find_mm_token_runs_from_mask,
                                             apply_mm_hashes, hexdigest_to_int32)
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+                                          _item_refs_from_types,
                                           _validate_embedding_handles,
                                           _validate_embedding_runs)
 from tensorrt_llm.kv_hints import KvHintsInput
@@ -434,14 +435,34 @@ def _validate_prepared_embedding_layout(processor, ids, params, disagg):
         data["special_token_offsets"] = special_offsets
 
 
-def _encoder_item_digests(inputs, item_refs=None):
+def _encoder_item_digests(
+    inputs: Dict[str, Any],
+    item_refs: Optional[List[Tuple[str, int]]] = None,
+    item_types: Optional[List[int]] = None,
+) -> Tuple[List[List[int]], Optional[List[Optional[str]]]]:
+    """Digest local media in the encoder's prompt order.
+
+    Without explicit refs, the order is ``mm_item_order``, then the encoder
+    layout's item types. A single modality keeps its own order.
+    """
     hashes, uuids = apply_mm_hashes(inputs["multi_modal_data"],
                                     inputs.get("multi_modal_uuids"))
     if item_refs is None:
+        local = [(m, i) for m, digests in hashes.items()
+                 for i in range(len(digests))]
         order = inputs.get("mm_item_order")
-        item_refs = ([(item["modality"], item["index"]) for item in order]
-                     if order else [(m, i) for m, digests in hashes.items()
-                                    for i in range(len(digests))])
+        if order:
+            item_refs = [(item["modality"], item["index"]) for item in order]
+        elif item_types is not None:
+            item_refs = _item_refs_from_types(item_types)
+        elif len({m for m, _ in local}) <= 1:
+            item_refs = local
+        else:
+            raise ValueError(
+                "Mixed local media requires the encoder's item order")
+        if sorted(item_refs) != sorted(local):
+            raise ValueError(f"Local media items {sorted(local)} do not match "
+                             f"the encoder items {sorted(item_refs)}")
     return ([hexdigest_to_int32(hashes[m][i]) for m, i in item_refs],
             [uuids[m][i] for m, i in item_refs] if uuids is not None else None)
 
@@ -1495,21 +1516,23 @@ class BaseLLM:
                 if layout is None:
                     raise ValueError(
                         "Local media conflicts with encoder handoff")
-                # Older Python callers pass their original media with the encoder result.
-                digests, uuids = _encoder_item_digests(inputs)
+                # A Python caller may pass its original media with the encoder result.
+                digests, uuids = _encoder_item_digests(
+                    inputs, item_types=layout.item_types)
                 record = disaggregated_params.multimodal_input
                 if digests != record["multimodal_hashes"] or uuids != record.get(
                         "multimodal_uuids"):
                     raise ValueError(
                         "Local media conflicts with encoder handoff")
+            if layout is not None:
+                # A Python caller may pass its unexpanded prompt; prefill uses
+                # the encoder's expanded IDs.
                 if (prompt_token_ids is not None and len(prompt_token_ids)
                         >= len(layout.prompt_token_ids)
                         and prompt_token_ids != layout.prompt_token_ids):
                     raise ValueError(
                         "Local token IDs conflict with the expanded encoder prompt"
                     )
-                prompt_token_ids = layout.prompt_token_ids
-            elif prompt_token_ids is None and layout is not None:
                 prompt_token_ids = layout.prompt_token_ids
             if prompt_token_ids is None:
                 raise ValueError(

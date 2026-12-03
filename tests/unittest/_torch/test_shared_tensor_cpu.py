@@ -102,22 +102,51 @@ def test_release_cuda_export_does_not_reopen_producer_ipc(monkeypatch):
     assert calls == [((b"counter", 2), {"device": 0})]
 
 
-def test_malformed_cuda_view_retires_current_and_remaining_exports(monkeypatch):
+@pytest.mark.parametrize(
+    "failure,error,match",
+    [
+        ("missing", KeyError, "storage_handle"),
+        ("oversized", ValueError, "exceeds its storage"),
+        ("open", RuntimeError, "IPC open failed"),
+    ],
+)
+def test_unopened_cuda_export_retires_current_and_remaining_exports(
+    monkeypatch, failure, error, match
+):
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _SharedTensorRebuildMethodRegistry
+
     released = []
     monkeypatch.setattr(
         torch.UntypedStorage,
         "_release_ipc_counter",
         lambda counter, offset, device: released.append((counter, offset, device)),
     )
+
+    def fail_open(*args):
+        raise RuntimeError("IPC open failed")
+
+    monkeypatch.setitem(_SharedTensorRebuildMethodRegistry._registry, 1, fail_open)
     handles = [
         {
             "method_key": 1,
+            "tensor_size": [2, 4],
+            "tensor_stride": [4, 1],
+            "tensor_offset": 0,
+            "dtype": "torch.float32",
+            "storage_device": 0,
+            "storage_handle": base64.b64encode(b"storage"),
+            "storage_size_bytes": 16 if failure == "oversized" else 32,
+            "storage_offset_bytes": 0,
+            "requires_grad": False,
             "ref_counter_handle": base64.b64encode(b"counter"),
             "ref_counter_offset": offset,
-            "storage_device": 0,
+            "event_handle": base64.b64encode(b"event"),
+            "event_sync_required": False,
         }
         for offset in (2, 3)
     ]
-    with pytest.raises(KeyError, match="storage_handle"):
+    if failure == "missing":
+        del handles[0]["storage_handle"]
+    with pytest.raises(error, match=match):
         SharedTensorContainer.consume_many(handles)
     assert released == [(b"counter", 2, 0), (b"counter", 3, 0)]

@@ -96,6 +96,20 @@ def _validate_embedding_handles(processor: "BaseMultimodalInputProcessor",
     return lengths
 
 
+def _item_refs_from_types(
+        item_types: Optional[List[int]]) -> List[Tuple[str, int]]:
+    """Map encoder item types (0 image, 1 video) to per-modality item refs."""
+    if item_types is None or any(i not in (0, 1) for i in item_types):
+        raise ValueError(
+            "Encoder layout must identify each image or video item")
+    counts = [0, 0]
+    refs = []
+    for i in item_types:
+        refs.append((("image", "video")[i], counts[i]))
+        counts[i] += 1
+    return refs
+
+
 def _validate_embedding_runs(
     processor: "BaseMultimodalInputProcessor",
     ids: List[int],
@@ -419,15 +433,7 @@ class BaseMultimodalInputProcessor(ABC):
             if special_offsets != (layout.special_token_offsets or []):
                 raise ValueError(
                     "Encoder layout framing offsets do not match the prompt")
-        if layout.item_types is None or any(i not in (0, 1)
-                                            for i in layout.item_types):
-            raise ValueError(
-                "Encoder layout must identify each image or video item")
-        local_counts = [0, 0]
-        refs = []
-        for i in layout.item_types:
-            refs.append((("image", "video")[i], local_counts[i]))
-            local_counts[i] += 1
+        refs = _item_refs_from_types(layout.item_types)
         params = multimodal.MultimodalParams.from_embeddings(
             mm_handles,
             MultimodalItemMetadata(refs, output_embedding_lengths=lengths),

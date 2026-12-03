@@ -417,14 +417,18 @@ class BaseWorker(GenerationExecutor):
             # admission fails. A descriptor that has been opened cannot be retried.
             pending = handoff.multimodal_embedding_handles
             handoff.multimodal_embedding_handles = None
+            mm_params = request.multimodal_params
+            if mm_params is None or mm_params.multimodal_data is None:
+                SharedTensorContainer.release_many(pending)
+                raise RequestError(
+                    "Encoder embedding exports require multimodal parameters")
             try:
                 embeddings = SharedTensorContainer.consume_many(pending)
             except (KeyError, TypeError, ValueError, RuntimeError,
                     OSError) as error:
                 raise RequestError(
                     f"Invalid encoder embedding export: {error}") from error
-            request.multimodal_params.multimodal_data[
-                "multimodal_embedding"] = embeddings
+            mm_params.multimodal_data["multimodal_embedding"] = embeddings
         if request.prompt_adapter_request is not None:
             raise RequestError(
                 "Prompt adapters are not supported by the PyTorch executor.")

@@ -236,7 +236,8 @@ def test_proxy_releases_postprocessed_encoder_exports_for_a_missing_client():
     assert not any(path.exists() for path in files)
 
 
-def test_prefill_import_failure_releases_remaining_encoder_exports():
+@pytest.mark.parametrize("has_params", [True, False])
+def test_prefill_import_failure_releases_remaining_encoder_exports(has_params):
     handles = [SharedTensorContainer.from_tensor(torch.ones(1, 8)).dump_to_dict() for _ in range(3)]
     files = [
         Path("/dev/shm") / base64.b64decode(handle["storage_handle"]).decode().lstrip("/")
@@ -245,9 +246,12 @@ def test_prefill_import_failure_releases_remaining_encoder_exports():
     # The second storage remains valid, but its view is malformed.
     del handles[1]["tensor_stride"]
     request = SimpleNamespace(
-        id=1, disaggregated_params=DisaggregatedParams(multimodal_embedding_handles=handles)
+        id=1,
+        disaggregated_params=DisaggregatedParams(multimodal_embedding_handles=handles),
+        multimodal_params=MultimodalParams() if has_params else None,
     )
-    with pytest.raises(RequestError, match="tensor_stride"):
+    match = "tensor_stride" if has_params else "require multimodal parameters"
+    with pytest.raises(RequestError, match=match):
         BaseWorker._enqueue_request(SimpleNamespace(), request)
     gc.collect()
     assert not any(path.exists() for path in files)

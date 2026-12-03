@@ -281,13 +281,14 @@ class SharedTensorContainer:
             ref_counter_handle = base64.b64decode(
                 tensor_info['ref_counter_handle'])
             event_handle = base64.b64decode(tensor_info['event_handle'])
+            dtype = str_to_torch_dtype(tensor_info['dtype'])
+            SharedTensorContainer._check_cuda_view(tensor_info, dtype)
 
             # Reconstruct the tensor handle
             tensor_handle = (torch.Tensor, tuple(tensor_info['tensor_size']),
                              tuple(tensor_info['tensor_stride']),
                              tensor_info['tensor_offset'],
-                             torch.storage.TypedStorage,
-                             str_to_torch_dtype(tensor_info['dtype']),
+                             torch.storage.TypedStorage, dtype,
                              tensor_info['storage_device'], storage_handle,
                              tensor_info['storage_size_bytes'],
                              tensor_info['storage_offset_bytes'],
@@ -300,6 +301,31 @@ class SharedTensorContainer:
             raise KeyError(f"Missing required tensor information: {e}")
         except Exception as e:
             raise ValueError(f"Failed to deserialize tensor information: {e}")
+
+    @staticmethod
+    def _check_cuda_view(tensor_info: Dict[str, Any],
+                         dtype: torch.dtype) -> None:
+        """Check a CUDA view against its storage before CUDA IPC opens it.
+
+        A checked view can fail to rebuild only before its storage opens, so
+        the consumer still owns the export and must retire it.
+        """
+        size, stride = tensor_info['tensor_size'], tensor_info['tensor_stride']
+        offset = tensor_info['tensor_offset']
+        num_bytes = tensor_info['storage_size_bytes']
+        if (not isinstance(size, (list, tuple))
+                or not isinstance(stride, (list, tuple))
+                or len(size) != len(stride) or any(
+                    type(value) is not int or value < 0
+                    for value in (*size, *stride, offset, num_bytes))
+                or type(tensor_info['requires_grad']) is not bool):
+            raise ValueError("Invalid CUDA tensor view")
+        last = offset + sum((n - 1) * s for n, s in zip(size, stride))
+        if all(size) and (last + 1) * dtype.itemsize > num_bytes:
+            raise ValueError("CUDA tensor view exceeds its storage")
+        if tensor_info['requires_grad'] and not (dtype.is_floating_point
+                                                 or dtype.is_complex):
+            raise ValueError(f"A {dtype} tensor cannot require gradients")
 
     @staticmethod
     def _rebuild_cpu_storage(tensor_info: Dict[str, Any]):
@@ -500,7 +526,14 @@ class SharedTensorContainer:
                 except (KeyError, TypeError, ValueError):
                     cls.release_many((handle, ))
                     raise
-                tensors.append(container.get_local_view())
+                try:
+                    tensors.append(container.get_local_view())
+                except Exception:
+                    if container.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+                        # from_dict checked the view, so CUDA failed to open
+                        # the storage and its reference is still unclaimed.
+                        cls.release_many((handle, ))
+                    raise
         finally:
             cls.release_many(pending)
         return tensors
