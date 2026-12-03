@@ -10,8 +10,8 @@ metadata:
 
 The rules are in `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md`. This skill
 does not repeat them. It says when they apply and what has to be true at the
-end. Read `CODE_RULES.md` in full first. Where this skill and that file
-disagree, the file wins.
+end. Read `CODE_RULES.md` in full first. Where this skill and `CODE_RULES.md`
+disagree, `CODE_RULES.md` wins.
 
 How to find the code and the tests that a rule concerns, and how to judge
 whether they need a change, is up to you. Follow the code as it is: families
@@ -28,13 +28,14 @@ and ModelCores are organized differently, and the rules leave that open.
 
 At merge, every rule in `CODE_RULES.md` holds for the code the pull request
 adds or changes. Where one does not, the place is an exception that
-`CODE_RULES.md` lists, or the pull request description names it with the reason,
-for the model owner to decide.
+`CODE_RULES.md` lists, is an entry in the table of the check that would fail, or
+is named in the pull request description with the reason, for the model owner
+to decide.
 
 The clean-up changes neither what the model computes nor which deployments run
-on Modeling V2. Its speed is information for the description, given when it was
-measured. Declining at routing a deployment that used to fail later, at load or
-in its first step, is intended.
+on Modeling V2. When its speed was measured, the description gives the speed as
+information. Declining at routing a deployment that used to fail later, at load
+or in its first step, is intended.
 
 ## What has to be true at the end
 

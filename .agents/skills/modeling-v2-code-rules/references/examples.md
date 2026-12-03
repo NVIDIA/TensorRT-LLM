@@ -28,8 +28,8 @@ Meets the rules:
   before it returns the class.
 - An accepted layout. All checks of every ModelCore of a family are in the
   family's `routing.py`.
-- A clean-up moves a check from a ModelCore's constructor to routing. A
-  deployment that used to fail when the weights were loaded is now declined
+- A clean-up moves a check from a ModelCore's constructor to routing. After the
+  clean-up, a deployment that failed when the weights were loaded is declined
   with the reason, and under `auto` it runs on Modeling V1.
 
 Does not meet the rules:
@@ -112,8 +112,8 @@ Does not meet the rules:
 
 - `forward` picks between two ops that compute the same thing: they have the
   same inputs, outputs and reference, and differ in the kernel, such as a GEMM
-  for few tokens and a GEMM for many tokens. That is one op. The choice is made
-  inside it, at a boundary passed in from load.
+  for few tokens and a GEMM for many tokens. Those two ops are one op. The
+  choice is made inside it, at a boundary passed in from load.
 - `forward` tests on every step whether a kernel or its handle exists.
 - A mode flag is rewritten on every step and read by a dozen methods, so a
   change to decode can affect prefill.

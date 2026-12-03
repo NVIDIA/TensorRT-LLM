@@ -160,8 +160,8 @@ Put code at the narrowest scope that uses it:
 
 If two ModelCores need the same code, move it to the family instead of importing
 it from a sibling ModelCore. Duplicating code between ModelCores is fine. At merge,
-identical kernel and op files follow the [code rules](CODE_RULES.md#kernel); whether
-to merge other code is the family owners' decision.
+identical kernel and op files follow the [code rules](CODE_RULES.md#kernel).
+Whether to merge other code is the family owners' decision.
 
 ## Modeling V1 code
 
