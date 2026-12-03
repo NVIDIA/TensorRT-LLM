@@ -38,14 +38,16 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.mark.parametrize("disaggregated", [False, True], ids=["normal_worker", "mm_epd_worker"])
 def test_nemotron_nano_multimodal_encoder_load_by_worker_role(monkeypatch, disaggregated):
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1" if disaggregated else "0")
     construct = MagicMock()
     encoder = construct.return_value
     encoder.eval.return_value.to.return_value = encoder
     monkeypatch.setattr(modeling_nemotron_h_multimodal, "NemotronHVisionEncoder", construct)
     monkeypatch.setattr(modeling_nemotron_h_multimodal, "NemotronHHfWeightMapper", MagicMock())
     model = SimpleNamespace(
-        _mm_model_config=SimpleNamespace(pretrained_config=SimpleNamespace(sound_config=None)),
+        _mm_model_config=SimpleNamespace(
+            pretrained_config=SimpleNamespace(sound_config=None),
+            disable_mm_encoder=disaggregated,
+        ),
         vision_encoder=None,
         sound_encoder=None,
         llm=MagicMock(),

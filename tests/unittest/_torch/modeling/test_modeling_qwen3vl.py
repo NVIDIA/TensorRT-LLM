@@ -410,7 +410,8 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
     class CustomWrapper(wrapper_cls):
         pass
 
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    # A local encoder keeps the wrapper on the staged-input path. A stand-in replaces the tower.
+    monkeypatch.setattr(modeling_qwen2vl, "Qwen2VisionModelBase", lambda *args: torch.nn.Identity())
     # Checking Qwen2 must leave an unrelated lazy decoder registration untouched.
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.models.modeling_exaone4", None)
     config = ModelConfig(
