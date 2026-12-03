@@ -18,15 +18,15 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
-from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import (
     DeepseekV4CacheManager,
 )
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _compute_slot_mappings
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
-from tensorrt_llm._torch.kv_cache_compression import level_mix_dsv4_record_codec as dsv4_codec
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_record_codec as dsv4_codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_version
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

@@ -335,8 +335,6 @@ def test_kv_cache_compression_discriminator_captures_both_algorithms() -> None:
         "triattention",
         # The level methods of KV cache manager v2 (KvLevelMethodConfig subclasses).
         "first_last_n",
-        "least_recently_selected",
-        "age_out",
     }
     cold_field = ColdPageQuantizationCompressionConfig.model_fields["algorithm"]
     assert not cold_field.json_schema_extra

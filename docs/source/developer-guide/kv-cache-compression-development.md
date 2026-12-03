@@ -336,9 +336,8 @@ Draft-model cold pages ignore both RoPE options and use single NVFP4.
 A level method decides which committed blocks sit in which cache level of KVCM
 V2. A cache level is one hardware at one precision: `gpu.hi` (new tokens are
 written here), `gpu.lo` (low precision, read in place), `host.hi`, `host.lo`,
-`disk.hi`, `disk.lo`. Mixed precision "first N / last N" (`first_last_n`), the
-hot / cold method (`least_recently_selected`) and the minimal example `age_out`
-are level methods. A level method uses both paths above: it is handed to KVCM
+`disk.hi`, `disk.lo`. Mixed precision "first N / last N" (`first_last_n`) is a
+level method. A level method uses both paths above: it is handed to KVCM
 as the cold-page codec provider before any pool exists, which is where KVCM
 reads the levels and transition-matrix cells the method declares, and it is
 registered for the iteration lifecycle.
@@ -387,8 +386,7 @@ by setting `self.codec_provider`, and either way the codec callbacks live on a
 separate provider object that references neither the method nor KVCM. The
 complete author's guide, with the hook table (the order of a request's hooks
 and what each receives) and the `LevelApi` members, is the module docstring of
-`tensorrt_llm/_torch/kv_cache_compression/level_method.py`;
-`kv_cache_compression/age_out/age_out.py` is the smallest complete example.
+`tensorrt_llm/_torch/kv_cache_compression/level_method.py`.
 
 ### 4. Add method-specific kernels
 

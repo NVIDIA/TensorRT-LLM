@@ -35,9 +35,9 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import (
     DeepseekV4CacheManager, DeepseekV4TrtllmAttention, DeepseekV4TrtllmAttentionMetadata,
 )
-from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendForwardArgs
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_read as lmr
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest

@@ -18,8 +18,8 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
-from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
-from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
 
 from .test_level_mix_dsv4 import (  # noqa: F401  (two_levels is a fixture)
     CSA,

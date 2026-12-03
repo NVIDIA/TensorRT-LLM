@@ -21,7 +21,7 @@ from ..offload import (
     get_sparse_offload_metadata_layers,
 )
 from .indexer import DeepseekV4Indexer
-from .level_mix import Dsv4LevelMixBatch, Dsv4LevelMixRead
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_read import Dsv4LevelMixBatch, Dsv4LevelMixRead
 from .params import (
     DEEPSEEK_V4_SLIDING_ATTENTION,
     DEEPSEEK_V4_SPARSE_RATIO,

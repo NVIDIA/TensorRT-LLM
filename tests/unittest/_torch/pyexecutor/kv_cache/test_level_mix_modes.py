@@ -16,8 +16,8 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_dsv4_record_codec as dsv4_codec
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_record_codec as dsv4_codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
@@ -606,7 +606,7 @@ def _dsv4_write_history(manager, request_id, length, rng):
 def test_deepseek_v4_is_wired_for_first_last_n(monkeypatch):
     """The wiring itself (no stand-in) accepts ``DeepseekV4CacheManager``, attaches the DeepSeek-V4 reader and
     moves blocks after a step; the debug check does not need the DSA pools."""
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
 
     _set_switch(monkeypatch, "first_last_n:128:128")
     monkeypatch.setenv(wiring.CHECK_ENV, "1")
@@ -648,7 +648,8 @@ def test_deepseek_v4_is_wired_for_first_last_n(monkeypatch):
         assert state["rows_read"] == {"level0_rows": 0, "level1_rows": 0}
         # The level-1 pages hold the records of what was written (ratio-4 layer), and the keys unchanged.
         tables = codec._Tables(torch.device("cuda"))
-        layer_id = int(manager._layer_attn_to_layer_id[1, lm.DeepseekV4AttentionType.COMPRESS])
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
+        layer_id = int(manager._layer_attn_to_layer_id[1, DeepseekV4AttentionType.COMPRESS])
         pool = reader.pool_bytes().view(reader.layout.num_slots, reader.layout.page_bytes)
         rows = TOKENS // 4
         for block in (1, 2, 3):
@@ -667,9 +668,9 @@ def test_deepseek_v4_cold_page_settings(monkeypatch, setting):
     """DeepSeek-V4 under memory pressure. ``cold_page``: the compressed history comes back from the host to GPU
     level 1 and stays records; ``cold_page_host``: it is decoded back into level 0. In both the sliding-window
     life cycles are back in level 0."""
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
 
-    A = lm.DeepseekV4AttentionType
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType as A
     # A small low GPU level: the sliding-window life cycles hold no pages in it (level_mix_wiring.
     # layer_groups_skipping_low_gpu_level), so the history has all of it, and the fillers that push the first
     # prompt out of it must stay few.

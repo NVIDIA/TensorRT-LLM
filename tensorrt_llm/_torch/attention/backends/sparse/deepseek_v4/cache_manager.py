@@ -341,7 +341,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         (empty: it can). For a manager that is being built: what its constructor has set
         (``dsv4_level_mix_unsupported_reasons``); before one exists: the same reasons from the configuration."""
         if facts.manager is not None:
-            from .level_mix import dsv4_level_mix_unsupported_reasons
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_read import dsv4_level_mix_unsupported_reasons
 
             return dsv4_level_mix_unsupported_reasons(facts.manager)
         kv_cache_config = facts.kv_cache_config
@@ -399,7 +399,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     ) -> Optional[object]:
         if low_format == "dsv4_records":
             # The level-mix record codec provider hands a DeepSeek-V4 cache to its DeepSeek-V4 codec.
-            from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import (
                 LevelMixRecordCodecProvider,
             )
 
@@ -445,7 +445,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         return reasons
 
     def attach_level_mix_reader(self, codec_provider: object) -> Optional[object]:
-        from .level_mix import attach_dsv4_level_mix_read
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_read import attach_dsv4_level_mix_read
 
         return attach_dsv4_level_mix_read(self, codec_provider)
 

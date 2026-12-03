@@ -54,8 +54,7 @@ What to write
 4. Tests in ``tests/unittest/_torch/kv_cache_compression/test_xxx.py``; a section in
    ``docs/source/features/kv-cache-compression.md``; an example under ``examples/kv_cache_compression/``.
 
-``age_out/age_out.py`` is the smallest complete example (it uses only names of this guide);
-``first_last_n`` and ``least_recently_selected`` are the two algorithms that ship.
+``first_last_n`` is the algorithm that ships.
 
 What the class declares
 -----------------------
@@ -157,8 +156,7 @@ hooks of ONE request arrive.
   in ``on_step_end`` or ``on_blocks_committed`` needs to know nothing of this order: every committed block
   of every request passes one of its decision points. A method that decides in main's
   ``on_context_step_end`` / ``on_generation_step_end`` (they arrive with the batch, after the request's KV
-  cache is closed) overrides ``on_request_last_step`` and does its part for the one request there (as
-  ``least_recently_selected`` does). A method that wants NO decision at a request's end overrides
+  cache is closed) overrides ``on_request_last_step`` and does its part for the one request there. A method that wants NO decision at a request's end overrides
   ``on_request_last_step`` with an empty body. A request that was CANCELLED gets its last step too (the
   executor ends it at the same place, and its blocks stay in the reuse tree). It is NOT delivered for a
   request that failed or timed
@@ -184,7 +182,7 @@ hooks of ONE request arrive.
   cycle hands a compression manager no attention metadata; a method that needs what attention selected reads
   a block counter).
 - What a block's history was is the method's own book-keeping: page information has no age.
-  ``on_blocks_committed`` and ``StepInfo.index`` give it (see ``age_out``).
+  ``on_blocks_committed`` and ``StepInfo.index`` give it.
 
 What ``self.kv`` offers
 -----------------------
@@ -301,12 +299,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple
 
-from ..pyexecutor.resource_manager import DataType, KVCacheCompressionManager
+from ...resource_manager import DataType, KVCacheCompressionManager
 
 if TYPE_CHECKING:
-    from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from ..pyexecutor.llm_request import LlmRequest
-    from ..pyexecutor.scheduler import ScheduledRequests
+    from ..kv_cache_manager_v2 import KVCacheManagerV2
+    from ...llm_request import LlmRequest
+    from ...scheduler import ScheduledRequests
 
 GPU_HI = "gpu.hi"
 GPU_LO = "gpu.lo"
@@ -612,7 +610,7 @@ class LevelMethodExposure(KVCacheCompressionManager):
             return False
         from tensorrt_llm.logger import logger
 
-        from ..pyexecutor.kv_cache.level_mix_method import method_low_levels
+        from ..level_mix_method import method_low_levels
 
         name = getattr(self.config, "algorithm", type(self).__name__)
         self.executor_driven = True
@@ -647,15 +645,8 @@ class LevelMethodExposure(KVCacheCompressionManager):
                 f"level method {name!r} declares kernel_reads={tuple(self.kernel_reads)!r}, but "
                 f"{type(kv_cache_manager).__name__} attached no reader of {GPU_LO}."
             )
-        from .level_policy.level_api import ManagerLevelApi
+        from .level_api import ManagerLevelApi
 
-        if getattr(self, "_source", "no selection source") is None:
-            # A method that reads the selection of sparse attention and was built without a source (main's
-            # factory passes none) takes the one the manager's reader made for its runtime. Where the level API
-            # registers the selection as the block counter "selected", the method's own bind takes it there.
-            made = getattr(runtime, "_selection_source", None)
-            if made is not None:
-                self._source = made
         api = ManagerLevelApi(kv_cache_manager)
         self.bind_level_api(api)  # KvLevelPolicy: the checks of the declarations, then self.kv = api
         if not self._registered_with(kv_cache_manager):
@@ -696,7 +687,7 @@ class LevelMethodExposure(KVCacheCompressionManager):
         manager = self.kv_cache_manager
         if manager is None or self.kv is None or self._manager_events is not None:
             return
-        from .level_policy.base import KvLevelPolicy
+        from .base import KvLevelPolicy
 
         if getattr(ManagerEvents, "on_level_pressure", None) is None:
             # The runtime polls the pressure counters for a policy that overrides on_level_pressure. The method
@@ -879,7 +870,7 @@ class LevelMethodExposure(KVCacheCompressionManager):
         generation = int(getattr(request, "py_decoding_iter", 0) or 0) > 1
         # The executor's own batch type, as every other step end of the cycle gets it (a method may call
         # step.scheduled_batch.all_requests()).
-        from ..pyexecutor.scheduler import ScheduledRequests
+        from ...scheduler import ScheduledRequests
 
         batch = ScheduledRequests()
         if generation:
@@ -924,7 +915,7 @@ class LevelMethodExposure(KVCacheCompressionManager):
     # ---- polled pressure counters ----
 
     def _listens_to_pressure(self) -> bool:
-        from .level_policy.base import KvLevelPolicy
+        from .base import KvLevelPolicy
 
         return type(self).on_level_pressure not in (
             LevelMethodExposure.on_level_pressure,
@@ -982,9 +973,11 @@ def share_left_by_the_longest_request(manager: "KVCacheManagerV2") -> tuple:
 
 
 def method_cells(method: object) -> Dict[Tuple[str, str], str]:
-    """The cells of the transition matrix a level method defines: the pairs it calls ``transfer`` on
-    (``requires_transfers``, as algorithm cells), then its ``transition_overrides``."""
+    """The cells of the transition matrix a level method defines: ``level_transition_cells`` (the
+    ``KVCacheCompressionManager`` hook), ``requires_transfers``, and ``transition_overrides``."""
     cells = {(str(src), str(dst)): "algorithm" for src, dst in getattr(method, "requires_transfers", ())}
+    for (src, dst), kind in dict(getattr(method, "level_transition_cells", {}) or {}).items():
+        cells[(str(src), str(dst))] = str(getattr(kind, "value", kind))
     for (src, dst), kind in dict(getattr(method, "transition_overrides", {}) or {}).items():
         cells[(str(src), str(dst))] = str(getattr(kind, "value", kind))
     return cells

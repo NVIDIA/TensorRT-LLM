@@ -41,10 +41,10 @@ from test_level_mix_capacity import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_dsv4_record_codec as dsv4_codec
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.cold_page.cold_page import ColdPage
-from tensorrt_llm._torch.kv_cache_compression.level_method import ManagerEvents
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_record_codec as dsv4_codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.cold_page import ColdPage
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import ManagerEvents
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
@@ -700,7 +700,7 @@ def test_kept_blocks_leave_the_gpu_as_they_are_and_the_others_are_quantized():
 @needs_gpu
 @needs_marks
 def test_with_the_lossless_low_format_every_byte_equals_the_run_without_the_method():
-    from tensorrt_llm._torch.kv_cache_compression.level_mix_row_codec import LevelMixRawCodecProvider
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_row_codec import LevelMixRawCodecProvider
 
     # Without the method and without levels: main's manager with a host tier.
     plain = _dsa_manager(kv_cache_config=_kv(None))
@@ -918,10 +918,10 @@ def test_deepseek_v4_kept_blocks_and_sliding_window_caches_under_pressure():
         _dsv4_write_history,
     )
 
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm_dsv4
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm_dsv4
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
-    A = lm_dsv4.DeepseekV4AttentionType
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType as A
     method = _window_method(first_n=TOKENS, last_n=TOKENS)  # one block of 128 tokens at each end
     # The host's low level is pinned large: it also keeps the sliding-window pages of every filler (a prefix
     # whose sliding-window pages were dropped from the last level cannot be reused).

@@ -12,7 +12,7 @@ The feature is configured by ``kv_cache_config.level_mix`` (``llm_args.KvLevelMi
     mode: first_last_n            the first-N / last-N policy moves the middle of every sequence to GPU low; with a
                                   high-precision host level (host_lo_fraction < 1) the kept blocks leave the GPU in
                                   FP8 (four levels; six with a disk)
-    mode: policy                  the policy named in ``policy`` (least_recently_selected, or a registered one)
+    mode: policy                  the policy named in ``policy`` (a registered one)
 
 ``level_mix.build_level_plan`` turns it into the level list (gpu.hi, gpu.lo, host.hi, host.lo, disk.hi, disk.lo, as
 far as they are built); ``level_plan_tiers`` splits main's tier list by it and adds the precision list and the
@@ -447,11 +447,11 @@ def create_default_codec_provider(
         # then hold the level-0 bytes of a block, pool after pool. Nothing is saved; every route, conversion
         # counter and policy of the low-precision levels runs, and what a request reads is bit-identical to
         # a run without level-mix. For verification.
-        from tensorrt_llm._torch.kv_cache_compression.level_mix_row_codec import LevelMixRawCodecProvider
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_row_codec import LevelMixRawCodecProvider
 
         return LevelMixRawCodecProvider()
     if low_format == NVFP4_ROWS:
-        from tensorrt_llm._torch.kv_cache_compression.level_mix_row_codec import LevelMixRowCodecProvider
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_row_codec import LevelMixRowCodecProvider
 
         return LevelMixRowCodecProvider()
     if low_format == COLD_PAGE_BLOB:
@@ -613,11 +613,11 @@ def level_plan(
 
     # The transition-matrix entries the policy class asks for join the user's rules (which win).
     settings = with_policy_transitions(switch.plan_settings(), switch.policy_config())
-    if getattr(type(getattr(manager, "_level_method", None)), "is_level_method", False):
-        # The level method the executor handed over declares the cells it defines on its class.
-        from tensorrt_llm._torch.kv_cache_compression.level_method import with_method_cells
+    method = getattr(manager, "_level_method", None)
+    if getattr(type(method), "is_level_method", False) or getattr(method, "level_transition_cells", None):
+        from .level_mix_methods.level_method import with_method_cells
 
-        settings = with_method_cells(settings, manager._level_method)
+        settings = with_method_cells(settings, method)
         # A method that decides the layout of its levels (its own default shares) rewrites the plan's settings:
         # the cold-page method with its first N / last N window (kv_cache_compression/cold_page).
         plan_settings = getattr(manager._level_method, "plan_settings", None)
@@ -1033,7 +1033,7 @@ def export_effective_level_mix(
     _announce_read(model, executor_read_connection(effective, manager_cls, facts))
     # A level method (kv_cache_compression_config names it) runs on these levels; it is not a codec.
     is_level_method = getattr(type(facts.compression_config), "is_level_method", False)
-    from tensorrt_llm._torch.kv_cache_compression.cold_page.cold_page import (
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.cold_page import (
         names_the_plain_cold_page,
         takes_window,
         window_only,
@@ -1086,7 +1086,7 @@ def method_default_shares(manager: "KVCacheManagerV2", switch: LevelMixSwitch) -
         return dict(declared or {}), str(name)
     policy_config = switch.policy_config()
     if policy_config is not None:
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import level_policy_class, level_policy_name
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import level_policy_class, level_policy_name
 
         name = level_policy_name(policy_config)
         return dict(getattr(level_policy_class(name), "default_lo_fraction", None) or {}), str(name)
@@ -1171,7 +1171,7 @@ def fit_default_shares(
     planned = next(((float(share), source) for hardware, share, source in plan.shares if hardware == "gpu"), None)
     if planned is None or planned[1] == "given":
         return native
-    from tensorrt_llm._torch.kv_cache_compression.level_method import MIN_DEFAULT_GPU_LO_SHARE as least
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import MIN_DEFAULT_GPU_LO_SHARE as least
 
     extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0)
     per_block = max(1, int(manager.tokens_per_block))
@@ -1401,7 +1401,7 @@ def resolve_level_mix(
             f"low-precision format {effective.low_format!r} of {manager_cls.__name__} is written by {wanted}"
         )
     if switch.moves_by_policy:
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
             level_policy_name,
             registered_level_policies,
         )
@@ -1412,16 +1412,6 @@ def resolve_level_mix(
                 f"level_mix.policy names {policy_name!r}, which is not a registered level policy "
                 f"(registered: {registered_level_policies()})"
             )
-        if policy_name == "least_recently_selected":
-            from tensorrt_llm._torch.kv_cache_compression.level_policy.dsa_selection import (
-                manager_reports_selection,
-            )
-
-            if not manager_reports_selection(manager):
-                problems.append(
-                    "the least_recently_selected policy needs the selection of sparse attention (the DSA "
-                    f"family and DeepSeek-V4 report it); {manager_cls.__name__} reports none"
-                )
     # The other mechanisms of the KV cache manager: ONE place decides which of them conflict with these
     # levels (level_mix.check_deployment), by three conditions: a low GPU level is built, both precisions
     # exist below the GPU, a method moves pages.
@@ -2263,45 +2253,22 @@ class LevelMixMover:
         # The policy object: created from the switch's policy configuration, bound to this manager through
         # the level API, driven by after_step().
         self.policy = None
-        self._selection_source = None
         self._known_requests: set[int] = set()
-        if self.reader is not None:
-            # The selection of sparse attention as the block counter "selected" of the level API, for every
-            # policy; the reader counts only once a policy asks for it.
-            from .level_mix_api import level_hooks
-
-            def selection_source() -> Optional[object]:
-                if self._selection_source is None:
-                    from tensorrt_llm._torch.kv_cache_compression.level_policy.dsa_selection import (
-                        selection_source_for,
-                    )
-
-                    self._selection_source = selection_source_for(self.reader)
-                return self._selection_source
-
-            level_hooks(manager).register_block_counter_factory("selected", selection_source)
         policy_config = switch.policy_config()
         if policy_config is not None:
-            from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
                 ManagerLevelApi,
                 create_level_policy,
                 level_policy_name,
             )
 
-            if level_policy_name(policy_config) == "least_recently_selected":
-                # The two-level readers of the sparse families (DSA, DeepSeek-V4) see every layer's selection.
-                from tensorrt_llm._torch.kv_cache_compression.level_policy.dsa_selection import (
-                    selection_source_for,
-                )
-
-                self._selection_source = selection_source_for(self.reader)
             # A level method the executor handed over (manager._level_method) is the policy object: it is
             # bound by the executor (KvLevelPolicy.bind_kv_cache_managers) and driven by the executor's
             # resource cycle. The runtime creates none of its own then.
             policy = (
                 None
                 if getattr(type(getattr(manager, "_level_method", None)), "is_level_method", False)
-                else create_level_policy(policy_config, selection_source=self._selection_source)
+                else create_level_policy(policy_config)
             )
             if policy is not None:
                 policy.bind_level_api(ManagerLevelApi(manager, self))
@@ -2872,8 +2839,5 @@ class LevelMixMover:
             self._poison_cache.close()
             self.manager.impl.clear_stats_excluded(_POISON_CACHE_ID)
             self._poison_cache = None
-        if self._selection_source is not None:
-            self._selection_source.release()
-            self._selection_source = None
         if self.reader is not None:
             self.reader.release()

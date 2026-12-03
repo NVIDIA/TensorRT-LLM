@@ -27,12 +27,11 @@ from test_level_mix_capacity import (
 from test_level_mix_config import _dsv4_manager, _first_last_n, _kv
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression import level_policy
-from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_methods as level_policy
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
     FirstLastNPolicy,
     KvLevelPolicy,
-    LeastRecentlySelectedPolicy,
     ManagerLevelApi,
     PageStatus,
     TransferResult,
@@ -70,11 +69,6 @@ def _two_levels():
     """first_last_n without a host cache: gpu.hi and gpu.lo only."""
     policy = {"name": "first_last_n", "first_n": FIRST_N, "last_n": LAST_N}
     return {"mode": "first_last_n", "gpu_lo_fraction": 0.5, "policy": policy}
-
-
-def _lrs(**fields):
-    policy = {"name": "least_recently_selected", "hot_fraction": 0.0, "period": 2, "max_blocks_per_round": 4}
-    return {"mode": "policy", "gpu_lo_fraction": 0.5, "policy": policy, **fields}
 
 
 def _successors(manager):
@@ -141,14 +135,11 @@ FOUR_LEVELS = [
             FirstLastNPolicy,
         ),
         # The hot / cold method: the same level lists and matrices, another policy class.
-        (_lrs(), 0, ("gpu.hi", "gpu.lo"), TWO_LEVELS, [None, None], LeastRecentlySelectedPolicy),
         (
-            _lrs(host_lo_fraction=0.5),
             64 << 20,
             ("gpu.hi", "gpu.lo", "host.hi", "host.lo"),
             FOUR_LEVELS,
             [2, 3, None, None],
-            LeastRecentlySelectedPolicy,
         ),
     ],
     ids=[
@@ -475,7 +466,7 @@ def test_the_general_native_calls_back_the_same_api(monkeypatch):
     """The switch ``level_api.USE_NATIVE_GENERAL``: the same ``LevelApi``, served by the general native calls
     (``transfer_blocks``, ``get_page_info``, ...) where the installed native manager has them. The policy and
     the callers do not change. Skipped on a native build without them."""
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import level_api
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import level_api
 
     manager = _dsa_manager(
         kv_cache_config=_kv(_first_last_n(host=0.5)),

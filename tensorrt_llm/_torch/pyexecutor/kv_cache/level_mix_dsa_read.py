@@ -53,8 +53,7 @@ import triton.language as tl
 
 import tensorrt_llm
 import tensorrt_llm.bindings
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import (
     LATENT_DIM,
     NOPE_DIM,
     RECORD_BYTES,
@@ -72,15 +71,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
 
-from ...mixed_precision_rows import copy_rows
-from .level_mix_raw import copy_level1_rows, reads_raw_rows
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
     from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import LevelMixRead
 
-    from ...trtllm import TrtllmAttention
-    from .indexer import Indexer
-    from .metadata import DSAtrtllmAttentionMetadata
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 
 # LEVEL_MIX_CHECK_ENV (the debug check) and POOL_SCRATCH_ENV (a family-private choice inside ``direct``: "0" never
 # takes the scratch of the read-in-place rows from slots of the level-0 pool, see _direct_scratch) are read by the
@@ -134,9 +132,12 @@ def _copy_rows_by_index_kernel(
     in_range = rows < num_rows
     src = tl.load(src_rows_ptr + rows, mask=in_range, other=-1)
     valid = in_range & (src >= 0) & (src < pool_rows)
-    copy_rows(
-        pool_ptr, src.to(tl.int64), out_ptr, rows, valid, pool_ptr, False, ROW_WIDTH, BLOCK_W
-    )
+    src_base = pool_ptr + src.to(tl.int64)[:, None] * ROW_WIDTH
+    dst_base = out_ptr + rows.to(tl.int64)[:, None] * ROW_WIDTH
+    for start in range(0, ROW_WIDTH, BLOCK_W):
+        cols = start + tl.arange(0, BLOCK_W)
+        mask = valid[:, None] & (cols < ROW_WIDTH)[None, :]
+        tl.store(dst_base + cols[None, :], tl.load(src_base + cols[None, :], mask=mask), mask=mask)
 
 
 def copy_level0_rows(src_rows: torch.Tensor, pool: torch.Tensor, out: torch.Tensor) -> None:
@@ -178,7 +179,7 @@ class LevelMixBatch:
         self.manager = manager
         #: Whether the low GPU level holds the level-0 bytes of a block (the lossless ``raw`` pages): the
         #: gather then copies a row, whatever the level-0 row layout is. Else it holds ``fp8rope`` records.
-        self.raw_rows = reads_raw_rows(reader)
+        self.raw_rows = False
         #: The rows the last convert gather prepared, ``[rows, 1, head_dim]`` in the level-0 dtype: what a
         #: kernel that takes a tensor of rows (FlashMLA, FlashInfer) reads with the indices ``gather_rows``
         #: returned. None until a gather ran.
@@ -255,15 +256,6 @@ class LevelMixBatch:
         self._steps_in_python_generation_only = 0  # those of them without a context request
         self._step_open = False
         self._step_generation_only = False
-        #: ``[max sequences, max blocks]`` int32, or None: how often the generation rows of batch row ``r``
-        #: (counted among the generation requests) selected a token of block ``b`` since the counters were
-        #: last read. Kept only when a level policy asked the reader for the selection
-        #: (``reader.selection_source``, ``level_policy/dsa_selection.py``). Allocated here, with the read
-        #: state and before any graph is captured: a tensor created inside a capture would be zeroed again by
-        #: every replay.
-        self._selection_counts: Optional[torch.Tensor] = None
-        if getattr(self.reader, "selection_source", None) is not None:
-            self._selection_counts = torch.zeros_like(self.block_table)
         # Whether a context / generation request of the batch has a block in the read-in-place level.
         self.ctx_has_level1 = False
         self.gen_has_level1 = False
@@ -443,42 +435,11 @@ class LevelMixBatch:
         """
         self._check_manager(metadata)
         self._python_forward()
-        if self._selection_counts is not None and is_generation:
-            metadata._ensure_pool_view_cached()
-            self.count_selection(
-                metadata._cached_req_idx_gen, topk_indices, metadata._cached_tokens_per_block
-            )
         why = ""
         self.gathered_rows = None
         self.reader.note_read(READ_CONVERT, why)
         return self._gather_rows_convert(
             attention, metadata, topk_indices, forward_args, is_generation
-        )
-
-    def count_selection(
-        self, generation_rows: torch.Tensor, positions: torch.Tensor, positions_per_block: int
-    ) -> None:
-        """Note the blocks a generation step selected, for the level policy that asked for the selection.
-
-        Two fixed-shape tensor operations on a buffer that exists before any capture, so a captured CUDA graph
-        replays the counting with the selection of every replay.
-
-        Args:
-            generation_rows: ``[query rows]`` int: the batch row of each query row's request, counted among the
-                generation requests of the step.
-            positions: ``[query rows, k]`` int: the positions each query row selected (KV tokens; DeepSeek-V4:
-                compressed rows), -1 for none.
-            positions_per_block: Positions of one block.
-        """
-        counts = self._selection_counts
-        num_rows, num_blocks = counts.shape
-        rows = generation_rows.to(torch.int64).unsqueeze(1)
-        blocks = torch.div(positions.clamp(min=0), positions_per_block, rounding_mode="floor").to(torch.int64)
-        selected = (positions >= 0) & (blocks < num_blocks) & (rows >= 0) & (rows < num_rows)
-        # An entry that names nothing adds 0 to entry (0, 0).
-        flat = torch.where(selected, rows * num_blocks + blocks, 0)
-        counts.view(-1).index_put_(
-            (flat.reshape(-1),), selected.reshape(-1).to(counts.dtype), accumulate=True
         )
 
 
@@ -595,9 +556,6 @@ class LevelMixBatch:
         """Dequantize the records ``rows1`` (``[n, k]``, -1 to skip) into ``scratch`` rows ``[n, k, head_dim]``.
         The ``raw`` pages hold level-0 bytes: their rows are copied (``rows1`` then counts rows of the layer:
         ``slot * tokens_per_block + token``)."""
-        if self.raw_rows:
-            copy_level1_rows(self.reader, self._gather_layer, rows1, scratch)
-            return
         pointers, mapping = self.reader.key_pool_pointers()
         torch.ops.trtllm.nvfp4_mla_kv_cache_gather(
             pointers,

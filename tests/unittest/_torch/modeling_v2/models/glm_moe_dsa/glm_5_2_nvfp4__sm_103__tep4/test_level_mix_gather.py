@@ -48,7 +48,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (  #
     DSACacheManager,
     DSACacheManagerV2,
 )
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec  # noqa: E402
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa import level_mix as glm_level_mix  # noqa: E402
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4 import (  # noqa: E402, E501
     cache_manager as target_cache_manager,

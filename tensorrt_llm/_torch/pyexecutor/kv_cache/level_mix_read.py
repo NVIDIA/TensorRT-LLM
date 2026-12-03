@@ -57,7 +57,7 @@ from typing import Callable, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import (
     KEY_ROLE,
     RECORD_BYTES,
     RECORD_RESIDUAL_DIM,
@@ -167,7 +167,7 @@ def nvfp4_decode_table(device: torch.device) -> torch.Tensor:
     the NVFP4 gather kernels (``cvt.rn.satfinite``) for the same record bytes. Both record formats (352-byte
     ``fp8rope`` and 288-byte D512) decode a value this way.
     """
-    from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import (
         _round_to_e4m3,
         _Tables,
     )

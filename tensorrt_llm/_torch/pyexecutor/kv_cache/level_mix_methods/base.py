@@ -7,12 +7,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple
 
-from ..level_method import LevelMethodExposure, PressureEvent, StepInfo  # the two classes are defined once, there
+from .level_method import LevelMethodExposure, PressureEvent, StepInfo  # the two classes are defined once, there
 from .level_api import LevelApi, ManagerLevelApi, RequestRef, request_id_of
 
 if TYPE_CHECKING:
-    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from ...pyexecutor.llm_request import LlmRequest
+    from ..kv_cache_manager_v2 import KVCacheManagerV2
+    from ...llm_request import LlmRequest
 
 
 @dataclass(frozen=True)

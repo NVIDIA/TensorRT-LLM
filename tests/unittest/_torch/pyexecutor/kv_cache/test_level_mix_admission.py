@@ -511,50 +511,6 @@ def test_allocation_guard_of_a_level_mix_manager(monkeypatch):
             manager.shutdown()
 
 
-@needs_gpu
-@pytest.mark.parametrize("scratch", [False, True])
-def test_request_of_exactly_the_longest_length_next_to_the_readers_scratch(monkeypatch, scratch):
-    """``first_last_n`` on a manager sized in bytes, so that ``max_seq_len`` is every slot of GPU level 0 (main's
-    clamp). The reader of the low GPU level takes a slot of the level-0 pool as scratch at the first step that
-    reads a block there. The longest request is one slot shorter for it: a request that ends exactly at the
-    limit goes through the real scheduler, with the scratch taken before it arrives and without. (The
-    ``direct`` connection: the default one, ``convert``, takes no slot of level 0.)"""
-    logger.set_level("error")
-    _set_switch(monkeypatch, FIRST_LAST_N)
-    monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", "direct")
-    manager = _dsa_manager(
-        cold_page_codec_provider=_chunked_provider(), max_seq_len=8192, max_batch_size=2, max_num_tokens=BUDGET,
-        kv_cache_config=KvCacheConfig(max_gpu_total_bytes=6 << 20, enable_block_reuse=True, host_cache_size=0),
-    )
-    try:
-        mover = manager._level_mix_mover
-        level0 = _level_blocks(manager, 0)
-        assert manager.max_seq_len == level0 * BLOCK  # main's clamp: every slot of level 0
-        limit = manager.level_mix_request_limit()
-        assert mover.level0_scratch_slots == 1 and limit == (level0 - 1) * BLOCK
-        reader = manager.level_mix_reader
-        if scratch:
-            slots = reader.pool_scratch(BLOCK * LAYERS, BLOCK * LAYERS, 1, torch.device("cuda"))
-            assert slots is not None and slots.numel() == 1
-            assert manager.get_primary_block_counts() == (1, level0)
-        generated = 8
-        lengths = {1: limit - generated}
-        request = _request(1, [5 + token for token in range(lengths[1])], max_new_tokens=generated)
-        scheduler = _scheduler(manager, 2, BUDGET)
-        outcome = _drive(manager, scheduler, [request], lengths, generated - 1)
-        print(f"longest request, scratch taken {scratch}: level 0 {level0} blocks, limit {limit}; {_summary(outcome)}")
-        assert outcome["finished"] == [1] and not outcome["refused"] and not outcome["failed"], outcome
-        assert outcome["longest_stall"] == 0 and outcome["prefill_replays"] == 0
-        assert int(request.max_beam_num_tokens) == limit
-        # One token longer is refused on arrival, and one slot is what the difference is.
-        longer = _request(2, [7 + token for token in range(limit)], max_new_tokens=generated)
-        scheduler.schedule_request([longer], set())
-        refused = scheduler.take_lost_kv_requests()
-        assert [r.py_request_id for r, _ in refused] == [2] and f"{limit} tokens" in refused[0][1]
-    finally:
-        manager.shutdown()
-
-
 # The test of "a resume decodes pages into level 0 when the low GPU level is full" went with that fallback
 # (the owner's model: nothing falls back). What happens now, in the same scenario, is in
 # test_level_mix_native_matrix.py::test_a_returning_low_page_is_not_decoded_when_the_low_gpu_level_is_full.

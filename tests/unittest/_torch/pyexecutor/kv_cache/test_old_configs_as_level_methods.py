@@ -38,8 +38,8 @@ from test_level_method_interface import (
 from test_level_mix_capacity import BLOCK, LAYERS, _dsa_manager, _options
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.level_policy import FirstLastNPolicy, ManagerLevelApi
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import FirstLastNPolicy, ManagerLevelApi
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_old_configs as old_configs
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch

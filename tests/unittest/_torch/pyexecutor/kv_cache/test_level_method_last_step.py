@@ -42,9 +42,9 @@ from pydantic import Field
 from test_level_mix_compat_common import clean_switch, needs_gpu  # noqa: F401  (clean_switch: autouse here too)
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression.level_method import LevelMethodExposure, StepInfo
-from tensorrt_llm._torch.kv_cache_compression.level_policy import KvLevelPolicy
-from tensorrt_llm._torch.kv_cache_compression.level_policy.level_api import GPU_HI, GPU_LO, request_id_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import LevelMethodExposure, StepInfo
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import KvLevelPolicy
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_api import GPU_HI, GPU_LO, request_id_of
 from tensorrt_llm._torch.pyexecutor._util import create_kv_cache_compression_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
@@ -52,10 +52,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import LevelMixFacts
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.llmapi.llm_args import (
-    AgeOutLevelConfig,
     FirstLastNLevelConfig,
     KvLevelMethodConfig,
-    LeastRecentlySelectedLevelConfig,
 )
 
 #: Blocks of the prompt of a scenario, per family (DeepSeek-V4's test manager holds 8 blocks of 128 tokens).
@@ -407,85 +405,10 @@ class OnlyStepEnd(KvLevelPolicy):
 
 METHODS = {
     "first_last_n": lambda: _from_mains_factory(FirstLastNLevelConfig(first_n=64, last_n=64)),
-    # Every generation step is a round while requests hold anything in gpu.hi; three blocks per round.
-    "least_recently_selected": lambda: _from_mains_factory(
-        LeastRecentlySelectedLevelConfig(
-            hot_fraction=0.0, period=1, sample_period=1, max_blocks_per_round=3, protect_first_n=64, protect_last_n=64
-        )
-    ),
-    "age_out": lambda: _from_mains_factory(AgeOutLevelConfig(max_age_steps=1)),
     "an outside author's method": lambda: (lambda engine, kv_cache_config: OnlyStepEnd()),
 }
 #: Generation passes of the request that ends later (each method has moved, or left, different blocks by then).
 LATER = 3
-
-
-@needs_gpu
-@pytest.mark.parametrize("name", list(METHODS))
-def test_every_method_gets_the_last_step(name):
-    """Each method on the real ``DSACacheManagerV2``, the same object class under both drivers (the executor's
-    resource cycle; the manager's own driver), two requests in the executor's order: one that ends in the pass
-    that prefilled it, one that ends ``LATER`` generation passes later. The blocks in gpu.lo when each KV cache
-    is closed are the same, every row holds what was written, and the executor-driven object got one last
-    step per request without overriding anything for it (``least_recently_selected`` decides in main's
-    ``on_generation_step_end`` and does its part of that round in its own ``on_request_last_step``)."""
-    seen = {}
-    for drive in ("manager", "executor"):
-        manager = build_with_method("glm52", METHODS[name](), drive=drive)
-        try:
-            method = manager._last_step_method
-            assert method.executor_driven == (drive == "executor")
-            pages = Bytes(manager, "glm52", 20261272)
-            ends_at_once = C.request(1, C.prompt("glm52", 12, seed=1000), max_new_tokens=1)
-            first = run_request(manager, ends_at_once, 0, pages)
-            # Two tokens short of a full block: the second generation pass completes a block.
-            later = C.request(2, C.prompt("glm52", 12, seed=50000)[:-2], max_new_tokens=1 + LATER)
-            second = run_request(manager, later, LATER, pages)
-            seen[drive] = {
-                "ends in the pass that prefilled it": (_low_blocks(first, manager), first["levels"], first["bytes"]),
-                "ends later": (_low_blocks(second, manager), second["levels"], second["bytes"]),
-                "moved": _moved_by_cause(manager).get((LEVEL["gpu.hi"], LEVEL["gpu.lo"], "ALGORITHM"), 0),
-                "last_steps": getattr(method, "last_steps", None),
-                "steps": list(method.steps) if isinstance(method, OnlyStepEnd) else [],
-            }
-        finally:
-            manager.shutdown()
-            C.reset_switch()
-    _record(
-        "methods.jsonl",
-        {
-            "method": name,
-            "low": {drive: {key: one[key][0] for key in list(one)[:2]} for drive, one in seen.items()},
-            "moved_by_algorithm": {drive: one["moved"] for drive, one in seen.items()},
-            "last_steps": seen["executor"]["last_steps"],
-            "overlay": os.environ.get("LL_OVERLAY"),
-        },
-    )
-    assert seen["executor"]["last_steps"] == 2 and seen["manager"]["last_steps"] == 0
-    if name == "an outside author's method":
-        # The class knows nothing of the executor's order: the last step of each request arrived as a step
-        # end for that one request, with the index of the pass's own step end.
-        steps = seen["executor"]["steps"]
-        assert [(kind, requests) for kind, _index, requests in steps] == [
-            ("context", [1]),  # request 1: its last step (it ended in the pass that prefilled it)
-            ("context", []),  # the step end of that pass: the request is closed
-            ("context", [2]),  # request 2: the step end of its prefill pass
-            ("generation", [2]),
-            ("generation", [2]),
-            ("generation", [2]),  # its last step
-            ("generation", []),  # the step end of its last pass
-        ]
-        assert [index for _kind, index, _requests in steps] == [1, 1, 2, 3, 4, 5, 5]
-    for scenario in ("ends in the pass that prefilled it", "ends later"):
-        assert seen["executor"][scenario] == seen["manager"][scenario], scenario
-    assert seen["executor"]["moved"] == seen["manager"]["moved"]
-    if name != "age_out":
-        # (Age out moves a block more than one pass after it was committed: a request that ends in the pass
-        # that prefilled it has no block that old, under either driver.)
-        at_once = seen["executor"]["ends in the pass that prefilled it"][0]
-        # (The hot / cold method moves blocks of generation requests: a request that never was one keeps its.)
-        assert any(at_once.values()) or name == "least_recently_selected"
-    assert any(seen["executor"]["ends later"][0].values()), name
 
 
 # ---- memory pressure with a host level: fillers are lowered before they leave the GPU ----------------------------

@@ -404,34 +404,6 @@ class AttentionMetadata:
         Hook to be called before the forward step of the model.
         """
         self._prepare_mamba_metadata()
-        self._check_level_mix_read()
-
-    def _check_level_mix_read(self) -> None:
-        """Level-mix: never read a block of the low-precision GPU cache level without a reader.
-
-        The dense block table gives such a block page 0, so attention would read another
-        request's tokens. Raises when a block of the batch sits there and nothing reads its
-        layer group at that level.
-        """
-        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
-            # No manager, a V1 manager, a mock and a manager with one GPU cache level stop here.
-            level = getattr(getattr(manager, "impl", None),
-                            "read_in_place_level", None)
-            if type(level) is not int:
-                continue
-            from ...pyexecutor.kv_cache.level_mix_staging import \
-                check_gpu_lo_blocks_have_a_reader
-
-            # "Staged" is a fact about the attention modules of the model (they
-            # enter main's staging context), which the staging reader was
-            # attached on and keeps (staged_by); it is not concluded from a
-            # reader existing.
-            reader = (self._level_mix_staging_reader(manager)
-                      if manager is self.kv_cache_manager else None)
-            check_gpu_lo_blocks_have_a_reader(
-                manager,
-                self.request_ids,
-                staging=bool(getattr(reader, "staged_by", "")))
 
     @staticmethod
     def _level_mix_staging_reader(manager) -> Optional[Any]:

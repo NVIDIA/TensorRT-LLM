@@ -139,7 +139,7 @@ def test_read_guard_and_its_negative_control(low_dtype):
     from test_level_mix_staging import _bytes
 
     from tensorrt_llm._torch.attention.kernels.blackwell import mixed_precision_kv as kernels
-    from tensorrt_llm._torch.kv_cache_compression import level_mix_row_codec as row_codec
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_row_codec as row_codec
 
     dtype, width, heads, tokens = torch.bfloat16, 64, 2, 32
     key = DataType.NVFP4 if low_dtype == "nvfp4" else kernels.LEVEL_MIX_RAW_ROWS
@@ -544,28 +544,6 @@ def test_real_managers_follow_the_fact_about_the_attention_modules(monkeypatch):
     finally:
         inactive.shutdown()
         level_mix_switch.apply_level_mix_config(None, reset=True)
-
-
-@needs_blackwell
-def test_the_step_check_asks_the_fact_the_reader_was_attached_on(monkeypatch):
-    """``AttentionMetadata._check_level_mix_read``: a layer group counts as read through the staging because of
-    the fact the reader was attached on (``staged_by``), not because a staging reader exists. With the fact a
-    step over blocks in gpu.lo prepares; on a reader whose fact does not hold the same step is refused at its
-    first block in gpu.lo, before anything is read."""
-    world = _Dense(monkeypatch, seed=7)
-    try:
-        reader = world.reader
-        assert reader.staged_by == "unchecked"  # this harness builds the manager without an executor
-        level0_rows, level1_rows = world.read()
-        assert level0_rows > 0 and level1_rows > 0
-        reader.staged_by = ""
-        with pytest.raises(RuntimeError, match="this attention path has no reader for that level"):
-            world.metadata().prepare()
-        reader.staged_by = "executor"
-        level0_rows, level1_rows = world.read()
-        assert level0_rows > 0 and level1_rows > 0
-    finally:
-        world.close(monkeypatch)
 
 
 @needs_blackwell

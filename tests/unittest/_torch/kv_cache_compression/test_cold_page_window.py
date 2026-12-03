@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensorrt_llm._torch.kv_cache_compression.cold_page import cold_page
-from tensorrt_llm._torch.kv_cache_compression.cold_page.cold_page import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import cold_page
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.cold_page import (
     DISK_HI,
     DISK_LO,
     HOST_HI,
@@ -28,8 +28,8 @@ from tensorrt_llm._torch.kv_cache_compression.cold_page.cold_page import (
     window_of,
     window_only,
 )
-from tensorrt_llm._torch.kv_cache_compression.level_method import LevelMethodExposure, method_cells, with_method_cells
-from tensorrt_llm._torch.kv_cache_compression.level_policy import GPU_HI, KvLevelPolicy, LayerGroupInfo, LevelInfo
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import LevelMethodExposure, method_cells, with_method_cells
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import GPU_HI, KvLevelPolicy, LayerGroupInfo, LevelInfo
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix as lm
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_matrix as matrix_mod
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager

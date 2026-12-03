@@ -33,7 +33,7 @@ from .indexer import (
     transform_local_topk_and_prepare_pool_view,
     transform_local_topk_and_prepare_pool_view_grouped,
 )
-from .level_mix import level_mix_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSAParams
 
@@ -213,14 +213,6 @@ class DSATrtllmAttention(TrtllmAttention):
 
         level_mix = level_mix_of(metadata)
         if level_mix is not None:
-            if self.use_fp8_ds_mla:
-                # The FlashInfer FMHA of the inline-scale cache appends the step's rows itself,
-                # after this call, so it also gathers: it is handed the request-local positions
-                # and reads every selected row from the GPU cache level its block is in after its
-                # append (dsa_flashinfer.run_flashinfer_sparse_mla).
-                return topk_indices, None
-            # Level-mix: every selected token is read from the GPU cache level its block is in
-            # (the rows of level 0, the records or rows of the read-in-place level) into scratch rows.
             return (
                 level_mix.gather_rows(self, metadata, topk_indices, forward_args, is_generation),
                 None,

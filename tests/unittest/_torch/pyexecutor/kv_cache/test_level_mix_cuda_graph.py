@@ -47,7 +47,7 @@ from test_level_mix_capacity import (
 from test_level_mix_config import _kv, needs_gpu
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
@@ -193,7 +193,7 @@ def _stand_in_logits(key_view, page_table):
 
 def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
     from tensorrt_llm._torch.attention.backends.sparse.dsa import DSAtrtllmAttentionMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
     from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import (
         transform_local_topk_and_prepare_pool_view,
     )
@@ -583,10 +583,10 @@ def _run_dsv4(levels_on, monkeypatch):
 
     from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import DeepseekV4CacheManager
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType as A
-    from tensorrt_llm._torch.kv_cache_compression import level_mix_dsv4_record_codec as dsv4_codec
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_record_codec as dsv4_codec
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.bindings.internal.batch_manager import CacheType
@@ -966,7 +966,7 @@ def test_dsa_ragged_verification_rows_follow_the_row_buffer_of_a_captured_graph(
     each block from the level it is in.
     """
     from tensorrt_llm._torch.attention.backends.sparse.dsa import DSAtrtllmAttentionMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
     from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, MTPDecodingConfig
 
     monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", read_mode)
@@ -1190,7 +1190,7 @@ def test_dsa_verifying_rows_with_draft_tokens_replay_from_a_graph(monkeypatch, r
     every request are compared with what was written (gpu.hi) or with the dequantized record (gpu.lo).
     """
     from tensorrt_llm._torch.attention.backends.sparse.dsa import DSAtrtllmAttentionMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
     from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, MTPDecodingConfig
 
     monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", read_mode)

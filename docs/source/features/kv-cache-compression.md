@@ -148,7 +148,7 @@ each LLM instance.
 | --- | --- | --- | --- |
 | Cold-page quantization (NVFP4) | When Pages move between the GPU and a Host or Disk cache tier | The stored representation of cold Attention KV | More KV Pages per cold-tier byte and fewer bytes transferred |
 | TriAttention | Periodically during generation | The set of KV tokens retained in the cache | Lower KV-cache memory usage and Attention work for long generation |
-| Level methods (prototype): `first_last_n`, `least_recently_selected`, `age_out` | Between model iterations | The cache level, and with it the precision, of committed KV blocks on the GPU | More tokens per GPU byte: blocks the method chooses are stored once, in low precision, and read in place |
+| Level methods (prototype): `first_last_n` | Between model iterations | The cache level, and with it the precision, of committed KV blocks on the GPU | More tokens per GPU byte: blocks the method chooses are stored once, in low precision, and read in place |
 
 ### Cold-Page Quantization
 
@@ -359,8 +359,6 @@ precision, and a token is stored once.
 | Method | Which blocks move to the low-precision GPU level |
 | --- | --- |
 | `first_last_n` | Every block outside the first `first_n` and the last `last_n` tokens of a sequence (mixed precision by position) |
-| `least_recently_selected` | The blocks Sparse Attention selected longest ago (needs a Sparse Attention backend that reports its selection) |
-| `age_out` | A block, a number of executor iterations after it was committed (the minimal example of the developer guide) |
 
 A level method is selected like every other compression method, with
 `kv_cache_compression_config`:

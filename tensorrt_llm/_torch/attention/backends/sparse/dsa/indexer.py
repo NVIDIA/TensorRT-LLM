@@ -46,7 +46,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..params import get_indexer_mqa_logits_elem_budget, use_self_sampling_gvr
 from .kernels import deterministic_indexer_projection
-from .level_mix import level_mix_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from .params import DSAParams
 from .throwaway_topk import (
     THROWAWAY_MIN_CONTEXT_ENV,

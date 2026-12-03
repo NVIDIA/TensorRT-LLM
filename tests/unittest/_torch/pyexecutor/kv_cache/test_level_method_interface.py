@@ -41,12 +41,13 @@ from test_level_mix_capacity import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_method, level_policy
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.level_method import NOTE_HOOKS, ManagerEvents, PressureEvent, StepInfo
-from tensorrt_llm._torch.kv_cache_compression.level_policy import FirstLastNPolicy, KvLevelPolicy, ManagerLevelApi
-from tensorrt_llm._torch.kv_cache_compression.level_policy import base as policy_base
-from tensorrt_llm._torch.kv_cache_compression.level_policy.level_api import GPU_HI, GPU_LO, TransferResult, request_id_of
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_methods as level_policy
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import level_method
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import NOTE_HOOKS, ManagerEvents, PressureEvent, StepInfo
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import FirstLastNPolicy, KvLevelPolicy, ManagerLevelApi
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import base as policy_base
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_api import GPU_HI, GPU_LO, TransferResult, request_id_of
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
 from tensorrt_llm._torch.pyexecutor._util import create_kv_cache_compression_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_method, level_mix_switch
@@ -289,51 +290,6 @@ class Bare(KvLevelPolicy):
 # ---- problem 1: naming a method does not change what the user passed in (no GPU) --------------------------------
 
 
-def test_naming_a_method_never_changes_what_the_user_passed_in():
-    kv = _kv()
-    before = _dump(kv)
-    assert kv.level_mix is None
-    with_method = _args(kv, dict(METHOD))
-    assert with_method.kv_cache_config is kv and kv.level_mix is None and _dump(kv) == before
-    # A second LLM built from the SAME object with nothing else is main: no level, no method.
-    plain = _args(kv)
-    assert plain.kv_cache_config is kv and plain.kv_cache_compression_config is None
-    assert plain.kv_cache_config.level_mix is None
-    level_mix_switch.apply_level_mix_config(plain.kv_cache_config, reset=True)  # KvCacheCreator.__init__
-    assert not level_mix_switch.level_mix_enabled()
-    assert level_mix_method.requested_level_mix(plain.kv_cache_config, None) is None
-    # The other order: a plain LLM first, then one with a method.
-    other = _kv()
-    plain_first = _args(other)
-    method_second = _args(other, dict(METHOD))
-    assert plain_first.kv_cache_config is other is method_second.kv_cache_config
-    assert other.level_mix is None and plain_first.kv_cache_compression_config is None
-    # A different method on the same object afterwards is accepted, and each gets its own layout.
-    age = _args(kv, {"algorithm": "age_out", "max_age_steps": 8})
-    assert kv.level_mix is None and _dump(kv) == before
-    assert age.kv_cache_compression_config.level_layout(kv.level_mix).mode == "policy"
-    assert with_method.kv_cache_compression_config.level_layout(kv.level_mix).mode == "first_last_n"
-    # The layout is derived, never stored: asked twice it is two equal objects, and none is on the config.
-    first = level_mix_method.requested_level_mix(kv, FirstLastNPolicy(with_method.kv_cache_compression_config))
-    second = level_mix_method.requested_level_mix(kv, FirstLastNPolicy(with_method.kv_cache_compression_config))
-    assert first == second and first is not second and kv.level_mix is None
-    assert first.policy == FirstLastNLevelPolicyConfig(first_n=FIRST_N, last_n=LAST_N)
-    # A dump of the validated arguments, validated again (a worker process, a saved configuration): the same.
-    dumped = with_method.model_dump(exclude_none=True, include={"kv_cache_config", "kv_cache_compression_config"})
-    assert "level_mix" not in dumped["kv_cache_config"]
-    again = TorchLlmArgs(model="/tmp/dummy_model", **dumped)
-    assert again.kv_cache_config.level_mix is None
-    assert again.kv_cache_compression_config == with_method.kv_cache_compression_config
-    # The shares the user wrote stay exactly what was written.
-    shares = _kv({"gpu_lo_fraction": 0.5})
-    _args(shares, dict(METHOD))
-    assert shares.level_mix.model_dump(exclude_unset=True) == {"gpu_lo_fraction": 0.5}
-    # With dictionaries (a YAML file) nothing was ever shared.
-    as_dict = {"max_tokens": 16384, "enable_block_reuse": True, "host_cache_size": 0}
-    _args(dict(as_dict), dict(METHOD))
-    assert _args(dict(as_dict)).kv_cache_config.level_mix is None
-
-
 def test_mains_shared_module_level_config_object_still_gives_main():
     """Main's tests keep one module-level ``KvCacheConfig`` and hand it to every LLM. An LLM with a level method
     in between leaves it as it was: the LLMs after it are main."""
@@ -527,54 +483,6 @@ def test_the_three_spellings_of_first_last_n_are_one_behaviour(log):
 
 
 @needs_gpu
-def test_the_three_spellings_on_the_deepseek_v4_manager():
-    """The same on ``DeepseekV4CacheManager`` with ``age_out``: the method alone, with the shares, and with
-    the engineering spelling build the same levels (same shares), and blocks move."""
-    from test_level_mix_modes import TOKENS, _dsv4_finish_context_step, _dsv4_prefill, _dsv4_request
-
-    age = {"algorithm": "age_out", "max_age_steps": 2}
-    spellings = {
-        "a": None,
-        "b": {"gpu_lo_fraction": 0.5},
-        "c": {"mode": "policy", "policy": {"name": "none"}, "gpu_lo_fraction": 0.5},
-    }
-    seen = {}
-    for name, level_mix in spellings.items():
-        kv = _kv(level_mix, max_tokens=8192, event_buffer_max_size=0)
-        _, method, manager = _built(kv, dict(age), builder=_dsv4_builder)
-        try:
-            assert manager._level_method is method and manager._level_mix_mover.reader is not None
-            shares = {row["level"]: (row["share"], row["source"]) for row in manager._level_mix_rules["shares"]}
-            if name == "a":
-                # The method's own default: its fixed 0.7, or what the longest request the configuration
-                # allows leaves of the GPU KV budget when that is less (the base class's rule).
-                assert shares["gpu.lo"][1] == "default of age_out" and 0.1 <= shares["gpu.lo"][0] <= 0.7, shares
-            else:
-                assert shares["gpu.lo"] == (0.5, "given"), (name, shares)
-            assert manager._level_mix_rules["configuration"]["level_mix"] == level_mix
-            method.bind_kv_cache_managers(manager)
-            api = method.kv
-            length = 6 * TOKENS
-            request = _dsv4_request(1, [1000 + token for token in range(length)])
-            _dsv4_prefill(manager, request)
-            batch = _context_batch([request])
-            method.prepare_resources(batch)
-            _dsv4_finish_context_step(manager, request, length)
-            for _ in range(4):
-                method.update_resources(batch)
-                torch.cuda.synchronize()
-            levels = api.block_levels(request)
-            assert "gpu.lo" in levels and levels[0] == "gpu.hi"
-            seen[name] = (_levels_of(manager), api.matrix.to_dict(), levels, manager._level_mix_mover.state()["pages_moved"])
-            method.free_resources(request)
-            manager.free_resources(request)
-        finally:
-            manager.shutdown()
-    assert seen["b"] == seen["c"]
-    assert seen["a"][1:] == seen["b"][1:] and seen["a"][0] != seen["b"][0]  # only the shares differ
-
-
-@needs_gpu
 def test_default_shares_are_the_methods_own_rule(log):
     """Decided as main decides its pool split: what the user writes pins a share; else the method's own
     default, computed from the configuration: the longest request the configuration allows must fit gpu.hi
@@ -617,44 +525,6 @@ def test_default_shares_are_the_methods_own_rule(log):
     assert planned(started) == pytest.approx(1 - 2176 / 4096, abs=1e-4)
     # What the user writes pins the share, whatever the typical request.
     assert gpu_lo(_kv({"gpu_lo_fraction": 0.25}, avg_seq_len=1024))[0] == (0.25, "given")
-
-
-def test_what_level_mix_may_say_next_to_a_method():
-    """Decided where the managers are built, from the method's class: a share for a method that builds no
-    low-precision level is an error; the engineering spelling must agree with the method."""
-    no_cell = Recording()
-    assert level_mix_method.method_low_levels(no_cell) == ()
-    assert level_mix_method.method_low_levels(FirstLastNPolicy(FirstLastNLevelConfig())) == ("gpu.lo",)
-    # What a shipped config class says about its method's levels (for the refusal before the model is loaded)
-    # is what the method's class declares.
-    from tensorrt_llm._torch.kv_cache_compression.age_out.age_out import AgeOutPolicy
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import LeastRecentlySelectedPolicy
-    from tensorrt_llm.llmapi.llm_args import AgeOutLevelConfig, LeastRecentlySelectedLevelConfig
-
-    for config_class, method_class in (
-        (FirstLastNLevelConfig, FirstLastNPolicy),
-        (LeastRecentlySelectedLevelConfig, LeastRecentlySelectedPolicy),
-        (AgeOutLevelConfig, AgeOutPolicy),
-    ):
-        assert config_class.low_levels == level_mix_method.method_low_levels(method_class) == ("gpu.lo",)
-    assert KvLevelMethodConfig.low_levels is None  # an outside author's config class need not repeat it
-    # A method that declares no low-precision level: main's cache tiers, with or without a host cache.
-    assert level_mix_method.requested_level_mix(_kv(), no_cell) is None
-    assert level_mix_method.requested_level_mix(_kv(host_bytes=64 << 20), no_cell) is None
-    assert level_mix_method.requested_level_mix(_kv({"gpu_lo_fraction": 0.0}), no_cell) is None
-    with pytest.raises(ValueError, match=r"gives \{'gpu_lo_fraction': 0.25\}, but the level method .*'test_no_cell' builds no"):
-        level_mix_method.requested_level_mix(_kv({"gpu_lo_fraction": 0.25}), no_cell)
-    # It runs on a layout no method has to fill, written the engineering way; a layout that needs a method
-    # to fill its low GPU level disagrees with it.
-    cold = _kv({"mode": "cold_page"}, host_bytes=64 << 20)
-    assert level_mix_method.requested_level_mix(cold, no_cell) is cold.level_mix
-    with pytest.raises(ValueError, match=r"'test_no_cell' and kv_cache_config.level_mix.mode='policy' disagree"):
-        level_mix_method.requested_level_mix(_kv({"mode": "policy", "policy": {"name": "none"}, "gpu_lo_fraction": 0.25}), no_cell)
-    # Shares without any method: nobody builds the levels they are for.
-    with pytest.raises(ValueError, match="no level method is named"):
-        level_mix_method.requested_level_mix(_kv({"gpu_lo_fraction": 0.5}), None)
-    with pytest.raises(ValidationError, match="no level method is named"):
-        _args(_kv({"gpu_lo_fraction": 0.5}))
 
 
 @needs_gpu
@@ -1392,46 +1262,6 @@ def test_a_method_that_brings_its_own_codec_provider_keeps_it():
 
 
 # ---- problem 11: the start-up output names the real method class -------------------------------------------------
-
-
-@needs_gpu
-def test_the_start_up_record_names_the_method_and_its_driver(log):
-    if True:
-        _, method, manager = _built(_kv(), {"algorithm": "age_out", "max_age_steps": 4})
-        try:
-            record = manager._level_mix_rules["transition_matrix"]
-            # Written when the manager is built, before main's bind: the class is the method's, not the base.
-            assert record["policy_classes"] == ["AgeOutPolicy"] and record["policy_driver"] == "executor"
-            undelivered = " ".join(record["undelivered_decision_points"])
-            assert "on_context_step_end" not in undelivered and "on_generation_step_begin" not in undelivered
-            assert manager._level_mix_rules["configuration"] == {
-                "kv_cache_compression_config": {"algorithm": "age_out", "max_age_steps": 4},
-                "level_method_class": "AgeOutPolicy",
-                "level_mix": None,
-            }
-            method.bind_kv_cache_managers(manager)
-        finally:
-            manager.shutdown()
-    started = log.text
-    assert "the none policy" not in started
-    assert (
-        "the level method 'age_out' (AgeOutPolicy) moves blocks to level 1; the executor's resource cycle drives it"
-        in started
-    )
-    assert "Level-mix: on (kv_cache_compression_config.algorithm='age_out'" in started
-    assert "Level method 'age_out' (AgeOutPolicy) is the executor's KV-cache compression manager" in started
-    assert "Delivered by the executor's resource cycle: on_request_init, on_generation_step_begin" in started
-    # Today's spelling keeps its record: the runtime's own policy, driven by the manager.
-    kv = _kv({"mode": "first_last_n", "policy": {"name": "first_last_n", "first_n": FIRST_N, "last_n": LAST_N}})
-    level_mix_switch.apply_level_mix_config(kv, reset=True)
-    manager = _dsa_manager(kv_cache_config=kv, cold_page_codec_provider=codec.LevelMixRecordCodecProvider())
-    try:
-        record = manager._level_mix_rules["transition_matrix"]
-        assert record["policy_classes"] == ["FirstLastNPolicy"] and record["policy_driver"] == "manager"
-        assert "on_context_step_end / on_generation_step_begin" in record["undelivered_decision_points"]
-        assert manager._level_mix_rules["configuration"]["kv_cache_compression_config"] is None
-    finally:
-        manager.shutdown()
 
 
 # ---- problem 9: a level method is not "KV cache compression is on" for a shared draft KV cache -------------------

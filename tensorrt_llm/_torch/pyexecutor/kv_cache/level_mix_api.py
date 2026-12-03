@@ -90,7 +90,7 @@ def with_policy_transitions(settings: object, policy_config: Optional[object]) -
     on top of the base default when the matrix is generated; the user's ``rules.transitions`` win."""
     if policy_config is None:
         return settings
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import level_policy_cells
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import level_policy_cells
 
     wanted = level_policy_cells(policy_config)
     if not wanted:
@@ -209,7 +209,7 @@ def layer_group_rules(manager: "KVCacheManagerV2", matrix: Optional[TransitionMa
 def matrix_summary(manager: "KVCacheManagerV2") -> dict:
     """The matrix of a manager as plain data, with what the manager adds to it: which operations the
     installed native manager serves and which decision points are not delivered."""
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import ManagerLevelApi
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import ManagerLevelApi
 
     matrix = manager_matrix(manager)
     hooks = level_hooks(manager)
@@ -349,7 +349,7 @@ class LevelHooks:
         self._default_policy_checked = True
         if self.policies or getattr(self.manager, "_level_mix_effective", None) is None:
             return
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import KvLevelPolicy, ManagerLevelApi
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import KvLevelPolicy, ManagerLevelApi
         from tensorrt_llm.llmapi.llm_args import NoLevelPolicyConfig
 
         policy = KvLevelPolicy(NoLevelPolicyConfig())
@@ -447,7 +447,7 @@ class LevelHooks:
             return True
         info = None
         for policy in self.policies:
-            from tensorrt_llm._torch.kv_cache_compression.level_policy import KvLevelPolicy
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import KvLevelPolicy
 
             if type(policy).on_admission is KvLevelPolicy.on_admission:
                 continue  # the default answers True: nothing to ask
@@ -463,7 +463,7 @@ class LevelHooks:
         return True
 
     def _admission_info(self, request: object, kv_cache: object, vetoes: int) -> object:
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import AdmissionInfo
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import AdmissionInfo
 
         names = manager_matrix(self.manager).names
         cached = list(kv_cache.cached_tokens_by_level)
@@ -498,7 +498,7 @@ class LevelHooks:
         self.steps += 1
         if not self.policies:
             return
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import KvLevelPolicy, StepInfo
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import KvLevelPolicy, StepInfo
 
         manager = self.manager
         requests = list(requests)
@@ -573,7 +573,7 @@ class LevelHooks:
 
     def _exact_pressure_event(self, native: object, names: tuple) -> Optional[object]:
         """The event from the native counters by (source, destination, life cycle, cause): exact."""
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import PressureEvent
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import PressureEvent
 
         version = int(native.level_counter_version)
         before = self._pressure_seen if isinstance(self._pressure_seen, dict) and "version" in self._pressure_seen else None
@@ -607,14 +607,14 @@ class LevelHooks:
     def _pressure_event(self) -> Optional[object]:
         """What the per-pool-group statistics of the native manager say happened since the last call; None
         when nothing changed. See ``PressureEvent`` for what is exact."""
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import PressureEvent
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import PressureEvent
         from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
         manager = self.manager
         native = manager.impl
         matrix = manager_matrix(manager)
         names = matrix.names
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import level_api
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import level_api
 
         if level_api.USE_NATIVE_GENERAL and hasattr(native, "get_level_counters"):
             return self._exact_pressure_event(native, names)

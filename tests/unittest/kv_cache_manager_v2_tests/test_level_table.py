@@ -303,7 +303,7 @@ def test_a_skipped_layer_group_passes_the_second_gpu_level_by() -> None:
 
 
 def test_four_levels_with_the_record_codec() -> None:
-    from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as lm
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as lm
     from tensorrt_llm.bindings import DataType
 
     tokens, layers, index_layers, blocks = 64, (0, 1, 2, 3, 4, 5), (0, 2, 5), 3

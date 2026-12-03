@@ -63,20 +63,18 @@ from test_level_mix_capacity import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression.level_policy import FirstLastNPolicy, KvLevelPolicy
-from tensorrt_llm._torch.kv_cache_compression.level_policy.level_api import GPU_HI, GPU_LO
-from tensorrt_llm._torch.kv_cache_compression.cold_page.cold_page import ColdPage
-from tensorrt_llm._torch.kv_cache_compression.level_method import NOTE_HOOKS
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import FirstLastNPolicy, KvLevelPolicy
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_api import GPU_HI, GPU_LO
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.cold_page import ColdPage
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import NOTE_HOOKS
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_api, level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import append_kv_cache_iteration_stats
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.llmapi.llm_args import (
-    AgeOutLevelConfig,
     ColdPageQuantizationCompressionConfig,
     FirstLastNLevelConfig,
     KvCacheConfig,
-    LeastRecentlySelectedLevelConfig,
 )
 from tensorrt_llm.runtime import kv_cache_manager_v2 as native_kv
 
@@ -117,8 +115,6 @@ METHODS = {
     "first_last_n": lambda family: FirstLastNLevelConfig(
         first_n=C.FAMILIES[family].kept, last_n=C.FAMILIES[family].kept
     ),
-    "age_out": lambda family: AgeOutLevelConfig(max_age_steps=1),
-    "least_recently_selected": lambda family: LeastRecentlySelectedLevelConfig(),
 }
 #: (family, GPU KV budget in tokens, max_seq_len): both target manager classes and Kimi K3's, budgets from "the
 #: longest request is a small part" to "the longest request is the whole budget".
@@ -144,8 +140,7 @@ ONLY_THE_FORMAT = {"k3": {"low_format": "raw"}}
 
 
 def _methods_of(family):
-    # The selection of sparse attention exists on the two sparse classes only.
-    return [name for name in METHODS if name != "least_recently_selected" or family in ("glm52", "dsv4")]
+    return list(METHODS)
 
 
 def _shares(manager):
@@ -276,23 +271,6 @@ def test_the_verifiers_case_of_the_longest_request(log):
         assert fit["fits"] and fit["rebuilds"] >= 1 and fit["gpu_lo_share"] < fit["planned_gpu_lo_share"]
         (said,) = log.having("Level-mix default shares: ")
         assert f"gpu.lo's default share is {fit['gpu_lo_share']:.4f} of the GPU KV budget, not the planned" in said
-    finally:
-        C.method_of(manager).shutdown()
-        manager.shutdown()
-
-
-@needs_gpu
-def test_the_reader_scratch_slots_are_part_of_the_longest_request(monkeypatch, log):
-    """Read through the ``direct`` connection the DSA reader takes scratch slots from the level-0 pool, and the
-    longest request is sized beside them: the default shares still let the configuration's longest request in."""
-    monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", "direct")
-    main, manager = _built_alone("glm52", "first_last_n", 16384, 2048)
-    try:
-        mover = manager._level_mix_mover
-        assert mover.reader.read_mode == "direct" and mover.level0_scratch_slots >= 1
-        assert manager.level_mix_request_limit() == 2048 == main.longest
-        assert manager._level_mix_default_fit["fits"]
-        assert _admits(manager, "glm52", 2048, 2)
     finally:
         C.method_of(manager).shutdown()
         manager.shutdown()

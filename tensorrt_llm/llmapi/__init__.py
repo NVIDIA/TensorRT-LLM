@@ -12,7 +12,7 @@ from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .llm import LLM, RequestOutput
 # yapf: disable
-from .llm_args import (AgeOutLevelConfig, AttentionDpConfig, AutoDecodingConfig,
+from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
                        AutoTunerNvMMHConfig, BlockReuseConfig,
                        CacheTransceiverConfig, CalibConfig,
                        CapacitySchedulerPolicy, CheckpointIOPolicy,
@@ -26,7 +26,7 @@ from .llm_args import (AgeOutLevelConfig, AttentionDpConfig, AutoDecodingConfig,
                        EncodeExtraInputSpec, ExecutorMemoryType,
                        FirstLastNLevelConfig, KvCacheConfig, KVEventsConfig,
                        KvLevelMethodConfig, KvLevelMixConfig,
-                       LeastRecentlySelectedLevelConfig, LlmArgs, LoraConfig,
+                       LlmArgs, LoraConfig,
                        MambaStateConfig,
                        MemoryMonitorConfig, MiniMaxM3SparseAttentionConfig,
                        MoeConfig, MTPDecodingConfig, MultimodalConfig,
@@ -121,8 +121,6 @@ __all__ = [
     # their cache levels (kv_cache_config.level_mix).
     'KvLevelMethodConfig',
     'FirstLastNLevelConfig',
-    'LeastRecentlySelectedLevelConfig',
-    'AgeOutLevelConfig',
     'KvLevelMixConfig',
     'PrometheusMetricsConfig',
     'PromptTokenCacheConfig',

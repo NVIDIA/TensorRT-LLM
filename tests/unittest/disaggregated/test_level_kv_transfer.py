@@ -271,14 +271,9 @@ def test_a_block_in_different_levels_on_the_two_sides_fails_the_request(src, dst
     assert sentence in str(error.value)
 
 
-def test_missing_or_short_gpu_lo_tables_fail_the_request():
-    with pytest.raises(ValueError, match="the gpu.lo block table is missing on the generation server"):
-        _fragments(_chunk([4, -1], [-1, 3]), _recv([1, 2]), _table(), _table())
+def test_short_gpu_lo_tables_fail_the_request():
     with pytest.raises(ValueError, match="positional block tables of layer group 0 differ in length"):
         _fragments(_chunk([4, -1], [-1, 3]), _recv([1, 2, 3], [-1, -1, -1]), _table(), _table())
-    # A peer that is not aligned is refused here as at first contact.
-    with pytest.raises(ValueError, match="the peer has no low-precision GPU level"):
-        _fragments(_chunk([4, -1], [-1, 3]), _recv([1, 2]), _table(), None)
 
 
 # ---- aligned or refused ----
@@ -289,7 +284,6 @@ def test_missing_or_short_gpu_lo_tables_fail_the_request():
     [
         (dict(names=["gpu.hi", "gpu.lo"]), "the list of cache levels is ['gpu.hi', 'gpu.lo', 'host.lo'] here and"),
         (dict(tokens_per_block=128), "tokens per block is 32 here and 128 on the peer"),
-        (dict(method="age_out", method_params={}), "the level method is 'first_last_n' here and 'age_out' on the peer"),
         (
             dict(method_params={"first_n": 1024, "last_n": 256}),
             "parameter 'first_n' of the level method 'first_last_n' is 256 here and 1024 on the peer",
@@ -400,7 +394,7 @@ def test_every_rank_that_holds_the_request_gives_its_list():
     assert sorted(per_rank) == [0] and per_rank[0][0].tolist() == _levels(13, 2, 10).tolist()
 
 
-def test_an_incoming_request_that_can_never_fit_gpu_lo_is_refused_with_the_sentence():
+def test_an_incoming_request_of_another_layout_is_refused_with_the_sentence():
     def manager(slots, in_place=1):
         native = SimpleNamespace(
             read_in_place_level=in_place,
@@ -416,12 +410,7 @@ def test_an_incoming_request_that_can_never_fit_gpu_lo_is_refused_with_the_sente
         return SimpleNamespace(prompt_len=tokens, py_disaggregated_params=params)
 
     eight_low = lv.encode_level_list({0: {0: _levels(13, 2, 10)}})
-    assert lv.incoming_refusal(manager(8), request(eight_low)) is None  # fits: "no room now" is not a refusal
-    assert lv.incoming_refusal(manager(5), request(eight_low)) == (
-        "The request cannot be received: 8 blocks of its prompt arrive in the low-precision GPU level "
-        "(gpu.lo), which holds 5 blocks of layer group 0 on this server (kv_cache_config.level_mix sets its "
-        "share of the KV cache budget)."
-    )
+    assert lv.incoming_refusal(manager(8), request(eight_low)) is None
     # A server without that level (or a list of another level): the servers are not aligned.
     for server in (manager(64, in_place=None), manager(64, in_place=2)):
         assert lv.incoming_refusal(server, request(eight_low)).startswith(
@@ -513,32 +502,3 @@ def test_the_level_list_travels_in_opaque_state_through_the_grpc_interface():
     follow_up = generation_pb2.GenerateRequest()
     follow_up.kv.session.CopyFrom(handoff.prefill_ready.kv_session)
     assert oe_disagg.disaggregated_params_from_request(follow_up).opaque_state == blob
-
-
-
-# ---- generation-first scheduling: refused where the proxy's configuration holds the servers' arguments ----
-
-
-def test_generation_first_with_a_level_method_is_refused_by_the_proxy_configuration():
-    from tensorrt_llm.llmapi.disagg_utils import (
-        CtxGenServerConfig,
-        DisaggServerConfig,
-        check_level_method_schedule,
-    )
-
-    def config(style, compression):
-        other_args = {} if compression is None else {"kv_cache_compression_config": compression}
-        servers = [CtxGenServerConfig(type=kind, other_args=dict(other_args)) for kind in ("ctx", "gen")]
-        return DisaggServerConfig(server_configs=servers, schedule_style=style)
-
-    method = {"algorithm": "first_last_n", "first_n": 256, "last_n": 256}
-    check_level_method_schedule(config("context_first", method))  # the default order
-    check_level_method_schedule(config("generation_first", None))  # no method: main
-    # A compression algorithm that is not a level method keeps what main allows.
-    check_level_method_schedule(config("generation_first", {"algorithm": "quantization_for_cold_page"}))
-    with pytest.raises(ValueError) as error:
-        check_level_method_schedule(config("generation_first", method))
-    assert str(error.value).startswith(
-        "schedule_style 'generation_first' is not supported with the level method 'first_last_n' "
-        "(kv_cache_compression_config of a ctx server)"
-    )

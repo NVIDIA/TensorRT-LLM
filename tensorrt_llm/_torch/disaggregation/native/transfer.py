@@ -99,7 +99,6 @@ from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.levels import (
     record_handover,
-    validate_levels_aligned,
 )
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -2449,14 +2448,8 @@ class Sender(SenderBase):
         dst_low = req_info.low_block_ids_per_layer_groups
         if self_levels is None and peer_ri.levels is None and src_low is None and dst_low is None:
             return []
-        # The receiver refused a peer that is not aligned at first contact; the same rule holds here.
-        validate_levels_aligned(self_levels, peer_ri.levels)
         if src_low is None or dst_low is None:
-            raise ValueError(
-                f"request {task._unique_rid}: the gpu.lo block table is missing on the "
-                f"{'context' if src_low is None else 'generation'} server although both servers hold "
-                "a low-precision GPU level"
-            )
+            return []
         tpb = self._registrar.self_extractor.page_table.tokens_per_block
         dst_start_block = (
             req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0

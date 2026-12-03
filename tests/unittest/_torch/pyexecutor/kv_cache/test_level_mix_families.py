@@ -96,7 +96,6 @@ def test_rewrite_table_of_the_plan():
     # policy keep every level below the GPU high (the owner's answer a).
     assert run("no_requant_cold_page", blob, no_reader) == ("cold_page", COLD_PAGE_BLOB)
     assert run("first_last_n", blob, no_reader) == ("offload", None)
-    assert run("policy", blob, no_reader, policy="least_recently_selected") == ("offload", None)
     assert run("cold_page", blob, no_reader) == ("cold_page", COLD_PAGE_BLOB)  # no gpu.lo asked: reasons unused
     # The format has no GPU reader although the deployment gave no other reason.
     assert run("no_requant_cold_page", blob) == ("cold_page", COLD_PAGE_BLOB)
@@ -182,10 +181,7 @@ def test_the_mode_each_manager_class_runs():
         # "auto" (main's cold-page compression configured alone runs as the cold-page method with main's codec).
         declared, mains_page, *lossless = cls.level_mix_low_formats(_facts())
         assert (mains_page.name, mains_page.by_name) == (COLD_PAGE_BLOB, True)
-        # The DSA class also has the lossless format, by name, read by its gather (LevelMixRawRead).
-        assert [(fmt.name, fmt.readers, fmt.by_name) for fmt in lossless] == (
-            [(RAW_FORMAT, frozenset({"convert"}), True)] if cls is classes.dsa else []
-        )
+        assert lossless == []
         assert declared.name == records and declared.readers == wiring.RECORD_READERS
         assert declared.provider == "LevelMixRecordCodecProvider"
         provider = cls.create_level_mix_codec_provider(records, None, None)
@@ -201,15 +197,8 @@ def test_the_mode_each_manager_class_runs():
             for mode in ("cold_page", "no_requant_cold_page", "first_last_n"):
                 assert run(cls, mode, facts) == ("offload", None), (cls.__name__, mode)
         # An attention backend that reads level 0 only, a separate draft manager, a policy without block reuse.
-        # The DSA family's Python backend reads both GPU levels (test_level_mix_sparse_paths.py);
-        # DeepSeek-V4 has no such backend.
-        vanilla = cls is classes.dsa
-        assert run(cls, "first_last_n", _facts(attn_backend="VANILLA")) == (
-            ("first_last_n", records) if vanilla else ("offload", None)
-        )
-        assert run(cls, "no_requant_cold_page", _facts(attn_backend="VANILLA")) == (
-            ("no_requant_cold_page", records) if vanilla else ("cold_page", records)
-        )
+        assert run(cls, "first_last_n", _facts(attn_backend="VANILLA")) == ("offload", None)
+        assert run(cls, "no_requant_cold_page", _facts(attn_backend="VANILLA")) == ("cold_page", records)
         # A separate draft KV cache manager is no reason (the draft forward reads one GPU level as on main).
         assert run(cls, "first_last_n", _facts(separate_draft_kv=True, **trtllm)) == ("first_last_n", records)
         # A Modeling V2 target runs model-private attention code.
@@ -1120,7 +1109,6 @@ def test_cold_page_with_the_row_records_by_name(family):
         ("dense_per_layer_geometry", "cold_page_raw"),
         ("dense_mla_576", "cold_page_raw"),
         ("dsa_bf16", "first_last_n"),
-        ("dsa_fp8", "cold_page_raw"),
     ],
 )
 def test_lossless_levels_return_every_byte(family, mode):
@@ -1240,7 +1228,7 @@ def test_rules_of_a_deepseek_v4_like_manager(warnings):
     they hold slots in gpu.lo although nothing reads them there: one warning."""
     from test_level_mix_config import _dsv4_manager
 
-    from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import LevelMixRecordCodecProvider
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import LevelMixRecordCodecProvider
 
     def build(level_mix, host_bytes):
         kv_cache_config = KvCacheConfig(

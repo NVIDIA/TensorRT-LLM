@@ -55,11 +55,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.attention.backends.interface import (
-    AttentionForwardArgs,
-    AttentionInputType,
-)
-from tensorrt_llm._torch.kv_cache_compression.level_mix_dsv4_record_codec import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_record_codec import (
     COMPRESS_ROLE,
     INDEXER_ROLE,
     RECORD_BYTES,
@@ -69,7 +65,7 @@ from tensorrt_llm._torch.kv_cache_compression.level_mix_dsv4_record_codec import
     decode_dsv4_records,
     dsv4_codec_states,
 )
-from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import LEVEL_MIX_ENV
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import LEVEL_MIX_ENV
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
     KIND_GATHER,
     LEVEL_MIX_CHECK_ENV,
@@ -81,15 +77,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
 )
 from tensorrt_llm._utils import prefer_pinned
 
-from ..dsa.level_mix import LevelMixBatch, _log_once
-from ..offload import NVFP4_SCRATCH_TAIL_ROWS
-from .params import DEEPSEEK_V4_SPARSE_RATIO, DeepseekV4AttentionType
+from .level_mix_dsa_read import LevelMixBatch, _log_once
 
 if TYPE_CHECKING:
-    from ...trtllm import TrtllmAttention
-    from ..dsa.indexer import Indexer
-    from .cache_manager import DeepseekV4CacheManager
-    from .metadata import DeepseekV4TrtllmAttentionMetadata
+    from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import DeepseekV4CacheManager
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.metadata import DeepseekV4TrtllmAttentionMetadata
 
 __all__ = [
     "Dsv4LevelMixBatch",
@@ -304,6 +299,7 @@ class Dsv4LevelMixRead(LevelMixReader):
         Row of compressed position ``p`` of a block whose (scaled) page index is ``page``:
         ``page * rows_per_block + p % rows_per_block``, the arithmetic of ``deepseek_v4_local_to_global_indices``.
         """
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
         view = self._level0_rows.get(layer_idx)
         if view is None:
             buffer = manager.get_buffers(layer_idx, DeepseekV4AttentionType.COMPRESS)
@@ -587,6 +583,7 @@ def gather_two_level_rows(
 
 def _alloc_scratch(num_rows: int, device: torch.device) -> torch.Tensor:
     """FP8 scratch of ``num_rows`` rows plus the zeroed tail of one FMHA KV tile (see the NVFP4 scratch)."""
+    from tensorrt_llm._torch.attention.backends.sparse.offload import NVFP4_SCRATCH_TAIL_ROWS
     scratch = torch.empty(
         (num_rows + NVFP4_SCRATCH_TAIL_ROWS, ROW_DIM), dtype=torch.float8_e4m3fn, device=device
     )
@@ -716,25 +713,6 @@ class Dsv4LevelMixBatch(LevelMixBatch):
     # ---- attention, direct read: generation rows are read where they lie ----------------------------------------
 
 
-    def _count_generation_selection(
-        self, attention: "TrtllmAttention", local_indices: torch.Tensor, requests: torch.Tensor
-    ) -> None:
-        """Note the blocks the indexer's selection of a generation step names, for the level policy that asked
-        (``LevelMixBatch.count_selection``: one counter per (generation row's request, block)).
-
-        Only the layers whose rows the indexer selects (compression ratio 4) are counted: a ratio-128 layer
-        attends to every compressed row of the request, which says nothing about which blocks are hot.
-        """
-        if self._selection_counts is None or int(attention.compress_ratio) != DEEPSEEK_V4_SPARSE_RATIO:
-            return
-        layer_id = int(
-            self.manager._layer_attn_to_layer_id[attention.layer_idx, DeepseekV4AttentionType.COMPRESS]
-        )
-        self.count_selection(
-            requests - self._step_num_contexts, local_indices, self.reader.layout.rows_per_block[layer_id]
-        )
-
-
     # ---- attention: the selected compressed rows ----------------------------------------------------------------
 
     def gather_rows(
@@ -762,6 +740,8 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         Returns:
             ``global_indices``.
         """
+        from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
         self._deferred = None
         self._python_forward()
         manager = metadata.kv_cache_manager
@@ -791,7 +771,6 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         # Drop the layer before's scratch first, so the allocator can reuse it (see the NVFP4 path).
         metadata.nvfp4_compress_fp8_scratch = None
         if is_generation:
-            self._count_generation_selection(attention, local_indices, requests)
             request_count = metadata.num_seqs
             # Scratch row of pair (query row, selected position) is the pair's own number.
             scratch = self._generation_scratch(ratio, num_rows * width, local_indices.device)
@@ -834,6 +813,7 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         The layers of a ratio fill and read it one after the other. It grows when a step needs more rows; a
         step that is being captured into a CUDA graph and needs more gets a scratch of its own.
         """
+        from tensorrt_llm._torch.attention.backends.sparse.offload import NVFP4_SCRATCH_TAIL_ROWS
         scratches = self.__dict__.setdefault("_generation_scratches", {})
         scratch = scratches.get(ratio)
         if scratch is None or scratch.shape[0] < rows + NVFP4_SCRATCH_TAIL_ROWS:
@@ -952,6 +932,7 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         Raises:
             RuntimeError: A sampled row differs from its reference.
         """
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
         manager = metadata.kv_cache_manager
         layout = self.reader.layout
         layer_idx = attention.layer_idx
@@ -971,7 +952,7 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         level0_rows = self.reader.level0_rows(manager, layer_idx)
         pool = self.reader.pool_bytes()
         if self._check_tables is None:
-            from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import _Tables
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import _Tables
 
             self._check_tables = _Tables(pool.device)
         slots_of: dict = {}
@@ -1019,6 +1000,7 @@ class Dsv4LevelMixBatch(LevelMixBatch):
 
     def indexer_key_view(self, indexer: "Indexer", metadata: "DeepseekV4TrtllmAttentionMetadata") -> torch.Tensor:
         """The layer's indexer keys in the read-in-place level, ``[slots, rows per block, 1, bytes per row]``."""
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType
         manager = metadata.kv_cache_manager
         layer_id = int(
             manager._layer_attn_to_layer_id[indexer.layer_idx, DeepseekV4AttentionType.INDEXER_COMPRESS]

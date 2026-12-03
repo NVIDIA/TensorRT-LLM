@@ -16,7 +16,7 @@ TODAY'S SPELLING ONLY: the registry of this module (:func:`register_level_policy
 :func:`create_level_policy`) is what the level-mix runtime of a manager creates its policy from when a layout
 is written in ``kv_cache_config.level_mix.mode`` / ``policy`` with no ``kv_cache_compression_config``. Built
 in: ``none`` (the base class: pages change level only under memory pressure), ``first_last_n`` (mixed
-precision), ``least_recently_selected`` (the hot / cold method) and ``wait_for_gpu_lo_room`` (an opt-in
+precision) and ``wait_for_gpu_lo_room`` (an opt-in
 admission rule); ``policy: {name: registered, key: <name>, params: {...}}`` names a class registered from
 outside. The registry and the runtime's own driver go when today's spelling becomes an alias of the method
 object: do not write a new method against them.
@@ -26,7 +26,6 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .base import AdmissionInfo, KvLevelPolicy, PressureEvent, StepInfo
 from .first_last_n import FirstLastNPolicy
-from .least_recently_selected import LeastRecentlySelectedPolicy, SelectionSource
 from .level_api import (
     GPU_HI,
     GPU_LO,
@@ -41,7 +40,6 @@ from .level_api import (
     TransferResult,
     request_id_of,
 )
-from .reuse_wait import WaitForLowGpuRoomPolicy
 
 __all__ = [
     "GPU_HI",
@@ -52,17 +50,14 @@ __all__ = [
     "FirstLastNPolicy",
     "KvLevelPolicy",
     "LayerGroupInfo",
-    "LeastRecentlySelectedPolicy",
     "LevelApi",
     "LevelInfo",
     "ManagerLevelApi",
     "PageStatus",
     "PoolGroupInfo",
     "PressureEvent",
-    "SelectionSource",
     "StepInfo",
     "TransferResult",
-    "WaitForLowGpuRoomPolicy",
     "create_level_policy",
     "level_policy_cells",
     "level_policy_class",
@@ -165,10 +160,4 @@ register_level_policy(
     "first_last_n",
     lambda policy_config, *, selection_source=None, **kwargs: FirstLastNPolicy(policy_config, **kwargs),
     FirstLastNPolicy,
-)
-register_level_policy("least_recently_selected", LeastRecentlySelectedPolicy)
-register_level_policy(
-    "wait_for_gpu_lo_room",
-    lambda policy_config, *, selection_source=None, **kwargs: WaitForLowGpuRoomPolicy(policy_config, **kwargs),
-    WaitForLowGpuRoomPolicy,
 )

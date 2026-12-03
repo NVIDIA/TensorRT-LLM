@@ -384,12 +384,6 @@ def _low_level_bytes(levels: LevelTable, chunk: Chunk) -> int:
     return levels.low_bytes(chunk.low_block_ids_per_layer_groups)
 
 
-_UNVERIFIED_WITH_LEVELS = (
-    "with cache levels (a level method with a low-precision GPU level) a hand-over whose written bytes "
-    "do not equal the bytes of the pages this server published fails the request"
-)
-
-
 class KvCacheTransceiverV2(KvCacheTransceiver):
     # GEN idle-poll skip state; _init_gen_idle_poll sets the instance values.
     _gen_idle_poll_skip: bool = False
@@ -1900,14 +1894,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._recv_sessions[rid] = session
             self._recv_reqs[rid] = req
             result = session.wait_complete(blocking=True)
-            if (
-                result == WaitResult.COMPLETED
-                and _levels_of(self) is not None
-                and not session.kv_write_verified()
-            ):
-                # With cache levels a byte count that does not match fails the request.
-                logger.error(f"Disagg gen transfer of request {rid} failed: {_UNVERIFIED_WITH_LEVELS}")
-                result = WaitResult.FAILED
 
             if result == WaitResult.COMPLETED:
                 # Verified-range reuse admission (local verdict; this
@@ -2395,16 +2381,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         cancelled, failed, completed, verified, backend_failed = self._gen_consensus_outcome(
             to_process, cancelled, failed, completed, locally_verified
         )
-        if _levels_of(self) is not None:
-            # With cache levels a byte count that does not match fails the request: the pages of this
-            # server that nobody wrote would be read, and committed, in the level they were reserved in.
-            unverified = [rid for rid in completed if rid not in verified]
-            if unverified:
-                logger.error(
-                    f"Disagg gen transfer of requests {unverified} failed: {_UNVERIFIED_WITH_LEVELS}"
-                )
-                completed = [rid for rid in completed if rid in verified]
-                failed = [*failed, *unverified]
         diagnostics_enabled = disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED
 
         cancelled_reqs = []

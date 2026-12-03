@@ -33,7 +33,7 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_read, level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
@@ -204,7 +204,7 @@ class _Dsa:
         """One generation row per layer through the two-level read state of a real metadata: every selected
         row is the bytes written (a block in gpu.hi) or the dequantized record (a block in gpu.lo). Returns the
         rows read from (gpu.hi, gpu.lo)."""
-        from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+        from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
 
         metadata = metadata if metadata is not None else self.metadata()
         self.kept = metadata  # a reader counts the rows of the read states that still exist
@@ -239,7 +239,7 @@ class _Dsa:
     def read_one_level(self, metadata=None):
         """One generation row through main's read (no two-level state): every selected row of layer 0 is the
         bytes written. Returns the rows read."""
-        from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+        from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
         from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import (
             transform_local_topk_and_prepare_pool_view,
         )
@@ -308,10 +308,10 @@ class _Dsv4:
         compressed row is the bytes written (a block in gpu.hi) or the record codec's decode of its record (a
         block in gpu.lo). Returns the rows read from (gpu.hi, gpu.lo)."""
         from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
-        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+        from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType as A
         from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
-        from tensorrt_llm._torch.kv_cache_compression.level_mix_dsv4_record_codec import decode_dsv4_records
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_record_codec import decode_dsv4_records
 
         manager, reader, helpers = self.manager, self.reader, self.helpers
         layout = reader.layout
@@ -799,7 +799,7 @@ def test_two_dsa_managers_and_a_draft_manager_read_their_own_rows(monkeypatch):
     built beside A's settings (one GPU level). Then the process-wide variables say "off" and a read variable
     nobody can ask. Every metadata created NOW reads its own manager's rows, byte for byte: A and C both
     levels through the connection each was attached with, B and D one level as on main."""
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
     from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 
     a = b = c = d = None

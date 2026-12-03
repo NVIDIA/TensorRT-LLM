@@ -48,8 +48,8 @@ from test_level_mix_modes import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_dsv4_record_codec as dsv4_codec
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_record_codec as dsv4_codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import LevelMixSettings, build_level_plan
@@ -278,7 +278,6 @@ def test_the_option_is_on_by_default(monkeypatch):
         {"mode": "no_requant_cold_page"},
         {"mode": "first_last_n"},
         {"mode": "first_last_n", "host_lo_fraction": 1.0},
-        {"mode": "policy", "policy": {"name": "least_recently_selected"}},
     ):
         assert wiring.read_level_mix_switch(kv(level_mix)).gpu_lo_only_read_in_place is True
         level_mix_switch.apply_level_mix_config(None, reset=True)
@@ -496,9 +495,9 @@ def test_deepseek_v4_default_routes_and_reuse(native_builds):
     with one conversion and never through gpu.lo; a history page goes gpu.hi -> gpu.lo (converted once) -> host
     (plain copy). A request that reuses the prompt reads its history in gpu.lo and gets its sliding-window pages
     back in gpu.hi byte for byte."""
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
 
-    A = lm.DeepseekV4AttentionType
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType as A
     manager = _dsv4_manager(
         _dsv4_kv({"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.04}), codec.LevelMixRecordCodecProvider()
     )

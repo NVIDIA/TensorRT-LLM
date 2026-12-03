@@ -12,7 +12,6 @@ from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from ..interface import AttentionForwardArgs, AttentionInputType
 from . import inline_scale_kv
 from .dsa import DSAtrtllmAttentionMetadata
-from .dsa.level_mix import level_mix_of
 from .flashinfer_utils import (
     SPARSE_MLA_SPLIT_KV_TILE,
     allocate_sparse_mla_split_workspace,
@@ -72,36 +71,6 @@ def _latent_append(
         latent_rows,
         page_size=metadata._cached_tokens_per_block,
     )
-
-
-def _gather_two_level_rows(
-    attn,
-    metadata: DSAtrtllmAttentionMetadata,
-    level_mix,
-    local_topk: torch.Tensor,
-    forward_args: AttentionForwardArgs,
-    is_generation: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Level-mix: the selected inline-scale rows of both GPU cache levels as pages the kernel reads.
-
-    Returns:
-        ``(indices, pages)``: ``[query rows, topk]`` int32 rows of ``pages`` (-1 for none), and
-        ``[pages, tokens_per_block, TOKEN_BYTES]`` uint8 (whole pages; the rows past the gathered ones
-        are zero and no index names them).
-    """
-    indices = level_mix.gather_rows(attn, metadata, local_topk, forward_args, is_generation)
-    rows = level_mix.gathered_rows
-    if rows is None:
-        raise RuntimeError("Level-mix read: the gather prepared no rows for the FlashInfer DSA FMHA")
-    rows = rows.view(torch.uint8).reshape(-1, inline_scale_kv.TOKEN_BYTES)
-    page_rows = metadata.kv_cache_manager.tokens_per_block
-    num_pages = -(-rows.shape[0] // page_rows)
-    if rows.shape[0] == num_pages * page_rows:
-        pages = rows
-    else:
-        pages = rows.new_zeros((num_pages * page_rows, inline_scale_kv.TOKEN_BYTES))
-        pages[: rows.shape[0]].copy_(rows)
-    return indices, pages.view(num_pages, page_rows, inline_scale_kv.TOKEN_BYTES)
 
 
 def run_flashinfer_sparse_mla(
@@ -191,16 +160,6 @@ def run_flashinfer_sparse_mla(
     if not topk_indices_global.is_contiguous():
         topk_indices_global = topk_indices_global.contiguous()
     topk = topk_indices_global.shape[-1]
-    kv_pool = None
-    level_mix = level_mix_of(metadata)
-    if level_mix is not None:
-        # Level-mix: the indices are the request-local positions (DSATrtllmAttention.sparse_attn_predict
-        # left the gather to this function, which has just appended the step's rows). Every selected
-        # inline-scale row is copied from the GPU cache level its block is in into scratch rows, and
-        # the kernel reads those rows as pages.
-        topk_indices_global, kv_pool = _gather_two_level_rows(
-            attn, metadata, level_mix, topk_indices_global, forward_args, is_generation
-        )
 
     out_view = output.view(num_tokens, attn.num_heads, kv_lora_rank)
     out_lse = torch.empty(num_tokens, attn.num_heads, dtype=torch.float32, device=q.device)
@@ -218,7 +177,7 @@ def run_flashinfer_sparse_mla(
 
     get_sparse_mla_op()(
         q_view.contiguous(),
-        _inline_scale_pool_paged(metadata) if kv_pool is None else kv_pool,
+        _inline_scale_pool_paged(metadata),
         topk_indices_global,
         out_view,
         out_lse,

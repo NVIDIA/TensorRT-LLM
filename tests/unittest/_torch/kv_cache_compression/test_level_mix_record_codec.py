@@ -15,7 +15,7 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as lm
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as lm
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 

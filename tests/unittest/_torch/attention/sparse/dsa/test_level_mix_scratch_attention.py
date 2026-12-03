@@ -19,10 +19,10 @@ import pytest
 import torch
 from utils.util import skip_pre_blackwell
 
-from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
 from tensorrt_llm._torch.attention.backends.sparse.dsa import metadata as dsa_metadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_read as lm_read
 
 from .. import test_sparse_mla_forward as unified

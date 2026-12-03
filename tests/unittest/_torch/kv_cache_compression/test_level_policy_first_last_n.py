@@ -16,8 +16,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tensorrt_llm._torch.kv_cache_compression import level_policy
-from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_methods as level_policy
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
     AdmissionInfo,
     BlockInfo,
     FirstLastNPolicy,
@@ -26,7 +26,6 @@ from tensorrt_llm._torch.kv_cache_compression.level_policy import (
     PressureEvent,
     StepInfo,
     TransferResult,
-    WaitForLowGpuRoomPolicy,
     create_level_policy,
     level_policy_class,
     level_policy_transitions,
@@ -552,65 +551,9 @@ def test_a_policy_that_reads_a_block_counter_needs_one_registered():
     Reader(base_config("reader")).bind_level_api(api)
 
 
-def test_the_opt_in_admission_policy_waits_for_room_in_gpu_lo():
-    """Nothing waits by default (the base class answers True). A user who names this policy has a new request
-    wait while gpu.lo cannot take the low-precision history it reuses and other requests read their pages there."""
-    api = FakeLevelApi(levels=("gpu.hi", "gpu.lo", "host.hi", "host.lo"))
-    slot = 100
-
-    def levels(layer_group=None, free=0, evictable=0):
-        from tensorrt_llm._torch.kv_cache_compression.level_policy import PoolGroupInfo
-
-        return tuple(
-            LevelInfo(
-                name=name, index=index, hardware=name.split(".")[0], precision=name.split(".")[1],
-                is_device=name.startswith("gpu"), read_in_place=name == "gpu.lo",
-                quota_bytes=8 * slot, free_bytes=free * slot, evictable_bytes=evictable * slot,
-                pool_groups=(PoolGroupInfo(0, (0,), slot, 8, free, evictable),),
-            )
-            for index, name in enumerate(api.names)
-        )
-
-    policy = WaitForLowGpuRoomPolicy(base_config("wait_for_gpu_lo_room"))
-    policy.bind_level_api(api)
-    request = api.add_request(1, blocks=4)
-    reuse = AdmissionInfo(prompt_tokens=640, reused_tokens_by_level={"host.lo": 5 * TOKENS_PER_BLOCK, "host.hi": 640})
-    api.levels = lambda layer_group=None: levels(free=2, evictable=1)
-    assert policy.on_admission(request, reuse) is False  # 5 blocks, room for 3, 5 locked by others
-    assert policy.on_admission(request, AdmissionInfo(640, {"host.hi": 640})) is True  # high pages return to gpu.hi
-    assert policy.on_admission(request, AdmissionInfo(640, {"gpu.lo": 640})) is True  # already where they are read
-    api.levels = lambda layer_group=None: levels(free=3, evictable=2)
-    assert policy.on_admission(request, reuse) is True
-    api.levels = lambda layer_group=None: levels(free=0, evictable=8)
-    assert policy.on_admission(request, reuse) is True  # nothing is locked there: waiting would not help
-    assert policy.stats() == {"admission_waited_requests": 1, "admission_wait_passes": 1}
-    with pytest.raises(ValueError, match=r"needs level\(s\) \['gpu.lo'\]"):
-        WaitForLowGpuRoomPolicy(base_config("wait")).bind_level_api(FakeLevelApi(levels=("gpu.hi", "host.lo")))
-
-
 # ---------------------------------------------------------------------------------------------
 # The registry: a policy from outside is one class and one call
 # ---------------------------------------------------------------------------------------------
-
-
-def test_create_level_policy():
-    assert create_level_policy(SimpleNamespace(name="none")) is None
-    policy = create_level_policy(
-        first_last_n_config(first_n=256), pretrained_config="cfg", model_engine="engine"
-    )
-    assert type(policy) is FirstLastNPolicy
-    assert (policy.first_n, policy.pretrained_config, policy.model_engine) == (256, "cfg", "engine")
-    # The manager hands every factory what it knows of the selection; this policy does not use it.
-    assert type(create_level_policy(first_last_n_config(), selection_source=object())) is FirstLastNPolicy
-    built_in = ["first_last_n", "least_recently_selected", "none", "wait_for_gpu_lo_room"]
-    assert level_policy.registered_level_policies() == built_in
-    assert level_policy_class("none") is KvLevelPolicy and level_policy_class("first_last_n") is FirstLastNPolicy
-    with pytest.raises(ValueError) as error:
-        create_level_policy(SimpleNamespace(name="newest_first"))
-    assert str(error.value) == (
-        "level_mix.policy names 'newest_first', which is not a registered level policy; registered: "
-        f"{built_in}."
-    )
 
 
 def test_register_level_policy():

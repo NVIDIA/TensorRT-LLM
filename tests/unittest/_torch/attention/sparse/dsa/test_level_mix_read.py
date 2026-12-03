@@ -16,11 +16,11 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer, IndexerParams
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_read as lm_read
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_version
 

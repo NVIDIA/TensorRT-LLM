@@ -659,11 +659,10 @@ def base_default_cells(levels: Sequence[MatrixLevel], precision_list: bool) -> D
     return cells
 
 
-#: The cell the two built-in algorithms define, for a plan that is built without their classes at hand
-#: (``FirstLastNPolicy.requires_transfers``, ``LeastRecentlySelectedPolicy.requires_transfers``).
+#: The cell the built-in algorithm defines, for a plan that is built without its class at hand
+#: (``FirstLastNPolicy.requires_transfers``).
 BUILT_IN_POLICY_CELLS = {
     "first_last_n": {("gpu.hi", "gpu.lo"): "algorithm"},
-    "least_recently_selected": {("gpu.hi", "gpu.lo"): "algorithm"},
 }
 
 

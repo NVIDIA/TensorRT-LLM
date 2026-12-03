@@ -6000,11 +6000,11 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "sliding-window layer keeps the same tokens (its window is this value plus "
         "one, with the same sink pages): the high layers would share that layer's "
         "page group, which the cold-page codec cannot split.")
-    keep_quantized_on_gpu: bool = Field(
+    cold_page_v2: bool = Field(
         default=False,
         status="prototype",
         description=
-        "True: under GPU memory pressure, quantize full committed pages into a "
+        "True (cold page v2): under GPU memory pressure, quantize full committed pages into a "
         "low-precision GPU cache level that attention reads in place, instead of "
         "quantizing them on the way to the host. A quantized page is never decoded "
         "back: it moves between the low-precision GPU, host and disk levels by plain "
@@ -6014,11 +6014,11 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "GPU KV cache budget given to the low-precision GPU level.")
 
     @model_validator(mode="after")
-    def validate_keep_quantized_on_gpu(
+    def validate_cold_page_v2(
             self) -> 'ColdPageQuantizationCompressionConfig':
-        if self.keep_quantized_on_gpu and self.mixed_precision_high_window is not None:
+        if self.cold_page_v2 and self.mixed_precision_high_window is not None:
             raise ValueError(
-                "keep_quantized_on_gpu cannot be combined with "
+                "cold_page_v2 cannot be combined with "
                 "mixed_precision_first_n / mixed_precision_last_n.")
         return self
 
@@ -6283,75 +6283,10 @@ class FirstLastNLevelConfig(KvLevelMethodConfig):
                                            last_n=self.last_n)
 
 
-class LeastRecentlySelectedLevelConfig(KvLevelMethodConfig):
-    """The hot / cold method: the blocks sparse attention selected longest ago move to the
-    low-precision GPU level. Needs a sparse attention backend that reports its selection
-    (the DSA family, DeepSeek-V4)."""
-
-    low_levels: ClassVar[Optional[Tuple[str, ...]]] = ("gpu.lo", )
-
-    algorithm: Literal["least_recently_selected"] = Field(
-        default="least_recently_selected")
-    hot_fraction: float = Field(
-        default=0.5,
-        ge=0,
-        le=1,
-        status="prototype",
-        description=
-        "Share of the high-precision GPU level that running requests may hold before the "
-        "method starts to move blocks down.")
-    period: PositiveInt = Field(
-        default=16,
-        status="prototype",
-        description="Generation steps between two rounds of moves.")
-    sample_period: PositiveInt = Field(
-        default=1,
-        status="prototype",
-        description=
-        "Generation steps between two looks at what sparse attention selected.")
-    max_blocks_per_round: PositiveInt = Field(
-        default=64,
-        status="prototype",
-        description="Most blocks moved in one round, over all running requests.")
-    protect_first_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description="Leading tokens of every sequence that never move.")
-    protect_last_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description="Most recent committed tokens of every sequence that never move.")
-
-    def level_mix_policy(self) -> "LevelPolicyConfig":
-        return LeastRecentlySelectedLevelPolicyConfig(
-            hot_fraction=self.hot_fraction,
-            period=self.period,
-            sample_period=self.sample_period,
-            max_blocks_per_round=self.max_blocks_per_round,
-            protect_first_n=self.protect_first_n,
-            protect_last_n=self.protect_last_n)
-
-
-class AgeOutLevelConfig(KvLevelMethodConfig):
-    """Age out: a committed block moves to the low-precision GPU level a number of executor
-    passes after it was committed; the first block and the newest block of a sequence
-    stay. The smallest complete level method (the worked example of the author's guide)."""
-
-    low_levels: ClassVar[Optional[Tuple[str, ...]]] = ("gpu.lo", )
-
-    algorithm: Literal["age_out"] = Field(default="age_out")
-    max_age_steps: PositiveInt = Field(
-        default=64,
-        status="prototype",
-        description=
-        "Executor passes after which a committed block moves to the low-precision GPU level."
-    )
-
-
 KvCacheCompressionConfigType: TypeAlias = Annotated[
     Union[ColdPageQuantizationCompressionConfig,
           TriAttentionKvCacheCompressionConfig, FirstLastNLevelConfig,
-          LeastRecentlySelectedLevelConfig, AgeOutLevelConfig],
+          ],
     Field(discriminator="algorithm"),
 ]
 
@@ -6883,45 +6818,6 @@ class FirstLastNLevelPolicyConfig(LevelPolicyConfig):
         "rewind is kept on top of it.")
 
 
-class LeastRecentlySelectedLevelPolicyConfig(LevelPolicyConfig):
-    """Move the blocks sparse attention selected longest ago to the low-precision GPU level."""
-
-    name: Literal["least_recently_selected"] = Field(
-        default="least_recently_selected",
-        status="prototype",
-        description=
-        "The least-recently-selected level policy. Needs a sparse attention backend that "
-        "reports its selection (DSA).")
-    hot_fraction: float = Field(
-        default=0.5,
-        ge=0,
-        le=1,
-        status="prototype",
-        description=
-        "Share of the high-precision GPU level that running requests may hold before the "
-        "policy starts to move blocks down.")
-    period: PositiveInt = Field(
-        default=16,
-        status="prototype",
-        description="Generation steps between two rounds of moves.")
-    sample_period: PositiveInt = Field(
-        default=1,
-        status="prototype",
-        description="Generation steps between two looks at what sparse attention selected.")
-    max_blocks_per_round: PositiveInt = Field(
-        default=64,
-        status="prototype",
-        description="Most blocks moved in one round, over all running requests.")
-    protect_first_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description="Leading tokens of every sequence that never move.")
-    protect_last_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description="Most recent committed tokens of every sequence that never move.")
-
-
 class RegisteredLevelPolicyConfig(LevelPolicyConfig):
     """A level policy added with ``register_level_policy``; nothing is imported by path."""
 
@@ -6940,8 +6836,7 @@ class RegisteredLevelPolicyConfig(LevelPolicyConfig):
 
 
 LevelPolicyConfigType: TypeAlias = Annotated[
-    Union[NoLevelPolicyConfig, FirstLastNLevelPolicyConfig,
-          LeastRecentlySelectedLevelPolicyConfig, RegisteredLevelPolicyConfig],
+    Union[NoLevelPolicyConfig, FirstLastNLevelPolicyConfig, RegisteredLevelPolicyConfig],
     Field(discriminator="name"),
 ]
 

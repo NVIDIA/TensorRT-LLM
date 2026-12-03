@@ -45,9 +45,9 @@ from test_level_mix_capacity import (
 from test_level_mix_config import needs_gpu  # a low GPU level is read by the SM100-family attention paths only
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsa_read as lm_dsa
 from tensorrt_llm._torch.attention.backends.sparse.dsa import metadata as dsa_metadata
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import get_level_mix_reader
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor

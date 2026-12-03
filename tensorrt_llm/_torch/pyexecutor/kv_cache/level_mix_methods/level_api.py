@@ -58,8 +58,8 @@ from typing import (
 import numpy as np
 
 if TYPE_CHECKING:
-    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from ...pyexecutor.llm_request import LlmRequest
+    from ..kv_cache_manager_v2 import KVCacheManagerV2
+    from ...llm_request import LlmRequest
     from .base import KvLevelPolicy
 
 GPU_HI = "gpu.hi"
@@ -433,14 +433,14 @@ class ManagerLevelApi:
         return self._runtime if self._runtime is not None else getattr(self._manager, "_level_mix_mover", None)
 
     def _hooks(self) -> object:
-        from ...pyexecutor.kv_cache.level_mix_api import level_hooks
+        from ..level_mix_api import level_hooks
 
         return level_hooks(self._manager)
 
     @property
     def matrix(self) -> object:
         """The manager's transition matrix (``level_mix_matrix.TransitionMatrix``)."""
-        from ...pyexecutor.kv_cache.level_mix_api import manager_matrix
+        from ..level_mix_api import manager_matrix
 
         return manager_matrix(self._manager)
 
@@ -448,7 +448,7 @@ class ManagerLevelApi:
         """A policy that is bound to a built manager declares a cell it moves pages along: a cell memory
         pressure uses becomes BOTH, a cell nobody defined becomes ALGORITHM. False when it cannot be defined
         (a level is not built, the pair has no conversion, the user's rules set the pair)."""
-        from ...pyexecutor.kv_cache.level_mix_api import define_algorithm_cell
+        from ..level_mix_api import define_algorithm_cell
 
         return define_algorithm_cell(self._manager, src, dst)
 
@@ -608,7 +608,7 @@ class ManagerLevelApi:
 
     def layer_groups(self) -> Tuple[LayerGroupInfo, ...]:
         if self._groups is None:  # fixed once the manager is built
-            from ...pyexecutor.kv_cache.level_mix_api import layer_group_rules
+            from ..level_mix_api import layer_group_rules
 
             self._groups = tuple(LayerGroupInfo(**row) for row in layer_group_rules(self._manager, self.matrix))
         return self._groups

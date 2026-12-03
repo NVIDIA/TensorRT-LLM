@@ -26,8 +26,8 @@ from test_level_mix_config import _dsv4_manager, _kv
 from test_level_mix_modes import TOKENS, _dsv4_finish_context_step, _dsv4_prefill, _dsv4_request
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
     KvLevelPolicy,
     ManagerLevelApi,
     PageStatus,
@@ -35,7 +35,7 @@ from tensorrt_llm._torch.kv_cache_compression.level_policy import (
     register_level_policy,
     unregister_level_policy,
 )
-from tensorrt_llm._torch.kv_cache_compression.level_policy import level_api
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import level_api
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._utils import is_sm_100f

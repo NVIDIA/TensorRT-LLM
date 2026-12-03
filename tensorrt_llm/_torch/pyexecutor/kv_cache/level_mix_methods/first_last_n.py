@@ -15,12 +15,12 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from ..level_method import MIN_DEFAULT_GPU_LO_SHARE, share_left_by_the_longest_request
+from .level_method import MIN_DEFAULT_GPU_LO_SHARE, share_left_by_the_longest_request
 from .base import KvLevelPolicy, StepInfo
 from .level_api import GPU_HI, GPU_LO, RequestRef, TransferResult, request_id_of
 
 if TYPE_CHECKING:
-    from ...pyexecutor.llm_request import LlmRequest
+    from ...llm_request import LlmRequest
 
 #: Steps between two looks at blocks that wait in gpu.hi for another request to release them.
 _SHARED_RETRY_STEPS = 256

@@ -17,8 +17,8 @@ from test_level_mix_capacity import _dsa_manager
 from test_level_mix_config import _kv
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
     FirstLastNPolicy,
     KvLevelPolicy,
     register_level_policy,

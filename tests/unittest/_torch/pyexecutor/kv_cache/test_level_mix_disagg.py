@@ -53,8 +53,8 @@ import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.resource import levels as lv
 from tensorrt_llm._torch.disaggregation.transceiver import _chunk_bytes_by_kind, _low_level_bytes
-from tensorrt_llm._torch.kv_cache_compression.level_policy import ManagerLevelApi
-from tensorrt_llm._torch.kv_cache_compression.level_policy.level_api import GPU_LO, TransferResult
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import ManagerLevelApi
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_api import GPU_LO, TransferResult
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
@@ -436,13 +436,13 @@ def test_a_request_in_both_levels_arrives_in_the_same_levels_with_the_same_bytes
         _shutdown(context_tc, generation_tc, context, generation)
 
 
-def test_a_one_chunk_prompt_goes_level_0_to_level_0_and_a_byte_count_that_differs_fails(monkeypatch, errors):
+def test_a_one_chunk_prompt_goes_level_0_to_level_0_and_a_byte_count_that_differs_is_not_verified(monkeypatch, errors):
     """A prompt of one chunk: the executor starts the hand-over before the method's step end of that pass,
     so every block is in level 0 at the snapshot. It goes as it is, level 0 to level 0 (the allocation of
     the generation server is the product's own: the list names no block for gpu.lo); the method's step end
     that follows moves nothing on the context server; the generation server's own method lowers the blocks
     afterwards. Then a second request of which the context server writes one page less than the generation
-    server published: with cache levels the request fails."""
+    server published: as on main, the request completes unverified and nothing is committed for reuse."""
     context_method, context = _server()
     _, generation = _server()
     context_tc = generation_tc = None
@@ -512,13 +512,9 @@ def test_a_one_chunk_prompt_goes_level_0_to_level_0_and_a_byte_count_that_differ
         source = _context_request(3, prompt, unique_rid)
         prefill_and_snapshot(source)
         target = _generation_request(4, prompt, unique_rid, 3, endpoint, source.py_kv_level_list)
-        del errors[:]
-        assert receive(target) == LlmRequestState.DISAGG_TRANS_ERROR
-        text = "\n".join(errors)
-        assert (
-            "with cache levels (a level method with a low-precision GPU level) a hand-over whose written "
-            "bytes do not equal the bytes of the pages this server published fails the request"
-        ) in text, text
+        # As on main: the request completes unverified, and nothing of it is committed for reuse.
+        assert receive(target) == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert target.py_kv_transfer_verified is False
     finally:
         _shutdown(context_tc, generation_tc, context, generation)
 

@@ -89,10 +89,6 @@ pytestmark = pytest.mark.skipif(
 IN_PROGRESS = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
 COMPLETE = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
 FAILED = LlmRequestState.DISAGG_TRANS_ERROR
-NOT_VERIFIED = (
-    "with cache levels (a level method with a low-precision GPU level) a hand-over whose written bytes do "
-    "not equal the bytes of the pages this server published fails the request"
-)
 
 
 def _unique():
@@ -763,10 +759,10 @@ def test_the_receiving_request_is_suspended_and_resumed_before_the_data_arrives(
         pair.close()
 
 
-def test_a_failed_transfer_releases_the_reserved_pages_and_commits_nothing(monkeypatch, errors):
-    """The context server writes one gpu.lo page less than the generation server published: the request
-    fails (default 6). Its reserved pages of both levels are free again and nothing of it is in the prefix
-    tree; the context server's pages are released too."""
+def test_an_unverified_transfer_releases_the_reserved_pages_and_commits_nothing(monkeypatch, errors):
+    """The context server writes one gpu.lo page less than the generation server published: as on main
+    the request completes unverified. Its reserved pages of both levels are free again after the request ends
+    and nothing of it is in the prefix tree; the context server's pages are released too."""
     pair = _Pair(monkeypatch, FAMILIES["dsa"])
     try:
         context, generation = pair.context, pair.generation
@@ -788,11 +784,9 @@ def test_a_failed_transfer_releases_the_reserved_pages_and_commits_nothing(monke
         assert generation.prepare_disagg_gen_init(target)
         assert sum(_free(generation, 1)) == sum(free[1]) - len(LOW)
         assert sum(_free(generation, 0)) == sum(free[0]) - len(HIGH)
-        del errors[:]
         _, state = pair.receive(target, admitted=True)
-        assert state == FAILED
-        assert NOT_VERIFIED in "\n".join(errors), errors
-        # The executor ends a failed request: everything it reserved is free, nothing reached the tree.
+        # As on main: the request completes unverified; its pages are not committed for reuse.
+        assert state == COMPLETE and target.py_kv_transfer_verified is False
         generation.free_resources(target)
         assert [_free(generation, 0), _free(generation, 1)] == free
         again = _request(9, prompt)

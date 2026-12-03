@@ -42,7 +42,7 @@ from .indexer import (
     use_cute_dsl_paged_mqa_logits,
 )
 from .kernels import fused_dsa_decode_metadata
-from .level_mix import LevelMixBatch, level_mix_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import LevelMixBatch, level_mix_of
 from .params import DSAMetadataParams
 
 ModelConfig = tensorrt_llm.bindings.ModelConfig

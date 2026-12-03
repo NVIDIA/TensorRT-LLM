@@ -37,7 +37,7 @@ from test_level_mix_capacity import (
 from test_level_mix_config import _dsv4_manager, _first_last_n, _kv
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_matrix, level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._utils import is_sm_100f
@@ -87,11 +87,6 @@ def _two_levels():
     return {"mode": "first_last_n", "gpu_lo_fraction": 0.5, "policy": policy}
 
 
-def _lrs(**fields):
-    policy = {"name": "least_recently_selected", "hot_fraction": 0.0, "period": 2, "max_blocks_per_round": 4}
-    return {"mode": "policy", "gpu_lo_fraction": 0.5, "policy": policy, **fields}
-
-
 # FRAMEWORK.md 3.8. Rows = from, columns = to. P memory pressure, A an algorithm, R a request's return, - not
 # defined. Mixed precision (first N / last N) and the hot / cold method define ONE cell, gpu.hi -> gpu.lo "A enc";
 # everything else is the base default: pressure to the next deeper level of the page's own precision, the
@@ -138,9 +133,7 @@ CASES = {
         _first_last_n(host=0.5, disk_lo_fraction=0.5), 8 << 20, True,
         ("gpu.hi", "gpu.lo", "host.hi", "host.lo", "disk.hi", "disk.lo"), SIX,
     ),
-    "hot / cold, two levels": (_lrs(), 0, False, ("gpu.hi", "gpu.lo"), TWO),
     "hot / cold, four levels": (
-        _lrs(host_lo_fraction=0.5), 64 << 20, False, ("gpu.hi", "gpu.lo", "host.hi", "host.lo"), FOUR,
     ),
     "cold_page": ({"mode": "cold_page"}, 64 << 20, False, ("gpu.hi", "host.lo"), COLD_PAGE),
     "cold_page, disk": ({"mode": "cold_page"}, 8 << 20, True, ("gpu.hi", "host.lo", "disk.lo"), COLD_PAGE_DISK),

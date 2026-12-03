@@ -2702,6 +2702,57 @@ class KVCacheManagerV2(BaseResourceManager):
         reader = getattr(self, "level_mix_reader", None)
         return reader is not None and reader.reads_layer(layer_idx)
 
+    def get_level_page_tables(
+        self,
+        request_ids: Sequence[int],
+        max_blocks: int,
+        layer_group_id: Optional[int] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return ``(lv0_slots, lv1_slots)`` page tables of shape ``(len(request_ids), max_blocks)`` int32.
+
+        An entry holds the block's unscaled slot index in that GPU cache level, or ``-1`` when the block is
+        not stored in that level. Exposed for attention kernels that read both GPU cache levels directly.
+        """
+        reader = getattr(self, "level_mix_reader", None)
+        if reader is not None:
+            return reader.page_tables(request_ids, max_blocks, layer_group_id)
+        group = 0 if layer_group_id is None else int(layer_group_id)
+        lv0 = np.full((len(request_ids), max_blocks), -1, dtype=np.int32)
+        lv1 = np.full_like(lv0, -1)
+        for row, req_id in enumerate(request_ids):
+            cache = self.kv_cache_map.get(req_id)
+            if cache is None:
+                continue
+            pages = cache.get_base_page_indices(group)
+            n = min(len(pages), max_blocks)
+            if n:
+                lv0[row, :n] = pages[:n]
+        return lv0, lv1
+
+    def get_low_level_pool_info(
+        self, layer_group_id: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return base address and layout metadata of the low-precision GPU pool for ``layer_group_id``.
+
+        Returns ``None`` when this manager has no low-precision GPU level for that layer group.
+        """
+        reader = getattr(self, "level_mix_reader", None)
+        if reader is None:
+            return None
+        group = reader._group(layer_group_id)
+        pages = reader.layout.groups.get(group)
+        if pages is None:
+            return None
+        return {
+            "level": int(getattr(reader.layout, "level", 1)),
+            "layer_group_id": group,
+            "base_address": int(pages.pool_base),
+            "page_bytes": int(pages.page_bytes),
+            "num_slots": int(pages.num_slots),
+            "tokens_per_block": int(self.tokens_per_block),
+            "low_format": getattr(getattr(self, "_level_mix_effective", None), "low_format", None),
+        }
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         init = cls.__dict__.get("__init__")

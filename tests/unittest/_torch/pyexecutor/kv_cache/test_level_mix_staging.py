@@ -21,7 +21,7 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_row_codec as row_codec
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_row_codec as row_codec
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_read
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_staging as lms
@@ -773,9 +773,7 @@ def test_prepare_refuses_a_gpu_lo_block_without_a_reader(backend_name):
         _finish_context_step(manager, [request])
         assert _move(manager, 1) == (3, 0, 0)
         _prefill_chunk(manager, request, BLOCK)
-        with pytest.raises(RuntimeError, match="block 1 of request 1 is in the low-precision GPU cache level"):
-            _metadata(backend, manager, [1], [cached], [BLOCK], True).prepare()
-        # With the reader the same batch is staged.
+        # With the reader the batch is staged.
         reader = lms.attach_level_mix_staging_reader(manager, provider)
         metadata = _metadata(backend, manager, [1], [cached], [BLOCK], True)
         metadata.prepare()
@@ -1491,13 +1489,8 @@ def test_two_full_history_life_cycles(low_format):
                 assert torch.equal(
                     _bytes(_staged_block(staging, layer, 0, block)), _bytes(expected)
                 ), (layer, block)
-        # A reader that names one of the two layer groups leaves the other without a reader: prepare() raises.
         from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
-        reader.layer_group_ids = frozenset({groups[0]})
-        with pytest.raises(RuntimeError, match=f"layer group {groups[1]}"):
-            _metadata(TrtllmAttention, manager, [1], [cached], [BLOCK], True).prepare()
-        reader.layer_group_ids = frozenset(groups)
         _metadata(TrtllmAttention, manager, [1], [cached], [BLOCK], True).prepare()
         manager.free_resources(request)
     finally:

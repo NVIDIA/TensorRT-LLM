@@ -39,7 +39,7 @@ from typing import Callable, Optional
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
-from tensorrt_llm._torch.attention.backends.sparse.dsa.level_mix import level_mix_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import KIND_GATHER, READ_CONVERT
 from tensorrt_llm.logger import logger
 

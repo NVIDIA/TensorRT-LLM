@@ -60,11 +60,11 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from ..level_policy.base import KvLevelPolicy
-from ..level_policy.level_api import GPU_HI, GPU_LO, RequestRef, request_id_of
+from .base import KvLevelPolicy
+from .level_api import GPU_HI, GPU_LO, RequestRef, request_id_of
 
 if TYPE_CHECKING:
-    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from ..kv_cache_manager_v2 import KVCacheManagerV2
 
 HOST_HI = "host.hi"
 HOST_LO = "host.lo"
@@ -87,7 +87,7 @@ LOW_PAGE_PER_HIGH_PAGE = 0.5
 MIN_HIGH_SHARE, MAX_HIGH_SHARE = 1.0 / 64, 0.9
 WINDOW_FIELDS = ("mixed_precision_first_n", "mixed_precision_last_n")
 #: The layout option of main's configuration (the cold page without re-quantization): not an option of the codec.
-KEEP_ON_GPU_FIELD = "keep_quantized_on_gpu"
+COLD_PAGE_V2_FIELD = "cold_page_v2"
 
 
 # ---- main's configuration: which part of it is this method's ---------------------------------------------------
@@ -132,7 +132,7 @@ def codec_options_at_default(config: Optional[object]) -> bool:
     default (whatever the two window fields say)."""
     if config is None or getattr(config, "algorithm", None) != ALGORITHM or not hasattr(config, "model_dump"):
         return False  # (an object that is not main's configuration class says nothing about its options)
-    exclude = {"algorithm", KEEP_ON_GPU_FIELD, *WINDOW_FIELDS}
+    exclude = {"algorithm", COLD_PAGE_V2_FIELD, *WINDOW_FIELDS}
     return config.model_dump(exclude=exclude) == type(config)().model_dump(exclude=exclude)
 
 
@@ -153,7 +153,7 @@ def names_the_plain_cold_page(config: Optional[object], effective: Optional[obje
         window_of(config) is None
         and codec_options_at_default(config)
         and getattr(effective, "mode", None)
-        == ("no_requant_cold_page" if getattr(config, KEEP_ON_GPU_FIELD, False) else "cold_page")
+        == ("no_requant_cold_page" if getattr(config, COLD_PAGE_V2_FIELD, False) else "cold_page")
     )
 
 
@@ -247,10 +247,10 @@ class ColdPage(KvLevelPolicy):
             # stays beside the method's own pressure cell, for the pages that carry host.hi as their target.
             self.requires_levels = (HOST_HI, HOST_LO)
             self.transition_overrides = {**type(self).transition_overrides, (GPU_HI, HOST_HI): PAGE_PRESSURE}
-        #: keep_quantized_on_gpu (the cold page without re-quantization): the manager builds gpu.lo and generates
+        #: cold_page_v2 (the cold page without re-quantization): the manager builds gpu.lo and generates
         #: its cells (pyexecutor/kv_cache/level_mix_old_configs.cold_page_layout); the object declares the level.
-        self.keeps_on_gpu = bool(getattr(config, "keep_quantized_on_gpu", False))
-        if self.keeps_on_gpu:
+        self.cold_page_v2 = bool(getattr(config, "cold_page_v2", False))
+        if self.cold_page_v2:
             self.requires_levels = (GPU_LO,)
             self.transition_overrides = {}
             self.kernel_reads = (GPU_HI, GPU_LO)
@@ -321,7 +321,7 @@ class ColdPage(KvLevelPolicy):
         ``kv_cache_config.level_mix`` pins a share). No low GPU level. For the host and the disk the value
         depends on what the manager knows (tokens per block, the typical request), so it is None ("not decided
         by the method yet") until a plan was built with this object (``plan_settings``)."""
-        shares: Dict[str, Optional[float]] = {"gpu": None if self.keeps_on_gpu else 0.0, "host": None, "disk": None}
+        shares: Dict[str, Optional[float]] = {"gpu": None if self.cold_page_v2 else 0.0, "host": None, "disk": None}
         shares.update(self._default_lo)
         return shares
 
@@ -340,7 +340,7 @@ class ColdPage(KvLevelPolicy):
             return settings
         from tensorrt_llm.logger import logger
 
-        from ...pyexecutor.kv_cache.level_mix import Hardware
+        from ..level_mix import Hardware
 
         given = {
             Hardware(hardware): float(value)

@@ -110,10 +110,8 @@ METHODS = {
         ],
     ),
     # The hot / cold method: the same levels and cells, another policy class.
-    "hot / cold, two levels": (["gpu.hi", "gpu.lo"], ("policy:least_recently_selected", "gpu", {}), [[".", "A enc"], ["-", "."]]),
     "hot / cold, four levels": (
         ["gpu.hi", "gpu.lo", "host.hi", "host.lo"],
-        ("policy:least_recently_selected", "gpu+host", {"host": 0.5}),
         [
             [".", "A enc", "P pack", "-"],
             ["-", ".", "-", "P copy"],

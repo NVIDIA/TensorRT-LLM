@@ -487,7 +487,7 @@ class LevelMixRowCodecProvider:
             return
         from tensorrt_llm.bindings import DataType
 
-        from ..attention.kernels.blackwell.mixed_precision_kv import convert_mixed_precision_kv
+        from ...attention.kernels.blackwell.mixed_precision_kv import convert_mixed_precision_kv
 
         layout = codec_state.layouts[lifecycle_index]
         converted, runs = codec_state.plans[lifecycle_index]

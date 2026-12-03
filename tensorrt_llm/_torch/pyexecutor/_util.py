@@ -1512,7 +1512,7 @@ class KvCacheCreator:
                 model_engine=model_engine,
                 kv_cache_config=kv_cache_config)
         else:
-            from ..kv_cache_compression.cold_page import \
+            from .kv_cache.level_mix_methods import \
                 cold_page as cold_page_method
 
             method = cold_page_method.create_cold_page_method(
@@ -4871,7 +4871,7 @@ class KvCacheCreator:
             # DeepSeek-V4; main's cold-page codec (with the options of kv_cache_compression_config,
             # when that is set) for a plain KV cache. The level policy is created and bound by the
             # manager itself.
-            from ..kv_cache_compression.cold_page import \
+            from .kv_cache.level_mix_methods import \
                 cold_page as cold_page_method
 
             if not self._cold_page_codec_provider_built:
@@ -5910,27 +5910,10 @@ def create_kv_cache_compression_manager(
     # KV cache manager is built (level_mix_wiring.resolve_level_mix), so these branches
     # come before the checks of the other algorithms.
     if config.algorithm == "first_last_n":
-        from ..kv_cache_compression.first_last_n.first_last_n import \
+        from .kv_cache.level_mix_methods.first_last_n import \
             FirstLastNPolicy
 
         return FirstLastNPolicy(
-            config,
-            pretrained_config=model_engine.model.model_config.pretrained_config,
-            model_engine=model_engine,
-        )
-    if config.algorithm == "least_recently_selected":
-        from ..kv_cache_compression.least_recently_selected.least_recently_selected import \
-            LeastRecentlySelectedPolicy
-
-        return LeastRecentlySelectedPolicy(
-            config,
-            pretrained_config=model_engine.model.model_config.pretrained_config,
-            model_engine=model_engine,
-        )
-    if config.algorithm == "age_out":
-        from ..kv_cache_compression.age_out.age_out import AgeOutPolicy
-
-        return AgeOutPolicy(
             config,
             pretrained_config=model_engine.model.model_config.pretrained_config,
             model_engine=model_engine,

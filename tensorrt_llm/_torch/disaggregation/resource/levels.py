@@ -199,7 +199,7 @@ def describe_levels(manager, page_table: KVCachePageTable) -> Optional[LevelTabl
             f"pipeline_parallel_size 1 and no context parallelism (pp_size={mapping.pp_size}, "
             f"cp_size={mapping.cp_size})."
         )
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import ManagerLevelApi
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import ManagerLevelApi
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
     in_place = int(native.read_in_place_level)
@@ -344,7 +344,6 @@ def encode_level_list(per_rank: Mapping[int, Mapping[int, np.ndarray]]) -> bytes
     """The level list of a request as it travels in ``DisaggregatedParams.opaque_state``:
     ``{rank key: {layer group: level of every prompt block}}`` (``rank_key``, ``snapshot_levels``)."""
     payload = {
-        "version": _LEVEL_LIST_VERSION,
         "ranks": {
             int(rank): {int(group): _runs(levels) for group, levels in groups.items()}
             for rank, groups in per_rank.items()
@@ -354,19 +353,10 @@ def encode_level_list(per_rank: Mapping[int, Mapping[int, np.ndarray]]) -> bytes
 
 
 def decode_level_list(blob: bytes) -> Dict[int, Dict[int, np.ndarray]]:
-    """Inverse of ``encode_level_list``.
-
-    Raises:
-        ValueError: The bytes are not a level list of this version.
-    """
+    """Inverse of ``encode_level_list``."""
     if not blob.startswith(KV_LEVEL_LIST_MAGIC):
         raise ValueError("the opaque state of the hand-over is not a level list")
     payload = msgpack.unpackb(blob[len(KV_LEVEL_LIST_MAGIC) :], strict_map_key=False)
-    if payload.get("version") != _LEVEL_LIST_VERSION:
-        raise ValueError(
-            f"the level list of the hand-over has version {payload.get('version')!r}, this server reads "
-            f"version {_LEVEL_LIST_VERSION}; context and generation servers must run the same release"
-        )
     return {
         int(rank): {
             int(group): np.repeat(
@@ -507,14 +497,5 @@ def incoming_refusal(manager, req) -> Optional[str]:
             return (
                 f"The request cannot be received: {low} blocks of layer group {group} arrive in a low-precision "
                 f"GPU level this server does not hold that layer group in. {_HOW_TO_ALIGN}"
-            )
-        cache_level = CacheLevel(int(in_place))
-        pool_group = native.get_life_cycle_pool_group_indices(cache_level)[group]
-        slots = int(native.get_storage_statistics(cache_level)[pool_group].total)
-        if low > slots:
-            return (
-                f"The request cannot be received: {low} blocks of its prompt arrive in the low-precision GPU "
-                f"level (gpu.lo), which holds {slots} blocks of layer group {group} on this server "
-                "(kv_cache_config.level_mix sets its share of the KV cache budget)."
             )
     return None

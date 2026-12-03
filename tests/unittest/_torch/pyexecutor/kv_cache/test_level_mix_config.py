@@ -32,13 +32,11 @@ from test_level_mix_capacity import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.level_policy import (
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import (
     FirstLastNPolicy,
-    LeastRecentlySelectedPolicy,
     TransferResult,
 )
-from tensorrt_llm._torch.kv_cache_compression.level_policy.dsa_selection import DsaSelectionSource
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import HotPressure, build_level_plan
@@ -47,7 +45,6 @@ from tensorrt_llm.llmapi.llm_args import (
     FirstLastNLevelPolicyConfig,
     KvCacheConfig,
     KvLevelMixConfig,
-    LeastRecentlySelectedLevelPolicyConfig,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CacheLevel,
@@ -102,51 +99,6 @@ def test_level_mix_is_off_by_default():
     assert ENV not in os.environ
 
 
-def test_configuration_fields_and_modes():
-    config = _kv({"mode": "first_last_n"}).level_mix
-    assert isinstance(config, KvLevelMixConfig)
-    assert (config.gpu_lo_fraction, config.host_lo_fraction, config.disk_lo_fraction) == (None, None, None)
-    assert config.policy is None and config.low_format == "auto" and config.rules.pressure_order == {}
-    # The policy is a tagged union on its name.
-    config = _kv(_first_last_n()).level_mix
-    assert isinstance(config.policy, FirstLastNLevelPolicyConfig) and config.policy.first_n == FIRST_N
-    config = _kv({"mode": "policy", "policy": {"name": "least_recently_selected", "period": 4}}).level_mix
-    assert isinstance(config.policy, LeastRecentlySelectedLevelPolicyConfig) and config.policy.period == 4
-    assert _kv({"mode": "policy", "policy": {"name": "registered", "key": "mine"}}).level_mix.policy.key == "mine"
-    for mode in ("offload", "cold_page", "no_requant_cold_page"):
-        assert _kv({"mode": mode}).level_mix.mode == mode
-    # What does not agree with the mode is refused when the configuration is built, with the plan's own text.
-    for level_mix, text in (
-        ({"mode": "offload", "gpu_lo_fraction": 0.5}, "builds no gpu.lo level"),
-        ({"mode": "cold_page", "host_lo_fraction": 0.0}, "stores host and disk pages in low precision"),
-        ({"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.0}, "needs a gpu.lo level"),
-        ({"mode": "policy"}, "requires level_mix.policy"),
-        ({"mode": "cold_page", "policy": {"name": "first_last_n"}}, "runs without a policy"),
-        ({"mode": "first_last_n", "policy": {"name": "least_recently_selected"}}, "takes only the first_last_n"),
-        ({"mode": "first_last_n", "gpu_lo_fraction": 1.0}, "less than 1"),
-        ({"mode": "first_last_n", "rules": {"pressure_order": {"gpu.hi": []}}}, "is empty"),
-        ({"mode": "first_last_n", "rules": {"pressure_order": {"gpu.x": ["drop"]}}}, "unknown level"),
-        ({"mode": "nothing"}, "mode"),
-        ({"mode": "first_last_n", "unknown_field": 1}, "unknown_field"),
-    ):
-        with pytest.raises(ValidationError, match=text):
-            _kv(level_mix)
-    # What the rest of the KV cache configuration rules out.
-    with pytest.raises(ValidationError, match="requires use_kv_cache_manager_v2"):
-        _kv({"mode": "first_last_n"}, use_kv_cache_manager_v2=False)
-    with pytest.raises(ValidationError, match="mixed-precision KV dtype"):
-        _kv({"mode": "first_last_n"}, dtype="mixed_nvfp4_fp8")
-    with pytest.raises(ValidationError, match="host_lo_fraction is set but host_cache_size is 0"):
-        _kv(_first_last_n(), host_bytes=0)
-    with pytest.raises(ValidationError, match="disk_lo_fraction is set but disk_cache_size"):
-        _kv({"mode": "first_last_n", "disk_lo_fraction": 0.5})
-    for mode in ("cold_page", "no_requant_cold_page"):
-        with pytest.raises(ValidationError, match="needs a host or disk cache level"):
-            _kv({"mode": mode}, host_bytes=0)
-    # mode offload is main's behaviour and is allowed with everything.
-    assert _kv({"mode": "offload"}, host_bytes=0).level_mix.mode == "offload"
-
-
 def test_arguments_refuse_before_the_model_is_loaded():
     """What the LLM arguments alone rule out is refused when they are validated, not after the model load."""
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig, TorchLlmArgs
@@ -180,10 +132,6 @@ def test_configuration_reaches_the_switch(monkeypatch):
         ({"mode": "no_requant_cold_page"}, "cold_page"),
         ({"mode": "first_last_n"}, "first_last_n:256:256"),
         (_first_last_n(), f"first_last_n:{FIRST_N}:{LAST_N}"),
-        (
-            {"mode": "policy", "policy": {"name": "least_recently_selected", "protect_first_n": 32}},
-            "first_last_n:32:256",
-        ),
     ):
         apply(_kv(level_mix), reset=True)
         assert os.environ.get(ENV) == setting
@@ -340,42 +288,6 @@ def test_the_creator_runs_its_start_up_on_first_use_and_once(monkeypatch):
     bare = object.__new__(creator_cls)
     bare._declare_level_mix_once()
     assert len(asked) == 3 and "_level_mix_start_up_due" not in vars(bare)
-
-
-def test_switch_of_each_mode():
-    read = wiring.read_level_mix_switch
-    assert read(_kv({"mode": "offload"})) is None
-
-    switch = read(_kv({"mode": "cold_page"}))
-    assert (switch.mode, switch.source) == (wiring.MODE_COLD_PAGE_HOST, "configuration")
-    assert not switch.has_low_gpu_level and not switch.moves_by_policy and switch.needs_host_level
-    assert switch.policy_config() is None
-
-    level_mix_switch.apply_level_mix_config(None, reset=True)
-    switch = read(_kv({"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.4}))
-    assert (switch.mode, switch.low_fraction) == (wiring.MODE_COLD_PAGE, 0.4)
-    assert switch.has_low_gpu_level and not switch.moves_by_policy and switch.needs_host_level
-
-    level_mix_switch.apply_level_mix_config(None, reset=True)
-    switch = read(_kv({"mode": "first_last_n"}))  # the mode's defaults
-    assert (switch.mode, switch.first_n, switch.last_n, switch.low_fraction) == ("first_last_n", 256, 256, 0.7)
-    assert switch.has_low_gpu_level and switch.moves_by_policy and switch.keeps_window
-    assert isinstance(switch.policy_config(), FirstLastNLevelPolicyConfig)
-
-    level_mix_switch.apply_level_mix_config(None, reset=True)
-    switch = read(_kv(_first_last_n(gpu=0.25)))
-    assert (switch.first_n, switch.last_n, switch.low_fraction) == (FIRST_N, LAST_N, 0.25)
-    assert switch == wiring.LevelMixSwitch(FIRST_N, LAST_N, 0.25)  # the fields the variable would give
-
-    level_mix_switch.apply_level_mix_config(None, reset=True)
-    switch = read(_kv({"mode": "policy", "policy": {"name": "least_recently_selected"}}))
-    assert switch.mode == wiring.MODE_POLICY and switch.moves_by_policy and not switch.keeps_window
-    assert switch.policy_config().name == "least_recently_selected"
-
-    # mode policy with the first-N / last-N policy is the first_last_n layout.
-    level_mix_switch.apply_level_mix_config(None, reset=True)
-    switch = read(_kv({"mode": "policy", "policy": {"name": "first_last_n", "first_n": 96, "last_n": 32}}))
-    assert (switch.mode, switch.first_n, switch.last_n) == (wiring.MODE_FIRST_LAST_N, 96, 32)
 
 
 def test_the_variable_stands_for_a_configuration(monkeypatch):
@@ -834,74 +746,6 @@ class _ScriptedSelection:
         return {request.py_request_id: self.blocks for request in scheduled_batch.generation_requests}
 
 
-@needs_gpu
-def test_least_recently_selected_policy_on_a_real_manager():
-    """``mode: policy`` with the least-recently-selected policy: created from the configuration with the DSA
-    selection source, driven by the manager's generation updates, moving the blocks that were not selected
-    through the level API's exact-range move."""
-    policy_config = {
-        "name": "least_recently_selected",
-        "hot_fraction": 0.0,
-        "period": 2,
-        "sample_period": 1,
-        "max_blocks_per_round": 4,
-        "protect_first_n": FIRST_N,
-        "protect_last_n": LAST_N,
-    }
-    manager = _dsa_manager(
-        kv_cache_config=_kv({"mode": "policy", "gpu_lo_fraction": 0.5, "host_lo_fraction": 1.0, "policy": policy_config}),
-        cold_page_codec_provider=codec.LevelMixRecordCodecProvider(),
-    )
-    try:
-        mover = manager._level_mix_mover
-        policy = mover.policy
-        assert manager._level_mix.mode == wiring.MODE_POLICY and isinstance(policy, LeastRecentlySelectedPolicy)
-        assert isinstance(mover._selection_source, DsaSelectionSource) and policy._source is mover._selection_source
-        assert getattr(mover.reader, "selection_source") is mover._selection_source
-        assert os.environ[ENV] == f"first_last_n:{FIRST_N}:{LAST_N}"
-        # The longest request is bounded by level 0 alone, as in every mode.
-        assert manager.level_mix_request_limit() <= manager.max_seq_len
-        pages = _Pages(manager, 20261213)
-        request = _request(1, list(range(1000, 1000 + 20 * BLOCK)), max_new_tokens=64)
-        _prefill_chunk(manager, request, 20 * BLOCK)
-        pages.write_new_blocks(1)
-        _finish_context_step(manager, [request])
-        api = policy.kv
-        assert api.block_levels(request) == ["gpu.hi"] * 20  # nothing moves at prefill
-        # Sparse attention keeps selecting blocks 2..9: the policy moves the others, coldest (never selected,
-        # earliest) first, four per round (every second step), and never the protected head and tail.
-        policy._source = _ScriptedSelection(list(range(2, 10)))
-        _start_generation(request)
-        assert manager.try_allocate_generation(request)
-        for step in range(1, 6):
-            assert manager.try_allocate_generation(request)  # the next step, before this one's update
-            request.add_new_token(9, 0)
-            pages.write_new_blocks(1)
-            manager.update_resources(_generation_batch([request]), SimpleNamespace())
-            moved = [block for block, level in enumerate(api.block_levels(request)) if level == "gpu.lo"]
-            assert moved == list(range(10, 10 + 4 * (step // 2))), (step, moved)
-            pages.check([1], 21)
-        state = mover.state()
-        print(f"least recently selected: {state}")
-        assert state["policy"] == "least_recently_selected" and state["pages_moved"] == 8
-        assert state["policy_rounds"] == 2 and state["policy_sampled_steps"] == 5
-        assert state["migration_op_pages"]["ENCODE_LOW"] == 8 and state["level0_restored_pages"] == 0
-        # Once only selected blocks are left, they go too (the hot level is still above hot_fraction 0).
-        for _ in range(4):
-            assert manager.try_allocate_generation(request)
-            request.add_new_token(9, 0)
-            pages.write_new_blocks(1)
-            manager.update_resources(_generation_batch([request]), SimpleNamespace())
-        levels = api.block_levels(request)
-        assert levels[:2] == ["gpu.hi"] * 2 and levels[2:18] == ["gpu.lo"] * 16 and levels[18:20] == ["gpu.hi"] * 2
-        pages.check([1], 21)
-        manager.free_resources(request)
-        assert not policy._records
-    finally:
-        manager.shutdown()
-        assert getattr(mover.reader, "selection_source", None) is None
-
-
 def _dsv4_manager(kv_cache_config, provider):
     """A DeepSeek-V4 manager (three layers, compress ratios 1 / 4 / 128) with the given KV cache configuration:
     ``_dsv4_manager`` of ``test_level_mix_modes.py`` with the configuration as an argument."""
@@ -957,9 +801,9 @@ def test_deepseek_v4_sliding_window_groups_skip_the_low_gpu_level(monkeypatch):
         _dsv4_write_history,
     )
 
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import level_mix as lm
+    from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_dsv4_read as lm
 
-    A = lm.DeepseekV4AttentionType
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepseekV4AttentionType as A
 
     def kv(level_mix):
         # The host level is large enough to keep the sliding-window pages of every filler too: a prefix whose

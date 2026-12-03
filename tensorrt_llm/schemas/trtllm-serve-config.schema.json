@@ -12,28 +12,6 @@
       "title": "AdvancedSamplingMode",
       "type": "string"
     },
-    "AgeOutLevelConfig": {
-      "additionalProperties": false,
-      "description": "Age out: a committed block moves to the low-precision GPU level a number of executor\npasses after it was committed; the first block and the newest block of a sequence\nstay. The smallest complete level method (the worked example of the author's guide).",
-      "properties": {
-        "algorithm": {
-          "const": "age_out",
-          "default": "age_out",
-          "title": "Algorithm",
-          "type": "string"
-        },
-        "max_age_steps": {
-          "default": 64,
-          "description": "Executor passes after which a committed block moves to the low-precision GPU level.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Max Age Steps",
-          "type": "integer"
-        }
-      },
-      "title": "AgeOutLevelConfig",
-      "type": "object"
-    },
     "AgentTreeConfig": {
       "additionalProperties": false,
       "description": "Configuration for agent tree scheduling.\n\nControls how agent requests are scheduled relative to regular chat requests.",
@@ -853,11 +831,11 @@
           "title": "Algorithm",
           "type": "string"
         },
-        "keep_quantized_on_gpu": {
+        "cold_page_v2": {
           "default": false,
-          "description": "True: under GPU memory pressure, quantize full committed pages into a low-precision GPU cache level that attention reads in place, instead of quantizing them on the way to the host. A quantized page is never decoded back: it moves between the low-precision GPU, host and disk levels by plain copies, so each page is quantized once. The low-precision format is the model's own attention-readable format. Requires KV cache manager V2 and a host cache; kv_cache_config.level_mix.gpu_lo_fraction sets the share of the GPU KV cache budget given to the low-precision GPU level.",
+          "description": "True (cold page v2): under GPU memory pressure, quantize full committed pages into a low-precision GPU cache level that attention reads in place, instead of quantizing them on the way to the host. A quantized page is never decoded back: it moves between the low-precision GPU, host and disk levels by plain copies, so each page is quantized once. The low-precision format is the model's own attention-readable format. Requires KV cache manager V2 and a host cache; kv_cache_config.level_mix.gpu_lo_fraction sets the share of the GPU KV cache budget given to the low-precision GPU level.",
           "status": "prototype",
-          "title": "Keep Quantized On Gpu",
+          "title": "Cold Page V2",
           "type": "boolean"
         },
         "mixed_precision_first_n": {
@@ -4499,7 +4477,6 @@
               "discriminator": {
                 "mapping": {
                   "first_last_n": "#/$defs/FirstLastNLevelPolicyConfig",
-                  "least_recently_selected": "#/$defs/LeastRecentlySelectedLevelPolicyConfig",
                   "none": "#/$defs/NoLevelPolicyConfig",
                   "registered": "#/$defs/RegisteredLevelPolicyConfig"
                 },
@@ -4514,12 +4491,6 @@
                 },
                 {
                   "$ref": "#/$defs/FirstLastNLevelPolicyConfig",
-                  "required": [
-                    "name"
-                  ]
-                },
-                {
-                  "$ref": "#/$defs/LeastRecentlySelectedLevelPolicyConfig",
                   "required": [
                     "name"
                   ]
@@ -4656,134 +4627,6 @@
         }
       },
       "title": "LayerwiseBenchmarksConfig",
-      "type": "object"
-    },
-    "LeastRecentlySelectedLevelConfig": {
-      "additionalProperties": false,
-      "description": "The hot / cold method: the blocks sparse attention selected longest ago move to the\nlow-precision GPU level. Needs a sparse attention backend that reports its selection\n(the DSA family, DeepSeek-V4).",
-      "properties": {
-        "algorithm": {
-          "const": "least_recently_selected",
-          "default": "least_recently_selected",
-          "title": "Algorithm",
-          "type": "string"
-        },
-        "hot_fraction": {
-          "default": 0.5,
-          "description": "Share of the high-precision GPU level that running requests may hold before the method starts to move blocks down.",
-          "maximum": 1,
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Hot Fraction",
-          "type": "number"
-        },
-        "max_blocks_per_round": {
-          "default": 64,
-          "description": "Most blocks moved in one round, over all running requests.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Max Blocks Per Round",
-          "type": "integer"
-        },
-        "period": {
-          "default": 16,
-          "description": "Generation steps between two rounds of moves.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Period",
-          "type": "integer"
-        },
-        "protect_first_n": {
-          "default": 256,
-          "description": "Leading tokens of every sequence that never move.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Protect First N",
-          "type": "integer"
-        },
-        "protect_last_n": {
-          "default": 256,
-          "description": "Most recent committed tokens of every sequence that never move.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Protect Last N",
-          "type": "integer"
-        },
-        "sample_period": {
-          "default": 1,
-          "description": "Generation steps between two looks at what sparse attention selected.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Sample Period",
-          "type": "integer"
-        }
-      },
-      "title": "LeastRecentlySelectedLevelConfig",
-      "type": "object"
-    },
-    "LeastRecentlySelectedLevelPolicyConfig": {
-      "additionalProperties": false,
-      "description": "Move the blocks sparse attention selected longest ago to the low-precision GPU level.",
-      "properties": {
-        "hot_fraction": {
-          "default": 0.5,
-          "description": "Share of the high-precision GPU level that running requests may hold before the policy starts to move blocks down.",
-          "maximum": 1,
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Hot Fraction",
-          "type": "number"
-        },
-        "max_blocks_per_round": {
-          "default": 64,
-          "description": "Most blocks moved in one round, over all running requests.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Max Blocks Per Round",
-          "type": "integer"
-        },
-        "name": {
-          "const": "least_recently_selected",
-          "default": "least_recently_selected",
-          "description": "The least-recently-selected level policy. Needs a sparse attention backend that reports its selection (DSA).",
-          "status": "prototype",
-          "title": "Name",
-          "type": "string"
-        },
-        "period": {
-          "default": 16,
-          "description": "Generation steps between two rounds of moves.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Period",
-          "type": "integer"
-        },
-        "protect_first_n": {
-          "default": 256,
-          "description": "Leading tokens of every sequence that never move.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Protect First N",
-          "type": "integer"
-        },
-        "protect_last_n": {
-          "default": 256,
-          "description": "Most recent committed tokens of every sequence that never move.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Protect Last N",
-          "type": "integer"
-        },
-        "sample_period": {
-          "default": 1,
-          "description": "Generation steps between two looks at what sparse attention selected.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Sample Period",
-          "type": "integer"
-        }
-      },
-      "title": "LeastRecentlySelectedLevelPolicyConfig",
       "type": "object"
     },
     "LevelMixRulesConfig": {
@@ -10137,9 +9980,7 @@
         {
           "discriminator": {
             "mapping": {
-              "age_out": "#/$defs/AgeOutLevelConfig",
               "first_last_n": "#/$defs/FirstLastNLevelConfig",
-              "least_recently_selected": "#/$defs/LeastRecentlySelectedLevelConfig",
               "quantization_for_cold_page": "#/$defs/ColdPageQuantizationCompressionConfig",
               "triattention": "#/$defs/TriAttentionKvCacheCompressionConfig"
             },
@@ -10160,18 +10001,6 @@
             },
             {
               "$ref": "#/$defs/FirstLastNLevelConfig",
-              "required": [
-                "algorithm"
-              ]
-            },
-            {
-              "$ref": "#/$defs/LeastRecentlySelectedLevelConfig",
-              "required": [
-                "algorithm"
-              ]
-            },
-            {
-              "$ref": "#/$defs/AgeOutLevelConfig",
               "required": [
                 "algorithm"
               ]

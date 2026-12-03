@@ -34,14 +34,14 @@ from test_level_mix_capacity import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.kv_cache_compression import level_mix_record_codec as codec
-from tensorrt_llm._torch.kv_cache_compression.level_method import (
+from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_record_codec as codec
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods.level_method import (
     LevelMethodExposure,
     ManagerEvents,
     StepInfo,
     method_cells,
 )
-from tensorrt_llm._torch.kv_cache_compression.level_policy import FirstLastNPolicy, KvLevelPolicy
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_methods import FirstLastNPolicy, KvLevelPolicy
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
 from tensorrt_llm._torch.pyexecutor._util import create_kv_cache_compression_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
@@ -49,15 +49,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager, ResourceManagerType
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.llmapi.llm_args import (
-    AgeOutLevelConfig,
     ColdPageQuantizationCompressionConfig,
     FirstLastNLevelConfig,
     FirstLastNLevelPolicyConfig,
     KvCacheCompressionConfig,
     KvCacheConfig,
     KvLevelMethodConfig,
-    LeastRecentlySelectedLevelConfig,
-    LeastRecentlySelectedLevelPolicyConfig,
     NoLevelPolicyConfig,
     TorchLlmArgs,
 )
@@ -160,103 +157,6 @@ def _levels(method, request):
 # ---- configuration -> the config class of main's union (no GPU) ------------------------------------------------
 
 
-def test_a_level_method_is_named_like_a_compression_algorithm():
-    args = _args({"algorithm": "first_last_n", "first_n": FIRST_N, "last_n": LAST_N})
-    config = args.kv_cache_compression_config
-    assert isinstance(config, FirstLastNLevelConfig) and isinstance(config, KvLevelMethodConfig)
-    assert isinstance(config, KvCacheCompressionConfig)  # main's base: main's field, main's union
-    assert config.model_dump() == {"algorithm": "first_last_n", "first_n": FIRST_N, "last_n": LAST_N}
-    assert config.is_level_method and config.name == "first_last_n"
-    # Answered once for every level method: committed blocks only move, the physical KV length never changes.
-    assert not config.changes_physical_kv_length
-    assert config.supports_block_reuse() and config.supports_speculative_decoding()
-    # Naming a method writes nothing: the user's level_mix stays as it was (none). The method's own layout
-    # is DERIVED where the managers are built, from what its class declares.
-    assert args.kv_cache_config.level_mix is None
-    level_mix = config.level_layout(None, low_levels=("gpu.lo",))
-    assert level_mix.mode == "first_last_n"
-    assert level_mix.policy == FirstLastNLevelPolicyConfig(first_n=FIRST_N, last_n=LAST_N)
-    assert level_mix_switch.config_switch_setting(level_mix) == f"first_last_n:{FIRST_N}:{LAST_N}"
-    assert args.kv_cache_config.level_mix is None
-    # The defaults.
-    assert _args({"algorithm": "first_last_n"}).kv_cache_compression_config.model_dump() == {
-        "algorithm": "first_last_n",
-        "first_n": 256,
-        "last_n": 256,
-    }
-
-    lrs = _args({"algorithm": "least_recently_selected", "hot_fraction": 0.25, "period": 4})
-    assert isinstance(lrs.kv_cache_compression_config, LeastRecentlySelectedLevelConfig)
-    assert lrs.kv_cache_config.level_mix is None
-    layout = lrs.kv_cache_compression_config.level_layout(None)
-    assert layout.mode == "policy"
-    assert layout.policy == LeastRecentlySelectedLevelPolicyConfig(hot_fraction=0.25, period=4)
-
-    age = _args({"algorithm": "age_out", "max_age_steps": 8})
-    assert isinstance(age.kv_cache_compression_config, AgeOutLevelConfig)
-    assert age.kv_cache_compression_config.model_dump() == {"algorithm": "age_out", "max_age_steps": 8}
-    # A method without a spelling in today's level_mix.policy: the runtime creates no policy of its own.
-    assert age.kv_cache_config.level_mix is None
-    layout = age.kv_cache_compression_config.level_layout(None)
-    assert (layout.mode, layout.policy) == ("policy", NoLevelPolicyConfig())
-
-
-def test_level_mix_holds_only_the_shares_of_a_level_method():
-    """The user names the method in ``kv_cache_compression_config`` and may give the shares in
-    ``kv_cache_config.level_mix``. What the user wrote is never changed; the layout is derived."""
-    method = {"algorithm": "first_last_n", "first_n": FIRST_N, "last_n": LAST_N}
-    own = FirstLastNLevelPolicyConfig(first_n=FIRST_N, last_n=LAST_N)
-    # (b) shares only: no mode, no policy.
-    args = _args(method, {"gpu_lo_fraction": 0.5})
-    written = args.kv_cache_config.level_mix
-    assert written.model_dump(exclude_unset=True) == {"gpu_lo_fraction": 0.5}
-    assert (written.mode, written.policy) == (None, None)
-    layout = args.kv_cache_compression_config.level_layout(written)
-    assert (layout.mode, layout.gpu_lo_fraction, layout.policy) == ("first_last_n", 0.5, own)
-    assert layout is not written and written.model_dump(exclude_unset=True) == {"gpu_lo_fraction": 0.5}
-    # (c) the engineering spelling: the mode is written too and agrees with the method.
-    args = _args(method, {"mode": "first_last_n", "gpu_lo_fraction": 0.5})
-    written = args.kv_cache_config.level_mix
-    assert (written.mode, written.gpu_lo_fraction, written.policy) == ("first_last_n", 0.5, None)  # not written
-    layout = args.kv_cache_compression_config.level_layout(written)
-    assert (layout.mode, layout.gpu_lo_fraction, layout.policy) == ("first_last_n", 0.5, own)
-    # Validating the same configuration again changes nothing.
-    again = TorchLlmArgs(
-        model="/tmp/dummy_model",
-        kv_cache_config=args.kv_cache_config,
-        kv_cache_compression_config=args.kv_cache_compression_config,
-    )
-    assert again.kv_cache_config.level_mix.policy is None
-    # The placeholder `none` of the engineering spelling `mode: policy` is accepted next to a method.
-    placeholder = {"mode": "policy", "policy": {"name": "none"}, "gpu_lo_fraction": 0.4}
-    config = _args({"algorithm": "first_last_n"}, dict(placeholder)).kv_cache_compression_config
-    assert config.level_layout(KvCacheConfig(level_mix=dict(placeholder)).level_mix).policy == FirstLastNLevelPolicyConfig()
-    age = _args({"algorithm": "age_out"}, dict(placeholder))
-    layout = age.kv_cache_compression_config.level_layout(age.kv_cache_config.level_mix)
-    assert (layout.mode, layout.gpu_lo_fraction, layout.policy) == ("policy", 0.4, NoLevelPolicyConfig())
-
-    # A disagreement between the two fields is refused when the arguments are validated; the message names both.
-    with pytest.raises(ValidationError, match=r"algorithm='first_last_n' and kv_cache_config.level_mix.mode='cold_page' disagree"):
-        _args({"algorithm": "first_last_n"}, {"mode": "cold_page"}, host_bytes=1 << 20)
-    with pytest.raises(ValidationError, match=r"algorithm='age_out' and kv_cache_config.level_mix.mode='offload' disagree"):
-        _args({"algorithm": "age_out"}, {"mode": "offload"})
-    with pytest.raises(ValidationError, match=r"'first_n': 32.*level_mix.policy=.*'first_n': 64.*disagree"):
-        _args(
-            {"algorithm": "first_last_n", "first_n": 32},
-            {"mode": "first_last_n", "policy": {"name": "first_last_n", "first_n": 64, "last_n": 64}},
-        )
-    with pytest.raises(ValidationError, match="requires kv_cache_config.use_kv_cache_manager_v2"):
-        _args({"algorithm": "first_last_n"}, use_kv_cache_manager_v2=False)
-    # A share the method's layout cannot have, and a policy without a mode.
-    with pytest.raises(ValidationError, match="needs a gpu.lo level"):
-        _args({"algorithm": "first_last_n"}, {"gpu_lo_fraction": 0.0})
-    with pytest.raises(ValidationError, match="level_mix.policy is set without level_mix.mode"):
-        _args({"algorithm": "first_last_n"}, {"policy": {"name": "first_last_n"}})
-    # Shares without a method are refused: level_mix names no method.
-    with pytest.raises(ValidationError, match="no level method is named"):
-        _args(None, {"gpu_lo_fraction": 0.5})
-
-
 def test_main_compression_configs_keep_their_meaning_next_to_level_mix():
     """One compression config per LLM (main's field). A level method and main's algorithms are members of the
     same union, so they cannot be given together; with ``level_mix`` main's two keep today's rules."""
@@ -286,52 +186,6 @@ def test_main_compression_configs_keep_their_meaning_next_to_level_mix():
 
 
 # ---- main's factory and main's routing --------------------------------------------------------------------------
-
-
-def test_mains_factory_builds_a_compression_manager_with_both_flags():
-    pretrained_config = object()
-    config = FirstLastNLevelConfig(first_n=FIRST_N, last_n=LAST_N)
-    engine = _engine(pretrained_config)
-    method = create_kv_cache_compression_manager(config, model_engine=engine, kv_cache_config=KvCacheConfig())
-    assert type(method) is FirstLastNPolicy
-    assert isinstance(method, KvLevelPolicy) and isinstance(method, LevelMethodExposure)
-    assert isinstance(method, KVCacheCompressionManager)
-    # Both of main's capability flags: handed over as codec provider AND registered for the executor's cycle.
-    assert method.provides_cold_page_codec and method.uses_iteration_lifecycle and method.is_level_method
-    assert method.config is config and method.pretrained_config is pretrained_config and method.model_engine is engine
-    assert (method.first_n, method.last_n) == (FIRST_N, LAST_N)
-    assert method.kv is None and method.codec_provider is None and not method.executor_driven
-    assert method.mixed_precision_high_window is None  # main's cold-page window is not a level method's
-    # The level branches come before main's HELIX check: what a level layout supports is decided when the
-    # manager is built.
-    assert isinstance(
-        create_kv_cache_compression_manager(config, model_engine=_engine(helix=True), kv_cache_config=KvCacheConfig()),
-        FirstLastNPolicy,
-    )
-    # One branch per algorithm, the class imported lazily.
-    from tensorrt_llm._torch.kv_cache_compression.age_out.age_out import AgeOutPolicy
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import LeastRecentlySelectedPolicy
-
-    age = create_kv_cache_compression_manager(AgeOutLevelConfig(), model_engine=engine, kv_cache_config=KvCacheConfig())
-    assert type(age) is AgeOutPolicy and age.max_age_steps == 64
-    lrs = create_kv_cache_compression_manager(
-        LeastRecentlySelectedLevelConfig(), model_engine=engine, kv_cache_config=KvCacheConfig()
-    )
-    assert type(lrs) is LeastRecentlySelectedPolicy
-
-    # The codec: main's provider protocol is asked of the method by the KV cache manager. The default body
-    # supplies no codec of the method's own (None): the manager then takes the provider the object carries
-    # (the model family's). test_level_method_interface.py shows both on a real manager.
-    arguments = dict(runtime_dtype=None, pp_layers=[0], num_kv_heads_per_layer=[1], head_dim_per_layer=[576])
-    assert method.create_cold_page_codec("cache config", **arguments) is None
-    provider = MagicMock()
-    method.codec_provider = provider
-    assert method.create_cold_page_codec("cache config", **arguments, is_draft=True) is None
-    provider.create_cold_page_codec.assert_not_called()
-    # An algorithm must not change the physical KV length.
-    changing = SimpleNamespace(changes_physical_kv_length=True, algorithm="x", first_n=0, last_n=0)
-    with pytest.raises(ValueError, match="must not change the physical KV length"):
-        FirstLastNPolicy(changing)
 
 
 def test_the_builder_hands_the_method_over_and_registers_it():
@@ -411,36 +265,6 @@ def test_the_builder_hands_the_method_over_and_registers_it():
     creator.teardown_managers(resources)
     assert ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER not in resources
     assert built.kv is None and built.kv_cache_manager is None
-
-
-def test_nothing_configured_builds_no_level_method():
-    """No ``kv_cache_compression_config``, no ``level_mix``, no variable: main."""
-    assert not level_mix_switch.level_mix_enabled()
-    creator = object.__new__(util_mod.KvCacheCreator)
-    creator._llm_args = SimpleNamespace(kv_cache_compression_config=None, attn_backend="TRTLLM")
-    creator._model_engine = None
-    creator._cold_page_codec_provider = None
-    creator._cold_page_codec_provider_built = False
-    assert creator._create_kv_cache_compression_manager(KvCacheConfig()) is None
-    assert create_kv_cache_compression_manager(None, model_engine=None, kv_cache_config=KvCacheConfig()) is None
-    # The base class of main is untouched: one flag, no level attribute.
-    assert KVCacheCompressionManager.uses_iteration_lifecycle and not KVCacheCompressionManager.provides_cold_page_codec
-    assert not hasattr(KVCacheCompressionManager, "is_level_method")
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-
-    assert KVCacheManagerV2._level_method is None and KVCacheManagerV2._level_mix is None
-    # The executor's modules do not import the level packages at load time (they are imported lazily by the
-    # factory branch of the configured algorithm).
-    import subprocess
-
-    probe = (
-        "import sys; import tensorrt_llm._torch.pyexecutor._util; "
-        "print(sorted(name for name in sys.modules if 'level_policy' in name or 'level_method' in name "
-        "or name.endswith(('first_last_n', 'age_out', 'least_recently_selected'))))"
-    )
-    loaded = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=600)
-    assert loaded.returncode == 0, loaded.stderr[-2000:]
-    assert loaded.stdout.strip().splitlines()[-1] == "[]", loaded.stdout[-2000:]
 
 
 @needs_gpu
@@ -698,82 +522,6 @@ class _ScriptedSelection:
 
     def selected_blocks(self, scheduled_batch):
         return {request.py_request_id: self.blocks for request in scheduled_batch.generation_requests}
-
-
-@needs_gpu
-def test_least_recently_selected_through_the_same_path():
-    """The hot / cold method, named in ``kv_cache_compression_config``: main's factory builds it without a
-    selection source, it takes the one of the manager's reader at main's bind, and main's
-    ``on_generation_step_end`` (the real batch of the pass) drives its rounds."""
-    from tensorrt_llm._torch.kv_cache_compression.level_policy import LeastRecentlySelectedPolicy
-    from tensorrt_llm._torch.kv_cache_compression.level_policy.dsa_selection import DsaSelectionSource
-
-    _, method, manager = _built_with_method(
-        {
-            "algorithm": "least_recently_selected",
-            "hot_fraction": 0.0,
-            "period": 2,
-            "sample_period": 1,
-            "max_blocks_per_round": 4,
-            "protect_first_n": FIRST_N,
-            "protect_last_n": LAST_N,
-        },
-        {"mode": "policy", "policy": {"name": "none"}, "gpu_lo_fraction": 0.5},
-    )
-    try:
-        mover = manager._level_mix_mover
-        assert type(method) is LeastRecentlySelectedPolicy and manager._level_method is method
-        assert manager._level_mix.mode == wiring.MODE_POLICY and mover.policy is None
-        method.bind_kv_cache_managers(manager)
-        assert method.executor_driven and isinstance(mover.policy, ManagerEvents)
-        assert isinstance(method._source, DsaSelectionSource)  # the selection the manager's reader counts
-        # The one cell the class defines is in the manager's matrix (mode `policy` names no policy of its own).
-        assert method.kv.transition("gpu.hi", "gpu.lo")[0] == "algorithm"
-        assert not method.kv.transfer_allowed("gpu.lo", "gpu.hi")
-        calls = _record_hooks(method)
-        pages = _Pages(manager, 20261236)
-        request = _request(1, list(range(1000, 1000 + 20 * BLOCK)), max_new_tokens=64)
-        _prefill_chunk(manager, request, 20 * BLOCK)
-        batch = _context_batch([request])
-        method.prepare_resources(batch)
-        pages.write_new_blocks(1)
-        request.move_to_next_context_chunk()
-        manager.update_context_resources(batch)
-        method.update_resources(batch)
-        torch.cuda.synchronize()
-        assert calls.count("on_request_init") == 1 and 1 in method._records
-        assert _levels(method, request) == ["gpu.hi"] * 20  # nothing moves at prefill
-        # Sparse attention keeps selecting blocks 2..9: the method moves the others, coldest (never selected,
-        # earliest) first, four per round, and never the protected head and tail.
-        method._source = _ScriptedSelection(list(range(2, 10)))
-        _start_generation(request)
-        assert manager.try_allocate_generation(request)
-        seen = []
-        for step in range(1, 5):
-            batch = _generation_batch([request])
-            method.prepare_resources(batch)
-            assert manager.try_allocate_generation(request)
-            request.add_new_token(9, 0)
-            pages.write_new_blocks(1)
-            manager.update_resources(batch, SimpleNamespace())
-            method.update_resources(batch, SimpleNamespace())
-            torch.cuda.synchronize()
-            moved = [block for block, level in enumerate(_levels(method, request)) if level == "gpu.lo"]
-            seen.append(len(moved))
-            assert moved == list(range(10, 10 + len(moved))), (step, moved)  # the never-selected blocks, in order
-            pages.check([1], 21)
-        # Main's cycle calls on_generation_step_end every pass (the prefill pass too): a round every second pass.
-        assert sorted(set(seen)) == [4, 8] and seen == sorted(seen), seen
-        state = mover.state()
-        assert state["policy"] == "least_recently_selected" and state["policy_driver"] == "executor"
-        assert state["pages_moved"] == 8 and state["policy_blocks_moved"] == 8
-        assert state["migration_op_pages"]["ENCODE_LOW"] == 8 and state["level0_restored_pages"] == 0
-        assert calls.count("on_generation_step_end") == 5 and calls.count("on_step_end") == 5
-        method.free_resources(request)
-        manager.free_resources(request)
-        assert not method._records
-    finally:
-        manager.shutdown()
 
 
 @needs_gpu

@@ -21,7 +21,7 @@ from tensorrt_llm.logger import logger
 
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..mixed_precision_high_rows import store_mixed_precision_high_rows
-from .level_mix import level_mix_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs
 
@@ -81,15 +81,7 @@ def forward_context_sparse_attn(
     if (
         getattr(self.mqa, "has_fp4_kv_cache", False)
         or attn_metadata.has_mixed_precision_high_rows
-        # Level-mix: the selected rows are gathered before attention, so the new tokens have to
-        # be in the cache by then. Not for the two paths that append and gather themselves:
-        # FlashMLA below SM100 (forward_sparse_mla_kvcache_bf16) and the FlashInfer FMHA of the
-        # inline-scale cache (dsa_flashinfer.run_flashinfer_sparse_mla).
-        or (
-            level_mix_of(attn_metadata) is not None
-            and get_sm_version() >= 100
-            and self.kv_cache_dtype != "fp8_ds_mla"
-        )
+        or level_mix_of(attn_metadata) is not None
     ):
         if latent_cache is None:
             raise ValueError("DSA context with a separate KV append requires latent_cache")
@@ -465,32 +457,9 @@ def should_use_short_mha(
     ):
         return False
     effective_len = getattr(attn_metadata, "max_ctx_kv_len", attn_metadata.num_ctx_tokens)
-    if effective_len > self.short_seq_mha_threshold:
-        return False
     if level_mix_of(attn_metadata) is not None:
-        # Level-mix: the manager has a low GPU level, and the dense short-sequence attention reads
-        # the cached history through the level-0 page table only. A short context takes the sparse
-        # path instead, whose gather after top-k reads every row from the level its block is in
-        # (the default connection); with at most top-k tokens the selection is every token. The
-        # indexer then runs for a short context too, so its keys are in the cache for every token.
-        _say_short_seq_once(self.short_seq_mha_threshold)
         return False
-    return True
-
-
-_said_short_seq = False
-
-
-def _say_short_seq_once(threshold: int) -> None:
-    global _said_short_seq
-    if not _said_short_seq:
-        _said_short_seq = True
-        logger.info(
-            f"Level-mix read: TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD={threshold} is set and the KV cache "
-            "manager has a low GPU level: a short context takes the sparse path (the selected rows "
-            "gathered after top-k, the default connection) instead of the dense short-sequence "
-            "attention, which reads GPU level 0 only"
-        )
+    return effective_len <= self.short_seq_mha_threshold
 
 
 @nvtx_range("forward_sparse_mla_kvcache_bf16")
@@ -517,16 +486,6 @@ def forward_sparse_mla_kvcache_bf16(
     attention_input_type = (
         AttentionInputType.generation_only if is_generation else AttentionInputType.context_only
     )
-    trtllm_attention = self.mqa
-    level_mix = level_mix_of(attn_metadata)
-    if level_mix is not None:
-        # Level-mix: the gather after top-k copies the selected rows of both GPU levels into a
-        # scratch, the step's new rows among them, so they are appended first. (The indexer takes
-        # the row count of q only; its keys were appended by _forward_dsa_attn.)
-        with nvtx_range_debug(f"mla_rope_append_paged_kv_assign_q_is_generation={is_generation}"):
-            trtllm_attention.mla_rope_append_paged_kv_assign_q(
-                q, latent_cache, attn_metadata, is_generation=is_generation
-            )
     topk_indices_pool, _ = self.mqa.sparse_attn_predict(
         q,
         None,
@@ -538,25 +497,16 @@ def forward_sparse_mla_kvcache_bf16(
     )
     assert topk_indices_pool is not None
     attn_metadata._ensure_pool_view_cached()
-    if level_mix is not None:
-        # The rows the gather prepared, in the level-0 dtype; the indices count them.
-        kv_cache_pool = level_mix.gathered_rows
-        if kv_cache_pool is None:
-            raise RuntimeError(
-                "Level-mix read: the FlashMLA path reads the rows the default connection gathers, "
-                "and this step gathered none"
-            )
-    else:
-        kv_cache_pool = attn_metadata._cached_pool_view
+    kv_cache_pool = attn_metadata._cached_pool_view
     assert kv_cache_pool is not None
 
     # Append current tokens to paged cache and apply RoPE to q
     # This writes latent_cache to paged KV and modifies q in-place
-    if level_mix is None:
-        with nvtx_range_debug(f"mla_rope_append_paged_kv_assign_q_is_generation={is_generation}"):
-            trtllm_attention.mla_rope_append_paged_kv_assign_q(
-                q, latent_cache, attn_metadata, is_generation=is_generation
-            )
+    trtllm_attention = self.mqa
+    with nvtx_range_debug(f"mla_rope_append_paged_kv_assign_q_is_generation={is_generation}"):
+        trtllm_attention.mla_rope_append_paged_kv_assign_q(
+            q, latent_cache, attn_metadata, is_generation=is_generation
+        )
 
     num_tokens = q.shape[0]
     q_nope, q_rope = q.view(-1, self.num_heads_tp, self.qk_head_dim).split(

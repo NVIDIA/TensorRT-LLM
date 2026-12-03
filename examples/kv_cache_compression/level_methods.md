@@ -30,8 +30,6 @@ compression manager; memory pressure, admission, and Page migration stay with th
 | `algorithm` | Which blocks move to `gpu.lo` | Parameters |
 | --- | --- | --- |
 | `first_last_n` | Every block outside the first `first_n` and the last `last_n` tokens of a sequence | `first_n` (256), `last_n` (256) |
-| `least_recently_selected` | The blocks Sparse Attention selected longest ago, once the running requests hold more than `hot_fraction` of `gpu.hi` | `hot_fraction` (0.5), `period` (16), `sample_period` (1), `max_blocks_per_round` (64), `protect_first_n` (256), `protect_last_n` (256) |
-| `age_out` | A block, `max_age_steps` executor iterations after it was committed | `max_age_steps` (64) |
 
 ## Enable a Level Method
 
@@ -118,5 +116,4 @@ A level method is written and exposed like every KV-cache compression algorithm:
 class declares the levels and the transition-matrix cells it needs and acts through one API (`self.kv`: page
 information, `transfer`, retention hints). See the
 [KV Cache Compression Development Guide](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/developer-guide/kv-cache-compression-development.md)
-and the author's guide in `tensorrt_llm/_torch/kv_cache_compression/level_method.py`;
-`tensorrt_llm/_torch/kv_cache_compression/age_out/age_out.py` is the smallest complete method.
+and the author's guide in `tensorrt_llm/_torch/kv_cache_compression/level_method.py`.

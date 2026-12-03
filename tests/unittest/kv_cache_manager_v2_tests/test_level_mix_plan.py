@@ -129,7 +129,6 @@ def test_mode_presets():
     assert resolved("first_last_n").lo_fraction == {gpu: 0.7, host: 0.7, disk: 0.7}
     assert resolved("first_last_n").policy == "first_last_n"
     assert resolved("offload").policy == "none"
-    assert resolved("policy", policy="least_recently_selected").policy == "least_recently_selected"
 
     # A page keeps its precision when it leaves the GPU, so the colder hardware follows the warmer.
     follows = resolved("first_last_n", lo_fraction={"gpu": 0.5})
@@ -523,25 +522,6 @@ def test_four_level_configuration():
     ]
 
 
-def test_six_level_configuration():
-    plan = make_plan("policy", policy="least_recently_selected")
-    assert [(spec.name, spec.quota // GIB) for spec in plan.levels] == [
-        ("gpu.hi", 18),
-        ("gpu.lo", 42),
-        ("host.hi", 30),
-        ("host.lo", 70),
-        ("disk.hi", 120),
-        ("disk.lo", 280),
-    ]
-    assert plan.pressure_order == ((2, 4), (3, 5), (4,), (5,), (), ())
-    assert plan.resume == (0, 1, 0, 1, 0, 1)
-    assert plan.gpu_levels == (0, 1)
-    assert plan.group(lm.Hardware.DISK) == (4, 5)
-    assert plan.policy == "least_recently_selected"
-    assert plan.hot_pressure is lm.HotPressure.KEEP_PRECISION
-    assert plan.pressure_overrides == ()
-
-
 def test_level_plan_is_read_only():
     # No field can be replaced, nothing a field holds can be changed in place, and the plan can
     # be used as a key.
@@ -626,13 +606,10 @@ MODE = "kv_cache_config.level_mix.mode="
         ),
         (
             "no_requant_cold_page",
-            {"policy": "least_recently_selected"},
             MODE + "'no_requant_cold_page' runs without a policy; got "
-            "policy.name='least_recently_selected'. Use mode='policy'.",
         ),
         (
             "first_last_n",
-            {"policy": "least_recently_selected"},
             MODE + "'first_last_n' takes only the first_last_n policy.",
         ),
         ("policy", {}, MODE + "'policy' requires level_mix.policy."),
