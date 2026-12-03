@@ -129,7 +129,8 @@ class RankFailureRequests:
             or response.has_error()
             or response.result.is_final
         ):
-            del self._tracked[response.client_id]
+            # A client cancel on another thread may have stopped tracking it since the lookup.
+            self._tracked.pop(response.client_id, None)
             return
         tracked.streamed.append(response.result._result)
 

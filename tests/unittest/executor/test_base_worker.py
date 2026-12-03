@@ -1355,6 +1355,34 @@ def test_worker_ends_request_after_rank_failure(monkeypatch, case):
 
 
 @pytest.mark.cpu_only
+def test_worker_sends_response_whose_request_a_cancel_stops_tracking(
+        monkeypatch):
+    """Check that a client cancel racing a request's last tracked response does not fail it.
+
+    The response thread looks the request up, then stops tracking it; the cancel, on another
+    thread, stops tracking it between the two.
+    """
+    worker, helper = _ipc_worker(monkeypatch)
+    worker.engine = Mock(**{"can_enqueue_requests.return_value": True})
+    _submit(worker, 7)
+    rank_failure_requests = worker._rank_failure_requests
+
+    class CancelledAfterLookup(dict):
+
+        def get(self, client_id, default=None):
+            tracked = super().get(client_id, default)
+            worker.abort_request(client_id)
+            return tracked
+
+    rank_failure_requests._tracked = CancelledAfterLookup(
+        rank_failure_requests._tracked)
+    helper.handle_for_ipc_batched([_output(7)])
+    assert worker.engine.cancel_request.call_args.args == (100, )
+    assert _sent(worker) == {7: [("output", "sampling params")]}
+    assert rank_failure_requests._tracked == {}
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("same_batch", [True, False])
 @pytest.mark.parametrize("resubmit", [True, False])
 def test_worker_withholds_rank_failure_after_final_response(
