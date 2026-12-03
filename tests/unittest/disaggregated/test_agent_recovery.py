@@ -975,8 +975,16 @@ def test_timed_out_probe_defers_peer_and_applies_backoff_and_hold(worker, task, 
     assert "decode" not in sender._instance_probe_hold_until
 
 
-def test_fenced_probe_that_succeeds_during_rebuild_lifts_hold_and_replays(
-    worker, task, monkeypatch
+@pytest.mark.parametrize(
+    ("wait_s", "drain_succeeded", "expect_replayed"),
+    [
+        (0.2, True, True),
+        (0.2, False, False),
+        (29.95, True, False),
+    ],
+)
+def test_fenced_probe_during_rebuild_handles_drain_outcome(
+    worker, task, monkeypatch, wait_s, drain_succeeded, expect_replayed
 ):
     sender, old = worker._sender, worker._agent
     sender._agent_failed = False
@@ -993,18 +1001,18 @@ def test_fenced_probe_that_succeeds_during_rebuild_lifts_hold_and_replays(
     assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
 
     # At t=1.0, another thread fences _agent_failed while the probe is waiting; during
-    # rebuild drain, wait(timeout_ms=0) reports SUCCESS for the fenced probe handle.
+    # rebuild drain, wait(timeout_ms=0) reports drain_succeeded for the fenced probe handle.
     now[0] = 1.0
     fenced_status = Mock(in_progress=True)
     fenced_status.release.return_value = True
 
     def fenced_wait(timeout_ms=0, **_kwargs) -> bool:
         if timeout_ms > 0:
-            now[0] += 0.2
+            now[0] += wait_s
             sender._agent_failed = True
             return False
         fenced_status.in_progress = False
-        return True
+        return drain_succeeded
 
     fenced_status.wait.side_effect = fenced_wait
     fenced_status.last_status_str.return_value = "NIXL_IN_PROG"
@@ -1016,12 +1024,50 @@ def test_fenced_probe_that_succeeds_during_rebuild_lifts_hold_and_replays(
     assert sender._agent_generation == 1
     assert not sender._agent_failed
     replayed_names = {c.args[0] for c in replacement.load_remote_agent.call_args_list}
-    assert "decode11" in replayed_names
-    assert "decode11" not in sender._deferred_remote_agents
-    assert "decode11" not in sender._peer_disconnect_failures
-    assert "decode" not in sender._instance_probe_hold_until
-    assert not sender._fenced_probe_statuses
+    assert not getattr(sender, "_fenced_probe_statuses", {})
 
-    # Immediate writes to decode11 succeed on generation 1 without any 9x hold.
-    replacement.submit_transfer_requests.return_value = _ok_status()
-    assert submit(sender, task, 1) == (True, None)
+    if expect_replayed:
+        assert "decode11" in replayed_names
+        assert "decode11" not in sender._deferred_remote_agents
+        assert "decode11" not in sender._peer_disconnect_failures
+        assert "decode" not in sender._instance_probe_hold_until
+        # Immediate writes to decode11 succeed on generation 1 without any 9x hold.
+        replacement.submit_transfer_requests.return_value = _ok_status()
+        assert submit(sender, task, 1) == (True, None)
+    else:
+        assert "decode11" not in replayed_names
+        assert sender._instance_probe_hold_until["decode"] == pytest.approx(
+            1.0 + wait_s + 9 * wait_s
+        )
+        assert sender._deferred_remote_agents["decode11"] == (
+            b"peer",
+            pytest.approx(1.0 + wait_s + 2.0),
+        )
+
+
+def test_rebuild_replay_clears_peer_load_failures(worker, task, monkeypatch):
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = True
+    sender._peer_load_failures = {"decode11": 2}
+    sender._deferred_remote_agents["decode11"] = (b"peer", 0.0)
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    assert worker._recover_transfer_agent(0)
+    replacement = worker._agent
+    assert replacement is not old
+    assert "decode11" not in sender._peer_load_failures
+
+    # After a later disconnect and one late heard message, a single failed reload must not
+    # escalate to a local-agent rebuild.
+    sender._recover_agent = Mock()
+    replacement.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 1) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    sender._note_peer_heard("decode11")
+    replacement.load_remote_agent.side_effect = RuntimeError("Connection refused")
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 1)
+    assert sender._peer_load_failures == {"decode11": 1}
+    assert not sender._agent_failed
+    sender._recover_agent.assert_not_called()
