@@ -16,7 +16,10 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.hf.gemma3_weight_mapper import Gemma3HfWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.gemma4_weight_mapper import Gemma4HfWeightMapper
 from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3ForCausalLM
-from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+from tensorrt_llm._torch.models.modeling_gemma4 import (
+    Gemma4ForCausalLM,
+    _get_gemma4_kv_cache_layer_specs,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm.bindings import DataType
@@ -103,12 +106,10 @@ def _make_cache_manager(
         max_seq_len = max(max_seq_len, 65536)
     layer_types = config.layer_types
     windows = [128 if kind == "sliding_attention" else max_seq_len for kind in layer_types]
-    head_dims = [
-        config.head_dim
-        if kind == "sliding_attention"
-        else getattr(config, "global_head_dim", config.head_dim)
-        for kind in layer_types
-    ]
+    if isinstance(config, transformers.Gemma4TextConfig):
+        head_dims = [spec.head_dim for spec in _get_gemma4_kv_cache_layer_specs(config)]
+    else:
+        head_dims = [config.head_dim] * config.num_hidden_layers
     return KVCacheManagerV2(
         KvCacheConfig(
             max_gpu_total_bytes=64 << 20,
