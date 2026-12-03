@@ -1,9 +1,4 @@
-# Visual Generation (Beta)
-
-```{note}
-This feature is in **beta** stage. APIs, supported models, and optimization options are
-actively evolving and may change in future releases.
-```
+# Visual Generation
 
 ## Background
 
