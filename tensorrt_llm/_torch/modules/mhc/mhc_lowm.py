@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -336,6 +337,7 @@ class MoeCombinePlane:
 
     def finalize(self) -> torch.Tensor:
         m, hidden = self.shared.shape
+        q_u8 = self.combine_quant.view(torch.uint8)
         if (
             self.combine_format == "16e2m1xbf16"
             and self.combine_sf is not None
@@ -345,16 +347,21 @@ class MoeCombinePlane:
             and self.shared.dtype == torch.bfloat16
             and self.shared.stride(-1) == 1
             and self.shared.data_ptr() % 32 == 0
-            and self.combine_quant.stride(-1) == 1
-            and self.combine_quant.data_ptr() % 8 == 0
+            and (m <= 1 or self.shared.stride(0) % 16 == 0)
+            and q_u8.stride(-1) == 1
+            and q_u8.data_ptr() % 8 == 0
+            and (m <= 1 or q_u8.stride(0) % 8 == 0)
+            and (q_u8.shape[1] <= 1 or q_u8.stride(1) % 8 == 0)
             and self.combine_sf.stride(-1) == 1
+            and (self.topk_indices is None or self.topk_indices.stride(-1) == 1)
         ):
             out = torch.empty((m, hidden), dtype=torch.bfloat16, device=self.shared.device)
             extra = None if self.two_round else self.shared
+            idx = self.topk_indices if self.num_experts > 0 else None
             torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
                 self.combine_quant,
                 self.combine_sf,
-                self.topk_indices,
+                idx,
                 extra,
                 out,
                 int(self.num_experts),
@@ -364,35 +371,17 @@ class MoeCombinePlane:
                 return (self.shared.float() + out.float()).to(torch.bfloat16)
             return out
         if self.combine_format == "16e2m1xbf16" and self.combine_sf is not None:
-            q_u8 = self.combine_quant.view(torch.uint8)[:m]
+            q_slice = q_u8[:m]
             sf_bf16 = self.combine_sf.view(torch.bfloat16)[:m].float() * (1.0 / 6.0)
-            lut = torch.tensor(
-                [
-                    0.0,
-                    0.5,
-                    1.0,
-                    1.5,
-                    2.0,
-                    3.0,
-                    4.0,
-                    6.0,
-                    -0.0,
-                    -0.5,
-                    -1.0,
-                    -1.5,
-                    -2.0,
-                    -3.0,
-                    -4.0,
-                    -6.0,
-                ],
-                device=q_u8.device,
-                dtype=torch.float32,
+            nibbles = torch.stack([q_slice & 0xF, (q_slice >> 4) & 0xF], dim=-1)
+            mag = nibbles & 0x7
+            exp = (mag >> 1).to(torch.int32)
+            mant = (mag & 0x1).to(torch.float32)
+            abs_vals = torch.where(exp == 0, mant * 0.5, torch.ldexp(2.0 + mant, exp - 2))
+            vals = torch.where((nibbles & 0x8) != 0, -abs_vals, abs_vals).reshape(
+                m, q_slice.shape[1], hidden // 16, 16
             )
-            raw = q_u8.to(torch.int64)
-            vals = torch.stack([lut[raw & 0xF], lut[(raw >> 4) & 0xF]], dim=-1).reshape(
-                m, q_u8.shape[1], hidden // 16, 16
-            )
-            deq = (vals * sf_bf16.unsqueeze(-1)).reshape(m, q_u8.shape[1], hidden)
+            deq = (vals * sf_bf16.unsqueeze(-1)).reshape(m, q_slice.shape[1], hidden)
         else:
             deq = self.combine_quant[:m].float()
         if self.topk_indices is not None and self.num_experts > 0:
@@ -672,7 +661,7 @@ def mhc_post_update(
 
 
 def mhc_post_collapse_norm(
-    x_prev: torch.Tensor | MoeSharedAdd | MoeCombinePlane | None,
+    x_prev: Any,
     residual_prev: torch.Tensor,
     post_mix_prev: torch.Tensor | None,
     comb_mix_prev: torch.Tensor | None,
@@ -729,47 +718,78 @@ def mhc_post_collapse_norm(
 
     orig_x_prev = x_prev
     rows = None
+    fold_rows_keep: torch.Tensor | None = None
+    fold_sf_keep: torch.Tensor | None = None
+    fold_scores_keep: torch.Tensor | None = None
+    fold_idx_keep: torch.Tensor | None = None
+    fold_layout_ok = True
     if isinstance(x_prev, MoeSharedAdd):
         fold_mode = "shared_add"
-        fold_rows_addr = x_prev.routed.reshape(m, hidden).contiguous().data_ptr()
+        fold_rows_keep = x_prev.routed.reshape(m, hidden).contiguous()
+        fold_rows_addr = fold_rows_keep.data_ptr()
         x_prev = x_prev.shared
     elif isinstance(x_prev, MoeCombinePlane):
         q = x_prev.combine_quant
         fold_topk = int(q.shape[1])
-        fold_num_experts = int(x_prev.num_experts)
+        fold_num_experts = int(x_prev.num_experts) if x_prev.topk_indices is not None else 0
         fold_has_scores = x_prev.topk_scores is not None
         if x_prev.combine_format == "16e2m1xbf16" and x_prev.combine_sf is not None:
             fold_mode = "fp4_two" if x_prev.two_round else "fp4"
-            q_u8 = q.view(torch.uint8)
-            sf_u16 = x_prev.combine_sf.view(torch.uint16)
-            fold_rows_addr = q_u8.data_ptr()
-            fold_sf_addr = sf_u16.data_ptr()
-            plane_row_bytes = q_u8.stride(0)
-            plane_k_bytes = q_u8.stride(1)
-            sf_row_elems = sf_u16.stride(0)
-            sf_k_elems = sf_u16.stride(1)
+            fold_rows_keep = q.view(torch.uint8)
+            fold_sf_keep = x_prev.combine_sf.view(torch.uint16)
+            fold_rows_addr = fold_rows_keep.data_ptr()
+            fold_sf_addr = fold_sf_keep.data_ptr()
+            plane_row_bytes = fold_rows_keep.stride(0)
+            plane_k_bytes = fold_rows_keep.stride(1)
+            sf_row_elems = fold_sf_keep.stride(0)
+            sf_k_elems = fold_sf_keep.stride(1)
+            fold_layout_ok = (
+                0 < fold_topk <= 32
+                and fold_rows_keep.stride(2) == 1
+                and fold_sf_keep.stride(2) == 1
+                and (m <= 1 or plane_row_bytes % 8 == 0)
+                and (fold_topk <= 1 or plane_k_bytes % 8 == 0)
+            )
         else:
             fold_mode = "bf16_two" if x_prev.two_round else "bf16"
-            fold_rows_addr = q.data_ptr()
-            plane_row_bytes = q.stride(0) * q.element_size()
-            plane_k_bytes = q.stride(1) * q.element_size()
+            fold_rows_keep = q
+            fold_rows_addr = fold_rows_keep.data_ptr()
+            plane_row_bytes = fold_rows_keep.stride(0) * fold_rows_keep.element_size()
+            plane_k_bytes = fold_rows_keep.stride(1) * fold_rows_keep.element_size()
+            fold_layout_ok = (
+                0 < fold_topk <= 32
+                and fold_rows_keep.dtype == torch.bfloat16
+                and fold_rows_keep.stride(2) == 1
+                and (m <= 1 or plane_row_bytes % 16 == 0)
+                and (fold_topk <= 1 or plane_k_bytes % 16 == 0)
+            )
         if x_prev.topk_scores is not None:
-            fold_scores_addr = x_prev.topk_scores.contiguous().data_ptr()
+            fold_scores_keep = x_prev.topk_scores.to(torch.float32).contiguous()
+            fold_scores_addr = fold_scores_keep.data_ptr()
         if x_prev.topk_indices is not None:
-            idx = x_prev.topk_indices
-            fold_idx_addr = idx.data_ptr()
-            idx_row_elems = idx.stride(0)
-            fold_idx_i32 = idx.dtype == torch.int32
+            fold_idx_keep = x_prev.topk_indices
+            fold_idx_addr = fold_idx_keep.data_ptr()
+            idx_row_elems = fold_idx_keep.stride(0)
+            fold_idx_i32 = fold_idx_keep.dtype == torch.int32
+            fold_layout_ok = (
+                fold_layout_ok
+                and fold_idx_keep.stride(1) == 1
+                and fold_idx_keep.dtype in (torch.int32, torch.int64)
+            )
         x_prev = x_prev.shared
     else:
         rows = getattr(x_prev, "rows", None)
-        if rows is not None and x_prev is not None and x_prev.shared is None:
-            x_prev, rows = x_prev.finalize(), None
-        elif rows is not None and x_prev is not None:
-            assert rows.dtype == torch.bfloat16 and rows.shape[0] == m and rows.shape[2] == hidden
-            assert rows.stride(2) == 1 and rows.stride(1) == hidden
-            assert rows.stride(0) == rows.shape[1] * hidden
-            x_prev = x_prev.shared
+        if rows is not None and x_prev is not None:
+            shared = getattr(x_prev, "shared", None)
+            if shared is None:
+                x_prev, rows = x_prev.finalize(), None
+            else:
+                assert (
+                    rows.dtype == torch.bfloat16 and rows.shape[0] == m and rows.shape[2] == hidden
+                )
+                assert rows.stride(2) == 1 and rows.stride(1) == hidden
+                assert rows.stride(0) == rows.shape[1] * hidden
+                x_prev = shared
 
     if post_update:
         x = x_prev.reshape(m, hidden).contiguous()
@@ -807,9 +827,15 @@ def mhc_post_collapse_norm(
         and x.data_ptr() % 32 == 0
         and (
             fold_mode is None
-            or (fold_mode in ("fp4", "fp4_two") and post_update and fold_rows_addr % 8 == 0)
             or (
-                fold_mode in ("bf16", "bf16_two", "shared_add")
+                fold_layout_ok
+                and fold_mode in ("fp4", "fp4_two")
+                and post_update
+                and fold_rows_addr % 8 == 0
+            )
+            or (
+                fold_layout_ok
+                and fold_mode in ("bf16", "bf16_two", "shared_add")
                 and post_update
                 and hidden == 5120
                 and m <= 48
@@ -872,6 +898,7 @@ def mhc_post_collapse_norm(
             0,
             get_env_enable_pdl(),
         )
+        del fold_rows_keep, fold_sf_keep, fold_scores_keep, fold_idx_keep
         if quant:
             return res_out.view(m, mult, hidden), out, quantized
         return res_out.view(m, mult, hidden), out

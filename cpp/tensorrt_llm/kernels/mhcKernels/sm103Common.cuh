@@ -104,6 +104,13 @@ __device__ __forceinline__ void clusterArrive()
 #endif
 }
 
+__device__ __forceinline__ void clusterArriveRelaxed()
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;");
+#endif
+}
+
 __device__ __forceinline__ void clusterWait()
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)

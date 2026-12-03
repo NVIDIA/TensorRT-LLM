@@ -237,6 +237,10 @@ __global__ void __launch_bounds__(kWarps * 32, 1) mhcCoefClusterSm103Kernel(__nv
     float* sCta = sWred + kWarps * kNsPad;
     float* sClus = sCta + kNsPad;
 
+    // Split-phase relaxed cluster rendezvous: arrive before PDL wait and the MMA loop so all CTAs
+    // confirm startup concurrently with compute before any peer CTA writes to CTA 0's shared memory.
+    clusterArriveRelaxed();
+
     if (tid < kMixes)
     {
         sHc[tid] = __ldg(base + tid);
@@ -256,6 +260,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) mhcCoefClusterSm103Kernel(__nv
     }
     if (mLocal <= 0)
     {
+        clusterWait();
         return;
     }
 
@@ -479,6 +484,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) mhcCoefClusterSm103Kernel(__nv
         }
     }
     __syncthreads();
+    clusterWait();
 
     uint32_t const clusBase = cvtaShared(sClus);
     uint32_t const cta0Dst = mapaSharedCluster(clusBase + cta * kNsPad * sizeof(float), 0u);
@@ -724,6 +730,10 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
     int const gtid = static_cast<int>(cta) * kBlockT + tid;
     bool const active = (kCluster * kBlockT == kTotalVecs) || (gtid < kTotalVecs);
 
+    // Split-phase relaxed cluster rendezvous: confirm all peer CTAs have started before any peer
+    // DSMEM broadcast while hiding arrival latency behind loads and compute.
+    clusterArriveRelaxed();
+
     if (tid < 32 && (a.pf0Bytes > 0 || a.pf1Bytes > 0))
     {
         prefetchL2Slice(static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), lane, a.pf0Addr, a.pf0Bytes);
@@ -753,13 +763,14 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
     {
         w0 = ldgV4Nc(a.wPtr + colByte);
     }
-    float4 const pre4 = ldgF4(a.prePtr + static_cast<int64_t>(tok) * 4);
-    float4 const post4 = ldgF4(a.postPtr + static_cast<int64_t>(tok) * 4);
 
     if constexpr (kUsePdl)
     {
         pdlWait();
     }
+
+    float4 const pre4 = ldgF4(a.prePtr + static_cast<int64_t>(tok) * 4);
+    float4 const post4 = ldgF4(a.postPtr + static_cast<int64_t>(tok) * 4);
 
     if (active && a.resAfterWait != 0)
     {
@@ -992,6 +1003,7 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
             ctaRsq += sRsq[wi];
         }
     }
+    clusterWait();
     if (tid < kCluster)
     {
         stSharedClusterF32(mapaSharedCluster(cvtaShared(&sClusSq[cta]), static_cast<uint32_t>(tid)), ctaSum);
@@ -1869,7 +1881,7 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
     args.normEps = params.normEps;
     args.foldMode = static_cast<int32_t>(params.foldMode);
     args.foldTopk = params.foldTopk;
-    args.foldNumExperts = params.foldNumExperts;
+    args.foldNumExperts = (params.foldIdx != nullptr && params.foldNumExperts > 0) ? params.foldNumExperts : 0;
     args.foldHasScores = params.foldHasScores ? 1 : 0;
     args.foldIdxI32 = params.foldIdxI32 ? 1 : 0;
     args.quantMode = params.quantMode;
@@ -2032,7 +2044,7 @@ void launchTopkReduceFp4V256(uint8_t const* combineQuant, uint16_t const* combin
     int64_t const totalWorkers = static_cast<int64_t>(M) * tilesPerRow;
     int32_t const grid = static_cast<int32_t>((totalWorkers + 127) / 128);
     bool const hasExtra = (extraTerm != nullptr);
-    bool const hasIdx = (topkIndices != nullptr);
+    bool const hasIdx = (topkIndices != nullptr && numExperts > 0);
 
     auto launch = [&](auto kTag, auto exTag, auto ixTag, auto i32Tag)
     {

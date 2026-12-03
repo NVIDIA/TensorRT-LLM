@@ -1944,6 +1944,8 @@ class DeepseekV41Attention(nn.Module):
             kv_mgr = attn_metadata.kv_cache_manager
             has_swa_fn = getattr(kv_mgr, "has_swa_cache", None)
             get_swa_fn = getattr(kv_mgr, "get_swa_buffer", None)
+            from .projection import _sm103_norm_quant_supported
+
             if (
                 latent_mxfp8
                 and not self.rotary_emb.is_neox
@@ -1952,8 +1954,11 @@ class DeepseekV41Attention(nn.Module):
                 and callable(has_swa_fn)
                 and callable(get_swa_fn)
                 and has_swa_fn(self.layer.layer_idx)
+                and _sm103_norm_quant_supported()
+                and self.layer.layer_idx >= getattr(attn_metadata, "csa2_query_layer_start", 0)
+                and self.layer.layer_idx > getattr(attn_metadata, "_csa2_last_layer", -1)
             ):
-                attn_metadata.enter_layer(self.layer)
+                attn_metadata.resolve_swa_slots()
                 swa_publish_target = (
                     get_swa_fn(self.layer.layer_idx),
                     attn_metadata.csa2_swa_write_slots[self.layer.layer_idx],
@@ -1971,6 +1976,8 @@ class DeepseekV41Attention(nn.Module):
                 swa_published_flag=swa_pub_flag,
             )
             swa_fused_done = swa_pub_flag[0]
+            if swa_fused_done:
+                attn_metadata.enter_layer(self.layer)
         else:
             # The direct decode attends the BF16 Q and applies its RoPE itself.
             fp8_query = (

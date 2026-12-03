@@ -299,9 +299,11 @@ def fused_qnorm_mxfp8_swa_scatter(
         or (rows > 1 and combined.stride(0) % 8 != 0)
         or q_norm_w.dtype != torch.bfloat16
         or not q_norm_w.is_contiguous()
+        or q_norm_w.data_ptr() % 16 != 0
         or q_norm_w.numel() != 1280
         or kv_norm_w.dtype != torch.bfloat16
         or not kv_norm_w.is_contiguous()
+        or kv_norm_w.data_ptr() % 16 != 0
         or kv_norm_w.numel() != 512
         or positions.dtype != torch.int32
         or positions.numel() != rows
@@ -385,6 +387,7 @@ def rms_norm_mxfp8(
             and not prefetch
             and _sm103_norm_quant_supported()
             and x.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
             and (rows <= 1 or x.stride(0) % 8 == 0)
         ):
             torch.ops.trtllm.mhc_rms_norm_mxfp8_1280_sm103(

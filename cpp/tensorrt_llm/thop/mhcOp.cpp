@@ -20,6 +20,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
+#include <cstdint>
 #include <torch/extension.h>
 
 namespace tk = tensorrt_llm::kernels::mhc;
@@ -271,6 +272,9 @@ void mhcCoefSm103Op(torch::Tensor residual, torch::Tensor weight, torch::Tensor 
     TORCH_CHECK(weight.is_cuda() && weight.is_contiguous()
             && (weight.dtype() == torch::kFloat32 || weight.dtype() == torch::kBFloat16),
         "mhc_coef_sm103: weight must be contiguous CUDA fp32 or bf16");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(residual.data_ptr()) % 32 == 0
+            && reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 32 == 0,
+        "mhc_coef_sm103: residual and weight must be 32-byte aligned");
     int64_t const M = residual.size(0);
     int64_t const K = residual.size(1);
     TORCH_CHECK(residual.dim() == 2 && (K % 4 == 0), "mhc_coef_sm103: expected residual [M, 4*H]");
@@ -364,6 +368,9 @@ void mhcTopkReduceFp4V256Op(torch::Tensor combineQuant, torch::Tensor combineSf,
         "mhc_topk_reduce_fp4_v256: tensors must be on CUDA");
     TORCH_CHECK(out.dtype() == torch::kBFloat16 && out.dim() == 2 && out.stride(1) == 1,
         "mhc_topk_reduce_fp4_v256: out must be 2D CUDA bf16 with unit last stride");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 32 == 0
+            && (out.size(0) <= 1 || (out.stride(0) * 2) % 32 == 0),
+        "mhc_topk_reduce_fp4_v256: out rows must be 32-byte aligned");
     TORCH_CHECK(combineQuant.dim() == 3 && combineSf.dim() == 3,
         "mhc_topk_reduce_fp4_v256: combine_quant and combine_sf must be 3D [M, topk, ...]");
     int64_t const M = out.size(0);
@@ -375,6 +382,9 @@ void mhcTopkReduceFp4V256Op(torch::Tensor combineQuant, torch::Tensor combineSf,
     auto qU8 = combineQuant.view(torch::kUInt8);
     auto sfU16 = combineSf.view(torch::kUInt16);
     TORCH_CHECK(qU8.stride(2) == 1 && sfU16.stride(2) == 1, "mhc_topk_reduce_fp4_v256: unit inner stride required");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(qU8.data_ptr()) % 8 == 0 && (M <= 1 || qU8.stride(0) % 8 == 0)
+            && (topk <= 1 || qU8.stride(1) % 8 == 0),
+        "mhc_topk_reduce_fp4_v256: combine_quant rows and expert planes must be 8-byte aligned");
 
     void const* idxPtr = nullptr;
     int64_t idxRowElems = 0;
@@ -397,6 +407,9 @@ void mhcTopkReduceFp4V256Op(torch::Tensor combineQuant, torch::Tensor combineSf,
         TORCH_CHECK(extraTerm->is_cuda() && extraTerm->dtype() == torch::kBFloat16 && extraTerm->dim() == 2
                 && extraTerm->stride(1) == 1,
             "mhc_topk_reduce_fp4_v256: extra_term must be 2D CUDA bf16 with unit inner stride");
+        TORCH_CHECK(reinterpret_cast<std::uintptr_t>(extraTerm->data_ptr()) % 32 == 0
+                && (M <= 1 || (extraTerm->stride(0) * 2) % 32 == 0),
+            "mhc_topk_reduce_fp4_v256: extra_term rows must be 32-byte aligned");
         extraPtr = reinterpret_cast<__nv_bfloat16 const*>(extraTerm->data_ptr<at::BFloat16>());
         exRowElems = extraTerm->stride(0);
     }
@@ -413,10 +426,26 @@ void mhcRmsNormMxfp81280Sm103Op(torch::Tensor x, torch::Tensor weight, c10::opti
 {
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.size(1) == 1280 && x.stride(1) == 1,
         "mhc_rms_norm_mxfp8_1280_sm103: x must be CUDA bf16 [M, 1280] with unit inner stride");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 16 == 0 && (x.size(0) <= 1 || x.stride(0) % 8 == 0),
+        "mhc_rms_norm_mxfp8_1280_sm103: x rows must be 16-byte aligned");
+    TORCH_CHECK(weight.is_cuda() && weight.dtype() == torch::kBFloat16 && weight.is_contiguous()
+            && weight.numel() == 1280 && reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 16 == 0,
+        "mhc_rms_norm_mxfp8_1280_sm103: weight must be contiguous 16-byte aligned CUDA bf16[1280]");
+    TORCH_CHECK(quantOut.is_cuda() && quantOut.is_contiguous()
+            && reinterpret_cast<std::uintptr_t>(quantOut.data_ptr()) % 16 == 0,
+        "mhc_rms_norm_mxfp8_1280_sm103: quantOut must be contiguous 16-byte aligned CUDA tensor");
+    TORCH_CHECK(scaleOut.is_cuda() && scaleOut.is_contiguous()
+            && reinterpret_cast<std::uintptr_t>(scaleOut.data_ptr()) % 4 == 0,
+        "mhc_rms_norm_mxfp8_1280_sm103: scaleOut must be contiguous 4-byte aligned CUDA tensor");
     auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
-    __nv_bfloat16* normPtr = (normOut.has_value() && normOut->defined())
-        ? reinterpret_cast<__nv_bfloat16*>(normOut->data_ptr<at::BFloat16>())
-        : nullptr;
+    __nv_bfloat16* normPtr = nullptr;
+    if (normOut.has_value() && normOut->defined())
+    {
+        TORCH_CHECK(normOut->is_cuda() && normOut->dtype() == torch::kBFloat16 && normOut->is_contiguous()
+                && reinterpret_cast<std::uintptr_t>(normOut->data_ptr()) % 16 == 0,
+            "mhc_rms_norm_mxfp8_1280_sm103: normOut must be contiguous 16-byte aligned CUDA bf16");
+        normPtr = reinterpret_cast<__nv_bfloat16*>(normOut->data_ptr<at::BFloat16>());
+    }
     sm103::launchRmsNormMxfp81280Sm103(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 const*>(weight.data_ptr<at::BFloat16>()), normPtr,
         reinterpret_cast<uint8_t*>(quantOut.data_ptr()), reinterpret_cast<uint8_t*>(scaleOut.data_ptr()),
@@ -430,6 +459,22 @@ void mhcFusedQNormMxfp8SwaScatterSm103Op(torch::Tensor combined, torch::Tensor q
     TORCH_CHECK(combined.is_cuda() && combined.dtype() == torch::kBFloat16 && combined.dim() == 2
             && combined.size(1) == 1792 && combined.stride(1) == 1,
         "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: combined must be CUDA bf16 [M, 1792]");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(combined.data_ptr()) % 16 == 0
+            && (combined.size(0) <= 1 || combined.stride(0) % 8 == 0),
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: combined rows must be 16-byte aligned");
+    TORCH_CHECK(qNormW.is_cuda() && qNormW.dtype() == torch::kBFloat16 && qNormW.is_contiguous()
+            && qNormW.numel() == 1280 && reinterpret_cast<std::uintptr_t>(qNormW.data_ptr()) % 16 == 0,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qNormW must be contiguous 16-byte aligned CUDA bf16[1280]");
+    TORCH_CHECK(kvNormW.is_cuda() && kvNormW.dtype() == torch::kBFloat16 && kvNormW.is_contiguous()
+            && kvNormW.numel() == 512 && reinterpret_cast<std::uintptr_t>(kvNormW.data_ptr()) % 16 == 0,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: kvNormW must be contiguous 16-byte aligned CUDA bf16[512]");
+    TORCH_CHECK(qFp8.is_cuda() && qFp8.is_contiguous() && reinterpret_cast<std::uintptr_t>(qFp8.data_ptr()) % 16 == 0,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qFp8 must be contiguous 16-byte aligned CUDA tensor");
+    TORCH_CHECK(qSf.is_cuda() && qSf.is_contiguous() && reinterpret_cast<std::uintptr_t>(qSf.data_ptr()) % 4 == 0,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qSf must be contiguous 4-byte aligned CUDA tensor");
+    TORCH_CHECK(swaPool.is_cuda() && swaPool.dtype() == torch::kUInt8 && swaPool.dim() == 2 && swaPool.stride(1) == 1
+            && reinterpret_cast<std::uintptr_t>(swaPool.data_ptr()) % 16 == 0 && swaPool.stride(0) % 16 == 0,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: swaPool rows must be 16-byte aligned");
     auto stream = at::cuda::getCurrentCUDAStream(combined.get_device());
     sm103::launchFusedQNormMxfp8SwaScatterSm103(
         reinterpret_cast<__nv_bfloat16 const*>(combined.data_ptr<at::BFloat16>()),
@@ -445,6 +490,15 @@ void mhcMxfp8QuantizeV256Sm103Op(torch::Tensor x, torch::Tensor quantOut, torch:
 {
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(1) == 1,
         "mhc_mxfp8_quantize_v256_sm103: x must be CUDA bf16 2D with unit inner stride");
+    TORCH_CHECK(x.size(1) > 0 && (x.size(1) % 128 == 0),
+        "mhc_mxfp8_quantize_v256_sm103: x width must be a positive multiple of 128");
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 32 == 0 && (x.size(0) <= 1 || x.stride(0) % 16 == 0),
+        "mhc_mxfp8_quantize_v256_sm103: x rows must be 32-byte aligned with row stride a multiple of 16 elements");
+    TORCH_CHECK(quantOut.is_cuda() && quantOut.is_contiguous()
+            && reinterpret_cast<std::uintptr_t>(quantOut.data_ptr()) % 16 == 0,
+        "mhc_mxfp8_quantize_v256_sm103: quantOut must be contiguous 16-byte aligned CUDA tensor");
+    TORCH_CHECK(scaleOut.is_cuda() && scaleOut.is_contiguous(),
+        "mhc_mxfp8_quantize_v256_sm103: scaleOut must be contiguous CUDA tensor");
     auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
     sm103::launchMxfp8QuantizeV256Sm103(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr<at::BFloat16>()),
         reinterpret_cast<uint8_t*>(quantOut.data_ptr()), reinterpret_cast<uint8_t*>(scaleOut.data_ptr()), x.size(0),

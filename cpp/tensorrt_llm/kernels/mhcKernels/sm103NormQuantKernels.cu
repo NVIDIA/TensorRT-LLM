@@ -387,24 +387,21 @@ __device__ __forceinline__ float maxNanF32(float a, float b)
     return fmaxf(a, b);
 }
 
-__device__ __forceinline__ float sumsqSeq16(uint4 u0, uint4 u1)
+__device__ __forceinline__ float sumsqTree16(uint4 u0, uint4 u1)
 {
-    float v0[8];
-    float v1[8];
-    unpackBf16x8(u0, v0);
-    unpackBf16x8(u1, v1);
-    float s = __fmul_rn(v0[0], v0[0]);
-#pragma unroll
-    for (int i = 1; i < 8; ++i)
+    auto sq2 = [](uint32_t w) -> float2
     {
-        s = __fadd_rn(s, __fmul_rn(v0[i], v0[i]));
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-    {
-        s = __fadd_rn(s, __fmul_rn(v1[i], v1[i]));
-    }
-    return s;
+        float2 const f = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&w));
+        return __fmul2_rn(f, f);
+    };
+    float2 const a0 = __fadd2_rn(sq2(u0.x), sq2(u0.y));
+    float2 const a1 = __fadd2_rn(sq2(u0.z), sq2(u0.w));
+    float2 const a2 = __fadd2_rn(sq2(u1.x), sq2(u1.y));
+    float2 const a3 = __fadd2_rn(sq2(u1.z), sq2(u1.w));
+    float2 const b0 = __fadd2_rn(a0, a1);
+    float2 const b1 = __fadd2_rn(a2, a3);
+    float2 const c = __fadd2_rn(b0, b1);
+    return __fadd_rn(c.x, c.y);
 }
 
 __device__ __forceinline__ float warpSumTriton(float val)
@@ -465,14 +462,14 @@ __device__ __forceinline__ void doQNormMxfp81280(__nv_bfloat16 const* __restrict
     uint4 const r3 = xRow[64 + lane * 2 + 1];
     uint4 const r4 = xRow[128 + lane];
 
-    float const w0Sum = warpSumTriton(sumsqSeq16(r0, r1));
-    float const w1Sum = warpSumTriton(sumsqSeq16(r2, r3));
+    float const w0Sum = warpSumTriton(sumsqTree16(r0, r1));
+    float const w1Sum = warpSumTriton(sumsqTree16(r2, r3));
     uint4 r4Hi;
     r4Hi.x = __shfl_down_sync(0xFFFFFFFFu, r4.x, 1);
     r4Hi.y = __shfl_down_sync(0xFFFFFFFFu, r4.y, 1);
     r4Hi.z = __shfl_down_sync(0xFFFFFFFFu, r4.z, 1);
     r4Hi.w = __shfl_down_sync(0xFFFFFFFFu, r4.w, 1);
-    float s16 = ((lane & 1) == 0) ? sumsqSeq16(r4, r4Hi) : 0.0f;
+    float s16 = ((lane & 1) == 0) ? sumsqTree16(r4, r4Hi) : 0.0f;
     s16 = __fadd_rn(s16, __shfl_xor_sync(0xFFFFFFFFu, s16, 16));
     s16 = __fadd_rn(s16, __shfl_xor_sync(0xFFFFFFFFu, s16, 8));
     s16 = __fadd_rn(s16, __shfl_xor_sync(0xFFFFFFFFu, s16, 4));
