@@ -1426,7 +1426,6 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
     torch::Tensor lseStats;
     if (softmaxLse != nullptr)
     {
-        TLLM_CHECK_WITH_INFO(p.input_seq_length == 1, "softmax_lse requires one query token per request.");
         TLLM_CHECK_WITH_INFO(
             p.softmax_lse->is_contiguous() && p.softmax_lse->numel() == p.num_tokens * kernel_num_q_heads,
             "softmax_lse must be a contiguous [num_tokens, num_heads_q] float32 tensor.");
@@ -1452,14 +1451,32 @@ template <>
 template <typename T>
 void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, cudaStream_t stream)
 {
-    auto params = op.template getGenerationParams<T>(p);
+    bool const preparedQuery = p.prepared_query.has_value();
+    MlaParams<T> params{};
+    if (!preparedQuery)
+    {
+        params = op.template getGenerationParams<T>(p);
+    }
     auto const kv_cache_buffer = op.template getGenerationKvCacheBuffer<T>(p);
     int const num_kv_heads = 1;
     int const head_size = op.mMLAParams.kv_lora_rank + op.mMLAParams.qk_rope_head_dim;
     int const head_size_v = (op.useSparseMLA() && !op.mMLAParams.rope_append) ? head_size : op.mMLAParams.kv_lora_rank;
     int32_t const batch_beam = p.meta.effective_beam_width * p.num_requests;
     double const q_scaling = op.q_scaling;
-    void* scratchPtr = params.workspace;
+    void* scratchPtr = preparedQuery ? p.getWorkspace() : params.workspace;
+    auto const num_q_heads = preparedQuery && p.num_heads_q > 0 ? static_cast<int>(p.num_heads_q) : op.mNumAttnHeads;
+    if (preparedQuery)
+    {
+        auto const& query = p.prepared_query.value();
+        TLLM_CHECK_WITH_INFO(query.is_contiguous() && query.numel() == p.num_tokens * num_q_heads * head_size,
+            "The prepared MLA query must be a contiguous [num_tokens, num_heads_q, head_size] tensor.");
+        auto const expectedScalarType = op.mFP8GenerationMLA ? torch::kFloat8_e4m3fn : p.getQueryInput().scalar_type();
+        TLLM_CHECK_WITH_INFO(query.scalar_type() == expectedScalarType,
+            "The prepared MLA query must have the dtype of the generation kernels' query.");
+        TLLM_CHECK_WITH_INFO(
+            !op.mFP8GenerationMLA || (p.getPreparedBmm1Scale() != nullptr && p.getPreparedBmm2Scale() != nullptr),
+            "An FP8 prepared MLA query requires prepared_bmm1_scale and prepared_bmm2_scale.");
+    }
 
     TllmGenFmhaRunnerParams tllmRunnerParams{};
 
@@ -1474,8 +1491,9 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
     tllmRunnerParams.mTileScheduler = op.mMultiBlockMode ? TileScheduler::Static : TileScheduler::Persistent;
 
     // Q buffer.
-    tllmRunnerParams.qPtr = op.mFP8GenerationMLA ? reinterpret_cast<void const*>(params.quant_q_buf)
-                                                 : reinterpret_cast<void const*>(params.q_buf);
+    tllmRunnerParams.qPtr = preparedQuery ? p.prepared_query.value().data_ptr()
+                                          : (op.mFP8GenerationMLA ? reinterpret_cast<void const*>(params.quant_q_buf)
+                                                                  : reinterpret_cast<void const*>(params.q_buf));
 
     // KV buffer
     // Paged KV
@@ -1486,16 +1504,17 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
     tllmRunnerParams.mNumTokensPerPage = kv_cache_buffer.mTokensPerBlock;
 
     // The partial buffers' pointers when the multiCtasKv mode is enabled.
-    tllmRunnerParams.multiCtasKvCounterPtr
-        = op.getMultiCtasKvCounter(p.getMaxNumSequences(), p.getQueryInput().device());
+    tllmRunnerParams.multiCtasKvCounterPtr = preparedQuery && p.getMultiCtasKvCounter() != nullptr
+        ? p.getMultiCtasKvCounter()
+        : op.getMultiCtasKvCounter(p.getMaxNumSequences(), p.getQueryInput().device());
     tllmRunnerParams.multiCtasKvScratchPtr = scratchPtr;
 
     // The sequence lengths for K/V.
-    tllmRunnerParams.seqLensKvPtr = params.cache_seq_lens;
+    tllmRunnerParams.seqLensKvPtr = preparedQuery ? p.getSequenceLengths() : params.cache_seq_lens;
 
-    tllmRunnerParams.oPtr = reinterpret_cast<void*>(params.context_buf);
+    tllmRunnerParams.oPtr = preparedQuery ? p.getOutput() : reinterpret_cast<void*>(params.context_buf);
     tllmRunnerParams.oSfPtr = p.getOutputSf();
-    if (params.dsv4_epilogue_fusion.enabled)
+    if (!preparedQuery && params.dsv4_epilogue_fusion.enabled)
     {
         tllmRunnerParams.mDsv4EpilogueFusion.enabled = true;
         tllmRunnerParams.mDsv4EpilogueFusion.cosSinCache = params.dsv4_epilogue_fusion.cos_sin_cache;
@@ -1512,7 +1531,6 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
     tllmRunnerParams.mHeadDimQk = head_size;
     tllmRunnerParams.mHeadDimV = head_size_v;
 
-    auto const num_q_heads = op.mNumAttnHeads;
     tllmRunnerParams.mNumHeadsQ = num_q_heads;
     tllmRunnerParams.mNumHeadsKv = num_kv_heads;
     tllmRunnerParams.mNumHeadsQPerKv = num_q_heads / num_kv_heads;
@@ -1521,7 +1539,8 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
     // It is used to construct contiguous kv cache TMA descriptors.
     tllmRunnerParams.mMaxSeqLenCacheKv = p.max_attention_window_size;
     // This should be set to numDraftTokens + 1.
-    tllmRunnerParams.mMaxSeqLenQ = params.acc_q_len / batch_beam;
+    int const acc_q_len = preparedQuery ? static_cast<int>(p.num_tokens) : params.acc_q_len;
+    tllmRunnerParams.mMaxSeqLenQ = acc_q_len / batch_beam;
     tllmRunnerParams.mMaxSeqLenKv = p.max_past_kv_length;
     tllmRunnerParams.mJITWarmup = p.meta.trtllm_gen_jit_warmup;
     tllmRunnerParams.mJITWarmupMaxNumRequests = p.meta.max_num_requests;
@@ -1545,8 +1564,11 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
     // A locality-domain stream runs only on its Green Context's SMs, so size the KV split for those.
     // GQA decode stays on the device count: at small batch its kernels run faster over-split.
     auto const streamSmCount = static_cast<int>(tensorrt_llm::locality_domain::getLocalizedStreamSmCount(stream));
-    tllmRunnerParams.mMultiProcessorCount
+    int const defaultSmCount
         = streamSmCount > 0 ? std::min(streamSmCount, op.mMultiProcessorCount) : op.mMultiProcessorCount;
+    tllmRunnerParams.mMultiProcessorCount = preparedQuery && p.multi_processor_count > 0
+        ? std::max(op.mMultiProcessorCount, static_cast<int>(p.multi_processor_count))
+        : defaultSmCount;
     tllmRunnerParams.stream = stream;
     tllmRunnerParams.mSfStartTokenIdx = p.token_offset;
 
@@ -1554,8 +1576,11 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
     if (op.mFP8GenerationMLA)
     {
         static constexpr int bmm1_scale_offset = 1;
-        tllmRunnerParams.outputScalePtr = reinterpret_cast<float const*>(params.bmm2_scale);
-        tllmRunnerParams.scaleSoftmaxLog2Ptr = reinterpret_cast<float const*>(params.bmm1_scale) + bmm1_scale_offset;
+        tllmRunnerParams.outputScalePtr
+            = preparedQuery ? p.getPreparedBmm2Scale() : reinterpret_cast<float const*>(params.bmm2_scale);
+        tllmRunnerParams.scaleSoftmaxLog2Ptr
+            = (preparedQuery ? p.getPreparedBmm1Scale() : reinterpret_cast<float const*>(params.bmm1_scale))
+            + bmm1_scale_offset;
     }
 
     // Set the following parameters if sparseAttention is used.
@@ -1615,7 +1640,28 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
         }
     }
 
+    float* const softmaxLse = p.getSoftmaxLse();
+    torch::Tensor lseStats;
+    if (softmaxLse != nullptr)
+    {
+        TLLM_CHECK_WITH_INFO(p.softmax_lse->is_contiguous() && p.softmax_lse->numel() == p.num_tokens * num_q_heads,
+            "softmax_lse must be a contiguous [num_tokens, num_heads_q] float32 tensor.");
+        if (tllmRunnerParams.softmaxStatsPtr == nullptr)
+        {
+            constexpr int64_t kSoftmaxStatsGuardBytes = 1 << 20;
+            lseStats = torch::empty(
+                {p.num_tokens * num_q_heads * static_cast<int64_t>(sizeof(float2)) + kSoftmaxStatsGuardBytes},
+                p.getQueryInput().options().dtype(torch::kUInt8));
+            tllmRunnerParams.softmaxStatsPtr = static_cast<float2*>(lseStats.data_ptr());
+        }
+    }
+
     mGenerationRunner->run(tllmRunnerParams);
+    if (softmaxLse != nullptr)
+    {
+        invokeFmhaSoftmaxStatsToLse(tllmRunnerParams.softmaxStatsPtr, softmaxLse, static_cast<int32_t>(p.num_tokens),
+            num_q_heads, num_q_heads, 1, stream);
+    }
     sync_check_cuda_error(stream);
 }
 

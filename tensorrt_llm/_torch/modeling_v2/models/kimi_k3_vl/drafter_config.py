@@ -364,14 +364,16 @@ def mla_unknown_attention_backend(backend: str) -> str | None:
 
 @lru_cache(maxsize=1)
 def mla_paged_decode_kernel() -> Callable[..., torch.Tensor] | None:
-    """flashinfer's absorbed-MLA paged decode (``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla``), the kernel
-    of `K3MLADSparkDrafter`'s TRTLLM block decode, or None where it is not importable."""
-    try:
-        import flashinfer
+    """Native TrtllmGenFmha<MLA> absorbed-MLA paged decode for `K3MLADSparkDrafter`'s TRTLLM block decode."""
+    from tensorrt_llm.bindings.internal import thop
 
-        return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla
-    except (ImportError, AttributeError):
+    if not hasattr(thop, "trtllm_gen_run_generation"):
         return None
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_batch_decode_with_kv_cache_mla,
+    )
+
+    return trtllm_gen_batch_decode_with_kv_cache_mla
 
 
 def mla_paged_decode_unavailability_reason() -> str | None:

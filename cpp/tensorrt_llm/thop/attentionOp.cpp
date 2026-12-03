@@ -1278,13 +1278,14 @@ MLA::MLA(AttentionBase const& key)
     mMLAParams = {static_cast<int>(q_lora_rank), static_cast<int>(kv_lora_rank), static_cast<int>(qk_nope_head_dim),
         static_cast<int>(qk_rope_head_dim), static_cast<int>(v_head_dim), static_cast<int>(predicted_tokens_per_seq),
         static_cast<int>(mla_layer_num), static_cast<int>(rope_append)};
-    bool const mla_dims_supported = mMLAParams.qk_rope_head_dim == 64
-        && ((mMLAParams.rope_append && mMLAParams.kv_lora_rank == 512)
-            || (!mMLAParams.rope_append && mMLAParams.kv_lora_rank == 448));
+    bool const mla_dims_supported = (mMLAParams.qk_rope_head_dim == 64
+                                        && ((mMLAParams.rope_append && mMLAParams.kv_lora_rank == 512)
+                                            || (!mMLAParams.rope_append && mMLAParams.kv_lora_rank == 448)))
+        || (use_sparse_attention && mMLAParams.qk_rope_head_dim == 0 && mMLAParams.kv_lora_rank == 512);
     TLLM_CHECK_WITH_INFO(mla_dims_supported,
         "MLA(Deepseek v2) only supports qk_rope_head_dim=64 with kv_lora_rank=512 "
-        "(rope_append=true) or "
-        "kv_lora_rank=448 (rope_append=false).");
+        "(rope_append=true) or kv_lora_rank=448 (rope_append=false), or sparse NoPE "
+        "MLA with qk_rope_head_dim=0 and kv_lora_rank=512.");
 
     mIsGenerationMLA = head_size == kv_lora_rank + qk_rope_head_dim;
     // Latent KV layout: one KV head of kv_lora_rank + qk_rope_head_dim.
@@ -1545,7 +1546,7 @@ void MLA::prepareInputs(FmhaParams& p, bool isGen)
             }
         }
     }
-    else
+    else if (!p.prepared_query.has_value())
     {
         TORCH_CHECK(p.fwd.latent_cache.has_value());
         TORCH_CHECK(p.fwd.q_pe.has_value());
@@ -2124,10 +2125,11 @@ void MLA::enqueueContext(FmhaParams& p, PhasedFmha<MLA>& fmha)
 
 void MLA::enqueueGeneration(FmhaParams& p, PhasedFmha<MLA>& fmha)
 {
-    TORCH_CHECK(!p.prepared_query.has_value() && !p.softmax_lse.has_value(),
-        "MLA attention does not take a prepared query or return softmax_lse.");
+    TORCH_CHECK((!p.prepared_query.has_value() && !p.softmax_lse.has_value()) || &fmha == mTrtllmGen.get(),
+        "Only trtllm-gen MLA generation takes a prepared query or returns softmax_lse.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runGeneration(*this, p, stream);
+    if (!p.prepared_query.has_value())
     {
         std::string const afterGenStr = "mla gen attention at layer " + std::to_string(p.attn.layer_idx);
         TLLM_CHECK_DEBUG_WITH_INFO(tensorrt_llm::runtime::utils::tensorHasInvalid(p.num_tokens, num_heads * head_size,

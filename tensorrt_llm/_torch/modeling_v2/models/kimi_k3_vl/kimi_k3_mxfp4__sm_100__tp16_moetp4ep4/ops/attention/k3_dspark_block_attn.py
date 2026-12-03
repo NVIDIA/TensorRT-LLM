@@ -190,9 +190,13 @@ def trtllm_gen_ops() -> TrtllmGenOps:
         raise RuntimeError(f"DFlash TRTLLM attention backend is unavailable: {reason}.")
     import flashinfer
 
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_batch_decode_with_kv_cache,
+    )
+
     return TrtllmGenOps(
         append_paged_kv_cache=flashinfer.page.append_paged_kv_cache,
-        batch_decode_with_kv_cache=flashinfer.decode.trtllm_batch_decode_with_kv_cache,
+        batch_decode_with_kv_cache=trtllm_gen_batch_decode_with_kv_cache,
         get_multi_ctas_kv_counter_size=multi_ctas_kv_counter_size,
         get_workspace_size=workspace_size,
     )

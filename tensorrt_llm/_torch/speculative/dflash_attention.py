@@ -140,6 +140,86 @@ def dflash_trtllm_gen_unavailability_reason() -> Optional[str]:
     return None
 
 
+def _native_batch_context_with_kv_cache(
+    *,
+    query: torch.Tensor,
+    kv_cache: object,
+    workspace_buffer: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_q_len: int,
+    max_kv_len: int,
+    bmm1_scale: float,
+    bmm2_scale: float = 1.0,
+    batch_size: int,
+    window_left: int = -1,
+    out: Optional[torch.Tensor] = None,
+    uses_shared_paged_kv_idx: bool = True,
+    causal: bool = True,
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
+    **_unused: object,
+) -> torch.Tensor:
+    from ..attention.backends.fmha.trtllm_gen_prepared import trtllm_gen_gqa_decode
+
+    if causal:
+        result = trtllm_gen_gqa_decode(
+            query=query,
+            kv_cache=kv_cache,  # type: ignore[arg-type]
+            workspace_buffer=workspace_buffer,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=max_kv_len,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            window_left=window_left,
+            out=out,
+            q_len_per_req=max_q_len,
+            multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+        )
+        assert isinstance(result, torch.Tensor)
+        return result
+
+    num_heads, head_dim = int(query.shape[1]), int(query.shape[2])
+    k_pool = kv_cache[0] if isinstance(kv_cache, tuple) else kv_cache[:, 0]  # type: ignore[index]
+    num_kv_heads = int(k_pool.shape[1])
+    group = num_heads // num_kv_heads
+    chunk_size = get_dflash_folded_decode_chunk_size(max_q_len, num_heads, num_kv_heads)
+    if out is None:
+        out = torch.empty_like(query)
+    grouped_q = query.reshape(batch_size, max_q_len, num_kv_heads, group, head_dim)
+    grouped_out = out.view(batch_size, max_q_len, num_kv_heads, group, head_dim)
+    for start in range(0, max_q_len, chunk_size):
+        end = min(start + chunk_size, max_q_len)
+        rows = end - start
+        q_folded = (
+            grouped_q[:, start:end]
+            .permute(0, 2, 1, 3, 4)
+            .reshape(batch_size, num_kv_heads * rows * group, head_dim)
+            .contiguous()
+        )
+        out_folded = q_folded.new_empty(q_folded.shape, dtype=out.dtype)
+        trtllm_gen_gqa_decode(
+            query=q_folded,
+            kv_cache=kv_cache,  # type: ignore[arg-type]
+            workspace_buffer=workspace_buffer,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=max_kv_len,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            window_left=window_left,
+            out=out_folded,
+            q_len_per_req=1,
+            multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+        )
+        grouped_out[:, start:end].copy_(
+            out_folded.view(batch_size, num_kv_heads, rows, group, head_dim).permute(0, 2, 1, 3, 4)
+        )
+    return out
+
+
 @lru_cache(maxsize=1)
 def get_dflash_trtllm_gen_ops() -> DFlashTrtllmGenOps:
     """Load TRTLLM-Gen operations after validating common prerequisites."""
@@ -149,6 +229,7 @@ def get_dflash_trtllm_gen_ops() -> DFlashTrtllmGenOps:
 
     import flashinfer
 
+    from ..attention.backends.fmha.trtllm_gen_prepared import trtllm_gen_batch_decode_with_kv_cache
     from ..attention.backends.fmha.utils import (
         get_multi_ctas_kv_counter_size,
         get_trtllm_gen_workspace_size,
@@ -156,8 +237,8 @@ def get_dflash_trtllm_gen_ops() -> DFlashTrtllmGenOps:
 
     return DFlashTrtllmGenOps(
         append_paged_kv_cache=flashinfer.page.append_paged_kv_cache,
-        batch_context_with_kv_cache=flashinfer.prefill.trtllm_batch_context_with_kv_cache,
-        batch_decode_with_kv_cache=flashinfer.decode.trtllm_batch_decode_with_kv_cache,
+        batch_context_with_kv_cache=_native_batch_context_with_kv_cache,
+        batch_decode_with_kv_cache=trtllm_gen_batch_decode_with_kv_cache,
         get_multi_ctas_kv_counter_size=get_multi_ctas_kv_counter_size,
         get_workspace_size=get_trtllm_gen_workspace_size,
     )
