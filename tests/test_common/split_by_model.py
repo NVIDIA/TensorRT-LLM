@@ -23,6 +23,10 @@ from typing import Callable, Dict, List, Optional, Sequence
 from test_common.session_prefetcher import _model_dir_of
 
 OPTION = "--split-by-model"
+# Share of its recorded duration that a test takes when it follows a test of its model in a shard.
+# CI runs of this split measured the tests after the first of their model at 0.78-0.88 of their
+# 7-day medians.
+FOLLOWER_DURATION_FACTOR = 0.85
 
 
 def add_option(parser) -> None:
@@ -123,17 +127,34 @@ def split_by_model(
     item_durations = [recorded.get(item.nodeid, mean) for item in items]
     names = [str(item) for item in items]
     units = build_units([model_key(item) for item in items], item_durations, splits)
+    expected = expected_durations(units, item_durations)
     groups = []
-    for indices in assign_units(units, item_durations, names, splits):
+    for indices in assign_units(units, expected, names, splits):
         chosen = set(indices)
         groups.append(
             TestGroup(
                 selected=[items[i] for i in indices],
                 deselected=[item for i, item in enumerate(items) if i not in chosen],
-                duration=sum(item_durations[i] for i in indices),
+                duration=sum(expected[i] for i in indices),
             )
         )
     return groups
+
+
+def expected_durations(units: List[List[int]], durations: Sequence[float]) -> List[float]:
+    """Per test, the duration expected when it runs in its unit.
+
+    Recorded durations come from runs where a test usually started cold. A test that runs right
+    after another test of its model reuses that test's worker pool and kernels, so every test of a
+    unit after the first counts ``FOLLOWER_DURATION_FACTOR`` of its recorded duration. Placing
+    units by these durations gives the shard that holds a unit the extra work its warm tests leave
+    room for, instead of leaving it idle at the end.
+    """
+    expected = list(durations)
+    for unit in units:
+        for index in unit[1:]:
+            expected[index] = durations[index] * FOLLOWER_DURATION_FACTOR
+    return expected
 
 
 def install_if_enabled(config) -> bool:

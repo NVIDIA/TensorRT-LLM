@@ -58,10 +58,39 @@ def test_tests_of_one_model_share_a_shard_back_to_back():
         positions = [i for i, name in enumerate(shard) if model in name]
         assert positions == list(range(positions[0], positions[0] + len(positions)))
         assert len(positions) == sum(model in name for name in durations)
+    factor = split_by_model.FOLLOWER_DURATION_FACTOR
     for group in groups:
-        selected = {item.nodeid for item in group.selected}
-        assert {item.nodeid for item in group.deselected} == set(durations) - selected
-        assert group.duration == sum(durations[name] for name in selected)
+        selected = [item.nodeid for item in group.selected]
+        assert {item.nodeid for item in group.deselected} == set(durations) - set(selected)
+        # Each model's first test counts in full, the tests after it at the follower factor.
+        expected = sum(
+            durations[name]
+            * (
+                factor
+                if i > 0 and _model(name) is not None and _model(name) == _model(selected[i - 1])
+                else 1.0
+            )
+            for i, name in enumerate(selected)
+        )
+        assert group.duration == pytest.approx(expected)
+
+
+def _model(name):
+    return name.split("::")[1] if name.startswith("a.py::") else None
+
+
+def test_followers_count_less_so_their_shard_takes_more_work():
+    # Recorded: one model at 4 x 100 s, five single tests at 90 s; two shards with a 425 s share.
+    tests = [(f"a.py::TestM::test_{i}", "/models/m", 100) for i in range(4)]
+    tests += [(f"b.py::test_{i}", None, 90) for i in range(5)]
+    items, durations = _stage(tests)
+    groups = split_by_model.split_by_model(2, items, durations)
+    (model_shard,) = [g for g in groups if any("TestM" in i.nodeid for i in g.selected)]
+    singles = [i for i in model_shard.selected if i.nodeid.startswith("b.py")]
+    # The unit counts 100 + 3 * 85 = 355 s instead of 400 s, so its shard also takes one single
+    # test; at the recorded 400 s all five singles would go to the other shard.
+    assert len(singles) == 1
+    assert model_shard.duration == pytest.approx(355 + 90)
 
 
 def test_a_model_longer_than_a_share_is_cut_in_list_order():
