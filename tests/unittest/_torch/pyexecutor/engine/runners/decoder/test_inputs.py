@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -45,9 +46,13 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.shared_tensor import (
+    SharedTensorContainer,
+    _SharedTensorRebuildMethodRegistry,
+)
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.utils import (
@@ -1333,13 +1338,13 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
 
     @staticmethod
     def _make_mrope_ctx_request(
-        num_tokens: int, req_id: int, seq_slot: int, delta: int
+        num_tokens: int, req_id: int, seq_slot: int, delta: int, **request_kwargs: Any
     ) -> LlmRequest:
         """Single-chunk context request carrying MRoPE metadata.
 
         Its position on axis `a` of token `i` is `100 + 1000 * a + i`, so a
         spliced span says which axis and token it came from."""
-        request = _create_request(num_tokens, req_id)
+        request = _create_request(num_tokens, req_id, **request_kwargs)
         request.py_prompt_len = num_tokens
         request.py_batch_idx = None
         request.py_seq_slot = seq_slot
@@ -1463,6 +1468,34 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # group and the plain request seed theirs.
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 1, 2])
         self.assertEqual(context.py_mrope_delta_cache_slot, 0)
+
+    def test_prepare_inputs_context_only_mrope_exported_inline(self) -> None:
+        """A context-only request exports its MRoPE ids and deltas as inline
+        host copies that the generation worker can rebuild on any host."""
+        preparer, kv_cache_manager, attn_metadata = self._setup_mrope_inputs()
+        preparer.model.config.vocab_size = 1000
+        context = self._make_mrope_ctx_request(
+            5, 1, 0, 30, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+        )
+        expected = dict(context.py_multimodal_data["mrope_config"])
+
+        self._prepare_prefetched_mrope_chunk(
+            preparer, kv_cache_manager, attn_metadata, context, last_chunk=True
+        )
+
+        handles = {
+            "mrope_position_ids": context.py_result.mrope_position_ids_handle,
+            "mrope_position_deltas": context.py_result.mrope_position_deltas_handle,
+        }
+        for name, handle in handles.items():
+            self.assertEqual(
+                handle["method_key"], _SharedTensorRebuildMethodRegistry.REBUILD_INLINE
+            )
+            rebuilt = SharedTensorContainer.from_dict(
+                json.loads(json.dumps(handle))
+            ).get_local_view()
+            self.assertEqual(rebuilt.device.type, "cpu")
+            torch.testing.assert_close(rebuilt, expected[name], atol=0, rtol=0)
 
     @staticmethod
     def _stage_on_side_stream(

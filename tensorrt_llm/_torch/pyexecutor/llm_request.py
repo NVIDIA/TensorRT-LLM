@@ -690,11 +690,12 @@ class PyResult:
         self,
         mrope_position_ids: torch.Tensor,
         mrope_position_deltas: torch.Tensor,
+        inline: bool = False,
     ):
         self._mrope_position_ids = SharedTensorContainer.from_tensor(
-            mrope_position_ids).dump_to_dict()
+            mrope_position_ids, inline=inline).dump_to_dict()
         self._mrope_position_deltas = SharedTensorContainer.from_tensor(
-            mrope_position_deltas).dump_to_dict()
+            mrope_position_deltas, inline=inline).dump_to_dict()
         self.diff.mrope_position_ids = self._mrope_position_ids
         self.diff.mrope_position_deltas = self._mrope_position_deltas
 

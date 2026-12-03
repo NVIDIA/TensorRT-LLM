@@ -95,7 +95,7 @@ class DummyModelEngine(ModelEngine):
         )
 
 
-def _create_request(num_tokens: int, req_id: int) -> LlmRequest:
+def _create_request(num_tokens: int, req_id: int, **extra_kwargs: Any) -> LlmRequest:
     sampling_params = SamplingParams()
     kwargs = {
         "request_id": req_id,
@@ -105,6 +105,7 @@ def _create_request(num_tokens: int, req_id: int) -> LlmRequest:
             sampling_params._get_sampling_config()
         ),
         "is_streaming": False,
+        **extra_kwargs,
     }
     result = LlmRequest(**kwargs)
     result.paged_kv_block_ids = []
