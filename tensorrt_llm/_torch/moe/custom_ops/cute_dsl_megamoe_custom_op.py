@@ -39,10 +39,11 @@ import dataclasses
 import functools
 import math
 import weakref
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Any, List, Optional, Tuple
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from contextvars import ContextVar, Token
 
 import torch
 
@@ -2739,20 +2740,39 @@ if IS_MEGAMOE_OP_AVAILABLE:
     # Monotonic per-workspace launch counter so borrowed combine-plane views fail loud if a newer
     # MegaMoE launch overwrites the workspace before the consumer folds or finalizes them.
     _MEGAMOE_LAUNCH_EPOCH: dict[int, int] = {}
-    _ACTIVE_MEGAMOE_UNREDUCED_SLOT: ContextVar[Optional[List[Optional[MegaMoEUnreducedBF16]]]] = (
-        ContextVar("_ACTIVE_MEGAMOE_UNREDUCED_SLOT", default=None)
-    )
+    # Initialized lazily so CPU-only AST-sliced unit tests can exec host definitions without
+    # injecting ``contextvars`` / ``contextlib`` into their stub module globals.
+    _ACTIVE_MEGAMOE_UNREDUCED_SLOT: Optional[
+        ContextVar[Optional[List[Optional[MegaMoEUnreducedBF16]]]]
+    ] = None
 
-    @contextmanager
-    def capture_megamoe_unreduced_bf16() -> Iterator[List[Optional[MegaMoEUnreducedBF16]]]:
-        """Request that the enclosed single-chunk BF16 MegaMoE launch skip standalone top-k reduce
-        and populate the yielded one-element list with a :class:`MegaMoEUnreducedBF16` view."""
-        slot: List[Optional[MegaMoEUnreducedBF16]] = [None]
-        token = _ACTIVE_MEGAMOE_UNREDUCED_SLOT.set(slot)
-        try:
-            yield slot
-        finally:
-            _ACTIVE_MEGAMOE_UNREDUCED_SLOT.reset(token)
+    def _get_unreduced_slot_var() -> ContextVar[Optional[List[Optional[MegaMoEUnreducedBF16]]]]:
+        global _ACTIVE_MEGAMOE_UNREDUCED_SLOT
+        if _ACTIVE_MEGAMOE_UNREDUCED_SLOT is None:
+            from contextvars import ContextVar
+
+            _ACTIVE_MEGAMOE_UNREDUCED_SLOT = ContextVar(
+                "_ACTIVE_MEGAMOE_UNREDUCED_SLOT", default=None
+            )
+        return _ACTIVE_MEGAMOE_UNREDUCED_SLOT
+
+    class capture_megamoe_unreduced_bf16:
+        """Context manager requesting that the enclosed single-chunk BF16 MegaMoE launch skip
+        standalone top-k reduce and populate the yielded one-element list with a
+        :class:`MegaMoEUnreducedBF16` view."""
+
+        def __init__(self) -> None:
+            self._token: Optional[Token[Optional[List[Optional[MegaMoEUnreducedBF16]]]]] = None
+
+        def __enter__(self) -> List[Optional[MegaMoEUnreducedBF16]]:
+            slot: List[Optional[MegaMoEUnreducedBF16]] = [None]
+            self._token = _get_unreduced_slot_var().set(slot)
+            return slot
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            if self._token is not None:
+                _get_unreduced_slot_var().reset(self._token)
+                self._token = None
 
     def set_active_megamoe_profiling_scratch(regions) -> None:
         """Set (``None`` clears) the :class:`MegaMoeSymmRegions` used for
@@ -3872,7 +3892,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     runtime_kwargs["hot_expert_weight_ready_generation"] = cutlass.Uint64(
                         int(self._helper_ready_generation)
                     )
-            unreduced_slot = _ACTIVE_MEGAMOE_UNREDUCED_SLOT.get()
+            unreduced_slot = (
+                _ACTIVE_MEGAMOE_UNREDUCED_SLOT.get()
+                if _ACTIVE_MEGAMOE_UNREDUCED_SLOT is not None
+                else None
+            )
             skip_reduce = (
                 unreduced_slot is not None
                 and unreduced_slot[0] is None
