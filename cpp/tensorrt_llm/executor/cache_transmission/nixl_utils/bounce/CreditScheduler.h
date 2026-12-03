@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceToken.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BuddyAllocator.h"
 
 #include <chrono>
@@ -39,10 +40,11 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 /// backing the region may be larger than `len`.
 struct Grant
 {
-    std::string flow;       // flow id ("peer<sep>rid") the grant belongs to (NOT a bare agent name)
-    std::uint64_t offset{}; // arena offset (region handle)
-    std::uint64_t addr{};   // baseAddr + offset (what the sender RDMA-writes to)
-    std::uint32_t len{};    // transfer length = the chunk's packed bytes
+    std::string flow;            // flow id ("peer<sep>rid") the grant belongs to (NOT a bare agent name)
+    std::uint64_t offset{};      // arena offset (region handle)
+    std::uint64_t addr{};        // baseAddr + offset (what the sender RDMA-writes to)
+    std::uint32_t len{};         // transfer length = the chunk's packed bytes
+    RequestToken requestToken{}; // the flow's request token (see CreditScheduler::onWant)
 };
 
 /// Receiver-side credit allocator + fair scheduler over a single shared arena — pure logic,
@@ -87,8 +89,11 @@ public:
     CreditScheduler(std::uint64_t baseAddr, std::size_t arenaSizeBytes, std::size_t arenaAllocationGranularityBytes,
         std::uint32_t maxInflightChunksPerRequest, std::function<std::chrono::steady_clock::time_point()> clock = {});
 
-    /// Flow announces the per-chunk byte sizes it wants to write (in order). EMPTY = cancel.
-    [[nodiscard]] std::vector<Grant> onWant(std::string const& flow, std::vector<std::uint32_t> const& chunkBytes);
+    /// Flow announces the per-chunk byte sizes it wants to write (in order). EMPTY = cancel. The WANT
+    /// that creates the flow sets its request token, which every Grant of the flow carries; a later
+    /// WANT for the same flow keeps it.
+    [[nodiscard]] std::vector<Grant> onWant(
+        std::string const& flow, std::vector<std::uint32_t> const& chunkBytes, RequestToken const& requestToken);
 
     /// A region finished scattering on the receiver -> free it and re-schedule. Idempotent.
     [[nodiscard]] std::vector<Grant> onScatterDone(std::string const& flow, std::uint64_t offset);
@@ -146,6 +151,9 @@ public:
     /// leaking them) and the lastProgress refresh would keep renewing the very lease that exists
     /// to reclaim that state.
     [[nodiscard]] bool knowsFlow(std::string const& flow) const;
+
+    /// The request token of `flow` (see onWant), or nullopt when the flow is not tracked.
+    [[nodiscard]] std::optional<RequestToken> requestToken(std::string const& flow) const;
 
     // ---- local (sender) role: gather staging from the SAME arena ----
     /// Allocate a region of `bytes` for local gather staging (non-blocking). Returns its offset, or
@@ -218,6 +226,7 @@ private:
         // Lease stamp: last WANT / grant issued / scatter completed. staleFlows() reports flows idle
         // beyond the receiver's lease so their (possibly dead) sender can't leak regions forever.
         std::chrono::steady_clock::time_point lastProgress;
+        RequestToken requestToken{}; // set by the WANT that created the flow
     };
 
     std::vector<Grant> schedule(); // grant while the arena has room and eligible flows exist

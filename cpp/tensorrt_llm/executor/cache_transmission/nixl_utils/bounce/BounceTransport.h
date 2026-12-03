@@ -20,6 +20,7 @@
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceArena.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceConfig.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceMessage.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceToken.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceTransferPlan.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ControlChannel.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/CreditScheduler.h"
@@ -36,6 +37,8 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -45,8 +48,10 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 // The data plane: bounce posts its per-chunk RDMA writes through the agent's low-level
-// postXferRequest / registerRegionImpl primitives (below the VMM splitter). Forward-declared so
-// bounce headers stay independent of the NIXL headers; BounceTransport.cpp includes the real one.
+// postXferRequest / registerRegionImpl primitives (below the VMM splitter). It is also the authority
+// on scatter destinations: a scatter writes only VRAM registered with it (lockRegisteredVram).
+// Forward-declared so bounce headers stay independent of the NIXL headers; BounceTransport.cpp
+// includes the real one.
 class NixlTransferAgent;
 } // namespace tensorrt_llm::executor::kv_cache
 
@@ -90,6 +95,25 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 // Sender requests are keyed by a monotonic rid; the receiver-side scheduler is keyed by
 // "peer\x1f rid" so multiple concurrent requests from one peer are independent flows.
 //
+// Authorization: the control channel authenticates nothing, so every message carries tokens (see
+// BounceMsgHeader). dispatch() accepts a WANT, DATA or cancel only with this agent's receive token,
+// which this agent advertises only in the capability handshake inside its transfer-agent metadata,
+// the metadata a standard NIXL writer needs to write this agent's registered memory. Each request has
+// its own random request token: the receiver records it with the flow its WANT creates and requires it
+// on the request's DATA and cancel, and the sender accepts a GRANT, ACK, NACK or DRAIN_ACK only with
+// the token of the request it answers. A dropped message is logged by warnUnauthorized(). Nothing is
+// encrypted, so whoever can observe the control network reads the tokens.
+//
+// Routes: a message that carries a peer's receive token goes only over the route that the peer's
+// current handshake registration installed (BounceContext::sendToRegisteredPeer). Replies go over the
+// route to the name the request's WANT claimed. While a receiver has no current registration for a
+// sender (it never loaded the sender's metadata, forgot it, or failed to re-register it), the first
+// WANT claiming the sender's name sets that route, so a holder of the receiver's receive token, who
+// can already write the receiver through NIXL, can redirect the replies addressed to that sender,
+// learn its request tokens and forge its replies. Whatever the receiver loaded, a holder of its
+// receive token can also claim a request id before another sender uses it, so that sender's WANT is
+// dropped as a duplicate and its request fails.
+//
 // Lifetime: submit() returns a shared_future<BounceResult>; it resolves SUCCESS on full ACK and
 // FAILURE on transfer error, peer invalidation, shutdown, or request timeout. requestTimeoutMs must
 // be > 0 (the config layer enforces this): abandoned-flow resolution and the receiver lease both
@@ -97,7 +121,8 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 //
 // The agent (data plane) & ControlChannel are injected (not owned) so the same reactor runs
 // unchanged in tests and production (both over the real NIXL/zmq stack; failure tests subclass
-// NixlTransferAgent and override postXferRequest to inject deterministic transfer faults).
+// NixlTransferAgent and override postXferRequest to inject deterministic transfer faults, and
+// lockRegisteredVram to observe or substitute the registered VRAM a scatter checks).
 // ============================================================================
 
 /// Why a bounce request resolved kFAILURE — carried inside the request's result future and
@@ -108,7 +133,7 @@ enum class BounceFailReason : std::uint8_t
     kNone = 0,
     kPlanRejected,      // request did not fit a transfer plan (submit-time TLLM_CHECK)
     kNoProgressTimeout, // no GRANT/ACK progress within requestTimeoutMs (peer unreachable/stalled)
-    kPeerDropped,       // forgetPeer()/invalidateRemoteAgent while the request was in flight
+    kPeerDropped,       // the peer is not registered with the request's receive token: never, or no longer
     kGatherFailed,      // gather kernel launch / event-record / async poll failure (CUDA error)
     kWriteFailed,       // the RDMA write reported failure (getXferStatus == failed)
     kProtocolError,     // GRANT mispair or plan overflow — the flow was abandoned
@@ -134,10 +159,11 @@ struct BounceResult
 };
 
 /// Shared dependencies used by both roles. Holds the injected channel/agent/arena/exec (borrowed,
-/// not owned), the one CreditScheduler that carves the shared arena for both roles, and
-/// sendGrants(). Owned by value by BounceTransport and referenced by the sender and receiver.
-/// Individual mutable collaborators provide their own synchronization; the immutable arena lookup
-/// helpers require none.
+/// not owned), the one CreditScheduler that carves the shared arena for both roles, sendGrants(), the
+/// peer registrations that gate every message carrying a receive token, and the count of messages
+/// dropped for a wrong token. Owned by value by BounceTransport and referenced by the sender and
+/// receiver. Individual mutable collaborators provide their own synchronization; the immutable arena
+/// lookup helpers require none.
 class BounceContext
 {
 public:
@@ -146,12 +172,12 @@ public:
         : selfName(std::move(selfName))
         , cfg(cfg)
         , deviceId(deviceId)
-        , channel(channel)
         , agent(agent)
         , arena(arena)
         , exec(exec)
         , scheduler(arena->baseAddr(), cfg.arenaSizeBytes, cfg.arenaAllocationGranularityBytes,
               cfg.maxInflightChunksPerRequest)
+        , mChannel(channel)
     {
         // Receiver drain mode must give up well before the request timeout so a silent peer cannot
         // stall every other flow for the full lease + quarantine (see CreditScheduler::mDrainTimeout).
@@ -162,19 +188,67 @@ public:
     BounceContext& operator=(BounceContext const&) = delete;
 
     /// Split a scheduler GRANT batch (keyed by flow id "peer<sep>rid") back to (peer, rid) and send a
-    /// GRANT control message to each peer. Used by BOTH roles (the receiver grants incoming regions;
-    /// the sender's releaseLocal/reclaim can free arena bytes that re-grant a waiting remote flow).
+    /// GRANT control message, carrying the flow's request token, to each peer. Used by BOTH roles (the
+    /// receiver grants incoming regions; the sender's releaseLocal/reclaim can free arena bytes that
+    /// re-grant a waiting remote flow).
     void sendGrants(std::vector<Grant> const& grants);
+
+    /// Count a message of `type` dropped for a missing or wrong token and log the 1st, 2nd, 4th, ...
+    /// one with `reason`. Does not name the sender, whose identity is only what the message claims.
+    void warnUnauthorized(BounceMsgType type, char const* reason);
+
+    /// Send a GRANT, ACK, NACK or DRAIN_ACK, which carry no receive token, over `peer`'s route.
+    void sendReply(std::string const& peer, std::string const& blob)
+    {
+        mChannel->sendTo(peer, blob);
+    }
+
+    [[nodiscard]] std::string localEndpoint() const
+    {
+        return mChannel->localEndpoint();
+    }
+
+    /// Wait up to `timeoutMs` for one control message (ControlChannel::recv). IO thread only.
+    [[nodiscard]] bool receive(std::string& peer, std::string& blob, int timeoutMs)
+    {
+        return mChannel->recv(peer, blob, timeoutMs);
+    }
+
+    /// Register `peer` with `receiveToken`, replacing its route (whatever installed it) with one to
+    /// `endpoint`. On a false return or a throw from the channel the peer is left unregistered and
+    /// without a route.
+    bool registerPeer(std::string const& peer, std::string const& endpoint, ReceiveToken const& receiveToken);
+
+    /// Drop `peer`'s registration and route.
+    void unregisterPeer(std::string const& peer);
+
+    /// Add a route to `peer` for messages that carry no receive token, unless it already has one: the
+    /// reverse path a WANT bootstraps. It never replaces a route, and it never makes `peer`
+    /// registered. May throw on an invalid endpoint, like ControlChannel::addPeer.
+    bool addReplyRoute(std::string const& peer, std::string const& endpoint);
+
+    /// `peer`'s receive token while it is registered.
+    [[nodiscard]] std::optional<ReceiveToken> registeredReceiveToken(std::string const& peer) const;
+
+    /// Send `blob`, which carries `receiveToken`, to `peer` only if `peer` is registered with that
+    /// receive token. Returns whether it was sent.
+    bool sendToRegisteredPeer(std::string const& peer, ReceiveToken const& receiveToken, std::string const& blob);
 
     std::string selfName;
     BounceConfig cfg;
     int deviceId{};
-    ControlChannel* channel{};
-    NixlTransferAgent& agent;  // data plane: postXferRequest (per-chunk RDMA writes)
+    NixlTransferAgent& agent;  // data plane (postXferRequest) + scatter-destination authority (lockRegisteredVram)
     BounceArena* arena{};      // ONE shared data buffer: receiver grants + local gather both carve regions from it
     ExecPool* exec{};          // gather/scatter exec contexts (streams/scratch), borrowed per kernel
     CreditScheduler scheduler; // shared region allocator; internally synchronized
     std::atomic<bool> stop{false};
+
+private:
+    ControlChannel* mChannel{};
+    std::atomic<std::uint64_t> mUnauthorizedMessages{0}; // see warnUnauthorized
+    // Exclusive for route changes; shared across a token-carrying send's registration check and send.
+    mutable std::shared_mutex mPeerMu;
+    std::unordered_map<std::string, ReceiveToken> mPeerReceiveTokens; // the registered peers
 };
 
 /// Receiver role ([R]): WANT -> grant regions, DATA -> scatter into the caller's KV, then ACK. Owns
@@ -221,6 +295,7 @@ private:
         std::string peer;
         std::uint64_t rid{};
         std::uint32_t chunkIdx{};
+        RequestToken requestToken{}; // the flow's request token, echoed in the ACK or NACK
         std::uint64_t offset{};      // receiver arena region offset (the granted region handle) to scatter from
         std::uint64_t regionBytes{}; // byte size of the buddy block backing `offset` (bounds scatter reads)
         std::vector<BounceScatterRun> entries;
@@ -234,6 +309,20 @@ private:
         bool destinationDrained{true};
     };
 
+    /// An empty WANT for `key`. Dropped unless it carries the flow's request token (carriesFlowToken).
+    /// Otherwise reclaims the flow and, when `peer` has a reply route or bootstrapReplyRoute adds one to
+    /// `endpoint`, queues a DRAIN_ACK with the cancel's request token for when no queued or running
+    /// scatter of the flow remains (acknowledgeDrained, which sends nothing once a scatter's drain went
+    /// unproven). A cancel for an untracked flow reclaims nothing and is handled the same way.
+    void onCancel(
+        std::string const& peer, BounceMsgHeader const& h, std::string const& key, std::string const& endpoint);
+    /// True when the scheduler does not track `key` or tracks it with `h`'s request token; otherwise
+    /// warns, and the caller drops the message.
+    [[nodiscard]] bool carriesFlowToken(std::string const& key, BounceMsgHeader const& h);
+    /// Whether `peer` has a reply route, adding one to `endpoint` unless it has one
+    /// (BounceContext::addReplyRoute). Never throws: an endpoint the channel rejects is logged and
+    /// yields false.
+    [[nodiscard]] bool bootstrapReplyRoute(std::string const& peer, std::string const& endpoint);
     /// The set of incoming regions currently scattering — the `busy` set passed to the scheduler's
     /// reclaim calls so a region a worker is still reading is deferred, not re-granted.
     std::unordered_set<std::uint64_t> scatteringRegions() const;
@@ -263,11 +352,11 @@ private:
     std::deque<ScatterDone> mDone;
 
     // Every incoming region with a scatter job enqueued-or-running, mapped to whether its flow was
-    // reclaimed (peer gone / cancel) mid-scatter (orphaned == true). Touched only by the IO thread
-    // (onData / drainScatterDone / forget / onWant) so it needs no lock. Membership stops forget()
-    // from re-granting an incoming region a worker is still reading; the orphaned flag decides whether
-    // drainScatterDone frees the region via freeOrphanRegion (flow already gone) or onScatterDone
-    // (normal completion).
+    // reclaimed (cancel / lease expiry / peer gone) mid-scatter (orphaned == true). Touched only by the
+    // IO thread (onData / onCancel / checkTimeouts / drainScatterDone / forget) so it needs no lock.
+    // Membership stops every reclaim (cancel, lease expiry, forget) from re-granting an incoming region
+    // a worker is still reading; the orphaned flag decides whether drainScatterDone frees the region
+    // via freeOrphanRegion (flow already gone) or onScatterDone (normal completion).
     struct ActiveScatter
     {
         std::string key;
@@ -275,7 +364,19 @@ private:
     };
 
     std::unordered_map<std::uint64_t, ActiveScatter> mScattering;
-    std::unordered_map<std::string, std::pair<std::string, std::uint64_t>> mDrainAcks;
+
+    // A cancel's DRAIN_ACK, sent once none of its flow's scatters is queued or running (not sent once a
+    // drain went unproven).
+    struct DrainAck
+    {
+        std::string peer;
+        std::uint64_t rid{};
+        RequestToken requestToken{};
+    };
+
+    // Keyed by flow id, one per cancel: a later cancel of the flow, which may carry another request
+    // token once the flow is reclaimed, never replaces an earlier cancel's DRAIN_ACK.
+    std::unordered_multimap<std::string, DrainAck> mDrainAcks;
     bool mScatterDrainUnproven{false};
 
     std::chrono::steady_clock::time_point mNextSweep{}; // checkTimeouts() throttle (IO-thread-only)
@@ -290,11 +391,7 @@ class BounceSender
 public:
     explicit BounceSender(BounceContext& ctx);
 
-    /// Submit a WRITE of (src -> dst) descriptors to `peer`. Returns a future that resolves
-    /// {kSUCCESS} once every chunk is scattered+ACKed, or {kFAILURE, reason} on error/shutdown.
-    /// Chunks are cut to cfg.maxChunkSizeBytes. NixlTransferAgent validates peer compatibility
-    /// before calling this; direct users of BounceTransport must establish the same invariant
-    /// themselves.
+    /// See BounceTransport::submit. Chunks are cut to cfg.maxChunkSizeBytes.
     [[nodiscard]] std::shared_future<BounceResult> submit(
         TransferDescs const& srcDescs, TransferDescs const& dstDescs, std::string const& peer);
 
@@ -339,9 +436,9 @@ public:
 
 private:
     // A chunk's transfer state — the per-chunk view of the sender Request state machine.
-    // Linear progression Gathering -> Gathered -> Writing -> Sent, with GatherFailed as the one
-    // off-ramp (a gather whose launch/event-record failed). Replaces a former trio of bools whose
-    // illegal combinations (e.g. !writePosted && dataSent) were only ruled out by convention.
+    // Linear progression Gathering -> Gathered -> Writing -> Sent, with two off-ramps: GatherFailed
+    // (a gather whose launch/event-record failed) and DataRefused (a finished write whose DATA could not
+    // be sent).
     // With eager gather a chunk may sit in Gathered while its credit (GRANT) is still in flight;
     // the write posts once BOTH the gather event has signalled AND the credit is attached.
     enum class PostState
@@ -352,6 +449,8 @@ private:
         Gathered,     // gather event signalled, exec ctx returned; waiting for the credit (eager gather)
         Writing,      // gather done; RDMA write issued (xfer valid); polling getXferStatus
         Sent,         // getXferStatus==Done -> DATA emitted; xfer released; awaiting ACK
+        DataRefused,  // write done, but its DATA was refused (the peer was forgotten or re-registered):
+                      // the receiver never scatters it, and the request fails at once
     };
 
     struct Posted
@@ -381,6 +480,8 @@ private:
     struct Request
     {
         std::string peer;
+        ReceiveToken receiveToken{}; // the peer's receive token, carried by WANT, DATA and the cancel
+        RequestToken requestToken{}; // drawn at submit; every message of the request carries it
         std::uint32_t numChunks{};
         BounceTransferPlan plan;
         std::uint32_t nextPost{0};
@@ -463,6 +564,10 @@ private:
     /// (rest parked/retried).
     /// Caller MUST hold mReqMu. Runs attachCredits() first so credit pairing stays in chunk order.
     void pumpRequest(std::uint64_t rid, Request& req);
+    /// True when `h`, received from `from`, carries `requestToken` and `from` is `requestPeer`: the
+    /// token and the peer of the request it answers. Otherwise warns, and the caller drops the message.
+    [[nodiscard]] bool acceptsReply(std::string const& requestPeer, RequestToken const& requestToken,
+        std::string const& from, BounceMsgHeader const& h);
     /// Resolve `rid` to kFAILURE, recording `reason` (unless a more specific one was tagged earlier)
     /// and logging ONE warning with the request's progress context — the single choke point that
     /// keeps every failure mode observable. See the body for the region-recycling rules.
@@ -477,16 +582,27 @@ private:
 
     std::vector<OrphanLocal> mOrphanLocal;
     std::vector<OrphanGather> mOrphanGather;
+
     // A failed request's cancel (empty WANT) must be DEFERRED while any of its RDMA writes are still
     // in flight: those writes are landing on the RECEIVER's regions, and an early cancel would let the
     // receiver reclaim + re-grant those regions under the in-flight write -> cross-node corruption.
     // drainOrphanLocal() sends the cancel once the flow's last in-flight write reaches terminal.
-    // rid -> peer. IO-thread-only.
-    std::unordered_map<std::uint64_t, std::string> mPendingCancel;
+    // Keyed by rid. IO-thread-only.
+    struct PendingCancel
+    {
+        std::string peer;
+        ReceiveToken receiveToken{};
+        RequestToken requestToken{};
+    };
+
+    std::unordered_map<std::uint64_t, PendingCancel> mPendingCancel;
+
+    void sendCancel(std::uint64_t rid, PendingCancel const& cancel);
 
     struct PendingDrain
     {
         std::string peer;
+        RequestToken requestToken{}; // the failed request's token, which its DRAIN_ACK must carry
         std::weak_ptr<BounceDrain> drain;
     };
 
@@ -512,36 +628,39 @@ public:
     BounceTransport(BounceTransport const&) = delete;
     BounceTransport& operator=(BounceTransport const&) = delete;
 
-    /// Register where to reach `peer` (its ControlChannel endpoint). Returns false when the
-    /// underlying channel cannot load an optional endpoint; a mandatory invalid endpoint may throw.
-    bool addPeer(std::string const& peer, std::string const& endpoint);
-
-    /// This agent's capability handshake, encoded for AgentDesc: control endpoint plus the fields a
-    /// peer validates before engaging bounce (wire version, control kind and effective chunk cap).
-    /// Usable arena capacity is included for diagnostics. Thread-safe because post-construction
-    /// state is immutable.
+    /// This agent's capability handshake, encoded for AgentDesc: control endpoint and receive token
+    /// plus the fields a peer validates before engaging bounce (wire version, control kind, effective
+    /// chunk cap and request timeout). Usable arena capacity is included for diagnostics. Thread-safe
+    /// because post-construction state is immutable.
     [[nodiscard]] std::string localHandshakeBlob() const;
 
     /// Validate a peer's handshake blob (from its AgentDesc) and, when compatible, register the
-    /// peer: control channel (addPeer) + the bounce-capable peer set. Compatibility is STRICT
-    /// equality of wireVersion, controlKind and the effective maxChunkSizeBytes — both sides
-    /// advertise post-clamp values, so equality also guarantees every chunk fits the peer's arena
-    /// and scatter scratch. Registration replaces any previous result for the same peer; an empty,
-    /// incompatible or unparsable replacement clears the old route/capability and returns false, so
-    /// the caller keeps that peer on the standard per-desc NIXL path. Thread-safe.
+    /// peer with its receive token and a route to its endpoint (BounceContext::registerPeer).
+    /// Compatibility is STRICT equality of wireVersion, controlKind, requestTimeoutMs and the
+    /// effective maxChunkSizeBytes — both sides advertise post-clamp values, so equality also
+    /// guarantees every chunk fits the peer's arena and scatter scratch. Registration replaces the
+    /// previous registration and any route to the name, since a peer may be reloaded under its name
+    /// with other settings; an empty, unreadable or incompatible blob unregisters the peer and
+    /// returns false, so the caller keeps it on the standard per-desc NIXL path. Thread-safe.
     bool registerPeerHandshake(std::string const& peer, std::string const& blob);
 
     /// Did `peer` pass registerPeerHandshake (and not get forgotten since)? Gates the agent's
     /// bounce fast path so we never WANT a peer that cannot answer. Thread-safe.
     [[nodiscard]] bool hasPeerHandshake(std::string const& peer) const;
 
-    /// A peer is gone (NixlTransferAgent::invalidateRemoteAgent). Remove its channel endpoint and
-    /// compatibility record synchronously, then queue receiver-credit reclamation and sender-request
-    /// failure for the IO thread. A fresh loadRemoteAgent must validate a new handshake.
+    /// A peer is gone (NixlTransferAgent::invalidateRemoteAgent). Drop its registration and route
+    /// synchronously, so nothing carrying its receive token is sent from then on, then queue
+    /// receiver-credit reclamation and sender-request failure for the IO thread. A fresh
+    /// loadRemoteAgent must validate a new handshake.
     void forgetPeer(std::string const& peer);
 
     /// Submit a WRITE of (src -> dst) descriptors to `peer`. Returns a future that resolves
     /// {kSUCCESS} once every chunk is scattered+ACKed, or {kFAILURE, reason} on error/shutdown.
+    /// Every dst descriptor must lie in VRAM that `peer` registered through
+    /// NixlTransferAgent::registerMemory; otherwise the peer NACKs and the future resolves kFAILURE.
+    /// Resolves kFAILURE (kPeerDropped) at once when `peer` is not registered, or was forgotten or
+    /// re-registered since submit read its receive token. An empty plan resolves kSUCCESS and a plan
+    /// that cannot be built kFAILURE (kPlanRejected), registered or not.
     [[nodiscard]] std::shared_future<BounceResult> submit(
         TransferDescs const& srcDescs, TransferDescs const& dstDescs, std::string const& peer)
     {
@@ -566,6 +685,10 @@ private:
     /// buffers reused across ticks. Runs inside ioLoop()'s exception boundary.
     void tick(std::string& peer, std::string& blob);
     void dispatch(std::string const& peer, std::string const& blob);
+    /// `peer`'s handshake decoded from `blob` when bounce can be used with it; otherwise logs why
+    /// not and returns nullopt.
+    [[nodiscard]] std::optional<BounceHandshake> compatibleHandshake(
+        std::string const& peer, std::string const& blob) const;
     /// Apply queued forgetPeer() requests on the IO thread (reclaim receiver credits + fail
     /// sender requests to the gone peer).
     void drainForgets();
@@ -573,6 +696,8 @@ private:
     BounceContext mCtx; // declared first: sender/receiver hold a reference to it
     BounceReceiver mReceiver;
     BounceSender mSender;
+    // Every WANT, DATA and cancel to this agent must carry it; advertised only in the handshake.
+    ReceiveToken const mReceiveToken{ReceiveToken::random()};
 
     std::thread mIoThread;
     // IO-loop idle backoff: consecutive "busy poll but nothing happened" iterations. When in-flight
@@ -584,12 +709,6 @@ private:
     // forgetPeer() requests queued from app threads -> applied on the IO thread
     std::mutex mForgetMu;
     std::vector<std::string> mForgetPeers;
-
-    // Peers whose capability handshake matched ours (registerPeerHandshake); the agent engages
-    // bounce only toward these. Touched from app threads (loadRemoteAgent / shouldUseBounce /
-    // invalidateRemoteAgent) -> own mutex.
-    mutable std::mutex mPeerMu;
-    std::unordered_set<std::string> mHandshakedPeers;
 };
 
 } // namespace tensorrt_llm::executor::kv_cache::bounce

@@ -36,11 +36,13 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace bounce_test
@@ -55,8 +57,13 @@ inline unsigned char patSeed(std::uint32_t seed, std::size_t d, std::size_t i)
     return static_cast<unsigned char>((seed * 131 + d * 191 + i * 23 + 5) & 0xFF);
 }
 
+// makeNode builds every node on this device.
+constexpr int kNodeDevice = 0;
+
 // One transfer's src (gather source) + dst (scatter target) device buffers + descriptor lists.
-// These KV buffers are NOT NIXL-registered — only the bounce arena traverses RDMA.
+// makeXferBufs registers neither src nor dst. A bounce scatter writes only VRAM registered with the
+// receiving agent, so register dst (registerDst or ScopedRegistration) before a transfer that
+// should succeed.
 struct XferBufs
 {
     void* src{nullptr};
@@ -68,6 +75,85 @@ struct XferBufs
     std::uint64_t total{};
     kvc::TransferDescs srcDescs{kvc::MemoryType::kVRAM, {}};
     kvc::TransferDescs dstDescs{kvc::MemoryType::kVRAM, {}};
+    kvc::NixlTransferAgent* dstAgent{nullptr}; // the agent dst is registered with, if any
+};
+
+// `bytes` at `ptr` as one VRAM registration on `deviceId`.
+inline kvc::RegisterDescs vramRegion(void* ptr, std::size_t bytes, std::uint32_t deviceId = kNodeDevice)
+{
+    return kvc::RegisterDescs{kvc::MemoryType::kVRAM, {kvc::MemoryDesc{ptr, bytes, deviceId}}};
+}
+
+// Register x.dst with the receiving agent, as the KV cache registers its pools. freeXferBufs
+// deregisters it, so free the buffers before the agent shuts down.
+inline void registerDst(kvc::NixlTransferAgent& agent, XferBufs& x)
+{
+    agent.registerMemory(vramRegion(x.dst, x.total));
+    x.dstAgent = &agent;
+}
+
+// A zero-filled device allocation that is freed on destruction; get() is nullptr when the allocation or
+// the zero fill failed. Declare it before any registration of it, so the registration is dropped first.
+class DeviceBuffer
+{
+public:
+    explicit DeviceBuffer(std::size_t bytes)
+    {
+        if (cudaMalloc(&mPtr, bytes) != cudaSuccess || cudaMemset(mPtr, 0, bytes) != cudaSuccess)
+        {
+            cudaFree(mPtr);
+            mPtr = nullptr;
+        }
+    }
+
+    ~DeviceBuffer()
+    {
+        if (mPtr != nullptr)
+        {
+            cudaFree(mPtr);
+        }
+    }
+
+    DeviceBuffer(DeviceBuffer const&) = delete;
+    DeviceBuffer& operator=(DeviceBuffer const&) = delete;
+
+    [[nodiscard]] void* get() const
+    {
+        return mPtr;
+    }
+
+private:
+    void* mPtr{nullptr};
+};
+
+// Registers `descs` with `agent` for the guard's lifetime. Declare it after the node that owns the
+// agent, so it deregisters while the agent is still up.
+class ScopedRegistration
+{
+public:
+    ScopedRegistration(kvc::NixlTransferAgent& agent, kvc::RegisterDescs descs)
+        : mTransferAgent(agent)
+        , mRegion(std::move(descs))
+    {
+        mTransferAgent.registerMemory(mRegion);
+    }
+
+    ScopedRegistration(kvc::NixlTransferAgent& agent, void* ptr, std::size_t bytes)
+        : ScopedRegistration(agent, vramRegion(ptr, bytes))
+    {
+    }
+
+    ~ScopedRegistration()
+    {
+        mTransferAgent.deregisterMemory(mRegion);
+    }
+
+    ScopedRegistration(ScopedRegistration const&) = delete;
+    ScopedRegistration& operator=(ScopedRegistration const&) = delete;
+
+private:
+    kvc::NixlTransferAgent& mTransferAgent;
+    kvc::RegisterDescs mRegion;
 };
 
 inline XferBufs makeXferBufs(std::uint32_t nDescs, std::uint32_t descBytes, std::uint32_t seed)
@@ -129,8 +215,24 @@ inline bool verifyXferBufs(XferBufs const& x)
     return true;
 }
 
+/// Whether no byte of dst was written since makeXferBufs zero-filled it.
+inline bool dstUntouched(XferBufs const& x)
+{
+    std::vector<unsigned char> got(x.total, 0xEE);
+    if (cudaMemcpy(got.data(), x.dst, x.total, cudaMemcpyDeviceToHost) != cudaSuccess)
+    {
+        return false;
+    }
+    return std::all_of(got.begin(), got.end(), [](unsigned char byte) { return byte == 0; });
+}
+
 inline void freeXferBufs(XferBufs& x)
 {
+    if (x.dstAgent)
+    {
+        x.dstAgent->deregisterMemory(vramRegion(x.dst, x.total));
+        x.dstAgent = nullptr;
+    }
     if (x.src)
     {
         cudaFree(x.src);
@@ -160,18 +262,21 @@ struct Node
         tx.reset(); // join the transport threads before the arena/agent go away
         if (agent && arena)
         {
-            agent->deregisterRegionImpl(arena->base(), arena->bytes(), /*deviceId=*/0);
+            agent->deregisterRegionImpl(arena->base(), arena->bytes(), kNodeDevice);
         }
     }
 };
+
+// Builds the NixlTransferAgent of a node; makeNode's `makeAgent` substitutes a subclass with it.
+using AgentFactory = std::function<std::unique_ptr<kvc::NixlTransferAgent>(kvc::BaseAgentConfig const&)>;
 
 // Build one full bounce node (agent+arena+exec+channel+transport). Returns nullptr if the NIXL
 // agent/backend can't init or the arena can't be registered (caller GTEST_SKIPs). `cfg` supplies
 // arenaSizeBytes/arenaAllocationGranularityBytes/maxInflightChunksPerRequest etc., so callers
 // control the scheduler/arena sizing. `makeAgent` lets failure tests substitute a fault-injecting
 // NixlTransferAgent subclass.
-inline std::unique_ptr<Node> makeNode(std::string const& name, b::BounceConfig const& cfg, std::size_t maxDescs,
-    std::function<std::unique_ptr<kvc::NixlTransferAgent>(kvc::BaseAgentConfig const&)> const& makeAgent = nullptr)
+inline std::unique_ptr<Node> makeNode(
+    std::string const& name, b::BounceConfig const& cfg, std::size_t maxDescs, AgentFactory const& makeAgent = nullptr)
 {
     auto n = std::make_unique<Node>();
     n->name = name;
@@ -184,15 +289,16 @@ inline std::unique_ptr<Node> makeNode(std::string const& name, b::BounceConfig c
     {
         return nullptr;
     }
-    n->arena = std::make_unique<b::BounceArena>(cfg.arenaSizeBytes, 0, /*allowFabric=*/false);
-    n->exec = std::make_unique<b::ExecPool>(cfg.maxInflightChunksPerRequest + 4, maxDescs, 0, cfg.useZeroCopyArguments);
-    if (!n->agent->registerRegionImpl(n->arena->base(), n->arena->bytes(), /*deviceId=*/0))
+    n->arena = std::make_unique<b::BounceArena>(cfg.arenaSizeBytes, kNodeDevice, /*allowFabric=*/false);
+    n->exec = std::make_unique<b::ExecPool>(
+        cfg.maxInflightChunksPerRequest + 4, maxDescs, kNodeDevice, cfg.useZeroCopyArguments);
+    if (!n->agent->registerRegionImpl(n->arena->base(), n->arena->bytes(), kNodeDevice))
     {
         return nullptr;
     }
     n->ch = std::make_unique<b::ZmqControlChannel>(name);
-    n->tx
-        = std::make_unique<b::BounceTransport>(n->name, cfg, 0, n->ch.get(), *n->agent, n->arena.get(), n->exec.get());
+    n->tx = std::make_unique<b::BounceTransport>(
+        n->name, cfg, kNodeDevice, n->ch.get(), *n->agent, n->arena.get(), n->exec.get());
     return n;
 }
 
@@ -201,15 +307,35 @@ inline std::unique_ptr<Node> makeNode(std::string const& name, b::BounceConfig c
 // OUTSIDE the agent, so loadRemoteAgent cannot wire this standalone transport:
 //   - loadRemoteAgent(AgentDesc) exchanges only the NIXL metadata layer (so createXferReq can resolve
 //     the remote arena). The connection-info overload would not carry the structured metadata.
-//   - addPeer() wires the control-channel layer (the DEALER to the peer's ROUTER) on the standalone
-//     transport. NixlTransferAgent normally folds this into handshake registration plus WANT
-//     self-bootstrap; here it is manual.
-inline void wirePair(Node& a, Node& b)
+//   - registerPeerHandshake() wires the bounce layer (the control route and the peer's receive token)
+//     on the standalone transport, as NixlTransferAgent::loadRemoteAgent does for its own transport.
+// Returns whether both handshake registrations succeeded.
+[[nodiscard]] inline bool wirePair(Node& a, Node& b)
 {
     a.agent->loadRemoteAgent(b.name, b.agent->getLocalAgentDesc());
     b.agent->loadRemoteAgent(a.name, a.agent->getLocalAgentDesc());
-    a.tx->addPeer(b.name, b.ch->localEndpoint());
-    b.tx->addPeer(a.name, a.ch->localEndpoint());
+    return a.tx->registerPeerHandshake(b.name, b.tx->localHandshakeBlob())
+        && b.tx->registerPeerHandshake(a.name, a.tx->localHandshakeBlob());
+}
+
+// The receive token `node` advertises in its handshake: a WANT, DATA or cancel to it must carry it.
+inline b::ReceiveToken receiveTokenOf(Node const& node)
+{
+    b::BounceHandshake handshake;
+    EXPECT_TRUE(b::decodeHandshake(node.tx->localHandshakeBlob(), handshake));
+    return handshake.receiveToken;
+}
+
+// Make `node` treat a hand-driven channel at `endpoint` as the bounce peer `peer` with receive token
+// `receiveToken`: the handshake `node` would accept from a compatible peer.
+inline bool registerRawPeer(
+    Node& node, std::string const& peer, std::string const& endpoint, b::ReceiveToken const& receiveToken)
+{
+    b::BounceHandshake handshake;
+    EXPECT_TRUE(b::decodeHandshake(node.tx->localHandshakeBlob(), handshake));
+    handshake.endpoint = endpoint;
+    handshake.receiveToken = receiveToken;
+    return node.tx->registerPeerHandshake(peer, b::encodeHandshake(handshake));
 }
 
 } // namespace bounce_test

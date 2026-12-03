@@ -18,6 +18,7 @@
 #pragma once
 
 #include "nixl.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/registeredVram.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 #include <array>
 #include <atomic>
@@ -99,8 +100,9 @@ private:
     mutable std::mutex mHandleMutex;
 };
 
-// Not `final`: the low-level virtuals below (postXferRequest / registerRegionImpl) are the
-// fault-injection seam — bounce failure tests subclass this agent and override them.
+// Not `final`: the low-level virtuals below (postXferRequest / registerRegionImpl / lockRegisteredVram)
+// are the test seam — bounce failure tests subclass this agent and override them to inject transfer
+// faults or to observe and substitute the registered VRAM a scatter checks.
 class NixlTransferAgent : public BaseTransferAgent
 {
 public:
@@ -144,6 +146,15 @@ public:
     nixl_opt_args_t* getExtraParams() noexcept
     {
         return &mExtraParams;
+    }
+
+    /// Shared access to the VRAM registered through registerMemory, the only memory a bounce scatter may
+    /// write. registerMemory records a range only after NIXL registered it, and deregisterMemory forgets
+    /// it, waiting for every guard, before NIXL deregisters it, so a scatter whose destination check runs
+    /// after the removal NACKs. Virtual so tests can observe or substitute what a scatter reads.
+    [[nodiscard]] virtual RegisteredVram::ReadGuard lockRegisteredVram() const
+    {
+        return mRegisteredVram.read();
     }
 
     void notifySyncMessage(std::string const& name, SyncMessage const& syncMessage) override;
@@ -225,6 +236,15 @@ private:
 
     /// Local VMM region info (from registerMemory). Keyed by local virtual address.
     VramRegionMap mLocalVramRegionInfo;
+
+    /// See lockRegisteredVram(). Never accessed while mLock is held, so waiting for the scatters in
+    /// flight blocks no agent call other than registerMemory and deregisterMemory.
+    RegisteredVram mRegisteredVram;
+
+    /// Held by registerMemory and deregisterMemory across both the NIXL call and the mRegisteredVram
+    /// update, so a racing pair cannot interleave them and leave a range recorded that NIXL no longer
+    /// has registered. Taken by nothing else; mLock and mRegisteredVram are acquired under it.
+    std::mutex mRegistrationMutex;
 
     /// Remote VMM region info (from loadRemoteAgent). Keyed by {agentName → {addr → info}}.
     /// Per-agent maps because different remote agents may have overlapping virtual addresses.
