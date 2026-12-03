@@ -511,19 +511,33 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             len(request.views), request.num_frames, request.height, request.width
         )
         _, cond_ids, uncond_ids = self.build_prompts(request)
+        has_control = request.has_control
+
+        def encode_and_text_inputs(control_levels, target_levels):
+            control_x0 = self.encode_views(control_levels) if has_control else None
+            target_x0 = self.encode_views(target_levels)
+            branches = [("cond", self._text_inputs(cond_ids))]
+            if request.guidance_scale != 1.0:
+                branches.append(("uncond", self._text_inputs(uncond_ids)))
+            return control_x0, target_x0, branches
+
         # Every rank decodes the camera media on its own; all ranks agree on the outcome
-        # before the VAE encode (collective under a parallel VAE) and the transformer
-        # collectives, so a failure on one rank raises on every rank.
+        # before the transformer collectives, so a failure on one rank raises on every rank.
+        # The VAE encode and the caption inputs run inside the agreed region, except under a
+        # parallel VAE, whose encode is a collective and runs after the agreement.
+        encode_before_agreement = not self._parallel_vae_enabled
         prepare_error = None
-        control_levels, target_levels = [], []
+        model_inputs = None
         try:
             control_levels, target_levels = self.prepare_view_media(request)
+            if encode_before_agreement:
+                model_inputs = encode_and_text_inputs(control_levels, target_levels)
         except Exception as exc:
             prepare_error = exc
         synchronize_media_prepare_status(prepare_error)
-        has_control = request.has_control
-        control_x0 = self.encode_views(control_levels) if has_control else None
-        target_x0 = self.encode_views(target_levels)
+        if not encode_before_agreement:
+            model_inputs = encode_and_text_inputs(control_levels, target_levels)
+        control_x0, target_x0, branches = model_inputs
         num_latent_frames = latent_shape[1]
         target_condition_frames = camera_major_frames(
             list(request.condition_latent_frames), len(request.views), num_latent_frames
@@ -546,10 +560,6 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             1, 1, num_latent_frames, 1, 1, device=self.device, dtype=self.dtype
         )
         noisy_frame_mask[:, :, target_condition_frames] = 0
-
-        branches = [("cond", self._text_inputs(cond_ids))]
-        if request.guidance_scale != 1.0:
-            branches.append(("uncond", self._text_inputs(uncond_ids)))
 
         timer.mark_denoise_start()
         sampler = FlowUniPCMultistepSampler(sigmas, timesteps)
@@ -855,7 +865,40 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         step_index: int,
         **kwargs,
     ) -> torch.Tensor:
-        """``u + g * (c - u)`` over the conditional and unconditional branch velocities."""
+        """``u + g * (c - u)`` over the conditional and unconditional branch velocities.
+
+        With CFG parallelism (``cfg_size == 2``) and both branches, each CFG rank runs only its
+        own branch and the velocities are all-gathered over the CFG group before the combine.
+        """
+        vgm = self.pipeline_config.visual_gen_mapping
+        if vgm is not None and vgm.cfg_size == 2 and len(branches) == 2:
+            name = "cond" if vgm.is_cfg_conditional else "uncond"
+
+            def forward_fn(
+                local_state: torch.Tensor,
+                _extra_latents: dict,
+                index: int,
+                t: torch.Tensor,
+                text: MultiviewTextInputs,
+                _extras: dict,
+            ) -> torch.Tensor:
+                return self.branch_velocity(
+                    local_state, t, text, branch=name, step_index=index, **kwargs
+                )
+
+            velocity, _, _, _ = self._denoise_step_cfg_parallel(
+                state,
+                {},
+                step_index,
+                timestep,
+                dict(branches)[name],
+                forward_fn,
+                guidance,
+                0.0,
+                vgm.seq_size,
+                {},
+            )
+            return velocity
         velocities = {
             name: self.branch_velocity(
                 state, timestep, text, branch=name, step_index=step_index, **kwargs

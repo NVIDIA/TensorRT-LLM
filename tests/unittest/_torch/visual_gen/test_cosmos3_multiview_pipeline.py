@@ -1338,6 +1338,97 @@ class TestPipelineOrchestration:
         assert pipeline.vae.encode_frames == []
 
 
+@pytest.mark.cpu_only
+class TestCfgParallel:
+    """CFG parallelism (cfg_size=2) of the multiview denoise step, the CFG group simulated."""
+
+    GUIDANCE = 6.0
+
+    @staticmethod
+    def _velocities():
+        gen = torch.Generator().manual_seed(7)
+        return {name: torch.randn(97, generator=gen) for name in ("cond", "uncond")}
+
+    @staticmethod
+    def _branches():
+        cond = (torch.tensor([[1, 2, 3]]), torch.ones(1, 3, dtype=torch.long))
+        uncond = (torch.tensor([[4, 5]]), torch.ones(1, 2, dtype=torch.long))
+        return [("cond", cond), ("uncond", uncond)]
+
+    def _guided(self, vgm, branches, velocities, guidance):
+        pipeline = _stub_pipeline()
+        pipeline.pipeline_config.visual_gen_mapping = vgm
+        calls = []
+
+        def branch_velocity(state, timestep, text, *, branch, step_index, **kwargs):
+            calls.append((branch, text, step_index, kwargs))
+            return velocities[branch].clone()
+
+        pipeline.branch_velocity = branch_velocity
+        out = pipeline.guided_velocity(
+            torch.zeros(97),
+            torch.tensor([[500.0]]),
+            branches,
+            guidance=guidance,
+            step_index=3,
+            item_shape=(1, 2, 3),
+        )
+        return out, calls
+
+    @staticmethod
+    def _cfg_mapping(conditional: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            cfg_size=2, is_cfg_conditional=conditional, cfg_group=None, seq_size=1
+        )
+
+    @pytest.mark.parametrize("conditional", [True, False])
+    def test_each_rank_runs_its_branch_and_combines_like_one_gpu(self, monkeypatch, conditional):
+        import tensorrt_llm._torch.visual_gen.pipeline as pipeline_module
+
+        velocities = self._velocities()
+        branches = self._branches()
+        single, single_calls = self._guided(None, branches, velocities, self.GUIDANCE)
+        assert [call[0] for call in single_calls] == ["cond", "uncond"]
+
+        gathers = []
+
+        def all_gather(outputs, tensor, group=None):
+            # CFG rank 0 holds the conditional velocity, rank 1 the unconditional one.
+            own = 0 if conditional else 1
+            assert torch.equal(tensor, velocities["cond" if conditional else "uncond"])
+            gathers.append(group)
+            for index, name in enumerate(("cond", "uncond")):
+                outputs[index].copy_(tensor if index == own else velocities[name])
+
+        monkeypatch.setattr(pipeline_module.dist, "all_gather", all_gather)
+        out, calls = self._guided(
+            self._cfg_mapping(conditional), branches, velocities, self.GUIDANCE
+        )
+        name = "cond" if conditional else "uncond"
+        assert len(calls) == 1 and calls[0][0] == name
+        assert calls[0][1] is dict(branches)[name]
+        assert calls[0][2] == 3 and calls[0][3] == {"item_shape": (1, 2, 3)}
+        assert len(gathers) == 1
+        # Same op order as the single-GPU path: u + g * (c - u), bitwise.
+        assert torch.equal(out, single)
+        cond, uncond = velocities["cond"], velocities["uncond"]
+        assert torch.equal(out, uncond + self.GUIDANCE * (cond - uncond))
+
+    def test_guidance_one_runs_one_branch_without_a_collective(self, monkeypatch):
+        import tensorrt_llm._torch.visual_gen.pipeline as pipeline_module
+
+        def all_gather(*args, **kwargs):
+            raise AssertionError("no CFG collective with a single branch")
+
+        monkeypatch.setattr(pipeline_module.dist, "all_gather", all_gather)
+        velocities = self._velocities()
+        branches = self._branches()[:1]
+        for conditional in (True, False):
+            out, calls = self._guided(self._cfg_mapping(conditional), branches, velocities, 1.0)
+            assert [call[0] for call in calls] == ["cond"]
+            assert torch.equal(out, velocities["cond"])
+
+
 _M1_CAMERAS = [RIGHT, FRONT, LEFT]
 _M1_RIG_IDS = [1, 0, 5]
 
@@ -2700,13 +2791,61 @@ def _spy_media_prepare_status(monkeypatch, pipeline):
 
 @pytest.mark.cpu_only
 class TestMediaPrepareStatus:
-    def test_success_synchronizes_none_before_the_vae_encode(self, monkeypatch):
+    def test_success_synchronizes_none_after_the_local_vae_encode(self, monkeypatch):
+        # Without a parallel VAE the encode is local and runs inside the agreed region.
         pipeline = _stub_pipeline()
+        calls = _spy_media_prepare_status(monkeypatch, pipeline)
+        out = pipeline.forward(_request(cameras=_M1_CAMERAS, vision_levels=_VISION_LEVELS))
+        assert calls == [(None, [F] * 6)]
+        assert pipeline.vae.encode_frames == [F] * 6
+        assert tuple(out.video.shape) == (1, 3 * F, H, W, 3)
+
+    def test_success_synchronizes_none_before_a_parallel_vae_encode(self, monkeypatch):
+        # A parallel VAE encode is a collective, so it runs after the agreement.
+        pipeline = _stub_pipeline()
+        pipeline._parallel_vae_enabled = True
+        pipeline.pipeline_config.visual_gen_mapping = SimpleNamespace(cfg_size=1, vae_ranks=[0])
         calls = _spy_media_prepare_status(monkeypatch, pipeline)
         out = pipeline.forward(_request(cameras=_M1_CAMERAS, vision_levels=_VISION_LEVELS))
         assert calls == [(None, [])]
         assert pipeline.vae.encode_frames == [F] * 6
         assert tuple(out.video.shape) == (1, 3 * F, H, W, 3)
+
+    @pytest.mark.parametrize("failing_step", ["encode", "text_inputs"])
+    def test_local_encode_or_text_failure_is_synchronized_and_reraised(
+        self, monkeypatch, failing_step
+    ):
+        pipeline = _stub_pipeline()
+        calls = _spy_media_prepare_status(monkeypatch, pipeline)
+        error = torch.cuda.OutOfMemoryError(f"{failing_step} OOM")
+
+        def fail(*args, **kwargs):
+            raise error
+
+        if failing_step == "encode":
+            pipeline.vae.encode = fail
+        else:
+            pipeline._text_inputs = fail
+        with pytest.raises(torch.cuda.OutOfMemoryError) as info:
+            pipeline.forward(_request(cameras=_M1_CAMERAS))
+        assert info.value is error
+        assert [exc for exc, _ in calls] == [error]
+        assert pipeline.transformer.calls == []
+
+    def test_healthy_rank_raises_the_agreed_error_before_the_transformer(self, monkeypatch):
+        # Another rank failed: the agreement raises the broadcast error on this healthy rank.
+        pipeline = _stub_pipeline()
+        seen = []
+
+        def agreed_failure(exc):
+            seen.append(exc)
+            raise MemoryError("[rank 1] encode OOM")
+
+        monkeypatch.setattr(pipeline_module, "synchronize_media_prepare_status", agreed_failure)
+        with pytest.raises(MemoryError, match=r"\[rank 1\] encode OOM"):
+            pipeline.forward(_request(cameras=_M1_CAMERAS))
+        assert seen == [None]
+        assert pipeline.transformer.calls == []
 
     @pytest.mark.parametrize(
         "error", [ValueError("bad camera video"), RuntimeError("NVDEC session failed")]

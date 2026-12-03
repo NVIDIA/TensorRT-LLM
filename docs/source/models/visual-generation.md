@@ -75,7 +75,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
-| **Cosmos3** | Yes\*\*\*\*\*\* | Yes\*\*\*\*\*\* | No | No | Yes\*\* | Yes\*\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes | No | No | Yes\*\*\*\*\* | No | No |
+| **Cosmos3** | Yes\*\*\*\*\*\* | Yes\*\*\*\*\*\* | No | No | Yes\*\* | Yes\*\*\*\*\*\*\*\* | Yes | Yes\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes | No | No | Yes\*\*\*\*\* | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 
@@ -87,17 +87,17 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 \*\*\*\* Cosmos3 CUDA graphs apply to the single-view Cosmos3 pipeline only; the multi-camera Cosmos3-Nano-Transfer-Auto pipeline does not support them.
 
-\*\*\*\*\* Tensor Parallelism does not apply to Cosmos3-Nano-Transfer-Auto: its multi-camera transformer rejects `tp_size > 1`.
+\*\*\*\*\* Tensor Parallelism does not apply to Cosmos3-Nano-Transfer-Auto: its multi-camera transformer rejects `tp_size > 1`; use CFG and Ulysses parallelism instead.
 
 \*\*\*\*\*\* FP8 blockwise and NVFP4 are not validated for the multi-camera Cosmos3-Nano-Transfer-Auto pipeline.
 
-\*\*\*\*\*\*\* Cosmos3-Nano-Transfer-Auto runs on one GPU: it rejects `cfg_size` and `ulysses_size` above 1, so Parallel VAE does not apply (`parallel_vae_size` cannot exceed the world size). Its torch.compile path is experimental; see the multi-camera notes below.
+\*\*\*\*\*\*\* For Cosmos3-Nano-Transfer-Auto, Ulysses parallelism with `ulysses_size` above 2 and torch.compile are experimental; see the multi-camera notes below. Parallel VAE (`parallel_vae_size` above 1) is supported but not validated for Cosmos3-Nano-Transfer-Auto.
 
 \*\*\*\*\*\*\*\* For Cosmos3-Nano-Transfer-Auto, `cpu_offload_config.enable` alone offloads nothing: the multi-camera pipeline defines no default offload stages. Set `cpu_offload_config.stages` from its offloadable components, `vae` and, when the guardrails are enabled, `text_guardrail` and `video_guardrail`; its transformer cannot be offloaded.
 
 The multi-camera attention of Cosmos3-Nano-Transfer-Auto merges its same-camera and cross-camera passes by log-sum-exp. It runs on PyTorch SDPA for every `attention_config.backend`. Cosmos3 does not support `CUTEDSL` with Ulysses.
 
-torch.compile is experimental for Cosmos3-Nano-Transfer-Auto: it falls outside the validated numerical tolerance against the reference on one perceptual metric (front-camera LPIPS; this comparison against the reference was measured outside CI, and no CI test checks it). The multi-camera pipeline therefore runs eager unless `torch_compile_config.enable: true` is set explicitly. The validated path is `VANILLA` multi-camera attention (`attention_config.backend: VANILLA`), eager (torch.compile not enabled), on 1 GPU. The shipped `examples/visual_gen/configs/cosmos3-nano-transfer-auto-1gpu.yaml` sets these values. Validated requests use per-camera control videos; requests without control videos are not validated for output quality. `TRTLLM` and `CUTEDSL` are not validated for Cosmos3-Nano-Transfer-Auto: the multi-camera attention runs on SDPA, but the caption (text-tower) self-attention runs on the configured backend.
+The following Cosmos3-Nano-Transfer-Auto paths are experimental: Ulysses parallelism with `ulysses_size` above 2, and torch.compile. torch.compile, and Ulysses parallelism at `ulysses_size` 4, fall outside the validated numerical tolerance against the reference on one perceptual metric (front-camera LPIPS; this comparison against the reference was measured outside CI, and no CI test checks it). Higher `ulysses_size` values are untested. The multi-camera pipeline therefore runs eager unless `torch_compile_config.enable: true` is set explicitly. The validated path is `VANILLA` multi-camera attention (`attention_config.backend: VANILLA`), eager (torch.compile not enabled), on 1 GPU or with CFG parallelism 2, Ulysses parallelism 2, or both. The shipped `examples/visual_gen/configs/cosmos3-nano-transfer-auto-1gpu.yaml` and `examples/visual_gen/configs/cosmos3-nano-transfer-auto-4gpu.yaml` set these values. Validated requests use per-camera control videos; requests without control videos are not validated for output quality. `TRTLLM` and `CUTEDSL` are not validated for Cosmos3-Nano-Transfer-Auto: the multi-camera attention runs on SDPA, but the caption (text-tower) self-attention runs on the configured backend.
 
 Cosmos3-Nano-Transfer-Auto takes its cameras in `extra_params.multiview`: `model_mode` plus `views`, a list of `{camera_key, caption, control, vision}`. `control` and `vision` are encoded video bytes or a uint8 `[T, H, W, 3]` tensor, which JSON cannot carry, so over `trtllm-serve` only requests without per-camera media can be sent; these carry no control videos, so their output quality is not validated. The request `prompt` is required by the API and must be empty, because every camera brings its own caption. A minimal JSON request to `POST /v1/videos/sync`:
 

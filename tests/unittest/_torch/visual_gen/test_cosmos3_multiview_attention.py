@@ -40,6 +40,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     flatten_per_view_captions,
     merge_attention_outputs,
     multiview_attention,
+    multiview_attention_local_heads,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
     camera_major_frames,
@@ -724,6 +725,171 @@ def test_flatten_per_view_captions_keeps_real_tokens_in_camera_order():
     flat = flatten_per_view_captions(rows, [2, 4, 1])
     assert flat.shape == (1, 7, 1)
     assert flat.flatten().tolist() == [0, 1, 4, 5, 6, 7, 8]
+
+
+# ---------------------------------------------------------------------------
+# Ulysses: N ranks simulated in one process
+# ---------------------------------------------------------------------------
+
+
+def _a2a_sequence_to_heads(shards):
+    """``all_to_all_4d(scatter_dim=2, gather_dim=1)`` over the ranks' ``[1, L, H, D]`` shards."""
+    world = len(shards)
+    return [torch.cat([s.chunk(world, dim=2)[r] for s in shards], dim=1) for r in range(world)]
+
+
+def _a2a_heads_to_sequence(parts):
+    """``all_to_all_4d(scatter_dim=1, gather_dim=2)`` over the ranks' ``[1, P*L, H/P, D]``."""
+    world = len(parts)
+    return [torch.cat([p.chunk(world, dim=1)[r] for p in parts], dim=2) for r in range(world)]
+
+
+def _simulated_ulysses_attention(
+    q,
+    k,
+    v,
+    kc,
+    vc,
+    plan,
+    world_size,
+    pad_seed=None,
+    caption_rank_shift=0,
+    attend=attention_with_lse,
+):
+    """Pad -> shard -> all-to-all -> per-rank heads -> inverse all-to-all -> gather -> unpad.
+
+    Padding rows get random values (``pad_seed``), so a padding row read as a key would
+    change the output. A nonzero ``caption_rank_shift`` makes rank ``r`` use the caption
+    K/V heads of rank ``(r + shift) % P``, a deliberate sharding bug for negative controls.
+    """
+    num_gen = q.shape[1]
+    pad = -num_gen % world_size
+    gen = torch.Generator().manual_seed(0 if pad_seed is None else pad_seed)
+
+    def padded(x):
+        rows = torch.randn(1, pad, *x.shape[2:], generator=gen, dtype=x.dtype).to(x.device)
+        return torch.cat([x, rows], dim=1)
+
+    shards = [padded(x).chunk(world_size, dim=1) for x in (q, k, v)]
+    full = [_a2a_sequence_to_heads(list(s)) for s in shards]
+    outs = [
+        multiview_attention_local_heads(
+            full[0][rank],
+            full[1][rank],
+            full[2][rank],
+            kc,
+            vc,
+            plan,
+            # The rank only selects the caption K/V head block.
+            rank=(rank + caption_rank_shift) % world_size,
+            world_size=world_size,
+            attend=attend,
+        )
+        for rank in range(world_size)
+    ]
+    for out in outs:
+        assert out.shape[1] == num_gen + pad
+        assert torch.count_nonzero(out[:, num_gen:]) == 0, "padding rows must stay zero"
+    local = _a2a_heads_to_sequence(outs)
+    return torch.cat(local, dim=1)[:, :num_gen].flatten(-2)
+
+
+_ULYSSES_LAYOUTS = [
+    # 72 tokens: no padding for 2, 4 and 8 ranks.
+    dict(num_views=3, frames=6, patches=2, num_controls=1, caption_lens=(3, 5, 4)),
+    # 30 tokens: padded for 4 and 8 ranks.
+    dict(num_views=3, frames=5, patches=1, num_controls=1, caption_lens=(2, 6, 3)),
+    dict(
+        num_views=3,
+        frames=5,
+        patches=1,
+        num_controls=1,
+        caption_lens=(2, 6, 3),
+        control_attends_sensor=False,
+    ),
+]
+# Simulated Ulysses ranks of the round-trip tests.
+_ULYSSES_WORLD_SIZES = (2, 4, 8)
+
+
+# Sharded vs unsharded attention on CPU float32: max |diff| 1.8e-7 measured on one CPU (Intel
+# Xeon Platinum 8570, AVX-512 kernels), on the padded layouts only (the 72-token layout was
+# bitwise equal); other CPUs were not measured. atol 1e-6 leaves ~5.6x headroom over that
+# measurement. The relative term leaves room for rounding on large-magnitude outputs. The
+# negative control below shows a wrong caption head block exceeds this tolerance.
+_ULYSSES_CPU_RTOL = 1e-6
+_ULYSSES_CPU_ATOL = 1e-6
+
+
+def _ulysses_inputs(layout):
+    """32 query / 8 KV heads as in the checkpoint."""
+    plan = _plan(**layout)
+    qkv = _random_qkv(
+        plan.num_gen_tokens, plan.num_caption_tokens, heads=32, kv_heads=8, dim=4, seed=11
+    )
+    return plan, qkv
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("world_size", _ULYSSES_WORLD_SIZES)
+@pytest.mark.parametrize("layout", _ULYSSES_LAYOUTS)
+def test_ulysses_round_trip_equals_unsharded_attention(layout, world_size):
+    """Sharded attention equals unsharded attention up to float32 rounding on CPU.
+
+    Parity of the real multi-GPU Ulysses path with single-GPU is covered, within the
+    multi-GPU test's tolerance, by the multi-GPU Ulysses test.
+    """
+    plan, (q, k, v, kc, vc) = _ulysses_inputs(layout)
+    expected = multiview_attention(q, k, v, kc, vc, plan)
+    actual = _simulated_ulysses_attention(q, k, v, kc, vc, plan, world_size, pad_seed=3)
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual, expected, rtol=_ULYSSES_CPU_RTOL, atol=_ULYSSES_CPU_ATOL)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("world_size", _ULYSSES_WORLD_SIZES)
+@pytest.mark.parametrize("layout", _ULYSSES_LAYOUTS)
+def test_ulysses_round_trip_tolerance_catches_a_wrong_caption_head_block(layout, world_size):
+    """Negative control: caption K/V heads of the wrong rank fail the round-trip tolerance."""
+    plan, (q, k, v, kc, vc) = _ulysses_inputs(layout)
+    expected = multiview_attention(q, k, v, kc, vc, plan)
+    actual = _simulated_ulysses_attention(
+        q, k, v, kc, vc, plan, world_size, pad_seed=3, caption_rank_shift=1
+    )
+    assert actual.shape == expected.shape
+    with pytest.raises(AssertionError, match="Tensor-likes are not close"):
+        torch.testing.assert_close(actual, expected, rtol=_ULYSSES_CPU_RTOL, atol=_ULYSSES_CPU_ATOL)
+
+
+@pytest.mark.cpu_only
+def test_ulysses_padding_case_is_exercised():
+    """The Ulysses layouts x world sizes include padded and unpadded sequences."""
+    padded = [
+        _plan(**layout).num_gen_tokens % world_size != 0
+        for layout in _ULYSSES_LAYOUTS
+        for world_size in _ULYSSES_WORLD_SIZES
+    ]
+    assert any(padded) and not all(padded)
+
+
+@pytest.mark.cpu_only
+def test_ulysses_local_heads_rejects_head_sliced_captions():
+    plan = _plan(**_ULYSSES_LAYOUTS[0])
+    q, k, v, kc, vc = _random_qkv(plan.num_gen_tokens, plan.num_caption_tokens, heads=8, kv_heads=4)
+    with pytest.raises(ValueError, match="all 8 key/value heads"):
+        multiview_attention_local_heads(
+            q[:, :, :4], k[:, :, :2], v[:, :, :2], kc, vc, plan, rank=0, world_size=4
+        )
+
+
+@pytest.mark.cpu_only
+def test_ulysses_local_heads_rejects_a_short_sequence():
+    plan = _plan(**_ULYSSES_LAYOUTS[0])
+    q, k, v, kc, vc = _random_qkv(plan.num_gen_tokens, plan.num_caption_tokens)
+    with pytest.raises(ValueError, match="at least 72"):
+        multiview_attention_local_heads(
+            q[:, :-1], k[:, :-1], v[:, :-1], kc, vc, plan, rank=0, world_size=1
+        )
 
 
 # ---------------------------------------------------------------------------

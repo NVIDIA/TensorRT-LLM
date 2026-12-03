@@ -104,7 +104,7 @@ See `examples/visual_gen/configs/`:
 - `cosmos3-nano-1gpu.yaml` — 1 GPU
 - `cosmos3-super-4gpu.yaml` — 4 GPU, CFG + Ulysses + parallel VAE
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
-- `cosmos3-nano-transfer-auto-1gpu.yaml` — 1 GPU, multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy).
+- `cosmos3-nano-transfer-auto-1gpu.yaml`, `cosmos3-nano-transfer-auto-4gpu.yaml` — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
