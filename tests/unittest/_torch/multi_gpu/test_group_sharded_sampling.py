@@ -209,6 +209,10 @@ def _run(world: int, group_size: int) -> bool:
             draft[-1, seed % (DRAFT_LEN + 1) :] += 1
             return hidden, draft
 
+        # Keep the ``plain`` reference on materialized logits even on Blackwell so ``grouped``
+        # is compared against true cuBLAS logits rather than a second fused argmax kernel.
+        plain.spec_worker.takes_fused_target_head = lambda *a, **kw: False
+
         # Greedy: every member runs every call with the same row count before any assertion.
         results = []
         for step in range(STEPS):

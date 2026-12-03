@@ -25,7 +25,7 @@ import math
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 from torch import nn
@@ -811,6 +811,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         from .group_sharded_sampling import GroupShardedVerify
         from .sharded_sampling import VocabShardedSampler
 
+        if self.mapping is not None and self.mapping.has_pp():
+            return
         if self._vocab_sharded_sampler is not None or not isinstance(lm_head, LMHead):
             return
         if lm_head.mapping.enable_attention_dp:
@@ -837,6 +839,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     + (f"groups of {group_size}" if self._vocab_sharded_sampler else "replicated")
                 )
             self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
+            if self._supports_fused_target_gumbel:
+                logger.info("DSpark verify head: fused Blackwell BF16 argmax/Gumbel-Max enabled")
             return
         if not (
             lm_head.tp_mode == TensorParallelMode.COLUMN
@@ -844,6 +848,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             and lm_head.tp_size > 1
         ):
             self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
+            if self._supports_fused_target_gumbel:
+                logger.info("DSpark verify head: fused Blackwell BF16 argmax/Gumbel-Max enabled")
             return
         self._vocab_sharded_sampler = VocabShardedSampler.create(
             lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
@@ -854,6 +860,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
         from ..modules.embedding import LMHead
 
+        # Check pipeline stage first: non-last PP stages strip LMHead weights/bias via remove_weights.
+        if self.mapping is not None and not self.mapping.is_last_pp_rank():
+            return False
         if (
             not IS_CUTLASS_DSL_AVAILABLE
             or not isinstance(lm_head, LMHead)
@@ -863,18 +872,18 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             or lm_head.output_dtype not in (None, torch.bfloat16)
             or lm_head.tp_mode == TensorParallelMode.ROW
             or (lm_head.tp_mode == TensorParallelMode.COLUMN and lm_head.tp_size > 1)
-            or (self.mapping is not None and not self.mapping.is_last_pp_rank())
         ):
             return False
+        from ..kernels.blackwell.argmax_epilogue import supports_blackwell_fused_argmax
+
         weight = lm_head.weight
         return (
-            weight.is_cuda
+            supports_blackwell_fused_argmax(weight.device)
             and weight.dtype == torch.bfloat16
             and weight.is_contiguous()
             and weight.data_ptr() % 16 == 0
             and weight.shape[0] >= lm_head.num_embeddings
             and weight.shape[1] % 8 == 0
-            and torch.cuda.get_device_capability(weight.device) in ((10, 0), (10, 3))
         )
 
     def _can_capture_fused_target_gumbel(self, lm_head: nn.Module) -> bool:
@@ -930,14 +939,19 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             )
         return rows <= MAX_ROWS and _fused_accept_applies(self, attn_metadata, spec_metadata, rows)
 
-    def takes_fused_target_head(self, lm_head: nn.Module, attn_metadata, spec_metadata) -> bool:
+    def takes_fused_target_head(
+        self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
+    ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
         CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
         weight = lm_head.weight
-        rows = spec_metadata.gather_ids.shape[0]
+        gather_ids = spec_metadata.gather_ids
+        if gather_ids is None:
+            return False
+        rows = gather_ids.shape[0]
         if rows <= 0 or not _fused_accept_applies(self, attn_metadata, spec_metadata, rows):
             return False
         is_greedy = bool(spec_metadata.is_all_greedy_sample)
@@ -950,16 +964,16 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # In eager mode, any qualifying unseeded temperature-only batch may take the fused head.
         temp_only_flag = bool(
             spec_metadata.is_all_temperature_only
-            or getattr(spec_metadata, "temperature_only", False)
-            or (not in_graph and getattr(spec_metadata, "local_all_temperature_only", False))
+            or spec_metadata.temperature_only
+            or (not in_graph and spec_metadata.local_all_temperature_only)
         )
         is_temp_only = (
             not is_greedy
             and temp_only_flag
             and not getattr(spec_metadata, "watermark_ready", False)
-            and getattr(spec_metadata, "temperatures", None) is not None
-            and getattr(spec_metadata, "seeds", None) is not None
-            and getattr(spec_metadata, "offsets", None) is not None
+            and spec_metadata.temperatures is not None
+            and spec_metadata.seeds is not None
+            and spec_metadata.offsets is not None
         )
         if not (is_greedy or is_temp_only):
             return False
@@ -971,15 +985,70 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
                 or not is_bf16_argmax_ready(
-                    rows,
-                    lm_head.num_embeddings,
-                    weight.device,
-                    gumbel=is_temp_only,
-                    external_keys=True,
+                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
                 )
             ):
                 return False
         return True
+
+    def prewarm_fused_heads(self, lm_head: nn.Module, max_rows: int) -> int:
+        """Pre-compile reachable Blackwell fused BF16 verify kernels up to ``max_rows`` tokens."""
+        if max_rows <= 0:
+            return 0
+        compiled = 0
+        group = self.group_verify
+        if group is not None:
+            try:
+                compiled += group.prewarm_fused_argmax(max_rows)
+            except Exception as e:
+                logger.warning(f"GroupShardedVerify fused argmax prewarm skipped: {e}")
+        if not self._supports_replicated_bf16_head(lm_head) or self.spec_config.enable_penalty:
+            return compiled
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_argmax,
+            bf16_head_gumbel,
+            is_bf16_argmax_ready,
+        )
+
+        weight = lm_head.weight
+        device = weight.device
+        vocab = lm_head.num_embeddings
+        hidden = weight.shape[1]
+        reps = bf16_argmax_bucket_rows(max_rows, vocab)
+        if not reps:
+            return compiled
+        key_buf = self._ensure_fused_target_keys(max(reps), device)
+        modes = [False]
+        if not self.spec_config.use_rejection_sampling:
+            modes.append(True)
+        with torch.cuda.device(device):
+            for is_gumbel in modes:
+                try:
+                    for rep_m in reps:
+                        if is_bf16_argmax_ready(rep_m, vocab, device, gumbel=is_gumbel):
+                            continue
+                        x_zero = torch.zeros((rep_m, hidden), dtype=torch.bfloat16, device=device)
+                        if is_gumbel:
+                            temps = torch.ones((rep_m,), dtype=torch.float32, device=device)
+                            seeds = torch.zeros((rep_m,), dtype=torch.int64, device=device)
+                            offsets = torch.zeros((rep_m,), dtype=torch.int64, device=device)
+                            bf16_head_gumbel(
+                                x_zero,
+                                weight,
+                                temps,
+                                seeds,
+                                offsets,
+                                valid_n=vocab,
+                                keys=key_buf,
+                            )
+                        else:
+                            bf16_head_argmax(x_zero, weight, valid_n=vocab, keys=key_buf)
+                        compiled += 1
+                except Exception as e:
+                    mode_name = "gumbel" if is_gumbel else "argmax"
+                    logger.warning(f"DSpark fused {mode_name} prewarm skipped: {e}")
+        return compiled
 
     def _ensure_fused_target_keys(self, rows: int, device: torch.device) -> torch.Tensor:
         keys = self._fused_target_keys
@@ -991,15 +1060,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             keys = self._fused_target_keys = torch.zeros((cap,), dtype=torch.int64, device=device)
         return keys
 
-    def fused_target_head(self, lm_head: nn.Module, spec_metadata):
+    def fused_target_head(
+        self, lm_head: nn.Module, spec_metadata: SpecMetadata
+    ) -> Callable[[torch.Tensor], torch.Tensor]:
         """Return a callable that computes BF16 target tokens in the GEMM epilogue with zero
         logits writeback and caches them for :meth:`_fused_accept`."""
-        rows = spec_metadata.gather_ids.shape[0]
+        gather_ids = spec_metadata.gather_ids
+        assert gather_ids is not None
+        rows = gather_ids.shape[0]
         is_temp_only = not spec_metadata.is_all_greedy_sample
         if is_temp_only:
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
             seeds = seeds.contiguous()
             offsets = offsets.contiguous()
+            assert spec_metadata.temperatures is not None
             temps = spec_metadata.temperatures[:rows].contiguous()
         else:
             temps = seeds = offsets = None

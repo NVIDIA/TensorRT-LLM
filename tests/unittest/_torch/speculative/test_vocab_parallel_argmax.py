@@ -874,9 +874,14 @@ def test_model_reports_the_temperature_variant():
     model replaced the plain logits processor (the worker then gathers)."""
     from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 
-    def reports(samples=True, processor=None, worker=True):
+    def reports(samples=True, processor=None, worker=True, fused=False):
         model = SimpleNamespace(
-            spec_worker=SimpleNamespace(samples_sharded_temperature=samples) if worker else None,
+            spec_worker=SimpleNamespace(
+                samples_sharded_temperature=samples,
+                samples_fused_target_temperature=fused,
+            )
+            if worker
+            else None,
             logits_processor=processor or LogitsProcessor(),
         )
         return SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(model)
@@ -888,6 +893,7 @@ def test_model_reports_the_temperature_variant():
     assert not reports(samples=False)
     assert not reports(worker=False)
     assert not reports(processor=_Custom())
+    assert reports(samples=False, processor=_Custom(), fused=True)
 
 
 @pytest.mark.parametrize(

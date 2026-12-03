@@ -934,6 +934,121 @@ def test_blockscaled_gemm_gumbel_unbiased_sampling():
     assert chi2_per_dof < 2.2, f"Gumbel-Max sampling biased: chi2/dof={chi2_per_dof:.3f}"
 
 
+@pytest.mark.skipif(
+    getSMVersion() not in (100, 103),
+    reason="Blackwell fused head launchers require SM100/SM103",
+)
+@pytest.mark.parametrize("backend", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("temperature", [0.5, 1.0])
+def test_fused_head_launchers_gumbel_unbiased_and_multi_bucket(backend, temperature):
+    """Cover bf16_head_gumbel (Block-32) and mxfp8_head_gumbel (Block-32/64) unbiasedness
+    at T in {0.5, 1.0}, plus exact greedy launchers across 1-CTA / 2-CTA / mslots>0 buckets."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("CuTe DSL unavailable")
+    from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+        bf16_head_argmax,
+        bf16_head_gumbel,
+        mxfp8_head_argmax,
+        mxfp8_head_gumbel,
+    )
+
+    device = torch.device("cuda")
+    m, valid_n, k = 4096, 192, 128
+    vocab_offset = 16160
+    base_logits = torch.full((valid_n,), -8.0, dtype=torch.float32, device=device)
+    active_cols = torch.linspace(0, valid_n - 1, 24, device=device).long()
+    base_logits[active_cols] = torch.linspace(0.0, 2.0, 24, device=device)
+
+    temps = torch.full((m,), temperature, dtype=torch.float32, device=device)
+    seeds = torch.full((m,), 20260401, dtype=torch.int64, device=device)
+    offsets = torch.arange(m, dtype=torch.int64, device=device)
+    counts = torch.zeros((valid_n,), dtype=torch.float64, device=device)
+    total_samples = 0
+
+    if backend == "bf16":
+        x_b = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+        w_b = torch.zeros((valid_n, k), dtype=torch.bfloat16, device=device)
+        x_b[:, 0] = 1.0
+        w_b[:, 0] = base_logits.to(torch.bfloat16)
+        exact_logits = w_b[:, 0].float()
+        for rep in range(4):
+            offsets.copy_(torch.arange(rep * m, (rep + 1) * m, dtype=torch.int64, device=device))
+            drawn = bf16_head_gumbel(
+                x_b, w_b, temps, seeds, offsets, valid_n=valid_n, vocab_offset=vocab_offset
+            )
+            assert bool(((drawn >= vocab_offset) & (drawn < vocab_offset + valid_n)).all())
+            counts.scatter_add_(
+                0, drawn - vocab_offset, torch.ones_like(drawn, dtype=torch.float64)
+            )
+            total_samples += drawn.numel()
+    else:
+        a_fp8 = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=device)
+        b_fp8 = torch.zeros((valid_n, k), dtype=torch.float8_e4m3fn, device=device)
+        a_fp8[:, :4] = torch.ones((m, 4), dtype=torch.float32, device=device).to(
+            torch.float8_e4m3fn
+        )
+        b_fp8[:, :4] = (base_logits[:, None] / 4.0).expand(valid_n, 4).to(torch.float8_e4m3fn)
+        exact_logits = (a_fp8[0:1].float() @ b_fp8.float().T).to(torch.bfloat16).float().squeeze(0)
+        sfa, sfb, _, _, _ = _make_mxfp8_unit_scales(m, valid_n, k, device)
+        for rep in range(4):
+            offsets.copy_(torch.arange(rep * m, (rep + 1) * m, dtype=torch.int64, device=device))
+            drawn = mxfp8_head_gumbel(
+                a_fp8,
+                sfa,
+                b_fp8,
+                sfb,
+                temps,
+                seeds,
+                offsets,
+                valid_n=valid_n,
+                vocab_offset=vocab_offset,
+            )
+            assert bool(((drawn >= vocab_offset) & (drawn < vocab_offset + valid_n)).all())
+            counts.scatter_add_(
+                0, drawn - vocab_offset, torch.ones_like(drawn, dtype=torch.float64)
+            )
+            total_samples += drawn.numel()
+
+    probs = torch.softmax(exact_logits.double() / temperature, dim=0)
+    expected = probs * total_samples
+    mask = expected >= 20.0
+    dof = int(mask.sum().item()) - 1
+    assert dof >= 10
+    chi2_per_dof = (
+        float((((counts[mask] - expected[mask]) ** 2) / expected[mask]).sum().item()) / dof
+    )
+    assert chi2_per_dof < 2.4, f"{backend} T={temperature} biased: chi2/dof={chi2_per_dof:.3f}"
+
+    # Exercise 1-CTA (24), 2-CTA mslots=0 (200), and 2-CTA mslots>0 (520) greedy launcher buckets.
+    if temperature == 1.0:
+        n_b = 512
+        for rows_b in (24, 200, 520):
+            row_groups = torch.arange(rows_b, device=device) % 16
+            want = row_groups * 31 + 7
+            if backend == "bf16":
+                xb = torch.zeros((rows_b, k), dtype=torch.bfloat16, device=device)
+                wb = torch.zeros((n_b, k), dtype=torch.bfloat16, device=device)
+                for g_idx in range(16):
+                    wb[g_idx * 31 + 7, g_idx] = 4.0
+                xb[torch.arange(rows_b, device=device), row_groups] = 2.0
+                got = bf16_head_argmax(xb, wb, valid_n=n_b)
+            else:
+                ab = torch.zeros((rows_b, k), dtype=torch.float8_e4m3fn, device=device)
+                bb = torch.zeros((n_b, k), dtype=torch.float8_e4m3fn, device=device)
+                for g_idx in range(16):
+                    bb[g_idx * 31 + 7, g_idx] = torch.tensor(4.0, device=device).to(
+                        torch.float8_e4m3fn
+                    )
+                ab[torch.arange(rows_b, device=device), row_groups] = torch.tensor(
+                    2.0, device=device
+                ).to(torch.float8_e4m3fn)
+                sfa_b, sfb_b, _, _, _ = _make_mxfp8_unit_scales(rows_b, n_b, k, device)
+                got = mxfp8_head_argmax(ab, sfa_b, bb, sfb_b, valid_n=n_b)
+            assert torch.equal(got, want)
+
+
 # ============================================================================
 # Manual Test Runner
 # ============================================================================
