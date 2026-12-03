@@ -3226,6 +3226,12 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
         assert aux.alloc_slot().id == 0
 
 
+def _report_session_quiesced(receiver: Receiver, rid: int, rank: int) -> None:
+    receiver._process_session_quiesced(
+        [MessageType.SESSION_QUIESCED, str(rank).encode("ascii"), str(rid).encode("ascii")]
+    )
+
+
 @pytest.mark.cpu_only
 def test_recovery_cancel_before_writer_result_retains_gen_pages(monkeypatch) -> None:
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
@@ -3266,12 +3272,16 @@ def test_recovery_cancel_before_writer_result_retains_gen_pages(monkeypatch) -> 
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             ),
         )
-        if rank == 3:
-            assert gen.check_gen_transfer_status(0) == ([], [], [])
-            assert gen._recv_sessions[rid] is rx
+        assert gen.check_gen_transfer_status(0) == ([], [], [])
+        assert gen._recv_sessions[rid] is rx
+    _report_session_quiesced(receiver, rid, 3)
+    assert gen.check_gen_transfer_status(0) == ([], [], [])
+    _report_session_quiesced(receiver, rid, 4)
     assert gen.check_gen_transfer_status(0) == ([], [rid], [])
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert rid not in receiver._sessions and rid not in gen._recv_sessions
+    _report_session_quiesced(receiver, rid, 4)
+    assert gen.check_gen_transfer_status(0) == ([], [], [])
 
 
 @pytest.mark.cpu_only
@@ -3575,6 +3585,16 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
         b"ctx", transfer_mod._make_aux_result_msg(4, rid, AgentResult.FAILED)
     )
     executor.disagg.poll_gen_transfers()
+    executor._terminate_request.assert_not_called()
+    with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
+        aux.alloc_slot()
+    _report_session_quiesced(receiver, rid, 4)
+    if not failure_marker_first:
+        # Rank 3 also reported an unfenced KV failure in this ordering.
+        executor.disagg.poll_gen_transfers()
+        executor._terminate_request.assert_not_called()
+        _report_session_quiesced(receiver, rid, 3)
+    executor.disagg.poll_gen_transfers()
     executor.disagg.poll_gen_transfers()
     ((response_id, response),) = [
         response for call in executor._enqueue_responses.call_args_list for response in call.args[0]
@@ -3842,11 +3862,11 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("writer_b", ["delayed", "lost"])
+@pytest.mark.parametrize("writer_b", ["delayed", "lost", "failed"])
 def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
     writer_b: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A silent AUX writer bounds the request's wait; its slot is quarantined, never reused."""
+    """An AUX writer may outlive its request. Only its last confirmation releases the slot."""
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     clock = {"t": 500.0}
     monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: clock["t"])
@@ -3857,13 +3877,17 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
         rid, timeout_s, first_result=False, aux_buffer=aux
     )
     receiver.send_cancel_to_senders = Mock(return_value=set())
-    for peer in (3, 4):
-        session.process_kv_agent_result(peer, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session.process_kv_agent_result(3, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    if writer_b != "lost":
+        session.process_kv_agent_result(4, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     session.process_aux_agent_result(3, AgentResult.FAILED)
 
     assert gen.check_gen_transfer_status(0) == ([], [], [])  # the wait starts here
     clock["t"] += 2 * timeout_s
-    assert session.cancel()
+    if writer_b == "failed":
+        session.process_aux_agent_result(4, AgentResult.FAILED)
+    else:
+        assert session.cancel()
     assert gen.check_gen_transfer_status(None) == ([], [], [])
     assert not session.close()
     with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
@@ -3871,18 +3895,50 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
 
     if writer_b == "delayed":
         session.process_aux_agent_result(4, AgentResult.SUCCESS)
+        assert not session.close()
+        _report_session_quiesced(receiver, rid, 3)
     else:
         clock["t"] += 0.5
-    assert not session.failed_receive_awaits_writers()
+        assert not session.failed_receive_awaits_writers()
+        if writer_b == "lost":
+            assert gen.check_gen_transfer_status(None) == ([], [], [])
+            assert not session.close()  # Rank 4 can still write KV.
+            session.process_kv_agent_result(
+                4, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
+            )
+        else:
+            receiver.send_cancel_to_senders.assert_called_once()
+
     assert not session.has_transferring_tasks()
-    assert gen.check_gen_transfer_status(None) == ([], [], [request])
+    expected = ([], [rid], []) if writer_b == "failed" else ([], [], [request])
+    assert gen.check_gen_transfer_status(None) == expected
     assert rid not in receiver._sessions and gen._recv_sessions == {}
-    if writer_b == "delayed":
-        assert aux.alloc_slot().id == 0
-    else:
-        # The lost writer may still write the slot, so it is never handed out again.
+    if writer_b != "delayed":
+        # Failure and unrelated confirmations cannot release the retired request's slot.
+        _report_session_quiesced(receiver, rid + 1, 4)
+        _report_session_quiesced(receiver, rid, 99)
+        receiver._process_aux_agent_result(
+            b"ctx", transfer_mod._make_aux_result_msg(3, rid, AgentResult.FAILED)
+        )
+        # The listener could already have looked up the live session when it retired.
+        session.process_session_quiesced(3)
+        _report_session_quiesced(receiver, rid, 3)
         with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
             aux.alloc_slot()
+        if writer_b == "lost":
+            receiver._process_aux_agent_result(
+                b"ctx", transfer_mod._make_aux_result_msg(4, rid, AgentResult.SUCCESS)
+            )
+        else:
+            _report_session_quiesced(receiver, rid, 4)
+
+    assert aux.alloc_slot().id == 0
+    # The slot now belongs to a new user. Neither late delivery path may free it again.
+    _report_session_quiesced(receiver, rid, 4)
+    session.process_aux_agent_result(4, AgentResult.SUCCESS)
+    assert session.close()
+    with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
+        aux.alloc_slot()
 
 
 @pytest.mark.cpu_only

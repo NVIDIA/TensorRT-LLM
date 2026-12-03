@@ -52,6 +52,7 @@ def worker(monkeypatch):
             _agent=sender._agent,
             _sessions_lock=threading.Lock(),
             _sessions={},
+            _quarantined_aux_slots={},
             _sender_ep_instance_map={"ctx": object()},
         ),
         _config=SimpleNamespace(
@@ -125,12 +126,14 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
     assert submit(sender, task, sender._agent_generation) == (True, None)
 
 
-@pytest.mark.parametrize("owner", ["receive", "write"])
+@pytest.mark.parametrize("owner", ["receive", "quarantined_aux", "write"])
 def test_recovery_retains_owners_until_they_are_physically_retired(worker, task, owner):
     sender, old = worker._sender, worker._agent
     status, retired = Mock(in_progress=True), threading.Event()
     if owner == "receive":
         worker._receiver._sessions[73] = object()
+    elif owner == "quarantined_aux":
+        worker._receiver._quarantined_aux_slots[73] = object()
     else:
         task._native_inflight = 1
         sender._unreleased_statuses = [(status, task, retired)]
@@ -140,6 +143,7 @@ def test_recovery_retains_owners_until_they_are_physically_retired(worker, task,
     if owner == "write":
         assert task._native_inflight == 1 and not retired.is_set()
     worker._receiver._sessions.clear()
+    worker._receiver._quarantined_aux_slots.clear()
     status.in_progress = False
     assert worker._recover_transfer_agent(0)
     assert task._native_inflight == 0 and not sender._agent_failed

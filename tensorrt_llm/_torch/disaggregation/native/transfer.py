@@ -28,6 +28,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cached_property
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Union
 
 import msgpack
@@ -4203,7 +4204,38 @@ class KVRecvTask(_LogicalTask):
         )
 
 
+@dataclass
+class _QuarantinedAuxSlot:
+    buffer: AuxBuffer
+    slot: int
+    pending_writers: set[int]
+
+
 class Receiver(ReceiverBase):
+    @cached_property
+    def _quarantined_aux_slots(self) -> dict[int, _QuarantinedAuxSlot]:
+        # Owned by the receiver after request retirement; accessed under _sessions_lock.
+        return {}
+
+    def _retire_with_aux_slot(self, rid: int, record: _QuarantinedAuxSlot) -> None:
+        with self._sessions_lock:
+            if record.pending_writers:
+                self._quarantined_aux_slots[rid] = record
+            else:
+                record.buffer.free_slot(record.slot)
+            self._sessions.pop(rid, None)
+
+    def _confirm_quarantined_aux(self, rid: int, rank: int) -> None:
+        with self._sessions_lock:
+            record = self._quarantined_aux_slots.get(rid)
+            if record is None:
+                return
+            if rank in record.pending_writers:
+                record.pending_writers.remove(rank)
+                if not record.pending_writers:
+                    record.buffer.free_slot(record.slot)
+                    del self._quarantined_aux_slots[rid]
+
     def __init__(
         self,
         peer_registrar: PeerRegistrar,
@@ -4325,6 +4357,8 @@ class Receiver(ReceiverBase):
             with self._sessions_lock:
                 if self._shutdown:
                     raise RuntimeError("cannot create an RxSession after Receiver shutdown")
+                if rx_session.disagg_request_id in self._quarantined_aux_slots:
+                    raise RuntimeError("transfer ID still owns a quarantined auxiliary slot")
                 sender = self._live_recovery_sender()
                 with sender._admission_lock if sender is not None else nullcontext():
                     if sender is not None and (sender._agent_failed or sender._shutdown_requested):
@@ -4790,7 +4824,7 @@ class Receiver(ReceiverBase):
             Whether ``action`` ran.
         """
         with self._sessions_lock:
-            if any(
+            if self._quarantined_aux_slots or any(
                 not isinstance(entry, weakref.ReferenceType) or entry() is not None
                 for entry in self._sessions.values()
             ):
@@ -4832,11 +4866,13 @@ class Receiver(ReceiverBase):
         self._messenger.start_listener(handle_message)
 
     def _process_session_quiesced(self, message: list[bytes]) -> None:
-        """Dispatch no-future-access proof only to the matching live request."""
+        """Route writer proof to the request or its retained auxiliary slot."""
         peer_rank, unique_rid = int(message[1]), int(message[2])
         session = self._get_session(unique_rid)
         if session is not None:
             session.process_session_quiesced(peer_rank)
+        else:
+            self._confirm_quarantined_aux(unique_rid, peer_rank)
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
@@ -4916,6 +4952,9 @@ class Receiver(ReceiverBase):
         unique_rid = int(unique_rid)
         session = self._get_session(unique_rid)
         if session is None:
+            if AgentResult(status) == AgentResult.SUCCESS:
+                self._confirm_quarantined_aux(unique_rid, peer_rank)
+                return
             logger.warning(
                 f"_process_aux_agent_result: session {unique_rid} not found (already closed?), dropping status"
             )
@@ -5536,7 +5575,10 @@ class RxSession(RxSessionBase):
         # Aux is session-level (not per-slice); expected_transfers is identical
         # across all kv_tasks, so any task provides the right count.
         with self._ownership_evidence_guard(), self.lock:
-            if self._retirement is not None and self._closed:
+            if self._closed and (self._retirement is not None or self._aux_slot_quarantined):
+                # The listener may have looked up the live session just before close.
+                if self._aux_slot_quarantined and status == AgentResult.SUCCESS:
+                    self._receiver._confirm_quarantined_aux(self.disagg_request_id, peer_rank)
                 return
             if not self._kv_tasks:
                 logger.warning(
@@ -5689,7 +5731,7 @@ class RxSession(RxSessionBase):
         """Check every published destination under the session lock.
 
         Legacy FAILED also represents an unfenced submission. On cancellation
-        keep those pages and the auxiliary slot quarantined until teardown.
+        retain every unsafe destination, either here or in the receiver's AUX quarantine.
         """
         for task in self._kv_tasks:
             if not task._legacy_published:
@@ -5702,19 +5744,27 @@ class RxSession(RxSessionBase):
                     return False
             elif task.status != TaskStatus.TRANSFERRED and not task._unsubmitted_writers:
                 return False
-            if (
-                self._need_aux
-                and self.aux_slot is not None
-                and task.slice_id == 0
-                and self._legacy_outstanding_aux_writers(task)
-            ):
-                return False
+            if self._need_aux and self.aux_slot is not None and task.slice_id == 0:
+                if self._aux_slot_quarantined and not self._aux_wait_timed_out:
+                    # Detach only if the quarantine can identify every potential writer.
+                    if len(task._kv_result_report_tokens) < self._aux_expected_writers:
+                        return False
+                elif self._legacy_outstanding_aux_writers(task):
+                    return False
         return not self._terminal_aux_awaits_writers()
+
+    def _failed_aux_needs_drain(self) -> bool:
+        return self.aux_slot is not None and self._aux_status == TaskStatus.ERROR
 
     def resources_drained(self) -> bool:
         if not self._enforce_physical_ownership:
             with self.lock:
-                if self._aux_wait_timed_out or self.status != SessionStatus.ERROR:
+                if (
+                    self._failed_aux_needs_drain()
+                    or self._aux_slot_quarantined
+                    or self._aux_wait_timed_out
+                    or self.status != SessionStatus.ERROR
+                ):
                     return self._legacy_destinations_drained()
                 return not (
                     self._bounce_writers_pending()
@@ -5785,7 +5835,7 @@ class RxSession(RxSessionBase):
             return False
         first_task = self._kv_tasks[0]
         if (
-            self._uses_legacy_bounce
+            (self._uses_legacy_bounce or self._aux_status == TaskStatus.ERROR)
             and self.aux_slot is not None
             and first_task._kv_result_report_tokens
         ):
@@ -5872,6 +5922,9 @@ class RxSession(RxSessionBase):
     def process_session_quiesced(self, peer_rank: int) -> None:
         """Settle missing pieces only after every published candidate fences writes."""
         with self._ownership_evidence_guard(), self.lock:
+            if self._closed and self._aux_slot_quarantined:
+                self._receiver._confirm_quarantined_aux(self.disagg_request_id, peer_rank)
+                return
             if self._closed or not self._cancel_notification_started or not self.has_failed():
                 return
             if not self._enforce_physical_ownership:
@@ -5935,6 +5988,13 @@ class RxSession(RxSessionBase):
         # Elapsed time cannot settle a bounce AUX write.
         if aux_outstanding and self._uses_legacy_bounce:
             return True
+        if (
+            aux_outstanding
+            and self._failed_aux_needs_drain()
+            and not self._cancel_notification_started
+        ):
+            # Request positive writer evidence even when no transfer deadline is configured.
+            self.notify_cancel(nonblocking=True)
         if self._writer_wait_expired:
             return False
         if not aux_outstanding and not any(
@@ -5953,11 +6013,16 @@ class RxSession(RxSessionBase):
         waited_s = now - self._writer_wait_start
         if waited_s <= self._timeout_s * self._WRITER_WAIT_TIMEOUT_MULTIPLIER:
             return True
-        self._writer_wait_expired = True
-        self._aux_slot_quarantined = aux_outstanding
+        # Publish quarantine and grace expiry together to close() and resources_drained().
+        with self.lock:
+            self._aux_slot_quarantined = aux_outstanding
+            self._writer_wait_expired = True
+        if aux_outstanding and not self._cancel_notification_started:
+            # A fenced sender can confirm quiescence even after the request retires.
+            self.notify_cancel(nonblocking=True)
         logger.warning(
-            f"RxSession {self.disagg_request_id}: a writer has not reported {waited_s:.0f}s "
-            "after the receive failed; retiring it without that writer's result"
+            f"RxSession {self.disagg_request_id}: writer grace period expired {waited_s:.0f}s "
+            f"after the receive failed (quarantining auxiliary slot: {aux_outstanding})"
         )
         return False
 
@@ -6078,26 +6143,37 @@ class RxSession(RxSessionBase):
                     or (
                         (
                             self._terminal_status == SessionStatus.CANCELLED
+                            or self._failed_aux_needs_drain()
+                            or self._aux_slot_quarantined
                             or self._aux_wait_timed_out
                         )
                         and not self._legacy_destinations_drained()
                     )
                 ):
                     return False
+                if (
+                    self._aux_slot_quarantined
+                    and self._aux_buffer is not None
+                    and self.aux_slot is not None
+                ):
+                    # Move the slot and its outstanding writers together while late
+                    # completions are excluded by the session lock.
+                    task = self._kv_tasks[0]
+                    record = _QuarantinedAuxSlot(
+                        self._aux_buffer,
+                        self.aux_slot,
+                        task._kv_result_report_tokens.keys()
+                        - self._aux_successful_writers
+                        - self._legacy_quiesced_writers
+                        - task._unsubmitted_writers,
+                    )
+                    self._receiver._retire_with_aux_slot(self.disagg_request_id, record)
+                    self.aux_slot = None
+                    self._closed = True
+                    return True
                 self._closed = True
         if self._aux_buffer is not None and self.aux_slot is not None:
-            if getattr(self, "_aux_slot_quarantined", False):
-                # The receive retires without a silent writer's auxiliary result, but
-                # that writer may still admit its write: an unaffected context session
-                # is not told this receive failed, and nothing here can revoke the
-                # registered slot it holds. The slot is never reused, so a late write
-                # cannot corrupt another request; it stays allocated until restart.
-                logger.warning(
-                    f"RxSession {self.disagg_request_id}: quarantining auxiliary slot "
-                    f"{self.aux_slot} that a silent writer may still write"
-                )
-            else:
-                self._aux_buffer.free_slot(self.aux_slot)
+            self._aux_buffer.free_slot(self.aux_slot)
             self.aux_slot = None
         # Unregister from Receiver; keep fields alive for in-flight listener messages.
         if self._receiver is not None:
@@ -6693,7 +6769,7 @@ class TransferWorker:
                 for rid, entry in list(receiver._sessions.items()):
                     if isinstance(entry, weakref.ReferenceType) and entry() is None:
                         del receiver._sessions[rid]
-                if receiver._sessions:
+                if receiver._sessions or receiver._quarantined_aux_slots:
                     return False
                 old_agent = self._agent
                 try:
