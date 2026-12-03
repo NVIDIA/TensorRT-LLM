@@ -537,7 +537,6 @@ def test_create_and_map_handles_cleans_partial_allocation(monkeypatch):
         requestedHandleTypes=mnnvl.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
         location=object(),
     )
-    access_desc = SimpleNamespace(location=None, flags=None)
 
     monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
     monkeypatch.setattr(
@@ -553,19 +552,22 @@ def test_create_and_map_handles_cleans_partial_allocation(monkeypatch):
         "cuMemExportToShareableHandle",
         Mock(return_value=SimpleNamespace(data=b"local")),
     )
-    monkeypatch.setattr(mnnvl.cuda, "CUmemAccessDesc", Mock(return_value=access_desc))
     monkeypatch.setattr(mnnvl.cuda, "cuMemImportFromShareableHandle", Mock(return_value=22))
     map_memory = Mock(side_effect=[None, RuntimeError("map failed")])
     unmap_memory = Mock(return_value=None)
     release_memory = Mock(return_value=None)
+    set_access = Mock(return_value=None)
     monkeypatch.setattr(mnnvl.cuda, "cuMemMap", map_memory)
-    monkeypatch.setattr(mnnvl.cuda, "cuMemSetAccess", Mock(return_value=None))
+    monkeypatch.setattr(mnnvl.cuda, "cuMemSetAccess", set_access)
     monkeypatch.setattr(mnnvl.cuda, "cuMemUnmap", unmap_memory)
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", release_memory)
 
     with pytest.raises(RuntimeError, match="map failed"):
         _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
 
+    (access_desc,) = set_access.call_args.args[2]
+    assert access_desc.location.type == mnnvl.cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    assert access_desc.location.id == 0
     unmap_memory.assert_called_once_with(1032, 64)
     assert [call.args[0] for call in release_memory.call_args_list] == [11, 22]
 
@@ -692,7 +694,6 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
         ),
         location=object(),
     )
-    access_desc = SimpleNamespace(location=None, flags=None)
     syscall = Mock(side_effect=[10, 11, 20, 21])
 
     monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
@@ -705,7 +706,6 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
     monkeypatch.setattr(mnnvl.cuda, "cuCtxGetDevice", Mock(return_value=0))
     monkeypatch.setattr(mnnvl.cuda, "cuMemCreate", Mock(return_value=11))
     monkeypatch.setattr(mnnvl.cuda, "cuMemExportToShareableHandle", Mock(return_value=100))
-    monkeypatch.setattr(mnnvl.cuda, "CUmemAccessDesc", Mock(return_value=access_desc))
     monkeypatch.setattr(mnnvl.cuda, "cuMemMap", Mock(side_effect=RuntimeError("map failed")))
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", Mock(return_value=None))
     monkeypatch.setattr(mnnvl.ctypes, "CDLL", Mock(return_value=SimpleNamespace(syscall=syscall)))
