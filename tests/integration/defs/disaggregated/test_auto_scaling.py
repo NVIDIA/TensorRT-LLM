@@ -17,6 +17,7 @@ import asyncio
 import os
 import time
 
+import disagg_test_utils
 import pytest
 import requests
 from defs.conftest import llm_models_root
@@ -30,10 +31,11 @@ from disagg_test_utils import (CHECK_STATUS_INTERVAL, request_completion,
 pytest_plugins = ["disagg_test_utils"]
 
 ROUTER_TYPES = ["round_robin", "load_balancing", "kv_cache_aware"]
-# Share the full 900s default startup budget across registration/readiness
-# phases while keeping 300s of teardown headroom inside the 1200s pytest timeout.
-AUTOSCALING_STARTUP_BUDGET = 900
-AUTOSCALING_TEST_TIMEOUT = 1200
+# Share the full default startup budget across registration, readiness, and
+# port-release waits while keeping explicit teardown headroom inside pytest's timeout.
+AUTOSCALING_STARTUP_BUDGET = disagg_test_utils.DEFAULT_SERVER_START_TIMEOUT
+AUTOSCALING_TEARDOWN_HEADROOM = 300
+AUTOSCALING_TEST_TIMEOUT = AUTOSCALING_STARTUP_BUDGET + AUTOSCALING_TEARDOWN_HEADROOM
 
 
 def _remaining_startup_timeout(deadline: float) -> float:
@@ -59,6 +61,7 @@ def model_name():
 async def test_service_discovery(model_name, disagg_server_config,
                                  worker_config, router, service_discovery,
                                  disagg_port, work_dir):
+    etcd_proc, _ = service_discovery
     ctx_worker1 = None
     gen_worker1 = None
     disagg_server = None
@@ -72,7 +75,7 @@ async def test_service_discovery(model_name, disagg_server_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -101,6 +104,7 @@ async def test_minimal_instances(model_name, disagg_server_config,
         "minimal_instances"] = minimal_instances
     worker_config["disagg_cluster"]["minimal_instances"] = minimal_instances
 
+    etcd_proc, _ = service_discovery
     ctx_worker1 = None
     gen_worker1 = None
     ctx_worker2 = None
@@ -117,7 +121,7 @@ async def test_minimal_instances(model_name, disagg_server_config,
             1,
             1,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
         verify_cluster_info(False, 1, 1, port=disagg_port)
         # with only 1 ctx and 1 gen worker, the request should fail
         with pytest.raises(Exception):
@@ -133,7 +137,7 @@ async def test_minimal_instances(model_name, disagg_server_config,
             timeout=_remaining_startup_timeout(startup_deadline),
             processes=[
                 ctx_worker1, ctx_worker2, gen_worker1, gen_worker2,
-                disagg_server
+                disagg_server, etcd_proc
             ])
         verify_cluster_info(True, 2, 2, port=disagg_port)
         response = request_completion(model_name,
@@ -152,6 +156,7 @@ async def test_minimal_instances(model_name, disagg_server_config,
 @pytest.mark.timeout(AUTOSCALING_TEST_TIMEOUT)
 async def test_worker_restart(model_name, disagg_server_config, worker_config,
                               router, service_discovery, disagg_port, work_dir):
+    etcd_proc, _ = service_discovery
     ctx_worker1 = None
     ctx_worker2 = None
     gen_worker1 = None
@@ -174,7 +179,7 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -202,7 +207,7 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
             1,
             1,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker2, disagg_server])
+            processes=[ctx_worker1, gen_worker2, disagg_server, etcd_proc])
         await asyncio.sleep(CHECK_STATUS_INTERVAL)
         verify_cluster_info(True, 1, 1, port=disagg_port)
 
@@ -229,7 +234,7 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
             1,
             1,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker2, gen_worker2, disagg_server])
+            processes=[ctx_worker2, gen_worker2, disagg_server, etcd_proc])
         await asyncio.sleep(CHECK_STATUS_INTERVAL)
         verify_cluster_info(True, 1, 1, port=disagg_port)
 
@@ -255,7 +260,7 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
             timeout=_remaining_startup_timeout(startup_deadline),
             processes=[
                 ctx_worker1, ctx_worker2, gen_worker1, gen_worker2,
-                disagg_server
+                disagg_server, etcd_proc
             ])
         await asyncio.sleep(CHECK_STATUS_INTERVAL)
         verify_cluster_info(True, 2, 2, port=disagg_port)
@@ -280,6 +285,7 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
 async def test_disagg_server_restart(model_name, disagg_server_config,
                                      worker_config, router, service_discovery,
                                      disagg_port, work_dir):
+    etcd_proc, _ = service_discovery
     ctx_worker1 = None
     gen_worker1 = None
     disagg_server = None
@@ -293,7 +299,7 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -304,7 +310,8 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         # kill disagg server, the request should fail
         terminate(disagg_server)
         # wait for the port to be released, so we can rebind the new process to the same port
-        await wait_for_port_released(disagg_port)
+        await wait_for_port_released(
+            disagg_port, timeout=_remaining_startup_timeout(startup_deadline))
         await asyncio.sleep(CHECK_STATUS_INTERVAL)
 
         with pytest.raises(requests.exceptions.RequestException):
@@ -320,7 +327,7 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",

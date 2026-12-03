@@ -24,13 +24,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
+pytestmark = pytest.mark.cpu_only
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # run_tests.py and the ci_test_runner package import each other and test_rerun
 # from jenkins/scripts, as they do when run_tests.py is the entry point.
 sys.path.insert(0, str(REPO_ROOT / "jenkins" / "scripts"))
 
 import run_tests  # noqa: E402
-from ci_test_runner import execution, render, results  # noqa: E402
+from ci_test_runner import commands, execution, render, results  # noqa: E402
 from ci_test_runner.execution import RunOutcome  # noqa: E402
 
 ATTENTION_DIR = (
@@ -375,6 +379,72 @@ class RunPytestTest(unittest.TestCase):
                 collection_timeout=0.3,
             )
 
+    def test_collection_timeout_sends_sigterm_before_sigkill(self) -> None:
+        import threading
+
+        output_dir = _tmp_dir(self)
+        log = output_dir / "first_run_output.log"
+        timer_fn: list = []
+        fired = False
+
+        class _SignalTriggerTimer:
+            def __init__(self, interval, fn):
+                del interval
+                timer_fn.append(fn)
+                self.daemon = False
+                self._thread = None
+
+            def start(self):
+                pass
+
+            def trigger(self):
+                self._thread = threading.Thread(target=timer_fn[0], daemon=True)
+                self._thread.start()
+
+            def cancel(self):
+                pass
+
+            def join(self, timeout=None):
+                if self._thread is not None:
+                    self._thread.join(timeout=timeout)
+
+        timers: list[_SignalTriggerTimer] = []
+
+        def _make_timer(interval, fn):
+            t = _SignalTriggerTimer(interval, fn)
+            timers.append(t)
+            return t
+
+        class _TriggerOnReady(io.StringIO):
+            def write(self, s):
+                nonlocal fired
+                n = super().write(s)
+                if not fired and "ready_for_signal" in self.getvalue() and timers:
+                    fired = True
+                    timers[0].trigger()
+                return n
+
+        script = (
+            "import signal, time\n"
+            "def _on_term(_signum, _frame):\n"
+            "    print('GOT_SIGTERM_STACK_DUMP', flush=True)\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+            "print('ready_for_signal', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        # Use a compound shell command so /bin/sh stays as the session leader
+        # above python3, verifying descendants still get the SIGTERM grace window.
+        cmd = f"true && {sys.executable} -c {shlex.quote(script)}"
+        with (
+            mock.patch.object(execution.sys, "stdout", _TriggerOnReady()),
+            mock.patch.object(execution.threading, "Timer", side_effect=_make_timer),
+        ):
+            with self.assertRaisesRegex(run_tests.SetupError, "collection timed out"):
+                execution.run_pytest(
+                    cmd, str(output_dir), log_path=str(log), collection_timeout=10.0
+                )
+        self.assertIn("GOT_SIGTERM_STACK_DUMP", log.read_text())
+
     def test_collection_timeout_cancelled_after_collection_completes(self) -> None:
         release = _tmp_dir(self) / "cancelled"
         cancelled = []
@@ -412,9 +482,63 @@ class RunPytestTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertGreaterEqual(len(cancelled), 1)
 
-    def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
-        extract_target_files = sys.modules["ci_test_runner.commands"].extract_target_files
+    def test_collection_timeout_cancelled_on_real_pytest_piped_output(self) -> None:
+        work = _tmp_dir(self)
+        release = work / "cancelled"
+        cancelled = []
 
+        class _ControlledTimer:
+            def __init__(self, interval, fn):
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                cancelled.append(True)
+                release.write_text("ok")
+
+            def join(self, timeout=None):
+                pass
+
+        (work / "pytest.ini").write_text("[pytest]\n")
+        sample = work / "test_piped_collection.py"
+        sample.write_text(
+            "import pathlib, time\n"
+            "def test_body_sees_watchdog_disarmed():\n"
+            f"    flag = pathlib.Path({str(release)!r})\n"
+            "    deadline = time.monotonic() + 5.0\n"
+            "    while not flag.exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.01)\n"
+            "    assert flag.exists(), 'watchdog was not cancelled before test body ran'\n"
+        )
+        cmd = shlex.join(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-vv",
+                "-c",
+                str(work / "pytest.ini"),
+                f"--rootdir={work}",
+                str(sample),
+            ]
+        )
+        captured = io.StringIO()
+        with (
+            mock.patch.object(execution.sys, "stdout", captured),
+            mock.patch.object(execution.threading, "Timer", _ControlledTimer),
+        ):
+            rc, _, _ = execution.run_pytest(cmd, str(work), collection_timeout=10.0)
+        self.assertEqual(rc, 0, captured.getvalue())
+        self.assertRegex(captured.getvalue(), r"collecting \.\.\. collected 1 item\b")
+        self.assertGreaterEqual(len(cancelled), 1)
+
+
+class AppendTargetFilesTest(unittest.TestCase):
+    def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
         work = _tmp_dir(self)
         (work / "test_unittests.py").write_text("")
         (work / "disaggregated").mkdir()
@@ -427,13 +551,151 @@ class RunPytestTest(unittest.TestCase):
             "disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout\n"
         )
         self.assertEqual(
-            extract_target_files(str(mixed_list), str(work)),
+            commands.extract_target_files(str(mixed_list), str(work)),
             ["test_unittests.py", "disaggregated/test_server_start_timeout.py"],
         )
 
         missing_list = work / "missing.txt"
         missing_list.write_text("test_unittests.py::test_a\ndoes_not_exist.py::test_b\n")
-        self.assertEqual(extract_target_files(str(missing_list), str(work)), [])
+        self.assertEqual(commands.extract_target_files(str(missing_list), str(work)), [])
+
+    def test_append_target_files_handles_prefixes_options_and_existing_targets(self) -> None:
+        work = _tmp_dir(self)
+        outside = _tmp_dir(self)
+        present_outside = outside / "present.xml"
+        present_outside.write_text("<testsuites/>")
+        absent_outside = outside / "absent.xml"
+
+        (work / "test_unittests.py").write_text("")
+        (work / "disaggregated").mkdir()
+        (work / "disaggregated" / "test_a.py").write_text("")
+        (work / "cpp").mkdir()
+        (work / "cpp" / "test_cpp.py").write_text("")
+
+        mixed_list = work / "mixed.txt"
+        mixed_list.write_text("unittest/_torch/test_x.py\ndisaggregated/test_a.py::test_one\n")
+        cpp_list = work / "cpp.txt"
+        cpp_list.write_text("cpp/test_cpp.py::test_one\n")
+
+        cases = [
+            (
+                "env_and_shell_prefix_and_space_options",
+                (
+                    f"unset FOO && PYTHONPATH=/x:${{PYTHONPATH:-}} pytest -vv "
+                    f"-o junit_logging=all -p no:xdist --rootdir {work} -k disaggregated "
+                    f"--periodic-junit-xmlpath={present_outside} "
+                    f"--durations-path={absent_outside} --test-list={mixed_list}"
+                ),
+                mixed_list,
+                ["test_unittests.py", "disaggregated/test_a.py"],
+            ),
+            (
+                "covered_by_relative_file",
+                f"pytest -vv test_unittests.py --test-list={mixed_list}",
+                mixed_list,
+                ["disaggregated/test_a.py"],
+            ),
+            (
+                "covered_by_nodeid",
+                f"pytest -vv disaggregated/test_a.py::test_one --test-list={mixed_list}",
+                mixed_list,
+                ["test_unittests.py"],
+            ),
+            (
+                "covered_by_relative_dir",
+                f"pytest -vv cpp --test-list={cpp_list}",
+                cpp_list,
+                [],
+            ),
+            (
+                "covered_by_absolute_dir",
+                f"pytest -vv {work / 'cpp'} --test-list={cpp_list}",
+                cpp_list,
+                [],
+            ),
+            (
+                "outside_rootdir_does_not_suppress_targets",
+                f"pytest -vv --rootdir {outside} --test-list={mixed_list}",
+                mixed_list,
+                ["test_unittests.py", "disaggregated/test_a.py"],
+            ),
+            (
+                "double_dash_positional_file",
+                f"pytest -vv --test-list={mixed_list} -- test_unittests.py",
+                mixed_list,
+                ["disaggregated/test_a.py"],
+            ),
+        ]
+        for label, cmd, list_file, expected_appended in cases:
+            with self.subTest(case=label):
+                got = commands.append_target_files(cmd, list_file, work)
+                expected = f"{cmd} {shlex.join(expected_appended)}" if expected_appended else cmd
+                self.assertEqual(got, expected)
+
+    def test_run_and_isolated_wiring_narrow_targets_and_respect_pytest_target(self) -> None:
+        work = _tmp_dir(self)
+        out = _tmp_dir(self)
+        (work / "test_unittests.py").write_text("")
+        (work / "disaggregated").mkdir()
+        (work / "disaggregated" / "test_iso.py").write_text("")
+
+        regular_list = out / "regular.txt"
+        regular_list.write_text("unittest/_torch/test_a.py\n")
+        isolate_list = out / "isolate.txt"
+        isolate_list.write_text("disaggregated/test_iso.py::test_case\n")
+
+        base_argv = [
+            "--test-db-list",
+            str(out / "db.txt"),
+            "--pytest-base-cmd",
+            "pytest -vv",
+            "--stage-name",
+            "CPU-Generic-x86-1",
+            "--output-dir",
+            str(out),
+            "--working-dir",
+            str(work),
+        ]
+        rendered = (str(regular_list), str(isolate_list), 1, 1, False)
+
+        # Without --pytest-target: both regular and isolated runs narrow targets.
+        with (
+            mock.patch.object(run_tests, "render_test_list", return_value=rendered),
+            mock.patch.object(
+                run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+            ) as regular_mock,
+            mock.patch.object(
+                execution, "run_pytest", return_value=(0, 1.0, [])
+            ) as isolated_pytest_mock,
+            mock.patch.object(run_tests, "merge_results"),
+        ):
+            self.assertEqual(run_tests.main(base_argv), 0)
+        self.assertTrue(regular_mock.call_args.args[0].endswith(" test_unittests.py"))
+        self.assertTrue(
+            isolated_pytest_mock.call_args.args[0].endswith(" disaggregated/test_iso.py")
+        )
+
+        # With --pytest-target: regular keeps explicit target without appending extra files.
+        with (
+            mock.patch.object(run_tests, "render_test_list", return_value=rendered),
+            mock.patch.object(
+                run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+            ) as regular_mock,
+            mock.patch.object(
+                execution, "run_pytest", return_value=(0, 1.0, [])
+            ) as isolated_pytest_mock,
+            mock.patch.object(run_tests, "merge_results"),
+        ):
+            self.assertEqual(
+                run_tests.main(
+                    [*base_argv, "--pytest-target", "disaggregated/test_iso.py::test_case"]
+                ),
+                0,
+            )
+        self.assertNotIn("test_unittests.py", regular_mock.call_args.args[0])
+        self.assertEqual(
+            isolated_pytest_mock.call_args.args[0].count("disaggregated/test_iso.py"), 1
+        )
 
 
 class CheckAndRerunTest(unittest.TestCase):

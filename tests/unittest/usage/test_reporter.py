@@ -1469,9 +1469,8 @@ class TestProcessTelemetrySession:
         caller.start()
         try:
             assert completion_signaled.wait(timeout=2)
-            # Without terminal_thread.join(), report_exit returns immediately
-            # without entering join(). Waiting on join_entered proves report_exit
-            # blocks on the real join rather than relying on a sleep window.
+            # Waiting on join_entered proves report_exit blocks inside
+            # terminal_thread.join() until the sender thread exits.
             assert join_entered.wait(timeout=2)
             assert not exit_returned.is_set()
         finally:

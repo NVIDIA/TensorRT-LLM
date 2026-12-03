@@ -36,7 +36,8 @@ from .results import count_xml_results, print_xml_failure_summary
 # Matches pytest output lines that prove collection finished and the session
 # moved on to running tests (or reported an empty/errored collection summary).
 _COLLECTION_DONE_RE = re.compile(
-    r"^\s*collected \d+ item|::.*\b(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
+    r"(?:^|collecting \.\.\. )collected \d+ items?\b"
+    r"|::.*\b(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
     r"|no tests ran in |ERRORS\s*=+"
 )
 
@@ -73,8 +74,8 @@ def _count_lines(path):
     return len([line for line in Path(path).read_text().splitlines() if line.strip()])
 
 
-def _kill_process_tree(proc):
-    """Request Python stacks via SIGUSR1, then SIGKILL the process group and descendants."""
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Request stack dumps via SIGTERM, then SIGKILL the process group and descendants."""
     children = []
     try:
         import psutil
@@ -86,9 +87,19 @@ def _kill_process_tree(proc):
         except psutil.Error:
             pass
     try:
-        os.killpg(proc.pid, signal.SIGUSR1)
-        proc.wait(timeout=1)
-    except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+        # Phase-2 pytest does not install a SIGUSR1 handler, whereas CI's
+        # periodic_junit plugin registers C-level faulthandler on SIGTERM.
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        pass
+    grace_deadline = time.monotonic() + 2.0
+    if psutil is not None and children:
+        # Under shell=True, /bin/sh can exit immediately on SIGTERM while the
+        # child pytest process is still dumping stacks; wait on descendants too.
+        psutil.wait_procs(children, timeout=max(0.0, grace_deadline - time.monotonic()))
+    try:
+        proc.wait(timeout=max(0.0, grace_deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
         pass
     if psutil is not None:
         for child in children:
@@ -166,7 +177,7 @@ def run_pytest(
     collection_timed_out = threading.Event()
     collection_done = False
 
-    def _on_collection_timeout():
+    def _on_collection_timeout() -> None:
         with collection_lock:
             if collection_done:
                 return
@@ -203,10 +214,9 @@ def run_pytest(
             collection_done = True
         if timer is not None:
             timer.cancel()
-            if collection_timed_out.is_set():
-                # Wait for _kill_process_tree() (1s + 10s + 5s max waits) so
-                # descendants are reaped before raising SetupError / exiting.
-                timer.join(timeout=20)
+            # Always join so cancelled timers never outlive run_pytest() and
+            # timed-out timers finish _kill_process_tree() before raising.
+            timer.join(timeout=20)
 
     rc = proc.returncode
     elapsed = time.monotonic() - t0

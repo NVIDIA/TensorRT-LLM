@@ -3,14 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
-import gc
 import itertools
 import logging
 import sys
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from contextvars import ContextVar
-from typing import Any, Callable, Hashable, Iterator, Optional
+from typing import Any, Callable, Hashable, Optional
 
 import torch
 from cuda.bindings import runtime as rt
@@ -184,19 +183,6 @@ def _copy_output(destination: Any, source: Any) -> Any:
     return source
 
 
-@contextmanager
-def _suspend_cyclic_gc() -> Iterator[None]:
-    """Pause automatic cyclic GC so unreachable CUDAGraph objects are not reset mid-capture."""
-    was_enabled = gc.isenabled()
-    if was_enabled:
-        gc.disable()
-    try:
-        yield
-    finally:
-        if was_enabled:
-            gc.enable()
-
-
 class _GraphedBreak:
     """An eager break that replays as one CUDA graph per key of its launch sequence."""
 
@@ -220,13 +206,12 @@ class _GraphedBreak:
             # Run the key's launches once eagerly (JIT compilation, autotuning),
             # then capture them; the eager run is this replay's execution.
             self._graph_fn()
-            with _suspend_cyclic_gc():
-                graph = torch.cuda.CUDAGraph()
-                graph.capture_begin(pool=capture_pool)
-                try:
-                    self._graph_fn()
-                finally:
-                    graph.capture_end()
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin(pool=capture_pool)
+            try:
+                self._graph_fn()
+            finally:
+                graph.capture_end()
             self.graphs[key] = graph
         else:
             self._eager_fn()
@@ -389,19 +374,11 @@ class BreakableCUDAGraphCapture:
         self._stream = stream
         self._capture_error_mode = capture_error_mode
         self._exit_stack: Optional[ExitStack] = None
-        self._gc_was_enabled: Optional[bool] = None
-
-    def _restore_gc(self) -> None:
-        was_enabled = self._gc_was_enabled
-        self._gc_was_enabled = None
-        if was_enabled:
-            gc.enable()
 
     def __enter__(self) -> "BreakableCUDAGraphCapture":
         stack = ExitStack()
         self._exit_stack = stack
         try:
-            stack.callback(self._restore_gc)
             _install_wait_stream_hook()
             stack.callback(_uninstall_wait_stream_hook)
             stack.enter_context(nccl_window_graph_owner(self._pool))
@@ -434,33 +411,20 @@ class BreakableCUDAGraphCapture:
         return False
 
     def _begin_new_segment(self) -> None:
-        # Suspend automatic cyclic GC while capturing so unreachable CUDAGraph
-        # objects from prior work cannot run CUDAGraph::reset() mid-capture.
-        if self._gc_was_enabled is None:
-            self._gc_was_enabled = gc.isenabled()
-            if self._gc_was_enabled:
-                gc.disable()
-        try:
-            segment = torch.cuda.CUDAGraph()
-            segment.capture_begin(pool=self._pool, capture_error_mode=self._capture_error_mode)
-            self.cuda_graph._segments.append(segment)
-        except BaseException:
-            self._restore_gc()
-            raise
+        segment = torch.cuda.CUDAGraph()
+        segment.capture_begin(pool=self._pool, capture_error_mode=self._capture_error_mode)
+        self.cuda_graph._segments.append(segment)
 
     def _end_current_segment(self) -> None:
-        try:
-            main_stream = get_current_stream()
-            forked = _forked_streams.get()
-            if forked:
-                assert _original_wait_stream is not None
-                for side_stream in list(forked):
-                    if _is_stream_capturing(side_stream):
-                        _original_wait_stream(main_stream, side_stream)
-                forked.clear()
-            self.cuda_graph._segments[-1].capture_end()
-        finally:
-            self._restore_gc()
+        main_stream = get_current_stream()
+        forked = _forked_streams.get()
+        if forked:
+            assert _original_wait_stream is not None
+            for side_stream in list(forked):
+                if _is_stream_capturing(side_stream):
+                    _original_wait_stream(main_stream, side_stream)
+            forked.clear()
+        self.cuda_graph._segments[-1].capture_end()
 
 
 @eager_on_graph

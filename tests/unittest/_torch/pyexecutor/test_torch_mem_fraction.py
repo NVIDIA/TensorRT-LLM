@@ -21,9 +21,10 @@ def _torch_cap(monkeypatch, *, mem_free, mem_reserved, mem_total=80 * GiB, margi
     monkeypatch.setattr(_util.torch.cuda, "mem_get_info", lambda: (mem_free, mem_total))
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
-    _util._adjust_torch_mem_fraction(margin)
+    returned = _util._adjust_torch_mem_fraction(margin)
 
     assert fractions[0] == 1.0
+    assert returned == pytest.approx(fractions[-1])
     return fractions[-1] * mem_total
 
 
@@ -73,26 +74,34 @@ def test_declared_margin_is_clamped_to_free_memory(monkeypatch, mem_free):
 
 
 @pytest.mark.parametrize(
-    ("is_available", "is_initialized", "expected"),
+    ("is_available", "is_initialized", "own_fraction", "current_fraction", "expected"),
     [
-        (True, True, [(1.0, 2)]),
-        (False, False, []),
-        (True, False, []),
+        (True, True, 0.75, 0.75, [(1.0, 2)]),
+        (True, True, 0.75, 0.60, []),
+        (True, True, None, 0.75, []),
+        (False, False, 0.75, 0.75, []),
+        (True, False, 0.75, 0.75, []),
     ],
 )
 def test_py_executor_shutdown_restores_torch_memory_fraction(
-    monkeypatch, is_available, is_initialized, expected
+    monkeypatch, is_available, is_initialized, own_fraction, current_fraction, expected
 ):
-    """PyExecutor.shutdown restores the cap on its device only when CUDA is initialized."""
+    """PyExecutor.shutdown restores the cap on its device only when its own cap is still active."""
     from unittest.mock import MagicMock
 
     from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
 
     calls = []
+    queried_devices = []
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: is_available)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: is_initialized)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda,
+        "get_per_process_memory_fraction",
+        lambda device=None: (queried_devices.append(device), current_fraction)[1],
+    )
     monkeypatch.setattr(
         py_executor_mod.torch.cuda,
         "set_per_process_memory_fraction",
@@ -104,6 +113,7 @@ def test_py_executor_shutdown_restores_torch_memory_fraction(
     executor._resources_released = True
     executor._terminal_model_engines = ()
     executor.device_id = 2
+    executor._torch_mem_fraction = own_fraction
     executor.model_engine = MagicMock()
     executor.draft_model_engine = None
 
@@ -111,3 +121,7 @@ def test_py_executor_shutdown_restores_torch_memory_fraction(
 
     assert executor._closed is True
     assert calls == expected
+    if is_available and is_initialized and own_fraction is not None:
+        assert queried_devices == [2]
+    else:
+        assert queried_devices == []
