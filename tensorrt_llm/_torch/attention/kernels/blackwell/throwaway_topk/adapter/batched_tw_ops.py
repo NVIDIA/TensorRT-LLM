@@ -302,6 +302,8 @@ def pack_q_meta_and_validate(
         raise ValueError(f"batched_tw_ops requires MXFP4 H32/H64 D128, got {tuple(q_src.shape)}")
     if not (q_src.is_contiguous() and qsf_src.is_contiguous() and w_src.is_contiguous()):
         raise ValueError("pack_q_meta_and_validate requires contiguous q, q_scale, and weights")
+    if q_src.data_ptr() & 3:
+        q_src = q_src.clone()
     _pack_q_meta_validate_kernel[(num_qblocks,)](
         q_src.view(torch.int32),
         qsf_src,
@@ -344,6 +346,8 @@ def pack_k_and_validate(
     """
     if not (k_src.is_contiguous() and ksf_src.is_contiguous()):
         raise ValueError("pack_k_and_validate requires contiguous k and k_scale")
+    if k_src.data_ptr() & 3:
+        k_src = k_src.clone()
     _pack_k_validate_kernel[(num_kblocks,)](
         k_src.view(torch.int32),
         ksf_src.view(torch.int32),

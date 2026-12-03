@@ -742,7 +742,10 @@ class ThrowawayPrefillTopK:
             ksf_i32 = None
 
         if (
-            self._wrapper.overlaps_protected(out)
+            self._wrapper.overlaps_protected(q_u8)
+            or self._wrapper.overlaps_protected(weights)
+            or self._wrapper.overlaps_protected(q_sf)
+            or self._wrapper.overlaps_protected(out)
             or _tensors_overlap(out, q_u8)
             or _tensors_overlap(out, weights)
             or _tensors_overlap(out, q_sf)
@@ -751,7 +754,7 @@ class ThrowawayPrefillTopK:
             or (k_u8 is not None and _tensors_overlap(out, k_u8))
             or (ksf_i32 is not None and _tensors_overlap(out, ksf_i32))
         ):
-            raise ValueError("out must not overlap input or staging tensors")
+            raise ValueError("inputs and output must not overlap wrapper-owned staging buffers")
 
         ckey = (
             "batched",

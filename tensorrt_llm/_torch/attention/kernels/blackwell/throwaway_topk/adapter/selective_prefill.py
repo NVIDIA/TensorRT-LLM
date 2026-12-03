@@ -196,7 +196,7 @@ class _CapacitySelectiveTopKPlan:
         self._metadata_compiled = None
         self._metadata_args = {}
         self._fast_pool_cache = {}
-        self._planned_num_keys = 0
+        self._planned_num_keys: int | None = None
         self._cache_protected_ranges()
 
     def _out_overlaps_protected(self, out: torch.Tensor) -> bool:
@@ -400,6 +400,7 @@ class _CapacitySelectiveTopKPlan:
             torch.cuda.synchronize(self._state.device)
             self._pool_bindings.clear()
             self._fast_pool_cache.clear()
+            self._planned_num_keys = None
             self._scale_owners.clear()
             self._k_scale = None
             self._engines.clear()
@@ -478,7 +479,6 @@ class _CapacitySelectiveTopKPlan:
             dev = self._state.device
             qo = torch.tensor([0, num_q], dtype=torch.int32, device=dev)
             kv = torch.tensor([0, kv_len], dtype=torch.int32, device=dev)
-            self._planned_num_keys = max(0, kv_len // self._capacity.compression_ratio)
             return self.plan(qo, kv, num_query_rows=num_q)
         state = self._state
         dev = state.device
@@ -562,7 +562,12 @@ class _CapacitySelectiveTopKPlan:
         dev = state.device
         self._k_scale = k_scale
         self._engine = engine
-        n_act = self._planned_num_keys if num_k is None else max(num_k, self._planned_num_keys)
+        if self._planned_num_keys is None:
+            n_act = self._num_keys
+        elif num_k is None:
+            n_act = self._planned_num_keys
+        else:
+            n_act = max(num_k, self._planned_num_keys)
 
         def _exec() -> torch.Tensor:
             if q.data_ptr() != state.q.data_ptr():
@@ -627,6 +632,15 @@ class _CapacitySelectiveTopKPlan:
         hit = self._fast_pool_cache.get((kv_stage.data_ptr(), k_scale_stage.data_ptr()))
         if hit is None:
             raise RuntimeError("prepare_pool must be called before run_batch_fast")
+        if (
+            self._out_overlaps_protected(q)
+            or self._out_overlaps_protected(weights)
+            or self._out_overlaps_protected(q_scale)
+            or self._out_overlaps_protected(out)
+        ):
+            raise ValueError(
+                "run_batch_fast inputs and output must not overlap wrapper-owned staging buffers"
+            )
         engine, _ = hit
         state = self._state
         dev = state.device
@@ -773,6 +787,7 @@ class _CapacitySelectiveTopKPlan:
         """
         _drain_deferred_metadata_modules()
         self._step_prepared = False
+        self._planned_num_keys = None
         if num_query_rows is None:
             num_query_rows = self._capacity.max_chunk_size
         from ._topk_host_hints import _validate_host_length_hints

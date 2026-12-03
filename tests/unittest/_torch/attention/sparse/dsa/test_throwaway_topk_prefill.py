@@ -1189,6 +1189,75 @@ def test_run_batch_mxfp4_and_alias_guard(monkeypatch):
             pieces_with_koff=[(8192, 16, 4200, 0)],
             q_scale=qs_dir,
         )
+    # Inputs aliasing wrapper packing destinations (e.g. input_buffers()["weights"]) are rejected.
+    with pytest.raises(ValueError, match="must not overlap"):
+        runner.run_batch(
+            q_dir[:8],
+            runner._wrapper.input_buffers()["weights"][:8],
+            k_dir,
+            ks_dir,
+            out_dir[:8],
+            pieces_with_koff=[(8192, 4, 4200, 0), (8192, 4, 4200, 0)],
+            q_scale=qs_dir[:8],
+        )
+
+    # Contiguous offset-1 uint8 Q and K views are aligned before int32 reinterpretation.
+    q_u_buf = torch.empty(q_dir.numel() + 1, dtype=torch.uint8, device="cuda")
+    q_unaligned = q_u_buf[1:].view_as(q_dir)
+    q_unaligned.copy_(q_dir)
+    k_u_buf = torch.empty(k_dir.numel() + 1, dtype=torch.uint8, device="cuda")
+    k_unaligned = k_u_buf[1:].view_as(k_dir)
+    k_unaligned.copy_(k_dir)
+    assert (q_unaligned.data_ptr() & 3) == 1 and (k_unaligned.data_ptr() & 3) == 1
+    out_unaligned = torch.full((16, top_k), -2, dtype=torch.int32, device="cuda")
+    assert runner.run_batch(
+        q_unaligned,
+        w_dir,
+        k_unaligned,
+        ks_dir,
+        out_unaligned,
+        pieces_with_koff=[(8192, 16, 4200, 0)],
+        q_scale=qs_dir,
+    )
+    torch.cuda.synchronize()
+    _assert_valid_topk(
+        out_unaligned,
+        Inputs(q_dir, k_dir, ks_dir, w_dir, qs_dir, "mxfp4"),
+        ends_dir,
+        top_k,
+        "run_batch unaligned offset-1 Q/K",
+    )
+
+    # plan() invalidates _planned_num_keys so run_fast() scores the full device-planned K range.
+    k_h2 = torch.randint(
+        0, 256, (8192, HEAD_DIM // 2), dtype=torch.uint8, device="cuda", generator=gen
+    )
+    ks_h2 = torch.randint(125, 130, (8192, 4), dtype=torch.uint8, device="cuda", generator=gen)
+    runner._k_stage[:8192].copy_(k_h2)
+    runner._k_scale_stage[:8192].copy_(ks_h2)
+    runner._wrapper.plan_single_fast(8, 2048)  # _planned_num_keys = 1024
+    runner._wrapper.plan(
+        torch.tensor([0, 8], dtype=torch.int32, device="cuda"),
+        torch.tensor([0, 16384], dtype=torch.int32, device="cuda"),
+        num_query_rows=8,
+    )
+    out_h2 = runner._wrapper.run_fast(
+        q_dir[:8],
+        w_dir[:8],
+        runner._k_stage,
+        k_scale=runner._k_scale_stage,
+        q_scale=qs_dir[:8],
+    ).clone()
+    torch.cuda.synchronize()
+    ends_h2 = _causal_ends(8, 16384 - 8, cr)
+    assert bool((out_h2 > 1024).any()), "plan() failed to clear stale _planned_num_keys"
+    _assert_valid_topk(
+        out_h2,
+        Inputs(q_dir[:8], k_h2, ks_h2, w_dir[:8], qs_dir[:8], "mxfp4"),
+        ends_h2,
+        top_k,
+        "plan() after plan_single_fast invalidates _planned_num_keys",
+    )
 
     # Host-side bounds, element-width, and output-overlap validation reject unsafe inputs.
     with pytest.raises(ValueError, match="exceed k/k_scale"):
