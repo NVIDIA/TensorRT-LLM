@@ -1051,8 +1051,8 @@ void NCCLWindowAllocator::releaseTensorLeaseScopeLeases(
             {
                 TLLM_LOG_WARNING(
                     "[NCCLUtil] No NCCL window tensor lease scope is open on this thread, so no lease is released. "
-                    "Window tensors created outside a scope stay leased until their destructors quarantine their "
-                    "buffers. Run eager models inside nccl_window_tensor_scope.");
+                    "Unscoped window tensor destructors can quarantine their buffers and abort when lifecycle "
+                    "assertions are enabled. Run eager models inside nccl_window_tensor_scope.");
             });
         return;
     }
@@ -1231,7 +1231,9 @@ void NCCLWindowAllocator::releaseBufferFromDestructor(ncclComm_t comm, void* ptr
         {
             TLLM_LOG_WARNING(
                 "[NCCLUtil] NCCL window lease %llu on comm %p was released by its tensor destructor instead of "
-                "an explicit final consumer. Quarantining this buffer until communicator teardown.",
+                "an explicit final consumer. Check for a missing enclosing NCCL window tensor lease scope or "
+                "final-consumer release. Quarantining this buffer until communicator teardown; enabled lifecycle "
+                "assertions can abort here.",
                 static_cast<unsigned long long>(leaseId), static_cast<void*>(comm));
             assertLifecycleWarning();
         }
