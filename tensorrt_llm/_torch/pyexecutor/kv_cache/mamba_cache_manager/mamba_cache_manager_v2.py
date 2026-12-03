@@ -742,13 +742,20 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     @staticmethod
     def _num_slots(cache: KVCacheManagerPy, layer_id: LayerId, role: DataRole) -> int:
-        """The state slots of a recurrent buffer of one layer.
+        """The state slots of a recurrent buffer of one layer."""
+        return MambaHybridCacheManagerV2._slots_of(
+            cache.get_page_index_upper_bound(layer_id, role),
+            cache.get_page_index_scale(layer_id, role),
+        )
+
+    @staticmethod
+    def _slots_of(num_pages: int, page_index_scale: int) -> int:
+        """The state slots that `num_pages` pages of a recurrent buffer hold.
 
         Same-size buffers of a layer share each slot, one page per buffer, so the buffer at
         offset j of the slot has `scale * N - j` pages for N slots: round up.
         """
-        scale = cache.get_page_index_scale(layer_id, role)
-        return -(-cache.get_page_index_upper_bound(layer_id, role) // scale)
+        return -(-num_pages // page_index_scale)
 
     def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
         """Declare all buffers sharing one recurrent layer's slot lifecycle."""
@@ -1257,7 +1264,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         for local_layer_idx in local_layer_ids:
             layer_id = LayerId(local_layer_idx)
             if self._is_local_mamba_layer(local_layer_idx):
-                state_slots.append(self._num_slots(self.impl, layer_id, self._state_anchor_role))
+                # Every recurrent layer has the page index scale read at construction.
+                num_pages = self.impl.get_page_index_upper_bound(layer_id, self._state_anchor_role)
+                state_slots.append(self._slots_of(num_pages, self._ssm_page_index_scale))
             else:
                 attention_pages.append(
                     self.impl.get_page_index_upper_bound(layer_id, Role.KEY) // self.kv_factor
