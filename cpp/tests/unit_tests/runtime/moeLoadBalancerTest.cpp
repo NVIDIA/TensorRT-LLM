@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/common/cudaDriverWrapper.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/kernels/moe/loadBalance/moeLoadBalanceKernels.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/hostAccessibleDeviceAllocator.h"
@@ -1199,6 +1200,19 @@ SetAccess driverSetAccess()
 //! The number of upcoming cuMemSetAccess calls to fail.
 int sAccessGrantsToFail = 0;
 
+using Unmap = CUresult (*)(CUdeviceptr, size_t);
+
+//! Return the driver's cuMemUnmap, or nullptr if dlsym does not find it.
+Unmap driverUnmap()
+{
+    static auto const unmap = reinterpret_cast<Unmap>(dlsym(RTLD_NEXT, "cuMemUnmap"));
+    return unmap;
+}
+
+//! The number of upcoming cuMemUnmap calls that unmap the range and then fail, as a release does when a later
+//! teardown step fails.
+int sUnmapsToFailAfterUnmapping = 0;
+
 } // namespace
 
 // Defined in the test binary, which compiles unbackedSlotMemory.cpp, so a test can fail one access grant.
@@ -1211,6 +1225,19 @@ extern "C" CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size, CUmemAc
     }
     SetAccess const setAccess = driverSetAccess();
     return setAccess != nullptr ? setAccess(ptr, size, desc, count) : CUDA_ERROR_NOT_FOUND;
+}
+
+// Defined in the test binary as cuMemSetAccess is, so a test can fail a release after its range is unmapped.
+extern "C" CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size)
+{
+    Unmap const unmap = driverUnmap();
+    CUresult const result = unmap != nullptr ? unmap(ptr, size) : CUDA_ERROR_NOT_FOUND;
+    if (result == CUDA_SUCCESS && sUnmapsToFailAfterUnmapping > 0)
+    {
+        --sUnmapsToFailAfterUnmapping;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    return result;
 }
 
 TEST(UnbackedSlotMemoryTest, SavesOnlyChunksInsideUnbackedSlots)
@@ -1300,6 +1327,51 @@ TEST(UnbackedSlotMemoryTest, FailedAccessGrantKeepsSlotUnbackedAndRetrySucceeds)
     EXPECT_EQ(eplbDeviceBytes() - before, 2 * granularity);
     memory.free(ptr);
     EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+// A release that fails after unmapping its range maps the old state again, so the slot keeps its state.
+TEST(UnbackedSlotMemoryTest, FailedReleaseKeepsSlotUnbackedAndRetrySucceeds)
+{
+    ASSERT_NE(driverUnmap(), nullptr) << "dlsym(RTLD_NEXT, \"cuMemUnmap\") did not find the driver's function";
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    auto& memory = UnbackedSlotMemory::getInstance();
+    auto const granularity = static_cast<int64_t>(slotMemoryGranularity());
+    int64_t const before = eplbDeviceBytes();
+    void* ptr = memory.allocate(granularity, 2, {1});
+    auto* slots = static_cast<uint8_t*>(ptr);
+    sUnmapsToFailAfterUnmapping = 1;
+    EXPECT_THROW(memory.setBacked(ptr, {1}, true), tensorrt_llm::common::TllmException);
+    EXPECT_EQ(sUnmapsToFailAfterUnmapping, 0);
+    EXPECT_EQ(memory.bytesToBack(ptr, {1}), size_t(granularity));
+    EXPECT_EQ(memory.setBacked(ptr, {1}, true), size_t(granularity));
+    TLLM_CUDA_CHECK(cudaMemset(slots + granularity, 0xCD, granularity));
+    EXPECT_EQ(readByte(slots, granularity), 0xCD);
+    EXPECT_EQ(eplbDeviceBytes() - before, 2 * granularity);
+    memory.free(ptr);
+    EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+// When the old state cannot be mapped back either, the slot would stay unmapped, so the process logs both errors and
+// terminates. CUDA does not survive fork, so the death test runs in a new process of the test binary, and all CUDA
+// work stays inside the statement so this process holds no context that the new one would compete with.
+TEST(UnbackedSlotMemoryDeathTest, FailedMapBackTerminates)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_NE(driverSetAccess(), nullptr) << "dlsym(RTLD_NEXT, \"cuMemSetAccess\") did not find the driver's function";
+    auto backSlot = []
+    {
+        // The logger writes to stderr, which the death test reads, only at level WARNING and above.
+        tensorrt_llm::common::Logger::getLogger()->setLevel(tensorrt_llm::common::Logger::WARNING);
+        TLLM_CUDA_CHECK(cudaSetDevice(0));
+        auto& memory = UnbackedSlotMemory::getInstance();
+        void* ptr = memory.allocate(slotMemoryGranularity(), 2, {1});
+        // Fail the access grants of the backed mapping and of the scratch mapped back.
+        sAccessGrantsToFail = 2;
+        memory.setBacked(ptr, {1}, true);
+    };
+    EXPECT_DEATH(backSlot(),
+        testing::AllOf(testing::HasSubstr("Remapping unbacked slot memory failed"),
+            testing::HasSubstr("Mapping unbacked slot memory back failed; terminating the process")));
 }
 
 // Without fault tolerance a CPU-copied slot is kept at its host pointer, so an unbacked spare slot, which has no host

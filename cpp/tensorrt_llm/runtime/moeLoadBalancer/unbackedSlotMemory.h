@@ -57,7 +57,7 @@ public:
 
     //! Map memory of their own (contents undefined) or the scratch at the slots and return the bytes changed.
     //! A changed mapping synchronizes the device, so no kernel may use the slots and no CUDA graph capture may run.
-    //! On failure every slot keeps its state.
+    //! On failure every slot keeps its state, or the process terminates if that state cannot be mapped back.
     size_t setBacked(std::vector<SlotRange> const& ranges, bool backed);
 
     size_t setBacked(void* ptr, std::vector<int> const& slots, bool backed)
@@ -129,7 +129,7 @@ private:
 
     //! Map [address, address + size) to memory of its own if backed, else to the scratch.
     CUDAVirtualMemoryChunk mapChunk(CUdeviceptr address, size_t size, bool backed, bool hostAccessible) const;
-    //! Map a piece to its other state, or restore its state and throw.
+    //! Map a piece to its other state, or restore its state and throw; terminate if the state cannot be restored.
     void remap(Piece& piece, bool hostAccessible) const;
     static void releaseChunks(Allocation& allocation) noexcept;
 

@@ -173,6 +173,15 @@ struct SharedCreator : CUDAVirtualMemoryChunk::Creator
     CUmemGenericAllocationHandle mHandle;
 };
 
+// Log both errors and terminate the process: a failed restore leaves slots unmapped, or in a state the caller is told
+// did not change, at addresses that CUDA graphs captured.
+[[noreturn]] void terminateAfterFailedRestore(std::exception const& error, std::exception const& restoreError) noexcept
+{
+    TLLM_LOG_ERROR("Remapping unbacked slot memory failed: %s", error.what());
+    TLLM_LOG_ERROR("Mapping unbacked slot memory back failed; terminating the process: %s", restoreError.what());
+    std::terminate();
+}
+
 } // namespace
 
 struct UnbackedSlotMemory::Scratch
@@ -517,7 +526,7 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 bytes += changed[remapped].first->size;
             }
         }
-        catch (...)
+        catch (std::exception const& error)
         {
             // Restore the pieces remapped before the failure, so the call changes nothing.
             while (remapped-- > 0)
@@ -526,9 +535,9 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 {
                     remap(*changed[remapped].first, changed[remapped].second);
                 }
-                catch (std::exception const& error)
+                catch (std::exception const& restoreError)
                 {
-                    TLLM_LOG_ERROR("Mapping unbacked slot memory back failed: %s", error.what());
+                    terminateAfterFailedRestore(error, restoreError);
                 }
             }
             throw;
@@ -543,15 +552,22 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
 
 void UnbackedSlotMemory::remap(Piece& piece, bool hostAccessible) const
 {
-    // An address holds one mapping at a time. If the new mapping fails, the old state is mapped again.
-    piece.chunk.release();
+    // An address holds one mapping at a time. If the release or the new mapping fails, the old state is mapped again.
     try
     {
+        piece.chunk.release();
         piece.chunk = mapChunk(piece.address, piece.size, !piece.backed, hostAccessible);
     }
-    catch (...)
+    catch (std::exception const& error)
     {
-        piece.chunk = mapChunk(piece.address, piece.size, piece.backed, hostAccessible);
+        try
+        {
+            piece.chunk = mapChunk(piece.address, piece.size, piece.backed, hostAccessible);
+        }
+        catch (std::exception const& restoreError)
+        {
+            terminateAfterFailedRestore(error, restoreError);
+        }
         throw;
     }
     piece.backed = !piece.backed;
