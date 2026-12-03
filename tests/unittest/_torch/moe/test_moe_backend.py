@@ -54,6 +54,7 @@ from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, autotune
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _select_explicit_fallback_tactic
 from tensorrt_llm._torch.cute_dsl_utils import (
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
@@ -942,7 +943,11 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
             raise _OpLookedUp
 
     tuner = _Tuner()
-    monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
+    monkeypatch.setattr(
+        AutoTuner,
+        "get",
+        (classmethod(lambda cls: tuner)),
+    )
     num_slots, top_k, num_local, inter, hidden, m = 512, 10, 64, 512, 4096, 14
 
     def meta(*shape):
@@ -968,7 +973,14 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         w2_weight_scale=meta(num_local, hidden, inter // 16),
     )
     # Not tuned yet.
-    assert TRTLLMGenFp4BlockScaleBase.decode_tactic(backend, m, do_finalize) is None
+    assert (
+        TRTLLMGenFp4BlockScaleBase.decode_tactic(
+            (backend),
+            m,
+            do_finalize,
+        )
+        is None
+    )
     # The op call TRTLLMGenFp4BlockScaleBase.run_moe makes for m router-logit rows.
     with pytest.raises(_OpLookedUp):
         _run_fp4_block_scale_moe(
@@ -1003,9 +1015,23 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
             use_dp=backend.use_dp,
             decode_tuning=backend.decode_tuning,
         )
-    assert TRTLLMGenFp4BlockScaleBase.decode_tactic(backend, m, do_finalize) == tuned_tactic
+    assert (
+        TRTLLMGenFp4BlockScaleBase.decode_tactic(
+            (backend),
+            m,
+            do_finalize,
+        )
+        == tuned_tactic
+    )
     # The other do_finalize runs other kernels and is tuned apart.
-    assert TRTLLMGenFp4BlockScaleBase.decode_tactic(backend, m, not do_finalize) is None
+    assert (
+        TRTLLMGenFp4BlockScaleBase.decode_tactic(
+            (backend),
+            m,
+            not do_finalize,
+        )
+        is None
+    )
 
 
 @pytest.mark.cpu_only
@@ -1023,9 +1049,24 @@ def test_decode_front_tactics_per_do_finalize() -> None:
 
     backend = SimpleNamespace(decode_tactic=decode_tactic)
     front = df.DecodeFront(frozenset())
-    assert front._moe_tactic(backend, 14, True) is None
-    assert front._moe_tactic(backend, 14, False) == [8, 0]
-    assert front._moe_tactic(backend, 14, False) == [8, 0]  # cached
+    assert (
+        front._moe_tactic(
+            (backend),
+            14,
+            True,
+        )
+        is None
+    )
+    assert front._moe_tactic(
+        (backend),
+        14,
+        False,
+    ) == [8, 0]
+    assert front._moe_tactic(
+        (backend),
+        14,
+        False,
+    ) == [8, 0]  # cached
     assert asked == [(14, True), (14, False)]
 
     moe = SimpleNamespace(
@@ -1035,8 +1076,16 @@ def test_decode_front_tactics_per_do_finalize() -> None:
         routing_method=SimpleNamespace(experts_per_token=top_k),
     )
     gate = SimpleNamespace(weight=torch.empty(num_experts, 16))
-    unfinalized = front._front_runner(gate, moe, False)
-    finalized = front._front_runner(gate, moe, True)
+    unfinalized = front._front_runner(
+        gate,
+        (moe),
+        False,
+    )
+    finalized = front._front_runner(
+        gate,
+        (moe),
+        True,
+    )
     assert unfinalized.tile_of(7) == 8 and finalized.tile_of(7) is None
     assert unfinalized.unique_id() != finalized.unique_id()
 
@@ -1082,8 +1131,8 @@ def test_cutedsl_deep_ep_direct_metadata_disable_env(
     else:
         monkeypatch.setenv(env_name, disable_value)
 
-    monkeypatch.setattr(torch.cuda, "Stream", MagicMock(return_value=object()))
-    monkeypatch.setattr(torch.cuda, "Event", MagicMock(return_value=object()))
+    monkeypatch.setattr(torch.cuda, "Stream", (MagicMock(return_value=object())))
+    monkeypatch.setattr(torch.cuda, "Event", (MagicMock(return_value=object())))
 
     constructor_kwargs = {
         "routing_method": MagicMock(),
@@ -1175,7 +1224,11 @@ def test_deep_ep_adapter_free_output_matches_schema_and_reuses_cache(
 def test_deep_ep_adapter_free_cache_miss_rejected_during_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", MagicMock(return_value=True))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        (MagicMock(return_value=True)),
+    )
     comm = DeepEPLowLatency.__new__(DeepEPLowLatency)
     comm._adapter_free_placeholder_cache = {}
     hidden_states = MagicMock(
@@ -1246,7 +1299,7 @@ def test_cutedsl_direct_metadata_request_fails_without_fused_finalize() -> None:
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             moe_output=torch.empty((2, 4), dtype=torch.bfloat16),
-            weight_view=MagicMock(),
+            weight_view=(MagicMock()),
             recv_expert_count=torch.tensor([2], dtype=torch.int32),
             deep_ep_expert_capacity=2,
             use_deep_ep_direct_metadata=True,
@@ -1321,8 +1374,15 @@ def test_scheduler_quantizes_input_async_only_under_multi_stream(
 ) -> None:
     from tensorrt_llm._torch.moe.fused_moe import moe_scheduler
 
-    monkeypatch.setattr(moe_scheduler, "do_multi_stream", lambda: multi_stream)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    def _mock_multi_stream() -> bool:
+        return multi_stream
+
+    monkeypatch.setattr(moe_scheduler, "do_multi_stream", _mock_multi_stream)
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        (lambda: capturing),
+    )
     scheduler = ExternalCommMoEScheduler.__new__(ExternalCommMoEScheduler)
     scheduler.moe = SimpleNamespace(
         backend=TrtllmCutedslGroupedGemmNvfp4Impl.__new__(TrtllmCutedslGroupedGemmNvfp4Impl),
@@ -1336,7 +1396,11 @@ def test_scheduler_quantizes_input_async_only_under_multi_stream(
 def test_scheduler_skips_async_quantization_without_backend_support(monkeypatch) -> None:
     from tensorrt_llm._torch.moe.fused_moe import moe_scheduler
 
-    monkeypatch.setattr(moe_scheduler, "do_multi_stream", lambda: True)
+    monkeypatch.setattr(
+        moe_scheduler,
+        "do_multi_stream",
+        (lambda: True),
+    )
     scheduler = ExternalCommMoEScheduler.__new__(ExternalCommMoEScheduler)
     scheduler.moe = SimpleNamespace(
         backend=TrtllmCutlassNvfp4Impl.__new__(TrtllmCutlassNvfp4Impl),
@@ -2263,7 +2327,7 @@ def test_cutedsl_dense_gemm_returns_an_empty_output_for_an_empty_micro_batch():
     hidden_size, num_experts = 32, 4
     backend = SimpleNamespace(has_nvfp4=True, hidden_size=hidden_size)
     output = TrtllmCutedslDenseGemmNvfp4Impl.run_moe_nvfp4(
-        backend,
+        (backend),
         x=torch.empty(0, hidden_size // 2, dtype=torch.uint8),
         token_selected_experts=torch.empty(0, num_experts, dtype=torch.int32),
         token_final_scales=torch.empty(0, num_experts, dtype=torch.float32),
@@ -2759,7 +2823,7 @@ def test_megamoe_quant_method_allocates_and_binds_the_arena_through_the_layer_ha
     monkeypatch.setattr(
         NVFP4MegaMoECuteDslMethod,
         "_bind_live_weight_planes",
-        lambda self, module, bound: events.append(("bind", bound)),
+        (lambda self, module, bound: events.append(("bind", bound))),
     )
     module = torch.nn.Module()
     module.hidden_size = 160
@@ -2813,7 +2877,7 @@ def test_megamoe_quant_method_builds_the_producer_after_checking_the_planes(monk
     monkeypatch.setattr(
         NVFP4MegaMoECuteDslMethod,
         "assert_live_weight_aliases",
-        lambda self, module, arena: events.append(("aliases", arena)),
+        (lambda self, module, arena: events.append(("aliases", arena))),
     )
     arena = SimpleNamespace(assert_identity=lambda: events.append("identity"))
     handle = SimpleNamespace(
@@ -3107,17 +3171,17 @@ def test_megamoe_cutedsl_mpi_bootstrap_keeps_executor_cuda_device(monkeypatch):
     set_device = MagicMock()
     tcp_store = MagicMock()
 
-    monkeypatch.setattr(dist, "is_available", lambda: True)
-    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "is_available", (lambda: True))
+    monkeypatch.setattr(dist, "is_initialized", (lambda: False))
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
     monkeypatch.setattr(dist, "TCPStore", tcp_store)
-    monkeypatch.setattr(utils, "mpi_world_size", lambda: 8)
-    monkeypatch.setattr(utils, "mpi_rank", lambda: 3)
-    monkeypatch.setattr(utils, "mpi_comm", lambda: mpi_comm)
-    monkeypatch.setattr(utils, "local_mpi_comm", local_mpi_comm)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(utils, "mpi_world_size", (lambda: 8))
+    monkeypatch.setattr(utils, "mpi_rank", (lambda: 3))
+    monkeypatch.setattr(utils, "mpi_comm", (lambda: mpi_comm))
+    monkeypatch.setattr(utils, "local_mpi_comm", (local_mpi_comm))
+    monkeypatch.setattr(torch.cuda, "is_available", (lambda: True))
+    monkeypatch.setattr(torch.cuda, "device_count", (lambda: 4))
+    monkeypatch.setattr(torch.cuda, "current_device", (lambda: 2))
     monkeypatch.setattr(torch.cuda, "set_device", set_device)
 
     moe._maybe_init_torch_dist_under_mpi()
@@ -3147,13 +3211,13 @@ def _patch_megamoe_cutedsl_bootstrap(monkeypatch, *, rank, world, bcast, allgath
     if allgather is not None:
         mpi_comm.allgather.side_effect = allgather
     init_process_group = MagicMock()
-    monkeypatch.setattr(dist, "is_available", lambda: True)
-    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "is_available", (lambda: True))
+    monkeypatch.setattr(dist, "is_initialized", (lambda: False))
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(utils, "mpi_world_size", lambda: world)
-    monkeypatch.setattr(utils, "mpi_rank", lambda: rank)
-    monkeypatch.setattr(utils, "mpi_comm", lambda: mpi_comm)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(utils, "mpi_world_size", (lambda: world))
+    monkeypatch.setattr(utils, "mpi_rank", (lambda: rank))
+    monkeypatch.setattr(utils, "mpi_comm", (lambda: mpi_comm))
+    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
     moe = MegaMoECuteDsl.__new__(MegaMoECuteDsl)
     moe.ep_size = world
     return moe, mpi_comm, init_process_group
@@ -3173,8 +3237,8 @@ def test_megamoe_cutedsl_mpi_bootstrap_rank0_hosts_store_on_bound_port(monkeypat
     store = MagicMock(port=41234)
     tcp_store = MagicMock(return_value=store)
     monkeypatch.setattr(dist, "TCPStore", tcp_store)
-    monkeypatch.setattr(socket, "gethostname", lambda: "node0")
-    monkeypatch.setattr(socket, "gethostbyname", lambda name: "192.168.0.10")
+    monkeypatch.setattr(socket, "gethostname", (lambda: "node0"))
+    monkeypatch.setattr(socket, "gethostbyname", (lambda name: "192.168.0.10"))
     moe, mpi_comm, init_process_group = _patch_megamoe_cutedsl_bootstrap(
         monkeypatch, rank=0, world=4, bcast=lambda obj, root: obj
     )
@@ -3197,7 +3261,7 @@ def test_megamoe_cutedsl_mpi_bootstrap_rank0_hosts_store_on_bound_port(monkeypat
 def test_megamoe_cutedsl_mpi_bootstrap_store_failure_raises_on_every_rank(monkeypatch):
     """Rank 0's store failure goes out in the bcast so no rank waits for it."""
     error = dist.DistNetworkError("address already in use")
-    monkeypatch.setattr(dist, "TCPStore", MagicMock(side_effect=error))
+    monkeypatch.setattr(dist, "TCPStore", (MagicMock(side_effect=error)))
     sent = []
 
     def bcast(obj, root):
@@ -3233,7 +3297,7 @@ def test_megamoe_cutedsl_mpi_bootstrap_loopback_on_single_host(monkeypatch):
     store = MagicMock(port=41234)
     tcp_store = MagicMock(return_value=store)
     monkeypatch.setattr(dist, "TCPStore", tcp_store)
-    monkeypatch.setattr(socket, "gethostname", lambda: "node0")
+    monkeypatch.setattr(socket, "gethostname", (lambda: "node0"))
     monkeypatch.setattr(socket, "gethostbyname", _unresolvable_hostname)
     moe, mpi_comm, init_process_group = _patch_megamoe_cutedsl_bootstrap(
         monkeypatch,
@@ -3264,8 +3328,12 @@ def test_megamoe_cutedsl_mpi_bootstrap_loopback_across_hosts_raises_on_every_ran
     """
     hostnames = ["node0", "node0", "node1", "node1"]
     monkeypatch.setattr(socket, "gethostbyname", _unresolvable_hostname)
-    monkeypatch.setattr(dist, "TCPStore", MagicMock(return_value=MagicMock(port=41234)))
-    monkeypatch.setattr(socket, "gethostname", lambda: "node0")
+    monkeypatch.setattr(
+        dist,
+        "TCPStore",
+        (MagicMock(return_value=MagicMock(port=41234))),
+    )
+    monkeypatch.setattr(socket, "gethostname", (lambda: "node0"))
     sent = []
 
     def bcast(obj, root):
@@ -3283,7 +3351,7 @@ def test_megamoe_cutedsl_mpi_bootstrap_loopback_across_hosts_raises_on_every_ran
     # allgather, and raises before dialing the loopback store.
     peer_store = MagicMock()
     monkeypatch.setattr(dist, "TCPStore", peer_store)
-    monkeypatch.setattr(socket, "gethostname", lambda: "node1")
+    monkeypatch.setattr(socket, "gethostname", (lambda: "node1"))
     peer, peer_comm, peer_init = _patch_megamoe_cutedsl_bootstrap(
         monkeypatch,
         rank=2,
@@ -3306,9 +3374,13 @@ def test_megamoe_cutedsl_mpi_bootstrap_resolved_loopback_across_hosts_raises(mon
     resolution succeeds, but a rank on another host still cannot reach it.
     """
     hostnames = ["node0", "node0", "node1", "node1"]
-    monkeypatch.setattr(socket, "gethostbyname", lambda name: "127.0.1.1")
-    monkeypatch.setattr(socket, "gethostname", lambda: "node0")
-    monkeypatch.setattr(dist, "TCPStore", MagicMock(return_value=MagicMock(port=41234)))
+    monkeypatch.setattr(socket, "gethostbyname", (lambda name: "127.0.1.1"))
+    monkeypatch.setattr(socket, "gethostname", (lambda: "node0"))
+    monkeypatch.setattr(
+        dist,
+        "TCPStore",
+        (MagicMock(return_value=MagicMock(port=41234))),
+    )
     moe, mpi_comm, init_process_group = _patch_megamoe_cutedsl_bootstrap(
         monkeypatch,
         rank=0,
@@ -3333,7 +3405,11 @@ def test_megamoe_cutedsl_init_raises_bootstrap_failure(monkeypatch):
     address exchange until the process-group timeout.
     """
     bootstrap = MagicMock(side_effect=dist.DistNetworkError("address already in use"))
-    monkeypatch.setattr(MegaMoECuteDsl, "_maybe_init_torch_dist_under_mpi", bootstrap)
+    monkeypatch.setattr(
+        MegaMoECuteDsl,
+        "_maybe_init_torch_dist_under_mpi",
+        (bootstrap),
+    )
     with pytest.raises(dist.DistNetworkError, match="address already in use"):
         _make_megamoe_cutedsl_for_ctor_test()
     bootstrap.assert_called_once()
@@ -3341,14 +3417,27 @@ def test_megamoe_cutedsl_init_raises_bootstrap_failure(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
         PerLayerDynamicMoeLoadBalancer,
-        planner,
     )
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import arena as arena_module
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+        PER_LAYER_DYNAMIC_PLANNERS,
+    )
 
+    # The manager reads HALO-Q's group builder from the registry when it is built.
+    builder = MagicMock(
+        return_value=SimpleNamespace(
+            home_experts=4, helper_slots=2, forget_helper_residency=MagicMock()
+        )
+    )
+    monkeypatch.setitem(
+        PER_LAYER_DYNAMIC_PLANNERS,
+        "halo_q",
+        dataclasses.replace(PER_LAYER_DYNAMIC_PLANNERS["halo_q"], build_group=builder),
+    )
     config = SimpleNamespace(
         num_slots=24,
         auxiliary_sms=8,
@@ -3368,9 +3457,21 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
     arena = MagicMock(home_experts=4, helper_slots=2, bundle=bundle)
     arena.assert_identity = MagicMock()
     allocate = MagicMock(return_value=arena)
-    monkeypatch.setattr(arena_module, "allocate_rebalance_arena", allocate)
-    monkeypatch.setattr(manager, "get_ep_comm", lambda process_group: "ep_comm")
-    monkeypatch.setattr(manager, "create_arena_provider", lambda: "provider")
+    monkeypatch.setattr(
+        arena_module,
+        "allocate_rebalance_arena",
+        (allocate),
+    )
+    monkeypatch.setattr(
+        manager,
+        "get_ep_comm",
+        (lambda process_group: "ep_comm"),
+    )
+    monkeypatch.setattr(
+        manager,
+        "create_arena_provider",
+        (lambda: "provider"),
+    )
     moe = MegaMoECuteDsl.__new__(MegaMoECuteDsl)
     torch.nn.Module.__init__(moe)
     moe._ep_pg = object()
@@ -3396,12 +3497,10 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
     moe.quant_method = NVFP4MegaMoECuteDslMethod()
     monkeypatch.setattr(NVFP4MegaMoECuteDslMethod, "setup_quant_scales", lambda self, module: None)
     assert_aliases = MagicMock()
-    monkeypatch.setattr(NVFP4MegaMoECuteDslMethod, "assert_live_weight_aliases", assert_aliases)
-    builder = MagicMock(return_value=SimpleNamespace(home_experts=4, helper_slots=2))
     monkeypatch.setattr(
-        planner,
-        "build_rebalance_slot_scheduler_group",
-        builder,
+        NVFP4MegaMoECuteDslMethod,
+        "assert_live_weight_aliases",
+        (assert_aliases),
     )
 
     moe.cache_derived_state()
@@ -3421,6 +3520,8 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
         max_tokens_per_rank=128,
         layer_idx=5,
     )
+    # The second call rebinds the built producer, which resets its helper residency.
+    builder.return_value.forget_helper_residency.assert_called_once_with()
 
 
 @pytest.mark.cpu_only
@@ -3440,6 +3541,7 @@ def test_rebalance_discard_plan_orders_release_and_allows_next_reuse():
     group._scheduled_generation = 1
     group._route_wait_generation = 0
     group._pending_release = None
+    group.is_capturing_parent_graph = False
     group.plan_calls = 0
     group._execution_stream_handle = 23
     group.copy_stream = copy_stream
@@ -3654,8 +3756,16 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
         get_block_m_for_mega_moe=MagicMock(side_effect=lambda *args: tiles[args[3]]),
         fp8_fp4_mega_moe=launch,
     )
-    monkeypatch.setattr(AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=tuning_mode))
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(
+        AutoTuner,
+        "get",
+        (lambda: SimpleNamespace(is_tuning_mode=tuning_mode)),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        (lambda: capturing),
+    )
     ctx = SimpleNamespace(
         x=torch.full((2, 4), 3.0),
         x_sf=torch.full((2, 1), 4.0),
@@ -3691,8 +3801,16 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
 def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     """Layers that share a geometry reuse the tiles the first of them compiled."""
     monkeypatch.setattr(mega_moe_deepgemm_module, "_MEGA_MOE_PRIMED_TILES", set())
-    monkeypatch.setattr(AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=True))
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        AutoTuner,
+        "get",
+        (lambda: SimpleNamespace(is_tuning_mode=True)),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        (lambda: False),
+    )
 
     def make_layer(hidden_size):
         moe = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
@@ -3755,7 +3873,7 @@ def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatc
 
     monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
     monkeypatch.setenv("MASTER_ADDR", "outer-host")
     monkeypatch.setenv("MASTER_PORT", "29400")
     monkeypatch.setenv("RANK", "1")
@@ -3926,16 +4044,20 @@ def test_fused_moe_appends_post_silu_mode_to_positional_schema():
 def test_create_moe_forwards_situ_activation_as_one_carrier(monkeypatch):
     create_moe_module = importlib.import_module("tensorrt_llm._torch.moe.fused_moe.create_moe")
     configurable_moe = MagicMock(return_value=object())
-    monkeypatch.setattr(create_moe_module, "ConfigurableMoE", configurable_moe)
+    monkeypatch.setattr(
+        create_moe_module,
+        "ConfigurableMoE",
+        (configurable_moe),
+    )
     monkeypatch.setattr(
         create_moe_module,
         "resolve_moe_cls",
-        MagicMock(return_value=MegaMoEDeepGemm),
+        (MagicMock(return_value=MegaMoEDeepGemm)),
     )
     activation = SiTuActivation(gate_softcap=4.0, linear_softcap=25.0)
 
     result = create_moe_module.create_moe(
-        routing_method=MagicMock(),
+        routing_method=(MagicMock()),
         num_experts=8,
         hidden_size=512,
         intermediate_size=512,
@@ -3960,7 +4082,7 @@ def test_create_moe_backend_rejects_apply_router_weight_on_input_by_declaration(
     with pytest.raises(ValueError, match="apply_router_weight_on_input"):
         create_moe_backend(
             moe_cls=_Undeclared,
-            routing_method=MagicMock(),
+            routing_method=(MagicMock()),
             num_experts=8,
             hidden_size=512,
             intermediate_size=512,
@@ -4020,7 +4142,11 @@ def test_megamoe_post_load_rejects_uneven_num_slots_with_value_error(monkeypatch
         num_slots = 10
         ep_size = 4
 
-    monkeypatch.setattr(quantization_module, "_import_deep_gemm", lambda: object())
+    monkeypatch.setattr(
+        quantization_module,
+        "_import_deep_gemm",
+        (lambda: object()),
+    )
     method = W4A8MXFP4MXFP8MegaMoEDeepGemmMethod()
 
     with pytest.raises(
@@ -4731,7 +4857,10 @@ def test_nvfp4_streaming_stages_pre_quant_scales_for_finalization() -> None:
 
     # The base implementation, not MegaMoE's override: that one additionally
     # rematerializes the raw source parameters, which needs real weights.
-    NVFP4FusedMoEMethod.prepare_streaming_expert_load(method, module)
+    NVFP4FusedMoEMethod.prepare_streaming_expert_load(
+        (method),
+        module,
+    )
     assert module.tmp_pre_quant_scales == {}, "staging must predate the loader threads"
 
     w1 = torch.linspace(0.5, 2.0, hidden_size)
@@ -4774,7 +4903,10 @@ def test_nvfp4_streaming_plain_checkpoint_leaves_act_scale_unset() -> None:
     module = _streaming_module_for_pre_quant_scale_test(8)
 
     # Base implementation, for the reason given in the test above.
-    NVFP4FusedMoEMethod.prepare_streaming_expert_load(method, module)
+    NVFP4FusedMoEMethod.prepare_streaming_expert_load(
+        (method),
+        module,
+    )
     method._finalize_pre_quant_scales(module)
 
     assert module.fc31_act_scale is None
@@ -4875,7 +5007,7 @@ def test_megamoe_cutedsl_tactic_autotune_defaults_off(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 13)]
+    "sm_version,decode_count,prefill_count", [(100, 36, 40), (103, 36, 40), (107, 11, 14)]
 )
 def test_enumerate_megamoe_candidate_tactics_curated_space(
     sm_version: int, decode_count: int, prefill_count: int
@@ -5325,9 +5457,17 @@ def test_megamoe_genphase_rejects_compact_rows_it_cannot_address(
 
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
         pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
-    monkeypatch.setattr(megamoe_op, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(
+        megamoe_op,
+        "get_sm_version",
+        (lambda: 107),
+    )
     # Construction only; the occupancy query would need a CUDA context.
-    monkeypatch.setattr(megamoe_op, "_max_active_clusters", lambda size, *args: 184 // size)
+    monkeypatch.setattr(
+        megamoe_op,
+        "_max_active_clusters",
+        (lambda size, *args: 184 // size),
+    )
     # hidden 2880 stages 180-byte SF rows; the gen kernel addresses 192-byte ones, so the
     # query must fall back to the generic kernel instead of trapping at launch.
     _, is_genphase = megamoe_op.query_megamoe_kernel_properties(
@@ -5351,7 +5491,11 @@ def test_megamoe_cutedsl_runner_cache_identity_includes_swiglu_constants(
 
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
         pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
-    monkeypatch.setattr(megamoe_op, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(
+        megamoe_op,
+        "get_sm_version",
+        (lambda: 100),
+    )
     runner_kwargs = {
         "world_size": 1,
         "local_rank": 0,
@@ -5976,8 +6120,16 @@ def should_skip_locality_domain_param(
     """Return a static skip reason for locality domain MoE backend params."""
     if backend_type != MoeBackendType.CUTEDSL:
         return "locality domain MoE backend test only supports CuteDSL"
-    if quant_algo not in (QuantAlgo.NVFP4, None):
-        return "locality domain MoE backend test only supports NVFP4 or BF16"
+    if quant_algo not in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
+        return "locality domain MoE backend test only supports NVFP4, MXFP8 or BF16"
+    if (
+        quant_algo == QuantAlgo.MXFP8
+        and model_config is not None
+        and model_config.intermediate_size % 256 != 0
+    ):
+        return (
+            "MXFP8 locality domain MoE splits the intermediate size into two 128-channel multiples"
+        )
     # plan_moe only enables the unquantized path for bfloat16 activations.
     if quant_algo is None and dtype != torch.bfloat16:
         return "unquantized locality domain MoE requires bfloat16"
@@ -6093,7 +6245,7 @@ def generate_test_params() -> List:
         )
         params.append(create_test_param(param_values, test_id))
 
-        if quant_algo in (QuantAlgo.NVFP4, None):
+        if quant_algo in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
             swiglu_gptoss_style = (
                 swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
             )
@@ -6369,6 +6521,9 @@ def test_moe_backend(
     locality_domain_runtime_skip = should_skip_locality_domain_runtime(enable_locality_domains)
     if locality_domain_runtime_skip:
         pytest.skip(locality_domain_runtime_skip)
+    if enable_locality_domains and quant_algo == QuantAlgo.MXFP8:
+        # The MXFP8 split is opt-in; the default policy keeps the full-GPU op.
+        monkeypatch.setenv("TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE", "1")
     locality_domain_policy = LocalityDomainPolicy(enabled=enable_locality_domains)
 
     ci_skip = should_skip_to_accelerate_ci(
@@ -6538,15 +6693,25 @@ def test_moe_backend(
         with torch.inference_mode(), autotune(cache_path=cache_path):
             _ = run_moe()
         if enable_locality_domains:
-            quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
-            expected_tuning_ops = (
-                f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
-                f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
-                f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
-                "_rubin::locality_domain_concurrent",
-                f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
-                "inplace_rubin::locality_domain_concurrent",
-            )
+            if quant_algo == QuantAlgo.MXFP8:
+                # A split layer always runs the locality-domain op, so only its
+                # outer key and the concurrent shard tuning are profiled, under
+                # one key each whatever the input dtype.
+                expected_tuning_ops = (
+                    "CuteDslFusedMoE::run_moe_mxfp8::locality_domain",
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
+                    "::locality_domain::locality_domain_concurrent",
+                )
+            else:
+                quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
+                expected_tuning_ops = (
+                    f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
+                    f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
+                    f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
+                    "_rubin::locality_domain_concurrent",
+                    f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
+                    "inplace_rubin::locality_domain_concurrent",
+                )
             for op_name in expected_tuning_ops:
                 assert autotuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0
                 assert not autotuner.stats.failed_profiling_count.get(op_name, set())
@@ -7245,8 +7410,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 
 
 # =====================================================================
-# TRTLLM-Gen shared-expert fusion (migrated from deprecated
-# tests/unittest/_torch/moe/kernels/serial/test_moe.py::TestMoeFP8 fusion coverage)
+# TRTLLM-Gen shared-expert fusion
 # =====================================================================
 # TRTLLMGenFusedMoE can fold n_shared_experts into the routed grouped GEMM as
 # always-selected experts (opt-in via TLLM_MOE_ENABLE_SHARED_EXPERT_FUSION=1;
@@ -7254,8 +7418,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 # experts occupy trailing weight slots [num_experts, num_experts+n_fused) and
 # receive routing weight 1.0, applied after routed_scaling_factor.
 
-# (num_experts, n_group, topk_group, top_k, n_fused) — shapes taken from the
-# deprecated thop test's expert_info parametrization (n_fused > 0 variants).
+# (num_experts, n_group, topk_group, top_k, n_fused)
 FUSED_SHARED_EXPERT_INFOS = [
     (32, 8, 4, 8, 1),
     (256, 8, 4, 8, 2),
@@ -7984,7 +8147,11 @@ def test_cutedsl_fc12_run_moe_sort_tables(
         return runners[0], 128
 
     tuner = SimpleNamespace(choose_one=Mock(side_effect=choose_one))
-    monkeypatch.setattr(AutoTuner, "get", staticmethod(lambda: tuner))
+    monkeypatch.setattr(
+        AutoTuner,
+        "get",
+        (staticmethod(lambda: tuner)),
+    )
     output = torch.empty((num_tokens, backend.hidden_size), dtype=torch.bfloat16)
     for _ in range(2):
         calls.clear()
@@ -8643,7 +8810,7 @@ def test_sm90_triton_fp8_act_leaf_prewarms_once_per_layer_shape(monkeypatch):
     monkeypatch.setattr(
         fp8_block_scales_hopper_triton,
         "prewarm_triton_fp8_block_scale_moe_fp8_act",
-        lambda *args, **kwargs: calls.append((args, kwargs)),
+        (lambda *args, **kwargs: calls.append((args, kwargs))),
     )
     monkeypatch.setattr(TrtllmTritonFp8ActGroupedGemmFp8BlockScalesImpl, "_prewarmed", set())
     monkeypatch.setattr(
@@ -9021,9 +9188,10 @@ def _mxfp8_fp32_oracle(
     ],
     ids=["e60_k4_h2048_i1408", "e128_k10_h4096_i1024", "e128_k10_h4096_i1024_decode"],
 )
-# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so quantize_input
-# hands the op raw BF16 that it quantizes in its workspace reset; the
-# "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# Every shape above is under FUSED_INPUT_QUANT_MAX_ELEMENTS, so on SM107
+# quantize_input hands the op raw BF16 that it quantizes in its workspace reset;
+# the "prequantized" case lowers the threshold to 0 so the op gets E4M3 input.
+# SM100/SM103 always quantize in quantize_input, so only "prequantized" runs.
 @pytest.mark.parametrize("fused_input_quant", [True, False], ids=["raw_input", "prequantized"])
 def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     num_experts: int,
@@ -9047,13 +9215,20 @@ def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     cosine >= 0.9996. The statistics are logged so drifts are visible in the test report.
     """
     backend_type = MoeBackendType.CUTEDSL
-    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused
-    # FC1+FC2 kernel needs Rubin and a CuTe DSL build with the fused FC12
-    # submodules.
-    if get_sm_version() != 107:
-        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 (Rubin), got SM{get_sm_version()}")
-    if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
-        pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
+    # Same gate as TrtllmCutedslFusedFc12Mxfp8Impl.can_implement: the fused FC1+FC2
+    # kernel needs Rubin with a CuTe DSL build that has the fused FC12
+    # submodules, or SM100/SM103 with the Blackwell port's helpers.
+    sm = get_sm_version()
+    if sm == 107:
+        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
+            pytest.skip("MXFP8 on SM107 requires a CuTe DSL build with the fused FC12 kernel")
+    elif sm in (100, 103):
+        if not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+            pytest.skip("MXFP8 on SM100/SM103 requires a CuTe DSL build with the Blackwell helpers")
+        if fused_input_quant:
+            pytest.skip("Only SM107 fuses the input quantization into the op")
+    else:
+        pytest.skip(f"CuteDSL MXFP8 fused FC12 requires SM107 or SM100/SM103, got SM{sm}")
     dtype = torch.bfloat16
     skip_if_insufficient_gpu_memory(num_experts, hidden_size, intermediate_size, dtype)
 
