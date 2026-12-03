@@ -106,7 +106,8 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
+                                 update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -10132,11 +10133,19 @@ class PyExecutor:
                 table_size = getattr(text_config, "max_position_embeddings",
                                      None)
                 if table_size is not None:
+                    # As the KV cache is sized: the draft tokens of a step and
+                    # of the overlap scheduler's next step, plus extra tokens of
+                    # a one-engine drafter.
+                    draft_tokens = self.model_engine.original_max_total_draft_tokens
+                    decode_lookahead = (
+                        draft_tokens *
+                        (1 if self.disable_overlap_scheduler else 2) +
+                        get_num_extra_kv_tokens(self.model_engine.spec_config))
                     validate_mrope_positions(
                         request,
                         mrope_config,
                         table_size,
-                        self.model_engine.original_max_total_draft_tokens,
+                        decode_lookahead,
                         can_finish_disagg_on_first_token=(
                             self._can_finish_disagg_on_first_token),
                     )

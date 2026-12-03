@@ -217,11 +217,11 @@ def validate_mrope_positions(
     request: LlmRequest,
     mrope_config: Mapping[str, torch.Tensor],
     table_size: int,
-    max_draft_tokens: int,
+    decode_lookahead: int,
     *,
     can_finish_disagg_on_first_token: bool,
 ) -> None:
-    """Check all prompt axes and the furthest position a decode step may forward."""
+    """Check all prompt axes and stop decoding at the end of the rotary table."""
     # Helix decode uses global prompt positions even when this rank owns only a slice.
     prompt_length = request.total_input_len_cp
     positions = mrope_config.get("mrope_position_ids")
@@ -230,20 +230,32 @@ def validate_mrope_positions(
     else:
         lowest, highest = torch.aminmax(positions)
         first, last = int(lowest), int(highest)
+    if first < 0 or last >= table_size:
+        raise ValueError(
+            f"M-RoPE positions [{first}, {last}] of the prompt exceed the model's rotary table "
+            f"[0, {table_size}). Check the video source clock or shorten the prompt."
+        )
     needs_disagg_decode_check = request.is_generation_only_request and (
         request.py_beam_width != 1 or not can_finish_disagg_on_first_token
     )
     if request.max_new_tokens > 1 or needs_disagg_decode_check:
         delta = mrope_config.get("mrope_position_deltas")
         decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
-        # Prefill produces the first token. The final sampled token is never forwarded.
-        decode_end = decode_start + max(request.max_new_tokens - 2, 0) + max_draft_tokens
-        first, last = min(first, decode_start), max(last, decode_end)
-    if first < 0 or last >= table_size:
-        raise ValueError(
-            f"M-RoPE positions [{first}, {last}] exceed the model's rotary table "
-            f"[0, {table_size}). Check the video source clock or shorten the request."
-        )
+        # Prefill produces the first token, and the final sampled token is never forwarded.
+        # Decode forwards decode_start + max_new_tokens - 2 at most, plus the lookahead tokens.
+        fitting = table_size + 1 - decode_start - decode_lookahead
+        if decode_start < 0 or fitting < (2 if needs_disagg_decode_check else 1):
+            raise ValueError(
+                f"M-RoPE positions from {decode_start} exceed the model's rotary table "
+                f"[0, {table_size}) for the decode steps of this request. Shorten the prompt."
+            )
+        if request.max_new_tokens > fitting:
+            # As max_tokens defaults to max_seq_len - prompt_len, stop at the table's end.
+            logger.debug(
+                f"Request {request.py_request_id}: capping max_new_tokens from "
+                f"{request.max_new_tokens} to {fitting} to fit the M-RoPE rotary table."
+            )
+            request.max_new_tokens = request.py_max_new_tokens = fitting
 
 
 def mm_encoder_cache_enabled(model: nn.Module) -> bool:
