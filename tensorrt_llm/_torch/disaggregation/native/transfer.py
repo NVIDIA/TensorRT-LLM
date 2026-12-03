@@ -1649,6 +1649,7 @@ class Sender(SenderBase):
         disconnected_peer: Optional[str] = None
         disconnected_wait_s = 0.0
         timed_out_probe_peer: Optional[str] = None
+        timed_out_probe_wait_s = 0.0
         fenced_probe_outcome: Optional[list[bool]] = None
         succeeded_peers: set[str] = set()
         peer_state_generation: Optional[int] = None
@@ -1679,7 +1680,7 @@ class Sender(SenderBase):
                     is not None
                 ):
                     self._defer_disconnected_peer_locked(
-                        timed_out_probe_peer, descriptor, wait_s=self._retirement_timeout_s
+                        timed_out_probe_peer, descriptor, wait_s=timed_out_probe_wait_s
                     )
 
         with (
@@ -1749,8 +1750,12 @@ class Sender(SenderBase):
                                 timeout_ms=max(1, int(self._retirement_timeout_s * 1000)),
                                 stop_requested=lambda: self._agent_failed,
                             )
-                            fenced_during_wait = self._agent_failed
                             wait_s = max(0.0, time.monotonic() - submit_started_at)
+                            poll_slice_s = min(0.1, self._retirement_timeout_s / 2.0)
+                            fenced_during_wait = (
+                                self._agent_failed
+                                and wait_s < self._retirement_timeout_s - poll_slice_s
+                            )
                             if not completed:
                                 detail = status.last_status_str()
                         except RuntimeError as error:
@@ -1788,6 +1793,7 @@ class Sender(SenderBase):
                                 peer_state_generation = generation
                             elif not retired and member.remote_name in probed_peers:
                                 timed_out_probe_peer = member.remote_name
+                                timed_out_probe_wait_s = wait_s
                             break
                         succeeded_peers.add(member.remote_name)
                         peer_state_generation = generation
@@ -6876,6 +6882,7 @@ class TransferWorker:
                                 sender._deferred_remote_agents.pop(name, None)
                                 sender._loaded_remote_agents.add(name)
                                 getattr(sender, "_peer_rebuild_descriptors", {}).pop(name, None)
+                                getattr(sender, "_peer_load_failures", {}).pop(name, None)
                         descriptor = bytes(agent.get_local_agent_desc())
                         check_deadline()
                     except Exception:
