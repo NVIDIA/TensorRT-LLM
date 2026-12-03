@@ -404,20 +404,24 @@ PROJECTION_CUTE_DSL_ROWS = 256
 
 
 def projection_backends(rows: int, allowed_backends: tuple[str, ...]) -> tuple[str, ...]:
-    """The MXFP8 GEMM candidates of a ``rows``-row projection (``PROJECTION_CUTE_DSL_ROWS``)."""
-    if rows <= PROJECTION_CUTE_DSL_ROWS:
-        kept = tuple(backend for backend in allowed_backends if backend != "flashinfer_cutlass")
-        if (
-            12 <= rows <= PROJECTION_CUTE_DSL_ROWS
-            and "cutedsl_dense" in kept
-            and "cutedsl_splitk" not in kept
-            and get_sm_version() in (100, 103)
-            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
-        ):
-            kept = (*kept, "cutedsl_splitk")
-        if kept:
-            return kept
-    return allowed_backends
+    """Filter ``allowed_backends`` for a ``rows``-row projection (``PROJECTION_CUTE_DSL_ROWS``).
+
+    Never injects backends absent from ``allowed_backends``: omits ``flashinfer_cutlass`` for
+    decode-sized steps and retains ``cutedsl_splitk`` only for eligible SM100/SM103 low-M steps
+    when determinism is not forced.
+    """
+    allow_splitk = (
+        12 <= rows <= PROJECTION_CUTE_DSL_ROWS
+        and get_sm_version() in (100, 103)
+        and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+    )
+    kept = tuple(
+        backend
+        for backend in allowed_backends
+        if not (rows <= PROJECTION_CUTE_DSL_ROWS and backend == "flashinfer_cutlass")
+        and not (not allow_splitk and backend == "cutedsl_splitk")
+    )
+    return kept or allowed_backends
 
 
 def mxfp8_query_gemm(
@@ -1284,9 +1288,11 @@ def _run_grouped_output_mxfp8(
 class GroupedOutputMXFP8Runner(TunableRunner):
     """AutoTuner runner for the grouped MXFP8 O-A projection with Fast Epilogue v2."""
 
+    # Tune independently per rank (no collectives inside choose_one, safe under attention DP where
+    # ranks may take different output paths) and merge winners via agree_mxfp8_tactics().
     tuning_config = TuningConfig(
         cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
-        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
         build_strategy=BuildStrategy.SHARED,
     )
     kernel_cache: ClassVar[dict] = _COMPILED
@@ -1515,6 +1521,8 @@ def dense_mxfp8_gemm(
         )
     ):
         raise ValueError("CSA2 dense MXFP8 GEMM got an unsupported input")
+    if early_pdl and early_pdl_mode not in (1, 2):
+        raise ValueError(f"early_pdl_mode must be 1 or 2, got {early_pdl_mode}")
     epdl_mode = early_pdl_mode if early_pdl else 0
     key = _dense_key(
         activation.device,

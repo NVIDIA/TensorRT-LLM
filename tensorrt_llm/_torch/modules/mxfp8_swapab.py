@@ -430,11 +430,10 @@ class MXFP8SwapABGemmRunner(TunableRunner):
         return list(range(len(_TILE_CONFIGS)))
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
+        if not _valid_mxfp8_inputs(self.output_dtype, inputs):
+            raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         if tactic == -1:
-            valid_tactics = self.get_valid_tactics(inputs, None)
-            if not valid_tactics:
-                raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
-            tactic = valid_tactics[0]
+            tactic = 0
         elif not (0 <= tactic < len(_TILE_CONFIGS)):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         act, act_scale, weight, weight_scale = inputs
@@ -524,6 +523,8 @@ class MXFP8DenseCuTeDSLRunner(TunableRunner):
         return valid
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
+        if not _valid_mxfp8_inputs(self.output_dtype, inputs):
+            raise ValueError("Unsupported inputs or tactic for the MXFP8 Dense CuTe DSL GEMM")
         if tactic == -1:
             valid_tactics = self.get_valid_tactics(inputs, None)
             if not valid_tactics:
@@ -597,6 +598,10 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
         return valid
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
+        if os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
+            raise ValueError("MXFP8 Split-K CuTe DSL GEMM is disabled when FORCE_DETERMINISTIC=1")
+        if not _valid_mxfp8_inputs(self.output_dtype, inputs):
+            raise ValueError("Unsupported inputs or tactic for the MXFP8 Split-K CuTe DSL GEMM")
         if tactic == -1:
             valid_tactics = self.get_valid_tactics(inputs, None)
             if not valid_tactics:
@@ -605,11 +610,16 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
         elif not (0 <= tactic < len(_SPLITK_CONFIGS)):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Split-K CuTe DSL GEMM")
         act, act_scale, weight, weight_scale = inputs
+        cfg = _SPLITK_CONFIGS[tactic]
+        k = act.shape[1]
+        n = weight.shape[0]
+        if k % 128 != 0 or n % 128 != 0 or k // 128 < cfg.split_k:
+            raise ValueError("Unsupported inputs or tactic for the MXFP8 Split-K CuTe DSL GEMM")
         return _run_cutedsl_mxfp8_gemm(
             act,
             act_scale.view(torch.uint8),
             weight,
             weight_scale.view(torch.uint8),
-            _SPLITK_CONFIGS[tactic],
+            cfg,
             cache=self.kernel_cache,
         )

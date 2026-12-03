@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 from dataclasses import dataclass
 
 import torch
@@ -140,6 +141,19 @@ _STATIC_MXFP8_SF_RING: dict[tuple[int, int, int], list] = {}
 _ZERO_SF_MAX_TOKENS = 256
 
 
+def _acquire_mxfp8_ring_slot(entry: list) -> torch.Tensor | None:
+    """Return an unreferenced slot from the 2-slot ring (rotating ping-pong order), or None if
+    callers still retain references to both slots."""
+    idx = entry[2]
+    for offset in (0, 1):
+        slot = idx ^ offset
+        # Refcount == 2 means only ``entry[slot]`` and the getrefcount call argument hold it.
+        if sys.getrefcount(entry[slot]) == 2:
+            entry[2] = slot ^ 1
+            return entry[slot]
+    return None
+
+
 def _get_mxfp8_scale_buffer(m: int, hidden: int, device: torch.device) -> torch.Tensor:
     sf_row_bytes = hidden // 32
     padded_rows = pad_up(m, 128)
@@ -156,9 +170,9 @@ def _get_mxfp8_scale_buffer(m: int, hidden: int, device: torch.device) -> torch.
                 0,
             ]
         if entry is not None:
-            sf = entry[entry[2]]
-            entry[2] ^= 1
-            return sf
+            sf = _acquire_mxfp8_ring_slot(entry)
+            if sf is not None:
+                return sf
     sf = torch.empty((nbytes,), dtype=torch.uint8, device=device)
     sf[(m // 128) * 128 * sf_row_bytes :].zero_()
     return sf

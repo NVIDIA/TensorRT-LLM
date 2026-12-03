@@ -302,14 +302,17 @@ def test_fp8_query_gemm_tma_pad_and_autotuner_bitwise(monkeypatch, with_amax):
         m, k, dtype=torch.float8_e4m3fn, device=activation.device
     )
     act_padded.copy_(activation)
+    quant_q, q_backed = alloc_tma_padded(
+        m, heads * 512, dtype=torch.float8_e4m3fn, device=activation.device
+    )
+    if torch.cuda.get_device_capability() == (10, 3):
+        assert act_backed == 64 and q_backed == 64
+    else:
+        assert act_backed == m and q_backed == m
     if act_backed > m:
         torch.empty((0,), dtype=torch.uint8, device=activation.device).set_(
             act_padded.untyped_storage(), 0, (act_backed, k)
         )[m:].fill_(0x7F)
-
-    quant_q, q_backed = alloc_tma_padded(
-        m, heads * 512, dtype=torch.float8_e4m3fn, device=activation.device
-    )
     padded_inputs = (act_padded, activation_scale, weight, weight_scale, alpha, positions, cos_sin)
 
     tuner = AutoTuner()

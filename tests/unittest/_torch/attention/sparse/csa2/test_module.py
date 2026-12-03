@@ -3790,6 +3790,7 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
         ).float()
     )
     weight_scale = mxfp8_weight_scale(scale)
+    assert weight_scale is not None
     cos_sin = (torch.rand(256, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
     output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
     positions = torch.randint(0, 256, (rows,), device="cuda", dtype=torch.int32, generator=gen)
@@ -3813,7 +3814,7 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
             unswizzle(expected_scale.view(sf_rows, -1))[:rows],
         ), tactic
 
-    # Full AutoTuner selection + CUDA graph replay.
+    # Full AutoTuner selection + CUDA graph replay (assert capture reuses the tuned tactic).
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
     tuned_q, tuned_sf = grouped_output_mxfp8(
@@ -3828,6 +3829,27 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
         tune=True,
     )
     assert torch.equal(tuned_q.view(torch.uint8), expected.view(torch.uint8))
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        dense_mxfp8_gemm,
+    )
+
+    hit, _, tuned_tactic, _ = tuner.profiling_cache.search_cache(
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        [runner],
+        tuple(t.shape for t in runner_inputs),
+        runner.tuning_config,
+        apply_map_to_tuning_buckets=False,
+    )
+    assert hit and tuned_tactic != -1
+    captured_tactics: list[int] = []
+    orig_forward = GroupedOutputMXFP8Runner.forward
+
+    def record_forward(self, inputs, *, tactic=-1):
+        captured_tactics.append(tactic)
+        return orig_forward(self, inputs, tactic=tactic)
+
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "forward", record_forward)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         cap_q, cap_sf = grouped_output_mxfp8(
@@ -3841,6 +3863,7 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
             prequantized=(quantized, scales),
             tune=False,
         )
+    assert captured_tactics == [tuned_tactic]
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(cap_q.view(torch.uint8), expected.view(torch.uint8))
@@ -3848,3 +3871,14 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
         unswizzle(cap_sf.view(sf_rows, -1))[:rows],
         unswizzle(expected_scale.view(sf_rows, -1))[:rows],
     )
+
+    # Reject invalid early_pdl_mode before cache lookup even when early_pdl=False is already cached.
+    w_dense = weight[0].contiguous()
+    ws_dense = weight_scale.reshape(groups, -1)[0].contiguous()
+    a_dense = quantized[0].contiguous()
+    as_dense = scales.reshape(groups, -1)[0].contiguous()
+    dense_mxfp8_gemm(a_dense, as_dense, w_dense, ws_dense, alpha, early_pdl=False)
+    with pytest.raises(ValueError, match="early_pdl_mode"):
+        dense_mxfp8_gemm(
+            a_dense, as_dense, w_dense, ws_dense, alpha, early_pdl=True, early_pdl_mode=0
+        )

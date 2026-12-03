@@ -8,6 +8,7 @@ the Blackwell backends at BF16 rounding boundaries; its accuracy contract is the
 tolerance against dequantized operands, rather than equality to another backend's output bytes.
 """
 
+import os
 from functools import lru_cache
 from typing import ClassVar
 
@@ -366,23 +367,20 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
         if tactic == -1:
-            for backend, runner in self.runners.items():
+            for runner in self.runners.values():
                 supported = (
-                    bool(runner.get_valid_tactics(inputs, None))
-                    if backend
-                    in (
-                        "cutedsl_swap_ab",
-                        "cutedsl_dense",
-                        "cutedsl_splitk",
-                        "trtllm_cutlass",
-                        "cutedsl_sm107",
-                    )
-                    else runner._supports(inputs)
+                    runner._supports(inputs)
+                    if isinstance(runner, FlashInferMXFP8GemmRunner)
+                    else bool(runner.get_valid_tactics(inputs, None))
                 )
                 if supported:
                     return runner(inputs, tactic=-1)
             raise ValueError("No allowed MXFP8 GEMM backend supports these inputs")
         backend, sub_tactic = tactic
+        if backend == "cutedsl_splitk" and os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
+            # A profiling cache written without determinism must not launch non-deterministic
+            # Split-K under FORCE_DETERMINISTIC=1; fall back to an allowed deterministic backend.
+            return self.forward(inputs, tactic=-1)
         return self.runners[backend](inputs, tactic=sub_tactic)
 
 

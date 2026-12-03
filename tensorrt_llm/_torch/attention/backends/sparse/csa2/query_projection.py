@@ -543,9 +543,11 @@ def _run_fp8_query_gemm(
 class FP8QueryGemmRunner(TunableRunner):
     """AutoTuner runner for the fused MXFP8 Q-B + GPT-J RoPE + FP8 output GEMM."""
 
+    # Tune independently per rank so attention-DP ranks that take different Q branches never stall
+    # on host collectives inside choose_one; agree_mxfp8_tactics() merges winners after warmup.
     tuning_config = TuningConfig(
         cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
-        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
         build_strategy=BuildStrategy.SHARED,
         inputs_pre_hook=_zero_positions_pre_hook,
     )

@@ -993,6 +993,12 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 and (out_fp4_tensor is None or out_scale_tensor is None)):
             raise ValueError(
                 "NVFP4 output requires out_fp4_tensor and out_scale_tensor")
+        if cutlass.const_expr(self.nvfp4_out
+                              and isinstance(c_tensor.shape[1], int)
+                              and c_tensor.shape[1] % 16 != 0):
+            raise ValueError(
+                f"NVFP4 output requires N divisible by 16, got {c_tensor.shape[1]}"
+            )
         if cutlass.const_expr(self.use_ultra96 and get_sm_version() != 103):
             raise RuntimeError(
                 "use_ultra96 requires SM103 (GB300); unsupported on SM%d" %
@@ -2572,7 +2578,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             1] + subtile * self.epi_tile_n
         values = cute.make_tensor(rC.iterator,
                                   cute.make_layout(self.epi_tile_n))
-        blocks16 = width * groups // 16
+        # CUTLASS 128x4 swizzled scale layout pads the 16-column block count up to a multiple of 4.
+        blocks16 = (width * groups // 16 + 3) // 4 * 4
         valid_row = row < mC.shape[0]
         valid_sf_row = row < (mC.shape[0] + 127) // 128 * 128
         inv_6 = out_a_gs * cutlass.Float32(1.0 / 6.0)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -293,8 +294,20 @@ class DeepseekV41Attention(nn.Module):
         )
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
+        splitk_backends = (
+            [*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk"]
+            if projection_quantization == "mxfp8"
+            and get_sm_version() in (100, 103)
+            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+            else None
+        )
         self.wq_a = Linear(
-            hidden_size, q_lora_rank, bias=False, dtype=torch.bfloat16, quant_config=quant_config
+            hidden_size,
+            q_lora_rank,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=quant_config,
+            mxfp8_allowed_backends=splitk_backends,
         )
         self.wq_b = Linear(
             q_lora_rank,
@@ -306,7 +319,12 @@ class DeepseekV41Attention(nn.Module):
             quant_config=quant_config,
         )
         self.wkv = Linear(
-            hidden_size, head_dim, bias=False, dtype=torch.bfloat16, quant_config=quant_config
+            hidden_size,
+            head_dim,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=quant_config,
+            mxfp8_allowed_backends=splitk_backends,
         )
         self.q_norm = RMSNorm(hidden_size=q_lora_rank, eps=eps, dtype=torch.bfloat16)
         self.kv_norm = RMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
@@ -370,7 +388,7 @@ class DeepseekV41Attention(nn.Module):
                 and mapping.tp_size == 1
                 and hidden_size == 5120
                 and num_groups * o_lora_rank == 8192
-                else None
+                else splitk_backends
             ),
         )
         self.rotary_emb = RotaryEmbedding(
