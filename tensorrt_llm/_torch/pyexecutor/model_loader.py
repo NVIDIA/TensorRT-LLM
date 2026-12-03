@@ -417,6 +417,23 @@ def validate_encoder_decoder_tp_scope(model_config: ModelConfig) -> None:
             f"attn_backend='{model_config.attn_backend}'.")
 
 
+def validate_confidence_scheduling_support(
+        model: torch.nn.Module,
+        spec_config: Optional[DecodingBaseConfig]) -> None:
+    """Reject DSpark confidence scheduling for a constructed target that does
+    not declare ragged verification, before its weights are allocated."""
+    if not getattr(spec_config, "enable_confidence_scheduling", False):
+        return
+    # Declaring it is optional for every model class, so absence means it is
+    # not validated.
+    declared = getattr(model, "supports_ragged_verification", None)
+    if declared is None or not declared(model.model_config):
+        raise ValueError(
+            "DSpark confidence scheduling is not validated for "
+            f"{type(model).__name__} with this speculative configuration; set "
+            "speculative_config.enable_confidence_scheduling=False")
+
+
 def release_localized_moe_weights(model: torch.nn.Module) -> None:
     """Unmap every die-local MoE weight bank (MEGAMOE_UGPU_LAYOUT) under ``model``.
 
@@ -983,12 +1000,10 @@ def _load_checkpoint_into_model(
         with timing_metric(preparation_metric.value, metrics):
             weights = checkpoint_loader.load_weights(checkpoint_dir,
                                                      **load_weights_kwargs)
-        # When using MX, it may have already loaded the weights in
-        # ``load_weights()``. So it can skip the weight copy below.
-        # MX indicate weights to be preloaded successfully by returning
-        # `weights` as empty. It does not yet support draft model.
-        if (weights or is_draft_model
-                or not mx_loading.is_mx_weights_preloaded(checkpoint_loader)):
+        # A target loader can populate the model directly and return no tensors.
+        # Separate draft checkpoints still go through the model's draft loader.
+        if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
+        ):
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),
@@ -1572,6 +1587,7 @@ class ModelLoader:
         self._model_in_load = model
 
         validate_lm_head_output_dtype(model, self.llm_args.lm_head_output_dtype)
+        validate_confidence_scheduling_support(model, self.spec_config)
 
         # raise error when the built model cannot load the checkpoint as is
         _check_post_init_model_compat(model, load_format, checkpoint_loader)

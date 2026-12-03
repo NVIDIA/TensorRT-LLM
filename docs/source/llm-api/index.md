@@ -133,7 +133,7 @@ The `py_executor` property contains the timed scopes in `create_py_executor()`, 
 | `speculative_decoding_resource_manager_creation_seconds` | Construct the speculative-decoding resource manager. |
 | `speculative_drafter_creation_seconds` | Construct the speculative drafter. |
 | `initial_py_executor_creation_seconds_for_kv_cache_estimation` | Construct the temporary PyExecutor for KV cache capacity estimation, which includes the initial model engine warmup. |
-| `kv_cache_capacity_configuration_seconds` | Determine final KV cache capacity from the temporary executor and available memory. |
+| `kv_cache_capacity_configuration_seconds` | Profile an eligible multimodal encoder before temporary executor allocation, then determine final KV cache capacity from the temporary executor and available memory. Includes both profiling phases when the encoder probe runs. |
 | `final_kv_cache_creation_seconds` | Construct the final KV cache retained for serving. |
 | `final_py_executor_creation_seconds` | Using the final KV cache, construct the final PyExecutor retained for serving, which includes the final model engine warmup. |
 | `worker_start_seconds` | Start the final PyExecutor worker. |
@@ -523,3 +523,27 @@ mpirun -n 1 --oversubscribe --allow-run-as-root python my_llm_task.py
 ```
 
 This command can help avoid related runtime issues.
+
+### Multi-node hanging in OpenMPI TCP broadcast on multi-NIC hosts
+
+When launching multi-node MPI jobs with OpenMPI `--mca pml ob1 --mca btl self,tcp` on hosts that expose multiple IP interfaces (such as secondary RoCE or InfiniBand interfaces shared with RDMA traffic), OpenMPI establishes TCP connections across all active IP interfaces by default and stripes large rendezvous `MPI_Bcast` payloads (above `btl_tcp_eager_limit`, 64 KiB by default, e.g., large multimodal or long-context request broadcasts in `safe_broadcast`) across every interface. An MTU mismatch, asymmetric routing (`rp_filter=1`), or congestion on any secondary interface can stall large broadcasts while small eager messages continue to pass.
+
+Pin both OpenMPI TCP data-plane and out-of-band control traffic (PRRTE in Open MPI 5.x, ORTE in Open MPI 4.x) to the node's management or pod interface (avoid hardcoding an interface name across clusters with different NIC naming):
+
+```bash
+mpirun ... \
+  --mca pml ob1 \
+  --mca btl self,tcp \
+  --mca btl_tcp_if_include <mgmt_interface> \
+  --mca oob_tcp_if_include <mgmt_interface>
+```
+
+Equivalently, export the matching MCA environment variables before `mpirun` starts:
+
+```bash
+export OMPI_MCA_btl_tcp_if_include=<mgmt_interface>
+# Open MPI 5.x (PRRTE):
+export PRTE_MCA_oob_tcp_if_include=<mgmt_interface>
+# Open MPI 4.x (ORTE):
+export OMPI_MCA_oob_tcp_if_include=<mgmt_interface>
+```

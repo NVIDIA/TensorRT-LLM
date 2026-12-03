@@ -953,9 +953,8 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
         """Use the Python transceiver for hybrid-state transfers."""
         return "PYTHON"
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
@@ -967,6 +966,13 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
                                            quant_config=quant_config)
         return recurrent_state_spec_from_mamba_params(params,
                                                       conv_sections="x_b_c")
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the cache manager that holds the Mamba2 state."""
+        from ..modules.mamba.cache_manager import NemotronHybridCacheManager
+
+        return NemotronHybridCacheManager
 
     @staticmethod
     def lora_config(model_dir: str):

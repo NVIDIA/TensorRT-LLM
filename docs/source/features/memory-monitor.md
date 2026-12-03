@@ -28,8 +28,8 @@ The memory monitor is a prototype and its report format may change.
 
 | Value | Mode | What it does |
 |---|---|---|
-| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- once the executor has started. Nothing is recorded during startup or serving, and nothing is installed process-wide. |
-| `1` (or `full`) | full | Also records startup and reports when it finishes, compares later reports with that point, installs process-wide hooks so that errors from background threads and logged errors are reported too (see [Hooks](#hooks-installed-in-full-mode)), and enables periodic reports and, with a runtime-control key, `GET /memory_report`. |
+| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- once the executor has started. PyTorch allocator failures capture a snapshot by default. |
+| `1` (or `full`) | full | Also records startup and reports when it finishes, compares later reports with that point, installs process-wide hooks so that errors from background threads and logged errors are reported too (see [Hooks](#hooks-installed-by-the-monitor)), and enables periodic reports and, with a runtime-control key, `GET /memory_report`. |
 | `0` (or `off`) | off | No reports are produced on their own. |
 
 ```yaml
@@ -61,7 +61,7 @@ TLLM_MEM_MONITOR=1 trtllm-serve <model> ...
 ```
 
 Out-of-memory errors are reported whether they fail in PyTorch or in native
-code such as NCCL, cuBLAS or TensorRT-LLM's own C++ pools. In the default
+code such as NCCL, cuBLAS or TensorRT-LLM's own C++ pools. Component rows require a matching PyTorch fault-time snapshot. In the default
 mode the error must reach the executor's own error handling: a request that
 fails, an executor loop that crashes, or a wakeup that cannot restore memory.
 Full mode also reports an error raised on a background thread or logged at
@@ -76,9 +76,9 @@ which memory ran out -- CUDA's generic `out of memory`, NCCL's
 `unhandled cuda error`, the KV cache manager's `CuOOMError` -- counts as one
 only when the device is nearly full.
 
-In the default mode a report has every row, but no breakdown by startup step
-and no comparison with warmup: both need startup to be recorded, which only
-the full mode does. With `TLLM_MEM_MONITOR=1` each worker process also
+In the default `oom` mode, a captured OOM report shows GPU memory usage by
+component. Full mode also records startup, so it can break down usage by
+startup step and compare it with warmup. With `TLLM_MEM_MONITOR=1` each worker process also
 reports:
 
 * once startup has finished, including warmup and CUDA graph capture;
@@ -93,7 +93,7 @@ them, on every rank -- the LLM API raises the level for rank 0 only.
 |---|---|---|---|
 | `mode` | `off`, `oom` (default), `full`; YAML's unquoted `off`/`on` and `0`/`1` are read as `off`/`full` | `TLLM_MEM_MONITOR` | `0`, `off`, `false`, `no`; `oom`; `1`, `full`, `on`, `true`, `yes`. An unrecognised value is reported once and the default is used. |
 | `ranks` | list of ranks that report, each below the job's world size; default all ranks | `TLLM_MEM_MONITOR_RANKS` | ranks and ranges, e.g. `0,4` or `0-3,8`, from 0 to 65535; a filter that selects none of the job's ranks is reported and ignored |
-| `oom_report_interval_s` | minimum seconds between two out-of-memory reports, 0 to 604800, default 60; a retry loop that fails repeatedly produces one report per interval | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
+| `oom_report_interval_s` | minimum seconds between fault-time reports, 0 to 604800, default 60; missing-snapshot notices are throttled separately | `TLLM_MEM_MONITOR_OOM_INTERVAL` | seconds, 0 to 604800 |
 | `report_dir` | directory that also receives each startup, periodic and out-of-memory report as its own file, in every mode except `off`; reports asked for with `LLM.get_memory_report()` or `GET /memory_report` are returned, not written; see [Report files](#report-files) | `TLLM_MEM_MONITOR_DIR` | directory path |
 | `periodic_report_interval_s` | full mode only: report every this many seconds while serving, to watch memory that grows slowly; 1 to 604800 | `TLLM_MEM_MONITOR_INTERVAL` | seconds, 0 to 604800; `0` turns periodic reports off, and a value between 0 and 1 uses 1 |
 | `record_stacks` | full mode only: `true` records the allocating Python stack of every live PyTorch block, so that the "PyTorch, unattributed" row is broken down by the code that allocated it. Needs PyTorch's native allocator. Slows PyTorch allocations; turn it on to reproduce a problem, not in production. Recording starts once startup has completed and stops when that executor shuts down. | `TLLM_MEM_MONITOR_STACKS` | `1`/`0` |
@@ -113,7 +113,10 @@ one shuts down.
 
 With `report_dir` set, the directory is created readable by its owner only
 (mode 0700) and each report file likewise (0600). Each report goes to its own
-file, named by rank, process, UTC time and tag. Each process keeps the
+file, named by rank, process, UTC time and tag. Startup and periodic reports
+are single JSON records, logged on one line and saved as JSON Lines
+(`.jsonl`, one record per file). OOM reports, including a startup failure
+classified as OOM, are logged and saved as readable text (`.log`). Each process keeps the
 newest 100 periodic reports it wrote and deletes older ones; files from
 earlier processes are left alone. Logs from
 several ranks interleave and are often cut short when a job dies; the files
@@ -121,10 +124,11 @@ survive. A directory that cannot be written is reported once, and reports are
 then only logged. Use a directory of your own, for example
 `TLLM_MEM_MONITOR_DIR=$HOME/memory-reports`.
 
-### Hooks installed in full mode
+### Hooks installed by the monitor
 
-The default `oom` mode installs nothing process-wide. In full mode, arming
-the monitor installs three hooks:
+When snapshots are enabled in the default `oom` mode, the PyTorch OOM observer
+is the only hook the monitor attaches. In full mode, arming the monitor
+installs three hooks:
 
 * a `threading.excepthook` that reports a thread dying of an out-of-memory
   error and then calls the previously installed hook;
@@ -141,7 +145,7 @@ cannot detach an observer, so it stays attached and is made inert.
 
 ## Asking for a report
 
-`LLM.get_memory_report()` (also on `AsyncLLM`) returns one entry per rank,
+`LLM.get_memory_report()` (also on `AsyncLLM`) returns one JSON-compatible dictionary per rank,
 rank 0 first, in every mode. Under the default MPI executor the other ranks
 send their reports only in full mode; otherwise their entries say that they
 were not gathered.
@@ -152,7 +156,56 @@ from tensorrt_llm import LLM
 with LLM(model="Qwen/Qwen2-0.5B-Instruct") as llm:
     llm.generate(["Hello"])
     for report in llm.get_memory_report():
-        print(report)
+        if report["status"] == "ok":
+            print(report["rank"], report["groups"].get("kv_cache"))
+        else:
+            print(report["rank"], report["reason"])
+```
+
+The HTTP response contains the same records in its `reports` array. A successful
+record includes the rank, PID, CUDA device, sampling start time (`timestamp_ns`, integer
+nanoseconds since the Unix epoch), byte counts by group, allocator readings,
+component entries and checks. To preserve the exact timestamp, use a JSON
+parser that supports 64-bit integers.
+Group identifiers such as `kv_cache` and `weights` are independent of the display
+labels. All numeric memory measurements are in bytes, including pool sizes,
+startup plan and step readings, and signed changes.
+A non-OOM `startup_failed` JSON record includes the failed step in `failed_stage`
+when available, with `free_after` set to null. Startup OOM reports use text
+(`.log` on disk). On-demand and periodic records always set `failed_stage` to null.
+`startup_steps` is null when steps were not collected and an empty list when
+collection found no steps. `residual_is_negative` flags an accounting disagreement.
+`residual_is_upper_bound` identifies an upper-bound residual.
+Missing measurements are null or absent; zero is a measured value.
+When NVML cannot measure this process, `process_used_bytes` is null and
+`accounted_bytes_is_upper_bound` identifies the device-wide fallback.
+An unavailable rank has `status: "unavailable"` and a `reason`. Consumers that
+previously parsed a text report should read these fields directly.
+
+For example, a TP=2 server in full mode could return the following records.
+This excerpt shows two groups per rank with illustrative byte counts.
+
+```json
+{
+  "reports": [
+    {
+      "rank": 0,
+      "status": "ok",
+      "groups": {
+        "weights": 17179869184,
+        "kv_cache": 32212254720
+      }
+    },
+    {
+      "rank": 1,
+      "status": "ok",
+      "groups": {
+        "weights": 17179869184,
+        "kv_cache": 32212254720
+      }
+    }
+  ]
+}
 ```
 
 Outside full mode, the report has no startup-step
@@ -203,8 +256,9 @@ step:
 
 ```text
 === TensorRT-LLM GPU memory monitor: out_of_memory ===
-  pid=858 rank=1 device=1
   OUT OF MEMORY: PyTorch could not allocate 73.41 GiB on device 1 (device free 72.13 GiB; PyTorch may use up to 91.93 GiB; PyTorch held 19.74 GiB live, 19.77 GiB reserved). Error: [TRT-LLM] [E] [_torch][RANK 1] Encountered an error in forward function: CUDA out of memory. Tried to allocate 73.41 GiB. GPU 1 has a total capacity of 178.39 GiB of which 72.13 GiB is free. Including
+  pid=858 rank=1 device=1
+  PyTorch allocator snapshot at OOM (device 1): ...
   This process uses 106.08 GiB of 178.39 GiB (other processes 0.18 GiB, free 72.13 GiB).
 
                                       size   share   since warmup
@@ -248,7 +302,8 @@ pool, followed by consistency checks between independent readings.
     CUDA IPC buffers (such as the custom allreduce workspace and the TP peer
     buffers of the low-latency all-gather and sharded sampling), NVLS and
     multicast workspaces (including the fused GEMM+allreduce one),
-    symmetric-memory allreduce workspaces, MNNVL buffers, DeepEP buffers,
+    symmetric-memory buffers (allreduce workspaces and MegaMoE symmetric
+    staging/profiling buffers), MNNVL buffers, DeepEP buffers,
     userbuffers (the torch.compile allreduce buffers, at their registered,
     multicast-rounded size) and Ulysses all-to-all slots.
   * *CUDA and library overhead* is what no component accounts for: the CUDA
@@ -284,6 +339,29 @@ While parts of the runtime are released with `LLM.release()`, the rows show
 only memory that is resident, and one line lists what is released and returns
 on resume.
 
+Both default and full monitoring capture the PyTorch allocator on failure
+after the executor is armed. Set `TLLM_MEM_MONITOR_OOM_SNAPSHOT=0` before
+startup to disable this capture. A matching OOM report includes the failed device's live
+and reserved bytes, largest live block, and up to eight allocation sites by
+live bytes. Enable full mode and `TLLM_MEM_MONITOR_STACKS=1` to identify allocation sites;
+blocks without frames are grouped together. The same allocator snapshot
+feeds weight attribution and the PyTorch pool breakdown. The observer also
+samples device/process usage, registered KV pools and native buffer ledgers
+before returning to the failing allocation. The component and driver reads
+are sequential; other threads and processes can still change memory during
+collection. The resulting report is frozen before exception unwinding and
+published only if the failure reaches error handling.
+
+The snapshot runs synchronously for allocator failures, including failures
+the application catches and recovers from. It temporarily uses host memory
+and can delay exception delivery. The observer retains up to eight recent device and size pairs for 30 seconds.
+An error receives a snapshot only when its reported device and rounded size identify
+one failure. Repeated indistinguishable failures withhold attribution for that key.
+If capacity is exceeded, matching pauses until evicted evidence expires.
+If there is no matching snapshot (including non-PyTorch OOMs
+and disabled capture), the report gives the error and marks the fault-time
+data unavailable. It does not substitute later component readings.
+
 ## Limitations
 
 * **Out-of-memory errors during startup are not reported in the default
@@ -296,8 +374,7 @@ on resume.
   `--pid=host`) NVML lists host PIDs, and the report falls back to the whole
   device's usage, marked as an upper bound. Other processes' memory on the
   same GPU then shows up in *CUDA and library overhead*.
-* **No comparison with warmup in the default mode.** The rows and the total
-  are the same, but *since warmup*, the startup plan and the split of the
+* **No comparison with warmup in the default mode.** For a matching capture, *since warmup*, the startup plan and the split of the
   overhead row by startup step need `TLLM_MEM_MONITOR=1`.
 * **NCCL communicator memory is measured, not read from NCCL.** The row is
   the drop in the device's free memory across `ncclCommInitRank`, so memory
@@ -324,10 +401,10 @@ on resume.
 
 ## Cost
 
-In the default `oom` mode nothing is installed process-wide and no work is
-done while serving until an error reaches the executor's error handling. When startup completes, the process's memory pools are classified
-once, which walks the Python heap (about 100 ms per million objects), so
-that a later report does not have to. With `TLLM_MEM_MONITOR=1`, allocation
+In the default `oom` mode, only a failed PyTorch allocation triggers the OOM
+observer. At the end of startup, the monitor classifies the process's memory
+pools once. This walks the Python heap (about 100 ms per million objects)
+so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`, allocation
 history is recorded during startup only. Neither mode adds work to the
 executor loop. Building one report took 10 to 32 ms on H100 serving
 Llama-3.1-8B at TP=2; `LLM.get_memory_report()` in full mode took 113 to
