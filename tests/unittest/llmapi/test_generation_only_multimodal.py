@@ -254,6 +254,20 @@ def test_text_only_does_not_require_mrope(llm):
     assert submit(llm, ctx_input, replace(ctx_reply, request_type="generation_only")) is None
 
 
+def test_generation_first_decides_from_carried_media(llm):
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+
+    # No context state is relayed under generation_first, so text with a
+    # literal placeholder arrives as token IDs without spans.
+    gen_first = DisaggregatedParams(
+        request_type="generation_only", schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+    )
+    assert submit(llm, [1, 91, 2], gen_first) is None
+    # Relayed context_first IDs without spans may hold an older worker's media.
+    with pytest.raises(ValueError, match="portable mRoPE"):
+        submit(llm, [1, 91, 2], DisaggregatedParams(request_type="generation_only"))
+
+
 def test_media_without_cache_identity_gets_private_salt(llm):
     from tensorrt_llm.inputs.multimodal import (
         MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
