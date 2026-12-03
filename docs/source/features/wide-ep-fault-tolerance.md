@@ -27,9 +27,10 @@ reason, but not all of them: see [Limitations](#limitations) for what it checks 
   the [Wide-EP example](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep)).
 - DeepSeek-V3 or DeepSeek-R1 (`DeepseekV3ForCausalLM`) as a BF16 or NVFP4 checkpoint with the Cutlass MoE backend, or
   NVFP4 with `backend: CUTEDSL`, or Qwen3-235B-A22B (`Qwen3MoeForCausalLM`) as an NVFP4 checkpoint with the Cutlass
-  MoE backend, tested on one node of 4 GPUs (rank loss and rejoin). With another MoE backend, backend selection falls
-  back to Cutlass and logs a warning that names fault tolerance and the reason. Other quantizations, FP8 among them,
-  are rejected when the model loads.
+  MoE backend, or MiniMax-M3 (`MiniMaxM3SparseForCausalLM`) with the Cutlass MoE backend. CI tests Qwen3-235B-A22B
+  and MiniMax-M3.1-Flash with its standalone DSpark drafter on one node of 4 GPUs (rank loss and rejoin). With another
+  MoE backend, backend selection falls back to Cutlass and logs a warning that names fault tolerance and the reason.
+  Other quantizations, FP8 among them, are rejected when the model loads.
 - Attention DP with tensor and expert parallelism over all ranks, `NVLinkOneSided` MoE communication, EPLB, KV cache
   manager V2 with its default block commits (a manager that overrides `KVCacheManagerV2.try_commit_blocks` is
   rejected, because a step's block commits wait until the step is accepted), the overlap scheduler, speculative
@@ -85,7 +86,7 @@ load.
    and `TLLM_FAULT_TOLERANCE_RENDEZVOUS`, a `host:port` of node 0 that every node reaches, with a free port outside the
    ephemeral port range. Keep the secret out of the command line, where other users can read it.
 2. Size `/dev/shm` on every node for the host weights. With static EPLB, a node keeps the experts of one other node,
-   about 46 GB for DeepSeek-R1 NVFP4 on 8 nodes. With online EPLB, it keeps every routed expert, about 368 GB.
+   about 46 GB for DeepSeek-R1 NVFP4 on 8 nodes. With online EPLB, it keeps every routed expert, about 366 GiB (peak measured).
 3. On node 0's host, start `trtllm-llmapi-launch` once per node with `mpirun --enable-recovery` of Open MPI 5, which
    the release container provides. A launch by `srun` of several tasks is rejected, unlike the one-task step that
    returns a lost node (see [Returning a lost node](#returning-a-lost-node)). On Slurm, run `mpirun` in a
@@ -142,11 +143,18 @@ node's ranks are not in the deployment (check `--rejoin-node`, `--nodes` and the
 ## Requests, health and monitoring
 
 - Requests in flight on the surviving ranks continue by recompute and keep their streamed tokens. A request in flight
-  on a failed rank is ended, not migrated: if it streamed nothing, it runs again on a surviving rank, at most once.
-  Otherwise it fails with HTTP 503 and the error code `rank_failure`, or a started stream ends with an error event of
-  that code, and the client discards the output and sends the request again. On `/v1/messages` the response is
-  HTTP 503 with the error type `overloaded_error` (not the 529 that Anthropic's API uses for that type), and a started
-  stream's error event has that type.
+  on a failed rank is ended, not migrated, and the server runs it again on a surviving rank. A request whose client
+  received nothing runs again as submitted. A streaming request whose client received tokens continues as a new
+  request whose prompt is the original prompt plus the tokens already sent, with `max_tokens` and `min_tokens` reduced
+  by them, so the client's stream goes on with only new tokens and finishes normally. That holds when the request
+  has one sequence (`n` and `best_of` are 1, no beam search) and uses no guided decoding, logits processor, prompt
+  logprobs, context or generation logits, routed experts or additional model outputs, and has no multimodal input and
+  no disaggregated parameters. Any other request that already streamed output cannot continue: it fails with HTTP 503
+  and the error code `rank_failure`, or its started stream ends with an error event of that code, and the client
+  discards the output and sends the request again. A request that was resubmitted runs again after each later rank
+  failure, except a disaggregated request, which runs again once. On `/v1/messages` the response is HTTP 503 with the
+  error type `overloaded_error` (not the 529 that Anthropic's API uses for that type), and a started stream's error
+  event has that type.
 - Requests with `n > 1`, `best_of > 1` or `use_beam_search` are rejected with HTTP 400.
 - `GET /health` answers 200 while the deployment serves, degraded or not. Once the deployment cannot recover, the
   server starts shutting down after its next status refresh (once a second) and store read (up to 1 s), so about 2 s
@@ -241,7 +249,8 @@ record was read, and `last_change_pause_seconds` once a membership change ended.
   With `use_low_precision_moe_combine`, both use the fence path.
 - Measured recovery times, throughput while degraded and the cost while no rank fails are reported separately.
 - With more than 32 ranks, two hung ranks 32 apart are excluded one hang timeout apart.
-- Online EPLB with DeepSeek-R1 NVFP4 needs about 368 GB of `/dev/shm` on every node (24.8 MB per expert), and
+- Online EPLB with DeepSeek-R1 NVFP4 needs about 366 GiB of `/dev/shm` on every node (measured peak; the 14,848 routed experts, 58 layers of 256, take
+  26.2 MB each, 363 GiB), and
   startup refuses a node with less, with the reason.
 - Each node supervisor removes its node's host weights when the deployment shuts down, or at once when SIGTERM or
   SIGINT stops it, before its ranks end within 10 s. After a SIGKILL of a node supervisor, its host weights stay in
