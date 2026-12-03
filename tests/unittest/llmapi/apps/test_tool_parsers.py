@@ -1651,6 +1651,16 @@ class TestKExaoneToolParser(BaseToolParserTestClass):
         assert Qwen3ToolParser().detect_and_parse(text,
                                                   sample_tools).calls == []
 
+    def test_closing_tag_inside_string_argument(self, sample_tools):
+        text = ('<tool_call>{"name": "search_web", "arguments": '
+                '{"query": "Explain </tool_call> tags"}}</tool_call>')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert [call.name for call in result.calls] == ["search_web"]
+        assert json.loads(result.calls[0].parameters) == {
+            "query": "Explain </tool_call> tags"
+        }
+
     def test_streaming_matches_whole_text_parse(self, sample_tools):
         text = ('Checking.<tool_call>{"name": "get_weather", "arguments": '
                 '{"location": "Seoul"}}</tool_call>')
