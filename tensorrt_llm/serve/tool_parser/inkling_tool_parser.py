@@ -38,6 +38,8 @@ from .core_types import StreamingParseResult, StructureInfo, ToolCallItem, _GetI
 _SPLIT_TOKEN_TAIL = len(INKLING_CONTENT_MODEL_END_SAMPLING) - 1
 # How much of a model-written string a log line quotes.
 _LOGGED_CHARS = 200
+# The text one parsing step takes at most.
+_STEP_CHARS = 4096
 
 
 def _reject_constant(name: str) -> NoReturn:
@@ -60,8 +62,10 @@ class InklingToolParser(BaseToolParser):
     An invocation ends where `InklingInvocation` says: at the first `<|end_message|>` after which
     its payload is complete JSON, so one inside a string of the arguments stays in the arguments. A
     payload that can no longer become valid JSON ends at its first `<|end_message|>`, and the text
-    after that token is output again; while the payload's JSON is still open, that is known only
-    when the output ends. An invocation that the output leaves unfinished is dropped.
+    after that token is output again. A complete payload at the end of the output is a call even
+    without an end token. An invocation the output leaves unfinished is dropped, with what follows
+    its marker; after generation ended with `<|content_model_end_sampling|>`, one payload per
+    response ends at its first `<|end_message|>` instead.
 
     Text before, between and after the invocations is content. Message headers and control tokens
     are framing and are removed from it, from each text segment on its own and in one pass. The
@@ -112,32 +116,38 @@ class InklingToolParser(BaseToolParser):
         """Report the content and every call that the text so far completes."""
         normal: list[str] = []
         calls: list[ToolCallItem] = []
-        text: Optional[str] = new_text
-        while text is not None:
-            invocation, header_parts = self._invocation, self._header_parts
-            if invocation is not None:
-                invocation.feed(text)
-                text = None if invocation.end is None else self._close(invocation, tools, calls)
-            elif header_parts is not None:
-                text = self._feed_header(header_parts, text, normal)
-            else:
-                text = self._feed_text(text, normal)
+        # Bounded steps: the text after a call that ends in the middle of a step is copied once
+        # per call, so this keeps that copying linear in the output.
+        for begin in range(0, len(new_text), _STEP_CHARS):
+            text: Optional[str] = new_text[begin : begin + _STEP_CHARS]
+            while text is not None:
+                invocation, header_parts = self._invocation, self._header_parts
+                if invocation is not None:
+                    invocation.feed(text)
+                    text = None if invocation.end is None else self._close(invocation, tools, calls)
+                elif header_parts is not None:
+                    text = self._feed_header(header_parts, text, normal)
+                else:
+                    text = self._feed_text(text, normal)
         return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
         """Report what the stream left when generation ended.
 
         An open invocation ends as `InklingInvocation.finish` decides, and the text after it is
-        parsed as more output. A held partial control token is text. A pending tool header and an
-        unfinished invocation are dropped.
+        parsed as more output; only one payload per response falls back to its first
+        `<|end_message|>`, so that text is parsed again only once. A held partial control token is
+        text. A pending tool header and an unfinished invocation are dropped.
         """
         normal: list[str] = []
         calls: list[ToolCallItem] = []
+        fallback = True
         while (invocation := self._invocation) is not None:
-            invocation.finish()
+            invocation.finish(fallback)
             rest = self._close(invocation, tools, calls)
             if rest is None:
                 break
+            fallback = fallback and invocation.complete
             result = self.parse_streaming_increment(rest, tools)
             normal.append(result.normal_text)
             calls.extend(result.calls)
@@ -198,7 +208,9 @@ class InklingToolParser(BaseToolParser):
         header_name, self._current_header_name = self._current_header_name, None
         if invocation.end is None:
             return None
-        calls.extend(self._report_call(invocation.payload, tools, header_name))
+        # An empty payload is one the reasoning parser already dropped and logged.
+        if invocation.payload.strip():
+            calls.extend(self._report_call(invocation.payload, tools, header_name))
         return invocation.rest
 
     def _report_call(
