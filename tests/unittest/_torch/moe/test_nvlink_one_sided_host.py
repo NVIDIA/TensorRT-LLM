@@ -388,19 +388,16 @@ def test_sentinel_formats_share_a_live_workspace(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize("phase", ["dispatch", "combine"])
 @pytest.mark.parametrize(
-    "rank_mask, message",
-    [
-        (False, "active_rank_mask requires committed EP group health"),
-        (True, "active_rank_mask is not an argument"),
-    ],
-    ids=["fault_tolerance_off", "fault_tolerance_on"],
+    "rank_mask", [False, True], ids=["fault_tolerance_off", "fault_tolerance_on"]
 )
-def test_active_rank_mask_argument_refused(phase: str, rank_mask: bool, message: str) -> None:
+def test_active_rank_mask_argument_refused(phase: str, rank_mask: bool) -> None:
     """Refuse an active_rank_mask argument rather than run the all-to-all without it."""
     comm = NVLinkOneSided.__new__(NVLinkOneSided)
     comm._rank_mask_enabled = rank_mask
     mask = torch.zeros(1, dtype=torch.uint64)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(
+        ValueError, match="not an argument: .* that enable_wide_ep_fault_tolerance binds"
+    ):
         if phase == "dispatch":
             comm.dispatch(None, None, None, None, [1], active_rank_mask=mask)
         else:
