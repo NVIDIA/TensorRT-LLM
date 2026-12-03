@@ -637,13 +637,13 @@ def _snapshot_ctx_chunk_config(
 
     The built manager says whether its snapshot points need chunk boundaries:
     SWA branch points it records (SWA layers present, no joint target/draft
-    reuse), and recurrent-state snapshots under block reuse. For a
-    configuration that `is_hybrid_linear` recognizes, `_create_py_executor`
-    has already forced `(FORCE_CHUNK, tokens_per_block)` before building the
-    manager; this also forces a manager a model declares for a configuration
-    the predicate does not recognize, with the same unit. A configuration
-    already forced is not reported again. Otherwise the configured chunking
-    is kept unchanged.
+    reuse), and recurrent-state snapshots under block reuse. For a model
+    whose class declares recurrent state, `_create_py_executor` has already
+    forced `(FORCE_CHUNK, tokens_per_block)` before building the manager;
+    this also forces a manager that a model declares while its class
+    declares no recurrent state, with the same unit. A configuration already
+    forced is not reported again. Otherwise the configured chunking is kept
+    unchanged.
     """
     if not isinstance(kv_cache_manager, KVCacheManagerV2):
         return ctx_chunk_config
@@ -657,8 +657,8 @@ def _snapshot_ctx_chunk_config(
     elif kv_cache_manager.chunks_at_snapshot_points:
         reason = "KV cache block reuse of recurrent state"
         key = "recurrent_snapshot"
-        # Shortened chunks end on cache blocks, as for the configurations
-        # `is_hybrid_linear` recognizes.
+        # Shortened chunks end on cache blocks, as for a model whose class
+        # declares recurrent state.
         chunk_unit_size = tokens_per_block
     else:
         return ctx_chunk_config

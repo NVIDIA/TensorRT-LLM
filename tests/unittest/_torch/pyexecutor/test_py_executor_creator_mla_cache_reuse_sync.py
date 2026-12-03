@@ -1024,7 +1024,7 @@ class _EstimatingDeclaredRecurrentKvCacheCreator(_DeclaredRecurrentKvCacheCreato
     ids=["final_build", "estimation_and_final_builds"],
 )
 def test_declared_recurrent_manager_is_chunked_at_snapshot_points(monkeypatch, creator_cls):
-    """The built manager forces the chunks, with the unit of the predicate path."""
+    """The built manager forces the chunks, with the unit used for a declared recurrent state."""
     ctx_chunk_configs = []
     _run_create_py_executor(
         monkeypatch,
