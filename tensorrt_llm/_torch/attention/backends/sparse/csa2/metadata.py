@@ -7,10 +7,11 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import torch
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 _SWA_TILE = 128
 _HEAD_DIM = 512
+_CSA2_BAD_PAGE_INDEX: int | None = None
 _TMA_MIN_BACKING_BYTES = 128 << 10
 # Decode tokens per request that DeepGEMM paged MQA logits score per request.
 _BATCHED_DECODE_NEXT_N = range(2, 9)
@@ -267,6 +269,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     these bounded compute pools are separate from persistent manager caches.
     """
 
+    _native_host_lengths: ClassVar[bool] = True
     indexer_max_chunk_size: int = 32768
     indexer_q_split_threshold: int = 8192
     # Compute-tile metadata only: the shared converted-KV plan of an eager
@@ -1723,22 +1726,35 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
         return begin, np.where(active, end - begin, 0)
 
-    @staticmethod
-    def _native_host_table(manager):
-        """Return ``(base_np, batch_rows, compact_to_host, batch_pools_fn)`` or ``None``."""
+    def _native_host_table(self, manager):
+        """Return ``(base_np, batch_rows, compact_to_host, batch_pools_fn, bad_page)`` or ``None``."""
+        global _CSA2_BAD_PAGE_INDEX
         host_offsets = getattr(manager, "host_kv_cache_block_offsets", None)
         batch_rows = getattr(manager, "_batch_rows", None)
         compact_to_host = getattr(manager, "_scratch_pools", None)
         batch_pools_fn = getattr(manager, "_batch_pools", None)
         if (
             not isinstance(host_offsets, torch.Tensor)
-            or host_offsets.device.type != "cpu"
             or not isinstance(batch_rows, np.ndarray)
             or not isinstance(compact_to_host, np.ndarray)
             or batch_pools_fn is None
         ):
             return None
-        return host_offsets.numpy(), batch_rows, compact_to_host, batch_pools_fn
+        cached = getattr(self, "_csa2_native_host_view", None)
+        if cached is not None and cached[0] is host_offsets:
+            base = cached[1]
+        else:
+            if host_offsets.device.type != "cpu":
+                return None
+            base = host_offsets.numpy()
+            self._csa2_native_host_view = (host_offsets, base)
+        bad_page = _CSA2_BAD_PAGE_INDEX
+        if bad_page is None:
+            from .cache_manager import BAD_PAGE_INDEX
+
+            _CSA2_BAD_PAGE_INDEX = BAD_PAGE_INDEX
+            bad_page = BAD_PAGE_INDEX
+        return base, batch_rows, compact_to_host, batch_pools_fn, bad_page
 
     def _native_pool_map(
         self, manager, specs, compact_to_host: np.ndarray, batch_pools_fn
@@ -1746,8 +1762,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Cache ``(host_pools, compact_pools)`` per ``(manager, specs)`` key."""
         cache = getattr(self, "_csa2_native_pool_cache", None)
         if cache is None or cache[0]() is not manager or cache[1] is not compact_to_host:
-            import weakref
-
             cache = (weakref.ref(manager), compact_to_host, {})
             self._csa2_native_pool_cache = cache
         spec_key = tuple(specs)
@@ -1772,9 +1786,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if host_prep.available():
             native_table = self._native_host_table(manager)
             if native_table is not None:
-                from .cache_manager import BAD_PAGE_INDEX
-
-                base, batch_rows, compact_to_host, batch_pools_fn = native_table
+                base, batch_rows, compact_to_host, batch_pools_fn, bad_page = native_table
                 host_pools, compact_pools = self._native_pool_map(
                     manager, specs, compact_to_host, batch_pools_fn
                 )
@@ -1784,11 +1796,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     host_pools=host_pools,
                     scratch_pools=compact_pools,
                     batch_rows=batch_rows,
-                    row_ids=np.ascontiguousarray(row_ids, dtype=np.int64),
-                    begin=np.ascontiguousarray(begin, dtype=np.int64),
-                    counts=np.ascontiguousarray(counts, dtype=np.int64),
+                    row_ids=row_ids,
+                    begin=begin,
+                    counts=counts,
                     limit=min(page_count, base.shape[-1]),
-                    bad=BAD_PAGE_INDEX,
+                    bad=bad_page,
                     scratch=getattr(manager, "_batch_scratch", None),
                 ):
                     return True
@@ -1816,9 +1828,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         native_table = self._native_host_table(manager)
         if native_table is None:
             return False
-        from .cache_manager import BAD_PAGE_INDEX, CSA2CacheRole
 
-        base, batch_rows, compact_to_host, batch_pools_fn = native_table
+        base, batch_rows, compact_to_host, batch_pools_fn, bad_page = native_table
         swa_specs = tuple(self._csa2_swa_specs)
         owners_key = tuple(owners)
         plan_key = (swa_specs, owners_key)
@@ -1829,7 +1840,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             or cached_plan[1] is not compact_to_host
             or cached_plan[2] != plan_key
         ):
-            import weakref
+            from .cache_manager import CSA2CacheRole
 
             by_ratio: dict[int, list[int]] = {}
             for owner in owners_key:
@@ -1889,7 +1900,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 base,
                 page_count,
                 manager.tokens_per_block,
-                BAD_PAGE_INDEX,
+                bad_page,
             )
             == 1
         )
@@ -2877,9 +2888,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tables.
         """
         from . import kernel
-        from .cache_manager import CSA2CacheRole
+        from .cache_manager import CSA2CacheManager, CSA2CacheRole
 
         manager = self.kv_cache_manager
+        assert isinstance(manager, CSA2CacheManager)
         published_swa = manager._get_swa_publication(
             swa_publication, self.kv_cache_block_offsets, request_ids, self.num_contexts, page_count
         )

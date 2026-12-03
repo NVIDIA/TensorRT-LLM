@@ -670,11 +670,18 @@ nb::tuple mirrorUploads(I64Array rowsArr, I64Array epochsArr, I64Array versionsA
         {outMeta.data(), metaBytes},
         {outData.data(), dataBytes},
     }};
-    for (auto const& outR : outRanges)
+    for (size_t oi = 0; oi < outRanges.size(); ++oi)
     {
+        for (size_t oj = oi + 1; oj < outRanges.size(); ++oj)
+        {
+            if (buffersOverlap(outRanges[oi].first, outRanges[oi].second, outRanges[oj].first, outRanges[oj].second))
+            {
+                return fallback;
+            }
+        }
         for (auto const& inR : inRanges)
         {
-            if (buffersOverlap(outR.first, outR.second, inR.first, inR.second))
+            if (buffersOverlap(outRanges[oi].first, outRanges[oi].second, inR.first, inR.second))
             {
                 return fallback;
             }
@@ -1060,18 +1067,38 @@ nb::object hostLengths(nb::handle promptObj, nb::handle cachedObj, I32Array seqL
     int32_t* const kvOut = outKv.data();
     int32_t* const hostKvOut = outHostKv.data();
     int32_t* const typesOut = outRequestTypes.data();
+    int32_t* const totalsOut = outTotals.data();
     size_t const nI32Bytes = n * sizeof(int32_t);
     size_t const nI64Bytes = n * sizeof(int64_t);
-    if (buffersOverlap(promptOut, nI32Bytes, promptData, nI64Bytes)
-        || buffersOverlap(promptOut, nI32Bytes, cachedData, nI64Bytes)
-        || buffersOverlap(kvOut, nI32Bytes, promptData, nI64Bytes)
-        || buffersOverlap(kvOut, nI32Bytes, cachedData, nI64Bytes)
-        || buffersOverlap(hostKvOut, nI32Bytes, promptData, nI64Bytes)
-        || buffersOverlap(hostKvOut, nI32Bytes, cachedData, nI64Bytes)
-        || buffersOverlap(typesOut, nI32Bytes, promptData, nI64Bytes)
-        || buffersOverlap(typesOut, nI32Bytes, cachedData, nI64Bytes))
+    size_t const totalsBytes = 2U * sizeof(int32_t);
+    std::array<std::pair<void const*, size_t>, 3> const inRanges = {{
+        {promptData, nI64Bytes},
+        {cachedData, nI64Bytes},
+        {seq, nI32Bytes},
+    }};
+    std::array<std::pair<void const*, size_t>, 5> const outRanges = {{
+        {promptOut, nI32Bytes},
+        {kvOut, nI32Bytes},
+        {hostKvOut, nI32Bytes},
+        {typesOut, nI32Bytes},
+        {totalsOut, totalsBytes},
+    }};
+    for (size_t oi = 0; oi < outRanges.size(); ++oi)
     {
-        return nb::none();
+        for (size_t oj = oi + 1; oj < outRanges.size(); ++oj)
+        {
+            if (buffersOverlap(outRanges[oi].first, outRanges[oi].second, outRanges[oj].first, outRanges[oj].second))
+            {
+                return nb::none();
+            }
+        }
+        for (auto const& inR : inRanges)
+        {
+            if (buffersOverlap(outRanges[oi].first, outRanges[oi].second, inR.first, inR.second))
+            {
+                return nb::none();
+            }
+        }
     }
     int32_t maxHostKv = std::numeric_limits<int32_t>::min();
     for (size_t i = 0; i < ctxCount; ++i)
