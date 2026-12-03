@@ -36,9 +36,10 @@ def _serving(raw_request: Request) -> SystemServing:
 
 @router.get("/health")
 async def health(raw_request: Request) -> Response:
-    if _serving(raw_request).is_healthy():
-        return Response(status_code=200)
-    return Response(status_code=503, content=_UNAVAILABLE)
+    serving = _serving(raw_request)
+    if not serving.is_healthy():
+        return Response(status_code=503, content=_UNAVAILABLE)
+    return Response(status_code=200 if serving.is_ready() else 503)
 
 
 @router.get("/version")

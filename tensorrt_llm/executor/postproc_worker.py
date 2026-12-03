@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import traceback
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple,
                     Optional, Union)
@@ -17,61 +18,22 @@ from ..sampling_params import SamplingParams
 from .ipc import ZeroMqQueue
 from .postprocessor_hook import (end_post_processor_hook,
                                  load_post_processor_hook)
-from .utils import ErrorResponse, bucket_responses_by_frontend, is_llm_response
+from .request import PostprocArgs, PostprocParams
+from .utils import (ErrorResponse, PostprocWorkerConfig,
+                    bucket_responses_by_frontend, is_llm_response)
+
+# Re-exported for callers that import PostprocArgs from executor.postproc_worker.
+_REEXPORTS = (PostprocArgs, )
 
 if TYPE_CHECKING:
     from ..disaggregated_params import DisaggregatedParams
-    from .result import (DetokenizedGenerationResultBase, GenerationResult,
-                         GenerationResultBase, ResponseWrapper)
+    from .result import DetokenizedGenerationResultBase, GenerationResult
+    from .utils import ResponseWrapper
 
 __all__ = [
     "PostprocWorker",
     "PostprocWorkerConfig",
 ]
-
-
-@dataclass(kw_only=True)
-class PostprocArgs:
-    first_iteration: bool = True
-    num_prompt_tokens: Optional[int] = None
-    # Subtracted from num_prompt_tokens when reporting usage. Lets servers
-    # exclude generation-prompt stub tokens the vendor accounting treats as
-    # pending output (e.g. Kimi K3's 3-token channel opener) without changing
-    # what the model sees. num_prompt_tokens itself is overwritten by the
-    # executor on the postproc-worker path, so the offset must be separate.
-    num_prompt_tokens_offset: int = 0
-    tokenizer: Optional[TransformersTokenizer] = None
-    ctx_usage: Optional[Any] = None
-    # Per-request speculative-decoding acceptance stats. Set on the base so
-    # every endpoint's args subclass inherits one opt-in path. Mirrors the
-    # server's per_request_spec_decode_stats setting; there is no per-request
-    # opt-in, so clients need send nothing.
-    return_spec_decode_stats: bool = False
-    # Fixed per-step draft bound, or None when draft_len_schedule makes it vary
-    # by batch size. Sizes the emitted acceptance histogram so its length is a
-    # function of configuration rather than of what a request happened to hit.
-    spec_decode_num_spec_tokens: Optional[int] = None
-
-
-@dataclass(kw_only=True)
-class PostprocParams:
-    post_processor: Callable[["GenerationResultBase", PostprocArgs], Any] = None
-    postproc_args: PostprocArgs = None
-
-
-@dataclass
-class PostprocWorkerConfig:
-    ''' The config for the postprocess worker. '''
-    num_postprocess_workers: int = 0
-    postprocess_tokenizer_dir: Optional[str] = None
-    # Dotted import path of the user post-processing hook, or
-    # None. NOTE: distinct from ``PostprocParams.post_processor``, which is the
-    # per-endpoint response *formatter* (a Callable), not this hook.
-    post_processor_hook: Optional[str] = None
-
-    @property
-    def enabled(self) -> bool:
-        return self.num_postprocess_workers > 0
 
 
 class PostprocWorker:
@@ -106,6 +68,8 @@ class PostprocWorker:
         ctx_first_begin: int = -1
         ctx_num_chunks: int = 0
 
+    _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
+
     def __init__(
         self,
         pull_pipe_addr: tuple[str, Optional[bytes]],
@@ -128,6 +92,8 @@ class PostprocWorker:
         '''
 
         self._records: Dict[int, GenerationResult] = {}
+        self._locally_finished_client_ids: OrderedDict[int,
+                                                       None] = OrderedDict()
         self._record_creator = record_creator
         self._pull_pipe = ZeroMqQueue(address=pull_pipe_addr,
                                       is_async=True,
@@ -259,6 +225,20 @@ class PostprocWorker:
                 inp, PostprocWorker.Input
             ), f"Expect PostprocWorker.Input, got {type(inp)}."
             client_id = inp.rsp.client_id
+            locally_finished = self.__dict__.setdefault(
+                "_locally_finished_client_ids", OrderedDict())
+            if client_id in locally_finished:
+                if inp.sampling_params is not None:
+                    locally_finished.pop(client_id, None)
+                else:
+                    if isinstance(inp.rsp, ErrorResponse):
+                        locally_finished.pop(client_id, None)
+                        return
+                    response_result = inp.rsp.result if is_llm_response(
+                        inp.rsp) else None
+                    if response_result is None or response_result.is_final:
+                        locally_finished.pop(client_id, None)
+                    return
             # ErrorResponse has no 'result' attribute; pass it through
             # directly so the proxy handles it via its ErrorResponse path.
             if isinstance(inp.rsp, ErrorResponse):
@@ -268,7 +248,9 @@ class PostprocWorker:
             try:
                 response_result = inp.rsp.result if is_llm_response(
                     inp.rsp) else None
-                is_final = response_result.is_final if response_result else True
+                engine_is_final = (response_result.is_final
+                                   if response_result else True)
+                is_final = engine_is_final
                 res, metrics, perf_metrics, disaggregated_params = await self._handle_input(
                     inp)
                 record = self._records.get(client_id)
@@ -310,6 +292,12 @@ class PostprocWorker:
                     ))
                 if is_final:
                     self._records.pop(client_id, None)
+                    if not engine_is_final:
+                        locally_finished[client_id] = None
+                        locally_finished.move_to_end(client_id)
+                        while len(locally_finished
+                                  ) > self._MAX_LOCALLY_FINISHED_CLIENT_IDS:
+                            locally_finished.popitem(last=False)
             except Exception as e:
                 logger.error(
                     f"Postprocessing error for client {client_id}: {e}\n"

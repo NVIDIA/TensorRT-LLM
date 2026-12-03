@@ -16,31 +16,29 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config
+from _torch.pyexecutor.engine.runners.decoder.utils import cpu_decoder_runner, decoder_config
 from _torch.pyexecutor.engine_test_utils import _make_request_stub
 
 import tensorrt_llm._torch.pyexecutor.engine.model_call as model_call_module
 import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
-from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
-from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputBuffers
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import PrefillCompiledModel
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs, ScheduledInputs
 from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.utils import (
     get_model_extra_attrs,
     is_torch_compiling,
     set_per_request_prefill_cuda_graph_flag,
     torch_compiling,
 )
-from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
     from typing import Any
@@ -55,6 +53,7 @@ def _make_decoder_runner(
     graph_key: KeyType | None,
     runner_enabled: bool = True,
     private_decoder: bool = False,
+    runtime_hooks: RuntimeHooks | None = None,
     **config_changes: Any,
 ) -> tuple[DecoderRunner, Mock, Mock, Mock, dict[str, object]]:
     config = decoder_config(
@@ -74,6 +73,8 @@ def _make_decoder_runner(
         model = torch.nn.Module()
         model.extra_attrs = {}
         model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace(rope_scaling=None))
+    if runtime_hooks is not None:
+        model.runtime_hooks = runtime_hooks
     outputs = {"logits": object()}
     backend = Mock()
     backend.enabled = runner_enabled
@@ -86,30 +87,12 @@ def _make_decoder_runner(
     backend.needs_capture.return_value = False
     backend.is_warmup_only = False
     backend.replay.return_value = outputs
-    buffers = SimpleNamespace(
-        input_ids_cuda=torch.zeros(2, dtype=torch.int32),
-        draft_tokens_cuda=None,
-        previous_pos_id_offsets_cuda=None,
+    decoder, input_ids = cpu_decoder_runner(
+        config,
+        model=model,
+        backend=backend,
+        get_runtime_tokens_per_gen_step=Mock(return_value=1),
     )
-    with (
-        patch.object(DecoderInputBuffers, "for_config", return_value=buffers),
-        patch.object(decoder_runner_module, "CUDAGraphRunner", return_value=backend),
-        patch.object(decoder_runner_module, "CutlassWorkspaceReclaimer"),
-    ):
-        decoder = DecoderRunner(
-            model,
-            config,
-            model_caller=Mock(),
-            mapping=Mapping(),
-            dist=None,
-            moe_load_balancer=None,
-            sparse_attention_config=None,
-            attention_runtime_features=AttentionRuntimeFeatures(),
-            get_runtime_tokens_per_gen_step=Mock(return_value=1),
-            warmup_timer=_WarmupTimer(rank=0),
-            iter_states={},
-            metrics={},
-        )
     metadata = Mock()
     decoder._metadata.attn_metadata = metadata
     decoder._metadata.setup_attention = Mock(return_value=metadata)
@@ -125,7 +108,7 @@ def _make_decoder_runner(
         return_value=PreparedInputs(
             {
                 "prepared": True,
-                "input_ids": buffers.input_ids_cuda,
+                "input_ids": input_ids,
             }
         )
     )
@@ -145,6 +128,61 @@ def _make_decoder_runner(
 
     resources.get_resource_manager.side_effect = get_resource_manager
     return decoder, backend, resources, metadata, outputs
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["disabled", "stock", "early"])
+def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
+    early = mode == "early"
+    pack = Mock(
+        issue_after_prepare=early or step_inputs.StepInputPack.issue_after_prepare,
+        parallel_scatter=False,
+        in_graph=False,
+        early_copy=False,
+        epoch=None,
+        prologue_op=None,
+    )
+    factory = Mock(return_value=pack)
+    hooks = RuntimeHooks(
+        pack_step_inputs=mode != "disabled",
+        step_input_pack_factory=None if mode == "stock" else factory,
+    )
+    with (
+        patch.object(torch.cuda, "current_device", return_value=0) as current_device,
+        patch.object(decoder_runner_module, "StepInputPack", return_value=pack) as stock,
+    ):
+        engine, graph, resources, _, outputs = _make_decoder_runner(
+            KeyType(batch_size=1, draft_len=0), runtime_hooks=hooks
+        )
+    assert current_device.call_count == int(mode != "disabled")
+    assert factory.call_count == int(early)
+    assert stock.call_count == int(mode == "stock")
+    assert engine._step_pack is (None if mode == "disabled" else pack)
+
+    prepared = engine._inputs.prepare_inputs.return_value
+
+    def prepare(*args: object, **kwargs: object) -> PreparedInputs:
+        assert pack.begin.call_count == int(mode != "disabled")
+        pack.flush.assert_not_called()
+        return prepared
+
+    def record_input_copy() -> None:
+        engine._inputs.prepare_inputs.assert_called_once()
+        assert pack.flush.call_count == int(early)
+
+    def replay(*args: object, **kwargs: object) -> dict[str, object]:
+        engine._inputs.record_input_copy.assert_called_once()
+        assert pack.flush.call_count == int(early)
+        return outputs
+
+    engine._inputs.prepare_inputs.side_effect = prepare
+    engine._inputs.record_input_copy.side_effect = record_input_copy
+    graph.replay.side_effect = replay
+    batch = ScheduledRequests()
+    batch.generation_requests = [_make_request_stub(1)]
+    with patch.object(torch.cuda, "Event", return_value=Mock()):
+        engine.forward(ScheduledInputs(batch=batch), resource_manager=resources)
+    graph.replay.assert_called_once()
 
 
 @pytest.mark.cpu_only
@@ -282,6 +320,40 @@ def test_encoder_replay_with_context_logits(has_workspace: bool, has_processor: 
     torch.testing.assert_close(stored, hidden[3:5])
     (diff_logits,) = scoring.py_result.get_diff().context_logits_list
     assert diff_logits.data_ptr() == stored.data_ptr()
+
+
+@pytest.mark.cpu_only
+def test_full_context_logits_mixed_with_decode() -> None:
+    """Only B requests prompt scores. A and B both occupy their full token spans."""
+    engine, _, resources, _, _ = _make_decoder_runner(None)
+    engine._model.returns_full_context_logits = True
+    a, b, c = _make_request_stub(1, 3), _make_request_stub(2, 2), _make_request_stub(3)
+    for request in (a, b):
+        request.context_current_position = 0
+        request.context_remaining_length = request.context_chunk_size = request.py_prompt_len
+        request.py_result = Mock()
+    b.py_return_context_logits = b.py_context_logits_explicit = True
+    b.prepopulated_prompt_len = 0
+    b.py_prompt_logprobs = None
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [a, b]
+    batch.generation_requests = [c]
+
+    raw = torch.tensor(
+        [[8, 0, 0], [0, 7, 1], [1, 6, 0], [9, 1, 0], [0, 8, 2], [1, 0, 10]], dtype=torch.float32
+    )
+    engine._forward_step.return_value = {"logits": raw}
+    with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
+        outputs = engine.forward(
+            ScheduledInputs(batch=batch, gather_context_logits=True), resource_manager=resources
+        )
+
+    a.py_result.append_context_logits.assert_not_called()
+    b.py_result.append_context_logits.assert_called_once()
+    torch.testing.assert_close(b.py_result.append_context_logits.call_args.args[0], raw[3:5])
+    assert outputs["context_logits_handled"]
+    torch.testing.assert_close(outputs["logits"], raw[[2, 4, 5]])
+    assert outputs["logits"][-1].argmax().item() == 2
 
 
 @pytest.mark.cpu_only

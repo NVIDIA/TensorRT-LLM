@@ -492,6 +492,8 @@ def _golden_media_family(media_name):
         return "wan"
     if media_name.startswith(("flux1_", "flux2_")):
         return "flux"
+    if media_name.startswith("flux3_"):
+        return "flux3"
     if media_name.startswith("glm_image_"):
         return "glm_image"
     if media_name.startswith("hunyuan_"):

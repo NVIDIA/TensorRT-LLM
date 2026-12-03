@@ -1559,8 +1559,10 @@ def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
 
 
 @skip_pre_hopper
-@pytest.mark.skip_less_device(8)
-@pytest.mark.parametrize("ctx_pp", [1, 4], ids=["ctx_pp1", "ctx_pp4"])
+@pytest.mark.parametrize("ctx_pp", [
+    pytest.param(1, marks=pytest.mark.skip_less_device(2), id="ctx_pp1"),
+    pytest.param(4, marks=pytest.mark.skip_less_device(8), id="ctx_pp4"),
+])
 def test_disaggregated_overlap_gen_first(disaggregated_test_root,
                                          disaggregated_example_root, llm_venv,
                                          ctx_pp):
@@ -2180,6 +2182,7 @@ def test_disaggregated_deepseek_v3_lite_fp8_attention_dp_gen_only(
                            cwd=llm_venv.get_working_directory())
 
 
+@skip_pre_hopper
 @pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-fp8'],
                          indirect=True)
@@ -2438,13 +2441,18 @@ def run_disaggregated_benchmark(example_dir,
                                 max_concurrency=32,
                                 skip_warmup=False,
                                 model_path=None,
-                                cwd=None):
+                                cwd=None,
+                                server_start_timeout: int | None = None):
     """Run disaggregated test with given configuration."""
     run_env = env.copy() if env else os.environ.copy()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
-        setup_disagg_cluster(config_file, model_name=model_path, env=run_env, cwd=cwd)
+        setup_disagg_cluster(config_file,
+                             model_name=model_path,
+                             env=run_env,
+                             cwd=cwd,
+                             server_start_timeout=server_start_timeout)
 
     server_host = config.get("hostname", "localhost")
 
@@ -3337,6 +3345,10 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
     for role in ("context_servers", "generation_servers"):
         config[role] = model_kwargs(attention_dp=attention_dp) | {
             "num_instances": 1,
+            "speculative_config": {
+                "decoding_type": "DSpark",
+                "max_draft_len": 5,
+            },
             "cache_transceiver_config": {
                 "backend": "NIXL",
                 "transceiver_runtime": "PYTHON",
@@ -3349,12 +3361,7 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         # keeps the V2 suspend/resume path available without oversubscribing.
         config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
     config["context_servers"].update(cuda_graph_config=None,
-                                     disable_overlap_scheduler=True,
-                                     speculative_config=None)
-    config["generation_servers"]["speculative_config"] = {
-        "decoding_type": "DSpark",
-        "max_draft_len": 5,
-    }
+                                     disable_overlap_scheduler=True)
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
@@ -4671,7 +4678,10 @@ def test_disaggregated_mamba_conc_greater_than_mbs(disaggregated_example_root,
         random_output_len=1024,
         skip_warmup=True,
         model_path=model_dir,
-        cwd=llm_venv.get_working_directory())
+        cwd=llm_venv.get_working_directory(),
+        # Cold FlashInfer JIT on all 8 ranks pushes startup to ~480-505 s on
+        # B300; 900 s leaves headroom.
+        server_start_timeout=900)
     print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
 

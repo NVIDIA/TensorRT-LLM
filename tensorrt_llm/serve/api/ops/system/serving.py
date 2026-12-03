@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 from tensorrt_llm.serve.openai_protocol import ModelCard, ModelList
 from tensorrt_llm.version import __version__ as VERSION
@@ -29,12 +29,22 @@ class SystemServing:
     may raise SIGINT); this class only calls it.
     """
 
-    def __init__(self, *, model: str, health_probe: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        *,
+        model: str,
+        health_probe: Callable[[], bool],
+        readiness_probe: Optional[Callable[[], bool]] = None,
+    ) -> None:
         self._model = model
         self._health_probe = health_probe
+        self._readiness_probe = readiness_probe
 
     def is_healthy(self) -> bool:
         return self._health_probe()
+
+    def is_ready(self) -> bool:
+        return True if self._readiness_probe is None else self._readiness_probe()
 
     def version(self) -> dict[str, str]:
         return {"version": VERSION}

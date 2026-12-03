@@ -16,12 +16,13 @@
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.routes import effective_routes
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
-from tensorrt_llm.serve.api.ops.system.api_router import attach_router
+from tensorrt_llm.serve.api.ops.system.api_router import _UNAVAILABLE, attach_router
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 
 pytestmark = pytest.mark.cpu_only
@@ -63,3 +64,34 @@ def test_routes_come_from_ops_system(role, serve_env):
             "bodies from the disaggregated frontend"
         )
         assert route.endpoint.__module__ == SYSTEM_ROUTER_MODULE
+
+
+@pytest.mark.parametrize(
+    ("healthy", "ready", "expected_status", "expected_body"),
+    [
+        (True, True, 200, ""),
+        (True, False, 503, ""),
+        (False, True, 503, _UNAVAILABLE),
+        (False, False, 503, _UNAVAILABLE),
+    ],
+)
+def test_health_distinguishes_engine_unhealthy_from_frontend_not_ready(
+    healthy, ready, expected_status, expected_body
+):
+    readiness_calls = 0
+
+    def readiness_probe() -> bool:
+        nonlocal readiness_calls
+        readiness_calls += 1
+        return ready
+
+    app = FastAPI()
+    app.state.ops_serving_system = SystemServing(
+        model="m", health_probe=lambda: healthy, readiness_probe=readiness_probe
+    )
+    attach_router(app)
+    with TestClient(app) as client:
+        response = client.get("/health")
+    assert response.status_code == expected_status
+    assert response.text == expected_body
+    assert readiness_calls == (1 if healthy else 0)
