@@ -417,7 +417,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 f"{name}: expected {grid_t} timestamps (one per temporal patch), "
                 f"got {len(timestamps)}"
             )
-        if any(timestamp < 0 for timestamp in timestamps):
+        if any(not (math.isfinite(timestamp) and timestamp >= 0) for timestamp in timestamps):
             raise ValueError(f"{name}: timestamps must be finite and non-negative seconds")
         return {"timestamps": timestamps}
 

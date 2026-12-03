@@ -342,6 +342,8 @@ _INVALID_QWEN3 = [
         "framed",
     ),
     ({"video": [_video(2, 4, 2, video_timestamps=[-1.0, 0.0])]}, _FRAMED_VIDEO, "non-negative"),
+    # Each frame time is finite, but their midpoint overflows.
+    ({"video": [_video(1, 2, 2, fps=2e-308, frames_indices=[2, 2])]}, _FRAMED_VIDEO, "finite"),
 ]
 _INVALID_QWEN2_5 = [
     ({"video": [_video(2, 2, 2)]}, "<|video_pad|>", "requires 'second_per_grid_ts'"),
