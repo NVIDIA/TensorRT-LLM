@@ -101,6 +101,14 @@ foreach(arch IN ITEMS 80 86 89 90 100 120)
     add_library(${TARGET_NAME} OBJECT ${arch_files})
     target_compile_definitions(${TARGET_NAME} PRIVATE USE_DEMO_BERT_PARAMS=1
                                                       GENERATE_CUBIN=1)
+    # fmha/utils.h emits the float -> e4m3/e5m2 conversions on sm_89 only when
+    # FMHA_ENABLE_SM89_QMMA is defined, which the fmha_v2 Makefile does under
+    # ENABLE_SM89_QMMA. Without it they compile to `assert(false); return 0;`,
+    # so sm_89 e4m3 kernels built here (rather than loaded from cubins) silently
+    # produce wrong results.
+    if(${arch} EQUAL 89)
+      target_compile_definitions(${TARGET_NAME} PRIVATE FMHA_ENABLE_SM89_QMMA=1)
+    endif()
     # Let the all-arch dispatch TU (fused_multihead_attention_v2.cpp) know the
     # skip_softmax bridge symbols are available so it can reference them without
     # an undefined-symbol error on builds that exclude sm_120.
