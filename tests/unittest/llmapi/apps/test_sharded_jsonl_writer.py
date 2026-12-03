@@ -59,8 +59,15 @@ class _ShardFieldWriter(ShardedJsonlRecordWriter):
         return record["shard"]
 
 
-def make_writer(directory, *, shard_suffix="-w", sidecar_interval=10.0, shutdown_timeout=5):
-    return _ShardFieldWriter(
+def make_writer(
+    directory,
+    *,
+    cls=_ShardFieldWriter,
+    shard_suffix="-w",
+    sidecar_interval=10.0,
+    shutdown_timeout=5,
+):
+    return cls(
         None if directory is None else str(directory),
         subject="test",
         queue_size=QUEUE_SIZE,
@@ -296,30 +303,37 @@ async def test_a_record_without_a_shard_is_dropped_alone(tmp_path, logged):
 
 
 @pytest.mark.asyncio
-async def test_an_unexpected_shard_key_failure_is_dropped_with_its_traceback(tmp_path, logged):
-    class _BrokenLayout(_ShardFieldWriter):
-        def _shard_key(self, record):
-            if record.get("break"):
-                raise RuntimeError("layout bug")
-            return super()._shard_key(record)
+@pytest.mark.parametrize(
+    "hook,expected_msg",
+    [
+        ("_shard_key", "failed to place (RuntimeError: hook bug)"),
+        ("_encode_record", "failed to serialize (RuntimeError: hook bug)"),
+    ],
+)
+async def test_unexpected_per_record_hook_failure_is_dropped_alone_with_traceback(
+    tmp_path, logged, hook, expected_msg
+):
+    def failing(self, rec):
+        if rec.get("break"):
+            raise RuntimeError("hook bug")
+        return (
+            getattr(super(_ShardFieldWriter, self), hook)(rec)
+            if hook == "_encode_record"
+            else _ShardFieldWriter._shard_key(self, rec)
+        )
 
-    writer = _BrokenLayout(
-        str(tmp_path),
-        subject="test",
-        queue_size=QUEUE_SIZE,
-        batch_size=4,
-        shutdown_timeout=5,
-        shard_suffix="-w",
-    )
-    await writer.start()
+    broken_cls = type(f"_Broken_{hook}", (_ShardFieldWriter,), {hook: failing})
+    writer = await started(tmp_path, cls=broken_cls)
     submit(writer, 1)
     writer.submit({"shard": KEY, "index": 1, "break": True})
+    submit(writer, 1, start=2)
     await writer.close()
 
-    assert [line["index"] for line in lines_of(tmp_path)] == [0]
+    assert [line["index"] for line in lines_of(tmp_path)] == [0, 2]
     assert writer.dropped["unserializable"] == 1 and totals_agree(writer)
+    assert balanced(sidecar(tmp_path, writer))
     (error,) = [m for level, m in logged if level == "ERROR"]
-    assert "failed to place (RuntimeError: layout bug)" in error and "_shard_key" in error
+    assert expected_msg in error and hook in error
 
 
 @pytest.mark.asyncio
@@ -340,18 +354,37 @@ async def test_an_output_directory_that_cannot_be_created_disables_the_writer(tm
 
 
 @pytest.mark.asyncio
-async def test_normal_appends_are_persisted_and_reconcile(tmp_path):
+async def test_normal_appends_persist_after_fsync_and_reconcile(tmp_path, monkeypatch):
     writer = await started(tmp_path)
-    submit(writer, QUEUE_SIZE)  # as many as the queue holds without yielding to the drain
+    synced = []
+    persisted_before_fsync = []
+    real_fsync = os.fsync
+
+    def counting_fsync(fd):
+        is_shard = os.readlink(f"/proc/self/fd/{fd}").endswith(".jsonl")
+        if is_shard:
+            persisted_before_fsync.append(writer.persisted)
+        real_fsync(fd)
+        if is_shard:
+            synced.append(fd)
+
+    monkeypatch.setattr(sharded_jsonl_writer.os, "fsync", counting_fsync)
+    submit(writer, 3)  # sub-batch (< batch_size) persists live after fsync before close
+    await until(lambda: writer.persisted == 3)
+    assert synced and persisted_before_fsync[0] == 0, (
+        "records were counted as persisted before shard fsync completed"
+    )
+    submit(writer, QUEUE_SIZE, start=3)  # fill queue right before immediate close
     await writer.close()
 
+    total = 3 + QUEUE_SIZE
     document = sidecar(tmp_path, writer)
     assert document["schema"] == SIDECAR_SCHEMA
     assert document["closed"] is True
     assert document["subject"] == "test" and document["shard_suffix"] == "-w"
     assert document["counts"] == {
-        "submitted": QUEUE_SIZE,
-        "persisted": QUEUE_SIZE,
+        "submitted": total,
+        "persisted": total,
         "dropped": dict.fromkeys(DROP_REASONS, 0),
         "unknown": 0,
         "pending": 0,
@@ -361,25 +394,8 @@ async def test_normal_appends_are_persisted_and_reconcile(tmp_path):
     assert shard["start_offset"] == 0
     assert shard["persisted_end"] == (tmp_path / SHARD).stat().st_size
     (check,) = verify_shards(str(tmp_path), document)
-    assert (check["records"], check["bad_lines"], check["unknown_lines"]) == (QUEUE_SIZE, 0, 0)
+    assert (check["records"], check["bad_lines"], check["unknown_lines"]) == (total, 0, 0)
     assert writer.last_write_at is not None and writer.last_write_at.endswith("+00:00")
-
-
-@pytest.mark.asyncio
-async def test_a_record_counts_as_persisted_only_after_its_fsync(tmp_path, monkeypatch):
-    writer = await started(tmp_path)
-    synced = []
-    real_fsync = os.fsync
-
-    def counting_fsync(fd):
-        real_fsync(fd)
-        synced.append(fd)
-
-    monkeypatch.setattr(sharded_jsonl_writer.os, "fsync", counting_fsync)
-    submit(writer, 3)
-    await until(lambda: writer.persisted == 3)
-    assert synced, "records were counted as persisted without an fsync"
-    await writer.close()
 
 
 @pytest.mark.asyncio
@@ -458,40 +474,33 @@ async def test_a_partial_batch_failure_charges_only_the_unwritten_group(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_an_open_failing_with_eexist_is_retried_and_its_records_persist(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "eexist_count,expect_persisted", [(2, 3), (4, 0)], ids=["retries_recover", "exhausted_drops"]
+)
+async def test_eexist_on_shard_open_retries_then_drops_if_exhausted(
+    tmp_path, monkeypatch, eexist_count, expect_persisted
 ):
-    """Appending opens without O_EXCL, so EEXIST is spurious; nothing was written yet."""
+    """Appending opens without O_EXCL, so spurious EEXIST is retried; exhausting retries drops cleanly."""
     monkeypatch.setattr(sharded_jsonl_writer, "_SHARD_OPEN_RETRY_DELAYS", (0, 0, 0))
     writer = await started(tmp_path)
-    left = fail_next_shard_opens(monkeypatch, 2)
+    left = fail_next_shard_opens(monkeypatch, eexist_count)
     submit(writer, 3)
-    await writer.close()
-
-    assert left["opens"] == 0
-    document = sidecar(tmp_path, writer)
-    assert balanced(document)
-    assert document["counts"]["persisted"] == 3
-    assert document["errors"]["write_errors"] == 0
-    (check,) = verify_shards(str(tmp_path), document)
-    assert (check["records"], check["bad_lines"]) == (3, 0)
-
-
-@pytest.mark.asyncio
-async def test_an_open_that_keeps_failing_with_eexist_drops_the_group(tmp_path, monkeypatch):
-    monkeypatch.setattr(sharded_jsonl_writer, "_SHARD_OPEN_RETRY_DELAYS", (0, 0, 0))
-    writer = await started(tmp_path)
-    fail_next_shard_opens(monkeypatch, 4)  # the first open and all three retries
-    submit(writer, 3)
-    await until(lambda: writer._write_error_count == 1)
-    assert writer.dropped["write_error"] == 3 and writer.unknown == 0
-
-    submit(writer, 2, start=3)
-    await writer.close()
-    document = sidecar(tmp_path, writer)
-    assert balanced(document)
-    assert document["counts"]["persisted"] == 2
-    assert "File exists" in document["errors"]["last_error"]
+    if expect_persisted:
+        await writer.close()
+        assert left["opens"] == 0
+        document = sidecar(tmp_path, writer)
+        assert balanced(document) and document["counts"]["persisted"] == 3
+        assert document["errors"]["write_errors"] == 0
+        (check,) = verify_shards(str(tmp_path), document)
+        assert (check["records"], check["bad_lines"]) == (3, 0)
+    else:
+        await until(lambda: writer._write_error_count == 1)
+        assert writer.dropped["write_error"] == 3 and writer.unknown == 0
+        submit(writer, 2, start=3)
+        await writer.close()
+        document = sidecar(tmp_path, writer)
+        assert balanced(document) and document["counts"]["persisted"] == 2
+        assert "File exists" in document["errors"]["last_error"]
 
 
 @pytest.mark.asyncio
@@ -664,35 +673,27 @@ async def test_a_failed_publication_leaves_the_previous_sidecar_whole(
 
 
 @pytest.mark.asyncio
-async def test_a_quiet_writer_catches_its_sidecar_up(tmp_path):
-    """The last burst before a lull is published without waiting for more traffic."""
-    writer = await started(tmp_path, sidecar_interval=0.2)
-    submit(writer, 3)
-    await until(lambda: writer.persisted == 3)
-    assert sidecar(tmp_path, writer)["counts"]["persisted"] == 0, "only the start-up sidecar yet"
-    await until(lambda: sidecar(tmp_path, writer)["counts"]["persisted"] == 3)
-    document = sidecar(tmp_path, writer)
-    assert document["closed"] is False and balanced(document)
-    await writer.close()
-
-
-@pytest.mark.asyncio
-async def test_a_failed_publication_is_retried_while_the_writer_is_quiet(tmp_path, monkeypatch):
-    """Only a publication that landed marks the books published; a refused one is retried."""
+@pytest.mark.parametrize("fail_first", [False, True], ids=["normal", "after_refusal"])
+async def test_quiet_writer_catches_sidecar_up(tmp_path, monkeypatch, fail_first):
+    """A quiet writer publishes its trailing burst and retries any refused periodic publication."""
     writer = await started(tmp_path, sidecar_interval=0.2)
     real_replace = os.replace
     refused = []
+    if fail_first:
 
-    def failing_replace(src, dst):
-        refused.append(dst)
-        raise OSError(errno.EIO, "Input/output error")
+        def failing_replace(src, dst):
+            refused.append(dst)
+            raise OSError(errno.EIO, "Input/output error")
 
-    monkeypatch.setattr(sharded_jsonl_writer.os, "replace", failing_replace)
+        monkeypatch.setattr(sharded_jsonl_writer.os, "replace", failing_replace)
+
     submit(writer, 3)
     await until(lambda: writer.persisted == 3)
-    await until(lambda: refused)  # the periodic publication, refused by the filesystem
-    assert sidecar(tmp_path, writer)["counts"]["persisted"] == 0
-    monkeypatch.setattr(sharded_jsonl_writer.os, "replace", real_replace)
+    assert sidecar(tmp_path, writer)["counts"]["persisted"] == 0, "only the start-up sidecar yet"
+    if fail_first:
+        await until(lambda: refused)
+        assert sidecar(tmp_path, writer)["counts"]["persisted"] == 0
+        monkeypatch.setattr(sharded_jsonl_writer.os, "replace", real_replace)
 
     await until(lambda: sidecar(tmp_path, writer)["counts"]["persisted"] == 3)
     document = sidecar(tmp_path, writer)
@@ -789,35 +790,6 @@ async def test_records_are_serialized_on_the_worker_thread_and_encoded_once(tmp_
     record_dumps = [c for c in calls]  # one dumps per record: no second pass to test encodability
     assert len(record_dumps) - 3 <= 2, "the sidecar publication is the only other json.dumps"
     await writer.close()
-
-
-@pytest.mark.asyncio
-async def test_a_record_the_encoder_fails_on_unexpectedly_is_dropped_alone(tmp_path, logged):
-    class _BrokenEncoder(_ShardFieldWriter):
-        def _encode_record(self, record):
-            if record.get("break"):
-                raise RuntimeError("encoder bug")
-            return super()._encode_record(record)
-
-    writer = _BrokenEncoder(
-        str(tmp_path),
-        subject="test",
-        queue_size=QUEUE_SIZE,
-        batch_size=4,
-        shutdown_timeout=5,
-        shard_suffix="-w",
-    )
-    await writer.start()
-    submit(writer, 1)
-    writer.submit({"shard": KEY, "index": 1, "break": True})
-    submit(writer, 1, start=2)
-    await writer.close()
-
-    assert [line["index"] for line in lines_of(tmp_path)] == [0, 2]
-    assert writer.dropped["unserializable"] == 1 and totals_agree(writer)
-    assert balanced(sidecar(tmp_path, writer))
-    (error,) = [m for level, m in logged if level == "ERROR"]
-    assert "failed to serialize (RuntimeError: encoder bug)" in error and "_encode_record" in error
 
 
 def test_verify_shards_reports_a_missing_file_and_a_short_range(tmp_path):
