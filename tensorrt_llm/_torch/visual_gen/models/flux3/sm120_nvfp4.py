@@ -259,6 +259,7 @@ class Sm120NVFP4Block(nn.Module):
         image_rotary_emb: Tuple[Tensor, Tensor],
         sample_bounds: Optional[Bounds],
         timestep: Optional[Tensor],
+        grouped_lengths: Optional[Tuple[int, ...]] = None,
     ) -> Tensor:
         """Attention output projection + MLP of the modulated block input ``x`` [B, S, hidden]."""
         attn = self._attn[0]
@@ -278,7 +279,7 @@ class Sm120NVFP4Block(nn.Module):
         )
         width = self.qkv_weight.shape[0] // 3
         q, k, v = (t.view(*x.shape[:-1], width) for t in qkv.split(width, dim=-1))
-        output = out_proj(attn.attend_projected(q, k, v, sample_bounds, timestep))
+        output = out_proj(attn.attend_projected(q, k, v, sample_bounds, timestep, grouped_lengths))
         if not self._share_quant:
             data, scales, _ = gate_up.quant_method._input_prepare(gate_up, rows)
         hidden, hidden_scales = torch.ops.trtllm.flux3_sm120_nvfp4_swiglu_fp4(

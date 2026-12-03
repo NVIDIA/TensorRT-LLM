@@ -71,6 +71,7 @@ class PrimsTsFP8Block(nn.Module):
         image_rotary_emb: Tuple[Tensor, Tensor],
         sample_bounds: Optional[Bounds],
         timestep: Optional[Tensor],
+        grouped_lengths: Optional[Tuple[int, ...]] = None,
     ) -> Tensor:
         """Attention output projection + MLP of the modulated block input ``x`` [B, S, hidden]."""
         attn = self._attn[0]
@@ -88,7 +89,7 @@ class PrimsTsFP8Block(nn.Module):
         )
         width = qkv_proj.weight.shape[0] // 3
         q, k, v = (t.view(*x.shape[:-1], width) for t in planes.split(width, dim=-1))
-        output = out_proj(attn.attend_projected(q, k, v, sample_bounds, timestep))
+        output = out_proj(attn.attend_projected(q, k, v, sample_bounds, timestep, grouped_lengths))
         hidden = torch.ops.trtllm.prims_ts_fp8_linear_swiglu(
             data, gate_up.weight, scales, gate_up.weight_scale
         )

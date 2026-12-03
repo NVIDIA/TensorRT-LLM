@@ -608,7 +608,7 @@ class Flux3Attention(Attention):
         cos, sin = image_rotary_emb
         if self.prims_ts_qkv is not None and self.prims_ts_qkv.can_run(hidden_states, cos):
             q, k, v = self.prims_ts_qkv(hidden_states, cos, sin, quantized)
-            return self.attend_projected(q, k, v, sample_bounds, timestep)
+            return self.attend_projected(q, k, v, sample_bounds, timestep, grouped_lengths)
         # Projections of the FP8 quantization are [B * S, ...]; the views below restore [B, S].
         projection_input = (
             quantized if isinstance(quantized, Fp8PerTokenQuantizedTensor) else hidden_states
@@ -794,7 +794,9 @@ class _Flux3Block(nn.Module):
                     "FLUX 3 fused block GEMMs need CUDA BF16 inputs without autograd and a RoPE "
                     "table that matches the packed tokens."
                 )
-            output = fused(norm_hidden_states, image_rotary_emb, sample_bounds, timestep)
+            output = fused(
+                norm_hidden_states, image_rotary_emb, sample_bounds, timestep, grouped_lengths
+            )
         else:
             quantized = None
             if self.share_nvfp4_quant and self.attn.prims_ts_qkv.can_run(
