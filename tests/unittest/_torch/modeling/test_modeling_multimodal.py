@@ -87,6 +87,12 @@ class MultimodalScenario:
 
 
 class TestModelingMultimodal(unittest.TestCase, ABC):
+    # Prompt tokens that the video scenario's KV cache and attention metadata hold.
+    video_token_budget = 16384
+    # The TRT-LLM processor keeps the loader's video frames and their source times.
+    # The HF reference then receives the same frames and metadata without sampling again.
+    hf_video_keeps_loader_frames = False
+
     @abstractmethod
     def get_model_config(self) -> Dict:
         """Return the model configuration dictionary."""
@@ -265,7 +271,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         batch_size = 16
 
         if scenario.modality == "video":
-            max_seq_len = 16384
+            max_seq_len = self.video_token_budget
         else:
             max_seq_len = 8192
 
@@ -473,6 +479,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
 
         images = []
         videos = None
+        video_kwargs = {}
 
         if modality in ["image", "multiple_image"]:
             images = [input["multi_modal_data"]["image"] for input in inputs]
@@ -483,6 +490,13 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         elif modality == "video":
             images = None
             videos = [input["multi_modal_data"][f"{modality}"][0].frames for input in inputs]
+            if self.hf_video_keeps_loader_frames:
+                video_kwargs = {
+                    "video_metadata": [
+                        input["multi_modal_data"][modality][0].metadata for input in inputs
+                    ],
+                    "do_sample_frames": False,
+                }
         elif modality == "text":
             # For text-only modality, no images or videos needed
             pass
@@ -503,6 +517,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             padding=True,
             return_tensors="pt",
             do_rescale=False,
+            **video_kwargs,
         ).to(self.device)
         # Transformers 5.5.x's `compute_3d_position_ids` raises a ValueError when
         # multimodal grids are passed without `mm_token_type_ids`. The processor
@@ -672,7 +687,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         if scenario.chunked_prefill:
             return 128
         elif scenario.modality == "video":
-            return 16384
+            return self.video_token_budget
         else:
             return 8192
 

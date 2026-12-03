@@ -800,6 +800,8 @@ class TestQwen3_5VL(TestModelingMultimodal):
     (`_normalize_qwen35_vl_config(..., inner_arch="Qwen3_5ForCausalLM")`).
     """
 
+    hf_video_keeps_loader_frames = True
+
     def get_model_config(self):
         return QWEN3_5_VL_DENSE_PARITY_CONFIG
 

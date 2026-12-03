@@ -365,6 +365,8 @@ class TestQwen3_5MoeVL(TestModelingMultimodal):
     `is_qwen3_hybrid` / `is_nemotron_hybrid`.
     """
 
+    hf_video_keeps_loader_frames = True
+
     def get_model_config(self):
         return QWEN3_5_VL_MOE_PARITY_CONFIG
 
