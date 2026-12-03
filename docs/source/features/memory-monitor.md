@@ -388,12 +388,14 @@ device and rounded size identify one failure, repeated indistinguishable
 failures withhold attribution for that key until the original 30-second entry
 expires, and exceeding capacity pauses matching until evicted evidence expires.
 Once eight captures have fallen within 30 seconds, a subsequent escaping OOM
-can still be matched by size and device but falls back to the post-failure
-breakdown. If there is no matching snapshot (including non-PyTorch OOMs,
-budget-skipped captures, and disabled capture), serving OOMs fall back to a
-post-failure breakdown labelled as taken after the failure, while unmatched
-startup OOMs produce no monitor report in default mode (full mode keeps its
-startup failure breakdown).
+can still be matched by size and device: serving OOMs fall back to the
+post-failure breakdown, and matched startup OOMs without a snapshot log the
+matched headline (allocation size, device, counters and failing call site) at
+ERROR level while full mode still emits its startup failure breakdown. If there
+is no matching snapshot (including non-PyTorch OOMs and disabled capture),
+serving OOMs fall back to a post-failure breakdown labelled as taken after the
+failure, while unmatched startup OOMs produce no monitor report in default mode
+(full mode keeps its startup failure breakdown).
 
 ## Limitations
 
@@ -444,7 +446,11 @@ pools once. This walks the Python heap (about 100 ms per million objects)
 so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`,
 allocation history and live-block Python stacks are recorded during startup
 only and stop after warmup; this adds Python stack capture overhead to startup
-PyTorch allocations. Neither mode adds work to the serving executor loop.
+PyTorch allocations. On B200 (PyTorch 2.14, Llama-3.1-8B-Instruct-FP8 at TP=1,
+3 interleaved runs each), full-mode startup wall time was median 63.5 s
+(`executor_creation` 33.5 s) with stack-free `context=None` versus median
+64.2 s (`executor_creation` 33.5 s) with `context="state", stacks="python"`
+(within run-to-run variance). Neither mode adds work to the serving executor loop.
 Building one report took 10 to 32 ms on H100 serving Llama-3.1-8B at TP=2
 (measured before startup live-block stack recording); `LLM.get_memory_report()`
 in full mode took 113 to 264 ms, since rank 0 also gathers the other ranks'

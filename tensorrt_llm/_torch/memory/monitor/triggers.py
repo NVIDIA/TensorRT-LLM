@@ -875,21 +875,19 @@ def has_matching_startup_oom(error: BaseException) -> bool:
     tag freeze and breakdown when :func:`startup_snapshot_window` will publish
     the retained fault-time report for ``error``. Requires ``failed.has_capture``
     so a failed allocator snapshot read still lets full mode emit its
-    ``startup_failed`` breakdown. Records the decision on the active window so
-    :func:`report_startup_oom` reuses the same match result.
+    ``startup_failed`` breakdown. Records the matched failure on the active
+    window so :func:`report_startup_oom` reuses the same match result.
     """
     window = getattr(_startup_thread, "window", None)
     if window is None:
         return False
     try:
         failed = window.match(error)
-        if failed is not None and not failed.has_capture:
-            failed = None
     except Exception as exc:  # Diagnostic failures must preserve the startup error.
         logger.debug(f"memory monitor: could not match startup allocation ({exc})")
         failed = None
     window.decision = (error, failed)
-    return failed is not None
+    return failed is not None and failed.has_capture
 
 
 def report_startup_oom(error: Exception) -> bool:
@@ -912,7 +910,14 @@ def report_startup_oom(error: Exception) -> bool:
             failed = window.decision[1]
         else:
             failed = window.match(error)
-        if failed is None or not failed.has_capture:
+        if failed is None:
+            return False
+        if not failed.has_capture:
+            _reporting.active = True
+            try:
+                logger.error(f"memory monitor: {_startup_oom_headline(failed, error)}")
+            finally:
+                _reporting.active = False
             return False
         headline = _startup_oom_headline(failed, error)
         incident = failed.snapshot_summary

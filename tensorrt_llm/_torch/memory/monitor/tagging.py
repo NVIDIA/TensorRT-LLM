@@ -301,7 +301,11 @@ class TagSnapshot:
     sizes: dict[int, int] = field(default_factory=dict)
     #: Stack fingerprints of live tagged blocks at freeze time, so a later
     #: allocation reusing the same address and size with a different (or absent)
-    #: stack does not inherit the old tag.
+    #: stack does not inherit the old tag. Note: address, requested size, and
+    #: stack hash identify a call site rather than a block identity; with
+    #: ``record_stacks`` enabled, a startup block freed during serving and later
+    #: reallocated at the same address and size by the exact same call site can
+    #: still inherit the startup tag instead of being counted as unattributed.
     stack_keys: dict[int, int] = field(default_factory=dict)
 
     def owner_of(self, address: int, size: int, frames: list[dict] | None = None) -> str | None:

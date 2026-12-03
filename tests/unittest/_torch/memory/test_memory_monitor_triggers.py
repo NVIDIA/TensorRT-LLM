@@ -1192,9 +1192,11 @@ def test_failed_startup_is_labelled(monkeypatch):
         with mod.startup_snapshot_window(rank=1):
             assert getattr(mod._startup_thread, "window", None) is not None
 
-    # In default oom mode, an incomplete capture (has_capture=False) returns False
-    # from report_startup_oom without publishing an empty notice, does not burn the
-    # capture budget, and preserves original taken_at on same-key retries.
+    # An incomplete capture (has_capture=False) returns False from report_startup_oom
+    # without publishing a full report, logs the matched headline at error level so
+    # default mode still names the allocation/site (while full mode keeps its
+    # startup_failed breakdown), does not burn the capture budget, and preserves
+    # original taken_at on same-key retries.
     with monkeypatch.context() as m:
         m.setattr(
             mod,
@@ -1210,9 +1212,15 @@ def test_failed_startup_is_labelled(monkeypatch):
                     clock[0],
                     snapshot_summary="Fault-time memory capture incomplete.",
                     has_capture=False,
+                    site="tensorrt_llm/_torch/autotuner.py:42 in profile",
                 )
             ),
         )
+        # Default oom mode (active since line 1046): matched has_capture=False returns
+        # False without publishing a full report, still logs the headline at error level,
+        # does not burn the capture budget, and preserves original taken_at on retries.
+        error_logs = []
+        m.setattr(mod.logger, "error", lambda msg, *_a, **_kw: error_logs.append(str(msg)))
         reports.clear()
         with pytest.raises(torch.OutOfMemoryError):
             with mod.startup_snapshot_window(), tagging.startup_window():
@@ -1227,6 +1235,27 @@ def test_failed_startup_is_labelled(monkeypatch):
                 )
                 raise torch.OutOfMemoryError(_TORCH_OOM)
         assert reports == []
+        assert any(
+            "STARTUP OUT OF MEMORY: PyTorch could not allocate 1.00 GiB on device 0" in line
+            and "autotuner.py:42" in line
+            for line in error_logs
+        ), error_logs
+
+        # In full mode, the same matched has_capture=False failure still emits
+        # startup_failed AND logs the headline at error level.
+        m.setenv("TLLM_MEM_MONITOR", "1")
+        error_logs.clear()
+        reports.clear()
+        with pytest.raises(torch.OutOfMemoryError):
+            with mod.startup_snapshot_window(), tagging.startup_window():
+                mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+                raise torch.OutOfMemoryError(_TORCH_OOM)
+        assert [r["tag"] for r in reports] == ["startup_failed"]
+        assert any(
+            "STARTUP OUT OF MEMORY: PyTorch could not allocate 1.00 GiB on device 0" in line
+            and "autotuner.py:42" in line
+            for line in error_logs
+        ), error_logs
 
         # Serving path also rolls back _recent_captures on has_capture=False.
         m.setattr(mod, "_armed", mod._Armed(owner=None, rank=0, device=0, hooks=True))
