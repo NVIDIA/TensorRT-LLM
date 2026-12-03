@@ -134,13 +134,6 @@ class SymmetricMemoryAllReduce(nn.Module):
                 device=device,
                 dtype=self.dtype,
             )
-            from tensorrt_llm._torch.memory.monitor import providers
-
-            providers.register_component(
-                providers.SymmMemProvider,
-                self.buffer,
-                device.index,
-            )
 
             # Pass group name string
             group_name_str = str(self.group.group_name)
@@ -150,6 +143,7 @@ class SymmetricMemoryAllReduce(nn.Module):
                 logger.warning(
                     "SymmetricMemoryAllReduce: MULTIMEM operations not supported (multicast_ptr is 0)"
                 )
+                self.buffer = None
                 return
 
             # Only enable if MULTIMEM is supported
@@ -164,9 +158,20 @@ class SymmetricMemoryAllReduce(nn.Module):
                     f"world_size={self.world_size}, SM={self.device_capability}. "
                     f"Falling back to standard allreduce strategies."
                 )
+                self.buffer = None
                 return
 
             self.disabled = False
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            buf_device_index = (
+                self.buffer.device.index if self.buffer.device.index is not None else device.index
+            )
+            providers.register_component(
+                providers.SymmMemProvider,
+                self.buffer,
+                buf_device_index,
+            )
             logger.info(
                 f"SymmetricMemoryAllReduce (MULTIMEM) initialized: "
                 f"world_size={self.world_size}, "
@@ -175,6 +180,7 @@ class SymmetricMemoryAllReduce(nn.Module):
             )
 
         except Exception as e:
+            self.buffer = None
             logger.warning(f"SymmetricMemoryAllReduce initialization failed: {e}")
             return
 

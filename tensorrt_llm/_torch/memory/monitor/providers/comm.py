@@ -45,8 +45,8 @@ class SymmMemProvider(ComponentProvider[torch.Tensor]):
     """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address.
 
     Covers both ``SymmetricMemoryAllReduce`` workspaces and MegaMoE symmetric
-    staging/profiling buffers registered at allocation time. Process-cached
-    MegaMoE buffers are attributed to the executor that allocated them.
+    staging/profiling buffers registered at allocation time (and re-registered
+    on process-cache hits for subsequent executors in the same process).
     """
 
     name = "comm.symm_mem"

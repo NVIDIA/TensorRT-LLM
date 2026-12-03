@@ -2366,13 +2366,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
             self._buf = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
-            from tensorrt_llm._torch.memory.monitor import providers
-
-            providers.register_component(
-                providers.SymmMemProvider,
-                self._buf,
-                device.index,
-            )
             # Zero the symmetric buffer once at construction so peers
             # read deterministic 0 in the TMA OOB-fill region (the
             # padded per-row tail). Without this, peers see whatever
@@ -2382,6 +2375,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # in lockstep. Safe at construction because the backend
             # resolves the EP PG before the first run_moe.
             self._handle = torch_symm_mem.rendezvous(self._buf, self.group_name)
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(
+                providers.SymmMemProvider,
+                self._buf,
+                self._buf.device.index if self._buf.device.index is not None else device.index,
+            )
             local_base = int(self._buf.data_ptr())
             self.peer_offsets: List[int] = []
             for r in range(self.world_size):
@@ -2499,6 +2499,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             cache_key += (ugpu_weight_layout,)
         cached = _MEGAMOE_SYMM_PROVIDER_CACHE.get(cache_key)
         if cached is not None:
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            buf = cached._buf
+            device_idx = (
+                buf.device.index if buf.device.index is not None else torch.cuda.current_device()
+            )
+            providers.register_component(providers.SymmMemProvider, buf, device_idx)
             return cached
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,
@@ -2560,6 +2567,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
         )
         cached = _MEGAMOE_PROFILING_SCRATCH_CACHE.get(cache_key)
         if cached is not None:
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            buf = cached._buf
+            device_idx = (
+                buf.device.index if buf.device.index is not None else torch.cuda.current_device()
+            )
+            providers.register_component(providers.SymmMemProvider, buf, device_idx)
             return cached
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,

@@ -105,6 +105,15 @@ _ComponentT = TypeVar("_ComponentT")
 _registry_lock = RLock()
 
 
+def _prune_empty_component_groups() -> None:
+    """Remove empty ``ComponentProvider`` groups so standalone calls do not accumulate."""
+    _registered[:] = [
+        (owner, provider)
+        for owner, provider in _registered
+        if not (isinstance(provider, ComponentProvider) and not provider.available())
+    ]
+
+
 def register_component(
     provider_type: type[ComponentProvider[_ComponentT]], component: _ComponentT, device_index: int
 ) -> None:
@@ -122,6 +131,9 @@ def register_component(
         if unmonitored_executor_current():
             return
         current = current_executor()
+        if current is not None and current in _ending_executors:
+            return
+        _prune_empty_component_groups()
         for owner, provider in _registered:
             if (
                 owner is current
@@ -174,6 +186,10 @@ class ExecutorToken:
 _current_executor: ExecutorToken | None = None
 #: The executor the monitor follows, from its creation to its shutdown.
 _monitored: ExecutorToken | None = None
+#: Monitored tokens currently inside :func:`end_executor` (while joining report
+#: threads outside ``_registry_lock``); new registrations for them are ignored
+#: rather than falling through to ``owner=None``.
+_ending_executors: set[ExecutorToken] = set()
 
 
 _building: ContextVar[ExecutorToken | None] = ContextVar("monitor_building_executor", default=None)
@@ -182,11 +198,15 @@ _building: ContextVar[ExecutorToken | None] = ContextVar("monitor_building_execu
 @contextmanager
 def building_executor(token: ExecutorToken) -> Iterator[None]:
     """Keep registrations with this construction when other executors start concurrently."""
+    global _current_executor
     previous = _building.set(token)
     try:
         yield
     finally:
         _building.reset(previous)
+        with _registry_lock:
+            if _current_executor is token and token is not _monitored:
+                _current_executor = _monitored
 
 
 def begin_executor() -> ExecutorToken:
@@ -262,10 +282,13 @@ def end_executor(token: ExecutorToken) -> None:
     from .. import tagging, triggers
 
     with _registry_lock:
-        if _current_executor is token:
-            _current_executor = None
         if token is not _monitored:
+            if _current_executor is token:
+                _current_executor = _monitored
             return
+        if token in _ending_executors:
+            return
+        _ending_executors.add(token)
     try:
         # Disarm first: a report still being built reads this executor's providers.
         # Outside the lock: the report threads joined here take it in default_providers().
@@ -273,9 +296,12 @@ def end_executor(token: ExecutorToken) -> None:
     finally:
         tagging.forget_startup_of(token)
         with _registry_lock:
+            _ending_executors.discard(token)
             _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
             if _monitored is token:
                 _monitored = None
+            if _current_executor is token:
+                _current_executor = _monitored
         pools.forget_released_tags()
 
 
@@ -291,6 +317,8 @@ def register_provider(provider: MonitorProvider) -> None:
         if unmonitored_executor_current():
             return
         owner = current_executor()
+        if owner is not None and owner in _ending_executors:
+            return
         _registered[:] = [
             (o, p) for o, p in _registered if not (o is owner and p.name == provider.name)
         ]
@@ -312,6 +340,7 @@ def unregister_providers_of(component: object) -> None:
             (o, p)
             for o, p in _registered
             if not (isinstance(p, _OwnedProvider) and p.describes(component))
+            and not (isinstance(p, ComponentProvider) and not p.available())
         ]
 
 
@@ -320,6 +349,7 @@ def clear_registered_providers() -> None:
     global _current_executor, _monitored
     with _registry_lock:
         _registered.clear()
+        _ending_executors.clear()
         _current_executor = None
         _monitored = None
 
@@ -331,6 +361,7 @@ def default_providers() -> list[MonitorProvider]:
     :func:`register_component` by components at allocation time.
     """
     with _registry_lock:
+        _prune_empty_component_groups()
         registered = [provider for _, provider in _registered]
     return [
         MnnvlProvider(),

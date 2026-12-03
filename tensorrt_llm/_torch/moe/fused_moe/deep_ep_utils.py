@@ -65,6 +65,7 @@ class VariableLengthBuffer:
         register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
         self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
         self.buffer = None
+        self._monitor_record: Optional[_DeepEpSizeRecord] = None
 
     def __del__(self):
         self.comm.Free()
@@ -100,13 +101,16 @@ class VariableLengthBuffer:
                                  num_nvl_bytes,
                                  num_rdma_bytes,
                                  comm=self.comm)
-            from tensorrt_llm._torch.memory.monitor import providers
-
             self._monitor_record = _DeepEpSizeRecord(
                 int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
-            providers.register_component(providers.DeepEpProvider,
-                                         self._monitor_record,
-                                         torch.cuda.current_device())
+        elif getattr(self, "_monitor_record", None) is None:
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DeepEpProvider,
+                                     self._monitor_record,
+                                     torch.cuda.current_device())
 
     def dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
                  topk_idx: torch.Tensor, topk_weights: torch.Tensor,
@@ -155,6 +159,7 @@ class VariableLengthLowLatencyBuffer:
         self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
         self.buffer = None
         self.num_experts = None
+        self._monitor_record: Optional[_DeepEpSizeRecord] = None
 
     def __del__(self):
         self.comm.Free()
@@ -191,13 +196,16 @@ class VariableLengthLowLatencyBuffer:
                                  allow_nvlink_for_low_latency_mode,
                                  comm=self.comm)
             self.num_experts = num_experts
-            from tensorrt_llm._torch.memory.monitor import providers
-
             self._monitor_record = _DeepEpSizeRecord(
                 int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
-            providers.register_component(providers.DeepEpProvider,
-                                         self._monitor_record,
-                                         torch.cuda.current_device())
+        elif getattr(self, "_monitor_record", None) is None:
+            self._monitor_record = _DeepEpSizeRecord(
+                int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DeepEpProvider,
+                                     self._monitor_record,
+                                     torch.cuda.current_device())
 
     def low_latency_dispatch(self, hidden_states: torch.Tensor,
                              topk_idx: torch.Tensor,

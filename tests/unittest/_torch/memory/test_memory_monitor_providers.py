@@ -398,6 +398,18 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         # Provider holds only the size record, never the wrapper/Buffer itself.
         assert all(m is not deep_ep_wrapper for m in deep_ep.members())
 
+        # Reusing a live buffer of sufficient capacity re-registers its size record
+        # (e.g. for a subsequent monitored executor or after provider reset).
+        with monkeypatch.context() as m:
+            m.setattr(deep_ep_utils, "Buffer", _FakeBuffer, raising=False)
+            m.setattr(deep_ep_utils.torch.cuda, "current_device", lambda: 0)
+            deep_ep.discard(deep_ep_wrapper._monitor_record)
+            assert deep_ep.collect() == []
+            with reg.building_executor(first):
+                deep_ep_wrapper.reserve(hidden_size=1024, hidden_dtype=deep_ep_utils.torch.bfloat16)
+        (deep_ep,) = [p for p in reg.default_providers() if isinstance(p, reg.DeepEpProvider)]
+        assert [e.size_bytes for e in deep_ep.collect()] == [2048 * 2 * 3]
+
         # If a replacement Buffer allocation fails, the stale size record is cleared immediately
         # (covered for both normal VariableLengthBuffer and VariableLengthLowLatencyBuffer).
         class _FailingBuffer(_FakeBuffer):
@@ -415,6 +427,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         ll_wrapper.comm = types.SimpleNamespace(Get_size=lambda: 2, Free=lambda: None)
         ll_wrapper.buffer = None
         ll_wrapper.num_experts = None
+        ll_wrapper._monitor_record = None
         with monkeypatch.context() as m:
             m.setattr(deep_ep_utils, "Buffer", _FakeBuffer, raising=False)
             m.setattr(deep_ep_utils.torch.cuda, "current_device", lambda: 0)
@@ -422,6 +435,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
                 ll_wrapper.reserve(
                     num_max_dispatch_tokens_per_rank=8, hidden_size=1024, num_experts=4
                 )
+        (deep_ep,) = [p for p in reg.default_providers() if isinstance(p, reg.DeepEpProvider)]
         assert [e.size_bytes for e in deep_ep.collect()] == [8 * 1024]
         with monkeypatch.context() as m:
             m.setattr(deep_ep_utils, "Buffer", _FailingBuffer, raising=False)
@@ -476,14 +490,42 @@ def test_registrations_belong_to_their_executor(monkeypatch):
                     device_index=expected_ordinal,
                 )
             ] == [16 * MB]
-        del dense_runtimes
+        del dense_runtimes, setup_obj
 
         pools.mark_released(["kv_cache"])
         reg.end_executor(second)
         assert kv_sizes() == [21] and pools.is_tag_released("kv_cache"), "nothing of the first's"
+        # Ending the unmonitored second executor restores _current_executor to first,
+        # so subsequent runtime registrations still attach to first (not owner=None).
+        assert reg.current_executor() is first
+        post_second_dense = _FakeDenseRuntime()
+        reg.register_component(reg.DwdpDenseWeightsProvider, post_second_dense, 0)
+        assert any(
+            owner is first and isinstance(p, reg.DwdpDenseWeightsProvider)
+            for owner, p in reg._registered
+        )
+
+        # Standalone empty ComponentProvider groups (owner=None) are pruned once their
+        # members are garbage collected.
+        with monkeypatch.context() as m:
+            m.setattr(reg, "_current_executor", None)
+            m.setattr(reg, "_monitored", None)
+            ephemeral = _FakeDenseRuntime()
+            reg.register_component(reg.DwdpDenseWeightsProvider, ephemeral, 3)
+            assert any(
+                owner is None and isinstance(p, reg.DwdpDenseWeightsProvider)
+                for owner, p in reg._registered
+            )
+            del ephemeral
+            reg.default_providers()
+            assert not any(
+                owner is None and isinstance(p, reg.DwdpDenseWeightsProvider)
+                for owner, p in reg._registered
+            )
 
         # end_executor must wait for an in-flight background OOM report before clearing
-        # this executor's registered providers (KV cache + component groups).
+        # this executor's registered providers (KV cache + component groups), and must
+        # reject concurrent registrations while teardown is in flight (no owner=None leak).
         import time
 
         kv_mgr = FakeKvManager(kv_stats(128 * MB, 0, 0))
@@ -501,6 +543,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             collected_in_report.extend(reg.collect_all(device_index=0))
             return "report"
 
+        during_teardown_dense = _FakeDenseRuntime()
         with monkeypatch.context() as m:
             m.setattr(triggers, "_attached", True)
             m.setattr(triggers, "report_now", _slow_report_now)
@@ -520,6 +563,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
                 while triggers._armed is not None and time.monotonic() < wait_until:
                     time.sleep(0.01)
                 assert triggers._armed is None, "end_executor did not disarm before timeout"
+                reg.register_component(reg.DwdpDenseWeightsProvider, during_teardown_dense, 0)
             finally:
                 release_report.set()
                 ender.join(timeout=5.0)
@@ -528,10 +572,11 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         assert any(e.category is Category.KV_CACHE_POOL for e in collected_in_report), (
             "in-flight OOM report must still see this executor's KV cache provider"
         )
-        assert any(
-            e.owner == "DWDP dense shards" and e.size_bytes == 16 * MB for e in collected_in_report
-        ), "in-flight OOM report must still see this executor's component groups"
-        del live_dense
+        assert (
+            sum(e.size_bytes for e in collected_in_report if e.owner == "DWDP dense shards")
+            == 32 * MB
+        ), "in-flight OOM report must see live component groups and ignore teardown-time additions"
+        del live_dense, post_second_dense, during_teardown_dense
         assert not [p for p in reg.default_providers() if isinstance(p, KvCacheProviderV2)]
 
         assert kv_sizes() == []
