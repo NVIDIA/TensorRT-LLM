@@ -13483,10 +13483,20 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                 stats_step = self.manager.get_and_reset_disk_io_stats()
                 total_reserve_evicted += stats_step.reserve_evicted_pages
                 if stats_step.pending_write_bytes == 0 and stats_step.queue_depth == 0:
-                    moved += self.manager.maintain_host_reserve()
+                    extra_moved = self.manager.maintain_host_reserve()
+                    moved += extra_moved
                     stats_after = self.manager.get_and_reset_disk_io_stats()
                     total_reserve_evicted += stats_after.reserve_evicted_pages
-                    if stats_after.pending_write_bytes == 0 and stats_after.queue_depth == 0:
+                    host_ready = all(
+                        stat.free >= math.ceil(stat.total * reserve_fraction)
+                        for stat in self.manager.get_storage_statistics(self.HOST_LEVEL)
+                    )
+                    if (
+                        extra_moved == 0
+                        and stats_after.pending_write_bytes == 0
+                        and stats_after.queue_depth == 0
+                        and host_ready
+                    ):
                         break
                 time.sleep(0.01)
             for stat in self.manager.get_storage_statistics(self.HOST_LEVEL):

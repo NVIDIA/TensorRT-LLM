@@ -176,7 +176,8 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import (RemoteTailPhase,
+                                  is_context_request_waiting_for_kv_onboard)
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 if TYPE_CHECKING:
@@ -12289,7 +12290,9 @@ class PyExecutor:
         if (not self._enable_scheduler_aware_adp_dummy
                 or self.kv_cache_transceiver is None):
             if self.kv_cache_transceiver is None:
-                return len(self.active_requests)
+                return sum(
+                    1 for req in self.active_requests
+                    if not is_context_request_waiting_for_kv_onboard(req))
 
             # PP intentionally preserves its established ADP padding behavior
             # until its dummy lifecycle is generalized. Keep this fallback on
@@ -12298,7 +12301,8 @@ class PyExecutor:
             return sum(
                 1 for req in self.active_requests
                 if not (req.is_disagg_generation_init_state
-                        or req.is_disagg_generation_transmission_in_progress))
+                        or req.is_disagg_generation_transmission_in_progress
+                        or is_context_request_waiting_for_kv_onboard(req)))
 
         return sum(1 for req in self.active_requests
                    if self.scheduler.is_request_in_schedulable_state(req))
