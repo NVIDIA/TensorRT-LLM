@@ -185,8 +185,9 @@ def _rel_err(output, ref):
         (32, 8, 128, [24]),
         (32, 8, 128, [300, 77]),
         (32, 8, 128, [1, 32, 1024]),
+        (16, 4, 192, [300, 77]),
     ],
-    ids=["h32kv8d128-short", "h32kv8d128-batch2", "h32kv8d128-mixed"],
+    ids=["h32kv8d128-short", "h32kv8d128-batch2", "h32kv8d128-mixed", "h16kv4d192-batch2"],
 )
 def test_fp8_kv_paged_context_matches_reference(num_heads, num_kv_heads, head_dim, seq_lens):
     inputs = _inputs(num_heads, num_kv_heads, head_dim, seq_lens, seed=0)

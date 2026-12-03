@@ -105,7 +105,10 @@ foreach(arch IN ITEMS 80 86 89 90 100 120)
     # FMHA_ENABLE_SM89_QMMA is defined, which the fmha_v2 Makefile does under
     # ENABLE_SM89_QMMA. Without it they compile to `assert(false); return 0;`,
     # so sm_89 e4m3 kernels built here (rather than loaded from cubins) silently
-    # produce wrong results.
+    # produce wrong results. Today those are the e4m3 kernels with BF16/FP16
+    # output, which use_cubin_header() in cpp/kernels/fmha_v2/setup.py always
+    # compiles from source. The define is target-wide so that it also covers any
+    # other sm_89 e4m3 kernel that use_cubin_header() moves to a source build.
     if(${arch} EQUAL 89)
       target_compile_definitions(${TARGET_NAME} PRIVATE FMHA_ENABLE_SM89_QMMA=1)
     endif()
