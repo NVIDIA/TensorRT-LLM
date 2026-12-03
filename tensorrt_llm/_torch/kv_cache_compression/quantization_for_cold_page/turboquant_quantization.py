@@ -47,8 +47,6 @@ _HIGH_GROUP_DIVISOR = 4
 # encoded rows, those of the first encode call that brings values of the head (see
 # _tq_split_kernel). The provider passes the split kernel what is left of them until none is.
 _SPLIT_VOTE_ROWS = 1024
-# Options of a kernel launch, passed with its compile-time arguments.
-_LAUNCH_OPTIONS = frozenset({"num_warps", "num_stages", "maxnreg"})
 # A 64-bit stand-in for the KVCM addresses when kernels are compiled ahead of use.
 _ADDRESS = 1 << 40
 
@@ -70,15 +68,6 @@ def _centroid_table(constants: dict[str, Any], device: torch.device) -> torch.Te
 def _power_of_two_pieces(width: int) -> tuple[int, ...]:
     """Split ``width`` into descending powers of two, e.g. 576 -> (512, 64)."""
     return tuple(1 << bit for bit in reversed(range(width.bit_length())) if width >> bit & 1)
-
-
-def _arguments_of(kernel: Any, constants: dict[str, Any]) -> dict[str, Any]:
-    """The compile-time arguments and launch options of ``constants`` that ``kernel`` takes."""
-    return {
-        name: value
-        for name, value in constants.items()
-        if name in kernel.arg_names or name in _LAUNCH_OPTIONS
-    }
 
 
 def _cuda_stream(stream: int, device: torch.device) -> torch.cuda.Stream:
@@ -169,32 +158,56 @@ class _TurboQuantGeometry:
     def kernel_constants(
         self, encode: bool, capability: tuple[int, int] = (0, 0)
     ) -> dict[str, Any]:
-        """Compile-time arguments of the encode or decode kernel for this geometry.
+        """Compile-time arguments and launch options of the encode or decode kernel.
 
-        ``capability`` is the GPU's compute capability; the launch shapes measured on SM100-family
-        GPUs apply only there. Decode constants carry ``HALVES``: whether a single-instance row
-        accumulates its output columns in two halves (see ``decode_passes``).
+        The returned mapping matches the exact signature of the selected kernel (except integer
+        decode, where per-pass ``PASS`` and ``HALVES`` are supplied at warmup; ``HALVES`` is
+        included here for ``decode_passes``). ``capability`` is the GPU's compute capability; the
+        launch shapes measured on SM100-family GPUs apply only there.
         """
         import triton
         import triton.language as tl
 
         pieces = self.pieces
         chunk = min(min(width & -width for width in self.instances), 128)
-        pages_per_tile, rows_pad = 1, self.rows
-        launch: dict[str, int] = {}
-        group_pieces: tuple[tuple[int, ...], ...] = ((), ())
+        regions = self.regions()
+        groups = self.groups
+        planes_a = _BIT_PLANES[groups[0][1]]
+        elem = (tl.float16, tl.bfloat16, tl.float8e4nv)[self.runtime_type]
+        piece_constants = {f"P{i}": (pieces[i] if i < len(pieces) else 0) for i in range(4)}
+
+        codebooks: dict[str, Any] = {}
+        if encode or self.mode == "integer":
+            if self.blocked:  # instance 0 and those of its width use CB0, the last one CB1
+                coded = ((pieces[0], groups[0][1]), (pieces[-1], groups[0][1]))
+            else:
+                coded = (groups[0], groups[-1])
+            for name, (width, bits) in zip("01", coded):
+                # Positive half of the symmetric codebook: thresholds T1..T7, centroids C0..C7.
+                centroids, thresholds = tq_math.lloyd_max_codebook(width, bits)
+                half = 1 << (bits - 1)
+                positive_thresholds = [float(t) for t in thresholds[half:]]
+                positive_centroids = [float(c) for c in centroids[half:]]
+                codebooks[f"BITS{name}"] = bits
+                codebooks[f"CB{name}"] = tuple(
+                    positive_thresholds
+                    + [0.0] * (7 - len(positive_thresholds))
+                    + positive_centroids
+                    + [0.0] * (8 - len(positive_centroids))
+                )
+
         if self.mode == "fractional":
             # One program per KV head of a Page: its rows are coded at most 32 at a time (a power
             # of two dividing the head), so any number of tokens per Page fits. Each group is coded
             # over its channels (a quarter of them, then the rest), loaded as power-of-two pieces,
             # one group at a time.
-            tile_rows = self.tokens_per_page
             sub_rows = min(self.tokens_per_page & -self.tokens_per_page, 32)
             block_m = max(16, sub_rows)
             # Codes are rotated and stored in chunks of C coordinates, small enough for 32-row
             # tiles to keep their operands in registers (measured on GB300).
             chunk = min(chunk, 64 if self.width >= 512 else 32)
-            group_pieces = tuple(_power_of_two_pieces(width) for width, _ in self.groups)
+            group_pieces = tuple(_power_of_two_pieces(width) for width, _ in groups)
+            planes_b = _BIT_PLANES[groups[-1][1]]
             # Measured on GB300: few warps per head, so that many heads share an SM. Decoding rows
             # wider than 448 takes four: with fewer, ptxas 13.x (with Triton's
             # --regAllocOptLevel=2) falls back to 32 registers.
@@ -202,67 +215,74 @@ class _TurboQuantGeometry:
                 warps = 1 if self.width <= 64 else 2
             else:
                 warps = 1 if self.width <= 64 else 2 if self.width <= 448 else 4
-            launch = dict(num_warps=warps)
-        else:
-            # Tensor-core tiles of 64+ rows accumulate in tensor memory: 512 fp32 columns shared
-            # by the accumulators and the staged operand. Decoding accumulates a whole instance;
-            # wider ones use 32-row tiles, whose accumulators live in registers.
-            accumulated = max(self.instances)
-            if encode and self.width == 128:
-                # Small tiles keep more programs in flight; encoding is bound by the host link.
-                block_m = 32
-            elif encode or accumulated <= 128:
-                block_m = 128 if self.width <= 128 else 64
-            elif accumulated <= 448:
-                block_m = 64
-            else:
-                block_m = 32
-            launch = self._wide_mse_launch(encode, accumulated, capability)
-            block_m = launch.pop("block_m", block_m)
-            tile_rows = sub_rows = block_m
-            if self.rows < block_m:
-                rows_pad = triton.next_power_of_2(self.rows)
-                pages_per_tile = block_m // rows_pad
-        regions = self.regions()
-        groups = self.groups
-        planes_a = _BIT_PLANES[groups[0][1]]
-        planes_b = _BIT_PLANES[groups[-1][1]] if len(groups) > 1 else (0, 0)
-        codebooks = {}
-        if self.blocked:  # instance 0 and those of its width use CB0, the last one CB1
-            coded = ((pieces[0], groups[0][1]), (pieces[-1], groups[0][1]))
-        else:
-            coded = (groups[0], groups[-1])
-        for name, (width, bits) in zip("01", coded):
-            # Positive half of the symmetric codebook: thresholds T1..T7, centroids C0..C7.
-            centroids, thresholds = tq_math.lloyd_max_codebook(width, bits)
-            half = 1 << (bits - 1)
-            positive_thresholds = [float(t) for t in thresholds[half:]]
-            positive_centroids = [float(c) for c in centroids[half:]]
-            codebooks[f"BITS{name}"] = bits
-            codebooks[f"CB{name}"] = tuple(
-                positive_thresholds
-                + [0.0] * (7 - len(positive_thresholds))
-                + positive_centroids
-                + [0.0] * (8 - len(positive_centroids))
+            constants: dict[str, Any] = dict(
+                ELEM=elem,
+                N=self.width,
+                N_PAD=triton.next_power_of_2(self.width),
+                STRIDE=self.stride,
+                QS=self.start,
+                **(piece_constants if encode else {}),
+                **{
+                    f"Q{i}": (group_pieces[0][i] if i < len(group_pieces[0]) else 0)
+                    for i in range(4)
+                },
+                **{
+                    f"R{i}": (group_pieces[1][i] if i < len(group_pieces[1]) else 0)
+                    for i in range(4)
+                },
+                C=chunk,
+                ROWS=self.rows,
+                BLOCK_M=block_m,
+                TILE_ROWS=self.tokens_per_page,
+                SUB_ROWS=sub_rows,
+                **codebooks,
+                OFF_A0=regions["A0"],
+                W_A0=planes_a[0],
+                OFF_A1=regions.get("A1", 0),
+                W_A1=planes_a[1],
+                OFF_B0=regions["B0"],
+                W_B0=planes_b[0],
+                OFF_B1=regions.get("B1", 0),
+                W_B1=planes_b[1],
+                OFF_SCALE=regions["scale"],
+                OFF_MASK=regions["mask"],
+                OFF_RAW=regions["raw"],
+                RAW=self.raw_elements,
+                RAW_BLOCK=triton.next_power_of_2(max(self.raw_elements, 1)),
+                num_warps=warps,
+                num_stages=1 if self.width > 256 else 2,
             )
+            return constants
+
+        # Tensor-core tiles of 64+ rows accumulate in tensor memory: 512 fp32 columns shared
+        # by the accumulators and the staged operand. Decoding accumulates a whole instance;
+        # wider ones use 32-row tiles, whose accumulators live in registers.
+        accumulated = max(self.instances)
+        if encode and self.width == 128:
+            # Small tiles keep more programs in flight; encoding is bound by the host link.
+            block_m = 32
+        elif encode or accumulated <= 128:
+            block_m = 128 if self.width <= 128 else 64
+        elif accumulated <= 448:
+            block_m = 64
+        else:
+            block_m = 32
+        launch = self._wide_mse_launch(encode, accumulated, capability)
+        block_m = launch.pop("block_m", block_m)
         halves = launch.pop("halves", False)
+        pages_per_tile, rows_pad = 1, self.rows
+        if self.rows < block_m:
+            rows_pad = triton.next_power_of_2(self.rows)
+            pages_per_tile = block_m // rows_pad
         constants = dict(
-            ELEM=(tl.float16, tl.bfloat16, tl.float8e4nv)[self.runtime_type],
+            ELEM=elem,
             N=self.width,
             STRIDE=self.stride,
             QS=self.start,
-            P0=pieces[0],
-            P1=pieces[1] if len(pieces) > 1 else 0,
-            P2=pieces[2] if len(pieces) > 2 else 0,
-            P3=pieces[3] if len(pieces) > 3 else 0,
-            # Pieces of the high-bit group (Q) and of the other (R), fractional bits only.
-            **{f"Q{i}": (group_pieces[0][i] if i < len(group_pieces[0]) else 0) for i in range(4)},
-            **{f"R{i}": (group_pieces[1][i] if i < len(group_pieces[1]) else 0) for i in range(4)},
+            **piece_constants,
             C=chunk,
             ROWS=self.rows,
             BLOCK_M=block_m,
-            TILE_ROWS=tile_rows,
-            SUB_ROWS=sub_rows,
             PAGES_PER_TILE=pages_per_tile,
             ROWS_PAD=rows_pad,
             BLOCKED=self.blocked,
@@ -271,12 +291,7 @@ class _TurboQuantGeometry:
             W_A0=planes_a[0],
             OFF_A1=regions.get("A1", 0),
             W_A1=planes_a[1],
-            OFF_B0=regions.get("B0", 0),
-            W_B0=planes_b[0],
-            OFF_B1=regions.get("B1", 0),
-            W_B1=planes_b[1],
             OFF_SCALE=regions["scale"],
-            OFF_MASK=regions.get("mask", 0),
             OFF_RAW=regions["raw"],
             RAW=self.raw_elements,
             RAW_BLOCK=triton.next_power_of_2(max(self.raw_elements, 1)),
@@ -287,9 +302,31 @@ class _TurboQuantGeometry:
                 **launch,
             },
         )
-        if not encode:
+        if encode:
+            constants["PASS"] = -1
+        else:
             constants["HALVES"] = halves
         return constants
+
+    def split_constants(self) -> dict[str, Any]:
+        """Compile-time arguments and launch options of ``_tq_split_kernel``."""
+        import triton
+        import triton.language as tl
+
+        pieces = self.pieces
+        high = self.groups[0][0]
+        return dict(
+            ELEM=(tl.float16, tl.bfloat16, tl.float8e4nv)[self.runtime_type],
+            N=self.width,
+            N_PAD=triton.next_power_of_2(self.width),
+            STRIDE=self.stride,
+            QS=self.start,
+            **{f"P{i}": (pieces[i] if i < len(pieces) else 0) for i in range(4)},
+            TILE_ROWS=self.tokens_per_page,
+            K=high,
+            SORT_K=triton.next_power_of_2(high),
+            num_warps=1 if self.width <= 64 else 2,
+        )
 
     def decode_passes(self, halves: bool) -> tuple[tuple[int, bool], ...]:
         """(PASS, HALVES) of every decode launch of a row.
@@ -335,8 +372,9 @@ class _TurboQuantGeometry:
     @staticmethod
     def grid(constants: dict[str, Any], num_pages: int) -> tuple[int, int]:
         """(programs along the Page axis, tiles per buffer) for a call with ``num_pages``."""
-        pages_per_tile = constants["PAGES_PER_TILE"]
-        tiles = -(-constants["ROWS"] // constants["TILE_ROWS"]) if pages_per_tile == 1 else 1
+        pages_per_tile = constants.get("PAGES_PER_TILE", 1)
+        tile_rows = constants.get("TILE_ROWS", constants["BLOCK_M"])
+        tiles = -(-constants["ROWS"] // tile_rows) if pages_per_tile == 1 else 1
         return -(-num_pages // pages_per_tile), tiles
 
 
@@ -697,9 +735,9 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             device=device,
         )
         capability = torch.cuda.get_device_capability(device)
-        encode_constants = dict(geometry.kernel_constants(True, capability), PASS=-1)
+        encode_constants = geometry.kernel_constants(True, capability)
         decode_constants = geometry.kernel_constants(False, capability)
-        passes = geometry.decode_passes(decode_constants.pop("HALVES"))
+        passes = geometry.decode_passes(decode_constants.pop("HALVES", False))
         centroids = _centroid_table(encode_constants, device)
         encode_args = (table, encode_w, centroids)
         launch = _TurboQuantLaunch(
@@ -726,32 +764,15 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             launch.split = split
             launch.chosen = torch.zeros(len(entries), heads, dtype=torch.int32, device=device)
             launch.encode_args = (*encode_args, split)
-            encode_kernel = kernels._tq_encode_fractional_kernel
-            decode_kernel = kernels._tq_decode_fractional_kernel
             sample = (pages, cold, 1 << 20, hot)
-        else:
-            encode_kernel, decode_kernel = kernels._tq_encode_kernel, kernels._tq_decode_kernel
-            sample = (pages, cold, 1 << 20, 1 << 20, hot)
-        launch.encode_kernel = encode_kernel.warmup(
-            *sample,
-            *launch.encode_args,
-            grid=(1, 1, 1),
-            **_arguments_of(encode_kernel, launch.encode_constants),
-        )
-        launch.decode_kernels = tuple(
-            decode_kernel.warmup(
-                *sample,
-                *launch.decode_args,
-                grid=(1, 1, 1),
-                **_arguments_of(
-                    decode_kernel,
-                    dict(launch.decode_constants, PASS=decode_pass, HALVES=halves),
+            launch.encode_kernel = kernels._tq_encode_fractional_kernel.warmup(
+                *sample, *launch.encode_args, grid=(1, 1, 1), **launch.encode_constants
+            )
+            launch.decode_kernels = (
+                kernels._tq_decode_fractional_kernel.warmup(
+                    *sample, *launch.decode_args, grid=(1, 1, 1), **launch.decode_constants
                 ),
             )
-            for decode_pass, halves in passes
-        )
-        kernels_to_load = [launch.encode_kernel, *launch.decode_kernels]
-        if launch.fractional:
             launch.split_kernel = kernels._tq_split_kernel.warmup(
                 pages,
                 1 << 20,
@@ -761,15 +782,26 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                 launch.split,
                 launch.chosen,
                 grid=(1, 1, 1),
-                **{
-                    name: encode_constants[name]
-                    for name in kernels._tq_split_kernel.arg_names
-                    if name in encode_constants
-                },
-                K=geometry.groups[0][0],
-                num_warps=encode_constants["num_warps"],
+                **geometry.split_constants(),
             )
-            kernels_to_load.append(launch.split_kernel)
+            kernels_to_load = [launch.encode_kernel, *launch.decode_kernels, launch.split_kernel]
+        else:
+            sample = (pages, cold, 1 << 20, 1 << 20, hot)
+            launch.encode_kernel = kernels._tq_encode_kernel.warmup(
+                *sample, *launch.encode_args, grid=(1, 1, 1), **launch.encode_constants
+            )
+            launch.decode_kernels = tuple(
+                kernels._tq_decode_kernel.warmup(
+                    *sample,
+                    *launch.decode_args,
+                    grid=(1, 1, 1),
+                    **launch.decode_constants,
+                    PASS=decode_pass,
+                    HALVES=halves,
+                )
+                for decode_pass, halves in passes
+            )
+            kernels_to_load = [launch.encode_kernel, *launch.decode_kernels]
         # Load the modules now, so that an unsupported geometry fails here, not in a migration.
         for kernel in kernels_to_load:
             kernel._init_handles()

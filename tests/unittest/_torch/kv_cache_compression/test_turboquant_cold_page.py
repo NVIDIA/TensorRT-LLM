@@ -528,19 +528,23 @@ def test_fractional_split_votes_with_the_first_1024_rows_however_encodes_are_bat
 
 
 @requires_cuda
-def test_fractional_encodes_on_other_streams_wait_for_the_split(monkeypatch):
+@pytest.mark.parametrize("first_pages", (4, 32))
+def test_fractional_encodes_on_other_streams_wait_for_the_split(monkeypatch, first_pages):
     """KVCacheManagerV2 offloads on many streams: an encode on another stream waits for the event
-    of the call choosing the split, so every Page stores the split its codes use."""
+    of the call choosing the split (both while voting continues and once the vote budget is
+    exhausted), so every Page stores the split its codes use."""
 
-    codec = _kv_codec(_provider(3.5), slots=8)
+    second_pages = 4
+    slots = first_pages + second_pages
+    codec = _kv_codec(_provider(3.5), slots=slots)
     launch, split, _ = _fractional_launch(codec)
     generator = torch.Generator(device="cuda").manual_seed(18)
     for value in codec.hot.values():
         value.copy_(_vectors("gaussian", value.shape, generator))
-        value[:4, ..., 3] *= 25.0  # slots 0..3 (stream A): outlier channel 3, channel 71 quiet
-        value[:4, ..., 71] *= 0.1
-        value[4:, ..., 71] *= 25.0  # slots 4..7 (stream B): outlier channel 71, channel 3 quiet
-        value[4:, ..., 3] *= 0.1
+        value[:first_pages, ..., 3] *= 25.0  # stream A: outlier channel 3, channel 71 quiet
+        value[:first_pages, ..., 71] *= 0.1
+        value[first_pages:, ..., 71] *= 25.0  # stream B: outlier channel 71, channel 3 quiet
+        value[first_pages:, ..., 3] *= 0.1
     waits = []
     wait_event = torch.cuda.Stream.wait_event
 
@@ -550,26 +554,35 @@ def test_fractional_encodes_on_other_streams_wait_for_the_split(monkeypatch):
 
     monkeypatch.setattr(torch.cuda.Stream, "wait_event", recorded_wait_event)
     other = torch.cuda.Stream()
-    first, second = codec._pairs(range(4), range(4)), codec._pairs(range(4, 8), range(4, 8))
+    first = codec._pairs(range(first_pages), range(first_pages))
+    second = codec._pairs(range(first_pages, slots), range(first_pages, slots))
     torch.cuda.synchronize()
 
-    def encode(pairs, stream):
+    def encode(pairs, count, stream):
         codec.provider.encode_cold_pages(
-            codec.state, 0, codec.cold.data_ptr(), pairs.data_ptr(), 4, stream.cuda_stream
+            codec.state, 0, codec.cold.data_ptr(), pairs.data_ptr(), count, stream.cuda_stream
         )
 
-    with _held(codec.stream):
-        encode(first, codec.stream)  # A
-        event = launch.split_event
-        assert event is not None and not waits
-        encode(second, other)  # B
-        ((waiting, awaited),) = waits
-        assert waiting == other.cuda_stream and awaited is event
-        assert not other.query()  # B waits for A, which is held
-    other.synchronize()
+    try:
+        with _held(codec.stream):
+            encode(first, first_pages, codec.stream)  # A
+            event = launch.split_event
+            assert event is not None and not waits
+            encode(second, second_pages, other)  # B
+            ((waiting, awaited),) = waits
+            assert waiting == other.cuda_stream and awaited is event
+            assert not other.query()  # B waits for A, which is held
+    finally:
+        other.synchronize()
     assert _high(split, 3).all() and not _high(split, 71).any()
-    masks = _stored_masks(codec, 8)
-    assert torch.equal(masks, split.cpu().expand(8, -1, -1, -1))
+    masks = _stored_masks(codec, slots)
+    assert torch.equal(masks, split.cpu().expand(slots, -1, -1, -1))
+    if first_pages == 32:
+        # Vote budget is exhausted and A has finished: a later encode drops the event without
+        # waiting.
+        encode(second, second_pages, other)
+        other.synchronize()
+        assert len(waits) == 1 and launch.split_event is None
 
 
 @requires_cuda

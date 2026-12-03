@@ -417,15 +417,15 @@ CPU socket (the GPU reads it at 211 GB/s and writes it at 193 GB/s) and on the o
 | --- | --- | --- | --- | --- |
 | `glm5-bf16-mse4` | GLM-5 MLA latent, 78 x {K} x 1 x 32 x 576, BF16, 4 bits | 717 / 790 | 1078 / 1200 (0.98x / 1.20x) | 1591 / 1566 (0.92x / 0.94x) |
 | `glm5-bf16-mse3` | same, 3 bits | 541 / 790 | 847 / 1248 (0.77x / 1.25x) | 1227 / 1541 (0.71x / 0.93x) |
-| `glm5-bf16-mse3.5` | same, 3.5 bits | 586 / 790 | 3903 / 6259 (3.55x / 6.28x) | 3902 / 7486 (2.27x / 4.49x) |
+| `glm5-bf16-mse3.5` | same, 3.5 bits | 586 / 790 | 3286 / 5646 (2.99x / 5.67x) | 3291 / 6582 (1.91x / 3.94x) |
 | `glm5-skiprope-bf16-mse4` | same, 4 bits, `skip_rope_quantization` (512 values quantized) | 941 / 1014 | 1782 / 1403 (1.27x / 1.10x) | 2045 / 2037 (0.93x / 0.96x) |
 | `mla-fp8-mse4` | DeepSeek-V3.2 / Kimi-K3 MLA latent, 61 x {K} x 1 x 32 x 576, FP8, 4 bits | 560 / 618 | 796 / 920 (0.94x / 1.18x) | 1240 / 1230 (0.93x / 0.94x) |
-| `mla-fp8-mse3.5` | same, 3.5 bits | 458 / 618 | 3554 / 4770 (4.18x / 6.11x) | 3559 / 5717 (2.66x / 4.37x) |
+| `mla-fp8-mse3.5` | same, 3.5 bits | 458 / 618 | 3085 / 4264 (3.62x / 5.47x) | 3088 / 4973 (2.30x / 3.79x) |
 | `dsv4-csa-bf16-mse4` | DeepSeek-V4 CSA, 18 x {compressed, indexer} x 1 x 32 x {512, 34}, BF16, 4 bits | 183 / 220 | 449 / 380 (0.63x / 1.19x) | 482 / 450 (0.47x / 0.83x) |
-| `dsv4-csa-bf16-mse3.5` | same, 3.5 bits | 159 / 220 | 620 / 534 (0.89x / 1.70x) | 652 / 629 (0.63x / 1.15x) |
+| `dsv4-csa-bf16-mse3.5` | same, 3.5 bits | 159 / 220 | 513 / 500 (0.75x / 1.59x) | 547 / 593 (0.52x / 1.08x) |
 | `dsv4-csa-skiprope-bf16-mse4` | same, `skip_rope_quantization` (both formats keep RoPE) | 237 / 252 | 364 / 392 (1.03x / 1.20x) | 548 / 537 (1.00x / 0.99x) |
 | `llama8b-bf16-mse4` | Llama-3.1-8B GQA, 32 x {K, V} x 8 x 32 x 128, BF16, 4 bits | 1056 / 1152 | 1458 / 1334 (0.92x / 0.92x) | 2292 / 2247 (0.92x / 0.93x) |
-| `llama8b-bf16-mse3.5` | same, 3.5 bits | 904 / 1152 | 1960 / 2091 (1.23x / 1.44x) | 2009 / 2269 (0.80x / 0.94x) |
+| `llama8b-bf16-mse3.5` | same, 3.5 bits | 904 / 1152 | 1635 / 2005 (1.03x / 1.39x) | 2016 / 2239 (0.81x / 0.92x) |
 | `gqa-hd64-bf16-mse4` | GQA, 36 x {K, V} x 8 x 32 x 64, BF16, 4 bits | 612 / 648 | 849 / 784 (0.94x / 0.96x) | 1333 / 1322 (0.94x / 0.96x) |
 | `glm5-bf16-mse4-8pages` | as `glm5-bf16-mse4`, 8 Pages per call | 717 / 790 | 64 / 84 (1.25x / 1.75x) | 74 / 102 (1.04x / 1.50x) |
 
@@ -444,9 +444,9 @@ instance of a 576-value latent.
 Fractional bit widths code every KV head of a Page on its own, 32 rows at a time, whereas integer
 bit widths code larger tiles across heads and Pages, so the fractional rows above are bound by
 compute rather than by the host link: their times hardly change between the two sockets, while
-NVFP4 gets faster on the faster link. There, Llama-3.1-8B K/V Pages take 1.2x the NVFP4 time to
-encode and 1.4x to decode, DeepSeek-V4 CSA rows 0.9x and 1.7x, and MLA latents 3.6-4.2x and about
-6.2x (on the slower link 0.8x and 0.9x, 0.6x and 1.2x, and 2.3-2.7x and 4.4x). A 576-value latent
+NVFP4 gets faster on the faster link. There, Llama-3.1-8B K/V Pages take 1.0x the NVFP4 time to
+encode and 1.4x to decode, DeepSeek-V4 CSA rows 0.75x and 1.6x, and MLA latents 3.0-3.6x and about
+5.5-5.7x (on the slower link 0.8x and 0.9x, 0.5x and 1.1x, and 1.9-2.3x and 3.8-3.9x). A 576-value latent
 forms groups of 144 and 432 values, which the kernels code in chunks of 16. Where the migration
 time matters more than a 14% smaller cold Page, 4 bits is faster and more accurate. The launch shapes of rows wider than 256 values were
 measured on GB300 (SM103) and apply to SM100-family GPUs; other GPUs use generic shapes. Measure on
