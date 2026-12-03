@@ -43,6 +43,8 @@ class _FakeDriver:
     CUresult = SimpleNamespace(CUDA_SUCCESS=0)
     CUmemAllocationHandleType = SimpleNamespace(CU_MEM_HANDLE_TYPE_FABRIC=_FABRIC)
     CUmemAccess_flags = SimpleNamespace(CU_MEM_ACCESS_FLAGS_PROT_READWRITE=3)
+    CUmemLocationType = SimpleNamespace(CU_MEM_LOCATION_TYPE_DEVICE=1)
+    CUdevice_attribute = SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=134)
 
     def __init__(self):
         self._ids = itertools.count(100)
@@ -53,11 +55,21 @@ class _FakeDriver:
         self.fail_create = False
         self.fail_import = False
 
-    CUmemAccessDesc = staticmethod(SimpleNamespace)
     CUdeviceptr = staticmethod(int)
+
+    @staticmethod
+    def CUmemAccessDesc():
+        return SimpleNamespace(location=SimpleNamespace(type=None, id=None), flags=None)
 
     def cuCtxGetDevice(self):
         return 0, 0
+
+    def cuDeviceGet(self, ordinal):
+        return 0, ordinal
+
+    def cuDeviceGetAttribute(self, attribute, device):
+        # A device without a host NUMA node, so the rows are device memory.
+        return 0, -1
 
     def cuMemAddressReserve(self, size, alignment, addr, flags):
         base = next(self._bases) << 44
