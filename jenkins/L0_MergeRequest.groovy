@@ -2213,11 +2213,7 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                                     --glob 'cov/.cbtscov.*.sqlite' \
                                     --out-sqlite cov/cbts_touchmap.sqlite
                             """
-                            sh """
-                                set -o pipefail
-                                cd cov
-                                tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_pystart_report_${arch}.tar.gz
-                            """
+                            sh "cd cov && tar czf cbts_pystart_report_${arch}.tar.gz cbts_touchmap.sqlite"
                             trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
                                 testResultsDirTarget("cbts-coverage"), "aws")
                             echo "CBTS early coverage (${arch}): " +
@@ -2346,11 +2342,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                             --source-root llm
                     """
                     // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
-                    sh '''
-                        set -o pipefail
-                        cd cov
-                        tar cf - cbts_touchmap.sqlite cbts_report | gzip -1 > cbts_pystart_report.tar.gz
-                    '''
+                    sh "cd cov && tar czf cbts_pystart_report.tar.gz cbts_touchmap.sqlite cbts_report"
                     trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
                     echo "CBTS coverage (touch DB + report): " +
                         trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
