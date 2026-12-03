@@ -16,25 +16,14 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from _torch.helpers import (assert_autotuned, assert_autotuner_cache_hit,
+                            isolate_autotuner_cache)
 from utils.util import getSMVersion
 
-from tensorrt_llm._torch.autotuner import (AutoTuner, AutoTunerProfilingCache,
-                                           AutoTunerStatistics, autotune)
+from tensorrt_llm._torch.autotuner import autotune
 from tensorrt_llm.quantization.utils.fp4_utils import shuffle_matrix_a
 
 # TODO: add test for fp4
-
-
-def _isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
-    tuner = AutoTuner.get()
-    monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
-    monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
-    monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
-    if hasattr(tuner, "_pool_build_keys"):
-        monkeypatch.setattr(tuner, "_pool_build_keys", set())
-    monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
-    monkeypatch.setattr(tuner, "nvmmh_config", None)
-    return tuner
 
 
 @dataclass(frozen=True)
@@ -216,7 +205,7 @@ _ALL_TEST_CASES = [
 
 _AUTOTUNE_TEST_CASES = [
     _ALL_TEST_CASES[2],  # per-tensor FP8 -> BF16
-    _ALL_TEST_CASES[3],  # DeepSeek block-scale FP8 -> BF16
+    _ALL_TEST_CASES[1],  # DeepSeek block-scale FP8 -> FP8 (with output scales)
 ]
 
 
@@ -314,12 +303,11 @@ class TestFP8BatchedGemmTRTLLMGen:
 
         if use_autotune:
             assert monkeypatch is not None
-            tuner = _isolate_autotuner_cache(monkeypatch)
+            tuner = isolate_autotuner_cache(monkeypatch)
             with autotune(skip_dynamic_tuning_buckets=True):
                 c_tuned, c_dq_sf_tuned = call_op()
-            assert len(tuner.profiling_cache) > 0
-            assert not any(tuner.stats.failed_profiling_count.values())
-            c_actual, c_dq_sf = call_op()
+            assert_autotuned(tuner)
+            c_actual, c_dq_sf = assert_autotuner_cache_hit(tuner, call_op)
             torch.testing.assert_close(c_actual, c_tuned, rtol=0, atol=0)
             if c_dq_sf is not None:
                 torch.testing.assert_close(c_dq_sf,

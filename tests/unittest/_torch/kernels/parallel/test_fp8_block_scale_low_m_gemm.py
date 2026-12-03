@@ -500,8 +500,8 @@ def test_fp8_block_scales_linear_selects_low_m_gemm():
     ).cuda()
     linear.load_weights([{"weight": w_pad[:n].cpu(), "weight_scale": scale.cpu()}])
     linear.post_load_weights()
-    max_m = linear.fp8_low_m_gemm.max_m
-    assert max_m == _kernel_module().max_m_for(n, k) > 0
+    max_m = _kernel_module().max_m_for(n, k)
+    assert getattr(linear, "fp8_low_m_gemm").max_m == max_m > 0
     for m in sorted({1, 64, max_m, max_m + 1}):
         x = _make_activation(m, k, seed=m)
         out = linear(x)
@@ -873,7 +873,8 @@ def test_sigmoid_matches_torch(n, k):
     w_pad, scale = _make_weight(n, k, seed=n + k)
     w, packed = w_pad[:n].contiguous(), _pack(scale, n, k)
     low_m_max = mod.low_m_max_for(n, k)
-    for m in (1, 16, 64):
+    ms = (1, 16, 32, 64) if (n, k) == (384, 1280) else (1, 16, 64)
+    for m in ms:
         x = _make_activation(m, k, seed=m) * 0.05
         if m > low_m_max:
             with pytest.raises(ValueError):
@@ -937,7 +938,8 @@ def test_prequantized_matches_bf16_kernel(n, k):
     w_pad, scale = _make_weight(n, k, seed=n + k)
     w, packed = w_pad[:n].contiguous(), _pack(scale, n, k)
     low_m_max = mod.low_m_max_for(n, k)
-    for m in (1, 16, 64):
+    ms = (1, 16, 32, 64) if (n, k) == (384, 1280) else (1, 16, 64)
+    for m in ms:
         if m > low_m_max:
             continue
         x = _make_activation(m, k, seed=m)

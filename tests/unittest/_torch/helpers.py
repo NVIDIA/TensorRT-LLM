@@ -3,7 +3,7 @@
 
 import math
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 import pytest
 import torch
@@ -11,9 +11,50 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner, CUDAGraphRunnerConfig)
 from tensorrt_llm.mapping import Mapping
+
+_T = TypeVar("_T")
+
+
+def isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
+    """Install a fresh AutoTuner singleton for the duration of a test.
+
+    Replacing ``AutoTuner._instance`` isolates all mutable state (profiling
+    cache, stats, ``nvmmh_config``, ``_last_capture``, etc.) without enumerating
+    private fields and restores the prior singleton automatically on teardown.
+    """
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    return tuner
+
+
+def assert_autotuned(tuner: AutoTuner) -> None:
+    """Assert that profiling populated the cache with zero failed tactics."""
+    assert len(tuner.profiling_cache) > 0
+    assert not any(tuner.stats.failed_profiling_count.values())
+
+
+def assert_autotuner_cache_hit(tuner: AutoTuner, fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` and assert every AutoTuner cache lookup hits."""
+    cache = tuner.profiling_cache
+    orig_search = cache.search_cache
+    hits: List[bool] = []
+
+    def tracked_search(*args, **kwargs):
+        result = orig_search(*args, **kwargs)
+        hits.append(bool(result[0]))
+        return result
+
+    cache.search_cache = tracked_search
+    try:
+        out = fn()
+    finally:
+        cache.search_cache = orig_search
+    assert hits and all(hits), f"Expected AutoTuner cache hits, got {hits}"
+    return out
 
 
 def ceil_div(x: int, y: int) -> int:

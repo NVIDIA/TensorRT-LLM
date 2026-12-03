@@ -19,11 +19,9 @@ from typing import Tuple
 
 import pytest
 import torch
-from _torch.helpers import calc_diff
+from _torch.helpers import calc_diff, isolate_autotuner_cache
 from utils.util import skip_pre_hopper
 
-from tensorrt_llm._torch.autotuner import (AutoTuner, AutoTunerProfilingCache,
-                                           AutoTunerStatistics)
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._utils import get_sm_version
@@ -124,7 +122,8 @@ def _make_per_tensor_fp8_inputs(
 def _assert_per_tensor_fp8_close(output: torch.Tensor,
                                  expected_unquant: torch.Tensor,
                                  expected_dequant: torch.Tensor,
-                                 msg: str) -> None:
+                                 dtype: torch.dtype, msg: str) -> None:
+    assert output.dtype == dtype, f"{msg}: expected {dtype}, got {output.dtype}"
     assert torch.isfinite(output).all(), msg
     diff = calc_diff(output, expected_unquant)
     assert diff < 3e-3, f"{msg}: calc_diff={diff:.3e}"
@@ -175,6 +174,7 @@ def test_cute_dsl_per_tensor_fp8(m: int, k: int, n: int, dtype: torch.dtype,
         output,
         expected_unquant,
         expected_dequant,
+        dtype,
         f"m={m}, k={k}, n={n}, dtype={dtype}, use_tvm_ffi={use_tvm_ffi}",
     )
 
@@ -196,14 +196,7 @@ def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
     a_fp8, b_fp8, a_scale, b_scale, expected_unquant, expected_dequant = (
         _make_per_tensor_fp8_inputs(m, n, k, dtype))
 
-    tuner = AutoTuner.get()
-    monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
-    monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
-    monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
-    if hasattr(tuner, "_pool_build_keys"):
-        monkeypatch.setattr(tuner, "_pool_build_keys", set())
-    monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
-    monkeypatch.setattr(tuner, "nvmmh_config", None)
+    tuner = isolate_autotuner_cache(monkeypatch)
 
     with tuner.capture() as capture, torch.inference_mode():
         torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
@@ -236,6 +229,7 @@ def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
             output,
             expected_unquant,
             expected_dequant,
+            dtype,
             f"Tactic {tactic_idx + 1}/{len(tactics_list)}: "
             f"{runner_name} tactic={tactic_value}",
         )

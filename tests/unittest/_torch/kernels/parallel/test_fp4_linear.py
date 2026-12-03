@@ -19,12 +19,12 @@ from typing import Any, List, Tuple
 
 import pytest
 import torch
-from _torch.helpers import calc_diff
+from _torch.helpers import (assert_autotuned, assert_autotuner_cache_hit,
+                            calc_diff, isolate_autotuner_cache)
 from utils.util import skip_pre_blackwell
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
-from tensorrt_llm._torch.autotuner import (AutoTuner, AutoTunerProfilingCache,
-                                           AutoTunerStatistics, autotune)
+from tensorrt_llm._torch.autotuner import autotune
 from tensorrt_llm._torch.cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                                                 IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
@@ -40,34 +40,34 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 scaling_vector_size = 16
 
 
-def _isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
-    """Replace the singleton AutoTuner's mutable state for the current test."""
-    tuner = AutoTuner.get()
-    monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
-    monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
-    monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
-    if hasattr(tuner, "_pool_build_keys"):
-        monkeypatch.setattr(tuner, "_pool_build_keys", set())
-    monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
-    monkeypatch.setattr(tuner, "nvmmh_config", None)
-    return tuner
-
-
-def _assert_autotuned(tuner: AutoTuner) -> None:
-    assert len(tuner.profiling_cache) > 0
-    assert not any(tuner.stats.failed_profiling_count.values())
-
-
 def _cap_valid_tactics(monkeypatch: pytest.MonkeyPatch,
                        runner_cls: type,
-                       max_tactics: int = 2) -> None:
+                       max_tactics: int = 2,
+                       *,
+                       diverse_key: Any = None) -> None:
     """Limit a runner's valid tactics to keep autotune wiring tests fast while
     still executing real tactic generation and multi-tactic profiling."""
     orig = runner_cls.get_valid_tactics
 
     def capped(self, inputs, profile, **kwargs):
         tactics = orig(self, inputs, profile, **kwargs)
-        return tactics[:max_tactics]
+        if diverse_key is None or len(tactics) <= max_tactics:
+            return tactics[:max_tactics]
+        selected = []
+        seen_keys = set()
+        for tactic in tactics:
+            key = diverse_key(tactic)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                selected.append(tactic)
+                if len(selected) == max_tactics:
+                    return selected
+        for tactic in tactics:
+            if tactic not in selected:
+                selected.append(tactic)
+                if len(selected) == max_tactics:
+                    break
+        return selected
 
     monkeypatch.setattr(runner_cls, "get_valid_tactics", capped)
 
@@ -79,9 +79,14 @@ def _cap_cutedsl_nvfp4_tactics(monkeypatch: pytest.MonkeyPatch,
     from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
 
     if hasattr(cute_dsl_custom_ops, "CuteDSLNVFP4BlackwellRunner"):
-        _cap_valid_tactics(monkeypatch,
-                           cute_dsl_custom_ops.CuteDSLNVFP4BlackwellRunner,
-                           max_tactics=max_tactics)
+        # Preserve both swap_ab orientations when both are valid (128 < M < 256).
+        _cap_valid_tactics(
+            monkeypatch,
+            cute_dsl_custom_ops.CuteDSLNVFP4BlackwellRunner,
+            max_tactics=max_tactics,
+            diverse_key=lambda t: t[2]
+            if isinstance(t, tuple) and len(t) > 2 else t,
+        )
     if IS_CUTLASS_DSL_RUBIN_AVAILABLE and hasattr(cute_dsl_custom_ops,
                                                   "CuteDSLNVFP4RubinLinear"):
         _cap_valid_tactics(monkeypatch,
@@ -223,11 +228,11 @@ def test_fp4_linear(dtype: torch.dtype, mnk: Tuple[int, int, int],
 
     with torch.inference_mode():
         if use_autotune:
-            tuner = _isolate_autotuner_cache(monkeypatch)
+            tuner = isolate_autotuner_cache(monkeypatch)
             with autotune(skip_dynamic_tuning_buckets=True):
                 tuned = l_fp4.forward(x)
-            _assert_autotuned(tuner)
-            output = l_fp4.forward(x)
+            assert_autotuned(tuner)
+            output = assert_autotuner_cache_hit(tuner, lambda: l_fp4.forward(x))
             torch.testing.assert_close(output, tuned, rtol=0, atol=0)
         else:
             output = l_fp4.forward(x)
@@ -269,12 +274,12 @@ def test_fp4_linear_cute_dsl(mnk: Tuple[int, int, int], use_autotune: bool,
 
     with torch.inference_mode():
         if use_autotune:
-            tuner = _isolate_autotuner_cache(monkeypatch)
+            tuner = isolate_autotuner_cache(monkeypatch)
             _cap_cutedsl_nvfp4_tactics(monkeypatch, max_tactics=2)
             with autotune(skip_dynamic_tuning_buckets=True):
                 tuned = l_fp4.forward(x)
-            _assert_autotuned(tuner)
-            output = l_fp4.forward(x)
+            assert_autotuned(tuner)
+            output = assert_autotuner_cache_hit(tuner, lambda: l_fp4.forward(x))
             torch.testing.assert_close(output, tuned, rtol=0, atol=0)
         else:
             output = l_fp4.forward(x)
@@ -303,7 +308,9 @@ def test_fp4_linear_cute_dsl(mnk: Tuple[int, int, int], use_autotune: bool,
 def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
                                         monkeypatch: pytest.MonkeyPatch):
     """Test nvfp4_gemm auto backend selection and per-backend tactic replay."""
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
     from tensorrt_llm._torch.cublaslt_utils import IS_CUBLASLT_AVAILABLE
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops
 
     seq_len, output_size, hidden_size = mnk
     dtype = torch.bfloat16
@@ -311,7 +318,7 @@ def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
         _quantize_nvfp4_operands(seq_len, output_size, hidden_size, dtype))
 
     allowed_backends = 'cutlass,cublaslt,cuda_core,cutedsl'
-    tuner = _isolate_autotuner_cache(monkeypatch)
+    tuner = isolate_autotuner_cache(monkeypatch)
     # Full CuTe DSL tile/cluster/prefetch coverage is tested deterministically
     # by test_nvfp4_gemm_cutedsl_tile_shapes and test_nvfp4_gemm_cutedsl_split_k.
     _cap_cutedsl_nvfp4_tactics(monkeypatch, max_tactics=2)
@@ -336,16 +343,19 @@ def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
                 output_dtype=dtype,
                 output_buffer_kind=0,
                 allowed_backends=allowed_backends)
-        _assert_autotuned(tuner)
-        output_cached = torch.ops.trtllm.nvfp4_gemm(
-            act_fp4=x_fp4,
-            weight=w_fp4,
-            act_sf=x_sf_block,
-            weight_scale=w_sf_block,
-            alpha=alpha_tensor,
-            output_dtype=dtype,
-            output_buffer_kind=0,
-            allowed_backends=allowed_backends)
+        assert_autotuned(tuner)
+        output_cached = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.nvfp4_gemm(act_fp4=x_fp4,
+                                                weight=w_fp4,
+                                                act_sf=x_sf_block,
+                                                weight_scale=w_sf_block,
+                                                alpha=alpha_tensor,
+                                                output_dtype=dtype,
+                                                output_buffer_kind=0,
+                                                allowed_backends=
+                                                allowed_backends),
+        )
 
     sm_version = get_sm_version()
     if sm_version == 107 or (sm_version in (100, 103) and hidden_size >= 4096
@@ -377,16 +387,36 @@ def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
     expected_backends = {"cutlass"}
     if seq_len <= 8:
         expected_backends.add("cuda_core")
+        # Also verify the exact upper cutoff M=9 excludes cuda_core.
+        x9, w9, x9_sf, w9_sf, alpha9 = _quantize_nvfp4_operands(
+            9, 256, 256, dtype)
+        unified_runner = torch_custom_ops.NVFP4GemmUnifiedRunner(
+            0, dtype, ["cutlass", "cuda_core"])
+        tactics_m9 = unified_runner.get_valid_tactics(
+            [x9, w9, x9_sf, w9_sf, alpha9], OptimizationProfile())
+        assert all(backend != "cuda_core" for backend, _ in tactics_m9)
     else:
         assert "cuda_core" not in entries_by_backend
-    if IS_CUBLASLT_AVAILABLE and sm_version in (100, 103):
-        expected_backends.add("cublaslt")
+    if IS_CUBLASLT_AVAILABLE:
+        cublaslt_tactics = torch_custom_ops.CublasLtFP4GemmRunner(
+            0, dtype).get_valid_tactics(
+                [x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor],
+                OptimizationProfile())
+        if cublaslt_tactics:
+            expected_backends.add("cublaslt")
     if ((sm_version in (100, 103) and IS_CUTLASS_DSL_AVAILABLE)
             or (sm_version == 107 and IS_CUTLASS_DSL_RUBIN_AVAILABLE)):
         expected_backends.add("cutedsl")
     assert expected_backends.issubset(entries_by_backend.keys()), (
         f"Missing backends: expected {expected_backends}, "
         f"got {set(entries_by_backend.keys())}")
+    if (128 < seq_len < 256 and sm_version in (100, 103)
+            and IS_CUTLASS_DSL_AVAILABLE):
+        orientations = {
+            entry[0][1][1][2]
+            for entry in entries_by_backend["cutedsl"]
+        }
+        assert orientations == {False, True}
 
     total_tactics_tested = 0
     for backend_name, entries in entries_by_backend.items():
@@ -414,20 +444,22 @@ def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE
                     or get_sm_version() not in (100, 103),
                     reason="Requires SM100/SM103 CuTe DSL")
-@pytest.mark.parametrize("m", [7, 256])
+@pytest.mark.parametrize("m", [7, 300])
 def test_nvfp4_gemm_cutedsl_tile_shapes(m: int,
                                         monkeypatch: pytest.MonkeyPatch):
     """Verify all SM100/SM103 CuTe DSL NVFP4 MMA tile shapes, multicast
-    clusters, prefetch, and both tile-aligned and non-tile-multiple N."""
+    clusters, prefetch, and partial-tile M/N boundaries."""
     from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
 
-    _isolate_autotuner_cache(monkeypatch)
+    isolate_autotuner_cache(monkeypatch)
     dtype = torch.bfloat16
     runner = cute_dsl_custom_ops.CuteDSLNVFP4BlackwellRunner(dtype)
 
-    # n=768 is divisible by all MMA tile N sizes (64/128/192/256);
-    # n=352 (divisible by 32 for CUTLASS reference) leaves a non-zero tail on
-    # every MMA tile N size.
+    # m=300 (swap_ab=False) leaves a partial-M tail on both tile M sizes
+    # (128/256), while n=768 divides all tile N sizes (64/128/192/256) and
+    # n=352 (divisible by 32 for CUTLASS reference) leaves a tail on all of
+    # them. m=7 (swap_ab=True) maps kernel M/N to (n, m), so n=768/352 cover
+    # aligned and partial kernel M while m=7 leaves a tail on every tile N.
     for n, k in ((768, 1024), (352, 1024)):
         x_fp4, w_fp4, x_sf, w_sf, alpha = _quantize_nvfp4_operands(m,
                                                                    n,
@@ -495,7 +527,7 @@ def test_fp4_linear_cublaslt(mnk: Tuple[int, int, int], use_autotune: bool,
 
     with torch.inference_mode():
         if use_autotune:
-            tuner = _isolate_autotuner_cache(monkeypatch)
+            tuner = isolate_autotuner_cache(monkeypatch)
             with autotune(skip_dynamic_tuning_buckets=True):
                 tuned = torch.ops.trtllm.nvfp4_gemm_cublaslt(
                     act_fp4=x_fp4,
@@ -504,14 +536,17 @@ def test_fp4_linear_cublaslt(mnk: Tuple[int, int, int], use_autotune: bool,
                     weight_scale=w_sf_block,
                     alpha=alpha_tensor,
                     output_dtype=dtype)
-            _assert_autotuned(tuner)
-            output_cublaslt = torch.ops.trtllm.nvfp4_gemm_cublaslt(
-                act_fp4=x_fp4,
-                weight=w_fp4,
-                act_sf=x_sf_block,
-                weight_scale=w_sf_block,
-                alpha=alpha_tensor,
-                output_dtype=dtype)
+            assert_autotuned(tuner)
+            output_cublaslt = assert_autotuner_cache_hit(
+                tuner,
+                lambda: torch.ops.trtllm.nvfp4_gemm_cublaslt(
+                    act_fp4=x_fp4,
+                    weight=w_fp4,
+                    act_sf=x_sf_block,
+                    weight_scale=w_sf_block,
+                    alpha=alpha_tensor,
+                    output_dtype=dtype),
+            )
             torch.testing.assert_close(output_cublaslt, tuned, rtol=0, atol=0)
         else:
             output_cublaslt = torch.ops.trtllm.nvfp4_gemm_cublaslt(
@@ -741,7 +776,7 @@ def test_nvfp4_gemm_cutedsl(m, with_bias, monkeypatch, tmp_path):
     bias = torch.randn(256, dtype=dtype, device="cuda") if with_bias else None
     reference = torch.ops.trtllm.nvfp4_gemm_cutlass(*inputs, dtype)
 
-    tuner = _isolate_autotuner_cache(monkeypatch)
+    tuner = isolate_autotuner_cache(monkeypatch)
     monkeypatch.setattr(tuner, "warmup", 1)
     monkeypatch.setattr(tuner, "repeat", 1)
     monkeypatch.setattr(tuner, "stream_delay_micro_secs", 10)
@@ -918,7 +953,7 @@ def test_fp4_linear_locality_domain_correctness(mnk, monkeypatch, tmp_path):
     locality_domain_linear = locality_domain_linear.cuda()
     locality_domain_linear.post_load_weights()
 
-    tuner = _isolate_autotuner_cache(monkeypatch)
+    tuner = isolate_autotuner_cache(monkeypatch)
     # Compile each tactic before the autotuner captures its CUDA graph.
     monkeypatch.setattr(tuner, "warmup", 1)
     monkeypatch.setattr(tuner, "repeat", 1)
@@ -936,7 +971,10 @@ def test_fp4_linear_locality_domain_correctness(mnk, monkeypatch, tmp_path):
     with torch.inference_mode(), autotune(cache_path=str(
             tmp_path / "locality_domain.json"),
                                           skip_dynamic_tuning_buckets=True):
-        output_locality_domain = locality_domain_linear.forward(input_tensor)
+        output_tuned = locality_domain_linear.forward(input_tensor)
+
+    torch.cuda.synchronize()
+    torch.testing.assert_close(output_base, output_tuned, rtol=1e-2, atol=0.15)
 
     assert seq_len in (1, 256), (
         f"tactic expectations are only defined for seq_len 1 and 256, got {seq_len}"
@@ -948,7 +986,15 @@ def test_fp4_linear_locality_domain_correctness(mnk, monkeypatch, tmp_path):
     assert not tuner.stats.failed_profiling_count.get(op_name, set())
 
     with tuner.capture() as tactics_capture, torch.inference_mode():
-        output_locality_domain = locality_domain_linear.forward(input_tensor)
+        output_locality_domain = locality_domain_linear.forward(
+            input_tensor).clone()
+
+    torch.cuda.synchronize()
+    assert locality_domain_linear.partition_plan.num_partitions == 2
+    torch.testing.assert_close(output_base,
+                               output_locality_domain,
+                               rtol=1e-2,
+                               atol=0.15)
 
     assert len(tactics_capture._captured_contexts) == 1
     context = tactics_capture._captured_contexts[0]
@@ -981,13 +1027,6 @@ def test_fp4_linear_locality_domain_correctness(mnk, monkeypatch, tmp_path):
             rtol=1e-2,
             atol=0.15,
         )
-
-    torch.cuda.synchronize()
-    assert locality_domain_linear.partition_plan.num_partitions == 2
-    torch.testing.assert_close(output_base,
-                               output_locality_domain,
-                               rtol=1e-2,
-                               atol=0.15)
 
 
 @pytest.mark.skipif(
@@ -1045,7 +1084,7 @@ def test_fp4_linear_locality_domain_rank3_prequantized_input(
     locality_domain_linear.post_load_weights()
     assert locality_domain_linear.partition_plan.enabled
 
-    _isolate_autotuner_cache(monkeypatch)
+    isolate_autotuner_cache(monkeypatch)
     with torch.inference_mode(), autotune(skip_dynamic_tuning_buckets=True):
         output_base = base_linear(reference_input)
         output_locality_domain = locality_domain_linear(input_tensor)
@@ -1131,7 +1170,7 @@ def test_fp4_fused_gate_up_linear_locality_domain_correctness(monkeypatch):
     assert locality_domain_linear.weight.numel() == 0
     assert locality_domain_linear.weight_scale.numel() == 0
 
-    _isolate_autotuner_cache(monkeypatch)
+    isolate_autotuner_cache(monkeypatch)
     with torch.inference_mode(), autotune(skip_dynamic_tuning_buckets=True):
         alpha = 1.0 / (input_sf_global * weight_sf_global)
         base_gate_up = torch.cat([
