@@ -142,6 +142,8 @@ class TestQwen3VLScenario(MultimodalScenario):
 
 
 class TestQwen3VL(TestModelingMultimodal):
+    hf_video_keeps_loader_frames = True
+
     def get_model_config(self):
         """Return the model configuration dictionary."""
         return QWEN3_VL_8B_CONFIG
