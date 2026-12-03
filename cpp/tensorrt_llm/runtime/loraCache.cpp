@@ -877,6 +877,7 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
     TaskValuePtr otherTaskValue = optOtherTaskValuePtr.value();
 
     std::vector<size_t> newPageIds{};
+    std::vector<size_t> usedCopyStreamIndices{};
 
     struct CopyTaskRollbackGuard
     {
@@ -886,29 +887,65 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
         TaskValuePtr const& hostTaskValue;
         TaskValuePtr const& deviceTaskValue;
         std::vector<size_t>& claimedDevicePages;
+        std::vector<size_t>& submittedCopyStreams;
         bool active{true};
 
-        ~CopyTaskRollbackGuard()
+        ~CopyTaskRollbackGuard() noexcept
         {
             if (!active)
             {
                 return;
             }
-            if (!claimedDevicePages.empty())
+            bool streamsDrained = true;
+            for (auto const streamIdx : submittedCopyStreams)
             {
-                std::lock_guard<std::mutex> pageLk(deviceCache.mPagesMutex);
-                deviceCache.mCachePageManager->releasePages(claimedDevicePages);
+                try
+                {
+                    deviceCache.mDeviceBufferManagers[streamIdx]->getStream().synchronize();
+                }
+                catch (std::exception const& e)
+                {
+                    TLLM_LOG_ERROR("Failed to synchronize LoRA copy stream during copyTask rollback: %s", e.what());
+                    streamsDrained = false;
+                }
+                catch (...)
+                {
+                    TLLM_LOG_ERROR("Failed to synchronize LoRA copy stream during copyTask rollback");
+                    streamsDrained = false;
+                }
             }
-            std::scoped_lock lk(hostCache.mCacheMutex, deviceCache.mCacheMutex);
-            deviceCache.mInProgressTasks.erase(deviceTaskValue->it);
-            deviceCache.mCacheMap.erase(taskId);
-            hostTaskValue->loaded = true;
-            if (hostTaskValue->done && hostTaskValue->inProgress)
+            if (!streamsDrained)
             {
-                hostCache.moveTaskToDoneLocked(*hostTaskValue);
+                // Keep claimed destination pages and host task pinned rather than recycling memory
+                // that an un-synchronized asynchronous copy may still read or write.
+                return;
+            }
+            try
+            {
+                if (!claimedDevicePages.empty())
+                {
+                    std::lock_guard<std::mutex> pageLk(deviceCache.mPagesMutex);
+                    deviceCache.mCachePageManager->releasePages(claimedDevicePages);
+                }
+                std::scoped_lock lk(hostCache.mCacheMutex, deviceCache.mCacheMutex);
+                deviceCache.mInProgressTasks.erase(deviceTaskValue->it);
+                deviceCache.mCacheMap.erase(taskId);
+                hostTaskValue->loaded = true;
+                if (hostTaskValue->done && hostTaskValue->inProgress)
+                {
+                    hostCache.moveTaskToDoneLocked(*hostTaskValue);
+                }
+            }
+            catch (std::exception const& e)
+            {
+                TLLM_LOG_ERROR("Failed during copyTask rollback cleanup: %s", e.what());
+            }
+            catch (...)
+            {
+                TLLM_LOG_ERROR("Failed during copyTask rollback cleanup");
             }
         }
-    } rollbackGuard{*this, deviceCache, taskId, taskValue, otherTaskValue, newPageIds};
+    } rollbackGuard{*this, deviceCache, taskId, taskValue, otherTaskValue, newPageIds, usedCopyStreamIndices};
 
     try
     {
@@ -939,6 +976,11 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
             = ITensor::view(ITensor::slice(ITensor::view(oldPagePtr, flatPageShape), 0, copySize), copyShape);
         TensorPtr dest
             = ITensor::view(ITensor::slice(ITensor::view(newPagePtr, flatPageShape), 0, copySize), copyShape);
+        if (std::find(usedCopyStreamIndices.begin(), usedCopyStreamIndices.end(), bufferManagerOffset)
+            == usedCopyStreamIndices.end())
+        {
+            usedCopyStreamIndices.push_back(bufferManagerOffset);
+        }
         deviceCache.mDeviceBufferManagers[bufferManagerOffset]->copy(*source, *dest);
         deviceCache.mDeviceBufferManagers[bufferManagerOffset]->getStream().record(copyEvents[eventIdx++]);
         bufferManagerOffset = (bufferManagerOffset + 1) % deviceCache.mDeviceBufferManagers.size();
@@ -947,6 +989,7 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
     {
         event.synchronize();
     }
+    usedCopyStreamIndices.clear();
 
     rollbackGuard.active = false;
 
