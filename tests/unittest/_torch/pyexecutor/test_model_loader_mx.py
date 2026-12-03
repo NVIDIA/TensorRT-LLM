@@ -1302,7 +1302,8 @@ _DOCUMENTED_MOE_LAYER_LAYOUTS = {
 _DOCUMENTED_SPARSE_ATTENTION = {
     (frozenset({False}), None, None): (" attention", True),
     (frozenset({True}), frozenset({False}), frozenset({"float32"})): (
-        " DSA sparse attention with an indexer in every layer and fp32 indexer projections",
+        " DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and"
+        " `weights_proj` projections",
         False,
     ),
 }

@@ -113,12 +113,15 @@ DEEPSEEK_V3_MLA_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = (
 # `[all K-nope rows; all V rows]`, with the `k_b_proj_trans` absorption weight
 # and `v_b_proj` as a view of its V rows, as in the DeepSeek-V3 contract. Every
 # layer owns a DSA indexer whose `wk` and `weights_proj` projections and
-# `k_norm` are fp32. Every MoE layer has an fp32 `e_score_correction_bias` on
-# the replicated BF16 router and DeepGEMM Hopper routed experts (`w3_w1_weight`
-# with the up projection before the gate projection, `w2_weight`, and their
-# FP32 block scales) partitioned by MoE TP or EP. The target-only receiver
-# finalization rebuilds each indexer's fused `wk` and `weights_proj` projection,
-# which is not transferred.
+# `k_norm` are fp32. `wk` holds the checkpoint's `wk` as loaded: for an FP8
+# checkpoint, its E4M3 values cast to fp32 without the `weight_scale_inv` block
+# scale, so a loader change that applies the scale needs a new ABI id. Every
+# MoE layer has an fp32 `e_score_correction_bias` on the replicated BF16 router
+# and DeepGEMM Hopper routed experts (`w3_w1_weight` with the up projection
+# before the gate projection, `w2_weight`, and their FP32 block scales)
+# partitioned by MoE TP or EP. The target-only receiver finalization rebuilds
+# each indexer's fused `wk` and `weights_proj` projection, which is not
+# transferred.
 GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1 = (
     "trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1"
 )
@@ -214,8 +217,9 @@ def _realized_dsa_indexer_projection_dtype(model: nn.Module) -> str | None:
     """Return the dtype of the DSA indexers' `wk` and `weights_proj` projections.
 
     The `TRTLLM_DSA_INDEXER_BF16` environment variable selects it when the
-    model is built. The result is `None` when the model has no DSA indexer
-    with both projections, or when the projections do not share one dtype.
+    model is built. The result is `None` when no DSA layer owns an indexer,
+    when any indexer lacks `wk` or `weights_proj`, or when the projections do
+    not share one dtype.
     """
     dtypes: set[str | None] = set()
     for indexer in _realized_dsa_indexers(model):
