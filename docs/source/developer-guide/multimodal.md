@@ -171,6 +171,22 @@ encoder costs or inferring item axes from matching tensor sizes.
 | Item scheduling | Exact positive `encoder_token_lengths`, output lengths, and an item-selection implementation. |
 | Persistent item caching | Output lengths and stable content/processor hashes. Partial hits also require correct item selection. |
 
+Setting `disable_mm_encoder: true` makes a worker reject raw image, video, and
+audio input during prefill; only that request fails.
+`TLLM_MULTIMODAL_DISAGGREGATED=1` sets the flag on every worker except the
+dedicated encoder worker (`mm_encoder_only`). Text and position or grid metadata
+pass this admission check. A model must declare `support_mm_disagg` to accept
+attached embeddings on such a worker, as Llama 4 does. Encoder/prefill handoff
+also requires the processor's prefill hook and the
+`support_multimodal_disaggregated` decorator.
+
+The flag also turns off the encoder cache, item scheduling, and the default
+encoder memory profile. Models that read it skip building their encoder. Some
+implementations still load encoder weights, including Gemma 3 and 4,
+MiniCPM-V 4.6, Phi-4-MM, Whisper, MiniMax-M3 VL (including M3.1 DEP), and the
+FP8 and NVFP4 Qwen3.8-Flash-Next Modeling V2 targets. VILA builds its tower in
+the input processor. These workers still reject raw media.
+
 Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
 processor wrapper. For grouped encoders, its returned data must include the
 common `MultimodalItemMetadata` record with item references and exact output

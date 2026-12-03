@@ -21,6 +21,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     _reorder_embeds_by_manifest,
     encode_multimodal_by_groups,
 )
+from tensorrt_llm._torch.models.modeling_multimodal_utils import has_raw_multimodal_payload
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -282,6 +283,14 @@ def _group_request(refs, *, known_cost=True, **pixels):
     return MultimodalParams(
         multimodal_data={**buckets, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
     )
+
+
+def test_declared_encoder_input_counts_as_raw_media() -> None:
+    request = _group_request([("image", 0)], image=torch.ones(1, 2))
+    assert has_raw_multimodal_payload(request)
+    # Metadata sent with attached embeddings is not media.
+    request.multimodal_data["image"] = {"image_grid_thw": torch.ones(1, 3)}
+    assert not has_raw_multimodal_payload(request)
 
 
 def test_default_builder_batches_compatible_shapes_within_each_modality():

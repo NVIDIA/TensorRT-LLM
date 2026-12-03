@@ -95,6 +95,7 @@ from ..memory.monitor.ranks import RankReporter
 from ..models.modeling_multimodal_mixin import (
     MultimodalModelMixin, _active_encoder_layout, _require_encoder_dp_metadata,
     maybe_prefetch_mm_encoder_for_next_iter)
+from ..models.modeling_multimodal_utils import has_raw_multimodal_payload
 from ..models.modeling_utils import DecoderModelForCausalLM
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.dwdp.dense.manager import DenseDwdpManager
@@ -10107,6 +10108,21 @@ class PyExecutor:
         # Perform model-specific validation, for models that define the hook.
         # An executor without a model engine has no hook to call.
         model = getattr(getattr(self, "model_engine", None), "model", None)
+        mm_data = getattr(request, "py_multimodal_data", None)
+        model_config = getattr(model, "model_config", None)
+        if (mm_data and model_config is not None
+                and model_config.disable_mm_encoder
+                and not request.is_generation_only_request):
+            if has_raw_multimodal_payload(request.py_multimodal_params):
+                raise ValueError(
+                    f"{type(model).__name__}: this worker runs no multimodal "
+                    "encoder (disable_mm_encoder=True). Send raw media to a "
+                    "worker that encodes it.")
+            if (mm_data.get("multimodal_embedding") is not None
+                    and not getattr(model, "support_mm_disagg", False)):
+                raise ValueError(
+                    f"{type(model).__name__} does not accept attached "
+                    "multimodal embeddings without a local encoder.")
         validate = getattr(model, "validate_request", None)
         if validate is not None:
             validate(request)
@@ -10117,7 +10133,6 @@ class PyExecutor:
         # Model-specific multimodal admission checks: rejecting here fails
         # only this request; the same condition raised inside forward is
         # handled batch-wide.
-        mm_data = getattr(request, 'py_multimodal_data', None)
         if mm_data:
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
