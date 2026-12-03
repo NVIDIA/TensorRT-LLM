@@ -13,21 +13,20 @@
 # limitations under the License.
 """Resolve which post-merge CBTS touch DBs to use.
 
-Candidates are recent builds of `<ARTIFACT_BASE>` with both x86 and SBSA
-coverage tarballs. The newest complete pair wins. A squashed PR commit must
+Candidates are recent builds of `<ARTIFACT_BASE>` with a final coverage report.
+The newest complete build wins. A squashed PR commit must
 cherry-pick cleanly for Tier 2's residual paths at that DB's revision;
 otherwise Tier 2 declines. Revision
 metadata comes from the forge compare API and needs `GITHUB_API_TOKEN`, the
 anonymous quota being per-IP and exhausted by shared CI egress.
 
-The selected architecture DBs are merged locally through the compact coverage
-schema, producing the one DB consumed by `cbts.command main`.
+The selected report supplies the compact DB consumed by `cbts.command main`.
 
 Four entry points. `--resolve-pin FILE` reuses or creates the stable build pin
 for a PR head. `--resolve-build` prints the newest (or explicitly pinned) build
 metadata without checking or downloading the PR diff. `--print-selection` also
 checks diff compatibility and stops. `--prepare DIR` downloads, unpacks, and
-merges the winner, drops that JSON beside it, and prints the two paths consumed
+validates its DB, drops that JSON beside it, and prints the two paths consumed
 by CBTS.
 """
 
@@ -49,14 +48,11 @@ from typing import Literal, NoReturn, Optional
 
 import click
 
-from cbts.coverage.collection.compact_db import merge_databases
+from cbts.coverage.collection.compact_db import validate_database
 
 # Merged-artifact base for the main-branch L0_PostMerge job.
 ARTIFACT_BASE = "sw-tensorrt-generic/llm-artifacts/LLM/main/L0_PostMerge"
-ARCH_TARBALL_NAMES = (
-    "cbts_pystart_report_x86_64.tar.gz",
-    "cbts_pystart_report_SBSA.tar.gz",
-)
+FULL_TARBALL_NAME = "cbts_pystart_report.tar.gz"
 # sqlite at the tar root, and the selection JSON `prepare` drops beside it.
 DB_NAME = "cbts_touchmap.sqlite"
 META_NAME = "cbts_coverage_db.json"
@@ -76,15 +72,13 @@ GITHUB_TOKEN_ENV = "GITHUB_API_TOKEN"
 # Authoritative source of the main-branch revisions represented by coverage DBs.
 COVERAGE_GIT_REPO = "https://github.com/NVIDIA/TensorRT-LLM.git"
 
-_URM = "https://urm.nvidia.com/artifactory"
 _GITHUB_COMPARE = "https://api.github.com/repos/NVIDIA/TensorRT-LLM/compare"
 _JENKINS_BASE = "https://prod.blsm.nvidia.com/sw-tensorrt-top-1/job/LLM/job/main/job/L0_PostMerge"
 
-# `build_info.txt` and the coverage archives are read with the read helper,
+# `build_info.txt`, the coverage archives, and the pins are read with the read helper,
 # jenkins/scripts/fetch_build_artifact.sh, which looks for each file in the primary artifact
 # location (LLM_ARTIFACTS_PRIMARY) first and in the other one only when it is absent there,
-# authenticating to artifactory.nvidia.com with the ARTIFACTORY_NETRC file. Pins are read from
-# `_URM` only.
+# authenticating to artifactory.nvidia.com with the ARTIFACTORY_NETRC file.
 _FETCH_BUILD_ARTIFACT = Path(__file__).resolve().parents[5] / "fetch_build_artifact.sh"
 # Exit codes of the read helper that this module acts on, by the names the helper gives them;
 # tests/unittest/scripts/test_fetch_build_artifact.py checks that they match.
@@ -195,16 +189,18 @@ def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str
     build's read would be rejected too. The helper reports a rejection by the secondary location as
     a transfer failure, so that build is skipped.
 
-    While artifactory.nvidia.com is down or unreachable, each read that has to go there, of this
-    file or of a coverage archive, fails in transfer after the helper's three attempts: about 6 s
-    when it refuses connections or answers 5xx at once, about 96 s when connections time out, and
-    about 15 min when no data arrives (curl ends an attempt after 300 s below 1 byte/s). While it
-    is the primary location (the default), every read goes there, so the probe pays that once for
-    each of the last `_MAX_PROBE` builds, whose first coverage archive cannot be read, before the
-    coverage tier declines. After a rollback to urm, only files that urm does not hold are read
-    there, and the probe stops at the newest complete build that urm holds. A pre-merge
-    L0_MergeRequest run calls this command in its Setup Environment stage, before it starts any
-    build, so its builds wait for these reads.
+    While artifactory.nvidia.com is down or unreachable, each read that has to go there, of the
+    pin, of this file, or of a coverage archive, fails in transfer after the helper's three
+    attempts: about 6 s when it refuses connections or answers 5xx at once, about 96 s when
+    connections time out, and about 15 min when no data arrives (curl ends an attempt after 300 s
+    below 1 byte/s). While it is the primary location (the default), every read goes there. A
+    pre-merge L0_MergeRequest run calls this command with `--resolve-pin` in its Setup Environment
+    stage, before it starts any build. `resolve_pin` reads the pin first, so the run waits for
+    that one read, and the coverage tier declines without probing a build. The probe pays for a
+    failed read once for each of the last `_MAX_PROBE` builds, whose first coverage archive
+    cannot be read, only when no pin's read comes before it or the outage starts after that read.
+    After a rollback to urm, only files that urm does not hold are read there, and the probe
+    stops at the newest complete build that urm holds.
 
     Raises:
         ArtifactError: As `_fetch_build_artifact` raises it, except `ArtifactTransferError`;
@@ -270,20 +266,13 @@ def _coverage_archive_location(
 
 
 def _coverage_archive_urls(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[list[str]]:
-    """URLs of a build's coverage archives, or None when one is absent and the pair incomplete.
-
-    An archive that is absent or cannot be read ends the check, so the ones after it are not read.
+    """Return the final report URL, or None when it is absent.
 
     Raises:
         ArtifactError: As `_coverage_archive_location` raises it.
     """
-    urls = []
-    for name in ARCH_TARBALL_NAMES:
-        url = _coverage_archive_location(build, name, artifact_base)
-        if url is None:
-            return None
-        urls.append(url)
-    return urls
+    url = _coverage_archive_location(build, FULL_TARBALL_NAME, artifact_base)
+    return [url] if url is not None else None
 
 
 def _download_coverage_archive(
@@ -351,12 +340,26 @@ def resolve_pin(
     pr_head: str,
     pr_base_commit: str,
 ) -> dict:
-    """Reuse a PR-head coverage pin or create the local file Jenkins must upload."""
+    """Reuse a PR-head coverage pin or create the local file Jenkins must upload.
+
+    The pin is read with the read helper, and one is created only when neither location has it.
+    A read that fails in transfer leaves that unknown and declines; so does a pin that does not
+    match this PR head or the schema.
+
+    Raises:
+        ArtifactError: As `_fetch_build_artifact` or `select_tarball` raises it, except
+            `ArtifactTransferError`; `main` reports it and exits 1.
+    """
     if _PR_NUMBER_RE.fullmatch(pr_number) is None or _COMMIT_RE.fullmatch(pr_head) is None:
         return _pin_decline("invalid PR identity for coverage DB pin")
     target = f"{PIN_BASE}/{pr_number}/{pr_head}/"
-    status, data = _get(f"{_URM}/{target}{PIN_NAME}")
-    if status == 200:
+    try:
+        data = _fetch_build_artifact(f"{target}{PIN_NAME}")
+    except ArtifactTransferError as e:
+        # The helper's message above says why.
+        print(f"[artifact] {e}", file=sys.stderr)
+        return _pin_decline("coverage DB pin query failed")
+    if data is not None:
         try:
             pin = json.loads(data) if data else None
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -370,8 +373,6 @@ def resolve_pin(
             "commit": pin["coverage_db_commit"],
             "pin_upload_required": False,
         }
-    if status != 404:
-        return _pin_decline("coverage DB pin query failed")
 
     selected = select_tarball(pr_base_commit)
     if selected is None:
@@ -634,7 +635,7 @@ def select_tarball(
     jenkins_base: str = _JENKINS_BASE,
     max_probe: int = _MAX_PROBE,
 ) -> Optional[dict]:
-    """Newest complete architecture pair with measurable PR-base topology.
+    """Newest final report with measurable PR-base topology.
 
     A build is skipped when one of its coverage archives is absent, or when reading one fails in
     transfer, as it is when reading its `build_info.txt` fails.
@@ -699,7 +700,7 @@ def select_tarball(
         skips.append(f"{unknown_commits} skipped: commit unknown")
     skipped = f" ({'; '.join(skips)})" if skips else ""
     print(
-        "[artifact] no complete x86/SBSA coverage pair with a known commit in the last "
+        "[artifact] no final coverage report with a known commit in the last "
         f"{max_probe} builds{skipped}",
         file=sys.stderr,
     )
@@ -728,7 +729,7 @@ def select_build(
         print(f"[artifact] pinned build {build}: coverage archive unreadable", file=sys.stderr)
         return None
     if urls is None:
-        print(f"[artifact] pinned build {build}: coverage pair is incomplete", file=sys.stderr)
+        print(f"[artifact] pinned build {build}: final coverage report is absent", file=sys.stderr)
         return None
     commit = build_commit(build, artifact_base)
     if not commit:
@@ -803,7 +804,7 @@ def prepare(
     build: Optional[int] = None,
     expected_commit: Optional[str] = None,
 ) -> Optional[dict]:
-    """Resolve, download, and merge the DB pair; `{path, meta}` or None on failure.
+    """Resolve and validate the final report's DB; `{path, meta}` or None on failure.
 
     `meta` is the selection JSON on disk, which `cbts.command main --coverage-db-meta` reads.
     Paths are relative to the caller's cwd, matching the Groovy caller's `cd ${LLM_ROOT}`.
@@ -844,37 +845,28 @@ def prepare(
     db = dest / DB_NAME
     with tempfile.TemporaryDirectory(prefix="cbts_artifacts_", dir=dest) as temp_dir:
         temp = Path(temp_dir)
-        source_dbs = []
-        for index, name in enumerate(ARCH_TARBALL_NAMES):
-            try:
-                tarball = _download_coverage_archive(sel["build"], name, temp)
-            except ArtifactTransferError as e:
-                # The helper's message above says why.
-                print(f"[artifact] {e}", file=sys.stderr)
-                pinned = "pinned " if build is not None else ""
-                print(
-                    f"[artifact] {pinned}build {sel['build']}: coverage archive unreadable",
-                    file=sys.stderr,
-                )
-                return None
-            artifact_dir = temp / str(index)
-            artifact_dir.mkdir()
-            if tarball is None or not extract(tarball, artifact_dir):
-                return None
-            source_db = artifact_dir / DB_NAME
-            if not source_db.is_file():
-                print(
-                    f"[artifact] {DB_NAME} not in {_coverage_archive_path(sel['build'], name)}",
-                    file=sys.stderr,
-                )
-                return None
-            source_dbs.append(source_db)
         try:
-            connection = merge_databases(source_dbs, db)
-        except (OSError, sqlite3.Error, ValueError) as e:
-            print(f"[artifact] merge failed: {e}", file=sys.stderr)
+            tarball = _download_coverage_archive(sel["build"], FULL_TARBALL_NAME, temp)
+        except ArtifactTransferError as e:
+            print(f"[artifact] {e}", file=sys.stderr)
+            pinned = "pinned " if build is not None else ""
+            print(
+                f"[artifact] {pinned}build {sel['build']}: coverage archive unreadable",
+                file=sys.stderr,
+            )
             return None
-        connection.close()
+        if tarball is None or not extract(tarball, temp):
+            return None
+        source_db = temp / DB_NAME
+        if not source_db.is_file():
+            print(f"[artifact] {DB_NAME} missing from final coverage report", file=sys.stderr)
+            return None
+        try:
+            validate_database(source_db)
+            source_db.replace(db)
+        except (OSError, sqlite3.Error, ValueError) as e:
+            print(f"[artifact] final coverage DB preparation failed: {e}", file=sys.stderr)
+            return None
 
     return {"path": str(db), "meta": str(meta)}
 
@@ -926,7 +918,7 @@ def _load_paths_json(path: Optional[str]) -> Optional[list[str]]:
     "prepare_dir",
     metavar="DIR",
     default=None,
-    help="resolve, validate, download and merge the architecture DBs into DIR, then "
+    help="resolve, download and validate the final report DB into DIR, then "
     "print {path, meta} as JSON",
 )
 @click.option(

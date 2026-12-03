@@ -20,7 +20,10 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
     validate_and_set_kv_cache_quant,
     validate_encoder_decoder_kv_cache_config,
 )
-from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
+from tensorrt_llm.llmapi.llm_args import (
+    DeepSeekSparseAttentionConfig,
+    MiniMaxM3SparseAttentionConfig,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -240,6 +243,26 @@ def test_validate_and_set_kv_cache_quant_downgrades_nvfp4_on_sm107(
     model_config = _make_model_config_with_kv_quant(QuantAlgo.FP8)
     validate_and_set_kv_cache_quant(model_config, "nvfp4")
     assert model_config.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+
+
+@pytest.mark.parametrize("requested_dtype", ["nvfp4", "auto"])
+def test_validate_and_set_kv_cache_quant_keeps_dsa_nvfp4_on_sm107(
+    monkeypatch: pytest.MonkeyPatch,
+    requested_dtype: str,
+) -> None:
+    """DSA attends over FP8 rows gathered from its NVFP4 latent cache, or reads its records
+    with PrimTS, so the cache stays NVFP4 on SM107."""
+    _mock_sm107(monkeypatch)
+    kv_cache_quant_algo = QuantAlgo.NVFP4 if requested_dtype == "auto" else QuantAlgo.FP8
+    model_config = _make_model_config_with_kv_quant(kv_cache_quant_algo)
+    model_config.sparse_attention_config = DeepSeekSparseAttentionConfig()
+    model_config.quant_config_dict = {
+        "model.layers.0.attention": QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
+    }
+    validate_and_set_kv_cache_quant(model_config, requested_dtype)
+    assert model_config.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
+    for layer_quant_config in model_config.quant_config_dict.values():
+        assert layer_quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
 
 
 def _make_mixed_precision_model_config():
@@ -869,3 +892,18 @@ def test_copy_with_refuses_half_a_moe_selection(changes):
 def test_copy_with_refuses_an_attribute_model_config_lacks():
     with pytest.raises(AttributeError, match="no attribute 'quant_cfg_dict'"):
         ModelConfig().copy_with(quant_cfg_dict={})
+
+
+def test_deepcopy_with_shared_extra_attrs_keeps_only_the_layer_registry_shared():
+    """A sub-model's layers register in the outer model's dict; its nested configs are its own."""
+    config = ModelConfig()
+    config.pretrained_config = types.SimpleNamespace(architectures=["Outer"])
+    config.extra_attrs["attn_layers"] = {}
+    config._frozen = True
+
+    copied = config.deepcopy_with_shared_extra_attrs()
+    copied.pretrained_config.architectures = ["Inner"]
+
+    assert copied.extra_attrs is config.extra_attrs
+    assert config.pretrained_config.architectures == ["Outer"]
+    assert copied._frozen

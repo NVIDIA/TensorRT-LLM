@@ -190,6 +190,7 @@ def make_request(*references: bytes, height=None, width=None, num_images_per_pro
         num_inference_steps=2,
         guidance_scale=None,
         seed=0,
+        model_fields_set={name for name, size in (("height", height), ("width", width)) if size},
     )
     return SimpleNamespace(prompt=["edit this image"], params=params, prepared_inputs={})
 
@@ -323,6 +324,30 @@ def test_reference_slot_accepts_at_most_ten_images():
             dict(visual_gen_mapping=VisualGenMapping(world_size=16, rank=0, ulysses_size=16)),
             "ulysses_size must be 1, 2, 4 or 8; got 16",
             id="ulysses16",
+        ),
+        pytest.param(
+            dict(
+                attention=SimpleNamespace(
+                    sparse_attention_config=SimpleNamespace(algorithm="sol_attn"),
+                    quant_attention_config=None,
+                ),
+                visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, ulysses_size=2),
+            ),
+            "SOL-Attn routes 64-token blocks",
+            id="sol_ulysses2",
+        ),
+        pytest.param(
+            dict(
+                attention=SimpleNamespace(
+                    backend="TRTLLM",
+                    sparse_attention_config=None,
+                    quant_attention_config=SimpleNamespace(vc_attention=True, vc_repair_budget=0.0),
+                ),
+                torch_compile=SimpleNamespace(enable=False),
+                visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, ulysses_size=2),
+            ),
+            "VC-Attention tile means",
+            id="vc_tile_means_ulysses2",
         ),
         pytest.param(
             dict(visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, ring_size=2)),
@@ -564,6 +589,23 @@ def test_prepare_request_resolves_size_and_infer_reuses_references():
 
 
 @pytest.mark.cpu_only
+def test_default_params_edit_keeps_the_reference_size():
+    pipeline = bare_pipeline()
+    with patch.object(VisualGen, "__init__", lambda self, *args, **kwargs: None):
+        vg = VisualGen.__new__(VisualGen)
+    vg.executor = MagicMock(
+        default_generation_params=pipeline.default_generation_params, extra_param_specs={}
+    )
+    params = vg.default_params
+    params.image_reference = [MediaRef(content=png_bytes(56, 40), format="bytes")]
+    req = SimpleNamespace(params=params, prepared_inputs={})
+    pipeline.prepare_request(req)
+    # default_params fills in 1024 without marking it as set, so the edit keeps the reference's size.
+    assert (params.height, params.width) == (64, 64)
+    assert req.prepared_inputs["references"].crop == (4, 12, 60, 52)
+
+
+@pytest.mark.cpu_only
 def test_explicit_size_drops_the_crop_back():
     pipeline = bare_pipeline()
     req = make_request(png_bytes(56, 40), height=128)
@@ -671,6 +713,15 @@ def test_reference_decoding_applies_exif_orientation_and_drops_alpha():
     assert opaque.mode == "RGB" and opaque.getpixel((0, 0)) == (10, 20, 30)
     with pytest.raises(ValueError, match="PIL images or encoded bytes"):
         load_reference_images(["/path/to/image.png"])
+
+
+@pytest.mark.cpu_only
+def test_reference_decoding_rejects_16_bit_grayscale():
+    buffer = io.BytesIO()
+    PIL.Image.fromarray(np.full((8, 8), 40000, dtype=np.uint16)).save(buffer, format="PNG")
+    assert PIL.Image.open(io.BytesIO(buffer.getvalue())).mode == "I;16"
+    with pytest.raises(ValueError, match="rescale it to 8 bits"):
+        load_reference_images(buffer.getvalue())
 
 
 # =============================================================================
@@ -922,9 +973,13 @@ def test_cfg_parallel_ranks_split_the_samples_and_gather_conditional_first(
 
     monkeypatch.setattr(pipeline_flux3.dist, "all_gather", all_gather)
     kwargs = dict(height=64, width=64, num_inference_steps=2, seed=0)
-    pipeline.forward("a cat", negative_prompt="blurry", guidance_scale=3.5, **kwargs)
-    assert pipeline.text_encoder.tokenized == ["a cat" if conditional else "blurry"]
-    assert all(len(dict(call["layout"])["text"]) == 1 for call in pipeline.transformer.calls)
+    # Both ranks encode both prompts and keep their own: the long prompt pads to 160 tokens.
+    long_prompt = " ".join(["cat"] * 80)
+    pipeline.forward(long_prompt, negative_prompt="blurry", guidance_scale=3.5, **kwargs)
+    assert pipeline.text_encoder.tokenized == [long_prompt, "blurry"]
+    assert len(pipeline.text_encoder.encoded) == 2
+    text = (160,) if conditional else (80,)
+    assert all(dict(call["layout"])["text"] == text for call in pipeline.transformer.calls)
     # Each rank sends its own single-sample prediction, once per step.
     assert len(gathered) == 2 and all(torch.all(tensor == 1) for tensor in gathered)
     combined = pipeline._guide(torch.zeros(4, 2), 1, 3.5, cfg_parallel=True)
@@ -1055,6 +1110,18 @@ def test_run_warmup_covers_two_text_windows_for_text_to_image_and_a_matching_edi
     repeat = run_warmup()
     for call, repeated in zip(pipeline.transformer.calls, repeat.transformer.calls):
         torch.testing.assert_close(repeated["x_image"], call["x_image"], rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_run_warmup_skips_the_edit_when_ulysses_cannot_split_its_reference():
+    # A 2048 x 2432 warmup refits its gray reference to 16263 tokens, which 2 ranks cannot split.
+    mapping = SimpleNamespace(seq_size=2, cfg_size=1)
+    pipeline = cpu_pipeline(Flux3Pipeline, config_stub(visual_gen_mapping=mapping))
+    pipeline.forward = MagicMock()
+    pipeline._run_warmup(2048, 2432, 1, 1)
+    assert pipeline.forward.call_count == len(WARMUP_TEXT_WINDOWS)
+    assert all(call.kwargs["image"] is None for call in pipeline.forward.call_args_list)
+    assert pipeline._warmup_reference_keys == set()
 
 
 @pytest.mark.cpu_only

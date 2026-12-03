@@ -198,14 +198,57 @@ def _is_set_to(name: str, schema: dict) -> dict:
     return {"properties": {name: schema}, "required": [name]}
 
 
-def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP and ``validate_defer_generation_only_release()``.
+def _encoder_parallel_launch_rules() -> list[dict]:
+    """``if``/``then`` rules mirroring ``TorchLlmArgs._validate_encoder_data_parallel()``.
 
-    ``_dwdp_launch_rules()``, plus ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop
-    without pipeline parallelism). As there, values the YAML does not set are left to runtime validation.
+    Only its rules that compare a value with a constant are mirrored. The size must also divide
+    ``tensor_parallel_size``, and attention DP with a smaller size has more rules; those compare two
+    sizes and, like values the YAML does not set, are left to runtime validation.
+    """
+
+    def size_is(schema: dict) -> dict:
+        return _is_set_to(
+            "multimodal_config",
+            {"type": "object", **_is_set_to("encoder_data_parallel_size", schema)},
+        )
+
+    return [
+        {
+            "if": size_is({"type": "integer"}),
+            "then": {
+                "properties": {
+                    "pipeline_parallel_size": {"const": 1},
+                    "context_parallel_size": {"const": 1},
+                }
+            },
+        },
+        {
+            "if": {
+                "allOf": [
+                    _is_set_to("enable_attention_dp", {"const": False}),
+                    size_is({"type": "integer", "minimum": 2}),
+                ]
+            },
+            "then": {
+                "properties": {
+                    "mm_encoder_only": {"not": {"const": True}},
+                }
+            },
+        },
+    ]
+
+
+def _launch_rules() -> list[dict]:
+    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+
+    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
+    ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
+    parallelism). As there, values the YAML does not set are left to runtime validation.
     """
     defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
-    return _dwdp_launch_rules() + [
+    return [
+        *_dwdp_launch_rules(),
+        *_encoder_parallel_launch_rules(),
         {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
@@ -214,7 +257,7 @@ def _launch_rules() -> list[dict]:
                     "pipeline_parallel_size": {"maximum": 1},
                 }
             },
-        }
+        },
     ]
 
 
@@ -252,6 +295,13 @@ def _cross_field_rules(definitions: dict) -> None:
                 },
             ),
         ]
+    )
+    # BlockReuseConfig.validate_drop_extended_turns_policy().
+    definitions["BlockReuseConfig"].setdefault("allOf", []).append(
+        when(
+            _is_set_to("drop_extended_turns", {"const": True}),
+            _is_set_to("policy", {"const": "per_conversation"}),
+        )
     )
     # AttentionDpConfig.validate_attention_dp_config().
     home_wait = _is_set_to("kv_cache_routing_home_wait_rounds", {"type": "integer"})
@@ -424,6 +474,48 @@ def _serve_schema() -> dict:
         {"properties": {name: {"const": 0} for name in pair}},
         {"properties": {name: {"minimum": 1} for name in pair}, "required": list(pair)},
     ]
+    # Mirror the M3 offload validator, including defaults when fields are omitted.
+    m3 = schema["$defs"]["MiniMaxM3SparseAttentionConfig"]
+    sizing = schema["$defs"]["SparseKvCacheOffloadConfig"]["properties"]
+    m3["allOf"] = [
+        {
+            "if": {
+                "properties": {"enable_kv_cache_offload": {"const": True}},
+                "required": ["enable_kv_cache_offload"],
+            },
+            "then": {
+                "properties": {
+                    "implementation": {"const": "msa"},
+                    "sparse_disable_index_value": {"const": True},
+                    "sparse_block_size": {"const": 128},
+                    "sparse_topk_blocks": {"const": 16},
+                },
+                "required": ["implementation"],
+            },
+        }
+    ]
+    # Offload sizing requires enablement on every backend that exposes the pair.
+    for config in schema["$defs"].values():
+        config_properties = config.get("properties", {})
+        if {"enable_kv_cache_offload", "kv_cache_offload_config"} <= config_properties.keys():
+            config.setdefault("allOf", []).append(
+                {
+                    "if": {
+                        "properties": {"enable_kv_cache_offload": {"const": True}},
+                        "required": ["enable_kv_cache_offload"],
+                    },
+                    "else": {
+                        "properties": {
+                            "kv_cache_offload_config": {
+                                "properties": {
+                                    name: {"const": field["default"]}
+                                    for name, field in sizing.items()
+                                },
+                            },
+                        },
+                    },
+                }
+            )
     # Mirror the MoE tactic validators of MoeConfig and of every decoding
     # config as far as a schema can, and that a tactic excludes any backend
     # but AUTO (or unset, where that is allowed).

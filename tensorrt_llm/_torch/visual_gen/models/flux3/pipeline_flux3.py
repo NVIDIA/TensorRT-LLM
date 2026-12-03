@@ -110,6 +110,10 @@ class Flux3References:
 # =============================================================================
 
 
+# Grayscale modes deeper than 8 bits, which .convert("RGB") clips instead of rescaling.
+_HIGH_BIT_DEPTH_GRAY_MODES = ("I", "I;16", "I;16B", "I;16L", "I;16N")
+
+
 def load_reference_images(
     images: Union[ReferenceInput, Sequence[ReferenceInput]],
 ) -> List[PIL.Image.Image]:
@@ -124,6 +128,11 @@ def load_reference_images(
             )
         try:
             image = PIL.Image.open(BytesIO(item)) if isinstance(item, bytes) else item
+            if image.mode in _HIGH_BIT_DEPTH_GRAY_MODES:
+                raise ValueError(
+                    f"FLUX 3 reference image {index} is {image.mode} (16- or 32-bit grayscale), "
+                    "which RGB conversion would clip; rescale it to 8 bits first."
+                )
             decoded.append(ImageOps.exif_transpose(image).convert("RGB"))
         except (OSError, PIL.Image.DecompressionBombError) as exc:
             raise ValueError(f"Unable to decode FLUX 3 reference image {index}: {exc}") from exc
@@ -399,6 +408,19 @@ class Flux3Pipeline(BasePipeline):
                 "parallel_config.ring_size to 1 and attn2d_size to [1, 1]."
             )
         seq_size = vgm.seq_size if vgm is not None else 1
+        if seq_size > 1 and sparse is not None and sparse.algorithm == "sol_attn":
+            raise ValueError(
+                f"FLUX 3 SOL-Attn routes {SOL_BLOCK_SIZE}-token blocks of each sample's token "
+                "order, which Ulysses changes; set parallel_config.ulysses_size to 1 or remove "
+                "sparse_attention_config."
+            )
+        quant = config.attention.quant_attention_config
+        if seq_size > 1 and quant is not None and quant.vc_attention and not quant.vc_repair_budget:
+            raise ValueError(
+                "FLUX 3 VC-Attention tile means group the image tokens that lead each sample's "
+                "token order, which Ulysses changes; set parallel_config.ulysses_size to 1 or "
+                "quant_attention_config.vc_repair_budget above 0."
+            )
         num_heads = config.primary_pretrained_config.num_attention_heads
         # Ulysses splits attention heads, and every padded prompt window, across its ranks.
         max_size = math.gcd(TEXT_TOKEN_MULTIPLE, num_heads)
@@ -534,8 +556,12 @@ class Flux3Pipeline(BasePipeline):
         self._check_num_images(params.num_images_per_prompt)
         if not params.image_reference:
             return
+        # Only sizes the caller set count; default_params' filled-in 1024 leaves edits to the reference.
+        given = params.model_fields_set
         references, params.height, params.width = self._prepare_references(
-            [ref.content for ref in params.image_reference], params.height, params.width
+            [ref.content for ref in params.image_reference],
+            params.height if "height" in given else None,
+            params.width if "width" in given else None,
         )
         req.prepared_inputs["references"] = references
 
@@ -578,11 +604,19 @@ class Flux3Pipeline(BasePipeline):
         """
         reference = PIL.Image.new("RGB", (width, height), (128, 128, 128))
         references, _, _ = self._prepare_references([reference], height, width)
-        self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
+        images = [None]
+        try:
+            self._check_token_counts({"reference": references.num_tokens})
+        except ValueError:
+            # Ulysses cannot split this refit reference, so a same-size edit is rejected anyway.
+            pass
+        else:
+            self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
+            images.append(references)
         prompts = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
 
         def run() -> None:
-            for image in (None, references):
+            for image in images:
                 for prompt in prompts:
                     self.forward(
                         prompt,
@@ -740,12 +774,18 @@ class Flux3Pipeline(BasePipeline):
             self._check_token_counts({"reference": references.num_tokens})
         samples, cfg_parallel = self._cfg_samples(guidance_scale)
         prompts = {_COND: prompt, _UNCOND: negative_prompt or ""}
-        tokens = [self._tokenize(prompts[sample]) for sample in samples]
+        # CFG ranks encode both prompts, as BasePipeline does, and keep only their own.
+        encoded = (_COND, _UNCOND) if cfg_parallel else samples
+        tokens = {sample: self._tokenize(prompts[sample]) for sample in encoded}
         self._check_token_counts(
-            {f"{sample} text": ids.shape[1] for sample, (ids, _) in zip(samples, tokens)}
+            {f"{sample} text": ids.shape[1] for sample, (ids, _) in tokens.items()}
         )
 
-        contexts = [self._encode_prompt(ids, mask)[0].to(self.dtype) for ids, mask in tokens]
+        contexts = []
+        for sample, (ids, mask) in tokens.items():
+            context = self._encode_prompt(ids, mask)[0].to(self.dtype)
+            if sample in samples:
+                contexts.append(context)
         conditioning = self._encode_references(references) if references is not None else None
         latents, latent_ids = self._prepare_latents(height, width, seed)
 
