@@ -764,6 +764,10 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             launch.split = split
             launch.chosen = torch.zeros(len(entries), heads, dtype=torch.int32, device=device)
             launch.encode_args = (*encode_args, split)
+            # Order the first migration stream after split/chosen initialization on this stream.
+            init_done = torch.cuda.Event()
+            init_done.record(torch.cuda.current_stream(device))
+            launch.split_event = init_done
             sample = (pages, cold, 1 << 20, hot)
             launch.encode_kernel = kernels._tq_encode_fractional_kernel.warmup(
                 *sample, *launch.encode_args, grid=(1, 1, 1), **launch.encode_constants
@@ -899,7 +903,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             vote_rows = _SPLIT_VOTE_ROWS - launch.split_rows
             choosing = encode and vote_rows > 0
             if encode:
-                self._wait_for_split(launch, stream, choosing)
+                self._wait_for_split(launch, stream)
             if choosing:
                 # Heads whose split is not chosen yet choose it from this call's rows among the
                 # first _SPLIT_VOTE_ROWS of the lifecycle, however the migrations are batched.
@@ -933,19 +937,19 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                     launch.split_event = event
 
     @staticmethod
-    def _wait_for_split(launch: _TurboQuantLaunch, stream: int, choosing: bool) -> None:
-        """Order a fractional-bit encode after every call that ran the split kernel.
+    def _wait_for_split(launch: _TurboQuantLaunch, stream: int) -> None:
+        """Order a fractional-bit encode after split initialization and any call that ran the split
+        kernel.
 
         KVCacheManagerV2 runs migrations on many streams. Until the splits are chosen, a call's
-        split kernel and its encodes must not overlap those of another call, or a Page could store
-        a split that its codes were not encoded with. Calls that run the split kernel wait for the
-        previous one; once the provider stops running it, later calls wait only until the last of
-        them has completed.
+        split kernel and its encodes must not overlap initialization or those of another call, or a
+        Page could store a split that its codes were not encoded with. Once the recorded event has
+        completed, the event is dropped and later calls do not wait.
         """
         event = launch.split_event
         if event is None:
             return
-        if not choosing and event.query():
+        if event.query():
             launch.split_event = None
             return
         _cuda_stream(stream, launch.table.device).wait_event(event)
