@@ -110,6 +110,7 @@ def _model_config(backend: str):
         checkpoint_dir, args=args
     ).primary_model_config
     cfg = model_config.pretrained_config
+    assert cfg is not None
     cfg.num_hidden_layers = 2
     cfg.action_gen = True
     cfg.action_dim = ACTION_DIM

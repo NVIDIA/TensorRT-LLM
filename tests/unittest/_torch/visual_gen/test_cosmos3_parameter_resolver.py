@@ -109,6 +109,7 @@ class TestCheckpointFiles:
         files = _files_on_disk(tmp_path, {CONFIG_FILE: {"a": None}, MODEL_INDEX_FILE: {"a": 2}})
         keys = (f"{CONFIG_FILE}:a", f"{MODEL_INDEX_FILE}:a")
         r = files.read("a", *keys, nullable=True)
+        assert r is not None
         assert (r.value, r.where) == (None, "config.json:a")
         assert r.disagreeing == ("model_index.json:a=2",)
         assert files.read("a", *keys).value == 2
@@ -129,6 +130,7 @@ class TestCheckpointFiles:
             for file in (CONFIG_FILE, MODEL_INDEX_FILE, TRANSFORMER_FILE, CHECKPOINT_FILE, VAE_FILE)
         )
         r = files.read("a", *keys)
+        assert r is not None
         assert (r.value, r.where) == (1, "model_index.json:a")
         assert r.disagreeing == ("checkpoint.json:a=3", "vae/config.json:a=4")
         with pytest.raises(ValueError, match=r"checkpoint\.json:a=3; vae/config\.json:a=4"):
@@ -292,12 +294,12 @@ class TestSim:
         assert cfg.resolved["prompt.use_system_prompt"].source == (
             "checkpoint (config.json:model.config.vlm_config.use_system_prompt)"
         )
-        assert cfg.rollout.text_cache_max_len == 1024
+        assert cfg.require_rollout().text_cache_max_len == 1024
         assert len(cfg.resolved["rollout.text_cache_max_len"].disagreeing) == 2
 
     def test_rollout_sections(self, tmp_path):
         cfg = _resolve(tmp_path, _sim_files())
-        rollout = cfg.rollout
+        rollout = cfg.require_rollout()
         assert rollout is not None
         assert rollout.chunk_frames == 2
         assert tuple(cfg.resolved["rollout.chunk_partition"].value) == (1, 2)
@@ -370,7 +372,7 @@ class TestSim:
             _resolve(tmp_path, files)
 
     def test_integral_floats_are_whole_numbers(self, tmp_path):
-        rollout = _resolve(tmp_path, _sim_files(chunk_size=2.0, sink_frames=0.0)).rollout
+        rollout = _resolve(tmp_path, _sim_files(chunk_size=2.0, sink_frames=0.0)).require_rollout()
         assert (rollout.chunk_frames, rollout.sink_frames) == (2, 0)
         assert isinstance(rollout.chunk_frames, int)
 
@@ -387,10 +389,10 @@ class TestSim:
             kv_cache_inference_size=None, attention_sink_size=0
         )
         cfg = _resolve(tmp_path, files)
-        rollout = cfg.rollout.with_window(64, 8)
+        rollout = cfg.require_rollout().with_window(64, 8)
         assert (rollout.inference_size, rollout.sink_frames) == (64, 8)
         assert rollout.history_frames == 55
-        assert rollout == replace(cfg.rollout, inference_size=64, sink_frames=8)
+        assert rollout == replace(cfg.require_rollout(), inference_size=64, sink_frames=8)
         assert cfg.resolved["rollout.sink_frames"].disagreeing == ()
 
     def test_unset_window_keeps_the_checkpoint(self, tmp_path):
@@ -399,24 +401,24 @@ class TestSim:
             kv_cache_inference_size=None, attention_sink_size=0
         )
         cfg = _resolve(tmp_path, files)
-        rollout = cfg.rollout.with_window(None, None)
+        rollout = cfg.require_rollout().with_window(None, None)
         assert rollout.inference_size is None and rollout.sink_frames == 0
         assert cfg.resolved["rollout.inference_size"].source == (
             "checkpoint (config.json:model.config.kv_cache_inference_size)"
         )
 
     def test_sim_block_window_counts_the_chunk_first_frame(self, tmp_path):
-        rollout = _resolve(tmp_path, _sim_files(window_frames=96)).rollout
+        rollout = _resolve(tmp_path, _sim_files(window_frames=96)).require_rollout()
         assert (rollout.inference_size, rollout.history_frames) == (96, 95)
 
     def test_sim_block_window_counts_the_sinks(self, tmp_path):
         """The block's window is the training config's size under another name: 64
         with 8 sinks leaves 55 recent frames, whichever of the two declares it."""
         cfg = _resolve(tmp_path, _sim_files(window_frames=64, sink_frames=8))
-        rollout = cfg.rollout
+        rollout = cfg.require_rollout()
         assert (rollout.inference_size, rollout.sink_frames) == (64, 8)
         assert rollout.history_frames == 55
-        assert rollout == cfg.rollout.with_window(64, 8)
+        assert rollout == cfg.require_rollout().with_window(64, 8)
 
     def test_schedule_copies_must_agree(self, tmp_path):
         files = _sim_files(fixed_step_sampler_config={"t_list": [1.0, 0.5]})
@@ -439,7 +441,7 @@ class TestSim:
         """A request that names no embodiment takes the checkpoint's default, so a Sim
         checkpoint must declare one, among its embodiments and with a domain id."""
         conditioning = dict(SIM_CONDITIONING, default_embodiment="AgiBotWorld")
-        rollout = _resolve(tmp_path, _sim_files(conditioning=conditioning)).rollout
+        rollout = _resolve(tmp_path, _sim_files(conditioning=conditioning)).require_rollout()
         assert rollout.default_embodiment == "agibotworld"
         conditioning["default_embodiment"] = "droid"
         with pytest.raises(ValueError, match="'droid'.*not one of the checkpoint's embodiments"):
@@ -456,10 +458,10 @@ class TestSim:
 
     def test_resolution_tier_is_read_from_the_training_config(self, tmp_path):
         files = _sim_files()
-        assert _resolve(tmp_path, files).rollout.resolution is None
+        assert _resolve(tmp_path, files).require_rollout().resolution is None
         files[CONFIG_FILE]["model"]["config"]["resolution"] = "480"
         cfg = _resolve(tmp_path, files)
-        assert cfg.rollout.resolution == "480"
+        assert cfg.require_rollout().resolution == "480"
         assert cfg.resolved["rollout.resolution"].source == (
             "checkpoint (config.json:model.config.resolution)"
         )
@@ -467,12 +469,12 @@ class TestSim:
     def test_sinks_need_a_window(self, tmp_path):
         files = _sim_files()
         files[CONFIG_FILE]["model"]["config"].update(kv_cache_inference_size=None)
-        rollout = _resolve(tmp_path, files).rollout
+        rollout = _resolve(tmp_path, files).require_rollout()
         with pytest.raises(ValueError, match="need a kv_cache_inference_size"):
             rollout.with_window(None, 8)
 
     def test_sinks_must_leave_a_recent_frame(self, tmp_path):
-        rollout = _resolve(tmp_path, _sim_files()).rollout
+        rollout = _resolve(tmp_path, _sim_files()).require_rollout()
         assert rollout.with_window(10, 8).history_frames == 1
         with pytest.raises(ValueError, match="leave no recent frame"):
             rollout.with_window(10, 9)
@@ -545,13 +547,13 @@ def test_published_checkpoint_resolves(tmp_path, repo):
     if rollout is None:
         assert cfg.rollout is None
     else:
-        assert replace(cfg.rollout, embodiments={}) == rollout
-        assert cfg.rollout.history_frames is None
+        assert replace(cfg.require_rollout(), embodiments={}) == rollout
+        assert cfg.require_rollout().history_frames is None
 
 
 def test_published_sim_checkpoint_declares_its_embodiments(tmp_path):
     files = json.loads(FIXTURE.read_text())["nvidia/Cosmos3-Nano-Sim-Bimanual"]
-    embodiments = _resolve(tmp_path, files).rollout.embodiments
+    embodiments = _resolve(tmp_path, files).require_rollout().embodiments
     assert embodiments["agibotworld"] == Cosmos3Embodiment(domain_id=15, action_dim=59)
     assert {name: e.domain_id for name, e in embodiments.items()} == {
         "abc_yam": 16,

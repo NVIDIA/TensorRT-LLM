@@ -2107,14 +2107,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         hidden = packing.interleave(hidden_vis, action_hidden)
 
         num_tokens = packing.num_tokens
-        hidden = self.sharder.shard(hidden, dim=1, pad_to_multiple=True)
+        local = self.sharder.shard(hidden, dim=1, pad_to_multiple=True)
         cos = self.sharder.shard(cos, dim=1, pad_to_multiple=True)
         sin = self.sharder.shard(sin, dim=1, pad_to_multiple=True)
+        assert local is not None
 
         # The residual stream lives in ``residual``; ``x`` is the normalised input of
         # the next sub-block. Each layer's output add and the following norm are one
         # kernel, including the final norm.
-        residual = hidden.contiguous()
+        residual = local.contiguous()
         D = residual.shape[-1]
         last = len(self.gen_layers) - 1
         with offload_context("generator"):
