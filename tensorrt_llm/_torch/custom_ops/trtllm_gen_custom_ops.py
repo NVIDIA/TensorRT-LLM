@@ -367,14 +367,6 @@ def prepare_dummy_topk_and_hook(
         topk_ids, topk_weights = routing_method.apply(logits)
         return topk_weights.to(torch.bfloat16), topk_ids
 
-    if routing_logits is None:
-        routing_logits_for_tuner = torch.randn(hidden_states.shape[0],
-                                               num_experts,
-                                               dtype=torch.bfloat16,
-                                               device=hidden_states.device)
-    else:
-        routing_logits_for_tuner = routing_logits
-
     # Determine if we need dummy topk tensors (attention DP scenario)
     need_dummy_topk = (topk_weights is not None or topk_ids is not None)
 
@@ -382,12 +374,18 @@ def prepare_dummy_topk_and_hook(
     if need_dummy_topk:
         # Attention DP: topk is pre-computed, no routing needed
         topk_weights_for_tuner, topk_ids_for_tuner = make_selected_dummy_topk(
-            hidden_states.shape[0], hidden_states.device,
-            routing_logits_for_tuner)
+            hidden_states.shape[0], hidden_states.device, None)
         # Don't pass routing_logits to avoid C++ warning about all three being provided
         routing_logits_for_tuner = None
     else:
         # Normal routing: need routing_logits, topk will be computed by kernel
+        if routing_logits is None:
+            routing_logits_for_tuner = torch.randn(hidden_states.shape[0],
+                                                   num_experts,
+                                                   dtype=torch.bfloat16,
+                                                   device=hidden_states.device)
+        else:
+            routing_logits_for_tuner = routing_logits
         topk_weights_for_tuner = topk_weights
         topk_ids_for_tuner = topk_ids
         assert topk_weights_for_tuner is None
@@ -396,18 +394,19 @@ def prepare_dummy_topk_and_hook(
     # Define hook to recreate dummy tensors for every profiled bucket
     def recreate_dummy_topk_if_needed(
             inputs: List[torch.Tensor]) -> List[torch.Tensor]:
-        """Give every profiled bucket its own dummy routing: the AutoTuner fills a
-        bucket's int top-k by repeating the tuned call's rows."""
+        """Reuse matching dummy routing and generate fresh pairs for resized profiles."""
         current_num_tokens = inputs[hidden_states_index].shape[0]
 
         # Only recreate if we originally created dummies
         if need_dummy_topk:
             if inputs[-1] is not None:
-                topk_weights_for_tuner, topk_ids_for_tuner = make_selected_dummy_topk(
-                    current_num_tokens, inputs[hidden_states_index].device,
-                    None)
-                inputs[-1] = topk_ids_for_tuner
-                inputs[-2] = topk_weights_for_tuner
+                if current_num_tokens == hidden_states.shape[0]:
+                    inputs[-2], inputs[-1] = (topk_weights_for_tuner,
+                                              topk_ids_for_tuner)
+                else:
+                    inputs[-2], inputs[-1] = make_selected_dummy_topk(
+                        current_num_tokens, inputs[hidden_states_index].device,
+                        None)
             # Note: routing_logits is None in attention DP, no need to adjust
             assert inputs[0] is None
         # Recreate routing logits if token count changed
