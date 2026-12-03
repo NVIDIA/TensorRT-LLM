@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import hashlib
 import os
 import sqlite3
 import tempfile
@@ -123,10 +122,11 @@ def _merge(inputs: list[Path], output: Path) -> None:
     validate_database(output)
 
 
-def test_report_existing_database_preserves_published_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("full_html", [False, True])
+def test_html_summary_is_default_and_full_report_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_html: bool
 ) -> None:
-    """HTML failure or a second rendering must never rewrite the published DB."""
+    """Preserve publisher/history summary fields while skipping expensive pages by default."""
     leaf = tmp_path / "leaf.sqlite"
     write_leaf_database(
         leaf,
@@ -135,61 +135,28 @@ def test_report_existing_database_preserves_published_bytes(
         touches={"test": {("tensorrt_llm/model.py", "forward")}},
         outcomes={"test": "passed"},
     )
-    source = tmp_path / "source" / "tensorrt_llm"
-    source.mkdir(parents=True)
+    source = tmp_path / "tensorrt_llm"
+    source.mkdir()
     (source / "model.py").write_text("def forward(): pass\n")
-    database = tmp_path / "published.sqlite"
-    combined = tmp_path / "combined"
-    split = tmp_path / "split"
-    runner = CliRunner()
-    result = runner.invoke(
-        pystart_report.main,
-        [
-            "--glob",
-            str(leaf),
-            "--out-sqlite",
-            str(database),
-            "--out-dir",
-            str(combined),
-            "--source-root",
-            str(source),
-        ],
-    )
+    report = tmp_path / "report"
+    if not full_html:
+
+        def fail_full_report(*args: object, **kwargs: object) -> None:
+            raise AssertionError("default summary must not generate full HTML pages")
+
+        monkeypatch.setattr(pystart_report, "write_html_tree", fail_full_report)
+    args = ["--glob", str(leaf), "--out-dir", str(report), "--source-root", str(source)]
+    if full_html:
+        args.append("--full-html")
+    result = CliRunner().invoke(pystart_report.main, args)
     assert result.exit_code == 0, result.output
-    before = hashlib.sha256(database.read_bytes()).hexdigest()
-
-    def fail_merge(*args: object, **kwargs: object) -> None:
-        raise AssertionError("read-only rendering must not merge")
-
-    monkeypatch.setattr(pystart_report, "merge_to_sqlite", fail_merge)
-    result = runner.invoke(
-        pystart_report.main, ["--input-sqlite", str(database), "--out-dir", str(split)]
-    )
-    assert result.exit_code == 0, result.output
-    assert {p.relative_to(split): p.read_bytes() for p in split.rglob("*.html")} == {
-        p.relative_to(combined): p.read_bytes() for p in combined.rglob("*.html")
-    }
-
-    def fail_render(*args: object, **kwargs: object) -> None:
-        raise OSError("report disk full")
-
-    monkeypatch.setattr(pystart_report, "write_html_tree", fail_render)
-    result = runner.invoke(
-        pystart_report.main, ["--input-sqlite", str(database), "--out-dir", str(split)]
-    )
-    assert isinstance(result.exception, OSError)
-    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
-    result = runner.invoke(
-        pystart_report.main, ["--input-sqlite", str(database), "--out-json", str(database)]
-    )
-    assert result.exit_code == 2
-    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
-    result = runner.invoke(
-        pystart_report.main,
-        ["--input-sqlite", str(database), "--out-sqlite", str(database)],
-    )
-    assert result.exit_code == 2
-    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    summary = (report / "index.html").read_text()
+    assert "1 tests · 1 product files touched · 1 data files merged." in summary
+    assert "files 1/1 (100.0%), functions 1/1 (100.0%)" in summary
+    pages = list(report.rglob("*.html"))
+    assert len(pages) == (2 if full_html else 1)
+    if full_html:
+        assert "stage/test" in next((report / "files").glob("*.html")).read_text()
 
 
 @pytest.mark.parametrize("legacy_view", [False, True])

@@ -26,17 +26,10 @@ import tempfile
 from collections import defaultdict
 from fnmatch import fnmatchcase
 from html import escape
-from pathlib import Path
 
 import click
 
-from cbts.coverage.collection.compact_db import (
-    SCHEMA_VERSION,
-    canonicalize_path,
-    merge_databases,
-    read_only_uri,
-    validate_database,
-)
+from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
 from cbts.coverage.collection.pystart import read_source_config
 
 
@@ -222,6 +215,22 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
         f.write("}")
 
 
+def write_summary_html(
+    out_dir: str, rate_line: str, n_tests: int, n_files: int, n_data_files: int
+) -> None:
+    """Keep the summary member consumed by coverage publishing and history readers."""
+    os.makedirs(out_dir, exist_ok=True)
+    parts = [
+        "<!doctype html><meta charset='utf-8'><title>CBTS coverage</title>",
+        "<h1>CBTS function-level coverage (PY_START)</h1>",
+        f"<p>{n_tests} tests · {n_files} product files touched · {n_data_files} data files merged.</p>",
+    ]
+    if rate_line:
+        parts.append(f"<p><b>{escape(rate_line)}</b></p>")
+    with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8") as output:
+        output.write("\n".join(parts))
+
+
 @click.command("pystart-report", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
     "--glob",
@@ -231,15 +240,11 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
 )
 @click.option("--out-sqlite", default=None, help="indexed compact touch DB for the selector")
 @click.option(
-    "--input-sqlite",
-    type=click.Path(exists=True, dir_okay=False),
-    help="render an existing compact DB read-only, without merging or rewriting it",
-)
-@click.option(
     "--out-dir",
     default=None,
-    help="directory for the split HTML report (index + per-file pages)",
+    help="directory for the summary HTML; add --full-html for per-file pages",
 )
+@click.option("--full-html", is_flag=True, help="also generate the full per-file HTML report")
 @click.option("--out-json", default=None, help="optional full per-test -> [file::qualname] map")
 @click.option(
     "--source-root",
@@ -249,30 +254,14 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
 def main(
     glob_pattern: str,
     out_sqlite: str | None,
-    input_sqlite: str | None,
     out_dir: str | None,
+    full_html: bool,
     out_json: str | None,
     source_root: str | None,
 ) -> None:
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
-    if input_sqlite:
-        if out_sqlite or glob_pattern != ".cbtscov.*.sqlite":
-            raise click.UsageError("--input-sqlite cannot be combined with merge options")
-        if not out_dir and not out_json:
-            raise click.UsageError("--input-sqlite requires --out-dir or --out-json")
-        if out_json and Path(out_json).exists() and os.path.samefile(input_sqlite, out_json):
-            raise click.UsageError("--out-json must not overwrite --input-sqlite")
-        validate_database(input_sqlite)
-        con = sqlite3.connect(read_only_uri(input_sqlite), uri=True)
-        try:
-            n_data_files = int(
-                dict(con.execute("SELECT key, value FROM meta")).get("data_files", 1)
-            )
-            _write_outputs(con, n_data_files, None, out_dir, out_json, source_root, read_only=True)
-        finally:
-            con.close()
-        return
-
+    if full_html and not out_dir:
+        raise click.UsageError("--full-html requires --out-dir")
     # Merge into a SQLite DB (bounded memory): --out-sqlite directly, else a unique per-invocation temp file.
     keep = out_sqlite is not None
     if keep:
@@ -280,28 +269,8 @@ def main(
     else:
         fd, db_path = tempfile.mkstemp(prefix="cbts_merge_", suffix=".sqlite")
         os.close(fd)
-    try:
-        con, n_data_files = merge_to_sqlite(glob_pattern, db_path)
-        try:
-            _write_outputs(con, n_data_files, out_sqlite, out_dir, out_json, source_root)
-        finally:
-            con.close()
-    finally:
-        if not keep:
-            Path(db_path).unlink(missing_ok=True)
+    con, n_data_files = merge_to_sqlite(glob_pattern, db_path)
 
-
-def _write_outputs(
-    con: sqlite3.Connection,
-    n_data_files: int,
-    out_sqlite: str | None,
-    out_dir: str | None,
-    out_json: str | None,
-    source_root: str | None,
-    *,
-    read_only: bool = False,
-) -> None:
-    """Summarize a compact DB and optionally persist metadata or render reports."""
     n_tests = con.execute(
         "SELECT COUNT(DISTINCT test) FROM touch_rows WHERE test != ''"
     ).fetchone()[0]
@@ -312,7 +281,7 @@ def _write_outputs(
         "SELECT COUNT(*) FROM (SELECT DISTINCT file, qualname FROM touch_rows WHERE test != '')"
     ).fetchone()[0]
     print(
-        f"CBTS PY_START: {'loaded' if read_only else 'merged'} {n_data_files} data files -> "
+        f"CBTS PY_START: merged {n_data_files} data files -> "
         f"{n_tests} tests, {n_files} product files, {n_funcs} functions touched"
     )
 
@@ -329,13 +298,11 @@ def _write_outputs(
 
     meta = {
         "schema_version": SCHEMA_VERSION,
-        "data_files": str(n_data_files),
         "tests": str(n_tests),
         "files": str(n_files),
         "functions": str(n_funcs),
     }
-    stored_meta = dict(con.execute("SELECT key, value FROM meta"))
-    rate_line = stored_meta.get("coverage_rate", "")
+    rate_line = ""
     if source_root:
         coverable_files, all_funcs = enumerate_defs(source_root)
         touched_files = {
@@ -358,21 +325,29 @@ def _write_outputs(
                 "func_rate_pct": f"{qr:.2f}",
                 "total_files": str(len(coverable_files)),
                 "total_functions": str(len(all_funcs)),
-                "coverage_rate": rate_line,
             }
         )
 
-    if not read_only:
-        con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", list(meta.items()))
-        con.commit()
-    if out_sqlite:
+    con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", list(meta.items()))
+    con.commit()
+    if keep:
         print(f"wrote {out_sqlite}")
     if out_json:
         write_json(con, out_json)
         print(f"wrote {out_json}")
     if out_dir:
-        write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        if full_html:
+            write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        else:
+            write_summary_html(out_dir, rate_line, n_tests, n_files, n_data_files)
         print(f"wrote {out_dir}/index.html")
+
+    con.close()
+    if not keep:
+        try:
+            os.remove(db_path)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
