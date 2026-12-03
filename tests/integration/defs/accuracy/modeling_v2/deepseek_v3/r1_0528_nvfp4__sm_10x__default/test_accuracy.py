@@ -363,6 +363,38 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
 
+    def _gsm8k_eplb(self, parallel, mtp: bool, load_balancer: MoeLoadBalancerConfig) -> None:
+        """GSM8K on the target under `load_balancer`, the MTP layer included when `mtp`.
+
+        With the MTP layer the acceptance length is held to the target's MTP minimum too.
+        """
+        spec = (
+            dict(
+                speculative_config=self.MTP3,
+                kv_cache_config=self.MTP3_KV,
+                cuda_graph_config=CudaGraphConfig(),
+                enable_iter_perf_stats=True,
+            )
+            if mtp
+            else {}
+        )
+
+        with (
+            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
+            LLM(
+                self.MODEL_PATH,
+                moe_config=MoeConfig(load_balancer=load_balancer),
+                modeling_v2="require",
+                env_overrides=rank_env,
+                **spec,
+                **parallel,
+            ) as llm,
+        ):
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            if mtp:
+                assert_acceptance_length_for_llm(self.ACCEPTANCE_KEY, llm)
+
     @skip_not_sm10x
     @pytest.mark.parametrize("parallel, mtp", _EPLB_CASES)
     def test_gsm8k_static_eplb(self, mocker, parallel, mtp):
@@ -385,32 +417,7 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         load_balancer = MoeLoadBalancerConfig(
             num_slots=num_slots, initial_global_assignments=assignments
         )
-        spec = (
-            dict(
-                speculative_config=self.MTP3,
-                kv_cache_config=self.MTP3_KV,
-                cuda_graph_config=CudaGraphConfig(),
-                enable_iter_perf_stats=True,
-            )
-            if mtp
-            else {}
-        )
-
-        with (
-            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
-            LLM(
-                self.MODEL_PATH,
-                moe_config=MoeConfig(load_balancer=load_balancer),
-                modeling_v2="require",
-                env_overrides=rank_env,
-                **spec,
-                **parallel,
-            ) as llm,
-        ):
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
-            if mtp:
-                assert_acceptance_length_for_llm(self.ACCEPTANCE_KEY, llm)
+        self._gsm8k_eplb(parallel, mtp, load_balancer)
 
     @skip_not_sm10x
     @pytest.mark.parametrize("parallel, mtp", _EPLB_CASES)
@@ -428,29 +435,4 @@ class TestModelingV2DeepseekR10528Nvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         """
         mocker.patch.dict(GSM8K.EVALUATE_KWARGS, _SCORES_FILTER)
         load_balancer = MoeLoadBalancerConfig(num_slots=288, layer_updates_per_iter=2)
-        spec = (
-            dict(
-                speculative_config=self.MTP3,
-                kv_cache_config=self.MTP3_KV,
-                cuda_graph_config=CudaGraphConfig(),
-                enable_iter_perf_stats=True,
-            )
-            if mtp
-            else {}
-        )
-
-        with (
-            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
-            LLM(
-                self.MODEL_PATH,
-                moe_config=MoeConfig(load_balancer=load_balancer),
-                modeling_v2="require",
-                env_overrides=rank_env,
-                **spec,
-                **parallel,
-            ) as llm,
-        ):
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
-            if mtp:
-                assert_acceptance_length_for_llm(self.ACCEPTANCE_KEY, llm)
+        self._gsm8k_eplb(parallel, mtp, load_balancer)

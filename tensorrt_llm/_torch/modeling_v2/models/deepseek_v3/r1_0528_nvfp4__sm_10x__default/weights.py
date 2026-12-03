@@ -448,12 +448,19 @@ class _ExpertWindow:
         ]
 
 
-def _expert_window(suffix, *, pair_with=None) -> _ExpertWindow:
-    """An expert's `suffix` tensor, or its `(pair_with, suffix)` pair."""
+def _expert_key(i: int, expert: int, suffix: str) -> str:
+    """Routed expert `expert`'s `suffix` tensor of layer `i` in the checkpoint."""
+    return f"model.layers.{i}.mlp.experts.{expert}.{suffix}"
+
+
+def _expert_window(*suffixes) -> _ExpertWindow:
+    """An expert's tensor, or with several suffixes its tensors in that order, handed to
+    the transform together."""
 
     def keys(i, expert):
-        q = f"model.layers.{i}.mlp.experts.{expert}"
-        return f"{q}.{suffix}" if pair_with is None else (f"{q}.{pair_with}", f"{q}.{suffix}")
+        if len(suffixes) == 1:
+            return _expert_key(i, expert, suffixes[0])
+        return tuple(_expert_key(i, expert, x) for x in suffixes)
 
     return _ExpertWindow(keys)
 
@@ -466,7 +473,7 @@ def _expert_scale(*suffixes) -> _ExpertWindow:
         return tuple(
             f"model.layers.{i}.mlp.{x}"
             if x.startswith("shared_experts.")
-            else f"model.layers.{i}.mlp.experts.{expert}.{x}"
+            else _expert_key(i, expert, x)
             for x in suffixes
         )
 
@@ -479,9 +486,7 @@ def _expert_scalars(suffix):
     The routed FC1 activation scale is the shared expert's `input_scale`, which
     is the max over every routed expert, so all of them are present on every rank.
     """
-    return lambda d, i: [
-        (f"model.layers.{i}.mlp.experts.{e}.{suffix}", (e,)) for e in range(d.num_experts)
-    ]
+    return lambda d, i: [(_expert_key(i, e, suffix), (e,)) for e in range(d.num_experts)]
 
 
 #: The six per-tensor NVFP4 scalars every MLP and every routed expert carries, as
@@ -668,7 +673,7 @@ class DeepseekV3DefaultWeights:
             "fc1_w",
             shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // 2),
             dtype=torch.uint8,
-            src=_expert_window("gate_proj.weight", pair_with="up_proj.weight"),
+            src=_expert_window("up_proj.weight", "gate_proj.weight"),
             cut=_rows(_expert_rows),
             transform=_expert_fc1_w,
             layers=_moe_layers,
@@ -677,7 +682,7 @@ class DeepseekV3DefaultWeights:
             "fc1_s",
             shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // SF_BLOCK),
             dtype=torch.uint8,
-            src=_expert_window("gate_proj.weight_scale", pair_with="up_proj.weight_scale"),
+            src=_expert_window("up_proj.weight_scale", "gate_proj.weight_scale"),
             cut=_rows(_expert_rows),
             transform=_expert_fc1_s,
             layers=_moe_layers,
@@ -792,7 +797,7 @@ class DeepseekV3DefaultWeights:
         W(
             "fc1",
             shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden),
-            src=_expert_window("gate_proj.weight", pair_with="up_proj.weight"),
+            src=_expert_window("up_proj.weight", "gate_proj.weight"),
             cut=_rows(_expert_rows),
             transform=_mtp_fc1,
             layers=_mtp_only,
@@ -887,6 +892,13 @@ class DeepseekV3DefaultWeights:
         files it touches in host memory, beside the host copies online EPLB keeps of
         the experts."""
         core = model.model
+        moved = [i for i, eplb in core.eplb_layers.items() if eplb.online and eplb.bound]
+        if moved:
+            raise NotImplementedError(
+                "reloading the weights under online EPLB: the load balancer may have moved "
+                f"experts between the slots of layers {moved} since they were loaded, and "
+                "`load` would fill each slot with the expert it held at load time"
+            )
         manifest = self.manifest(core)
         consumed: set = set()
         checkpoint_keys = set(weights.keys())
@@ -1113,11 +1125,10 @@ def _unheld_expert_keys(core) -> set:
         for e in range(d.num_experts):
             if e in held:
                 continue
-            q = f"model.layers.{i}.mlp.experts.{e}"
             for proj in ("gate_proj", "up_proj", "down_proj"):
-                keys.add(f"{q}.{proj}.weight")
+                keys.add(_expert_key(i, e, f"{proj}.weight"))
                 if quantized:
-                    keys.add(f"{q}.{proj}.weight_scale")
+                    keys.add(_expert_key(i, e, f"{proj}.weight_scale"))
     return keys
 
 
