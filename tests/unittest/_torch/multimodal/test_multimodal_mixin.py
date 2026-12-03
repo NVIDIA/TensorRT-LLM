@@ -616,7 +616,9 @@ def test_encoder_cache_mixed_attached_and_uncached_requests():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("layout", ["complete", "absent", "incomplete", "declined"])
-def test_encoder_cache_partial_hit_encodes_miss_and_interleaves(layout, monkeypatch):
+def test_encoder_cache_partial_hit_encodes_miss_and_interleaves(
+    layout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model = CountingEncoderMultimodalModel(
         make_embedding(hidden_size=4),
         torch.tensor([7]),
@@ -676,13 +678,10 @@ def test_encoder_cache_partial_hit_encodes_miss_and_interleaves(layout, monkeypa
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("delegate", [False, True])
-def test_encoder_cache_partial_hit_uses_custom_input_builder(delegate):
+def test_encoder_cache_partial_hit_uses_custom_input_builder() -> None:
     class Model(CountingEncoderMultimodalModel):
         def build_multimodal_encoder_input(self, param, local_item_indices, modality=None):
             assert modality == "image" and local_item_indices == [1]
-            if delegate:
-                return super().build_multimodal_encoder_input(param, local_item_indices, modality)
             pixels = param.multimodal_data["image"]["pixel_values"][local_item_indices]
             return MultimodalParams(multimodal_data={"image": {"pixel_values": pixels}})
 
@@ -692,12 +691,14 @@ def test_encoder_cache_partial_hit_uses_custom_input_builder(delegate):
     param = make_keyed_multimodal_param(item_hashes=[hit, miss], embedding_lengths=[2, 2])
     param.item_metadata.input_partitions.clear()
     embeddings = model._get_or_encode_multimodal_embeddings([param])
-    torch.testing.assert_close(embeddings[:2], torch.full((2, 4), 2.0 if delegate else 1.0))
+    torch.testing.assert_close(embeddings[:2], torch.full((2, 4), 1.0))
     torch.testing.assert_close(embeddings[2:], torch.full((2, 4), 2.0))
 
 
-@pytest.mark.parametrize("legacy_peer", [False, pytest.param(True, marks=pytest.mark.cpu_only)])
-def test_encoder_cache_partial_hit_batches_encoder_across_partial_params(legacy_peer):
+@pytest.mark.parametrize("undeclared_peer", [False, pytest.param(True, marks=pytest.mark.cpu_only)])
+def test_encoder_cache_partial_hit_batches_encoder_across_partial_params(
+    undeclared_peer: bool,
+) -> None:
     # Two partial-hit params in the same batch must share a single encoder call so
     # launch overhead scales with iterations, not with partial-hit count.
     model = CountingEncoderMultimodalModel(
@@ -713,20 +714,20 @@ def test_encoder_cache_partial_hit_batches_encoder_across_partial_params(legacy_
     )
 
     batch = [partial_a, partial_b]
-    if legacy_peer:
-        legacy = make_keyed_multimodal_param(
+    if undeclared_peer:
+        undeclared = make_keyed_multimodal_param(
             item_hashes=[shared, [5] * 8], embedding_lengths=[2, 2]
         )
-        legacy.item_metadata.input_partitions.clear()
-        batch.insert(1, legacy)
+        undeclared.item_metadata.input_partitions.clear()
+        batch.insert(1, undeclared)
 
     model._get_or_encode_multimodal_embeddings([seed])
     embeddings = model._get_or_encode_multimodal_embeddings(batch)
-    # Both selectable residuals share one call. An unsliceable peer needs a full encode.
-    expected = [1, 1, 2, 2] + ([3] * 4 if legacy_peer else []) + [1, 1, 2, 2]
+    # Both selectable residuals share one call. A peer without declarations needs a full encode.
+    expected = [1, 1, 2, 2] + ([3] * 4 if undeclared_peer else []) + [1, 1, 2, 2]
     assert embeddings[:, 0].tolist() == expected
-    assert model.encode_calls == (3 if legacy_peer else 2)
-    assert len(model._multimodal_encoder_cache) == (5 if legacy_peer else 4)
+    assert model.encode_calls == (3 if undeclared_peer else 2)
+    assert len(model._multimodal_encoder_cache) == (5 if undeclared_peer else 4)
 
 
 def test_encoder_cache_logs_rejected_oversized_write():

@@ -2487,7 +2487,7 @@ def test_normalization_transport_partial_encoder_cache() -> None:
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0), ("image", 1)],
                 output_embedding_lengths=[1, 1],
-                # Older prepared Qwen records omitted the shared normalization field.
+                # This record does not declare the shared normalization field.
                 input_partitions={"image": {"pixel_values": MultimodalItemPartition()}},
             ),
         }

@@ -744,7 +744,9 @@ def _make_text_only_native_processor() -> MistralNativeInputProcessor:
 
 
 @pytest.mark.cpu_only
-def test_hf_pixtral_keeps_prompt_token_types_out_of_encoder_inputs(mistral_small_3_1_24b_config):
+def test_hf_pixtral_keeps_prompt_token_types_out_of_encoder_inputs(
+    mistral_small_3_1_24b_config: dict,
+) -> None:
     tokens = ["[UNK]", "[IMG]", "[IMG_BREAK]", "[IMG_END]"]
     tokenizer = transformers.PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(
@@ -800,7 +802,7 @@ def test_mistral_item_metadata_separates_patch_and_embedding_units():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("prepared_partitions", [False, True])
-def test_pixtral_selected_images_drop_request_padding(prepared_partitions):
+def test_pixtral_selected_images_drop_request_padding(prepared_partitions: bool) -> None:
     from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY
     from tensorrt_llm.inputs.registry import _apply_mm_input_partitions
 

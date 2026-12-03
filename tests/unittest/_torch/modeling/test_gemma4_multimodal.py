@@ -92,7 +92,10 @@ from tensorrt_llm.inputs.multimodal import (  # noqa: E402
     MultimodalParams,
     MultimodalRuntimeData,
 )
-from tensorrt_llm.inputs.registry import _apply_mm_input_partitions  # noqa: E402
+from tensorrt_llm.inputs.registry import (  # noqa: E402
+    BaseMultimodalInputProcessor,
+    _apply_mm_input_partitions,
+)
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig  # noqa: E402
 from tensorrt_llm.mapping import Mapping  # noqa: E402
 
@@ -1748,7 +1751,7 @@ class TestGemma4EncoderItems(unittest.TestCase):
         self.assertEqual(reordered.encoder_token_lengths, (1890, 1260))
         self.assertEqual(reordered.output_embedding_lengths, (105, 140))
 
-    def test_two_padded_videos_need_separate_encoder_steps(self):
+    def test_two_padded_videos_need_separate_encoder_steps(self) -> None:
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import _MultimodalEncoderStep
 
         processor = _make_item_input_processor()
@@ -1903,10 +1906,11 @@ class TestGemma4EncoderItems(unittest.TestCase):
 
     def test_only_the_encoder_model_opts_into_item_scheduling(self):
         """Gemma4 Unified projects merged patches without a tower, so it keeps both paths off."""
+        # The engine and the wrapper compare the hook's identity, not its result.
+        base_hook = BaseMultimodalInputProcessor.get_mm_input_partitions
+        self.assertIsNot(Gemma4InputProcessor.get_mm_input_partitions, base_hook)
+        self.assertIs(Gemma4UnifiedInputProcessor.get_mm_input_partitions, base_hook)
         unified = Gemma4UnifiedInputProcessor.__new__(Gemma4UnifiedInputProcessor)
-        self.assertIsNone(
-            unified.get_mm_input_partitions({"image": {"pixel_values": torch.zeros(1)}})
-        )
         self.assertEqual(unified.get_mm_max_tokens_per_item(), {})
         with self.assertRaises(NotImplementedError):
             unified.get_mm_max_tokens_per_item(max_num_encoder_tokens=8192)
@@ -2135,6 +2139,42 @@ class TestGemma4InputProcessor(unittest.TestCase):
             sum(metadata.output_embedding_lengths),
             sum(1 for token in input_ids if token == self.config.image_token_id),
         )
+
+    def test_wrapper_declares_every_processed_field(self) -> None:
+        """Real image, video and audio payloads pass the wrapper with every field declared."""
+        import numpy as np
+        from PIL import Image
+
+        from tensorrt_llm.inputs.multimodal_data import VideoData
+        from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+        from tensorrt_llm.sampling_params import SamplingParams
+
+        proc = self._make_processor()
+        frames = [torch.randint(0, 256, (3, 180, 320), dtype=torch.uint8) for _ in range(4)]
+        items = {
+            "image": Image.fromarray(np.random.randint(0, 255, (224, 224, 3), dtype=np.uint8)),
+            "video": VideoData(frames=frames, metadata={"fps": 2.0, "total_num_frames": 4}),
+        }
+        if getattr(self.config, "audio_token_id", None) is not None:
+            items["audio"] = np.random.randn(16000).astype(np.float32)
+        wrapper = create_input_processor_with_hash(proc)
+        for modality, item in items.items():
+            prompt = proc._processor.apply_chat_template(
+                [
+                    {
+                        "role": "user",
+                        "content": [{"type": modality}, {"type": "text", "text": "Describe."}],
+                    }
+                ],
+                add_generation_prompt=True,
+            )
+            _, extra = wrapper(
+                {"prompt": prompt, "multi_modal_data": {modality: [item]}},
+                SamplingParams(max_tokens=1),
+            )
+            data = extra["multimodal_data"]
+            partitions = data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY].input_partitions
+            self.assertEqual(set(partitions[modality]), set(data[modality]), modality)
 
     def test_torch_tensor_image(self):
         """Torch tensor images disable rescaling."""

@@ -349,7 +349,7 @@ def test_item_scheduling_rejects_raw_payload_without_item_metadata():
 
 
 @pytest.mark.parametrize("has_prompt_layout", [False, True])
-def test_inline_layout_runs_alongside_scheduled_items(has_prompt_layout):
+def test_inline_layout_runs_alongside_scheduled_items(has_prompt_layout: bool) -> None:
     data = {
         "image": {"pixels": [1]},
         MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(

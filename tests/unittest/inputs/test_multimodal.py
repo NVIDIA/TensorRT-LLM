@@ -221,7 +221,9 @@ def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
 
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("packed", [False, True])
-def test_processor_partitions_supply_costs_and_preserve_shared_tensor(count, packed):
+def test_processor_partitions_supply_costs_and_preserve_shared_tensor(
+    count: int, packed: bool
+) -> None:
     shared = torch.arange(count)
     lengths = tuple(range(2, 2 + count)) if packed else (1,) * count
 
@@ -259,7 +261,7 @@ def test_processor_partitions_supply_costs_and_preserve_shared_tensor(count, pac
     torch.testing.assert_close(subset["pixels"], data["image"]["pixels"][-lengths[-1] :])
 
 
-def test_processor_can_decline_item_encoding_for_a_request():
+def test_processor_can_decline_item_encoding_for_a_request() -> None:
     class Processor(_ItemMetadataFakeProcessor):
         def get_mm_input_partitions(self, processed):
             return None
@@ -282,12 +284,16 @@ def test_processor_can_decline_item_encoding_for_a_request():
     [
         ({}, ValueError),
         ({"sizes": MultimodalItemPartition(item_axis=False)}, TypeError),
-        ({"sizes": MultimodalItemPartition(item_axis=True)}, TypeError),
+        ({"sizes": MultimodalItemPartition(item_axis=2)}, ValueError),
+        ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=(1, 0))}, ValueError),
         ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=(True,))}, ValueError),
         ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=("1",))}, ValueError),
+        ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=(2,))}, ValueError),
     ],
 )
-def test_processor_rejects_invalid_field_partition_even_for_one_item(partitions, error):
+def test_processor_rejects_invalid_field_partition_even_for_one_item(
+    partitions: dict[str, MultimodalItemPartition], error: type[Exception]
+) -> None:
     class Processor(_ItemMetadataFakeProcessor):
         def __call__(self, inputs, sampling_params):
             ids, extra = super().__call__(inputs, sampling_params)
