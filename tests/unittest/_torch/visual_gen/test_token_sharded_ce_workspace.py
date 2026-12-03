@@ -202,6 +202,115 @@ def test_workspace_boundary_preserves_interrupt_when_reset_fails(
     assert workspace._boundary is None and workspace._needs_recovery
 
 
+@pytest.mark.parametrize("path", ["gather", "shared_gather", "reduce_scatter"])
+@pytest.mark.parametrize("failure_at", ["open", "gemm", "done", "cleanup"])
+def test_fused_paths_preserve_interrupt_and_clear_slots(
+    monkeypatch: pytest.MonkeyPatch, path: str, failure_at: str
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_gather as gather
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_reduce_scatter as rs
+
+    workspace, ce = _workspace()
+    interruption = KeyboardInterrupt("injected fused-path interruption")
+    failing = True
+    x = torch.zeros((8, 128), dtype=torch.float8_e4m3fn)
+    scales = torch.zeros((8, 1), dtype=torch.int32)
+    weight = torch.zeros((8, 128), dtype=torch.float8_e4m3fn)
+    weight_scales = torch.zeros((1, 8), dtype=torch.int32).t()
+
+    def begin(slot: int, expected: object) -> None:
+        workspace.open(slot, [(1, 0)])
+        if failing and failure_at == "open":
+            raise interruption
+
+    def issue(x_fp8: torch.Tensor, x_sf: torch.Tensor, slot: int) -> None:
+        begin(slot, None)
+
+    def gemm(*args: object) -> None:
+        if failing and failure_at in ("gemm", "cleanup"):
+            raise interruption
+
+    original_done = workspace.done
+
+    def done(slot: int) -> None:
+        if failing and failure_at == "done":
+            raise interruption
+        original_done(slot)
+
+    original_boundary = ce.boundary
+
+    @contextmanager
+    def boundary(expected: list[tuple[int, int]]) -> Iterator[None]:
+        with original_boundary(expected):
+            try:
+                yield
+            finally:
+                if failing and failure_at == "cleanup":
+                    raise RuntimeError("injected cleanup failure")
+
+    # Keep the real workspace lifecycle; replace only device data movement and math.
+    transport = SimpleNamespace(
+        boundary=workspace.boundary,
+        tp_size=2,
+        rank=0,
+        consume_order=(1,),
+        dest_order=(1,),
+        issue=issue,
+        chunk=lambda src, slot: (x[:4], scales[:4]),
+        covers=lambda layout: True,
+        begin=begin,
+        push=lambda dst, slot, block: None,
+        own_view=lambda slot: torch.empty((4, 8), dtype=torch.bfloat16),
+        wait_all=lambda slot: None,
+        partials=lambda slot: torch.empty((2, 4, 8), dtype=torch.bfloat16),
+    )
+    state = SimpleNamespace(transport=transport, next_slot=lambda: 1)
+    monkeypatch.setattr(workspace, "done", done)
+    monkeypatch.setattr(ce, "boundary", boundary)
+    monkeypatch.setattr(gather, "get_state", lambda group: state)
+    monkeypatch.setattr(rs, "get_rs_state", lambda group: state)
+    monkeypatch.setattr(gather, "_check_op_operands", lambda *args: None)
+    monkeypatch.setattr(rs, "_check_op_operands", lambda *args: None)
+    monkeypatch.setattr(gather, "fp8_block_gemm_out", gemm)
+    monkeypatch.setattr(rs, "fp8_block_gemm_out", gemm)
+    monkeypatch.setattr(rs, "fixed_order_reduce_bf16", lambda *args: None)
+
+    def run() -> None:
+        if path == "reduce_scatter":
+            rs.ce_gemm_reduce_scatter_impl(
+                x, scales, weight, weight_scales, None, "cpu", 0, 2, 1, 8, 8
+            )
+        elif path == "shared_gather":
+            gather.ce_gather_gemms_impl(
+                x[:4],
+                scales[:4],
+                [weight, weight],
+                [weight_scales, weight_scales],
+                "cpu",
+                0,
+                2,
+                1,
+                8,
+                8,
+            )
+        else:
+            gather.ce_gather_gemm_impl(
+                x[:4], scales[:4], weight, weight_scales, "cpu", 0, 2, 1, 8, 8
+            )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        run()
+    assert caught.value is interruption
+    assert not any(workspace._in_flight)
+    assert workspace._boundary is None and workspace._needs_recovery
+    assert "completion fence" not in ce.events
+    failing = False
+    run()
+    assert ce.events[-3:] == ["recover", ("open", ((1, 0),)), "completion fence"]
+    assert not any(workspace._in_flight) and not workspace._needs_recovery
+    workspace.close()
+
+
 def test_workspace_owns_cpu_control_group(monkeypatch: pytest.MonkeyPatch) -> None:
     ce = _Transport()
     ce.pool.timeout_ms = 1000
