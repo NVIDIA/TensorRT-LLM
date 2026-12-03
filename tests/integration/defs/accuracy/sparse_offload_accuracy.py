@@ -214,7 +214,9 @@ def assert_host_fetches(
             )
             assert row["index_topk"] == index_topk and row["unit_tokens"] == unit_tokens
             assert any(
-                abs(units - length // unit_tokens) <= queries_per_request
+                (length - 1) // unit_tokens
+                <= units
+                <= (length + queries_per_request) // unit_tokens
                 for units in row["selectable_units"]
             ), (
                 f"rank {rank}: selectable history {row['selectable_units']} does not match prompt {length}"

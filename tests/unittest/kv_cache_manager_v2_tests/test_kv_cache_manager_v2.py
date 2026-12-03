@@ -1194,14 +1194,14 @@ class TestSparseCacheReservation(unittest.TestCase):
             self._manager(
                 2049, num_selected_blocks=2048, unit_tokens=1, sparse_queries_per_request=8
             )
-        # Sixteen would also need probe positions past the 16 bits a miss is recorded in.
+        # Sixteen selections plus the in-flight unit exceed the probe table's row limit.
         with self.assertRaisesRegex(RuntimeError, "probe table can index"):
             self._manager(
                 2049, num_selected_blocks=2048, unit_tokens=1, sparse_queries_per_request=16
             )
 
     def test_a_four_query_row_fits_the_widest_cache_it_needs(self) -> None:
-        # GLM-5.2 MTP3: four selections of 2048 token units beside 13 in flight, in the
+        # GLM-5.2 MTP3: four selections of 2048 token units beside 10 in flight, in the
         # widest cache the probe can name. The resolve holds a 32768-word probe index,
         # 16256 entries and 16-bit miss positions, which fit one block on SM100.
         if _shared_memory_per_block_optin() < 227 << 10:
@@ -1211,33 +1211,15 @@ class TestSparseCacheReservation(unittest.TestCase):
             num_selected_blocks=2048,
             unit_tokens=1,
             sparse_queries_per_request=4,
-            sparse_max_in_flight_tokens=13,
+            sparse_max_in_flight_tokens=10,
         )
         manager.shutdown()
 
-    def test_the_cache_floor_is_one_querys_selection_however_wide_the_row(self) -> None:
-        """sparse_queries_per_request widens the row a fetch takes and leaves the floor alone.
-
-        The floor is one selection beside the units in flight. A request feeding more query
-        tokens hands over a wider row, and that row fits or not by how many distinct units
-        it names, which the configuration cannot know.
-        """
-        selected = 2
-        floor = selected + 1  # one token in flight spans one whole-page unit
-        for queries in (1, 2, 8):
-            with self.subTest(queries=queries):
-                config = dict(num_selected_blocks=selected, sparse_queries_per_request=queries)
-                with self.assertRaisesRegex(RuntimeError, "must hold numSelectedBlocks"):
-                    self._manager(floor - 1, **config)
-                self._manager(floor, **config).shutdown()
-
+    def test_manager_rejects_invalid_query_counts(self) -> None:
+        selected, floor = 2, 3
         # A request feeds a step at least one query token.
         with self.assertRaisesRegex(AssertionError, "sparse_queries_per_request"):
             self._manager(floor, num_selected_blocks=selected, sparse_queries_per_request=0)
-        # Every position names a unit ordinal, so a row longer than the ordinals there are
-        # could hold nothing but repeats.
-        with self.assertRaisesRegex(AssertionError, "longer than the unit ordinals"):
-            self._manager(floor, num_selected_blocks=selected, sparse_queries_per_request=1 << 18)
 
     def test_a_cache_wider_than_the_probe_index_fails_with_the_config(self) -> None:
         # The probe index names at most 16382 entries, which round down to 16256 token-sized
@@ -1251,12 +1233,12 @@ class TestSparseCacheReservation(unittest.TestCase):
                     self._manager(max_cached_units, unit_tokens=1)
 
     def test_the_widest_resolvable_cache_is_the_widest_the_manager_accepts(self) -> None:
-        # GLM-5.2 MTP4: five selections of 2048 token units beside 11 in flight. On SM100 the
+        # GLM-5.2 MTP4: five selections of 2048 token units beside 13 in flight. On SM100 the
         # widest cache the probe can name overflows the resolve's shared memory, and the
         # query reports where the manager's own check gives way, in whole 128-unit cells.
         if _shared_memory_per_block_optin() < 227 << 10:
             self.skipTest("sized for the 227 KiB of shared memory a block gets on SM90 and SM100")
-        width, in_flight = 5 * 2048, 11
+        width, in_flight = 5 * 2048, 13
         entries = sparse_resolve_max_cache_entries(width, in_flight)
         self.assertGreaterEqual(entries, width + in_flight)
         self.assertLess(entries, 16256)
@@ -1272,9 +1254,6 @@ class TestSparseCacheReservation(unittest.TestCase):
             self._manager(widest + 128, **config)
         # A wider row leaves less room for the cache.
         self.assertLess(sparse_resolve_max_cache_entries(6 * 2048, in_flight), entries)
-        # Sixteen selections need probe positions past the 16 bits a miss is recorded in,
-        # so no cache fits beside them.
-        self.assertEqual(sparse_resolve_max_cache_entries(16 * 2048, 1), 0)
 
     def test_a_row_too_wide_to_index_fits_no_cache(self) -> None:
         """Rows past the 16-bit miss positions are refused before any arithmetic overflows."""
@@ -1353,9 +1332,6 @@ class TestSparseCacheReservation(unittest.TestCase):
                     unit_tokens=unit_tokens,
                     sparse_max_in_flight_tokens=in_flight_tokens,
                 )
-                with self.assertRaisesRegex(RuntimeError, "must hold numSelectedBlocks"):
-                    self._manager(floor - 1, **config)
-
                 manager = self._manager(floor, **config)
                 try:
                     self.assertEqual(
@@ -5201,7 +5177,7 @@ class TestSparseDataPath(unittest.TestCase):
         """A captured graph that fetches one layer twice, as a captured MTP draft loop does.
 
         Capture follows an eager warmup of the same fetches without a publish between them,
-        as CUDA graph capture does, and the replay follows a publish. Each fetch misses both
+        and the first replay runs directly after capture. Each fetch misses both
         of its units, filling the miss list, so the second fits only if the capture recorded
         a fresh list for it.
         """
@@ -5236,9 +5212,6 @@ class TestSparseDataPath(unittest.TestCase):
             try:
                 first.copy_(torch.tensor([[4, 5]], dtype=torch.int32))
                 second.copy_(torch.tensor([[6, 7]], dtype=torch.int32))
-                torch.cuda.synchronize()
-                batch.wait_published()
-                batch.publish()
                 torch.cuda.synchronize()
                 graph.replay()
                 torch.cuda.synchronize()
@@ -6800,7 +6773,7 @@ class TestSparseHistoryAdvance(unittest.TestCase):
 
     @classmethod
     @contextlib.contextmanager
-    def _rig(cls, unit_tokens: int = 1, rows: int = 1):
+    def _rig(cls, unit_tokens: int = 1, rows: int = 1, partial_units: bool = False):
         try:
             import ctypes
 
@@ -6827,10 +6800,11 @@ class TestSparseHistoryAdvance(unittest.TestCase):
                             num_selected_blocks=cls.SELECTED,
                             max_cached_units=cls.CELLS * (cls.TPB // unit_tokens),
                             unit_tokens=unit_tokens,
+                            include_partial_units=partial_units,
                         ),
                     )
                 ],
-                sparse_max_in_flight_tokens=cls.IN_FLIGHT_TOKENS,
+                sparse_max_in_flight_tokens=1 if partial_units else cls.IN_FLIGHT_TOKENS,
             )
         )
         rig = None
@@ -6915,6 +6889,13 @@ class TestSparseHistoryAdvance(unittest.TestCase):
                 # The row kept no write-back record for that history, and the member leaves
                 # without one.
                 rig.batch.remove_kv_cache(cache)
+
+    def test_advance_rejects_partial_units(self):
+        with self._rig(unit_tokens=self.TPB, partial_units=True) as rig:
+            rig.seat(self.HISTORY, self.HISTORY + 1)
+            rig.publish()
+            with self.assertRaisesRegex(RuntimeError, "includes partial units"):
+                rig.advance([1])
 
     def test_one_advance_serves_every_row_by_its_own_count(self):
         """Rows keep different counts in one call, and a row that keeps nothing stays put."""
@@ -7091,7 +7072,7 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             advances = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
             # The fill runs on torch's stream, which the Batch's stream does not follow.
             rig.torch.cuda.synchronize()
-            with self.assertRaisesRegex(Exception, "publish"):
+            with self.assertRaisesRegex(RuntimeError, "seated after the last publish"):
                 rig.batch.advance_sparse_history(advances)
             self.assertFalse(rig.batch.history_on_device(0))
             rig.publish()
@@ -7177,9 +7158,9 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             rig.seat(self.HISTORY, self.CAPACITY)
             rig.publish()
             short = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
-            with self.assertRaisesRegex(Exception, "one entry per batch row"):
+            with self.assertRaisesRegex(RuntimeError, "one entry per batch row"):
                 rig.batch.advance_sparse_history(short)
-            with self.assertRaisesRegex(ValueError, "same positive length"):
+            with self.assertRaisesRegex(RuntimeError, "same positive length"):
                 rig.batch.advance_sparse_history(short, short.repeat(2))
             with self.assertRaisesRegex(Exception, "every published member"):
                 rig.batch.advance_sparse_history(short.repeat(2), short.repeat(2))

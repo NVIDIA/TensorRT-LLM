@@ -23,7 +23,6 @@ from tensorrt_llm.logger import logger
 
 from ..offload import (
     SparseOffloadState,
-    allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
     validate_sparse_offload_batch,
 )
@@ -338,7 +337,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         """Validate the fixed offload configuration and allocate its persistent state.
 
         Besides the shared offload state, the MLA latent writer gets a one-token
-        page table [1, B, 2, 1] and per-token write slots [B]: the writer stores
+        page table [1, B, 2, Q] and per-token write slots [B * Q]: the writer stores
         each request's new latent row at its arena write row through them. An
         NVFP4 latent is dequantized for attention into the state's FP8 scratch.
         """
@@ -350,7 +349,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_write_pending: Optional[int] = None
         self.sparse_offload_fetch_pending: Optional[int] = None
         self.sparse_offload_next_shared_layer: dict[int, int] = {}
-        self.sparse_offload_queries_per_request = 1
         if not self._offloads_dsa_latent():
             return
         if self.enable_ragged_verification:
@@ -365,7 +363,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         assert isinstance(manager, DSACacheManagerV2)
         # The DSA writer and merge address every query token of a request, so
         # one-model MTP can verify and draft over offloaded history.
-        layers = get_sparse_offload_metadata_layers(self, allow_speculation=True)
+        layers = get_sparse_offload_metadata_layers(self)
         local_layers = manager.pp_layers
         indexer_mask = manager.indexer_k_cache_local_layer_mask
         self.sparse_offload_next_shared_layer = {
@@ -379,7 +377,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         init_config = manager.impl.init_config
         # Query tokens a request feeds one forward: the sampled token and its drafts.
         queries = init_config.sparse_queries_per_request
-        self.sparse_offload_queries_per_request = queries
 
         def allocate(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             return self.get_empty(
@@ -392,14 +389,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
         # Native fetch always processes every Batch row, including for smaller
         # graph profiles. Its selection width is fixed by the layer's sparse_cache.
-        self.sparse_offload_state = allocate_sparse_offload_state(
+        self.sparse_offload_state = manager.allocate_sparse_offload_state(
             allocate,
             layers,
-            max_batch_size=batch,
-            topk=self.sparse_mla_topk,
-            max_in_flight_units=manager._sparse_offload_max_in_flight_units(init_config),
-            nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
-            queries_per_request=queries,
+            self.sparse_mla_topk,
         )
         # The latent writer addresses each request through one-token pages, one per
         # query token, each holding the arena row of the unit that token completes.
@@ -420,7 +413,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
         An offloading worker only decodes. A request feeds a forward one query
         token, or with speculative decoding its sampled token and drafts, at most
-        ``sparse_offload_queries_per_request`` of them.
+        ``state.queries_per_request`` of them.
         """
         state = self.sparse_offload_state
         assert state is not None

@@ -123,7 +123,7 @@ void SparseCacheConfig::validate(int tokensPerBlock, int maxInFlightTokens) cons
     // The cache holds a full selection plus everything in flight, and those populations are
     // disjoint: selection is below the watermark, in flight is at or above it. A cache any
     // smaller leaves a step without a cell for a unit it selects or writes.
-    int const inFlightUnits = maxInFlightUnits(maxInFlightTokens);
+    int const inFlightUnits = maxInFlightUnits(maxInFlightTokens, unitTokens);
     // In 64 bits, so a selection near INT_MAX fails the check instead of wrapping past it.
     auto const required = static_cast<int64_t>(numSelectedBlocks) + inFlightUnits;
     TLLM_CHECK_WITH_INFO(maxCachedUnits >= required,
@@ -452,16 +452,13 @@ void KVCacheManagerConfig::validate() const
                     if (cfg.sparseCache.has_value())
                     {
                         cfg.sparseCache->validate(tokensPerBlock, sparseMaxInFlightTokens);
-                        // A row longer than the ordinals it can name holds only repeats, and
-                        // bounding it here keeps every size derived from it within int32.
-                        if (static_cast<int64_t>(cfg.sparseCache->numSelectedBlocks) * sparseQueriesPerRequest
-                            > static_cast<int64_t>(SparseCacheConfig::kMaxUnitOrdinal) + 1)
-                        {
-                            throw AssertionError(
-                                "KVCacheManagerConfig: sparse_queries_per_request selections of "
-                                "num_selected_blocks make a row longer than the unit ordinals a sparse "
-                                "cache can name");
-                        }
+                        auto const width
+                            = static_cast<int64_t>(cfg.sparseCache->numSelectedBlocks) * sparseQueriesPerRequest;
+                        auto const inFlight
+                            = SparseCacheConfig::maxInFlightUnits(sparseMaxInFlightTokens, cfg.sparseCache->unitTokens);
+                        TLLM_CHECK_WITH_INFO(width + inFlight <= SparseCacheConfig::kMaxResolveRow,
+                            "KVCacheManagerConfig: selection width plus in-flight units exceeds the row the probe "
+                            "table can index");
                         int const unitsPerPage = cfg.sparseCache->unitsPerPage(tokensPerBlock);
                         for (auto const& buf : cfg.buffers)
                         {

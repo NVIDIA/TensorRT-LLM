@@ -431,6 +431,17 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         # per-layer ratios are never modified, so a real layer with ratio==1
         # stays SWA-only.
         if self._max_draft_len > 0:
+            pretrained_config = kwargs.get("pretrained_config") or getattr(
+                kwargs.get("model_config"), "pretrained_config", None
+            )
+            base_layers = getattr(pretrained_config, "num_hidden_layers", num_layers)
+            if (
+                self._enable_kv_cache_offload
+                and DEEPSEEK_V4_SPARSE_RATIO in self._compress_ratios[base_layers:]
+            ):
+                raise ValueError(
+                    "DeepSeek-V4 KV cache offload requires MTP draft layers without ratio-4 compression"
+                )
             self._compress_ratios = self._compress_ratios + [self._compress_ratios[-1]] * (
                 self._max_draft_len - 1
             )

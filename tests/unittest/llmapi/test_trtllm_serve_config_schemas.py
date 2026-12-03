@@ -1999,6 +1999,35 @@ def test_minimax_m3_offload_schema_matches_validation(
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize(
+    ("options", "valid"),
+    [
+        ({}, True),
+        ({"use_mtp_vanilla": True}, False),
+        ({"draft_len_schedule": {1: 3, 2: 1}}, False),
+    ],
+)
+def test_sparse_offload_linear_mtp_launch(schemas, filename, options, valid):
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    launch = {
+        "sparse_attention_config": {"algorithm": "dsa", "enable_kv_cache_offload": True},
+        "speculative_config": {"decoding_type": "MTP", "max_draft_len": 3, **options},
+    }
+    # The YAML mapping uses strings for keys in JSON Schema.
+    schema_input = json.loads(json.dumps(launch))
+    validator = Draft202012Validator(schemas[filename])
+    assert validator.is_valid(schema_input) == valid
+    if filename == generator.DISAGG_SCHEMA:
+        assert validator.is_valid({"generation_servers": schema_input}) == valid
+    if valid:
+        TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+    else:
+        with pytest.raises(ValueError, match="Sparse KV cache offload"):
+            TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
     "config_name", ["DeepSeekSparseAttentionConfig", "DeepSeekV4SparseAttentionConfig"]
 )
 @pytest.mark.parametrize("enabled", [None, False, True])

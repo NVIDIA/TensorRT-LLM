@@ -194,10 +194,10 @@ class MlaLatentWriteTarget:
     By default the row goes to the token's position in the paged cache. A
     target instead stores it in one row of a flat row array, such as a sparse
     cache arena: pool 0 of ``pool_pointers`` starts at the array, the layer's
-    ``pool_mapping`` row selects pool 0, and each request owns a one-token page
-    whose block offset in ``block_offsets`` [1, requests, 2, 1] is its row.
+    ``pool_mapping`` row selects pool 0, and each query token owns a one-token page.
+    Its block offset in ``block_offsets`` [1, requests, 2, queries] names the arena row.
     An NVFP4 cache's pointers are [1, 2, 2]: the block scales go to the same row
-    of a second array. ``write_slots`` [tokens] is 0 for a token to store and
+    of a second array. ``write_slots`` [tokens] holds the per-request page index or
     -1 for a token to skip, such as CUDA graph padding.
     """
 
@@ -5783,8 +5783,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     "A latent write target needs the per-token write slots, which Helix "
                     "speculative verify groups and the fused KV norm do not leave free"
                 )
-            # Each request's one-token page is the target row; the per-token slot
-            # 0 addresses it, and -1 skips the token.
+            # Each token selects its one-token page in the request's table. Padding uses -1.
             helix_tensor_params.append(latent_write_target.write_slots)
         elif metadata._helix_spec_tokens_valid:
             # Speculative verify groups: per-token KV write slots (-1 = this

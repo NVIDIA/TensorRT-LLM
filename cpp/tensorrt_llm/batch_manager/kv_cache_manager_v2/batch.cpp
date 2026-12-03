@@ -426,7 +426,7 @@ Batch::LayoutGenerator Batch::_layoutStepScratch()
     cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(mPeakUse.get()), 0U, numLifeCycles, cudaStream()));
 
     mCounters = base;
-    mFetchResolvedBy.assign(mCounterElements, 0);
+    mFetchResolved.assign(mCounterElements, 0);
     auto* counter = base;
     auto* cursor = base + mCounterElements;
     for (auto& [lcId, leaf] : leaves)
@@ -922,6 +922,13 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
     auto staged = mUploadStream.recordEvent();
     staged.waitInStream(reinterpret_cast<CudaStream>(cudaStream()));
 
+    _launchSparseWriteBack();
+    mFlushCountersDirty = true;
+    mFlushRead = CachedCudaEvent{reinterpret_cast<CudaStream>(cudaStream())};
+}
+
+void Batch::_launchSparseWriteBack()
+{
     for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
     {
         if (!mManager->hasSparseFetchPath(lcId))
@@ -939,8 +946,6 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
         }
         writeBackSparseUnits(lcId, cudaStream());
     }
-    mFlushCountersDirty = true;
-    mFlushRead = CachedCudaEvent{reinterpret_cast<CudaStream>(cudaStream())};
 }
 
 bool Batch::historyOnDevice(BatchRow row) const
@@ -1035,20 +1040,7 @@ void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t cons
     // advance would add its count again. The failure poisons the manager instead.
     try
     {
-        for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
-        {
-            if (!mManager->hasSparseFetchPath(lcId))
-            {
-                continue;
-            }
-            if (mFlushCountersDirty)
-            {
-                auto const& scratch = mScratch[lcId];
-                cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(scratch.flushWork.total), 0U,
-                    static_cast<size_t>(scratch.flushWork.numLists), cudaStream()));
-            }
-            writeBackSparseUnits(lcId, cudaStream());
-        }
+        _launchSparseWriteBack();
     }
     catch (std::exception const& error)
     {
@@ -1880,7 +1872,7 @@ void Batch::publish()
         TLLM_CUDA_CHECK(cudaMemsetAsync(
             mCounters, 0, sizeof(int32_t) * mCounterElements, reinterpret_cast<cudaStream_t>(cudaStream())));
     }
-    std::fill(mFetchResolvedBy.begin(), mFetchResolvedBy.end(), uint8_t{0});
+    std::fill(mFetchResolved.begin(), mFetchResolved.end(), uint8_t{0});
     mFlushCountersDirty = false;
 
     // Refusing rather than waiting, because by this point a wait would be too late to help.
@@ -2394,15 +2386,14 @@ void Batch::_clearRepeatedFetchCount(int32_t* counter, CUstream stream)
 {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     TLLM_CUDA_CHECK(cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture));
-    uint8_t const kind = capture == cudaStreamCaptureStatusActive ? kResolvedInCapture : kResolvedEagerly;
-    auto& resolvedBy = mFetchResolvedBy[static_cast<size_t>(counter - mCounters)];
-    if ((resolvedBy & kind) != 0)
+    auto& resolved = mFetchResolved[static_cast<size_t>(counter - mCounters)];
+    if (resolved || capture == cudaStreamCaptureStatusActive)
     {
         // On the resolve's stream, behind the copies that read the previous resolve's list:
         // the caller orders those before this resolve, which overwrites the list anyway.
         cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(counter), 0U, 1, stream));
     }
-    resolvedBy = static_cast<uint8_t>(resolvedBy | kind);
+    resolved = 1;
 }
 
 void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,

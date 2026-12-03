@@ -6,9 +6,7 @@ import pytest
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
-    resolve_sparse_cache_factor,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DeepSeekV4SparseAttentionConfig,
@@ -75,11 +73,12 @@ def _deepseek_v4_config() -> PretrainedConfig:
     )
 
 
-@pytest.mark.parametrize("sizing", [{}, {"host_history_size": 1 << 30}, {"gpu_cache_factor": 4.0}])
-def test_deepseek_v4_model_config_keeps_the_offload_fields_the_user_set(
-    tmp_path, monkeypatch, sizing
-):
-    """An omitted gpu_cache_factor stays unset, so its default scales with the queries."""
+@pytest.mark.parametrize(
+    "sizing",
+    [{}, {"host_history_size": 1 << 30}, {"gpu_cache_factor": 2.0}, {"gpu_cache_factor": 1.0}],
+)
+def test_deepseek_v4_cache_sizing_survives_config_round_trip(tmp_path, monkeypatch, sizing):
+    """Explicit and omitted defaults retain the same number of selections per query."""
     monkeypatch.setattr(
         "tensorrt_llm._torch.model_config.load_pretrained_config",
         lambda *args, **kwargs: _deepseek_v4_config(),
@@ -96,15 +95,15 @@ def test_deepseek_v4_model_config_keeps_the_offload_fields_the_user_set(
     ).sparse_attention_config
 
     offload = resolved.kv_cache_offload_config
-    assert offload.model_fields_set == set(sizing)
-    # Four query tokens a request, as with MTP3: the default doubles each, an explicit
-    # factor is taken as it is.
-    factor = resolve_sparse_cache_factor(
-        offload.gpu_cache_factor,
-        explicit="gpu_cache_factor" in offload.model_fields_set,
+    cache = sparse_cache_config(
+        gpu_cache_factor=offload.gpu_cache_factor,
+        num_selected_units=2048,
+        unit_tokens=1,
+        tokens_per_block=128,
+        max_in_flight_tokens=10,
         queries_per_request=4,
     )
-    assert factor == sizing.get("gpu_cache_factor", 2.0 * 4)
+    assert cache.max_cached_units == (8320 if sizing.get("gpu_cache_factor") == 1.0 else 16256)
 
 
 @pytest.mark.parametrize("enabled", [False, True])

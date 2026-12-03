@@ -27,7 +27,11 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, is_sm_100f
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
-from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import (
+    DeepSeekSparseAttentionConfig,
+    KvCacheConfig,
+    MTPDecodingConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode, _introspection
 
@@ -79,6 +83,7 @@ def _manager(
     dtype: DataType = DataType.FP8,
     pretrained_config: SimpleNamespace | None = None,
     kv_cache_config: KvCacheConfig | None = None,
+    spec_config: MTPDecodingConfig | None = None,
     max_batch_size: int = MAX_BATCH_SIZE,
 ) -> DSACacheManagerV2:
     sparse_config = DeepSeekSparseAttentionConfig(
@@ -106,6 +111,7 @@ def _manager(
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=dtype,
         sparse_attention_config=sparse_config,
+        spec_config=spec_config,
         pretrained_config=pretrained_config or _pretrained_config(num_layers),
     )
 
@@ -162,8 +168,12 @@ def test_offload_puts_every_latent_in_host_memory_and_keeps_the_indexer(manager)
     assert manager._sparse_offload_nvfp4_head_dim() is None
 
 
-def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent():
-    manager = _manager(dtype=DataType.NVFP4)
+@pytest.mark.parametrize("draft_len", [0, 3])
+def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent(draft_len):
+    manager = _manager(
+        dtype=DataType.NVFP4,
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len) if draft_len else None,
+    )
     try:
         for layer in manager.kv_cache_manager_py_config.layers:
             roles = {str(buffer.role): buffer for buffer in layer.buffers}
@@ -201,7 +211,8 @@ def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent():
         assert state_bytes == SPARSE_OFFLOAD_STATE_COPIES * SparseOffloadState.device_bytes(
             max_batch_size=MAX_BATCH_SIZE,
             topk=TOPK,
-            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
+            max_in_flight_units=3 * draft_len + 1,
+            queries_per_request=1 + draft_len,
             buffer_counts={2},
             nvfp4_head_dim=HEAD_DIM,
         )
@@ -978,6 +989,13 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
     finally:
         torch.cuda.synchronize()
         manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_offload_rejects_ragged_verify_before_allocating():
+    metadata = SimpleNamespace(_offloads_dsa_latent=lambda: True, enable_ragged_verification=True)
+    with pytest.raises(NotImplementedError, match="ragged speculative verification"):
+        DSAtrtllmAttentionMetadata._init_dsa_sparse_offload_state(metadata)
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])

@@ -593,6 +593,10 @@ def live_slab_bytes() -> int: ...
 # shared memory, and at most the entries the probe can name; 0 when no cache fits beside a row
 # of selection_width selected and max_in_flight_units in-flight units. Asks the device, so a
 # CUDA context must be current.
+SPARSE_MAX_CACHE_ENTRIES: int
+SPARSE_FLUSH_RANGE_FIELDS: int
+
+def sparse_max_in_flight_units(max_in_flight_tokens: int, unit_tokens: int) -> int: ...
 def sparse_resolve_max_cache_entries(selection_width: int, max_in_flight_units: int) -> int: ...
 
 # How the manager backs the host cache tier's memory; the tier does not read it.
@@ -1694,11 +1698,9 @@ class Batch:
         yourself: the resolve's scratch and counters are batch state the step clears on
         that stream.
 
-        A CUDA graph that captured resolves relies on :meth:`publish` for that clear: replay
-        it after a :meth:`publish` with no eager resolve of the same life cycle in between.
-        A replay's first resolve of a selection adds to the count an eager one left, and a
-        count past the miss list stops the device. Eager warmup before a capture is fine,
-        since the :meth:`publish` ahead of the replay clears it.
+        Each captured resolve clears its fetch count on replay, including after an eager
+        resolve of the same selection. Order both operations on the batch stream or with
+        stream events.
 
         ``buffers`` must be exactly one layer's sparse buffers, in the order
         :meth:`get_mem_pool_base_address` numbers them. One layer, not one layer group:

@@ -362,7 +362,7 @@ int KvCacheManager::sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noe
     // unit. That is the whole of the headroom: everything else the reservation holds is
     // available to the selection.
     int const unitTokens = mConfig.tokensPerBlock / unitsPerPage;
-    return divUp(mConfig.sparseMaxInFlightTokens, unitTokens);
+    return SparseCacheConfig::maxInFlightUnits(mConfig.sparseMaxInFlightTokens, unitTokens);
 }
 
 std::vector<SparseBufferPlan> KvCacheManager::_sparseBufferPlan(LifeCycleId lifeCycle) const

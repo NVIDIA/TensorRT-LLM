@@ -475,6 +475,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     __shared__ int32_t numSlices;
     //! Misses with a copy to make, which precede the partial units in this row's run.
     __shared__ int32_t claimedMisses;
+    __shared__ int32_t hasSharedMiss;
     __shared__ int32_t copyBase;
     // The staleness at which the misses run out, and how many of the entries holding
     // exactly that staleness are wanted. A threshold past the histogram evicts nothing.
@@ -513,6 +514,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         numPartial = 0;
         numSlices = 0;
         claimedMisses = 0;
+        hasSharedMiss = 0;
         thresholdStaleness = kAgeBuckets;
         neededAtThreshold = 0;
         takenAtThreshold = 0;
@@ -638,6 +640,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
             }
             else
             {
+                atomicExch(&hasSharedMiss, 1);
                 // Another position naming the unit took its miss on, and the copy brings the
                 // chunks that position reads. With masks those may not be this position's, so
                 // a row carrying masks must name each unit once.
@@ -773,7 +776,11 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         int32_t const position = listed[j];
         int32_t const ordinal = unitAt(position);
         entry[s] = SparseEntry::pack(SparseEntry::usedByte(stepAge, false), static_cast<uint32_t>(ordinal));
-        table.setSlot(ordinal, s, mask);
+        (position < inFlight ? inFlightSlot[position] : outSlot[position - inFlight]) = s;
+        if (hasSharedMiss)
+        {
+            table.setSlot(ordinal, s, mask);
+        }
         // The cell holds nothing of its previous unit. An in-flight unit is whole once
         // written; a selected one holds the chunks its copy brings.
         uint8_t const chunks = chunksAt(position);
@@ -802,10 +809,9 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     // The work list is final, so a copy may start.
     gridDependencyRelease();
 
-    // Every missed unit now has its entry named in the index. The positions that missed
-    // read it back, which is all of them that name the unit, not only the one that took
-    // the miss on.
-    if (numMiss > 0)
+    // Claimants already have their slots. Only a row with a shared miss needs to
+    // look up slots for the other positions naming the same unit.
+    if (hasSharedMiss)
     {
         for (int32_t i = tid; i < required; i += kResolveThreads)
         {
@@ -1452,13 +1458,10 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
     return threads;
 }
 
-//! A miss is recorded by its 16-bit position in the row, which is at most half the probe
-//! table: twice the row rounded up to a power of two. That is at most 2^16 positions exactly
-//! when the row is at most 2^15 units, compared in 64 bits so no row overflows first.
+//! A half-full table with at most 2^16 slots admits rows through 2^15 units.
 [[nodiscard]] bool probeTableIsIndexable(int32_t selectionWidth, int32_t maxInFlightUnits) noexcept
 {
-    constexpr int64_t kMaxIndexableRow = int64_t{1} << 15;
-    return static_cast<int64_t>(maxInFlightUnits) + selectionWidth <= kMaxIndexableRow;
+    return static_cast<int64_t>(maxInFlightUnits) + selectionWidth <= SparseCacheConfig::kMaxResolveRow;
 }
 
 } // namespace

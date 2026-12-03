@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.offload import validate_sparse_offload_batch
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
     merge_sparse_arena_indices,
     select_sparse_history_units,
@@ -12,7 +13,6 @@ from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     SPARSE_MAX_CACHE_ENTRIES,
-    resolve_sparse_cache_factor,
     sparse_cache_config,
 )
 
@@ -163,11 +163,50 @@ def test_merge_matches_a_reference_for_random_rows():
     torch.testing.assert_close(out.cpu(), expected)
 
 
+@pytest.mark.cpu_only
+def test_verify_batch_checks_each_requests_query_count():
+    lengths = torch.tensor([3, 1])
+    validate_sparse_offload_batch(0, lengths, lengths, queries_per_request=3)
+    with pytest.raises(NotImplementedError, match="one to 2"):
+        validate_sparse_offload_batch(0, lengths, lengths, queries_per_request=2)
+
+
+@_requires_cuda
+def test_graph_replay_updates_verify_writes_after_requests_change_rows():
+    rows = _cuda(_BATCH_ROWS)
+    writes = torch.arange(4 * 2 * 3, dtype=torch.int32, device="cuda").reshape(4, 2, 3)[:, 1, :]
+    pages = torch.full((4, 2, 3), -1, dtype=torch.int32, device="cuda")[:, 0, :]
+    slots = torch.empty(len(_REQUESTS), dtype=torch.int32, device="cuda")
+    args = (
+        writes,
+        rows,
+        _cuda(_REQUESTS),
+        _cuda([_ACTIVE]),
+        _cuda(_KV_LENS),
+        _cuda(_HISTORY),
+        pages,
+        slots,
+    )
+    coverage = _cuda([0])
+    sparse_token_write_rows(*args, unit_tokens=1, queries_per_request=3, coverage=coverage)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sparse_token_write_rows(*args, unit_tokens=1, queries_per_request=3, coverage=coverage)
+    rows[:2].copy_(_cuda([0, 2]))
+    args[5].copy_(_cuda([10, 0, 4, 0]))
+    graph.replay()
+    torch.testing.assert_close(pages[0], writes[0])
+    torch.testing.assert_close(pages[1, 0], writes[2, 0])
+    assert slots.tolist() == [0, 1, 2, 0, -1]
+
+
 def _write_rows(requests, kv_lens, history, writes, queries):
-    block_offsets = torch.full((len(kv_lens), queries), 777, dtype=torch.int32, device="cuda")
+    block_offsets = torch.full((len(kv_lens), 2, queries), 777, dtype=torch.int32, device="cuda")[
+        :, 0, :
+    ]
     slots = torch.full((len(requests),), 777, dtype=torch.int32, device="cuda")
     sparse_token_write_rows(
-        _cuda(writes),
+        _cuda(writes).unsqueeze(1).repeat(1, 2, 1)[:, 0, :],
         _cuda(_BATCH_ROWS),
         _cuda(requests),
         _cuda([_ACTIVE]),
@@ -206,21 +245,12 @@ def test_write_rows_follow_a_draft_step_past_the_verify_tokens():
     assert slots == [0, -1]
 
 
-def test_default_cache_factor_scales_with_the_queries():
-    assert resolve_sparse_cache_factor(2.0, explicit=False, queries_per_request=4) == 8.0
-    assert resolve_sparse_cache_factor(2.0, explicit=False, queries_per_request=1) == 2.0
-    assert resolve_sparse_cache_factor(5.0, explicit=True, queries_per_request=4) == 5.0
-    with pytest.raises(ValueError, match="at least 4"):
-        resolve_sparse_cache_factor(3.0, explicit=True, queries_per_request=4)
-
-
 @pytest.mark.parametrize(
     "queries, in_flight_tokens, expected_units",
     [
-        (1, 1, 4224),  # today: two selections and the token being written
-        (2, 7, 8320),  # MTP1: four selections
-        (3, 9, 12416),  # MTP2: six selections
-        (4, 13, 16256),  # MTP3: eight selections, capped where the probe can name entries
+        (2, 4, 8320),  # MTP1: four selections
+        (3, 7, 12416),  # MTP2: six selections
+        (4, 10, 16256),  # MTP3: eight selections, capped where the probe can name entries
     ],
 )
 def test_glm_cache_holds_every_query_selection(queries, in_flight_tokens, expected_units):
@@ -228,9 +258,7 @@ def test_glm_cache_holds_every_query_selection(queries, in_flight_tokens, expect
         num_selected_units=2048,
         unit_tokens=1,
         tokens_per_block=128,
-        gpu_cache_factor=resolve_sparse_cache_factor(
-            2.0, explicit=False, queries_per_request=queries
-        ),
+        gpu_cache_factor=2.0,
         max_in_flight_tokens=in_flight_tokens,
         queries_per_request=queries,
     )
@@ -265,15 +293,15 @@ def test_cache_shrinks_to_the_resolve_the_device_holds():
         num_selected_units=2048,
         unit_tokens=1,
         tokens_per_block=128,
-        max_in_flight_tokens=11,
+        max_in_flight_tokens=13,
         queries_per_request=5,
     )
     config = sparse_cache_config(
-        gpu_cache_factor=resolve_sparse_cache_factor(2.0, explicit=False, queries_per_request=5),
+        gpu_cache_factor=2.0,
         max_resolvable_entries=device_limit,
         **shape,
     )
-    assert asked == [(5 * 2048, 11)]
+    assert asked == [(5 * 2048, 13)]
     assert config.max_cached_units == 124 * 128
     # The device bounds an explicit factor the same way.
     config = sparse_cache_config(gpu_cache_factor=8.0, max_resolvable_entries=device_limit, **shape)

@@ -7238,6 +7238,32 @@ def test_sparse_kv_offload_rejects_speculative_decoding() -> None:
         spec_config=MTPDecodingConfig(max_draft_len=3),
         allow_speculation=True,
     )
+    with pytest.raises(ValueError, match="draft_len_schedule"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(),
+            Mapping(),
+            spec_config=MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 1}),
+            allow_speculation=True,
+            max_batch_size=2,
+        )
+    for cutoff, expected_field in [(1, "max_concurrency"), (2, None)]:
+
+        def check_cutoff():
+            KVCacheManagerV2._check_sparse_kv_offload_config(
+                SparseKvCacheOffloadConfig(),
+                KvCacheConfig(),
+                Mapping(),
+                spec_config=MTPDecodingConfig(max_draft_len=3, max_concurrency=cutoff),
+                allow_speculation=True,
+                max_batch_size=2,
+            )
+
+        if expected_field is None:
+            check_cutoff()
+        else:
+            with pytest.raises(ValueError, match=expected_field):
+                check_cutoff()
     with pytest.raises(ValueError, match="variable draft length"):
         KVCacheManagerV2._check_sparse_kv_offload_config(
             SparseKvCacheOffloadConfig(),

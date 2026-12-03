@@ -45,12 +45,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Sequence
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    SPARSE_FLUSH_RANGE_FIELDS,
+    SPARSE_MAX_CACHE_ENTRIES,
     AttentionLayerConfig,
     CacheTier,
     SparseCacheConfig,
     _introspection,
+    sparse_max_in_flight_units,
 )
 
 if TYPE_CHECKING:
@@ -72,9 +76,6 @@ _MIB = float(1 << 20)
 # ---------------------------------------------------------------------------
 
 # SparseCellArena rounds every region to this many bytes.
-# The most cells one selection's cache may hold: the resolve's probe word names an entry
-# in 14 bits, two values of which it reserves (SparseCacheConfig::kMaxCacheEntries).
-SPARSE_MAX_CACHE_ENTRIES = (1 << 14) - 2
 SPARSE_ARENA_ALIGNMENT = 256
 # One zeroed KV tile per pool, outside the usable cells (kTailUnits in sparseCache.cpp).
 _SPARSE_ARENA_TAIL_UNITS = 128
@@ -85,9 +86,6 @@ _VALIDITY_BYTES = 1
 # Arrays of a step work list: the row, unit ordinal, arena slot and chunk mask of each
 # entry. A restore list is never given masks but has its mask array carved all the same.
 _WORK_LIST_ARRAYS = 4
-# A row's write-back range in a life cycle: from and to unit, from and to token
-# (kFlushRangeFields in sparseCacheKernels.h).
-_FLUSH_RANGE_FIELDS = 4
 # A Batch row holds two watermarks, history length and capacity.
 _BATCH_WATERMARKS_PER_ROW = 2
 # Pinned host memory is mapped in whole pages of this many bytes.
@@ -110,20 +108,6 @@ def sparse_units_per_page(unit_tokens: int | None, tokens_per_block: int) -> int
         tokens_per_block: Tokens per page.
     """
     return tokens_per_block // (unit_tokens or tokens_per_block)
-
-
-def sparse_max_in_flight_units(max_in_flight_tokens: int, unit_tokens: int) -> int:
-    """Return the units of a layer a request can have in flight.
-
-    A request's capacity leads its history by at most ``max_in_flight_tokens``, and
-    both watermarks round down to units, so the gap spans that many tokens' worth of
-    units, rounded up.
-
-    Args:
-        max_in_flight_tokens: The manager config's ``sparse_max_in_flight_tokens``.
-        unit_tokens: Tokens one unit of the layer covers.
-    """
-    return ceil_div(max_in_flight_tokens, unit_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,7 +522,7 @@ class SparseBatchShape:
             total += num_layers * (_WORK_LIST_ARRAYS * flush_capacity + 1)
             total += rows * num_layers
         if self.selection_widths:
-            total += self.num_life_cycles * (_FLUSH_RANGE_FIELDS * rows + 1)
+            total += self.num_life_cycles * (SPARSE_FLUSH_RANGE_FIELDS * rows + 1)
         return _INDEX_BYTES * (total + _WORK_LIST_ARRAYS * rows * self.partial_unit_groups)
 
 
@@ -656,35 +640,6 @@ def sparse_cache_cells(
     return ceil_div(selected_units + max_in_flight_units, units_per_cell)
 
 
-def resolve_sparse_cache_factor(
-    gpu_cache_factor: float, *, explicit: bool, queries_per_request: int
-) -> float:
-    """Return the selections of one query a request's GPU cache holds.
-
-    A step resolves the selections of all ``queries_per_request`` query tokens of a
-    request together, so its cache must hold that many selections for any step to
-    fit, however little they overlap. The default factor scales with the queries so
-    each one keeps the room a single query has; an explicit factor is taken as
-    given, but may not be smaller than that floor.
-
-    Args:
-        gpu_cache_factor: ``SparseKvCacheOffloadConfig.gpu_cache_factor``.
-        explicit: Whether the user set it, rather than leaving the default.
-        queries_per_request: The manager config's ``sparse_queries_per_request``.
-    """
-    if queries_per_request <= 0:
-        raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
-    if not explicit:
-        return gpu_cache_factor * queries_per_request
-    if gpu_cache_factor < queries_per_request:
-        raise ValueError(
-            f"sparse_kv_offload.gpu_cache_factor={gpu_cache_factor} cannot hold the selections "
-            f"of the {queries_per_request} query tokens a request feeds each step; set it to "
-            f"at least {queries_per_request}, or leave it unset"
-        )
-    return gpu_cache_factor
-
-
 def sparse_cache_config(
     *,
     num_selected_units: int,
@@ -701,7 +656,7 @@ def sparse_cache_config(
 
     A selection unit is what one selection names: a token, a compressed row or
     pool of tokens, or a whole page. Each request caches selected units in GPU
-    cells of one page each. The cache holds ``gpu_cache_factor`` selections plus
+    cells of one page each. The cache holds ``gpu_cache_factor`` selections per query plus
     the units in flight, rounded up to whole cells.
 
     Args:
@@ -710,7 +665,7 @@ def sparse_cache_config(
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
-        gpu_cache_factor: Selections the cache holds; at least 1.
+        gpu_cache_factor: Selections retained per query token, at least 1.
         max_in_flight_tokens: Tokens a request may hold between its history and its
             capacity. Must be the ``sparse_max_in_flight_tokens`` of the manager
             config the layer goes into: the native manager checks the cache against it.
@@ -735,13 +690,15 @@ def sparse_cache_config(
         raise ValueError(
             f"unit_tokens ({unit_tokens}) must divide tokens_per_block ({tokens_per_block})"
         )
+    if queries_per_request <= 0:
+        raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
     units_per_page = sparse_units_per_page(unit_tokens, tokens_per_block)
     # Resolved rather than passed through: the config names a unit size, and a whole
     # page is one of them. None is this helper's convenience, not the config's.
     resolved_unit_tokens = tokens_per_block // units_per_page
     in_flight_units = sparse_max_in_flight_units(max_in_flight_tokens, resolved_unit_tokens)
     cells = sparse_cache_cells(
-        gpu_cache_factor, num_selected_units, units_per_page, in_flight_units
+        gpu_cache_factor, queries_per_request * num_selected_units, units_per_page, in_flight_units
     )
     if queries_per_request > 1:
         # Capped where the resolve can no longer name an entry or hold the cache in
@@ -758,9 +715,15 @@ def sparse_cache_config(
                 f"A sparse cache for {queries_per_request} query tokens of "
                 f"{num_selected_units} selected units needs {min_cells * units_per_page} "
                 f"entries, more than the {max_cells * units_per_page} its resolve can name "
-                "and hold on this device; use fewer draft tokens"
+                "and hold on this device; reduce speculative_config.max_draft_len"
             )
-        cells = min(max(cells, min_cells), max_cells)
+        if cells > max_cells:
+            logger.info_once(
+                f"Sparse KV offload requested {cells * units_per_page} GPU cache entries per "
+                f"request. The device limit caps this at {max_cells * units_per_page}.",
+                key=("sparse_offload_cache_cap", cells, max_cells, units_per_page),
+            )
+            cells = max_cells
     return SparseCacheConfig(
         num_selected_blocks=num_selected_units,
         max_cached_units=cells * units_per_page,

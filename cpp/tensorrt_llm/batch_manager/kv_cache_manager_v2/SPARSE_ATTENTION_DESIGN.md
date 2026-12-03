@@ -446,7 +446,7 @@ table from a second probe. A resident unit lacking chunks the selection reads is
 same way, from the back of the same array; a position is one or the other, so the two runs
 never meet. The shared-memory check bounds the table at 65,536 positions, a row of at most
 32,768 required units, which keeps every position within 16 bits. At GLM-5.2 MTP3 (a row of
-`4 * 2048` units beside 13 in flight, a cache of 16,256 entries) the CTA takes about 224 KiB:
+`4 * 2048` units beside 10 in flight, a cache of 16,256 entries) the CTA takes about 224 KiB:
 the 128 KiB table, 64 KiB of entry words, 16 KiB of flags and 16 KiB of listed positions.
 Per-chunk residency adds nothing to it; see "Per-chunk residency".
 
@@ -804,6 +804,13 @@ and the process cannot continue. See [Sizing](#sizing) for the guaranteed capaci
 Selections must name only pure-history units; `num_blocks` carries each request's eligible
 count.
 
+Keep the host-managed path for single-token decode. It already knows what the step kept
+and skips the write-back scan entirely when no row crosses a unit boundary. Device-managed
+history is needed when only the verifier knows the accepted count. At the start of a full
+verification, a live row's device watermark equals `kv_len - seq_len`; later draft passes
+may write further ahead. DSA checks these positions and their reserved rows with
+`TLLM_SPARSE_OFFLOAD_DEBUG_ASSERT=1`.
+
 **Host-managed row**
 
 1. `flushSparseUnits(newHistory)` — writes back what the watermark is about to pass. It
@@ -935,11 +942,8 @@ entry naming it. Counting the copy instead would turn every entry after the firs
 cold unit into a hit.
 
 **Each row adds its own contribution, rather than anything reading a total afterwards.**
-This is the part that is easy to get wrong. The step's counters — `work.total` and anything
-beside it — are cleared at `publish()`, not before every fetch, which is what lets one
-clear cover every layer without a non-kernel node between each resolve and the work before
-it. A consumer downstream that read those counters and folded them into a cumulative pair
-would therefore be correct only if every layer were fetched exactly once per publish. An MTP
+The per-selection work-list counter, `work.total`, starts at zero for every resolve.
+A cumulative hit/miss count belongs to the kernel that classifies the entries. An MTP
 draft layer is fetched once per draft token, and a second fetch of a layer would silently
 re-add the first one's totals. Accumulating per CTA from the values the row holds
 in registers has no such precondition, costs two atomics per row, and needs no ordering
@@ -1094,9 +1098,8 @@ default to one.
   `2k`–`4k` is the starting range reported by HiSparse, subject to the configuration minimum.
 
 The Python managers size `N` from `SparseKvCacheOffloadConfig.gpu_cache_factor`, in
-selections of one query. Left at its default, the factor is multiplied by `S`, so a step
-always has room for the worst-case row and each query keeps the retention a single query
-has; set explicitly, it must be at least `S`. The result is capped at the largest whole-page
+selections per query token. A factor of 1 reserves the worst-case row. The default of 2
+retains up to two selections per query token. For multi-query decode the result is capped at the largest whole-page
 cache the probe can name (16,256 token units at 128 per page) and the resolve can hold in the
 device's shared memory beside the row (`sparse_resolve_max_cache_entries`), but never below
 `S * k + H`; a configuration whose floor is above that cap is refused at startup. At GLM-5.2
@@ -1310,27 +1313,17 @@ buffer and its work list from descriptors and block coordinates; the flush-list 
 addresses its row from the staged view. Each then waits for the one thing that is genuinely
 produced upstream.
 
-**The work-list counters are cleared once a step, in `publish()`**, not once per producer.
-That is not a micro-optimisation: a clear is a memset, and a memset is not a kernel, so one
-standing between every resolve and whatever ran before it would sever the launch dependency
-at each of a model's layers -- for DeepSeek-V4, sixty-one times a step.
-
-What makes one clear enough is that the counters are per layer and per direction, so no two
-producers in a step share one. The fetch keeps a *single* list, reused from layer to layer,
+**The first eager resolve of a selection uses the counter cleared by `publish()`.**
+Counters are per layer and per direction, so independent eager producers can start
+without a memset between the kernels. The fetch keeps a *single* list, reused from layer to layer,
 because a layer's copy has consumed it before the next layer's resolve overwrites it; only
 the counter has to read zero when a resolve starts. Per-layer lists would have cost the
 layer count times the list, which is megabytes, against a counter's four bytes.
 
-The exception is a layer that runs more than once in a step: an MTP draft layer resolves its
-selection once per draft token. `resolveSparseSelection()` therefore records, per counter,
-whether an eager resolve or a resolve under graph capture has raised it since `publish()`. A
-resolve that follows one of its own kind clears the counter first, which costs that repeat
-a memset and leaves every other resolve on the step's single clear. Without the clear, the
-repeat would claim past the end of the list once the earlier resolves filled it, and its copy
-would rewrite every cell they had listed. The two kinds are tracked apart because a graph is
-replayed only after a `publish()`: an eager warmup run before a capture leaves counts that no
-replay sees, so the capture's first resolve of a selection must not record a clear, while a
-second resolve within the capture must.
+An eager layer that resolves its selection repeatedly in one step clears its counter
+before each repeated resolve. Captured resolves record the clear in the graph. The first
+replay can immediately follow eager warmup and a later replay can reuse the same counter.
+Each resolve must start its list at zero so misses cannot exceed the list's capacity.
 
 Global **writes** stay below the wait in all three, even where the datum looks private. A
 block that has not yet waited may still be running beside a grid that could read what it

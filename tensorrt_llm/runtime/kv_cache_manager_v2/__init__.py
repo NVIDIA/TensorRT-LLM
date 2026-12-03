@@ -93,6 +93,9 @@ HalfOpenRange = _cpp.HalfOpenRange
 HostCacheTierConfig = _cpp.HostCacheTierConfig
 HostMemBackingConfig = _cpp.HostMemBackingConfig
 live_slab_bytes = _cpp.live_slab_bytes
+SPARSE_MAX_CACHE_ENTRIES = _cpp.SPARSE_MAX_CACHE_ENTRIES
+SPARSE_FLUSH_RANGE_FIELDS = _cpp.SPARSE_FLUSH_RANGE_FIELDS
+sparse_max_in_flight_units = _cpp.sparse_max_in_flight_units
 sparse_resolve_max_cache_entries = _cpp.sparse_resolve_max_cache_entries
 HostOOMError = _cpp.HostOOMError
 KVCacheDesc = _cpp.KVCacheDesc
@@ -263,6 +266,9 @@ __all__ = [
     "HostCacheTierConfig",
     "HostMemBackingConfig",
     "live_slab_bytes",
+    "SPARSE_MAX_CACHE_ENTRIES",
+    "SPARSE_FLUSH_RANGE_FIELDS",
+    "sparse_max_in_flight_units",
     "sparse_resolve_max_cache_entries",
     "IKvCacheColdPageCodec",
     "KVCacheDesc",

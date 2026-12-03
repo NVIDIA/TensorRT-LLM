@@ -752,6 +752,7 @@ private:
     //! `stream` carries the same obligations as fetchSparsePages' when it is not the
     //! Batch's own; unlike there it has no default, so a caller naming the Batch's stream
     //! is opting into the simple case rather than out of it.
+    void _launchSparseWriteBack();
     void writeBackSparseUnits(LifeCycleId lifeCycle, CUstream stream);
 
     //! One layer group's page table on the device, which the index conversion reads.
@@ -986,8 +987,8 @@ private:
         return work;
     }
 
-    //! Clear a fetch counter on `stream` when an earlier resolve of the same kind has raised
-    //! it since publish(), then record this resolve. See mFetchResolvedBy.
+    //! Clear a fetch counter on `stream` when an earlier resolve has raised
+    //! it since publish(), then record this resolve. See mFetchResolved.
     void _clearRepeatedFetchCount(int32_t* counter, CUstream stream);
 
     //! This life cycle's arena of GPU cells, from which a member takes its lease when it
@@ -1064,31 +1065,10 @@ private:
     int32_t* mCounters = nullptr;
     size_t mCounterElements = 0;
 
-    //! The kinds of resolve recorded in mFetchResolvedBy.
-    static constexpr uint8_t kResolvedEagerly = 1;
-    static constexpr uint8_t kResolvedInCapture = 2;
-
-    //! Per counter in mCounters, the kinds of resolve that have raised it since publish()
-    //! cleared it: kResolvedEagerly, kResolvedInCapture, or both. Only fetch counters are
-    //! marked.
-    //!
-    //! A step resolves each selection once, except where a layer runs several times in it,
-    //! as an MTP draft layer does once per draft token. A resolve that follows one of its own
-    //! kind on the same selection clears the counter first, so its claims start the list
-    //! over rather than running past it, and its copy reads only its own misses. Every other
-    //! resolve relies on publish()'s clear and puts no memset ahead of its launch.
-    //!
-    //! Eager and captured resolves are kept apart because a captured graph is replayed only
-    //! after a publish. An eager warmup that ran the same layers before the capture leaves
-    //! counts that never reach a replay, so it must not make the capture's first resolve of
-    //! a selection record a clear; a second resolve within the capture must record one.
-    //!
-    //! That holds only while no eager resolve of the same life cycle runs between a publish
-    //! and the replay that follows it. A replay passes nothing through the host, so this
-    //! record cannot see it, and its first resolve of a selection would add to the eager
-    //! count; past the list's capacity, the resolve stops the device. The PyTorch backend
-    //! publishes before every forward and runs each forward either eagerly or as one replay.
-    std::vector<uint8_t> mFetchResolvedBy;
+    //! A counter already used since publish must be cleared before its next resolve.
+    //! Captured resolves record their own clear because replay may follow warmup or
+    //! another replay without an intervening publish.
+    std::vector<uint8_t> mFetchResolved;
 
     //! Per life cycle, fixed at construction. Only scratch-slot substitution can make one
     //! layer's indices differ from another's in the same life cycle, so a life cycle that

@@ -2260,11 +2260,6 @@ class ModelConfig(Generic[TConfig]):
                     resolved_sparse_config = (
                         sparse_attention_config.model_dump()
                         if sparse_attention_config is not None else {})
-                    if sparse_attention_config is not None:
-                        # A dump marks every offload field as set; the user's own object
-                        # keeps an omitted gpu_cache_factor unset, as on the DSA path.
-                        resolved_sparse_config['kv_cache_offload_config'] = (
-                            sparse_attention_config.kv_cache_offload_config)
                     resolved_sparse_config.update(
                         compress_ratios=compress_ratios,
                         window_size=window_size,

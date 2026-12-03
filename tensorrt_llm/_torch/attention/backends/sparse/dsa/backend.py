@@ -498,6 +498,7 @@ class DSATrtllmAttention(TrtllmAttention):
             history_lengths,
             metadata.sparse_latent_block_offsets[0, :, 0, :],
             metadata.sparse_latent_write_slots[:num_tokens],
+            coverage=state.coverage,
             unit_tokens=descriptor.unit_tokens,
             queries_per_request=state.queries_per_request,
         )

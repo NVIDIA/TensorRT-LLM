@@ -968,8 +968,7 @@ def _create_py_executor(
             and not is_disagg_enabled(cache_transceiver_config)):
         raise NotImplementedError(
             "Sparse KV cache offload runs only on disaggregated generation "
-            "servers: it admits one input token per request per step, so it "
-            "cannot serve context requests. Set cache_transceiver_config, or "
+            "servers. Set cache_transceiver_config, or "
             "disable sparse_attention_config.enable_kv_cache_offload.")
     if is_agg_helix(mapping, cache_transceiver_config):
         _validate_agg_helix_args(llm_args)

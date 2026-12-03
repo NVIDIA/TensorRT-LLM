@@ -76,6 +76,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KVEventsConfig,
     RemoteCacheConfig,
     SparseKvCacheOffloadConfig,
+    sparse_offload_speculation_error,
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -2660,6 +2661,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 mapping,
                 spec_config=spec_config,
                 allow_speculation=self._sparse_offload_allows_speculation,
+                max_batch_size=max_batch_size,
             )
         self._sparse_kv_offload = sparse_kv_offload_config
         self._validate_speculative_config(spec_config)
@@ -3753,7 +3755,17 @@ class KVCacheManagerV2(BaseResourceManager):
         self._log_kv_cache_pool_lifecycle_mapping()
         self._reserve_guard_page()
         if self._sparse_kv_offload is not None:
-            self._setup_sparse_kv_offload(kv_cache_config, max_seq_len, num_reserved_index_slots)
+            # The executor padded its model limit for speculative positions before
+            # constructing the manager. Admission adds its own lead to the user limit.
+            net_max_seq_len = max_seq_len
+            if spec_config is not None:
+                draft_positions = spec_config.tokens_per_gen_step - 1
+                net_max_seq_len -= self.num_extra_kv_tokens + draft_positions
+                if not disable_overlap_scheduler:
+                    net_max_seq_len -= draft_positions
+            self._setup_sparse_kv_offload(
+                kv_cache_config, net_max_seq_len, num_reserved_index_slots
+            )
 
         # Last: bind the publisher socket and start its thread only once every check
         # above has passed. Constructing the manager is side-effect free, so a failure
@@ -6962,6 +6974,10 @@ class KVCacheManagerV2(BaseResourceManager):
             slots = max(slots, self._kv_reserve_draft_tokens)
         return slots
 
+    def defers_generation_resume(self, req: LlmRequest) -> bool:
+        """Whether resuming this request must wait for its previous step to settle."""
+        return False
+
     def try_allocate_generation(self, req: LlmRequest) -> bool:
         """Try to allocate one additional KV cache slot for a generation request.
 
@@ -9231,6 +9247,7 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         spec_config: Optional["DecodingBaseConfig"],
         allow_speculation: bool = False,
+        max_batch_size: int | None = None,
     ) -> None:
         """Reject sparse KV cache offload settings any rank cannot honor.
 
@@ -9259,37 +9276,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 "take their pool group's slot count, so a rebalance would resize pinned host "
                 "memory outside the host budget."
             )
-        elif spec_config is not None and not allow_speculation:
-            error = ValueError(
-                "Sparse KV cache offload does not support speculative decoding: a sparse cache "
-                "takes one input token per decode step. Remove speculative_config or disable "
-                "sparse_attention_config.enable_kv_cache_offload."
-            )
-        elif spec_config is not None and not (
-            spec_config.spec_dec_mode.is_mtp_eagle_one_model()
-            and spec_config.max_total_draft_tokens == spec_config.max_draft_len
-            and not getattr(spec_config, "use_dynamic_tree", False)
-        ):
-            error = ValueError(
-                "Sparse KV cache offload supports speculative decoding only with one-model "
-                "MTP-Eagle drafting a linear chain: it writes a step's tokens at consecutive "
-                "positions and keeps the prefix of them the step accepts. Use decoding_type "
-                "MTP without use_mtp_vanilla or use_dynamic_tree, or disable "
-                "sparse_attention_config.enable_kv_cache_offload."
-            )
         elif spec_config is not None and (
-            getattr(spec_config, "draft_len_schedule", None)
-            or (
-                (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0
-                and (getattr(spec_config, "acceptance_rate_threshold", 0) or 0) > 0
+            reason := sparse_offload_speculation_error(
+                spec_config, allow_speculation=allow_speculation, max_batch_size=max_batch_size
             )
         ):
-            error = ValueError(
-                "Sparse KV cache offload does not support speculative decoding with a variable "
-                "draft length: the history it sets aside for CUDA-graph padding covers one "
-                "padding request. Remove draft_len_schedule and the acceptance-rate fallback, "
-                "or disable sparse_attention_config.enable_kv_cache_offload."
-            )
+            error = ValueError(reason)
         elif mapping.pp_size > 1:
             error = ValueError(
                 "Sparse KV cache offload does not support pipeline parallelism: its attention "
@@ -11218,6 +11210,35 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"{req.py_request_id} to {history_length} tokens at context update"
             )
 
+    def _generation_step_rewind(
+        self, req: LlmRequest, step_draft_slots: int | None
+    ) -> tuple[int, int]:
+        """Return the reserved draft width and its unused portion for this completed step."""
+        accepted_draft_len = req.py_num_accepted_draft_tokens
+        runtime_draft_len = req.py_rewind_len + accepted_draft_len
+        if step_draft_slots is not None:
+            # The width this step was allocated with. Under the overlap
+            # scheduler _allocated_draft_lens already holds step N+1's
+            # width; rewinding by that would free pages step N+1 is still
+            # writing whenever the draft width grows between steps.
+            allocated_draft_slots = step_draft_slots
+        else:
+            # No entry: this manager did not grow through the scheduler
+            # (e.g. disagg), so fall back to _generation_draft_slots' width.
+            allocated_draft_slots = self._allocated_draft_lens.get(
+                req.py_request_id,
+                max(runtime_draft_len, self._kv_reserve_draft_tokens)
+                if self.is_draft
+                else runtime_draft_len,
+            )
+        # Reclaim every reserved slot that was not occupied by an accepted
+        # draft token.
+        rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
+        return allocated_draft_slots, rewind_len
+
+    def _update_suspended_generation(self, req: LlmRequest, step_draft_slots: int | None) -> None:
+        """Account for an update that arrives while the cache cannot be resized."""
+
     def update_resources(
         self,
         scheduled_batch: ScheduledRequests,
@@ -11254,27 +11275,9 @@ class KVCacheManagerV2(BaseResourceManager):
             # needs to process it. Skip suspended caches — the request
             # will be resumed by the scheduler on the next iteration.
             if not kv_cache.is_active:
+                self._update_suspended_generation(req, step_draft_slots)
                 continue
-            accepted_draft_len = req.py_num_accepted_draft_tokens
-            runtime_draft_len = req.py_rewind_len + accepted_draft_len
-            if step_draft_slots is not None:
-                # The width this step was allocated with. Under the overlap
-                # scheduler _allocated_draft_lens already holds step N+1's
-                # width; rewinding by that would free pages step N+1 is still
-                # writing whenever the draft width grows between steps.
-                allocated_draft_slots = step_draft_slots
-            else:
-                # No entry: this manager did not grow through the scheduler
-                # (e.g. disagg), so fall back to _generation_draft_slots' width.
-                allocated_draft_slots = self._allocated_draft_lens.get(
-                    req.py_request_id,
-                    max(runtime_draft_len, self._kv_reserve_draft_tokens)
-                    if self.is_draft
-                    else runtime_draft_len,
-                )
-            # Reclaim every reserved slot that was not occupied by an accepted
-            # draft token.
-            rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
+            allocated_draft_slots, rewind_len = self._generation_step_rewind(req, step_draft_slots)
             if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT):
                 new_capacity = None
             elif self._keep_growth_block and not self.kv_compression_manages_history:

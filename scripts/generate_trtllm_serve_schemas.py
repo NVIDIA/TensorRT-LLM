@@ -251,6 +251,55 @@ def _launch_rules() -> list[dict]:
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
+            "if": {
+                "allOf": [
+                    _is_set_to(
+                        "sparse_attention_config",
+                        {
+                            "type": "object",
+                            **_is_set_to("enable_kv_cache_offload", {"const": True}),
+                        },
+                    ),
+                    _is_set_to(
+                        "speculative_config",
+                        {
+                            "type": "object",
+                            **_is_set_to("decoding_type", {"not": {"const": "AUTO"}}),
+                        },
+                    ),
+                ]
+            },
+            "then": {
+                "properties": {
+                    "speculative_config": {
+                        "properties": {
+                            "decoding_type": {"const": "MTP"},
+                            "num_nextn_predict_layers": {"enum": [1, None]},
+                            "use_mtp_vanilla": {"const": False},
+                            "use_dynamic_tree": {"const": False},
+                            "draft_len_schedule": {"type": "null"},
+                        },
+                        "not": {
+                            "type": "object",
+                            "allOf": [
+                                _is_set_to(
+                                    "acceptance_rate_window_size", {"type": "integer", "minimum": 1}
+                                ),
+                                _is_set_to(
+                                    "acceptance_rate_threshold",
+                                    {"type": "number", "exclusiveMinimum": 0},
+                                ),
+                            ],
+                        },
+                    }
+                },
+                "if": _is_set_to(
+                    "sparse_attention_config", _is_set_to("algorithm", {"const": "minimax_m3"})
+                ),
+                "then": {"properties": {"speculative_config": {"type": "null"}}},
+            },
+        },
+        {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
                 "properties": {

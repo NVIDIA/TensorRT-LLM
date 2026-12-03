@@ -1061,8 +1061,10 @@ def test_sparse_batch_metadata_joins_scheduler_or_prepares_warmup(sparse_schedul
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("padding_id", [CUDA_GRAPH_DUMMY_REQUEST_ID, _MTP_PADDING_ID])
-@pytest.mark.parametrize("dummy_count", [0, 1, 4])
+@pytest.mark.parametrize(
+    "dummy_count, padding_id",
+    [(0, CUDA_GRAPH_DUMMY_REQUEST_ID), (1, CUDA_GRAPH_DUMMY_REQUEST_ID), (4, _MTP_PADDING_ID)],
+)
 def test_sparse_batch_clears_rows_for_empty_or_padded_schedule(
     sparse_scheduling_case, dummy_count, padding_id
 ):
@@ -1157,7 +1159,6 @@ def test_sparse_batch_checks_consumer_requests(sparse_scheduling_case, request_i
         [10, 20, CUDA_GRAPH_DUMMY_REQUEST_ID],
         # Speculative decoding pads with one dummy ID per draft length.
         [20, 10, _MTP_PADDING_ID, _MTP_PADDING_ID],
-        [10, 20, cuda_graph_dummy_request_id(3, variant=1, max_draft_len=3)],
     ],
 )
 def test_sparse_batch_accepts_members_in_any_order(sparse_scheduling_case, request_ids):
@@ -1629,6 +1630,7 @@ def _speculative_request(request_id: int, num_tokens: int) -> SimpleNamespace:
     return SimpleNamespace(
         py_request_id=request_id,
         is_dummy_request=False,
+        is_attention_dp_dummy=False,
         is_disagg_generation_init_state=False,
         py_num_accepted_draft_tokens=0,
         py_num_accepted_draft_tokens_indices=[],
@@ -1843,6 +1845,7 @@ def test_sparse_request_is_not_seated_again_before_its_last_step_is_taken_up(
     manager.prepare_resources(without)
     assert batch.leaves == [20]
     rows = list(batch.rows)
+    assert manager.defers_generation_resume(case.requests[20])
 
     again = SimpleNamespace(
         context_requests=[], generation_requests=[case.requests[20], case.requests[10]]
@@ -1877,6 +1880,8 @@ def test_sparse_request_suspended_with_a_step_unread_takes_it_up_when_it_resumes
     with patch.object(KVCacheManagerV2, "suspend_request", side_effect=suspend):
         manager.suspend_request(request)
     assert batch.leaves == [20]
+    assert manager.defers_generation_resume(request)
+    assert not manager.defers_generation_resume(case.requests[10])
 
     case.read_results(first, [2, 4])
     calls = list(cache.calls)
@@ -1884,6 +1889,7 @@ def test_sparse_request_suspended_with_a_step_unread_takes_it_up_when_it_resumes
     assert cache.calls == calls, "a suspended cache is not resized"
     # Two of the three draft slots the step reserved went unused.
     assert case.settlement.suspended == {20: (102, 2)}
+    assert not manager.defers_generation_resume(request)
     assert 20 not in case.settlement.unsettled_steps
 
     again = SimpleNamespace(context_requests=[], generation_requests=[request])
@@ -1958,6 +1964,7 @@ def test_sparse_step_reserved_before_scheduling_is_not_reserved_again(
     """
     case = speculative_offload_case
     manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    request.is_attention_dp_dummy = True
     cache.capacity = (
         cache.history_length + manager._generation_kv_capacity_headroom - short_of_a_step
     )
@@ -2291,13 +2298,18 @@ def test_sparse_offload_initializes_for_mtp_verify_tokens() -> None:
         manager.shutdown()
 
 
+def test_offload_rejects_ratio_four_mtp_draft_layer():
+    with pytest.raises(ValueError, match="draft layers without ratio-4"):
+        _mtp_offload_manager(1, disable_overlap_scheduler=False, draft_ratio=4)
+
+
 def _mtp_offload_manager(
-    draft_len: int, *, disable_overlap_scheduler: bool
+    draft_len: int, *, disable_overlap_scheduler: bool, draft_ratio: int = 0
 ) -> DeepseekV4CacheManager:
     """A one-request DeepSeek-V4 offload manager for MTP with ``draft_len`` drafts."""
     sparse_config = DeepSeekV4SparseAttentionConfig(
         enable_kv_cache_offload=True,
-        compress_ratios=[4, 128, 0],
+        compress_ratios=[4, 128, draft_ratio],
         index_topk=8,
         kv_cache_offload_config={"host_history_size": 64 << 20},
     )

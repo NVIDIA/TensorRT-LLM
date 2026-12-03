@@ -29,7 +29,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     is_cuda_graph_dummy_request_id,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
-    resolve_sparse_cache_factor,
     sparse_cache_config,
     sparse_max_in_flight_units,
 )
@@ -234,7 +233,7 @@ class SparseOffloadState:
 
         Args:
             max_batch_size: Rows B, the native Batch capacity.
-            topk: Units one row selects, K.
+            topk: Units selected by one query token, K.
             max_in_flight_units: Units a request can have in flight, U.
             buffer_counts: The distinct sparse buffer counts F of the layers.
             nvfp4_head_dim: Head dim of the dequantized rows with NVFP4, else None.
@@ -277,7 +276,7 @@ def allocate_sparse_offload_state(
             the metadata's graph-buffer allocator.
         layers: The manager's descriptor of each offloaded local layer.
         max_batch_size: Rows B, the native Batch capacity.
-        topk: Units one row selects.
+        topk: Units selected by one query token.
         max_in_flight_units: Units a request can have in flight; the last extent of
             the write destinations.
         nvfp4_head_dim: Head dim of the NVFP4 gather's dequantized rows, else None.
@@ -340,12 +339,12 @@ def allocate_sparse_offload_state(
 
 
 def get_sparse_offload_metadata_layers(
-    metadata, *, allow_speculation: bool = False, topk: int | None = None
+    metadata, *, topk: int | None = None
 ) -> dict[int, SparseOffloadLayerDescriptor]:
     """Validate an attention metadata's fixed offload configuration and return its layers.
 
-    Offload runs single-beam, so per-batch beam values start at defaults. Without
-    ``allow_speculation`` it is also non-speculative. With it, speculative decoding is
+    Offload runs single-beam, so per-batch beam values start at defaults. On a
+    backend with multi-query offload support, speculative decoding is
     supported when its drafter keeps its KV in this manager (one-model MTP) and the
     manager was sized for every query token a request feeds a step, drafts included.
     The manager's configured limits are checked before any offload buffer is
@@ -363,7 +362,7 @@ def get_sparse_offload_metadata_layers(
         metadata.beam_width != 1
         or manager.max_beam_width != 1
         or metadata.draft_kv_cache_manager is not None
-        or (speculative and not allow_speculation)
+        or (speculative and not manager._sparse_offload_allows_speculation)
     ):
         raise NotImplementedError("Sparse offload requires single-beam, non-speculative execution")
     if speculative:
@@ -490,6 +489,25 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
         self._sparse_batch_prepared = False
         self._sparse_settlement = _SparseSettlement()
 
+    def allocate_sparse_offload_state(
+        self,
+        allocate: Callable[[str, tuple[int, ...], torch.dtype], torch.Tensor],
+        layers: dict[int, SparseOffloadLayerDescriptor],
+        topk: int,
+    ) -> SparseOffloadState:
+        """Allocate attention's persistent state from this manager's native dimensions."""
+        config = self.impl.init_config
+        return allocate_sparse_offload_state(
+            allocate,
+            layers,
+            max_batch_size=self.max_batch_size,
+            topk=topk,
+            max_in_flight_units=self._sparse_offload_max_in_flight_units(config),
+            nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
+            queries_per_request=config.sparse_queries_per_request,
+            unit_masks=self._sparse_offload_unit_masks,
+        )
+
     def _sparse_offload_nvfp4_head_dim(self) -> int | None:
         """Head dim of the dequantized rows an NVFP4 gather keeps per selection.
 
@@ -524,20 +542,6 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             )
         return max(units, default=0)
 
-    def _sparse_offload_cache_factor(self, config: KVCacheManagerConfig) -> float:
-        """Return the selections of one query each offloaded layer's GPU cache holds.
-
-        Scaled by the query tokens a request feeds a step when the factor is left at
-        its default, so the selections of every query of a step always fit together.
-        """
-        offload = self._sparse_kv_offload
-        assert offload is not None
-        return resolve_sparse_cache_factor(
-            offload.gpu_cache_factor,
-            explicit="gpu_cache_factor" in offload.model_fields_set,
-            queries_per_request=config.sparse_queries_per_request,
-        )
-
     def _sparse_offload_cache_config(
         self,
         config: KVCacheManagerConfig,
@@ -547,15 +551,16 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
     ) -> SparseCacheConfig:
         """Return an offloaded layer's sparse fetch path in the manager config ``config``.
 
-        Its GPU cache holds :meth:`_sparse_offload_cache_factor` selections of the
+        Its GPU cache holds each query token's configured number of selections of the
         configured top-k beside the units in flight, as many as the resolve can name and
         hold in this device's shared memory when a request feeds a step several queries.
         """
+        assert self._sparse_kv_offload is not None
         return sparse_cache_config(
             num_selected_units=self._sparse_offload_topk,
             unit_tokens=unit_tokens,
             tokens_per_block=self.tokens_per_block,
-            gpu_cache_factor=self._sparse_offload_cache_factor(config),
+            gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
             max_in_flight_tokens=config.sparse_max_in_flight_tokens,
             selection_id=selection_id,
             queries_per_request=config.sparse_queries_per_request,
@@ -604,8 +609,7 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             not request.is_disagg_generation_init_state
             for request in scheduled_batch.context_requests
         ):
-            # An offloading worker admits one query token per request per step, so it serves
-            # the decode phase and runs no context batch. Disaggregated gen-init requests are
+            # An offloading worker serves the decode phase. Disaggregated gen-init requests are
             # the exception only because they run no forward: they are resized and their KV
             # transferred before they join the Batch. Rejected here rather than in the
             # compressor, which sees this as a bare context count once the model is already
@@ -833,6 +837,12 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
         self._sparse_batch = None
         super().shutdown()
 
+    def keep_growth_blocks(self) -> None:
+        # Retaining rejected draft slots could push the next reservation beyond
+        # the sparse arena's fixed in-flight span.
+        if not self._enable_kv_cache_offload:
+            super().keep_growth_blocks()
+
     def _validate_sparse_history_policy(self) -> None:
         """Check fixed history policies during attention metadata initialization."""
         if self.kv_compression_manages_history or self._has_cp_helix or self.is_draft:
@@ -891,6 +901,16 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
         self._order_sparse_history_update(scheduled_batch.context_requests)
         super().update_context_resources(scheduled_batch)
 
+    def defers_generation_resume(self, req: llm_request.LlmRequest) -> bool:
+        # A detached row would be reseeded from host history. Until the last
+        # forward is taken up, only its old device row had the accepted count.
+        return (
+            self._enable_kv_cache_offload
+            and self._sparse_settlement is not None
+            and req.py_request_id in self._sparse_settlement.unsettled_steps
+            and req.py_request_id not in self._sparse_batch_members
+        )
+
     def try_allocate_generation(self, req: llm_request.LlmRequest) -> bool:
         """Reserve a decode request's next input tokens unless they are already reserved.
 
@@ -919,6 +939,7 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
                     return False
                 if (
                     cache is not None
+                    and req.is_attention_dp_dummy
                     and not self._inflight_draft_lens.get(req.py_request_id)
                     and cache.capacity - cache.history_length
                     >= self._generation_kv_capacity_headroom
@@ -1145,13 +1166,7 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             self._check_sparse_history_taken_up(scheduled_batch)
 
     def _note_sparse_steps_taken_up(self, scheduled_batch: ScheduledRequests) -> None:
-        """Account for the step the host is about to take up for each request.
-
-        The base update raises an active cache's history to what the step kept and gives
-        back the capacity it did not use. It skips a suspended cache, which cannot be
-        resized, so the same two values are recorded here for when the request resumes.
-        Runs before the base update, which consumes the step's reserved width.
-        """
+        """Release the scheduler deferral for each step the host has consumed."""
         settlement = self._sparse_settlement
         assert settlement is not None
         for request in scheduled_batch.generation_requests:
@@ -1161,21 +1176,17 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
                 settlement.unsettled_steps[request_id] = steps - 1
             else:
                 settlement.unsettled_steps.pop(request_id, None)
-            cache = self.kv_cache_map.get(request_id)
-            if cache is None or cache.is_active:
-                continue
-            accepted = request.py_num_accepted_draft_tokens
-            inflight = self._inflight_draft_lens.get(request_id)
-            reserved = (
-                inflight[0]
-                if inflight
-                else self._allocated_draft_lens.get(request_id, request.py_rewind_len + accepted)
-            )
-            _, unused = settlement.suspended.get(request_id, (0, 0))
-            settlement.suspended[request_id] = (
-                request.max_beam_num_tokens - 1,
-                unused + max(reserved - accepted, 0),
-            )
+
+    def _update_suspended_generation(
+        self, request: llm_request.LlmRequest, step_draft_slots: int | None
+    ) -> None:
+        settlement = self._sparse_settlement
+        if settlement is None:
+            return super()._update_suspended_generation(request, step_draft_slots)
+        request_id = request.py_request_id
+        _, rewind = self._generation_step_rewind(request, step_draft_slots)
+        _, unused = settlement.suspended.get(request_id, (0, 0))
+        settlement.suspended[request_id] = (request.max_beam_num_tokens - 1, unused + rewind)
 
     def _check_sparse_history_taken_up(self, scheduled_batch: ScheduledRequests) -> None:
         """Compare each cache's history with what the device advanced it to.
@@ -1528,19 +1539,21 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             raise RuntimeError("Sparse fetch requires prepared decode metadata")
         descriptor = state.layers[layer_idx]
         with torch.cuda.device(state.selected_history_units.device):
-            select_sparse_history_units(
-                topk_indices,
-                request_indices,
-                state.batch_rows,
-                state.active_request_count,
-                unit_lengths,
-                state.history_lengths,
-                state.selected_history_units,
-                unit_tokens=descriptor.unit_tokens,
-                queries_per_request=state.queries_per_request,
-                masks=unit_masks,
-                masks_out=state.selected_unit_masks,
-            )
+            owner = descriptor.selection_owner
+            if owner is None or owner == layer_idx:
+                select_sparse_history_units(
+                    topk_indices,
+                    request_indices,
+                    state.batch_rows,
+                    state.active_request_count,
+                    unit_lengths,
+                    state.history_lengths,
+                    state.selected_history_units,
+                    unit_tokens=descriptor.unit_tokens,
+                    queries_per_request=state.queries_per_request,
+                    masks=unit_masks,
+                    masks_out=state.selected_unit_masks,
+                )
             out = state.fetched_indices[len(descriptor.buffer_ids)]
             if layer_idx not in state.out_slots:
                 state.out_slots[layer_idx] = tuple(
@@ -1549,7 +1562,6 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             # Fetch even for an empty selection so every output slot is refreshed
             # on graph replay. Native Batch supplies page tables and watermarks.
             stream = CudaStream(torch.cuda.current_stream().cuda_stream)
-            owner = descriptor.selection_owner
             # Layouts with one chunk per unit carry no masks and keep the unmasked call.
             mask_kwargs = (
                 {}

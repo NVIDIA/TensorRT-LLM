@@ -949,7 +949,14 @@ def test_m3_offload_rejects_unsupported_rows(
     assert not metadata.sparse_offload_state.prepared
 
 
-def test_m3_offload_rejects_metadata_topk_mismatch() -> None:
+@pytest.mark.parametrize(
+    ("drafts", "error", "message"),
+    [
+        (0, ValueError, "top-k"),
+        (1, NotImplementedError, "non-speculative"),
+    ],
+)
+def test_m3_offload_rejects_incompatible_metadata(drafts, error, message) -> None:
     manager = _manager(DataType.FP8, 2, 40 * PAGE)
     try:
         metadata = SimpleNamespace(
@@ -957,10 +964,10 @@ def test_m3_offload_rejects_metadata_topk_mismatch() -> None:
             _msa_params=MiniMaxM3SparseMetadataParams(global_num_kv_heads=1, topk=TOPK),
             mapping=manager.mapping,
             beam_width=1,
-            max_total_draft_tokens=0,
+            max_total_draft_tokens=drafts,
             draft_kv_cache_manager=None,
         )
-        with pytest.raises(ValueError, match="top-k"):
+        with pytest.raises(error, match=message):
             MiniMaxM3MsaSparseAttentionMetadata._init_sparse_offload_state(metadata)
     finally:
         manager.shutdown()

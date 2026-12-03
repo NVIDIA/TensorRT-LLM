@@ -323,6 +323,9 @@ struct SparseCacheConfig
     //! Maximum cache entries per selection supported by the sparse resolve probe.
     static constexpr int32_t kMaxCacheEntries = static_cast<int32_t>((1U << kProbeSlotBits) - 2U);
 
+    //! At most 2^16 probe slots, at half load.
+    static constexpr int32_t kMaxResolveRow = 1 << 15;
+
     //! Units one query selects for this layer. A request's selection row carries this many
     //! positions for each query it may feed a step.
     int numSelectedBlocks;
@@ -376,7 +379,7 @@ struct SparseCacheConfig
     //! `maxInFlightTokens`. Both watermarks round down to units, so the gap spans the most
     //! units when history sits one token short of a unit boundary. A cache with partial units
     //! rounds capacity up instead, which validate() allows only for a single token in flight.
-    [[nodiscard]] int maxInFlightUnits(int maxInFlightTokens) const
+    [[nodiscard]] static constexpr int maxInFlightUnits(int maxInFlightTokens, int unitTokens) noexcept
     {
         // Rounded up after dividing, so a bound near INT_MAX cannot overflow.
         return maxInFlightTokens / unitTokens + static_cast<int>(maxInFlightTokens % unitTokens != 0);

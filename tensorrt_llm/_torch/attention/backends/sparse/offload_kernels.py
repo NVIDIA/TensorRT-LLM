@@ -153,7 +153,6 @@ def _select_sparse_history_units_kernel(
     active = (query < active_count * QUERIES) & (request >= 0) & (request < active_count)
     active = active & (request < NUM_ROWS) & (request < num_lengths)
     segment = query_segment(query, request, request_indices_ptr, request_indices_stride, QUERIES)
-    active = active & (segment < QUERIES)
     row = tl.load(batch_rows_ptr + request * batch_rows_stride, active, other=-1)
     active = active & (row >= 0) & (row < NUM_ROWS)
     length = tl.load(unit_lengths_ptr + request * unit_lengths_stride, active, other=0)
@@ -378,7 +377,6 @@ def _merge_sparse_arena_indices_kernel(
     live = (query < active_count * QUERIES) & (request >= 0) & (request < active_count)
     live = live & (request < NUM_ROWS) & (request < num_lengths)
     segment = query_segment(query, request, request_indices_ptr, request_indices_stride, QUERIES)
-    live = live & (segment < QUERIES)
     row = tl.load(batch_rows_ptr + request * batch_rows_stride, live, other=-1)
     live = live & (row >= 0) & (row < NUM_ROWS)
     length = tl.load(unit_lengths_ptr + request * unit_lengths_stride, live, other=0)
@@ -592,6 +590,7 @@ def _sparse_token_write_rows_kernel(
     history_lengths_ptr,
     block_offsets_ptr,
     write_slots_ptr,
+    coverage_ptr,
     write_stride0,
     write_stride1,
     batch_rows_stride,
@@ -608,6 +607,7 @@ def _sparse_token_write_rows_kernel(
     IN_FLIGHT: tl.constexpr,
     UNIT_TOKENS: tl.constexpr,
     BLOCK: tl.constexpr,
+    CHECK_COVERAGE: tl.constexpr,
 ):
     token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_range = token < num_tokens
@@ -641,9 +641,16 @@ def _sparse_token_write_rows_kernel(
     # unit at the history watermark.
     position = kv_len - seq_len + segment
     flight = position // UNIT_TOKENS - history // UNIT_TOKENS
+    needs_write = live
     live = live & (flight >= 0) & (flight < IN_FLIGHT)
     arena_row = tl.load(write_ptr + row * write_stride0 + flight * write_stride1, live, other=-1)
     live = live & (arena_row >= 0)
+    if CHECK_COVERAGE:
+        # A full verification starts at the accepted watermark. Draft passes
+        # can start later, but every live token still needs a write destination.
+        starts_at_history = (seq_len != QUERIES) | (kv_len - seq_len == history)
+        covered = tl.min((~needs_write | (live & starts_at_history)).to(tl.int32), axis=0)
+        tl.atomic_and(coverage_ptr, covered, sem="relaxed")
     tl.store(
         block_offsets_ptr + request * block_offsets_stride0 + segment * block_offsets_stride1,
         arena_row,
@@ -666,6 +673,7 @@ def sparse_token_write_rows(
     *,
     unit_tokens: int,
     queries_per_request: int,
+    coverage: torch.Tensor | None = None,
 ) -> None:
     """Address each query token's new KV row in one sparse buffer's arena.
 
@@ -712,6 +720,8 @@ def sparse_token_write_rows(
         return
     block = 128
     with torch.cuda.device(device):
+        if coverage is not None:
+            coverage.fill_(1)
         _sparse_token_write_rows_kernel[(triton.cdiv(num_tokens, block),)](
             write_indices,
             batch_rows,
@@ -721,6 +731,7 @@ def sparse_token_write_rows(
             history_lengths,
             block_offsets,
             write_slots,
+            coverage if coverage is not None else write_slots,
             write_indices.stride(0),
             write_indices.stride(1),
             batch_rows.stride(0),
@@ -737,7 +748,13 @@ def sparse_token_write_rows(
             IN_FLIGHT=write_indices.shape[1],
             UNIT_TOKENS=unit_tokens,
             BLOCK=block,
+            CHECK_COVERAGE=coverage is not None,
         )
+        if coverage is not None:
+            torch._assert_async(
+                coverage,
+                "Sparse KV write position disagrees with the Batch watermark or reserved rows",
+            )
 
 
 @triton.jit(do_not_specialize=["stride_q", "stride_h", "stride_k"])

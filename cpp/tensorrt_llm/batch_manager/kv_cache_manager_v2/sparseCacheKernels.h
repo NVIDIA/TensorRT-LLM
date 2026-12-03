@@ -216,7 +216,7 @@ struct SparseResolveArgs
     //! historyUnits. Entries past the live count are left untouched. The model writes new
     //! KV through these, so they are resolved before the selection takes any victim.
     int32_t* inFlightSlot;
-    //! Array stride, bounding capacityUnits - historyUnits. Follows from the cache width,
+    //! Array stride, bounding capacityUnits - historyUnits. Follows from the configured in-flight token bound,
     //! so the shape stays static while the live count varies.
     int32_t maxInFlightUnits;
 

@@ -1880,7 +1880,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-beam decode on a generation-only worker. DSA and DeepSeek-V4 also support fixed-length one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -2085,7 +2085,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-beam decode on a generation-only worker. DSA and DeepSeek-V4 also support fixed-length one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -2466,6 +2466,127 @@
               "mm_encoder_only": {
                 "not": {
                   "const": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "sparse_attention_config": {
+                    "properties": {
+                      "enable_kv_cache_offload": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "enable_kv_cache_offload"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "sparse_attention_config"
+                ]
+              },
+              {
+                "properties": {
+                  "speculative_config": {
+                    "properties": {
+                      "decoding_type": {
+                        "not": {
+                          "const": "AUTO"
+                        }
+                      }
+                    },
+                    "required": [
+                      "decoding_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "if": {
+              "properties": {
+                "sparse_attention_config": {
+                  "properties": {
+                    "algorithm": {
+                      "const": "minimax_m3"
+                    }
+                  },
+                  "required": [
+                    "algorithm"
+                  ]
+                }
+              },
+              "required": [
+                "sparse_attention_config"
+              ]
+            },
+            "properties": {
+              "speculative_config": {
+                "not": {
+                  "allOf": [
+                    {
+                      "properties": {
+                        "acceptance_rate_window_size": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "acceptance_rate_window_size"
+                      ]
+                    },
+                    {
+                      "properties": {
+                        "acceptance_rate_threshold": {
+                          "exclusiveMinimum": 0,
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "acceptance_rate_threshold"
+                      ]
+                    }
+                  ],
+                  "type": "object"
+                },
+                "properties": {
+                  "decoding_type": {
+                    "const": "MTP"
+                  },
+                  "draft_len_schedule": {
+                    "type": "null"
+                  },
+                  "num_nextn_predict_layers": {
+                    "enum": [
+                      1,
+                      null
+                    ]
+                  },
+                  "use_dynamic_tree": {
+                    "const": false
+                  },
+                  "use_mtp_vanilla": {
+                    "const": false
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "speculative_config": {
+                  "type": "null"
                 }
               }
             }
@@ -7409,7 +7530,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-beam decode on a generation-only worker. DSA and DeepSeek-V4 also support fixed-length one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -10443,7 +10564,7 @@
       "properties": {
         "gpu_cache_factor": {
           "default": 2.0,
-          "description": "Size of each request's GPU cache for offloaded attention history, in selections: the cache holds this many times the units one query token selects, plus the units being written, rounded up to whole pages. A larger cache keeps more history on the GPU between decode steps, so fewer units are fetched from host memory, at the cost of GPU memory per request. With speculative decoding a step feeds each request its sampled token and its drafts, and resolves their selections together: left unset, the factor is multiplied by that token count, and a value set explicitly must be at least that count. The cache is capped at what the sparse resolve can address.",
+          "description": "GPU cache size per request in multiples of the units selected by all query tokens in one decode step. A factor of 1 holds their selections and the units being written, rounded up to whole pages. Larger values retain more history between steps. Multi-query decode caps retention at the device resolve limit.",
           "minimum": 1.0,
           "status": "prototype",
           "title": "Gpu Cache Factor",
@@ -11203,6 +11324,127 @@
           "mm_encoder_only": {
             "not": {
               "const": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "enable_kv_cache_offload": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enable_kv_cache_offload"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "sparse_attention_config"
+            ]
+          },
+          {
+            "properties": {
+              "speculative_config": {
+                "properties": {
+                  "decoding_type": {
+                    "not": {
+                      "const": "AUTO"
+                    }
+                  }
+                },
+                "required": [
+                  "decoding_type"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "speculative_config"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "if": {
+          "properties": {
+            "sparse_attention_config": {
+              "properties": {
+                "algorithm": {
+                  "const": "minimax_m3"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            }
+          },
+          "required": [
+            "sparse_attention_config"
+          ]
+        },
+        "properties": {
+          "speculative_config": {
+            "not": {
+              "allOf": [
+                {
+                  "properties": {
+                    "acceptance_rate_window_size": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "acceptance_rate_window_size"
+                  ]
+                },
+                {
+                  "properties": {
+                    "acceptance_rate_threshold": {
+                      "exclusiveMinimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "acceptance_rate_threshold"
+                  ]
+                }
+              ],
+              "type": "object"
+            },
+            "properties": {
+              "decoding_type": {
+                "const": "MTP"
+              },
+              "draft_len_schedule": {
+                "type": "null"
+              },
+              "num_nextn_predict_layers": {
+                "enum": [
+                  1,
+                  null
+                ]
+              },
+              "use_dynamic_tree": {
+                "const": false
+              },
+              "use_mtp_vanilla": {
+                "const": false
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "speculative_config": {
+              "type": "null"
             }
           }
         }

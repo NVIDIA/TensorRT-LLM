@@ -30,6 +30,7 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
@@ -1849,6 +1850,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "set and one resolve. None means the layer selects for itself: it is read as the "
             "layer's own id, so a layer that names nothing never shares, and no explicit id "
             "may name a layer that named nothing.") DEF_COPY(kv::SparseCacheConfig);
+    m.attr("SPARSE_MAX_CACHE_ENTRIES") = kv::SparseCacheConfig::kMaxCacheEntries;
+    m.attr("SPARSE_FLUSH_RANGE_FIELDS") = kv::kFlushRangeFields;
+    m.def(
+        "sparse_max_in_flight_units",
+        [](int tokens, int unitTokens)
+        {
+            TLLM_CHECK_WITH_INFO(tokens >= 0 && unitTokens > 0, "Invalid sparse in-flight token bound or unit size");
+            return kv::SparseCacheConfig::maxInFlightUnits(tokens, unitTokens);
+        },
+        nb::arg("max_in_flight_tokens"), nb::arg("unit_tokens"));
     m.def("sparse_resolve_max_cache_entries", &kv::sparseResolveMaxCacheEntries, nb::arg("selection_width"),
         nb::arg("max_in_flight_units"),
         "The most entries one selection's cache may hold for its resolve to fit the current device's "
@@ -3331,18 +3342,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 std::span<int32_t const> rows;
                 if (batchRows)
                 {
-                    if (batchRows->shape(0) == 0 || batchRows->shape(0) != advances.shape(0)
-                        || batchRows->device_id() != advances.device_id())
-                    {
-                        throw std::invalid_argument(
-                            "advance_sparse_history: counts and batch rows must have the same positive length and "
-                            "device");
-                    }
+                    TLLM_CHECK_WITH_INFO(batchRows->shape(0) > 0 && batchRows->shape(0) == advances.shape(0)
+                            && batchRows->device_id() == advances.device_id(),
+                        "advance_sparse_history: counts and batch rows must have the same positive length and device");
                     rows = {batchRows->data(), batchRows->shape(0)};
                 }
-                else if (advances.shape(0) != static_cast<size_t>(self.maxBatchSize()))
+                else
                 {
-                    throw std::invalid_argument("advance_sparse_history: advances must carry one entry per batch row");
+                    TLLM_CHECK_WITH_INFO(advances.shape(0) == static_cast<size_t>(self.maxBatchSize()),
+                        "advance_sparse_history: advances must carry one entry per batch row");
                 }
                 auto const* advancesPtr = advances.data();
                 nb::gil_scoped_release rel;
@@ -3498,11 +3506,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "fetched in order, since a layer's selection comes from the one before it. Name a stream "
             "only to run ahead of that, and then order it against the batch's stream yourself: the "
             "resolve's scratch and counters are batch state the step clears on that stream.\n\n"
-            "A CUDA graph that captured resolves relies on publish() for that clear: replay it after a "
-            "publish() with no eager resolve of the same life cycle in between, since a replay's first "
-            "resolve of a selection adds to the count an eager one left, and a count past the miss list "
-            "stops the device. Eager warmup before a capture is fine; the publish() ahead of the replay "
-            "clears it.\n\n"
+            "Each captured resolve clears its fetch count on replay, including after an eager resolve "
+            "of the same selection. Order both operations on the batch stream or with stream events.\n\n"
             "unit_masks is int32[batch, topk], the chunks (for M3, the KV heads) that read each selected "
             "unit, one bit per chunk; None reads every chunk. A resident cell lacking a chunk named here is "
             "filled for that chunk alone, and a miss copies only the chunks named, so every reader of a "

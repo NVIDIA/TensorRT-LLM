@@ -777,7 +777,7 @@ def _test_sparse_offload_long_context(
     are informational. M3 also covers block-boundary continuations, repeated
     requests, and concurrent decoding with equal and unequal output lengths.
     The same prefill worker serves both generation configurations.
-    M3 concurrent waves wait for all KV transfers before the first decode step;
+    M3 and DeepSeek-V4 MTP concurrent waves wait for KV transfer before decode;
     paired runs must have identical batch schedules as well as output tokens.
 
     With ``max_draft_len``, both workers run one-engine MTP. Each serial request
@@ -785,8 +785,8 @@ def _test_sparse_offload_long_context(
     steps at each accepted-draft count, in both configurations; each
     configuration must both reject and accept drafts.
 
-    Exact comparisons use eager, deterministic TP attention. CUDA graph replay
-    and request remapping remain covered by the native offload component tests.
+    The per-request observer reads native counters around eager fetches. Multi-query
+    graph replay is exercised separately in the sparse offload component tests.
 
     ``generation_prefix`` is appended, as tokens, after the chat template's
     generation prompt. A model whose template cannot disable thinking passes
@@ -794,6 +794,7 @@ def _test_sparse_offload_long_context(
     """
     is_m3 = gen_server_config["sparse_attention_config"][
         "algorithm"] == "minimax_m3"
+    gate_decode = is_m3 or (unit_tokens == 4 and max_draft_len > 0)
     output_len = 384 if is_m3 else 256
     answer_len = 2048 if is_m3 else output_len
     tokens_per_block = 128
@@ -927,10 +928,11 @@ def _test_sparse_offload_long_context(
         # arrives. Iteration stats are not: the step that overlaps a request's
         # last one is reported after the response.
         gen_server_config["per_request_spec_decode_stats"] = True
+        gen_server_config["disable_overlap_scheduler"] = False
     offload_config = copy.deepcopy(gen_server_config)
     offload_config["sparse_attention_config"].update(
         enable_kv_cache_offload=True,
-        kv_cache_offload_config={"gpu_cache_factor": float(queries)})
+        kv_cache_offload_config={"gpu_cache_factor": 1.0})
     deterministic_env = {
         "TLLM_LOG_LEVEL": "info",
         "TLLM_LOG_LEVEL_BY_MODULE": "info:_torch",
@@ -978,7 +980,7 @@ def _test_sparse_offload_long_context(
                 os.environ.get("PYTHONPATH", "")
             ]),
         }
-        if is_m3:
+        if gate_decode:
             observer_env["TLLM_TEST_SPARSE_BATCH_CONTROL"] = str(batch_control)
         with launch_disaggregated_llm(
                 copy.deepcopy(disaggregated_server_config),
@@ -1129,7 +1131,7 @@ def _test_sparse_offload_long_context(
                         min_batched_tokens=tokens_per_block,
                         require_retirement=len(set(lengths)) > 1,
                         expected_initial_batch_size=len(indices)
-                        if is_m3 else None)
+                        if gate_decode else None)
                     batch_schedules.setdefault(mode, []).append(trace)
                 return rows, stats
 
@@ -1222,7 +1224,7 @@ def _test_sparse_offload_long_context(
                 if mode == "resident":
                     assert not read_fetch_events(
                         observer_dir), "Resident baseline used offload"
-            if is_m3:
+            if gate_decode:
                 for index, (resident_schedule, offload_schedule) in enumerate(
                         zip(batch_schedules["resident"],
                             batch_schedules["offload"],

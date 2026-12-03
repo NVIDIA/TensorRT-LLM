@@ -50,7 +50,6 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from ..offload import (
     SparseOffloadCacheMixin,
     SparseOffloadState,
-    allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
     validate_sparse_offload_batch,
 )
@@ -316,15 +315,10 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
                 capture_graph=self.is_cuda_graph,
             )
 
-        self.sparse_offload_state = allocate_sparse_offload_state(
+        self.sparse_offload_state = manager.allocate_sparse_offload_state(
             allocate,
             layers,
-            max_batch_size=batch,
-            topk=width,
-            max_in_flight_units=manager._sparse_offload_max_in_flight_units(
-                manager.impl.init_config
-            ),
-            unit_masks=True,
+            width,
         )
         self.msa_sparse_write_slots = allocate("write_slots", (batch,), torch.int32)
         self.msa_sparse_selected = allocate("selected", (batch, width), torch.int32)
