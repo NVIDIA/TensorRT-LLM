@@ -338,8 +338,7 @@ def _runs(entry: str, path: str) -> bool:
 
 
 def _qa_entries(repo: Path) -> list[str]:
-    """The QA list entries: the lines of each text list, the cases of each YAML case list, and
-    the tests of each YAML list of test groups keyed by the file name (as llm_perf_multinode.yml)."""
+    """The QA list entries: the lines of each text list and the cases of each YAML case list."""
     entries = [
         line.strip()
         for path in sorted((repo / _QA_LISTS).rglob("*.txt"))
@@ -349,20 +348,11 @@ def _qa_entries(repo: Path) -> list[str]:
     for path in sorted((repo / _QA_LISTS).rglob("*.yml")):
         data = yaml.safe_load(path.read_text())
         tests = data.get("tests") if isinstance(data, dict) else None
-        groups = data.get(path.stem) if isinstance(data, dict) else None
         if isinstance(tests, list):
             entries.extend(
                 test["case"]
                 for test in tests
                 if isinstance(test, dict) and isinstance(test.get("case"), str)
-            )
-        elif isinstance(groups, list):
-            entries.extend(
-                test
-                for group in groups
-                if isinstance(group, dict)
-                for test in group.get("tests") or []
-                if isinstance(test, str)
             )
     return entries
 
@@ -398,25 +388,6 @@ _NO_CI_STAGE = {
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
 }
-
-
-def test_qa_entries_read_every_list_format(tmp_path: Path):
-    """QA text lists, YAML case lists and YAML test-group lists all count as QA entries."""
-    qa = tmp_path / _QA_LISTS
-    qa.mkdir(parents=True)
-    (qa / "a.txt").write_text("# comment\naccuracy/x/test_a.py::test_a\n")
-    (qa / "b.yml").write_text("tests:\n- case: accuracy/x/test_b.py::test_b\n")
-    (qa / "c.yml").write_text(
-        "version: 1\nc:\n- condition:\n    clusters: [GB300-OCI]\n  tests:\n"
-        "  - accuracy/x/test_c.py::test_c[x] | 03:00:00\n- tests:\n  - accuracy/x/test_d.py::test_d\n"
-    )
-    entries = _qa_entries(tmp_path)
-    assert entries[:2] == ["accuracy/x/test_a.py::test_a", "accuracy/x/test_b.py::test_b"]
-    assert entries[2:] == [
-        "accuracy/x/test_c.py::test_c[x] | 03:00:00",
-        "accuracy/x/test_d.py::test_d",
-    ]
-    assert _runs(entries[2], "accuracy/x/test_c.py")
 
 
 def test_every_test_is_in_a_test_list(repo: Path = _REPO):
