@@ -1580,7 +1580,9 @@ class Sender(SenderBase):
             now = time.monotonic()
             for name in names:
                 instance = self._peer_instance_key(name)
-                if name in probing or instance in instance_probing:
+                if name in probing or (
+                    disconnect_failures.get(name, 0) > 0 and instance in instance_probing
+                ):
                     raise _TransferNotSubmittedError(
                         f"NIXL peer {name} is probing after disconnect"
                     )
