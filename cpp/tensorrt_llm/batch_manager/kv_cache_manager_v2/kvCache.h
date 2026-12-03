@@ -338,8 +338,9 @@ public:
     // asynchronously without fencing a GPU stream; pollDiskReads() reports their status.
     bool prefetch(CacheLevel target);
 
-    // Status of pending disk reads for pages held by this cache: kFailed if any page failed disk I/O, kPending while a
-    // read is in flight (wait=true blocks until none is), and kOk otherwise.
+    // Status of pending disk reads for pages held by this cache: kFailed if any page failed disk I/O (returning
+    // immediately without waiting for other in-flight reads, even when wait=true; not a full drain), kPending while a
+    // read is in flight (wait=true blocks until none is or a failure is observed), and kOk otherwise.
     [[nodiscard]] DiskReadStatus pollDiskReads(bool wait = false) const;
 
     // ---- Capacity / history ------------------------------------------------

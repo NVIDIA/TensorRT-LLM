@@ -112,14 +112,15 @@ void DiskIoTicket::complete(DiskReadStatus status, int err) noexcept
         }
     };
     invokeAll(callbacks);
+    callbacks.clear();
     {
         std::unique_lock<std::mutex> lock(mMutex);
         while (!mCallbacks.empty())
         {
-            callbacks.clear();
             callbacks.swap(mCallbacks);
             lock.unlock();
             invokeAll(callbacks);
+            callbacks.clear();
             lock.lock();
         }
         mStatus.store(static_cast<int>(status), std::memory_order_release);
@@ -582,33 +583,59 @@ struct DiskTransfer
         {
             err = ENOMEM;
         }
+        bool attemptedRead = false;
+        int readErr = 0;
+        bool attemptedWrite = false;
+        int writeErr = 0;
         if (err == 0)
         {
-            err = takeInjectedReadFailure() ? EIO : diskReadAll(t.src.fd, t.src.pos + offset, buf, length);
+            attemptedRead = true;
+            readErr = takeInjectedReadFailure() ? EIO : diskReadAll(t.src.fd, t.src.pos + offset, buf, length);
+            err = readErr;
         }
         if (err == 0)
         {
-            err = takeInjectedWriteFailure() ? EIO : diskWriteAll(t.dst.fd, t.dst.pos + offset, buf, length);
+            attemptedWrite = true;
+            writeErr = takeInjectedWriteFailure() ? EIO : diskWriteAll(t.dst.fd, t.dst.pos + offset, buf, length);
+            err = writeErr;
         }
         uint64_t const busyNs = static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs));
         stats.busyTimeNs.fetch_add(busyNs, std::memory_order_relaxed);
-        stats.writeOps.fetch_add(1, std::memory_order_relaxed);
-        if (err == 0)
+        auto const len = static_cast<uint64_t>(length);
+        if (attemptedRead)
         {
-            auto const len = static_cast<uint64_t>(length);
-            stats.writeBytes.fetch_add(len, std::memory_order_relaxed);
-            if (isBackground && !promoted.load(std::memory_order_acquire))
+            stats.readOps.fetch_add(1, std::memory_order_relaxed);
+            if (readErr == 0)
             {
-                stats.backgroundWriteBytes.fetch_add(len, std::memory_order_relaxed);
+                stats.readBytes.fetch_add(len, std::memory_order_relaxed);
             }
             else
             {
-                stats.requiredWriteBytes.fetch_add(len, std::memory_order_relaxed);
+                stats.readErrors.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        else
+        if (attemptedWrite)
         {
-            stats.writeErrors.fetch_add(1, std::memory_order_relaxed);
+            stats.writeOps.fetch_add(1, std::memory_order_relaxed);
+            if (writeErr == 0)
+            {
+                stats.writeBytes.fetch_add(len, std::memory_order_relaxed);
+                if (isBackground && !promoted.load(std::memory_order_acquire))
+                {
+                    stats.backgroundWriteBytes.fetch_add(len, std::memory_order_relaxed);
+                }
+                else
+                {
+                    stats.requiredWriteBytes.fetch_add(len, std::memory_order_relaxed);
+                }
+            }
+            else
+            {
+                stats.writeErrors.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (err != 0)
+        {
             recordFailedDiskWrite(t.dst.fd, t.dst.pos);
         }
         return err;
@@ -820,18 +847,23 @@ public:
             {
                 queue.resize(prevSize);
             }
-            if (fromPendingActivation)
+            if (fromPendingActivation && published)
             {
                 --mPendingActivations;
-                if (!published && mInFlight == 0 && mPendingActivations == 0)
-                {
-                    mIdleCv.notify_all();
-                }
             }
         }
         if (!published)
         {
-            transfer->failLaunch(ENOMEM);
+            // Retire both the host ticket and any stream fence (flagTicket / remaining waiters) before clearing
+            // mPendingActivations so waitForDiskIo() cannot return early and fenced streams never hang.
+            transfer->recordFailure(ENOMEM);
+            transfer->remaining.store(0, std::memory_order_release);
+            transfer->remaining.notify_all();
+            transfer->finish();
+            if (fromPendingActivation)
+            {
+                cancelPendingActivation();
+            }
             return;
         }
         mCv.notify_all();

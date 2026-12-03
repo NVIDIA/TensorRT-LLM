@@ -191,7 +191,10 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
 
     auto writeBuf = makeAlignedBuffer(kNumPages * kPageBytes);
     auto readBuf = makeAlignedBuffer(kNumPages * kPageBytes);
-    fillPattern(writeBuf.get(), kNumPages * kPageBytes, 19);
+    for (size_t i = 0; i < kNumPages; ++i)
+    {
+        fillPattern(writeBuf.get() + i * kPageBytes, kPageBytes, static_cast<uint8_t>(19 + i * 37));
+    }
 
     std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> writeTasks;
     for (size_t i = 0; i < kNumPages; ++i)
@@ -229,11 +232,11 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
 
     kv::waitForDiskIo();
     auto const stats = kv::getAndResetDiskIoPoolStats();
-    EXPECT_EQ(stats.readBytes, kNumPages * kPageBytes);
+    EXPECT_EQ(stats.readBytes, 2 * kNumPages * kPageBytes);
     EXPECT_EQ(stats.writeBytes, 2 * kNumPages * kPageBytes);
     EXPECT_EQ(stats.requiredWriteBytes, kNumPages * kPageBytes);
     EXPECT_EQ(stats.backgroundWriteBytes, kNumPages * kPageBytes);
-    EXPECT_EQ(stats.readOps, kNumPages);
+    EXPECT_EQ(stats.readOps, 2 * kNumPages);
     EXPECT_EQ(stats.writeOps, 2 * kNumPages);
     EXPECT_EQ(stats.readErrors, 0u);
     EXPECT_EQ(stats.writeErrors, 0u);
@@ -335,6 +338,20 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     EXPECT_EQ(stats.writeErrors, 1u);
     EXPECT_EQ(stats.readBytes, kPageBytes);
     EXPECT_EQ(stats.writeBytes, kPageBytes);
+
+    // A disk-to-disk copy whose source read fails counts a read error (not a write error) and invalidates dst.
+    kv::injectDiskIoFaultsForTesting(/*readFailures=*/1, /*writeFailures=*/0);
+    std::vector<kv::Task<kv::DiskAddress, kv::DiskAddress>> badCopy{
+        {kv::DiskAddress{file.fd(), static_cast<ssize_t>(kPageBytes)}, kv::DiskAddress{file.fd(), 0}}};
+    auto failCopyTicket = kv::copyDiskToDiskUnfenced(std::move(badCopy), static_cast<ssize_t>(kPageBytes));
+    EXPECT_EQ(failCopyTicket->wait(), kv::DiskReadStatus::kFailed);
+    EXPECT_EQ(failCopyTicket->error(), EIO);
+    EXPECT_TRUE(kv::consumeFailedDiskWrite(file.fd(), static_cast<ssize_t>(kPageBytes)));
+    auto const copyStats = kv::getAndResetDiskIoPoolStats();
+    EXPECT_EQ(copyStats.readOps, 1u);
+    EXPECT_EQ(copyStats.readErrors, 1u);
+    EXPECT_EQ(copyStats.writeOps, 0u);
+    EXPECT_EQ(copyStats.writeErrors, 0u);
 }
 
 TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequired)

@@ -341,8 +341,7 @@ public:
     //! Returns and resets disk I/O counters since the last drain.
     [[nodiscard]] DiskIoStats getAndResetDiskIoStats();
 
-    //! Wait until any pending disk transfer for the given page(s) completes (settling failures via reapDiskIo).
-    void waitForPageIo(Page const& page);
+    //! Wait until any pending disk transfer for the given page(s) completes (settling failures immediately).
     void waitForPageIo(Page& page);
     void waitForPageIo(std::vector<SharedPtr<Page>> const& pages);
 

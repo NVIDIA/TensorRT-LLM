@@ -4041,7 +4041,7 @@ def test_context_request_onboarding_from_disk_is_not_schedulable():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(getattr(stub, "add_dummy_calls")) == 1
     assert len(stub.active_requests) == 2
 
 

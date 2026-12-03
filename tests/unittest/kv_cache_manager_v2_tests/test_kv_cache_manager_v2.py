@@ -13476,6 +13476,21 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                 self._commit(stream, filler)
             moved = self.manager.maintain_host_reserve()
             self.assertGreater(moved, 0)
+            # Drain reserve writes and reap deferred host slots so each host pool meets its reserve.
+            deadline = time.monotonic() + 10.0
+            total_reserve_evicted = 0
+            while time.monotonic() < deadline:
+                stats_step = self.manager.get_and_reset_disk_io_stats()
+                total_reserve_evicted += stats_step.reserve_evicted_pages
+                if stats_step.pending_write_bytes == 0 and stats_step.queue_depth == 0:
+                    moved += self.manager.maintain_host_reserve()
+                    stats_after = self.manager.get_and_reset_disk_io_stats()
+                    total_reserve_evicted += stats_after.reserve_evicted_pages
+                    if stats_after.pending_write_bytes == 0 and stats_after.queue_depth == 0:
+                        break
+                time.sleep(0.01)
+            for stat in self.manager.get_storage_statistics(self.HOST_LEVEL):
+                self.assertGreaterEqual(stat.free, math.ceil(stat.total * reserve_fraction))
             probe = self.manager.create_kv_cache(input_tokens=prompt)
             try:
                 self.assertGreater(probe.num_committed_tokens, 0)
@@ -13484,7 +13499,8 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                 probe.close()
         s.take_finish_event()
         stats = self.manager.get_and_reset_disk_io_stats()
-        self.assertGreaterEqual(stats.reserve_evicted_pages, moved)
+        total_reserve_evicted += stats.reserve_evicted_pages
+        self.assertGreaterEqual(total_reserve_evicted, moved)
 
 
 class TestTeardownWithoutCudaContext(TestKVCacheManagerV2):

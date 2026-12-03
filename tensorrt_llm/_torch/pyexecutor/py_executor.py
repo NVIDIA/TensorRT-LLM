@@ -6519,7 +6519,7 @@ class PyExecutor:
         """
         if not self._is_kv_manager_v2:
             return
-        kv_cache_manager = self.kv_cache_manager
+        kv_cache_manager = cast(KVCacheManagerV2, self.kv_cache_manager)
         if not kv_cache_manager.enable_block_reuse:
             return
         if kv_cache_manager.disk_prefetch_num_reqs <= 0:
@@ -6575,7 +6575,7 @@ class PyExecutor:
         """Settle finished disk transfers and emit periodic disk I/O logs."""
         if not self._is_kv_manager_v2:
             return
-        kv_cache_manager = self.kv_cache_manager
+        kv_cache_manager = cast(KVCacheManagerV2, self.kv_cache_manager)
         if getattr(kv_cache_manager, "_disk_tier_enabled", False) is not True:
             return
         kv_cache_manager.maintain_host_reserve()

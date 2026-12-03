@@ -1036,7 +1036,11 @@ class _KVCache:
         """
     def prefetch(self, target: CacheLevel) -> bool: ...
     def poll_disk_reads(self, wait: bool = False) -> DiskReadStatus:
-        """FAILED if any page's disk I/O failed, PENDING while a read is in flight, else OK."""
+        """FAILED if any page's disk I/O failed, PENDING while reads are in flight, else OK.
+
+        May return FAILED immediately without waiting for other pending reads even when
+        ``wait=True``; this is not a full drain.
+        """
         ...
     def get_swa_scratch_range(self, layer_group_id: LayerGroupId) -> HalfOpenRange:
         """Block ordinal range this life cycle serves from scratch slots.

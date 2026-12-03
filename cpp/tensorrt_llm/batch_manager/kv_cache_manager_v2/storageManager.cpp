@@ -3058,6 +3058,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         {
             ioPages.reserve(srcPages.size());
             ioTickets.reserve(srcPages.size());
+            mInflightDiskBatches.reserve(mInflightDiskBatches.size() + 1);
         }
         std::size_t submittedIdx = 0;
         for (std::size_t i = 0; i < srcPages.size(); ++i)
@@ -3184,6 +3185,13 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         if (unfenced)
         {
             for (auto const& ticket : pageTickets)
+            {
+                if (ticket)
+                {
+                    static_cast<void>(ticket->wait());
+                }
+            }
+            for (auto const& ticket : reusedTickets)
             {
                 if (ticket)
                 {
@@ -3371,18 +3379,6 @@ void StorageManager::detachFailedPage(SharedPtr<Page> const& page)
     }
 }
 
-void StorageManager::waitForPageIo(Page const& page)
-{
-    if (!mHasDiskLevel || !page.diskIoTicket)
-    {
-        return;
-    }
-    if (page.diskIoTicket->wait() == DiskReadStatus::kFailed)
-    {
-        reapDiskIo();
-    }
-}
-
 void StorageManager::waitForPageIo(Page& page)
 {
     if (!mHasDiskLevel || !page.diskIoTicket)
@@ -3395,6 +3391,9 @@ void StorageManager::waitForPageIo(Page& page)
     }
     else
     {
+        // Mark and detach this page immediately so callers observe ioFailed even if another ticket in the same
+        // DiskBatchRecord is still pending.
+        detachFailedPage(page.sharedFromThis());
         reapDiskIo();
     }
 }
@@ -3646,27 +3645,31 @@ size_t StorageManager::maintainHostReserve()
         if (shortfallWriteBytes > budget)
         {
             anyShortfall = false;
+            uint64_t remainingBudget = budget;
+            bool grantedOversizedPage = false;
             for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
             {
                 if (shortfall[pgIdx] == 0)
                 {
                     continue;
                 }
+                uint64_t const pageBytes = pageBytesByGroup[pgIdx];
+                uint64_t const proportionalBudget = writeBytesByGroup[pgIdx] == 0
+                    ? 0
+                    : static_cast<uint64_t>(std::floor(static_cast<double>(budget)
+                        * static_cast<double>(writeBytesByGroup[pgIdx]) / static_cast<double>(shortfallWriteBytes)));
+                uint64_t const groupBudget = std::min(proportionalBudget, remainingBudget);
                 SlotCount allowed = 0;
+                uint64_t usedBytes = 0;
                 if (!checkRetained)
                 {
-                    allowed = static_cast<SlotCount>(std::floor(static_cast<double>(shortfall[pgIdx])
-                        * static_cast<double>(budget) / static_cast<double>(shortfallWriteBytes)));
+                    allowed = pageBytes == 0 ? shortfall[pgIdx]
+                                             : std::min(shortfall[pgIdx],
+                                                 slotCountValueFromSize(static_cast<size_t>(groupBudget / pageBytes)));
+                    usedBytes = static_cast<uint64_t>(allowed) * pageBytes;
                 }
                 else
                 {
-                    uint64_t const groupBudget = writeBytesByGroup[pgIdx] == 0
-                        ? 0
-                        : static_cast<uint64_t>(
-                            std::floor(static_cast<double>(budget) * static_cast<double>(writeBytesByGroup[pgIdx])
-                                / static_cast<double>(shortfallWriteBytes)));
-                    uint64_t const pageBytes = pageBytesByGroup[pgIdx];
-                    uint64_t usedBytes = 0;
                     auto gen = levelManager.controller.pageGenerator(pgIdx);
                     for (SlotCount seen = 0; seen < shortfall[pgIdx]; ++seen)
                     {
@@ -3684,10 +3687,14 @@ size_t StorageManager::maintainHostReserve()
                         ++allowed;
                     }
                 }
-                if (pendingBytes == 0 && shortfall[pgIdx] > 0)
+                remainingBudget = remainingBudget > usedBytes ? remainingBudget - usedBytes : 0;
+                if (allowed == 0 && pendingBytes == 0 && !grantedOversizedPage && shortfall[pgIdx] > 0)
                 {
-                    // With nothing queued, a cap smaller than a page still lets one page per group make progress.
-                    allowed = std::max(allowed, SlotCount{1});
+                    // With nothing queued, allow at most one oversized page per call across all groups so progress
+                    // cannot stall when maxPendingWriteBytes is smaller than a single page.
+                    allowed = SlotCount{1};
+                    grantedOversizedPage = true;
+                    remainingBudget = 0;
                 }
                 mReserveDeferredPages += static_cast<uint64_t>(shortfall[pgIdx] - allowed);
                 shortfall[pgIdx] = allowed;

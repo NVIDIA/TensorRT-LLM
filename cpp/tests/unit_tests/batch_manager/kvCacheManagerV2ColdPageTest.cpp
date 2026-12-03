@@ -1783,8 +1783,12 @@ protected:
     std::vector<CommittedPage*> commitPrefix(TokenSpan tokens, int numTokens)
     {
         auto source = mManager->createKvCache({}, {}, mNextCacheId++);
-        EXPECT_TRUE(source->resume(reinterpret_cast<CUstream>(mStream)));
-        EXPECT_TRUE(source->resize(numTokens));
+        if (!source->resume(reinterpret_cast<CUstream>(mStream)) || !source->resize(numTokens))
+        {
+            ADD_FAILURE() << "commitPrefix failed to resume or resize source cache";
+            source->close();
+            return {};
+        }
         auto const group = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
         auto const pageBytes = storage().slotSize(group)[PoolIndex{0}];
         auto const pageIndices = source->getBasePageIndices(mLifeCycle);
@@ -1792,7 +1796,8 @@ protected:
         {
             auto const address
                 = std::get<MemAddress>(storage().slotAddress(kHotLevel, group, SlotId{pageIndices[i]}, PoolIndex{0}));
-            EXPECT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(address), kPattern, pageBytes, mStream), cudaSuccess);
+            uint8_t const expected = static_cast<uint8_t>(kPattern + (i & 0x3F));
+            EXPECT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(address), expected, pageBytes, mStream), cudaSuccess);
         }
         source->commit(tokens);
         std::vector<CommittedPage*> pages;
@@ -1866,6 +1871,26 @@ TEST_F(KvCacheManagerV2DiskIoTest, UnfencedPrefetchHoldsNoGpuStreamAndRestoresDa
     storage().flushDiskIo();
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
+    // Poison freed GPU slots before restore so a skipped host->GPU copy cannot pass with stale bytes.
+    {
+        auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+        auto const hotFree = storage().getStatistics(kHotLevel, hotGroup).free;
+        auto const hotPageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
+        auto poisonSlots = storage().newGpuSlots(TypedVec<LifeCycleId, SlotCount>(LifeCycleId{1}, hotFree));
+        for (auto& slot : poisonSlots[mLifeCycle])
+        {
+            slot.readyEvent.synchronize();
+            auto const address
+                = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, slot.slotId(), PoolIndex{0}));
+            ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(address), 0xDD, hotPageBytes, mStream), cudaSuccess);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        for (auto& slot : poisonSlots[mLifeCycle])
+        {
+            storage().releaseSlot(mLifeCycle, kHotLevel, std::move(slot));
+        }
+    }
+
     EXPECT_TRUE(mManager->hasDiskResidentPrefix({}, tokenSpan));
 
     setDiskIoPausedForTesting(true);
@@ -1907,7 +1932,8 @@ TEST_F(KvCacheManagerV2DiskIoTest, UnfencedPrefetchHoldsNoGpuStreamAndRestoresDa
         std::vector<uint8_t> bytes(pageBytes);
         ASSERT_EQ(cudaMemcpy(bytes.data(), reinterpret_cast<void const*>(address), pageBytes, cudaMemcpyDeviceToHost),
             cudaSuccess);
-        EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value == kPattern; }));
+        uint8_t const expected = static_cast<uint8_t>(kPattern + (i & 0x3F));
+        EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [expected](uint8_t value) { return value == expected; }));
     }
     reader->close();
 
@@ -2061,7 +2087,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, MaintainHostReserveCapAndKeepOnReadZeroWriteE
     auto stats = mManager->getAndResetDiskIoStats();
     EXPECT_EQ(stats.reserveEvictedPages, 2u);
     EXPECT_EQ(stats.reserveDeferredPages, static_cast<uint64_t>(shortfall - 2));
-    EXPECT_GT(stats.pendingWriteBytes, 0u);
+    EXPECT_EQ(stats.pendingWriteBytes, disk.maxPendingWriteBytes);
     EXPECT_EQ(mManager->maintainHostReserve(), 0u);
 
     // Unpause and finish refilling the host reserve.
