@@ -21,9 +21,9 @@
 # The two services run as `srun --overlap` steps beside the test step, from the same images as
 # the Kubernetes sidecars, and listen on loopback only. A pyxis/enroot step shares the host
 # network, so the ports are chosen per job from a range and checked to be free instead of using
-# the fixed sidecar ports. Jobs that share a host pick their ports and start their services in
-# turn, under a host-wide lock, and a service counts as ready only while its own step runs and,
-# where the host can tell, a process of this job listens on its port.
+# the fixed sidecar ports. This user's jobs that share a host and its /tmp pick their ports and
+# start their services in turn, under a per-user lock, and a service counts as ready only while
+# its own step runs and, where the host can tell, a process of this job listens on its port.
 #
 # Inputs (environment):
 #   jobWorkspace            job workspace on the shared filesystem; the logs go under it
@@ -32,29 +32,34 @@
 #   MX_SERVICES_ENROOT      1 to import both images to squashfs files first, 0 to let pyxis pull
 #   MX_CONTAINER_DIR        directory of the cached squashfs files (MX_SERVICES_ENROOT=1)
 #   MX_ENROOT_CONFIG_PATH   enroot config directory holding the registry credentials; removed
-#                           once the images are imported (MX_SERVICES_ENROOT=1)
+#                           once the images are imported, and on every earlier exit
+#                           (MX_SERVICES_ENROOT=1)
+#   MX_PORT_LOCK_DIR        directory of the port lock; default: a per-user directory in /tmp
+#   MX_IMPORT_RETRY_DELAY   seconds between failed image import attempts; default 60
 #
-# Outputs (exported): MODEL_EXPRESS_URL, TRTLLM_MX_E2E_REQUIRED, MX_METADATA_PORT.
+# Outputs (exported): MODEL_EXPRESS_URL, TRTLLM_MX_E2E_REQUIRED, MX_METADATA_PORT,
+# MX_WORKER_GRPC_PORT.
 # Logs: $jobWorkspace/model_express_services/{redis,server}.log and ports.env.
 
 mxRedisPid=""
 mxServerPid=""
-mxPortLockFile=/tmp/trtllm-model-express-ports.lock
+mxPortLockDir="${MX_PORT_LOCK_DIR:-/tmp/trtllm-model-express-$(id -u)}"
 
 # A connection to the port succeeds only while something listens on it.
 mx_port_is_free() {
     ! (echo > "/dev/tcp/127.0.0.1/$1") > /dev/null 2>&1
 }
 
-# Takes the host-wide lock that a job holds from picking its ports until its services listen on
-# them, so that two jobs on one host cannot both find a range free before either binds it. Best
+# Takes the lock that a job holds from picking its ports until its services listen on them, so
+# that two jobs on one host cannot both find a range free before either binds it. Only this user
+# can write the lock's directory, so the lock orders this user's jobs that share /tmp. Best
 # effort: without the lock, the ports are still checked to be free.
 mx_port_lock() {
-    (umask 0 && : >> "$mxPortLockFile") 2> /dev/null || true
-    if exec 9>> "$mxPortLockFile"; then
-        flock -w 900 9 || echo "WARNING: could not take $mxPortLockFile; picking ports without it"
+    mkdir -p -m 0700 "$mxPortLockDir" 2> /dev/null || true
+    if [ -O "$mxPortLockDir" ] && exec 9>> "$mxPortLockDir/ports.lock"; then
+        flock -w 900 9 || echo "WARNING: port lock in $mxPortLockDir not taken; going on without it"
     else
-        echo "WARNING: could not open $mxPortLockFile; picking ports without it"
+        echo "WARNING: $mxPortLockDir is not this user's directory; going on without the port lock"
     fi
 }
 
@@ -85,16 +90,22 @@ mx_port_owned_by_job() {
     return 1
 }
 
-# Reserves ten consecutive ports starting at a job-derived base: the Redis port, the server
-# port, and eight ports for the NIXL metadata bases (donor `base`, receiver `base + tp`, each
-# binding one port per rank). The range stays below the Linux ephemeral port range. Call it
-# under mx_port_lock: a range whose Redis and server ports another job holds is skipped.
+# Reserves sixteen consecutive ports starting at a job-derived base:
+#   base       Redis
+#   base+1     the ModelExpress server
+#   base+2-9   the NIXL metadata bases (MX_METADATA_PORT): donor `base+2`, receiver
+#              `base+2 + tp`, each binding one port per rank
+#   base+10-15 the worker gRPC ports (MX_WORKER_GRPC_PORT): each donor GPU serves its tensor
+#              manifest on `base+10 + device index`
+# Every block ends below 28672, where the 4096-port window that other CI tests probe below the
+# default ephemeral range starts when CONTAINER_PORT_START is unset. Call it under mx_port_lock:
+# a block whose Redis and server ports another job holds is skipped.
 mx_pick_ports() {
     local attempt offset candidate ok
     for attempt in $(seq 0 49); do
-        candidate=$((10000 + ((${SLURM_JOB_ID:-0} + attempt) % 2000) * 10))
+        candidate=$((10000 + ((${SLURM_JOB_ID:-0} + attempt) % 1000) * 16))
         ok=1
-        for offset in $(seq 0 9); do
+        for offset in $(seq 0 15); do
             if ! mx_port_is_free $((candidate + offset)); then
                 ok=0
                 break
@@ -104,6 +115,7 @@ mx_pick_ports() {
             mxRedisPort=$candidate
             mxServerPort=$((candidate + 1))
             mxNixlPort=$((candidate + 2))
+            mxWorkerGrpcPort=$((candidate + 10))
             return 0
         fi
     done
@@ -111,14 +123,19 @@ mx_pick_ports() {
     return 1
 }
 
-# Imports a docker image to a squashfs file; a file that is already there is reused.
+# Imports a docker image to a squashfs file; a file that is already there is reused. As in the
+# srun prologue's `importContainerWithRetries` (jenkins/L0_Test.groovy), the layers unpack in a
+# job-private `.enroot-import.*` directory under this user's ENROOT_DATA_PATH, or under /tmp,
+# which keeps the import away from directories that the prolog of a new job can chown to another
+# user, and the same stale-directory sweep covers both.
 mx_import_image() {
     local uri=$1
     local output=$2
     local maxAttempts=3
+    local delay=${MX_IMPORT_RETRY_DELAY:-60}
     local attempt=1
     local tmpFile="${output}.${SLURM_JOB_ID:-0}.tmp"
-    local tmpDir
+    local importBase tmpDir
 
     mkdir -p "$(dirname "$output")"
     # Best-effort lock so racing jobs do not all import the same image.
@@ -131,25 +148,35 @@ mx_import_image() {
         return 0
     fi
 
-    # A job-private unpack directory keeps the import away from directories that the prolog of
-    # a new job can chown to another user.
-    tmpDir=$(mktemp -d "/tmp/.enroot-import-mx.XXXXXX")
+    importBase=$(enroot info 2> /dev/null | sed -n 's/^[[:space:]]*ENROOT_DATA_PATH=//p' || true)
+    if [ -z "$importBase" ] || [ ! -O "$importBase" ] || [ ! -w "$importBase" ]; then
+        importBase=/tmp
+    fi
+    # Remove directories left behind by killed imports: ours, last changed more than a day ago.
+    find "$importBase" -mindepth 1 -maxdepth 1 -type d -name '.enroot-import.*' -user "$(id -u)" \
+        -mmin +1440 -exec rm -rf {} + 2> /dev/null || true
+    tmpDir=$(mktemp -d "$importBase/.enroot-import.XXXXXX")
+    # This runs in the subshell of `$(mx_resolve_image ...)`, so the trap is that subshell's own.
+    # The paths are expanded now, because the locals are gone when the trap fires.
+    trap "rm -rf '$tmpDir' '$tmpFile'" EXIT
     rm -f "$tmpFile"
     until ENROOT_CONFIG_PATH="$MX_ENROOT_CONFIG_PATH" ENROOT_TEMP_PATH="$tmpDir" \
         enroot import -o "$tmpFile" -- "docker://$uri"; do
         if [ "$attempt" -ge "$maxAttempts" ]; then
             echo "enroot import of $uri failed after $maxAttempts attempts"
             rm -rf "$tmpFile" "$tmpDir"
+            trap - EXIT
             flock -u 8 || true
             return 1
         fi
-        echo "enroot import of $uri failed (attempt $attempt of $maxAttempts). Retrying in 60s..."
+        echo "enroot import of $uri failed (attempt $attempt of $maxAttempts), next in ${delay}s"
         rm -f "$tmpFile"
-        sleep 60
+        sleep "$delay"
         attempt=$((attempt + 1))
     done
     rm -rf "$tmpDir"
     mv -f "$tmpFile" "$output"
+    trap - EXIT
     flock -u 8 || true
 }
 
@@ -216,6 +243,10 @@ mx_services_start() {
     local redisImage serverImage
     mkdir -p "$logDir"
 
+    if [ "${MX_SERVICES_ENROOT:-0}" = "1" ]; then
+        # The registry credentials go away on every exit path, a failed import included.
+        trap 'rm -rf "$MX_ENROOT_CONFIG_PATH"' EXIT
+    fi
     redisImage=$(mx_resolve_image "$MX_REDIS_IMAGE")
     serverImage=$(mx_resolve_image "$MX_SERVER_IMAGE")
     if [ "${MX_SERVICES_ENROOT:-0}" = "1" ]; then
@@ -251,9 +282,11 @@ mx_services_start() {
     export MODEL_EXPRESS_URL="http://127.0.0.1:$mxServerPort"
     export TRTLLM_MX_E2E_REQUIRED=1
     export MX_METADATA_PORT="$mxNixlPort"
+    export MX_WORKER_GRPC_PORT="$mxWorkerGrpcPort"
     {
         echo "MODEL_EXPRESS_URL=$MODEL_EXPRESS_URL"
         echo "MX_METADATA_PORT=$MX_METADATA_PORT"
+        echo "MX_WORKER_GRPC_PORT=$MX_WORKER_GRPC_PORT"
         echo "REDIS_PORT=$mxRedisPort"
     } > "$logDir/ports.env"
 }
