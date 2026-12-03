@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for the FP8 target's attention entries other than `thop_attention`: every
 certified cell against the entry's `reference` over the engine's paged state, plus the TP index
-split, captured stores, kernels without cells, the call sites and the FP8 KV range probe."""
+split, captured stores, kernels without cells, the call sites, which kernel `_sparse_gqa` takes
+for decode rows and the FP8 KV range probe."""
 
 import math
 import types
@@ -17,6 +18,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
     triton_qsa_generation_token_mapping,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (  # noqa: E501
     qsa_topk_expand_decode as family_op,
 )
@@ -31,6 +33,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention import (  # noqa: E501
     qsa_index_scores_groups_cute__decode as _igc,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention import (  # noqa: E501
+    qsa_sparse_gqa_grouped_cute__decode as _sgg_mod,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention import (  # noqa: E501
     qsa_sparse_gqa_rowtile__prefill as _module,
@@ -2288,6 +2293,212 @@ _SITE_CASES = [
 def test_call_sites(check, case, monkeypatch) -> None:
     """What the target's call sites hand the entries beyond a cell."""
     check(case, monkeypatch)
+
+
+# ---- which kernel `_sparse_gqa` takes for decode rows --------------------------------------
+
+_DSP_HQ, _DSP_HK, _DSP_D = 2, 1, 8
+
+
+class _StubKernel:
+    """A decode kernel that serves every call, records `(name, rows[, rows_per_request])` and
+    returns zeros."""
+
+    def __init__(self, name, log):
+        self._name, self._log = name, log
+
+    def serves(self, *args):
+        return True
+
+    def __call__(self, q, *args):
+        rpr = (args[7],) if self._name == "grouped" else ()
+        self._log.append((self._name, q.shape[0], *rpr))
+        return torch.zeros(q.shape, dtype=q.dtype)
+
+
+def _stub_decode_kernels(monkeypatch) -> list:
+    log: list = []
+    monkeypatch.setattr(M, "qsa_sparse_gqa_grouped_cute", _StubKernel("grouped", log))
+    monkeypatch.setattr(M, "qsa_sparse_gqa_splitk_cute", _StubKernel("splitk", log))
+    monkeypatch.setattr(M, "warm_decode_buckets", lambda **kw: None)
+
+    def context(q, **kw):
+        log.append(("context", q.shape[0]))
+        return torch.zeros(q.shape, dtype=q.dtype)
+
+    monkeypatch.setattr(M, "qsa_paged_sparse_gqa", context)
+    return log
+
+
+def _dsp_core():
+    kv = SimpleNamespace(
+        k=torch.empty(1, _DSP_HK, 32, _DSP_D, dtype=torch.float8_e4m3fn),
+        v=torch.empty(1, _DSP_HK, 32, _DSP_D, dtype=torch.float8_e4m3fn),
+        k_scale=None,
+    )
+    core = SimpleNamespace(
+        heads_q=_DSP_HQ,
+        heads_kv=_DSP_HK,
+        head_dim=_DSP_D,
+        qkv_width=(_DSP_HQ + 2 * _DSP_HK) * _DSP_D,
+        q_width=_DSP_HQ * _DSP_D,
+        token_topk=8,
+        compress_ratio=4,
+        softmax_scale=1.0,
+        _bound=SimpleNamespace(pools=SimpleNamespace(kv=[kv], index_cache=[None])),
+    )
+    return core, kv
+
+
+_DSP_CASES = [
+    pytest.param(32, 3, [("grouped", 96, 3)], id="32 requests x 3 rows: grouped"),
+    pytest.param(64, 4, [("grouped", 256, 4)], id="64 requests x 4 rows: grouped"),
+    pytest.param(31, 3, [("splitk", 93)], id="31 requests x 3 rows: split-K"),
+    pytest.param(40, 1, [("splitk", 40)], id="one row a request: split-K"),
+]
+
+
+@pytest.mark.parametrize("requests, rpr, want", _DSP_CASES)
+def test_sparse_gqa_decode_dispatch(requests, rpr, want, monkeypatch) -> None:
+    """Request-grouped from `_GROUPED_DECODE_MIN_REQUESTS` requests of more than one row each."""
+    log = _stub_decode_kernels(monkeypatch)
+    core, kv = _dsp_core()
+    rows = requests * rpr
+    q = torch.zeros(rows, _DSP_HQ, _DSP_D, dtype=torch.bfloat16)
+    sel = torch.zeros(rows, 11, dtype=torch.int32)
+    req = torch.arange(requests, dtype=torch.int32).repeat_interleave(rpr)
+    M._sparse_gqa(core, kv, q, None, sel, req, 32, None, rows_per_request=rpr)
+    assert log == want
+
+
+@pytest.mark.parametrize("requests, rpr, want", _DSP_CASES)
+def test_mixed_step_generation_rows_dispatch(requests, rpr, want, monkeypatch) -> None:
+    """`PrefillTarget._attention_core` on a step with context rows: the context rows take the
+    prefill entry, the generation rows `predicted_tokens_per_seq` a request as a decode step's."""
+    log = _stub_decode_kernels(monkeypatch)
+    for name in ("_index_plane", "_store_kv", "_score_and_select"):
+        monkeypatch.setattr(M, name, lambda *a, **k: None)
+    monkeypatch.setattr(M, "_attn_in_heads", lambda core, proj: (None, None, None))
+    monkeypatch.setattr(M, "_index_query", lambda core, scratch: scratch)
+    core, _ = _dsp_core()
+    num_ctx = 5
+    rows = num_ctx + requests * rpr
+    req = torch.cat(
+        [torch.tensor([0, 0, 1, 1, 1]), 2 + torch.arange(requests).repeat_interleave(rpr)]
+    ).to(torch.int32)
+    logical = torch.arange(rows, dtype=torch.int64)
+    step = SimpleNamespace(
+        qsa=(req, logical, None, None, None, None, None, 32, None, True),
+        num_tokens=rows,
+        stage=False,
+        attn={"num_ctx_tokens": num_ctx, "predicted_tokens_per_seq": rpr},
+        rowtile_groups=None,
+        fp8_pages=None,
+        gen_order=None,
+        sel_cuts=None,
+    )
+    target = SimpleNamespace(
+        core=core, _layers=[None], _step=step, _kv_probe=None, _split_context_rows=lambda n: False
+    )
+    proj = torch.zeros(rows, core.qkv_width + 16, dtype=torch.bfloat16)
+    attn_out = torch.ones(rows + 3, core.q_width, dtype=torch.bfloat16)
+    M.PrefillTarget._attention_core(
+        target, proj, torch.empty(rows, core.qkv_width, dtype=torch.bfloat16),
+        torch.zeros(rows, 4), attn_out, 0,
+    )  # fmt: skip
+    assert log == [("context", num_ctx)] + want
+    assert not bool(attn_out.any())
+
+
+@pytest.mark.parametrize("requests, rpr, want", _DSP_CASES)
+def test_draft_extend_generation_rows_dispatch(requests, rpr, want, monkeypatch) -> None:
+    """`_draft_extend_query_rows`: each context request's last row split-K, the generation rows
+    `rows_per_request` a request as a decode step's, in one launch with the context rows when the
+    grouped kernel does not take them."""
+    log = _stub_decode_kernels(monkeypatch)
+    monkeypatch.setattr(M, "qsa_paged_index_scores", lambda **kw: None)
+    monkeypatch.setattr(M, "_selection", lambda *a, **k: None)
+    core, kv = _dsp_core()
+    ctx_lens = [3, 4]
+    num_ctx, num_contexts = sum(ctx_lens), len(ctx_lens)
+    rows = num_ctx + requests * rpr
+    zeros = torch.zeros(rows, dtype=torch.int32)
+    md = SimpleNamespace(
+        num_contexts=num_contexts,
+        seq_lens_cuda=torch.tensor(ctx_lens + [rpr] * requests, dtype=torch.int32),
+        qsa_logical_positions=torch.arange(rows, dtype=torch.int64),
+        qsa_req_idx_per_token=torch.cat(
+            [torch.tensor([0] * 3 + [1] * 4), 2 + torch.arange(requests).repeat_interleave(rpr)]
+        ).to(torch.int32),
+        qsa_block_table=None,
+        tokens_per_block=32,
+        qsa_visible_blocks=zeros,
+        qsa_sequence_lengths=zeros,
+        qsa_topk_indices=torch.zeros(rows, 2, dtype=torch.int32),
+        qsa_topk_row_starts=zeros,
+    )
+    target = SimpleNamespace(core=core)
+    draft = SimpleNamespace(index_cache=None, kv=kv)
+    qkv = torch.zeros(rows, core.qkv_width, dtype=torch.bfloat16)
+    out, query = M.PrefillTarget._draft_extend_query_rows(
+        target, md, draft, qkv, torch.zeros(rows, 4), num_ctx, rows, rpr
+    )
+    n = num_contexts + requests * rpr
+    assert out.shape == (n, core.q_width) and query.tolist() == [2, 6] + list(range(num_ctx, rows))
+    if want[0][0] == "grouped":
+        assert log == [("splitk", num_contexts)] + want
+    else:
+        assert log == [("splitk", n)]
+
+
+@pytest.mark.skipif(
+    not archs.fast_path("qsa_grouped_decode", torch.cuda.get_device_capability()),
+    reason="the request-grouped kernel launches on SM103 / SM107 only",
+)
+def test_mixed_step_generation_rows_take_the_grouped_kernel(monkeypatch) -> None:
+    """A mixed step's generation rows (a row slice of the step's packed q and selection, ungated)
+    after a decode step's gated call of the geometry: `_sparse_gqa` takes the grouped kernel,
+    which compiles nothing more, within the band of the reference and of the split-K entry."""
+    monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
+    monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
+    spec = _sgg_mod._grouped(_sgg_mod._TEP2, 40, step=400, **_sgg_mod._TEP2_ROW)
+    rpr, seed = spec["rows_per_request"], 6100
+    args = _sgc_build(spec, seed)
+    args["selected_tokens"].copy_(_sgg_selection(spec, seed + 5))
+    _sgg_op(**args, rows_per_request=rpr)  # the decode step's first (gated) call
+    compiled = set(_sgg_mod._COMPILED)
+    q, sel = args["q"], args["selected_tokens"]
+    rows, ctx, hq, kv_heads = q.shape[0], 7, spec["q_heads"], spec["kv_heads"]
+    # The step's packed rows `[q | k | v]`, context rows first.
+    packed = torch.zeros(ctx + rows, hq + 2 * kv_heads, q.shape[2], device=DEV, dtype=q.dtype)
+    packed[ctx:, :hq] = q
+    q_gen = packed[ctx:, :hq]
+    assert q_gen.stride() == q.stride(), "the decode call's geometry"
+    wide = torch.full((ctx + rows, sel.shape[1]), -1, dtype=torch.int32, device=DEV)
+    wide[ctx:] = sel
+    sel_gen = wide[ctx:]
+    taken = []
+    grouped = M.qsa_sparse_gqa_grouped_cute
+
+    class _Spy:
+        serves = staticmethod(grouped.serves)
+
+        def __call__(self, *a, **k):
+            taken.append(a[0].shape[0])
+            return grouped(*a, **k)
+
+    monkeypatch.setattr(M, "qsa_sparse_gqa_grouped_cute", _Spy())
+    core = SimpleNamespace(softmax_scale=args["softmax_scale"], compress_ratio=4)
+    kv = SimpleNamespace(k=args["k_cache"], v=args["v_cache"], k_scale=None)
+    block_table, tpb = args["block_table"], args["tokens_per_block"]
+    req = args["request_indices"]
+    out = M._sparse_gqa(core, kv, q_gen, block_table, sel_gen, req, tpb, None, rows_per_request=rpr)
+    assert taken == [rows]
+    assert set(_sgg_mod._COMPILED) == compiled, "the ungated call compiled a kernel"
+    ungated = {k_: v for k_, v in args.items() if k_ != "output_gate"}
+    ungated.update(q=q_gen, selected_tokens=sel_gen)
+    _gqa_compare(out, _sgg_op.reference(**ungated, rows_per_request=rpr))
+    _gqa_compare(out, _sgc_op(**ungated))
 
 
 # ---- the FP8 KV range probe (`TRTLLM_MODELING_V2_VALIDATE` over an fp8 pool) ----------------
