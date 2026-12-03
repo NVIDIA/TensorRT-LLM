@@ -315,6 +315,8 @@ class TestActionJson:
             action_json=action_json,
             image_path=None,
             video_path=None,
+            enable_audio=False,
+            output_type="video",
             raw_action_dim=None,
             domain_name=None,
             domain_id=None,
