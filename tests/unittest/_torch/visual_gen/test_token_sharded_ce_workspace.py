@@ -139,7 +139,7 @@ def test_workspace_recovers_before_next_boundary(recoverable):
         workspace.done(1)
         assert ce.events[-3:] == ["recover", ("open", ((1, 1),)), "completion fence"]
     else:
-        with pytest.raises(ws.CeUnavailableError, match="could not recover"):
+        with pytest.raises(ws.CeRestartRequiredError, match="could not recover"):
             workspace.open(1, [(1, 1)])
         assert ce.events[-1] == "recover"
         assert not any(workspace._in_flight)
@@ -200,6 +200,172 @@ def test_workspace_boundary_preserves_interrupt_when_reset_fails(
     assert caught.value is interruption
     assert not any(workspace._in_flight)
     assert workspace._boundary is None and workspace._needs_recovery
+
+
+def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace: ws.CeWorkspace):
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_tp as tp_module
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import CeGatherState
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
+        CeReduceScatterState,
+    )
+
+    monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    state_type = CeGatherState if protocol == "gather" else CeReduceScatterState
+    state = state_type(object(), "workspace-test")
+    state.transport, state.ce, state.pool = workspace, workspace.ce, workspace.pool
+    state._probed = state.effective = True
+    monkeypatch.setattr(state_type, "_registry", {state.group_name: state})
+    tp = tp_module.TokenShardedTP.__new__(tp_module.TokenShardedTP)
+    tp.group_name = state.group_name
+    tp.gather_mode = "copy_engine" if protocol == "gather" else "nccl"
+    tp.reduce_scatter_mode = "copy_engine" if protocol == "reduce_scatter" else "nccl"
+    tp._ce_state = state if protocol == "gather" else None
+    tp._rs_state = state if protocol == "reduce_scatter" else None
+    return tp, state
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch, protocol: str):
+    workspace, ce = _workspace()
+    tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    workspace.open(0, [])
+    workspace.reset()
+    ce.recoverable = False
+    # prepare() drains before the fused op's fallback handlers run.
+    with pytest.raises(ws.CeRestartRequiredError, match="restart the process group") as caught:
+        state.prepare(SimpleNamespace(local_rows=4))
+    assert not isinstance(caught.value, Exception)
+    assert ce.events.count("recover") == 1
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("fatal workspaces must not enter another collective or release their pool")
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", unexpected)
+    monkeypatch.setattr(ce, "close", unexpected)
+    for retry in (lambda: state.prepare(None), lambda: tp.before_forward(None, ()), tp.close):
+        with pytest.raises(ws.CeRestartRequiredError, match="restart the process group"):
+            retry()
+    assert not ce.pool.released and ce.events.count("recover") == 1
+
+
+@pytest.mark.parametrize(
+    "failure_at", ["agreement", "agreement_interrupt", "recovery", "interrupt"]
+)
+def test_failed_recovery_cannot_be_retried(monkeypatch: pytest.MonkeyPatch, failure_at: str):
+    workspace, ce = _workspace()
+    workspace.open(0, [])
+    workspace.reset()
+    error = (
+        KeyboardInterrupt("recovery interrupted")
+        if failure_at.endswith("interrupt")
+        else RuntimeError("control timeout or unmatched CE signal")
+    )
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise error
+
+    if failure_at.startswith("agreement"):
+        monkeypatch.setattr(ws.dist, "all_gather_object", fail)
+    else:
+        monkeypatch.setattr(ce, "ready", fail)
+    if failure_at.endswith("interrupt"):
+        with pytest.raises(KeyboardInterrupt) as caught:
+            workspace.drain()
+        assert caught.value is error
+    else:
+        with pytest.raises(ws.CeRestartRequiredError):
+            workspace.drain()
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("fatal recovery must never retry control or device collectives")
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", unexpected)
+    monkeypatch.setattr(ce, "ready", unexpected)
+    with pytest.raises(ws.CeRestartRequiredError):
+        workspace.drain()
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_tp_close_retries_refused_release(monkeypatch: pytest.MonkeyPatch, protocol: str):
+    workspace, ce = _workspace()
+    tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    if protocol == "reduce_scatter":
+        # Gather may close successfully before reduce-scatter refuses its release.
+        gather_workspace, gather_ce = _workspace()
+        gather_tp, gather_state = _tp_with_workspace(monkeypatch, "gather", gather_workspace)
+        tp._ce_state = gather_state
+    workspace.open(0, [])
+    with pytest.raises(RuntimeError, match="in flight"):
+        tp.close()
+    if protocol == "reduce_scatter":
+        assert tp._ce_state is None and gather_ce.pool.released
+    assert (tp._ce_state if protocol == "gather" else tp._rs_state) is state
+    assert type(state).get(state.group_name) is state
+    assert not ce.pool.released
+    workspace.reset()
+    tp.close()
+    tp.close()
+    assert tp._ce_state is tp._rs_state is None
+    assert state._closed and ce.pool.released
+    with pytest.raises(KeyError):
+        type(state).get(state.group_name)
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+@pytest.mark.parametrize("outcome", ["recover", "refuse", "mixed"])
+def test_model_checks_recovery_before_cached_graph_replay(
+    monkeypatch: pytest.MonkeyPatch, protocol: str, outcome: str
+):
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_modules, token_sharded_tp
+
+    workspace, ce = _workspace()
+    tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    monkeypatch.setattr(token_sharded_tp.TokenShardedTP, "from_model_config", lambda config: tp)
+    monkeypatch.setattr(token_sharded_modules, "convert_to_token_sharded_tp", lambda *args: None)
+    model = BaseDiffusionModel.__new__(BaseDiffusionModel)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True))
+    model._apply_tp_layout()
+
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    tensor, static = torch.ones(4), torch.zeros(4)
+    key = runner.get_graph_key(tensor)
+    runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))
+    runner.static_inputs[key] = ([static], {})
+    runner.graph_outputs[key] = static
+    model.forward = runner.wrap(lambda x: pytest.fail("expected a graph cache hit"))
+    assert model(tensor) is static
+    assert ce.events[-1] == "replay" and torch.equal(static, tensor)
+
+    # An uncached/eager call interrupts while the old graph remains available.
+    workspace.open(0, [])
+    workspace.reset()
+    ce.recoverable = outcome == "recover"
+    if outcome == "mixed":
+
+        def mixed(states: list, local: ws._WorkspaceState, group: object) -> None:
+            states[:] = [local, local._replace(needs_recovery=False)]
+
+        monkeypatch.setattr(ws.dist, "all_gather_object", mixed)
+    tensor.fill_(2)
+    if outcome == "recover":
+        model(tensor)
+        assert ce.events[-2:] == ["recover", "replay"]
+        assert torch.equal(static, tensor)
+        tp.close()
+    else:
+        with pytest.raises(ws.CeRestartRequiredError):
+            model(tensor)
+        assert ce.events.count("replay") == 1
+        assert ce.events[-1] == ("recover" if outcome == "refuse" else "interrupted")
+        assert torch.equal(static, torch.ones(4))  # no input copy submitted either
 
 
 @pytest.mark.parametrize("path", ["gather", "shared_gather", "reduce_scatter"])
@@ -458,7 +624,7 @@ def test_workspace_close_recovers_eager_work(monkeypatch, recoverable):
     if recoverable:
         workspace.close()
     else:
-        with pytest.raises(ws.CeUnavailableError, match="could not recover"):
+        with pytest.raises(ws.CeRestartRequiredError, match="could not recover"):
             workspace.close()
     assert "recover" in ce.events
     assert ce.pool.released == recoverable
@@ -534,17 +700,21 @@ def _exercise_collective_drain(rank: int, control_group: ws.dist.ProcessGroup) -
                 with pytest.raises(RuntimeError, match="in flight"):
                     workspace.drain()
             elif outcome == "close":
-                with pytest.raises(RuntimeError, match="different lifecycle operations"):
+                with pytest.raises(
+                    ws.CeRestartRequiredError, match="different lifecycle operations"
+                ):
                     if rank == 0:
                         workspace.drain()
                     else:
                         workspace.close()
             elif outcome in ("mixed", "capture"):
-                with pytest.raises(RuntimeError, match="restart the process group") as caught:
+                with pytest.raises(
+                    ws.CeRestartRequiredError, match="restart the process group"
+                ) as caught:
                     workspace.drain()
                 assert not isinstance(caught.value, ws.CeUnavailableError)
             elif outcome == "refuse":
-                with pytest.raises(ws.CeUnavailableError, match="could not recover"):
+                with pytest.raises(ws.CeRestartRequiredError, match="could not recover"):
                     workspace.drain()
             else:
                 workspace.drain()
@@ -626,7 +796,7 @@ def _collective_shutdown_worker(rank: int, rendezvous: str) -> None:
                     with pytest.raises(RuntimeError, match="in flight"):
                         workspace.close()
                 elif peer_state in ("eager", "idle"):
-                    with pytest.raises(ws.CeUnavailableError, match="inconsistent"):
+                    with pytest.raises(ws.CeRestartRequiredError, match="inconsistent"):
                         workspace.close()
                 else:
                     workspace.close()
