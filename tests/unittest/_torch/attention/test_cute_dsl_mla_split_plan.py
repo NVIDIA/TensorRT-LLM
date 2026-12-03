@@ -293,15 +293,14 @@ def _plan_runner_forward_factory(batch_size: int, seq_len_q: int, num_heads: int
 
 
 def _assert_matches_unsplit(out, ref_out, stats, ref_stats):
+    """Compare output and softmax statistics for nonempty KV requests."""
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
     log_partition = stats[:, :, 0] + stats[:, :, 1].log()
     ref_log_partition = ref_stats[:, :, 0] + ref_stats[:, :, 1].log()
-    finite = torch.isfinite(ref_log_partition)
-    assert torch.equal(torch.isfinite(log_partition), finite)
-    torch.testing.assert_close(
-        log_partition[finite], ref_log_partition[finite], rtol=1e-4, atol=1e-4
-    )
+    assert torch.isfinite(log_partition).all(), "Split log partitions must be finite"
+    assert torch.isfinite(ref_log_partition).all(), "Unsplit log partitions must be finite"
+    torch.testing.assert_close(log_partition, ref_log_partition, rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize(
