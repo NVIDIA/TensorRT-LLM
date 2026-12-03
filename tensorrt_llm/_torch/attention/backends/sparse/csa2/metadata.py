@@ -2761,15 +2761,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         plan = self._csa2_steady_refresh
         if plan is None or plan[0] != key:
-            targets, sources, published_copies = [], [], []
+            new_targets: list[torch.Tensor] = []
+            new_sources: list[torch.Tensor] = []
+            published_copies: list[bool] = []
 
             def refresh(target, spec, published=None):
                 source = (
                     manager.batch_page_table(spec, page_count) if published is None else published
                 )
                 if target.data_ptr() != source.data_ptr() or target.stride() != source.stride():
-                    targets.append(target)
-                    sources.append(source)
+                    new_targets.append(target)
+                    new_sources.append(source)
                     published_copies.append(published is not None)
 
             for owner, table in self.csa2_global_page_tables.items():
@@ -2777,7 +2779,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             for owner, batch in self._csa2_compression.items():
                 refresh(batch.kv_page_table, (owner, CSA2CacheRole.COMPRESSOR_KV))
                 refresh(batch.score_page_table, (owner, CSA2CacheRole.COMPRESSOR_SCORE))
-            owner_count = len(targets)
+            owner_count = len(new_targets)
             for layer, table in self._csa2_swa_page_tables.items():
                 refresh(
                     table,
@@ -2785,20 +2787,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     None if published_swa is None else published_swa[manager.layer_offsets[layer]],
                 )
             descriptors = None
-            if targets and targets[0].is_cuda and kernel.dsl_available():
+            if new_targets and new_targets[0].is_cuda and kernel.dsl_available():
                 descriptors = [
-                    kernel.table_copy_descriptor(*pair) for pair in zip(targets, sources)
+                    kernel.table_copy_descriptor(*pair) for pair in zip(new_targets, new_sources)
                 ]
             # The last element: columns past which every target holds BAD_PAGE_INDEX, or None
             # while unknown or when a published SWA table (tracked elsewhere) is copied.
             plan = self._csa2_steady_refresh = [
                 key,
-                targets,
-                sources,
+                new_targets,
+                new_sources,
                 descriptors,
-                max((target.shape[0] for target in targets), default=0),
+                max((target.shape[0] for target in new_targets), default=0),
                 any(published_copies),
-                tuple(targets[owner_count:]),
+                tuple(new_targets[owner_count:]),
                 None,
             ]
         _, targets, sources, descriptors, max_rows, copies_published, swa_targets, copied = plan
