@@ -2258,6 +2258,7 @@ def _bounce_aux_write_meta(aux_task, rid):
         agent_generation=0,
         expected_transfers=1,
         meta_type=transfer_mod.WriteMetaType.AUX,
+        requires_destination_drain=True,
     )
 
 
@@ -2282,7 +2283,9 @@ def _bounce_publication(rid: int, *, rank: int = 0, aux: bool = False) -> transf
     )
 
 
-def _make_one_writer_bounce_rx(rid: int, *, aux: bool) -> tuple[_ReceiverProbe, RxSession]:
+def _make_one_writer_bounce_rx(
+    rid: int, *, aux: bool, aux_buffer=None
+) -> tuple[_ReceiverProbe, RxSession]:
     receiver = _make_bounce_receiver_probe()
     schedule_style = (
         DisaggScheduleStyle.GENERATION_FIRST if aux else DisaggScheduleStyle.CONTEXT_FIRST
@@ -2291,6 +2294,7 @@ def _make_one_writer_bounce_rx(rid: int, *, aux: bool) -> tuple[_ReceiverProbe, 
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, schedule_style=schedule_style),
         receiver=receiver,
+        aux_buffer=aux_buffer,
     )
     session.receive(_sole_piece())
     _publish_report_tokens(session, ranks=(0,))
@@ -2475,9 +2479,16 @@ def test_aux_worker_reports_failure_when_routed_cancel_wins_admission(monkeypatc
     sender._submit_transfer = cancel_then_refuse
     sender._deliver_aux_to_agent(_bounce_aux_write_meta(aux_task, rid))
 
-    dealer.send.assert_called_once_with(
-        transfer_mod._make_aux_result_msg(0, rid, AgentResult.FAILED)
-    )
+    settlement = transfer_mod._make_aux_result_msg(0, rid, AgentResult.NOT_SUBMITTED)
+    dealer.send.assert_called_once_with(settlement)
+    aux_buffer = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
+    receiver, session = _make_one_writer_bounce_rx(rid, aux=True, aux_buffer=aux_buffer)
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    assert session.cancel()
+    assert not session.close()
+    Receiver._process_aux_agent_result(receiver, b"", settlement)
+    assert session.close()
+    assert aux_buffer.alloc_slot().id == 0
     queued = [
         item[1] for item in list(sender._send_task_queues[0].queue) if isinstance(item, tuple)
     ]
@@ -5311,6 +5322,61 @@ def test_held_bounce_aux_defers_its_peers_kv_settlement_until_drained(monkeypatc
     deliver()
     assert _closes_reusably(session, rid)
     assert ctx._kv_settled_peer_ranks == {0}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("drained_on_first_poll", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_bounce_aux_failure_releases_slot_only_after_writer_drain(
+    monkeypatch, drained_on_first_poll, cancelled
+):
+    rid = 502
+    sender, ctx = _make_bounce_ctx(rid, aux=True)
+    sender._agent = Mock(bounce_enabled=True)
+    status = sender._agent.submit_transfer_requests.return_value
+    status.wait.return_value = False
+    status.wait_for_bounce_scatter_drain.return_value = drained_on_first_poll
+    dealer = _capture_bounce_results(sender, monkeypatch)
+    request = Mock(op=transfer_mod.TransferOp.WRITE)
+    monkeypatch.setattr(transfer_mod.Sender, "_make_agent_request", lambda *_a, **_k: request)
+
+    aux_buffer = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
+    free_slot = Mock(wraps=aux_buffer.free_slot)
+    monkeypatch.setattr(aux_buffer, "free_slot", free_slot)
+    receiver, session = _make_one_writer_bounce_rx(rid, aux=True, aux_buffer=aux_buffer)
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    if cancelled:
+        assert session.cancel()
+    session.process_aux_agent_result(0, AgentResult.FAILED)
+    session.process_session_quiesced(0)
+    assert not session.resources_drained()
+    assert not session.close()
+    free_slot.assert_not_called()
+    with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
+        aux_buffer.alloc_slot()
+
+    sender._deliver_aux_to_agent(_bounce_aux_write_meta(ctx.send_aux(), rid))
+    if not drained_on_first_poll:
+        sender._poll_in_doubt_transfers(0)
+        dealer.send.assert_not_called()
+        assert not session.close()
+        status.wait_for_bounce_scatter_drain.return_value = True
+    sender._poll_in_doubt_transfers(0)
+    settlement = transfer_mod._make_aux_result_msg(0, rid, AgentResult.FAILED_QUIESCED)
+    dealer.send.assert_called_once_with(settlement)
+    session.process_aux_agent_result(1, AgentResult.FAILED_QUIESCED)
+    assert not session.close()
+    Receiver._process_aux_agent_result(receiver, b"", settlement)
+    assert session.status == (SessionStatus.CANCELLED if cancelled else SessionStatus.ERROR)
+    assert session.resources_drained()
+    assert session.close()
+    assert aux_buffer.alloc_slot().id == 0
+    Receiver._process_aux_agent_result(receiver, b"", settlement)
+    assert session.close()
+    free_slot.assert_called_once_with(0)
+    with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
+        aux_buffer.alloc_slot()
+    assert receiver.clear_count == 1
 
 
 @pytest.mark.cpu_only
