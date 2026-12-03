@@ -5601,9 +5601,11 @@ def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
         pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
     monkeypatch.setattr(megamoe_op, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
-    monkeypatch.setattr(
-        megamoe_op, "MegaMoeSymmMemProvider", lambda **kwargs: SimpleNamespace(**kwargs)
-    )
+
+    def make_provider(**kwargs):
+        return SimpleNamespace(**kwargs, _buf=torch.empty(1, dtype=torch.uint8, device="cpu"))
+
+    monkeypatch.setattr(megamoe_op, "MegaMoeSymmMemProvider", make_provider)
     layout = dict(
         process_group=SimpleNamespace(group_name="ep"),
         world_size=4,
