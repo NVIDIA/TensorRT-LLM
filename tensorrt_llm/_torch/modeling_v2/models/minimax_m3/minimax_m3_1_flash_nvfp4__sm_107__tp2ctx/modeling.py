@@ -5344,6 +5344,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
         )
         # The NCCL window probe runs after weight load (setup_aliases): __init__ runs on the meta device.
         self._m31_probe_mapping = model_config.mapping
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(
         self,

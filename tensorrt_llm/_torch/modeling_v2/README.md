@@ -307,6 +307,11 @@ if its model declares `support_mm_disagg`.
 The Qwen composites encode their own media and reject attached embeddings during
 prefill. M-RoPE positions alone require no encoder. Generation-only requests
 skip encoder checks. Admission reads `ModelConfig.has_local_mm_encoder` for the worker.
+Nothing sets it: a multimodal model class has a local encoder unless the worker sets
+`disable_mm_encoder`, and `TLLM_MULTIMODAL_DISAGGREGATED=1` means the same on every
+worker but the encoder worker. A text-only target sets `disable_mm_encoder` on its
+own `model_config`, which admission reads, as the last step of its construction, so
+a target that refuses there leaves the user's setting to the built-in fallback.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |

@@ -338,7 +338,6 @@ def route(
     Each target is imported where it is returned, so declining costs no import
     of modeling code.
     """
-    model_config.has_local_mm_encoder = False
     pretrained_config = model_config.pretrained_config
     mapping = model_config.mapping
     spec_config = model_config.spec_config

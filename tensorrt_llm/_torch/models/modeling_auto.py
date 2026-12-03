@@ -135,9 +135,7 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
                 logger.info(
                     f"modeling_v2: {target.__name__} refused this runtime ({why}); "
                     "using the built-in implementation")
-                fallback = replace(config,
-                                   modeling_v2_target=None,
-                                   has_local_mm_encoder=None)
+                fallback = replace(config, modeling_v2_target=None)
                 # replace() starts init=False fields afresh; the built-in model
                 # reads the loader's settings (GEMM backends, allreduce sizes)
                 # from extra_attrs.

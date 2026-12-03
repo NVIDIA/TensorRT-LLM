@@ -6920,6 +6920,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             from .local_moe.bootstrap import install_tp8
 
             install_tp8(sys.modules[__name__], model_config.mapping)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)

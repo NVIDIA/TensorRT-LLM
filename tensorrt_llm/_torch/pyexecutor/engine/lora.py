@@ -30,7 +30,7 @@ def resolve_lora_owner(
     Multimodal models must select a decoder submodule. Undeclared text-only
     models own adapters at the model root.
     """
-    return resolve_owner(model, require_submodule=is_multimodal(model, input_processor))
+    return resolve_owner(model, require_submodule=is_multimodal(type(model), type(input_processor)))
 
 
 def make_lora_model_config(
