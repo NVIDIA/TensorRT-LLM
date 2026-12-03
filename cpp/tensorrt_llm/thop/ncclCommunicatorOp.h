@@ -39,9 +39,7 @@ public:
     void recv(th::Tensor& tensor, int64_t fromRank) const;
 
 private:
-#if TRTLLM_ENABLE_NCCL_PROFILING && ENABLE_MULTI_DEVICE
-    int32_t mWorldSize;
-#endif
+    [[maybe_unused]] int32_t mWorldSize;
     int32_t mRank;
     std::shared_ptr<tensorrt_llm::runtime::NcclCommunicator> mPipelineComm;
 };

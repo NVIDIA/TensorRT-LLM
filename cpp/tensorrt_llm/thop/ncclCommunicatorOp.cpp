@@ -57,11 +57,9 @@ void addP2pMetadata(common::ProfilerMetadata& metadata, std::string_view operati
 #endif
 
 NcclCommunicatorOp::NcclCommunicatorOp(int64_t worldSize, int64_t rank)
-    : mRank(static_cast<int32_t>(rank))
+    : mWorldSize(static_cast<int32_t>(worldSize))
+    , mRank(static_cast<int32_t>(rank))
 {
-#if TRTLLM_ENABLE_NCCL_PROFILING && ENABLE_MULTI_DEVICE
-    mWorldSize = static_cast<int32_t>(worldSize);
-#endif
     mPipelineComm = std::make_shared<tensorrt_llm::runtime::NcclCommunicator>(worldSize, rank);
 }
 
