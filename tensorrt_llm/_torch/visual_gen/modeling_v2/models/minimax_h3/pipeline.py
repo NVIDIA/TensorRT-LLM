@@ -130,6 +130,14 @@ class H3PipelineBase(BasePipeline):
             raise NotImplementedError(
                 "CUDA graphs are not yet supported for MiniMax-H3's packed layout inputs."
             )
+        recipe = pipeline_config.attention.quant_attention_config
+        if recipe is not None and (
+            getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
+        ):
+            raise NotImplementedError(
+                "MiniMax-H3 does not yet support quant_attention_config.ignore or "
+                "quant_attention_config.ignore_steps."
+            )
         vgm = getattr(pipeline_config, "visual_gen_mapping", None)
         world_size = vgm.world_size if vgm is not None else pipeline_config.mapping.world_size
         vae_size = pipeline_config.parallel.parallel_vae_size

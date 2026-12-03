@@ -295,6 +295,14 @@ class H3DenseAttention:
 
 
 def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
+    recipe = config.attention.quant_attention_config
+    if recipe is not None and (
+        getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
+    ):
+        raise NotImplementedError(
+            "MiniMax-H3 does not yet support quant_attention_config.ignore or "
+            "quant_attention_config.ignore_steps."
+        )
     backend = config.attention.backend
     sparse = config.attention.sparse_attention_config
     params = None

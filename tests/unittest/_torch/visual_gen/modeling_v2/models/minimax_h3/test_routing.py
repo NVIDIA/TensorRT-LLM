@@ -43,6 +43,28 @@ def test_h3_family_registers_v2_pipeline_with_its_router() -> None:
     assert entry.router is route
 
 
+def test_router_warns_when_removed_v1_env_var_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm.logger import logger
+
+    _checkpoint(tmp_path / "base")
+    checkpoint = str(tmp_path / "base")
+    config = DiffusionPipelineConfig.from_pretrained(checkpoint)
+    config.device = "cpu"
+    warnings: list[tuple[str, object]] = []
+    monkeypatch.setenv("TLLM_VISUALGEN_MODELING2_H3", "0")
+    monkeypatch.setattr(
+        logger,
+        "warning_once",
+        lambda msg, *, key=None: warnings.append((msg, key)),
+    )
+    assert AutoPipeline.resolve_class(config, checkpoint) is MiniMaxH3Pipeline
+    assert len(warnings) == 1
+    assert "TLLM_VISUALGEN_MODELING2_H3" in warnings[0][0]
+    assert warnings[0][1] == "TLLM_VISUALGEN_MODELING2_H3_removed"
+
+
 def test_router_selects_target_per_checkpoint(tmp_path: Path) -> None:
     _checkpoint(tmp_path / "base")
     _checkpoint(tmp_path / "fast", '{"schema_version":"fasth3-v2"}')
