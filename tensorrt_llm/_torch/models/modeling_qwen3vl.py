@@ -6,7 +6,7 @@ import dataclasses
 import math
 import re
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 from typing import Mapping as TypingMapping
 
 import numpy as np
@@ -260,8 +260,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     separate timestamp tokens, so each frame is its own (1, h, w) block rather
     than a ``tokens_per_second``-scaled stretch.
     """
-
-    supports_external_embeddings: ClassVar[bool] = True
 
     def __init__(
         self,

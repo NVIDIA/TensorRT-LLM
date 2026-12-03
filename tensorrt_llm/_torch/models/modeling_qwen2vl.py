@@ -6,8 +6,7 @@ import copy
 import math
 import re
 from functools import lru_cache
-from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Mapping,
-                    Optional, Tuple, Union)
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -74,7 +73,6 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 
 from ..attention.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from ..modules.gated_mlp import GatedMLP
-from ..modules.multi_stream_utils import private_stream
 from .modeling_auto import AutoModelForCausalLM
 from .modeling_multimodal_encoder import MultimodalEncoderMixin
 from .modeling_multimodal_encoder import \
@@ -90,9 +88,6 @@ from .modeling_multimodal_utils import (
 from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
                              filter_weights, register_auto_model,
                              register_vision_encoder)
-
-if TYPE_CHECKING:
-    from ..pyexecutor.llm_request import LlmRequest
 
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
@@ -224,8 +219,6 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
-    # Processors that expand attached image / video embeddings into the prompt.
-    supports_external_embeddings: ClassVar[bool] = False
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1471,7 +1464,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         carries MRoPE positions; the wrapper keys each item by its rows and the
         metadata passed with them.
         """
-        if not self.supports_external_embeddings:
+        # Processors that build disaggregated prefill prompts from embedding
+        # handles also expand attached embeddings.
+        if not getattr(self, "support_mm_disagg", False):
             raise NotImplementedError(
                 f"{type(self).__name__} does not support external multimodal embeddings"
             )
@@ -2552,95 +2547,12 @@ def _qwen_vision_input_partitions(
 def _check_mrope_positions_fit_int32(position_ids: torch.Tensor) -> None:
     """Reject mRoPE positions the int32 delta and position buffers cannot hold.
 
-    A video time scale moves positions independently of the token count. The
-    rotary-table bound is checked at admission (cap_mrope_decode_tokens),
-    against the engine's config.
+    A video time scale moves positions independently of the token count.
     """
     if position_ids.numel() and (int(position_ids.min()) < 0 or int(
             position_ids.max()) > torch.iinfo(torch.int32).max):
         raise ValueError(
             "Qwen mRoPE positions do not fit int32; check the video time scale")
-
-
-def _mrope_delta(deltas: torch.Tensor) -> int:
-    """Largest mRoPE delta of a request, read without syncing the executor.
-
-    Disaggregated workers receive the deltas as CUDA tensors; reading them on
-    the current stream would wait for the in-flight forward step.
-    """
-    if not deltas.is_cuda:
-        return int(deltas.max())
-    stream = private_stream(deltas.device.index, "mrope_delta_read")
-    with torch.cuda.stream(stream):
-        return int(deltas.to("cpu").max())
-
-
-def cap_mrope_decode_tokens(request: "LlmRequest",
-                            text_config: PretrainedConfig,
-                            lookahead: int = 0) -> None:
-    """Bound a request's mRoPE positions by the rotary table at admission.
-
-    A positive mRoPE delta puts positions ahead of the token count, which
-    max_seq_len bounds, so a prompt or its decode may run past the
-    max_position_embeddings rotary table. The executor runs this after
-    max_new_tokens is clamped to max_seq_len. The last prompt position is
-    ``orig_prompt_len - 1 + delta``; every new token but the last is
-    forwarded, the first at ``orig_prompt_len + delta``.
-
-    Args:
-        request: Request being admitted. Its max_new_tokens is lowered when
-            decoding would pass the table.
-        text_config: Config of the language model the engine runs.
-        lookahead: Draft tokens a speculative step forwards past the last
-            accepted token.
-
-    Raises:
-        ValueError: The prompt does not fit the table, or a generation-only
-            request has no room to forward its first token.
-    """
-    max_positions = text_config.max_position_embeddings
-    mrope_config = (request.py_multimodal_data or {}).get("mrope_config") or {}
-    deltas = mrope_config.get("mrope_position_deltas")
-    if not isinstance(deltas, torch.Tensor) or not deltas.numel():
-        return
-    delta = request.py_mrope_delta
-    if delta is None:
-        delta = _mrope_delta(deltas)
-        # Children deep-copy the parent's tensors on the current stream, behind
-        # the step in flight, so the private-stream read would race the copy.
-        for child in request.child_requests:
-            child.py_mrope_delta = delta
-    if delta <= 0:
-        return
-    prompt_len = request.orig_prompt_len
-    if prompt_len - 1 + delta >= max_positions:
-        raise ValueError(
-            f"The prompt's last mRoPE position {prompt_len - 1 + delta} "
-            f"(prompt length {prompt_len} + mRoPE delta {delta} - 1) is past "
-            f"the model's {max_positions} max_position_embeddings; shorten "
-            "the prompt or check the video time scale (second_per_grid_ts)")
-    budget = max_positions - prompt_len - delta + 1 - lookahead
-    if request.is_generation_only_request:
-        # The first generation step forwards the first token and its drafts.
-        if budget <= 1:
-            raise ValueError(
-                f"mRoPE decode of a {prompt_len}-token prompt with delta "
-                f"{delta} and {lookahead} draft tokens starts past the "
-                f"model's {max_positions} max_position_embeddings; shorten "
-                "the prompt or check the video time scale "
-                "(second_per_grid_ts)")
-    else:
-        # The prompt forward samples the first token; only later ones are
-        # forwarded with their drafts.
-        budget = max(budget, 1)
-    if request.py_max_new_tokens > budget:
-        logger.warning(
-            f"max_new_tokens ({request.py_max_new_tokens}) would take mRoPE "
-            f"positions past the model's {max_positions} "
-            f"(prompt length {prompt_len}, delta {delta}, {lookahead} draft "
-            f"tokens); using {budget}.")
-        request.max_new_tokens = budget
-        request.py_max_new_tokens = budget
 
 
 class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
@@ -2662,16 +2574,6 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
         modality: str,
     ) -> dict[str, MultimodalItemPartition] | None:
         return _qwen_vision_item_partitions(param, modality)
-
-    def validate_request(self, request: "LlmRequest") -> None:
-        """Bound mRoPE positions by the rotary table (cap_mrope_decode_tokens)."""
-        spec_config = self.model_config.spec_config
-        pretrained_config = self.model_config.pretrained_config
-        assert pretrained_config is not None
-        cap_mrope_decode_tokens(request,
-                                pretrained_config.text_config,
-                                lookahead=(spec_config.max_total_draft_tokens if
-                                           spec_config is not None else 0) or 0)
 
     def __init__(
         self,
@@ -2983,8 +2885,6 @@ class Qwen2VLModel(Qwen2VLModelBase):
 
 
 class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
-
-    supports_external_embeddings: ClassVar[bool] = True
 
     def build_disagg_prefill_multimodal_inputs(
         self,

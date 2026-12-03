@@ -11,12 +11,9 @@ import torch
 
 from tensorrt_llm._torch.models.modeling_qwen2vl import (
     Qwen2_5VLInputProcessorBase,
-    Qwen2VLModelBase,
     _qwen_vision_groups,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase, Qwen3VLModelBase
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
-from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.inputs.external_embeddings import ExternalEmbeddingItem
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm import BaseLLM
@@ -286,97 +283,6 @@ def test_qwen2_5_video_positions_past_int32_are_rejected(timing: dict, match: st
         _attach_framed_video(processor, _video(8, 2, 2, **timing))
 
 
-def _admitted(
-    mrope_config: dict,
-    prompt_len: int,
-    max_new_tokens: int,
-    draft_tokens: int = 0,
-    max_positions: int = 128000,
-    generation_only: bool = False,
-) -> LlmRequest:
-    """A request after the Qwen-VL model's admission hook."""
-    request = LlmRequest(
-        request_id=1,
-        max_new_tokens=max_new_tokens,
-        input_tokens=[0] * prompt_len,
-        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
-        is_streaming=False,
-        py_multimodal_data={"mrope_config": mrope_config},
-        llm_request_type=(
-            LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
-            if generation_only
-            else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
-        ),
-    )
-    pretrained_config = _make_processor(Qwen2_5VLInputProcessorBase).config
-    pretrained_config.text_config.max_position_embeddings = max_positions
-    spec_config = SimpleNamespace(max_total_draft_tokens=draft_tokens) if draft_tokens else None
-    model = SimpleNamespace(
-        model_config=SimpleNamespace(pretrained_config=pretrained_config, spec_config=spec_config)
-    )
-    Qwen2VLModelBase.validate_request(model, request)
-    return request
-
-
-def test_qwen2_5_video_decoding_is_capped_at_admission() -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    # The last video position is 1 + 7 * 9141 * 2 = 127975, below 128000.
-    tokens, extra = _attach_framed_video(processor, _video(8, 2, 2, second_per_grid_ts=9141.0))
-    mrope_config = extra["multimodal_data"]["mrope_config"]
-    capped = _admitted(mrope_config, len(tokens), 128000 - len(tokens))
-    assert capped.max_new_tokens == capped.py_max_new_tokens == 24
-    assert _admitted(mrope_config, len(tokens), 5).py_max_new_tokens == 5
-    # Positions that trail the token count leave max_seq_len as the only limit.
-    trailing = {"mrope_position_deltas": torch.tensor([[-50]], dtype=torch.int32)}
-    assert _admitted(trailing, 10, 10**6).max_new_tokens == 10**6
-
-
-def test_qwen2_5_video_prompt_past_rotary_table_is_rejected_at_admission() -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    # Preprocessing accepts it (positions fit int32); the engine's table bounds it.
-    tokens, extra = _attach_framed_video(processor, _video(8, 2, 2, second_per_grid_ts=1e5))
-    mrope_config = extra["multimodal_data"]["mrope_config"]
-    with pytest.raises(ValueError, match="past the model's 128000 max_position_embeddings"):
-        _admitted(mrope_config, len(tokens), 1)
-    # A larger table, as model_kwargs may set on the engine, admits it.
-    assert _admitted(mrope_config, len(tokens), 1, max_positions=2 * 10**6).max_new_tokens == 1
-
-
-def test_mrope_decode_cap_counts_forwarded_positions() -> None:
-    # Prompt positions 0..99 shifted by 32667 end at 32766; the last sampled token is not
-    # forwarded, so two new tokens write only position 32767.
-    deltas = {"mrope_position_deltas": torch.tensor([[32667]], dtype=torch.int32)}
-    assert _admitted(deltas, 100, 2, max_positions=32768).max_new_tokens == 2
-    assert _admitted(deltas, 100, 3, max_positions=32768).max_new_tokens == 2
-    # A speculative step forwards its draft tokens past the last accepted one.
-    assert _admitted(deltas, 100, 10, draft_tokens=1, max_positions=32768).max_new_tokens == 1
-    # The prompt forward samples the first token without forwarding drafts.
-    assert _admitted(deltas, 100, 10, draft_tokens=2, max_positions=32768).max_new_tokens == 1
-    # A generation-only request forwards its first token and drafts first.
-    assert _admitted(deltas, 100, 10, max_positions=32768, generation_only=True).max_new_tokens == 2
-    with pytest.raises(ValueError, match="1 draft tokens starts past"):
-        _admitted(deltas, 100, 10, draft_tokens=1, max_positions=32768, generation_only=True)
-    # The prompt's last position, 100 - 1 + 32669, is past the table.
-    past = {"mrope_position_deltas": torch.tensor([[32669]], dtype=torch.int32)}
-    with pytest.raises(ValueError, match="last mRoPE position 32768"):
-        _admitted(past, 100, 1, max_positions=32768)
-
-
-def test_qwen2_5_video_with_the_worker_default_limit_is_capped_not_rejected() -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    tokens, extra = processor.attach_multimodal_embeddings(
-        {"prompt": "<|vision_start|><|video_pad|><|vision_end|>"},
-        {"video": [_video(8, 2, 2, second_per_grid_ts=9141.0)]},
-        SamplingParams(max_tokens=None),
-    )
-    # With max_tokens unset, the worker's _deduce_max_tokens admits max_seq_len - prompt_len.
-    max_seq_len = 4096
-    request = _admitted(
-        extra["multimodal_data"]["mrope_config"], len(tokens), max_seq_len - len(tokens)
-    )
-    assert request.max_new_tokens == request.py_max_new_tokens == 24
-
-
 def test_qwen3_negative_timestamps_are_rejected() -> None:
     processor = _make_processor(Qwen3VLInputProcessorBase)
     with pytest.raises(ValueError, match="non-negative"):
@@ -536,7 +442,7 @@ def test_float64_and_integer_timestamp_tensors_are_accepted() -> None:
 
 
 def test_rows_past_the_processor_rotary_table_pass_preprocessing() -> None:
-    # The engine bounds tokens and positions with its own config at admission.
+    # Preprocessing leaves the rotary-table bound to the engine's own config.
     processor = _make_processor(Qwen3VLInputProcessorBase)
     processor.config.text_config.max_position_embeddings = 6
     image = {"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}
