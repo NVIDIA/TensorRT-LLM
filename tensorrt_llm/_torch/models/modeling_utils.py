@@ -954,6 +954,19 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return None
 
+    @staticmethod
+    def validate_spec_config(
+        spec_config: Optional[object],
+        pretrained_config: Optional[object] = None,
+    ) -> None:
+        """Validate model-specific speculative decoding constraints.
+
+        Model architectures that restrict speculative decoding beyond what
+        their cache manager enforces override this. A VLM wrapper forwards to
+        its language model class.
+        """
+        return None
+
     @classmethod
     def get_preferred_transceiver_runtime(
             cls,
@@ -1452,6 +1465,17 @@ def resolve_recurrent_kv_cache_manager_cls(
     if get_cls is None:
         return None
     return get_cls(pretrained_config)
+
+
+def validate_model_spec_config(
+    spec_config: Optional[object],
+    pretrained_config: Optional[object],
+) -> None:
+    """Run model-level speculative decoding validation for ``pretrained_config``."""
+    model_cls = resolve_model_class(pretrained_config)
+    validate = getattr(model_cls, 'validate_spec_config', None)
+    if validate is not None:
+        validate(spec_config, pretrained_config)
 
 
 def is_model_arch_known(model_arch: str) -> bool:

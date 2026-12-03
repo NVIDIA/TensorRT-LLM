@@ -607,6 +607,7 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
 
     _speculative_state: Mamba2State | ReplayHistory
     mamba_metadata_cls = ReplayMamba2Metadata
+    supports_tree_spec_acceptance = True
     _replay_region: Mamba2ReplayRegion | None = None
     _context_only = False
 

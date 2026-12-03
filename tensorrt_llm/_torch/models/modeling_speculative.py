@@ -2073,6 +2073,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         self.spec_decode_fast_paths = False
         key_exchange = None
         if spec_config and spec_config.spec_dec_mode.use_one_engine():
+            self._validate_one_engine_spec_config(model_config)
             self.spec_decode_fast_paths = self.supports_spec_decode_fast_paths(
                 model_config)
             if self.spec_decode_fast_paths:
@@ -2211,6 +2212,31 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 self.spec_worker.set_target_model(self)
                 self.epilogue.append(self.spec_worker)
         self.layer_idx = -1
+
+    def _validate_one_engine_spec_config(self,
+                                         model_config: ModelConfig) -> None:
+        """Enforce model and recurrent cache-manager contracts before building the worker."""
+        spec_config = model_config.spec_config
+        pretrained_config = model_config.pretrained_config
+        type(self).validate_spec_config(spec_config, pretrained_config)
+        spec = type(self).get_recurrent_state_spec(pretrained_config)
+        if spec is None or not any(spec.recurrent_layer_mask):
+            return
+        sparse_cfg = model_config.sparse_attention_config
+        if getattr(sparse_cfg, "algorithm", None) == "qsa":
+            from ..attention.backends.sparse.registry import \
+                get_sparse_attn_kv_cache_manager
+
+            manager_cls = get_sparse_attn_kv_cache_manager(
+                sparse_cfg, use_kv_cache_manager_v2=True)
+        else:
+            manager_cls = type(self).get_recurrent_kv_cache_manager_cls(
+                pretrained_config)
+        validate = getattr(manager_cls, "validate_spec_config", None)
+        if validate is not None:
+            validate(spec_config,
+                     model_config=model_config,
+                     check_host_drafter=False)
 
     def _enable_vocab_parallel_argmax(self, model_config: ModelConfig,
                                       key_exchange) -> None:
