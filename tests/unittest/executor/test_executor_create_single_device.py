@@ -150,14 +150,22 @@ def test_process_pool_session_abort_kills_its_workers(tmp_path):
     session.submit_sync(abs, -1)
     workers = list(session.mpi_pool._processes.values())
     ready = tmp_path / "ready"
-    session.submit(exec, _block_after_ready(ready))
-    _wait_for(ready)
+    try:
+        session.submit(exec, _block_after_ready(ready))
+        _wait_for(ready)
 
-    session.abort()
+        session.abort()
 
-    for worker in workers:
-        worker.join(timeout=30)
-        assert not worker.is_alive()
+        for worker in workers:
+            worker.join(timeout=30)
+            assert not worker.is_alive()
+    finally:
+        # If the readiness wait or an assertion failed, abort() may not have
+        # run: do not leave a worker sleeping for 600 s behind the test.
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=30)
 
 
 _ABANDON_WITH_A_STUCK_WORKER = """
