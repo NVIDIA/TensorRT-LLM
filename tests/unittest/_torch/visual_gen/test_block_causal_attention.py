@@ -61,7 +61,7 @@ DTYPE = torch.bfloat16
 DEVICE = torch.device("cuda")
 PROMPT_CAPACITY = 64
 WINDOW = 64
-CHUNK = 40  # not a page multiple: exercises partial pages and stale tokens
+CHUNK = 40  # exercises partial pages and stale tokens at unaligned page boundaries
 
 
 def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=WINDOW, chunk=CHUNK):
@@ -94,7 +94,7 @@ def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layer
 exact_reference = partial(_exact_reference, window=WINDOW)
 
 
-@pytest.fixture(params=[32, 64], ids=["tpb32", "tpb64"])
+@pytest.fixture(params=[8, 16, 32, 64, 128], ids=["tpb8", "tpb16", "tpb32", "tpb64", "tpb128"])
 def cache(request):
     mgr = make_cache(request.param)
     try:
@@ -216,6 +216,7 @@ def lacks_kernel(backend, cache, dtype=DTYPE):
     "prompt_len", [0, 17, 64], ids=["no-prompt", "unaligned-prompt", "page-exact-prompt"]
 )
 def test_rollout_matches_dense_reference(cache, backend, prompt_len):
+    """Transparent paged attention matches dense FP32 SDPA across ring eviction."""
     torch.manual_seed(0)
     prompt_k, prompt_v = open_with_prompt(cache, prompt_len)
     attn = make_backend(backend)
@@ -250,7 +251,8 @@ def test_rollout_matches_dense_reference(cache, backend, prompt_len):
         cache.commit(cache.max_staged_tokens)
         history_k.append(k)
         history_v.append(v)
-    assert saw_stale, "test geometry should hold stale tokens at some step"
+    unaligned = any(n % cache.tokens_per_page for n in (prompt_len, WINDOW, CHUNK))
+    assert saw_stale == unaligned, "stale-token coverage must match the rollout's page alignment"
 
 
 def check_causal_blocks(attn, cache, prompt_k, prompt_v, hk, hv, num_causal_blocks, chunk):
