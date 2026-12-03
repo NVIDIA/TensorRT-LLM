@@ -155,6 +155,12 @@ slurm_wait_all_ranks() {
 
 slurm_wait_all_ranks
 
+# The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
+# size available to the CBTS coordinator without exposing MPI runtime state.
+if [[ -s "$coverageConfigFile" && ${SLURM_JOB_NUM_NODES:-1} -gt 1 && -z "${DISAGG_SERVING_TYPE:-}" ]]; then
+    export CBTS_SLURM_TOPOLOGY="${SLURM_NTASKS:-0}:${SLURM_JOB_NUM_NODES}"
+fi
+
 # Turn off "exit on error" so the following lines always run
 set +e
 
