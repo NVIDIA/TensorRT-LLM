@@ -519,7 +519,16 @@ __global__ void __launch_bounds__(kThreads, kMinCsm)
 
     if (tid < 16)
     {
-        sm.sW[tid] = __ldg(a.wPtr + static_cast<int64_t>(rowIdx) * 16 + tid);
+        if ((reinterpret_cast<uintptr_t>(a.wPtr) & 3u) == 0u)
+        {
+            sm.sW[tid] = __ldg(a.wPtr + static_cast<int64_t>(rowIdx) * 16 + tid);
+        }
+        else
+        {
+            uint16_t const* w16
+                = reinterpret_cast<uint16_t const*>(a.wPtr) + static_cast<int64_t>(rowIdx) * kHeads + tid * 2;
+            sm.sW[tid] = static_cast<uint32_t>(__ldg(w16)) | (static_cast<uint32_t>(__ldg(w16 + 1)) << 16);
+        }
     }
 
     int32_t length = __ldg(a.countsPtr + rowIdx);

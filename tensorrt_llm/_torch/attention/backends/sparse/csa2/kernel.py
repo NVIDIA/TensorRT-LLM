@@ -8308,8 +8308,6 @@ def stage_selected_rows(
         need_compact = compact or (not reuse) or scratch.get("_csa2_sm103_cd_token") != token
         staged = metadata._csa2_staged_scales
         slot = metadata.__dict__.get("_csa2_staged_slot", 0)
-        metadata._csa2_staged_slot = 1 - slot
-        metadata._csa2_staged_group = token
         use_pdl = _pdl()
         early = bank_extra != 0
         fixup_q = fixup_scale = None
@@ -8326,6 +8324,10 @@ def stage_selected_rows(
                 "CSA2 staged Q rescale needs a contiguous 16-byte aligned E4M3 Q and an FP32 scale",
             )
         if need_compact:
+            # Invalidate prior staging identity before mutating compact buffers so a
+            # failed dequant cannot leave stale state eligible for reuse.
+            metadata._csa2_staged_group = None
+            scratch.pop("_csa2_sm103_cd_token", None)
             req_c = requests if requests.is_contiguous() else requests.contiguous()
             vis_c = visible if visible.is_contiguous() else visible.contiguous()
             torch.ops.trtllm.csa2_stage_compact_dedup_sm103(
@@ -8350,7 +8352,6 @@ def stage_selected_rows(
                 int(bank_extra),
                 bool(use_pdl),
             )
-            scratch["_csa2_sm103_cd_token"] = token
         torch.ops.trtllm.csa2_stage_dequant_sm103(
             swa_pool,
             main_pool,
@@ -8378,6 +8379,9 @@ def stage_selected_rows(
             fixup_q,
             fixup_scale,
         )
+        metadata._csa2_staged_slot = 1 - slot
+        metadata._csa2_staged_group = token
+        scratch["_csa2_sm103_cd_token"] = token
         return
 
     if compact:

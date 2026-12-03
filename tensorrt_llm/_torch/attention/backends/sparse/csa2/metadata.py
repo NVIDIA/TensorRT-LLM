@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
@@ -68,7 +69,7 @@ def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> boo
     )
 
 
-_PENDING_PRE_MQA_FUSED: list | None = None
+_PRE_MQA_FUSED_TLS = threading.local()
 
 
 def split_row_logits_heads(
@@ -3450,7 +3451,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # tables and visible lengths. On SM103, _fill_indexer_descriptors fuses
             # descriptors, request_context, and DeepGEMM's schedule into one launch.
             num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
-            emit_sched = scratch["schedule_serials"].get(schedule_key) != serial
+            schedule_serials = scratch["schedule_serials"]
+            assert isinstance(schedule_serials, dict)
+            emit_sched = schedule_serials.get(schedule_key) != serial
             fused_state = [
                 request_context if split_heads else None,
                 schedule if emit_sched else None,
@@ -3460,9 +3463,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 int(native_page_size),
                 False,
             ]
-            global _PENDING_PRE_MQA_FUSED
-            prev_pending = _PENDING_PRE_MQA_FUSED
-            _PENDING_PRE_MQA_FUSED = fused_state
+            prev_pending = getattr(_PRE_MQA_FUSED_TLS, "state", None)
+            _PRE_MQA_FUSED_TLS.state = fused_state
             try:
                 self._fill_indexer_descriptors(
                     table,
@@ -3479,10 +3481,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     None if active_masked is None else active_masked[:, :owner_pages],
                 )
             finally:
-                _PENDING_PRE_MQA_FUSED = prev_pending
+                _PRE_MQA_FUSED_TLS.state = prev_pending
             if fused_state[6]:
                 if emit_sched:
-                    scratch["schedule_serials"][schedule_key] = serial
+                    schedule_serials[schedule_key] = serial
             else:
                 if split_heads:
                     # A request's last row sees its whole context.
@@ -3497,7 +3499,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                             num_sms,
                         )
                     )
-                    scratch["schedule_serials"][schedule_key] = serial
+                    schedule_serials[schedule_key] = serial
             scratch["holder"] = (group, serial)
         self.csa2_indexer_k_cache = manager.get_index_pages(owner)
         self.csa2_indexer_block_table = active_blocks
@@ -3665,7 +3667,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         page_capacity = active_blocks.shape[1]
         count = active_blocks.shape[0]
         device = table.device
-        fused = _PENDING_PRE_MQA_FUSED
+        fused = getattr(_PRE_MQA_FUSED_TLS, "state", None)
         request_context = fused[0] if fused is not None else None
         schedule = fused[1] if fused is not None else None
         next_n = fused[2] if fused is not None else 1

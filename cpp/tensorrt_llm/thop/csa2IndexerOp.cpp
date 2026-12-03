@@ -62,8 +62,10 @@ void csa2SparseTopkBlocksSm103(at::Tensor const& logits, at::Tensor const& count
         "csa2_sparse_topk_blocks_sm103: sparse_blocks must be CUDA int32 [rows, >=2048] with unit column stride");
     TORCH_CHECK(output.is_cuda() && output.device() == logits.device() && output.scalar_type() == at::kInt
             && output.dim() == 2 && output.size(0) == rows && output.size(1) == csa2::kSparseTopkK
-            && output.stride(1) == 1 && (output.stride(0) & 3) == 0 && isAlignedPtr(output.data_ptr(), 16),
-        "csa2_sparse_topk_blocks_sm103: output must be 16-B aligned CUDA int32 [rows, 512] with stride(0) % 4 == 0");
+            && output.stride(1) == 1 && (output.stride(0) & 3) == 0
+            && (rows <= 1 || output.stride(0) >= csa2::kSparseTopkK) && isAlignedPtr(output.data_ptr(), 16),
+        "csa2_sparse_topk_blocks_sm103: output must be 16-B aligned CUDA int32 [rows, 512] with stride(0) % 4 == 0 and "
+        "non-overlapping rows");
     if (rows == 0)
     {
         return;
@@ -152,8 +154,9 @@ void csa2PreMqaMetadataSm103(at::Tensor const& table, at::Tensor const& tokenReq
             && decodeVisible.numel() == count,
         "csa2_pre_mqa_metadata_sm103: decode_visible must be contiguous CUDA int64 [count]");
     TORCH_CHECK(blocks.is_cuda() && blocks.device() == table.device() && blocks.scalar_type() == at::kInt
-            && blocks.dim() == 2 && blocks.stride(1) == 1,
-        "csa2_pre_mqa_metadata_sm103: blocks must be CUDA int32 [count, pages] with unit column stride");
+            && blocks.dim() == 2 && blocks.stride(1) == 1 && (count <= 1 || blocks.stride(0) >= blocks.size(1)),
+        "csa2_pre_mqa_metadata_sm103: blocks must be CUDA int32 [count, pages] with unit column stride and "
+        "non-overlapping rows");
     TORCH_CHECK(context.is_cuda() && context.device() == table.device() && context.scalar_type() == at::kInt
             && context.is_contiguous() && context.numel() == count,
         "csa2_pre_mqa_metadata_sm103: context must be contiguous CUDA int32 [count]");
@@ -162,8 +165,10 @@ void csa2PreMqaMetadataSm103(at::Tensor const& table, at::Tensor const& tokenReq
         "csa2_pre_mqa_metadata_sm103: visible must be contiguous CUDA int32 [count]");
     TORCH_CHECK(valid.is_cuda() && valid.device() == table.device()
             && (valid.scalar_type() == at::kBool || valid.scalar_type() == at::kByte) && valid.dim() == 2
-            && valid.sizes() == blocks.sizes() && valid.stride(1) == 1,
-        "csa2_pre_mqa_metadata_sm103: valid must be CUDA bool/uint8 matching blocks shape with unit column stride");
+            && valid.sizes() == blocks.sizes() && valid.stride(1) == 1
+            && (count <= 1 || valid.stride(0) >= valid.size(1)),
+        "csa2_pre_mqa_metadata_sm103: valid must be CUDA bool/uint8 matching blocks shape with unit column stride and "
+        "non-overlapping rows");
     TORCH_CHECK(nextN >= 1 && (count % nextN) == 0 && pagesPerSourcePage >= 1 && splitKv >= 1,
         "csa2_pre_mqa_metadata_sm103: invalid next_n, pages_per_source_page, or split_kv");
 
@@ -188,8 +193,10 @@ void csa2PreMqaMetadataSm103(at::Tensor const& table, at::Tensor const& tokenReq
     {
         TORCH_CHECK(maskedBlocks->is_cuda() && maskedBlocks->device() == table.device()
                 && maskedBlocks->scalar_type() == at::kInt && maskedBlocks->dim() == 2
-                && maskedBlocks->sizes() == blocks.sizes() && maskedBlocks->stride(1) == 1,
-            "csa2_pre_mqa_metadata_sm103: masked_blocks must be CUDA int32 matching blocks shape");
+                && maskedBlocks->sizes() == blocks.sizes() && maskedBlocks->stride(1) == 1
+                && (count <= 1 || maskedBlocks->stride(0) >= maskedBlocks->size(1)),
+            "csa2_pre_mqa_metadata_sm103: masked_blocks must be CUDA int32 matching blocks shape with non-overlapping "
+            "rows");
     }
 
     c10::cuda::CUDAGuard const deviceGuard(table.device());
@@ -260,8 +267,8 @@ void csa2ReindexSelectSm103(at::Tensor const& q, at::Tensor const& sfQ, at::Tens
             && isAlignedPtr(pages.data_ptr(), 16),
         "csa2_reindex_select_sm103: pages must be 16-B aligned native [P, 64, 1, 68] index pages");
     TORCH_CHECK(table.is_cuda() && table.device() == q.device() && table.scalar_type() == at::kInt && table.dim() == 2
-            && table.stride(1) == 1,
-        "csa2_reindex_select_sm103: table must be CUDA int32 2D with unit column stride");
+            && table.size(0) >= rows && table.stride(1) == 1,
+        "csa2_reindex_select_sm103: table must be CUDA int32 [>=rows, cols] with unit column stride");
     TORCH_CHECK(rowRequests.is_cuda() && rowRequests.device() == q.device() && rowRequests.scalar_type() == at::kInt
             && rowRequests.is_contiguous() && rowRequests.numel() == rows,
         "csa2_reindex_select_sm103: row_requests must be contiguous CUDA int32 [rows]");
@@ -341,11 +348,14 @@ void csa2StageCompactDedupSm103(at::Tensor const& swaSlots, at::Tensor const& ma
         "csa2_stage_compact_dedup_sm103: table must be CUDA int32 2D with unit column stride");
     TORCH_CHECK(reuseSwaTag.is_cuda() && reuseSwaTag.device() == swaSlots.device()
             && reuseSwaTag.scalar_type() == at::kInt && reuseSwaTag.dim() == 2 && reuseSwaTag.stride(1) == 1
-            && reuseSwaTag.size(0) >= count && reuseSwaTag.size(1) >= capacity,
-        "csa2_stage_compact_dedup_sm103: reuse_swa_tag must be CUDA int32 [>=count, >=capacity]");
+            && reuseSwaTag.size(0) >= count && reuseSwaTag.size(1) >= capacity
+            && (count <= 1 || reuseSwaTag.stride(0) >= capacity),
+        "csa2_stage_compact_dedup_sm103: reuse_swa_tag must be CUDA int32 [>=count, >=capacity] with non-overlapping "
+        "rows");
     TORCH_CHECK(srcDesc.is_cuda() && srcDesc.device() == swaSlots.device() && srcDesc.scalar_type() == at::kInt
-            && srcDesc.dim() == 2 && srcDesc.stride(1) == 1 && srcDesc.size(0) >= count && srcDesc.size(1) >= capacity,
-        "csa2_stage_compact_dedup_sm103: src_desc must be CUDA int32 [>=count, >=capacity]");
+            && srcDesc.dim() == 2 && srcDesc.stride(1) == 1 && srcDesc.size(0) >= count && srcDesc.size(1) >= capacity
+            && (count <= 1 || srcDesc.stride(0) >= capacity),
+        "csa2_stage_compact_dedup_sm103: src_desc must be CUDA int32 [>=count, >=capacity] with non-overlapping rows");
     TORCH_CHECK(ownBlocks.is_cuda() && ownBlocks.device() == swaSlots.device() && ownBlocks.scalar_type() == at::kInt
             && ownBlocks.is_contiguous() && ownBlocks.numel() >= count,
         "csa2_stage_compact_dedup_sm103: own_blocks must be contiguous CUDA int32 [>=count]");
@@ -353,8 +363,9 @@ void csa2StageCompactDedupSm103(at::Tensor const& swaSlots, at::Tensor const& ma
             && lengths.is_contiguous() && lengths.numel() >= count,
         "csa2_stage_compact_dedup_sm103: lengths must be contiguous CUDA int32 [>=count]");
     TORCH_CHECK(indices.is_cuda() && indices.device() == swaSlots.device() && indices.scalar_type() == at::kInt
-            && indices.dim() == 2 && indices.stride(1) == 1 && indices.size(0) >= count && indices.size(1) >= capacity,
-        "csa2_stage_compact_dedup_sm103: indices must be CUDA int32 [>=count, >=capacity]");
+            && indices.dim() == 2 && indices.stride(1) == 1 && indices.size(0) >= count && indices.size(1) >= capacity
+            && (count <= 1 || indices.stride(0) >= capacity),
+        "csa2_stage_compact_dedup_sm103: indices must be CUDA int32 [>=count, >=capacity] with non-overlapping rows");
 
     c10::cuda::CUDAGuard const deviceGuard(swaSlots.device());
     TORCH_CHECK(csa2::isSupported(), "csa2_stage_compact_dedup_sm103 requires an SM103 GPU and an sm_103a build");
@@ -417,27 +428,54 @@ void csa2StageDequantSm103(at::Tensor const& swaPool, at::Tensor const& mainPool
     {
         return;
     }
-    TORCH_CHECK(swaPool.is_cuda() && swaPool.dim() == 2 && swaPool.stride(1) == 1
+    TORCH_CHECK(swaPool.is_cuda() && swaPool.dim() == 2 && swaPool.stride(1) == 1 && swaPool.size(1) >= 528
             && isAlignedPtr(swaPool.data_ptr(), 16) && (swaPool.stride(0) & 15) == 0,
-        "csa2_stage_dequant_sm103: swa_pool must be 16-B aligned CUDA 2D with stride(0) % 16 == 0");
+        "csa2_stage_dequant_sm103: swa_pool must be 16-B aligned CUDA 2D [N, >=528] with stride(0) % 16 == 0");
     TORCH_CHECK(mainPool.is_cuda() && mainPool.device() == swaPool.device() && mainPool.dim() == 2
-            && mainPool.stride(1) == 1 && isAlignedPtr(mainPool.data_ptr(), 16) && (mainPool.stride(0) & 15) == 0,
-        "csa2_stage_dequant_sm103: main_pool must be 16-B aligned CUDA 2D with stride(0) % 16 == 0");
+            && mainPool.stride(1) == 1 && mainPool.size(1) >= 288 && isAlignedPtr(mainPool.data_ptr(), 16)
+            && (mainPool.stride(0) & 15) == 0,
+        "csa2_stage_dequant_sm103: main_pool must be 16-B aligned CUDA 2D [N, >=288] with stride(0) % 16 == 0");
+    TORCH_CHECK(swaSlots.is_cuda() && swaSlots.device() == swaPool.device() && swaSlots.scalar_type() == at::kLong
+            && swaSlots.dim() == 2 && swaSlots.stride(1) == 1 && swaSlots.size(0) >= count
+            && swaSlots.size(1) >= swaWidth,
+        "csa2_stage_dequant_sm103: swa_slots must be CUDA int64 [>=count, >=swa_width] with unit column stride");
     TORCH_CHECK(primary.is_cuda() && primary.device() == swaPool.device() && primary.scalar_type() == at::kFloat8_e4m3fn
-            && primary.is_contiguous() && isAlignedPtr(primary.data_ptr(), 32),
-        "csa2_stage_dequant_sm103: primary must be 32-B aligned contiguous CUDA float8_e4m3fn");
+            && primary.is_contiguous() && isAlignedPtr(primary.data_ptr(), 32) && primary.dim() == 3
+            && primary.size(0) >= count && primary.size(1) == 128 && primary.size(2) == 512,
+        "csa2_stage_dequant_sm103: primary must be 32-B aligned contiguous CUDA float8_e4m3fn [>=count, 128, 512]");
     TORCH_CHECK(extra.is_cuda() && extra.device() == swaPool.device() && extra.scalar_type() == at::kFloat8_e4m3fn
-            && extra.is_contiguous() && isAlignedPtr(extra.data_ptr(), 32),
-        "csa2_stage_dequant_sm103: extra must be 32-B aligned contiguous CUDA float8_e4m3fn");
+            && extra.is_contiguous() && isAlignedPtr(extra.data_ptr(), 32) && extra.dim() == 3 && extra.size(2) == 512
+            && (capacity <= 128 || (extra.size(0) >= count && extra.size(1) >= (capacity - 128))),
+        "csa2_stage_dequant_sm103: extra must be 32-B aligned contiguous CUDA float8_e4m3fn [>=count, >=capacity-128, "
+        "512]");
     TORCH_CHECK(srcDesc.is_cuda() && srcDesc.device() == swaPool.device() && srcDesc.scalar_type() == at::kInt
-            && srcDesc.dim() == 2 && srcDesc.stride(1) == 1,
-        "csa2_stage_dequant_sm103: src_desc must be CUDA int32 2D with unit column stride");
+            && srcDesc.dim() == 2 && srcDesc.stride(1) == 1 && srcDesc.size(0) >= count && srcDesc.size(1) >= capacity,
+        "csa2_stage_dequant_sm103: src_desc must be CUDA int32 [>=count, >=capacity] with unit column stride");
+    int64_t const minRtagCols = capacity < 128 ? capacity : 128;
     TORCH_CHECK(reuseSwaTag.is_cuda() && reuseSwaTag.device() == swaPool.device()
-            && reuseSwaTag.scalar_type() == at::kInt && reuseSwaTag.dim() == 2 && reuseSwaTag.stride(1) == 1,
-        "csa2_stage_dequant_sm103: reuse_swa_tag must be CUDA int32 2D with unit column stride");
+            && reuseSwaTag.scalar_type() == at::kInt && reuseSwaTag.dim() == 2 && reuseSwaTag.stride(1) == 1
+            && reuseSwaTag.size(0) >= count && reuseSwaTag.size(1) >= minRtagCols,
+        "csa2_stage_dequant_sm103: reuse_swa_tag must be CUDA int32 [>=count, >=min(capacity, 128)] with unit column "
+        "stride");
     TORCH_CHECK(ownBlocks.is_cuda() && ownBlocks.device() == swaPool.device() && ownBlocks.scalar_type() == at::kInt
-            && ownBlocks.is_contiguous(),
-        "csa2_stage_dequant_sm103: own_blocks must be contiguous CUDA int32");
+            && ownBlocks.is_contiguous() && ownBlocks.numel() >= count,
+        "csa2_stage_dequant_sm103: own_blocks must be contiguous CUDA int32 [>=count]");
+    TORCH_CHECK(counter.is_cuda() && counter.device() == swaPool.device()
+            && (counter.scalar_type() == at::kInt || counter.scalar_type() == at::kUInt32) && counter.numel() >= 1,
+        "csa2_stage_dequant_sm103: counter must be CUDA int32/uint32 with at least 1 element");
+    auto checkScale = [&](at::Tensor const& t, int64_t minElems, char const* name)
+    {
+        TORCH_CHECK(t.is_cuda() && t.device() == swaPool.device() && t.scalar_type() == at::kFloat && t.is_contiguous()
+                && t.numel() >= minElems,
+            "csa2_stage_dequant_sm103: ", name, " must be contiguous CUDA float32 with at least ", minElems,
+            " element(s)");
+    };
+    checkScale(quantScale, 1, "quant_scale");
+    checkScale(stagedScales, 2, "staged_scales");
+    checkScale(qDequantScale, 1, "q_dequant_scale");
+    checkScale(dequantScale, 1, "dequant_scale");
+    checkScale(bmm1Scale, 2, "bmm1_scale");
+    checkScale(bmm2Scale, 1, "bmm2_scale");
     TORCH_CHECK(slot == 0 || slot == 1, "csa2_stage_dequant_sm103: slot must be 0 or 1");
 
     int32_t qFixupChunks = 0;

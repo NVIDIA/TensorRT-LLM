@@ -398,6 +398,7 @@ def sparse_logits_topk_blocks_supported(
         and output.shape == (logits.shape[0], 512)
         and output.stride(1) == 1
         and output.stride(0) % 4 == 0
+        and (logits.shape[0] <= 1 or output.stride(0) >= 512)
         and output.data_ptr() % 16 == 0
     )
 
