@@ -886,7 +886,7 @@ def test_qwen3vl_cache_and_scheduler_require_local_encoder(local_encoder):
         disable_mm_encoder=not local_encoder, multimodal_config=MultimodalConfig()
     )
     args = SimpleNamespace(
-        disable_mm_encoder=False,
+        disable_mm_encoder=not local_encoder,
         multimodal_config=model.model_config.multimodal_config,
         pipeline_parallel_size=1,
     )

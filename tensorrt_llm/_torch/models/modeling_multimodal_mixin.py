@@ -1594,8 +1594,8 @@ class MultimodalModelMixin:
 
         Reuse requires an opted-in model, a local encoder and a positive capacity.
         """
-        if not self.supports_encoder_cache or not getattr(
-            self.model_config, "has_local_mm_encoder", True
+        if not self.supports_encoder_cache or getattr(
+            self.model_config, "disable_mm_encoder", False
         ):
             return False
         multimodal_config = self.model_config.multimodal_config

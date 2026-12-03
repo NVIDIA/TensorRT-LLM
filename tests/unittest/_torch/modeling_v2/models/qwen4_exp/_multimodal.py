@@ -80,7 +80,7 @@ def check_declarations(
         shell.mm_encoders = torch.nn.ModuleDict(
             {"vision": tower(Qwen4ExpVisionConfig(**_VISION), torch.bfloat16)}
         )
-    shell.model_config = SimpleNamespace(disable_mm_encoder=False, has_local_mm_encoder=True)
+    shell.model_config = SimpleNamespace(disable_mm_encoder=False)
     check_breakable_prefill_startup(shell)
     with patch.object(torch.cuda, "Stream"):
         runner = make_breakable_prefill_runner(shell, 4)

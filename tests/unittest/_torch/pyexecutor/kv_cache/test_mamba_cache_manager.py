@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-from _torch.helpers import MultimodalInputProcessorStub
 from test_common.interface_checks import mock_target
 from test_common.llm_request_stubs import make_llm_request_stub
 from transformers import PretrainedConfig
@@ -180,6 +179,7 @@ from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
 from tensorrt_llm.bindings.internal.batch_manager import LinearCacheType
 from tensorrt_llm.conversation_params import ConversationParams
+from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.llmapi.llm_args import (
     BlockReuseConfig,
     CacheTransceiverConfig,
@@ -684,7 +684,7 @@ def test_kimi_explicit_v2_manager_kda_draft_records_follow_the_model(
     model_engine = SimpleNamespace(
         model=SimpleNamespace(model=backbone),
         max_cuda_graph_batch_size=4,
-        input_processor=MultimodalInputProcessorStub(),
+        input_processor=MagicMock(spec=BaseMultimodalInputProcessor),
     )
 
     mgr, _, _ = _capture_kimi_v2_manager_ctor(
@@ -704,7 +704,7 @@ def test_kimi_explicit_v2_manager_kda_mtp_replay_follows_the_model(
     model_engine = SimpleNamespace(
         model=SimpleNamespace(model=SimpleNamespace()),
         max_cuda_graph_batch_size=4,
-        input_processor=MultimodalInputProcessorStub(),
+        input_processor=MagicMock(spec=BaseMultimodalInputProcessor),
     )
 
     def _stub_uses_kda_mtp_replay(model: object) -> bool:
@@ -1095,7 +1095,7 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
         model=torch.nn.ModuleList([gdn]),
         attn_runtime_features=SimpleNamespace(chunked_prefill=False),
         max_cuda_graph_batch_size=None,
-        input_processor=MultimodalInputProcessorStub(),
+        input_processor=MagicMock(spec=BaseMultimodalInputProcessor),
     )
     mamba_params = MambaKVCacheParams(
         state_size=8,
