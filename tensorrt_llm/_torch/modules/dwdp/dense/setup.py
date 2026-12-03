@@ -578,6 +578,19 @@ class _DenseSetup:
             store = self._store_factory(layout, self._rank, self._device)
             self._store = store
             store.allocate()
+            if self._device is not None and self._device.type == "cuda":
+                from tensorrt_llm._torch.memory.monitor import providers
+
+                device_index = (
+                    torch.cuda.current_device()
+                    if self._device.index is None
+                    else self._device.index
+                )
+                providers.register_component(
+                    providers.DwdpDenseWeightsProvider,
+                    store,
+                    device_index,
+                )
             self._slots = {
                 kind: allocate_slot_ring(layout.slot_specs[kind], self._device)
                 for kind in layout.segment_kinds
@@ -598,19 +611,6 @@ class _DenseSetup:
                 strict=self._config.strict,
                 store=store,
             )
-            if self._device is not None and self._device.type == "cuda":
-                from tensorrt_llm._torch.memory.monitor import providers
-
-                device_index = (
-                    torch.cuda.current_device()
-                    if self._device.index is None
-                    else self._device.index
-                )
-                providers.register_component(
-                    providers.DwdpDenseWeightsProvider,
-                    self._runtime,
-                    device_index,
-                )
             payload = store.export()
         except Exception as exc:  # a local failure must reach collective #2, never skip it
             return PhaseReport(False, _describe(exc))

@@ -228,6 +228,18 @@ def building_executor(token: ExecutorToken) -> Iterator[None]:
             _thread_state.unmonitored = None
 
 
+def _reregister_process_cached_components() -> None:
+    """Re-register live process-wide cached buffers for a newly monitored executor."""
+    import sys
+
+    megamoe_mod = sys.modules.get("tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op")
+    if megamoe_mod is None:
+        return
+    reregister = getattr(megamoe_mod, "reregister_megamoe_symm_caches", None)
+    if callable(reregister):
+        reregister()
+
+
 def begin_executor() -> ExecutorToken:
     """Start a new executor's registrations; returns its token.
 
@@ -241,6 +253,7 @@ def begin_executor() -> ExecutorToken:
         token = ExecutorToken(monitored=_monitored is None, _gen=_generation)
         if token.monitored:
             _monitored = token
+            _reregister_process_cached_components()
         else:
             _thread_state.unmonitored = token
     if not token.monitored:
@@ -254,10 +267,10 @@ def begin_executor() -> ExecutorToken:
 
 def current_executor() -> ExecutorToken | None:
     """The token of the executor being built on this thread, or the monitored executor."""
-    building = _building.get()
-    if building is not None:
-        return building
     with _registry_lock:
+        building = _building.get()
+        if building is not None and not building._ended and building._gen == _generation:
+            return building
         local_unmonitored = getattr(_thread_state, "unmonitored", None)
         if (
             local_unmonitored is not None
@@ -328,15 +341,17 @@ def end_executor(token: ExecutorToken) -> None:
         # Outside the lock: the report threads joined here take it in default_providers().
         triggers.release_oom_reporter(owner=token)
     finally:
-        tagging.forget_startup_of(token)
-        with _registry_lock:
-            token._ended = True
-            _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
-            if _monitored is token:
-                _monitored = None
-            _ending_executors.pop(token, None)
-        pools.forget_released_tags()
-        done.set()
+        try:
+            tagging.forget_startup_of(token)
+            pools.forget_released_tags()
+        finally:
+            with _registry_lock:
+                token._ended = True
+                _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
+                if _monitored is token:
+                    _monitored = None
+                _ending_executors.pop(token, None)
+            done.set()
 
 
 def register_provider(provider: MonitorProvider) -> None:

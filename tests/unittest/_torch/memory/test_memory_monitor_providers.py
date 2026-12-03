@@ -171,6 +171,9 @@ def test_mnnvl_reads_local_backing_and_address_space_without_double_counting(mon
 
 
 class _DwdpPool:
+    def __init__(self, held_bytes: int = 0):
+        self._held_bytes = held_bytes
+
     page_size = 16 * MB
     num_slots = 2
 
@@ -178,7 +181,10 @@ class _DwdpPool:
         return 4  # configured; unchanged by release()
 
     def held_pages(self, slot):
-        return 0  # everything released
+        return self._held_bytes // (self.page_size * self.num_slots)
+
+    def held_bytes(self):
+        return self._held_bytes
 
 
 def test_dwdp_page_pool_reads_held_pages_and_lists_failed_releases_apart(monkeypatch):
@@ -193,6 +199,13 @@ def test_dwdp_page_pool_reads_held_pages_and_lists_failed_releases_apart(monkeyp
     # 8 configured pages * 16 MiB = 128 MiB would be invented out of nothing;
     # a fully released pool (0 held pages) is omitted.
     assert provider.collect() == []
+
+    # Multiple live pools on one device aggregate into a single Entry.
+    live_a, live_b = _DwdpPool(32 * MB), _DwdpPool(64 * MB)
+    provider.add(live_a)
+    provider.add(live_b)
+    (combined,) = provider.collect()
+    assert combined.size_bytes == 96 * MB and combined.owner == "dwdp.PagePool"
 
     monkeypatch.setattr(page_pool, "_unreleased_bytes", 3 * MB)
     (failed,) = [
@@ -446,25 +459,31 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         assert deep_ep.collect() == []
         del ll_wrapper
 
-        # _DenseSetup._allocate resolves unindexed torch.device("cuda") via current_device()
+        # _DenseSetup._allocate registers the store right after store.allocate() (before
+        # slot ring / DenseDWDP), resolves unindexed torch.device("cuda") via current_device(),
         # and preserves explicit ordinals like torch.device("cuda:0").
         from tensorrt_llm._torch.modules.dwdp.dense import setup as dense_setup_mod
 
-        class _FakeDenseRuntime:
+        class _FakeDenseStore:
             local_bytes_outside_torch = 16 * MB
 
-        dense_runtimes = []
+            def allocate(self):
+                return None
+
+            def write_local_rows(self):
+                return None
+
+            def export(self):
+                return None
+
+        dense_stores = []
         for dev, expected_ordinal in (
             (deep_ep_utils.torch.device("cuda"), 1),
             (deep_ep_utils.torch.device("cuda:0"), 0),
         ):
             setup_obj = object.__new__(dense_setup_mod._DenseSetup)
             setup_obj._layout = types.SimpleNamespace(layers=(), segment_kinds=(), slot_specs={})
-            setup_obj._store_factory = lambda *_a, **_kw: types.SimpleNamespace(
-                allocate=lambda: None,
-                write_local_rows=lambda: None,
-                export=lambda: None,
-            )
+            setup_obj._store_factory = lambda *_a, **_kw: _FakeDenseStore()
             setup_obj._slots = {}
             setup_obj._transfer = types.SimpleNamespace(copy_stream=None)
             setup_obj._moe_layers = None
@@ -473,12 +492,17 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             setup_obj._device = dev
             setup_obj._rank = 0
             with monkeypatch.context() as m:
-                m.setattr(dense_setup_mod, "DenseDWDP", lambda *_a, **_kw: _FakeDenseRuntime())
+                # Fail inside DenseDWDP to verify store is already registered after store.allocate().
+                m.setattr(
+                    dense_setup_mod,
+                    "DenseDWDP",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("oom in init")),
+                )
                 m.setattr(dense_setup_mod.torch.cuda, "current_device", lambda: 1)
                 with reg.building_executor(first):
                     report = setup_obj._allocate()
-            assert report.ok
-            dense_runtimes.append(setup_obj._runtime)
+            assert not report.ok
+            dense_stores.append(setup_obj._store)
             assert [
                 e.size_bytes
                 for e in reg.collect_all(
@@ -490,15 +514,19 @@ def test_registrations_belong_to_their_executor(monkeypatch):
                     device_index=expected_ordinal,
                 )
             ] == [16 * MB]
-        del dense_runtimes, setup_obj
+        del dense_stores, setup_obj
 
         pools.mark_released(["kv_cache"])
         reg.end_executor(second)
         assert kv_sizes() == [21] and pools.is_tag_released("kv_cache"), "nothing of the first's"
+        # Entering building_executor() with an ended unmonitored token must not shadow first.
+        with reg.building_executor(second):
+            assert reg.current_executor() is first
+            assert not reg.unmonitored_executor_current()
         # Ending the unmonitored second executor restores _current_executor to first,
         # so subsequent runtime registrations still attach to first (not owner=None).
         assert reg.current_executor() is first
-        post_second_dense = _FakeDenseRuntime()
+        post_second_dense = _FakeDenseStore()
         reg.register_component(reg.DwdpDenseWeightsProvider, post_second_dense, 0)
         assert any(
             owner is first and isinstance(p, reg.DwdpDenseWeightsProvider)
@@ -512,7 +540,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         # members are garbage collected.
         with monkeypatch.context() as m:
             m.setattr(reg, "_monitored", None)
-            ephemeral = _FakeDenseRuntime()
+            ephemeral = _FakeDenseStore()
             reg.register_component(reg.DwdpDenseWeightsProvider, ephemeral, 3)
             assert any(
                 owner is None and isinstance(p, reg.DwdpDenseWeightsProvider)
@@ -532,7 +560,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         import time
 
         kv_mgr = FakeKvManager(kv_stats(128 * MB, 0, 0))
-        live_dense = _FakeDenseRuntime()
+        live_dense = _FakeDenseStore()
         with reg.building_executor(first):
             reg.register_provider(KvCacheProviderV2(kv_mgr, role="main"))
             reg.register_component(reg.DwdpDenseWeightsProvider, live_dense, 0)
@@ -546,7 +574,7 @@ def test_registrations_belong_to_their_executor(monkeypatch):
             collected_in_report.extend(reg.collect_all(device_index=0))
             return "report"
 
-        during_teardown_dense = _FakeDenseRuntime()
+        during_teardown_dense = _FakeDenseStore()
         with monkeypatch.context() as m:
             m.setattr(triggers, "_attached", True)
             m.setattr(triggers, "report_now", _slow_report_now)
@@ -586,6 +614,21 @@ def test_registrations_belong_to_their_executor(monkeypatch):
         ), "in-flight OOM report must see live component groups and ignore teardown-time additions"
         del live_dense, post_second_dense, during_teardown_dense
         assert not [p for p in reg.default_providers() if isinstance(p, KvCacheProviderV2)]
+
+        # If forget_startup_of raises inside end_executor, _monitored/_ending_executors
+        # are still cleaned up and concurrent waiters are still woken (no deadlock).
+        failing_token = reg.begin_executor()
+        with monkeypatch.context() as m:
+            from tensorrt_llm._torch.memory.monitor import tagging
+
+            m.setattr(
+                tagging,
+                "forget_startup_of",
+                lambda _tok: (_ for _ in ()).throw(RuntimeError("cleanup boom")),
+            )
+            with pytest.raises(RuntimeError, match="cleanup boom"):
+                reg.end_executor(failing_token)
+        assert not reg.monitor_held() and not reg._ending_executors and failing_token._ended
 
         assert kv_sizes() == []
         assert not [p for p in reg.default_providers() if isinstance(p, reg.ComponentProvider)]

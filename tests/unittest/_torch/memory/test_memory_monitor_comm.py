@@ -81,6 +81,69 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
     providers.end_executor(token)
     assert all(not isinstance(p, SymmMemProvider) for p in default_providers())
 
+    # MegaMoE symmetric memory allocation, cache-hit re-registration, and
+    # process-cached re-registration across executors (even without cache hits).
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+
+    if hasattr(megamoe, "MegaMoeSymmMemProvider"):
+        with monkeypatch.context() as m:
+            m.setattr(megamoe.dist, "is_available", lambda: True)
+            m.setattr(megamoe.dist, "is_initialized", lambda: True)
+            m.setattr(megamoe.torch.cuda, "current_device", lambda: 0)
+            m.setattr(megamoe.torch_symm_mem, "enable_symm_mem_for_group", lambda _g: None)
+            megamoe_allocs = [
+                torch.empty(4 * MB, dtype=torch.uint8),
+                torch.empty(2 * MB, dtype=torch.uint8),
+            ]
+            m.setattr(
+                megamoe.torch_symm_mem,
+                "empty",
+                lambda nbytes, **kw: megamoe_allocs.pop(0),
+            )
+            m.setattr(
+                megamoe.torch_symm_mem,
+                "rendezvous",
+                lambda buf, _g: SimpleNamespace(buffer_ptrs=[buf.data_ptr(), buf.data_ptr()]),
+            )
+            m.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
+            m.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+            pg = SimpleNamespace(group_name="ep_test")
+            exec1 = providers.begin_executor()
+            try:
+                kw = dict(
+                    process_group=pg,
+                    world_size=2,
+                    rank=0,
+                    hidden_size=128,
+                    max_tokens_per_rank=4,
+                    num_topk=2,
+                    output_dtype=torch.bfloat16,
+                    combine_format="bf16",
+                    shared_workspace_bytes=1024,
+                )
+                p1 = megamoe.get_megamoe_symm_provider(**kw)
+                s1 = megamoe.get_megamoe_profiling_scratch(**kw)
+                symm_p = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p.collect()[0].size_bytes == 6 * MB
+            finally:
+                providers.end_executor(exec1)
+            # A subsequent monitored executor inherits live process-cached MegaMoE buffers
+            # immediately via begin_executor() even before hitting those cache keys.
+            exec2 = providers.begin_executor()
+            try:
+                symm_p2 = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p2.collect()[0].size_bytes == 6 * MB
+                # Explicit cache-hit paths also re-register if a buffer was discarded.
+                symm_p2.discard(p1._buf)
+                symm_p2.discard(s1._buf)
+                assert symm_p2.collect() == []
+                assert megamoe.get_megamoe_symm_provider(**kw) is p1
+                assert megamoe.get_megamoe_profiling_scratch(**kw) is s1
+                symm_p3 = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p3.collect()[0].size_bytes == 6 * MB
+            finally:
+                providers.end_executor(exec2)
+
 
 def _workspace(nbytes):
     return {"uc_buffer": torch.empty(nbytes // 4, dtype=torch.float32), "buffer_size_bytes": 0}

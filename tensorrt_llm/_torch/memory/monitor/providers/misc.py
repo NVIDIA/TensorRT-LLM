@@ -89,19 +89,17 @@ class DwdpPagePoolProvider(ComponentProvider[PagePool]):
     category = Category.DWDP_PAGES
 
     def collect(self) -> list[Entry]:
+        total = sum(pool.held_bytes() for pool in self.members())
+        if total <= 0:
+            return []
         return [
             Entry(
                 category=Category.DWDP_PAGES,
-                size_bytes=size,
+                size_bytes=total,
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.PHYSICAL_BACKING,
                 owner="dwdp.PagePool",
-            )
-            for pool in self.members()
-            if (
-                size := sum(pool.held_pages(slot) for slot in range(pool.num_slots))
-                * pool.page_size
             )
         ]
 

@@ -133,23 +133,45 @@ def test_slot_count_survives_release():
         p.release()
 
 
-def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch, pool, unreleased):
+def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch, unreleased):
+    import gc
+
     from tensorrt_llm._torch.memory.monitor import providers
     from tensorrt_llm._torch.memory.monitor.schema import Basis
 
-    provider = next(
-        p for p in providers.default_providers() if isinstance(p, providers.DwdpPagePoolProvider)
-    )
-    (entry,) = provider.collect()
-    assert entry.basis is Basis.PHYSICAL_BACKING and entry.size_bytes > 0
+    local_pool = PagePool.create(slot_sizes=[64 * MB, 64 * MB], device_id=0)
+    try:
+        provider = next(
+            p
+            for p in providers.default_providers()
+            if isinstance(p, providers.DwdpPagePoolProvider)
+        )
+        (entry,) = provider.collect()
+        assert entry.basis is Basis.PHYSICAL_BACKING and entry.size_bytes > 0
 
-    _fail_every(monkeypatch, 1)
-    pool.release()
-    assert provider.collect() == []
-    (failed,) = [
+        _fail_every(monkeypatch, 1)
+        local_pool.release()
+        assert provider.collect() == []
+        (failed,) = [
+            e
+            for e in providers.collect_all(device_index=0)
+            if e.owner == "dwdp.PagePool, failed to release"
+        ]
+        assert failed.size_bytes == unreleased() > 0
+        assert failed.counts_toward_total is False
+    finally:
+        local_pool.release()
+        del local_pool
+    gc.collect()
+
+    # The pool is dropped after release in production; the failed bytes stay visible.
+    assert all(
+        not isinstance(p, providers.DwdpPagePoolProvider) for p in providers.default_providers()
+    )
+    (after_drop,) = [
         e
         for e in providers.collect_all(device_index=0)
         if e.owner == "dwdp.PagePool, failed to release"
     ]
-    assert failed.size_bytes == unreleased() > 0
-    assert failed.counts_toward_total is False
+    assert after_drop.size_bytes == unreleased() > 0
+    assert after_drop.counts_toward_total is False

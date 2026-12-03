@@ -46,7 +46,7 @@ class SymmMemProvider(ComponentProvider[torch.Tensor]):
 
     Covers both ``SymmetricMemoryAllReduce`` workspaces and MegaMoE symmetric
     staging/profiling buffers registered at allocation time (and re-registered
-    on process-cache hits for subsequent executors in the same process).
+    on process-cache hits and when a subsequent monitored executor starts).
     """
 
     name = "comm.symm_mem"
