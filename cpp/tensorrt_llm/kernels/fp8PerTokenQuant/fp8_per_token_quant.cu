@@ -46,7 +46,8 @@ void invokeWarpPerTokenFP8Quant(void* output, float* scales, T_IN const* input, 
     bool enablePdl, cudaStream_t stream)
 {
     constexpr int kVectorElements = 16 / sizeof(T_IN);
-    if (hiddenSize % kVectorElements != 0 || reinterpret_cast<uintptr_t>(input) % 16 != 0)
+    if (hiddenSize % kVectorElements != 0 || reinterpret_cast<uintptr_t>(input) % 16 != 0
+        || reinterpret_cast<uintptr_t>(output) % kVectorElements != 0)
     {
         invokeVectorizedPerTokenFP8Quant(output, scales, input, hiddenSize, numTokens, stream);
         return;
