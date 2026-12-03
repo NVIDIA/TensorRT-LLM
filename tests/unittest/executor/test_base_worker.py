@@ -1341,8 +1341,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
                          [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
 def test_prompt_embeds_disaggregated_deployment_checks(
         request_type: str, v2: bool, schedule_style: str | None) -> None:
-    # Both roles pass the full checks; the V1 transceiver cannot key blocks by rows,
-    # and with generation_first neither role can check the other's rows.
+    # Both roles pass the full checks under every schedule style; the V1
+    # transceiver cannot key blocks by rows.
     # The generation role holds only the identity of float32 rows for a float16 model.
     from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
                                                    DisaggScheduleStyle)
@@ -1361,11 +1361,7 @@ def test_prompt_embeds_disaggregated_deployment_checks(
         ),
     )
     worker = _prompt_embeds_worker("float16", keys_rows=v2)
-    if schedule_style == "GENERATION_FIRST":
-        with pytest.raises(RequestError,
-                           match="schedule_style generation_first"):
-            BaseWorker._check_prompt_embeds(worker, request)
-    elif v2:
+    if v2:
         BaseWorker._check_prompt_embeds(worker, request)
     else:
         with pytest.raises(RequestError, match="use_kv_cache_manager_v2"):

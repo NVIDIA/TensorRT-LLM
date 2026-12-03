@@ -23,10 +23,12 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import torch
 
 from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer, prompt_embeds_identity
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
@@ -39,6 +41,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -100,14 +103,20 @@ def _make_tx_session(num_slices: int, rid: int = 42, prompt_len: int = 8, **kwar
     return session
 
 
-def _make_rx_session(num_slices: int, rid: int = 42, prompt_len: int = 8) -> RxSession:
+def _make_rx_session(
+    num_slices: int,
+    rid: int = 42,
+    prompt_len: int = 8,
+    params: DisaggregatedParams | None = None,
+    **kwargs,
+) -> RxSession:
     """Create a real RxSession and receive num_slices slices into it."""
-    params = _make_params(rid)
     session = RxSession(
         request_id=rid,
-        params=params,
+        params=params or _make_params(rid),
         receiver=_stub_receiver(),
         prompt_len=prompt_len,
+        **kwargs,
     )
     for i in range(num_slices):
         s = Chunk(
@@ -456,6 +465,48 @@ def test_rx_session_process_aux_completes_at_expected_transfers():
 
     session.process_aux_agent_result(1, AgentResult.SUCCESS)
     assert session._aux_status == TaskStatus.TRANSFERRED
+
+
+@pytest.mark.parametrize(
+    ("sender_rows", "receiver_rows"),
+    [(None, None), ("a", "a"), ("a", None), (None, "a"), ("a", "b")],
+)
+def test_rx_session_checks_generation_first_prompt_embeds_identity(
+    sender_rows: str | None, receiver_rows: str | None
+) -> None:
+    """A generation_first receive fails when the sender's prompt_embeds identity differs."""
+    rows = {"a": torch.ones(2, 4), "b": torch.zeros(2, 4)}
+
+    def request(name: str | None) -> MagicMock:
+        req = MagicMock()
+        req.get_last_tokens.return_value = [7]
+        req.py_draft_tokens = []
+        req.py_disaggregated_params = None
+        req.py_prompt_embeds = (
+            None if name is None else build_prompt_embeds([1, 2], rows[name])[1].identity_only()
+        )
+        return req
+
+    aux = AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=0, device="cpu")
+    session = _make_rx_session(
+        1,
+        params=DisaggregatedParams(
+            disagg_request_id=42, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        aux_buffer=aux,
+        prompt_embeds_identity=prompt_embeds_identity(request(receiver_rows)),
+    )
+    session._kv_tasks[0].expected_transfers = 1
+    aux.fill_slot(session.aux_slot, request(sender_rows))
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+
+    if sender_rows == receiver_rows:
+        assert session._aux_status == TaskStatus.TRANSFERRED
+        assert session.exception is None
+    else:
+        assert session._aux_status == TaskStatus.ERROR
+        assert session.status == SessionStatus.ERROR
+        assert "prompt_embeds" in str(session.exception)
 
 
 def test_rx_session_wait_complete_reports_task_outcome():

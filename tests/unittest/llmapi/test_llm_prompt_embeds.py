@@ -23,7 +23,7 @@ import tensorrt_llm.llmapi.llm as llm_module
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
-from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor import RequestError
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi import (
@@ -402,6 +402,21 @@ def _check_preemption(
 HANDOFF_TIMEOUT = 300
 
 
+def _disagg_engine(model: str) -> LLM:
+    """An engine for either disaggregated role, keying transferred blocks by rows."""
+    return LLM(
+        model=model,
+        kv_cache_config=KvCacheConfig(
+            max_tokens=4096, enable_block_reuse=True, use_kv_cache_manager_v2=True
+        ),
+        cache_transceiver_config=CacheTransceiverConfig(
+            backend="NIXL", transceiver_runtime="PYTHON"
+        ),
+        disable_overlap_scheduler=True,
+        max_batch_size=4,
+    )
+
+
 def test_disaggregated_handoff() -> None:
     # Context and generation engines share one GPU; both key the transferred
     # blocks by the embedding identity.
@@ -410,20 +425,7 @@ def test_disaggregated_handoff() -> None:
         pytest.skip(f"{model} not found")
     table = _embedding_table(model)
 
-    def engine() -> LLM:
-        return LLM(
-            model=model,
-            kv_cache_config=KvCacheConfig(
-                max_tokens=4096, enable_block_reuse=True, use_kv_cache_manager_v2=True
-            ),
-            cache_transceiver_config=CacheTransceiverConfig(
-                backend="NIXL", transceiver_runtime="PYTHON"
-            ),
-            disable_overlap_scheduler=True,
-            max_batch_size=4,
-        )
-
-    with engine() as ctx, engine() as gen:
+    with _disagg_engine(model) as ctx, _disagg_engine(model) as gen:
         ids = _token_ids(ctx, [LONG_PROMPT])[0]
         mask = [p % 3 == 1 for p in range(len(ids))]
         request = _placeholder_request(ids, mask, table)
@@ -470,6 +472,58 @@ def test_disaggregated_handoff() -> None:
                 gen.generate_async(
                     gen_prompt, sampling_params=_greedy(), disaggregated_params=params
                 )
+
+
+def test_generation_first_handoff() -> None:
+    # The generation request reaches its worker before the context request, so
+    # each side carries its own rows' identity; the receive fails when they differ.
+    model = get_model_path(QWEN3)
+    if not os.path.isdir(model):
+        pytest.skip(f"{model} not found")
+    table = _embedding_table(model)
+
+    with _disagg_engine(model) as ctx, _disagg_engine(model) as gen:
+        ids = _token_ids(ctx, [LONG_PROMPT])[0]
+        mask = [p % 3 == 1 for p in range(len(ids))]
+        request = _placeholder_request(ids, mask, table)
+        other = {**request, "prompt_embeds": request["prompt_embeds"] * 1.5}
+        plain = {"prompt_token_ids": ids}
+        endpoint = ctx._executor.get_disaggregated_params()["ctx_info_endpoint"][0]
+        next_id = iter(range(1 << 40, (1 << 40) + 100))
+
+        def handoff(context_prompt: dict, gen_prompt: dict) -> List[int]:
+            rid = next(next_id)
+            style = DisaggScheduleStyle.GENERATION_FIRST
+            generation = gen.generate_async(
+                gen_prompt,
+                sampling_params=_greedy(),
+                disaggregated_params=DisaggregatedParams(
+                    request_type="generation_only",
+                    ctx_request_id=rid,
+                    disagg_request_id=rid,
+                    schedule_style=style,
+                    ctx_info_endpoint=endpoint,
+                ),
+            )
+            ctx.generate_async(
+                context_prompt,
+                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                disaggregated_params=DisaggregatedParams(
+                    request_type="context_only", disagg_request_id=rid, schedule_style=style
+                ),
+            ).result(timeout=HANDOFF_TIMEOUT)
+            return list(generation.result(timeout=HANDOFF_TIMEOUT).outputs[0].token_ids)
+
+        assert handoff(request, request) == _run(ctx, [request])[0]
+        assert handoff(plain, plain) == _run(ctx, [ids])[0]
+        # Rows differing from the context request's, added, or left out.
+        for context_prompt, gen_prompt in ((request, other), (plain, request), (request, plain)):
+            with pytest.raises(RequestError, match="kv cache transfer"):
+                handoff(context_prompt, gen_prompt)
+        # The failed receives left both engines serving and committed no KV:
+        # "other" was never handed off, so its keys hold nothing yet.
+        assert handoff(other, other) == _run(ctx, [other])[0]
+        assert handoff(request, request) == _run(ctx, [request])[0]
 
 
 @pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16, None])
