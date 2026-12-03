@@ -209,16 +209,18 @@ retained segment. It is also marked `"partial": true` and `"end_reason": "evicte
 receives a normal final chunk. An actual error reported by `on_request_end` takes precedence over
 the capture-history reason.
 
-The hook remembers at most `max_pending` evicted keys, releasing a request's markers on
-`on_request_end` and consuming a key's marker when it resumes. If the marker budget overflows,
-recording continues, but subsequent new segments without a known marker are conservatively marked
-`"partial": true` and `"end_reason": "history_unavailable"`. This includes genuinely new outputs:
-the hook cannot distinguish them from an output whose eviction identity did not fit. This
-uncertainty stays latched until the hook instance restarts, even if all remembered markers are
-later released. Already retained segments keep their history status. `partial` being false means
-no known capture-history gap, not a guarantee of final-snapshot equality. To keep more or fewer
-pending outputs and markers, set `max_pending` in a subclass and pass the subclass's import path
-to `--post_processor_hook`.
+The hook remembers at most `max_pending` most recently evicted keys, releasing a request's markers
+on `on_request_end` and consuming a key's marker when it resumes. Once the marker budget is full,
+the oldest marker is dropped to make room for the newest eviction so abandoned streams do not pin
+the window. If an output whose marker was dropped (or when `max_pending` is 0) later resumes with
+prior text still observable in the resumed chunk snapshot (`chunk.text != chunk.text_diff`), the
+new segment is marked `"partial": true` and `"end_reason": "history_unavailable"`. Fresh healthy
+outputs keep `"partial": false`. An aged-out output whose resumed chunk has
+`chunk.text == chunk.text_diff` (for example, an exclusively hidden-token prior prefix or a
+stop-word trim that clears all prior text) is not distinguished from a fresh output on resume.
+`partial` being false means no known capture-history gap, not a guarantee of final-snapshot
+equality. To keep more or fewer pending outputs and markers, set `max_pending` in a subclass and
+pass the subclass's import path to `--post_processor_hook`.
 
 A hook that raises fails the request (see *Hook errors fail closed* below). A debug dump must not, so
 this hook never raises: a record that cannot be written — for example, because the directory is not

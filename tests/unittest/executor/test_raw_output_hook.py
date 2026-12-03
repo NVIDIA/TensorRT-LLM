@@ -570,8 +570,9 @@ def _capture_chunk(
     apply_post_processor_hook(hook, result, streaming=True)
     assert output.text == expected_text
     assert output.token_ids == expected_ids
-    assert len(hook._pending) <= hook.max_pending
-    assert len(hook._evicted_keys) <= hook.max_pending
+    limit = max(0, hook.max_pending)
+    assert len(hook._pending) <= limit
+    assert len(hook._evicted_keys) <= limit
     assert hook._pending.keys().isdisjoint(hook._evicted_keys)
     assert hook._dropped == 0
 
@@ -612,7 +613,7 @@ def test_a_resumed_evicted_output_marks_its_captured_history(
     assert resumed["started_at"] == "2026-11-13T00:00:03+00:00"
     assert resumed["finished_at"] == "2026-11-13T00:00:04+00:00"
     assert first.outputs[0].length == 2
-    assert hook._evicted_keys == set()
+    assert list(hook._evicted_keys) == []
 
 
 @pytest.mark.parametrize("end_reason", [None, "error"])
@@ -664,10 +665,10 @@ def test_the_actual_end_reason_takes_priority_over_evicted_history(
     assert resumed["frames"] == ["b"]
     assert resumed["token_ids"] == [1]
     assert hook._pending == {}
-    assert hook._evicted_keys == {(second.id, 0)}
+    assert list(hook._evicted_keys) == [(second.id, 0)]
 
 
-def test_marker_overflow_marks_unknown_new_segments_without_tainting_retained_ones(
+def test_marker_overflow_ages_out_oldest_markers_without_tainting_fresh_outputs(
     dump_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hook = RawOutputDump()
@@ -682,16 +683,19 @@ def test_marker_overflow_marks_unknown_new_segments_without_tainting_retained_on
     first, second, third, fourth = (FakeResult(request_id=i) for i in range(7, 11))
     _capture_chunk(hook, first, "a", (0,))
     _capture_chunk(hook, second, "b", (1,))
-    assert hook._history_uncertain is False
+    assert hook._eviction_markers_trimmed is False
+    assert list(hook._evicted_keys) == [(first.id, 0)]
     _capture_chunk(hook, third, "x", (23,))
-    assert hook._history_uncertain is True
-    assert hook._evicted_keys == {(first.id, 0)}
+    assert hook._eviction_markers_trimmed is True
+    assert list(hook._evicted_keys) == [(second.id, 0)]
 
-    # The third output's history was known complete before its arrival overflowed the markers.
+    # The retained output finishes cleanly; the recent eviction keeps its "evicted" marker;
+    # the aged-out eviction still has prior visible text (text != text_diff); and a fresh
+    # single-chunk output is not tainted.
     _capture_chunk(hook, third, final=True)
     _capture_chunk(hook, second, "b", (1,), final=True)
     _capture_chunk(hook, first, "a", (0,), final=True)
-    assert hook._evicted_keys == set()
+    assert list(hook._evicted_keys) == []
     _capture_chunk(hook, fourth, "x", (23,), final=True)
 
     records = records_in(dump_dir)
@@ -699,21 +703,74 @@ def test_marker_overflow_marks_unknown_new_segments_without_tainting_retained_on
         "evicted",
         "evicted",
         None,
-        "history_unavailable",
         "evicted",
         "history_unavailable",
+        None,
     ]
-    assert [record["partial"] for record in records] == [True, True, False, True, True, True]
+    assert [record["partial"] for record in records] == [True, True, False, True, True, False]
     assert records[2]["text"] == "x"
     assert records[3]["text"] == "bb"
     assert records[3]["token_ids"] == [1]
-    assert records[-1]["text"] == "x", "even fresh output is still recorded after saturation"
+    assert records[4]["text"] == "aa"
+    assert records[4]["frames"] == ["a"]
+    assert records[4]["frames_consistent"] is False
+    assert records[-1]["text"] == "x"
     assert hook._pending == {}
     assert len(warnings) == 1
     assert "history_unavailable" in warnings[0]
 
 
-def test_ending_a_request_clears_only_its_markers_and_does_not_clear_uncertainty(
+def test_many_disconnected_streams_do_not_poison_subsequent_healthy_requests(
+    dump_dir: Path,
+) -> None:
+    """Disconnected non-worker streams age out of _evicted_keys instead of latching uncertainty."""
+    hook = RawOutputDump()
+    hook.max_pending = 4
+
+    # Simulate 2 * max_pending + 5 disconnected streams that never get is_final or on_request_end.
+    for req_id in range(1, 2 * hook.max_pending + 6):
+        _capture_chunk(hook, FakeResult(request_id=req_id), "a", (0,))
+
+    assert len(hook._pending) == hook.max_pending
+    assert len(hook._evicted_keys) == hook.max_pending
+    assert hook._eviction_markers_trimmed is True
+
+    # Fresh single-chunk non-streaming response stays complete.
+    non_stream = FakeResult(request_id=100)
+    advance(non_stream.outputs[0], "hello", (7,))
+    non_stream._done = True
+    apply_post_processor_hook(hook, non_stream, streaming=False)
+
+    # Fresh multi-chunk streaming response stays complete.
+    healthy_stream = FakeResult(request_id=101)
+    _capture_chunk(hook, healthy_stream, "hi ", (1,))
+    _capture_chunk(hook, healthy_stream, "there", (2,), final=True)
+
+    # A recently evicted hidden-token stream still keeps its marker via LRU ordering.
+    hidden = FakeResult(request_id=102)
+    _capture_chunk(hook, hidden, "", (99,))
+    for req_id in range(200, 200 + hook.max_pending):
+        _capture_chunk(hook, FakeResult(request_id=req_id), "z", (25,))
+    assert (hidden.id, 0) in hook._evicted_keys
+    _capture_chunk(hook, hidden, "ok", (3,), final=True)
+
+    all_records = records_in(dump_dir)
+    by_id = {r["request_id"]: r for r in all_records if r["request_id"] in {"100", "101"}}
+    hidden_records = [r for r in all_records if r["request_id"] == "102"]
+    assert by_id["100"]["partial"] is False
+    assert by_id["100"]["end_reason"] is None
+    assert by_id["100"]["streaming"] is False
+    assert by_id["101"]["partial"] is False
+    assert by_id["101"]["end_reason"] is None
+    assert len(hidden_records) == 2
+    assert [r["end_reason"] for r in hidden_records] == ["evicted", "evicted"]
+    assert hidden_records[0]["token_ids"] == [99]
+    assert hidden_records[1]["text"] == "ok"
+    assert hidden_records[1]["token_ids"] == [3]
+    assert hidden_records[1]["partial"] is True
+
+
+def test_ending_a_request_clears_only_its_markers_and_keeps_lru_order(
     dump_dir: Path,
 ) -> None:
     hook = RawOutputDump()
@@ -721,27 +778,31 @@ def test_ending_a_request_clears_only_its_markers_and_does_not_clear_uncertainty
     first, second, third, fourth = (FakeResult(request_id=i) for i in range(7, 11))
     for result in (first, second, third, fourth):
         _capture_chunk(hook, result, "a", (0,))
-    assert hook._evicted_keys == {(first.id, 0), (second.id, 0)}
+    assert list(hook._evicted_keys) == [(first.id, 0), (second.id, 0)]
 
     hook.on_request_end(first.id, "error")
-    assert hook._evicted_keys == {(second.id, 0)}
+    assert list(hook._evicted_keys) == [(second.id, 0)]
     assert set(hook._pending) == {(third.id, 0), (fourth.id, 0)}
     fifth, sixth = FakeResult(request_id=11), FakeResult(request_id=12)
     _capture_chunk(hook, fifth, "b", (1,))
     _capture_chunk(hook, sixth, "x", (23,))
-    assert hook._history_uncertain is True
-    assert hook._evicted_keys == {(second.id, 0), (third.id, 0)}
-    hook.on_request_end(second.id, "error")
+    assert hook._eviction_markers_trimmed is True
+    # Fourth's eviction ages out the oldest marker (second), preserving third and fourth.
+    assert list(hook._evicted_keys) == [(third.id, 0), (fourth.id, 0)]
     hook.on_request_end(third.id, "error")
-    assert hook._evicted_keys == set()
-    assert hook._history_uncertain is True
+    assert list(hook._evicted_keys) == [(fourth.id, 0)]
 
-    # Clearing all markers cannot recover an eviction identity that did not fit.
+    # Fourth kept its marker, while the aged-out second is still detected via text != text_diff.
     _capture_chunk(hook, fourth, "b", (1,), final=True)
-    record = records_in(dump_dir)[-1]
-    assert record["request_id"] == str(fourth.id)
-    assert record["partial"] is True
-    assert record["end_reason"] == "history_unavailable"
+    _capture_chunk(hook, second, "b", (1,), final=True)
+    assert list(hook._evicted_keys) == []
+    fourth_rec, second_rec = records_in(dump_dir)[-2:]
+    assert fourth_rec["request_id"] == str(fourth.id)
+    assert fourth_rec["partial"] is True
+    assert fourth_rec["end_reason"] == "evicted"
+    assert second_rec["request_id"] == str(second.id)
+    assert second_rec["partial"] is True
+    assert second_rec["end_reason"] == "history_unavailable"
 
 
 def test_repeated_eviction_consumes_and_recreates_markers_within_the_budget(
@@ -753,29 +814,31 @@ def test_repeated_eviction_consumes_and_recreates_markers_within_the_budget(
     _capture_chunk(hook, first, "a", (0,))
     _capture_chunk(hook, second, "x", (23,))
     _capture_chunk(hook, first, "b", (1,))
-    assert hook._evicted_keys == {(second.id, 0)}
+    assert list(hook._evicted_keys) == [(second.id, 0)]
     _capture_chunk(hook, second, "b", (1,))
-    assert hook._evicted_keys == {(first.id, 0)}
+    assert list(hook._evicted_keys) == [(first.id, 0)]
     _capture_chunk(hook, first, final=True)
     _capture_chunk(hook, second, final=True)
 
     assert hook._pending == {}
-    assert hook._evicted_keys == set()
-    assert hook._history_uncertain is False
+    assert list(hook._evicted_keys) == []
+    assert hook._eviction_markers_trimmed is False
     assert all(record["end_reason"] == "evicted" for record in records_in(dump_dir))
     assert records_in(dump_dir)[-1]["text"] == "xb"
 
 
-def test_zero_pending_capacity_still_records_evicted_and_uncertain_final_segments(
-    dump_dir: Path,
+@pytest.mark.parametrize("capacity", [0, -1])
+def test_zero_or_negative_pending_capacity_marks_resumed_visible_segments_without_tainting_fresh_ones(
+    dump_dir: Path, capacity: int
 ) -> None:
     hook = RawOutputDump()
-    hook.max_pending = 0
+    hook.max_pending = capacity
     result = FakeResult(request_id=7)
     _capture_chunk(hook, result, "a", (0,))
     assert hook._pending == {}
-    assert hook._evicted_keys == set()
-    assert hook._history_uncertain is True
+    assert list(hook._evicted_keys) == []
+    assert hook._eviction_markers_trimmed is True
+    assert hook._dropped == 0
     _capture_chunk(hook, result, "b", (1,), final=True)
     _capture_chunk(hook, FakeResult(request_id=8), "x", (23,), final=True)
 
@@ -783,13 +846,44 @@ def test_zero_pending_capacity_still_records_evicted_and_uncertain_final_segment
     assert [record["end_reason"] for record in records] == [
         "evicted",
         "history_unavailable",
-        "history_unavailable",
+        None,
     ]
-    assert all(record["partial"] for record in records)
+    assert [record["partial"] for record in records] == [True, True, False]
     assert records[1]["text"] == "ab"
     assert records[1]["frames"] == ["b"]
     assert records[1]["num_output_tokens"] == 1
     assert records[2]["text"] == "x"
+    assert hook._dropped == 0
+
+
+def test_aged_out_stop_word_trim_clearing_all_text_records_without_false_marker(
+    dump_dir: Path,
+) -> None:
+    """When an aged-out output is trimmed to empty text by a stop word, text == text_diff == ''."""
+    hook = RawOutputDump()
+    hook.max_pending = 1
+    first, second, third = (FakeResult(request_id=i) for i in range(7, 10))
+    _capture_chunk(hook, first, "a", (0,))
+    _capture_chunk(hook, second, "x", (23,))
+    _capture_chunk(hook, third, "y", (24,))
+    assert (first.id, 0) not in hook._evicted_keys
+
+    # Simulate stop-word trimming that removes "ab" so the resumed final snapshot is empty.
+    output = first.outputs[0]
+    output._last_text_len = len(output.text)
+    output.text = ""
+    output._last_token_ids_len = 0
+    output.token_ids = []
+    first._done = True
+    apply_post_processor_hook(hook, first, streaming=True)
+
+    first_records = [r for r in records_in(dump_dir) if r["request_id"] == str(first.id)]
+    assert len(first_records) == 2
+    assert first_records[0]["end_reason"] == "evicted"
+    assert first_records[1]["text"] == ""
+    assert first_records[1]["frames"] == []
+    assert first_records[1]["partial"] is False
+    assert first_records[1]["end_reason"] is None
 
 
 class _Pipe:

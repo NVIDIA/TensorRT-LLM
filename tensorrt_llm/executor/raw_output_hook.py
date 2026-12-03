@@ -124,12 +124,17 @@ class RawOutputDump:
     recently updated one is written with ``partial`` true and ``end_reason``
     ``"evicted"``. If it later resumes, its new segment is also marked
     ``"evicted"``, even if that segment receives a final chunk. At most
-    ``max_pending`` evicted keys are remembered. If that budget overflows,
-    future new segments without a known eviction marker are conservatively
-    marked ``"history_unavailable"`` until the hook instance restarts, including
-    newly started outputs. Already retained segments keep their history status;
-    capture continues in either case. ``partial`` false means no known history
-    gap, not that the recorded history equals the final output snapshot.
+    ``max_pending`` most recently evicted keys are remembered; once that budget
+    is full, the oldest marker is dropped to make room for the newest eviction.
+    If an output whose marker was dropped (or when ``max_pending`` is 0) later
+    resumes with prior text still observable in the chunk snapshot
+    (``chunk.text != chunk.text_diff``), its new segment is marked
+    ``"history_unavailable"``. An aged-out output whose resumed chunk happens to
+    have ``chunk.text == chunk.text_diff`` (for example, an exclusively
+    hidden-token prefix or a stop-word trim that clears all prior text) is not
+    distinguished from a fresh output. Fresh healthy outputs keep ``partial``
+    false. ``partial`` false means no known history gap, not that the recorded
+    history equals the final output snapshot.
 
     The hook seam fails a request whose hook raises. A debug dump must not, so
     this hook never raises: a record that cannot be written is dropped and
@@ -146,9 +151,10 @@ class RawOutputDump:
         self._file_name = f"raw-{os.getpid()}.jsonl"
         # Ordered from the least to the most recently updated output.
         self._pending: OrderedDict[tuple[int, int], _Pending] = OrderedDict()
-        self._evicted_keys: set[tuple[int, int]] = set()
-        # Once an eviction cannot be remembered, an unknown key may be a continuation.
-        self._history_uncertain = False
+        # Ordered from the oldest to the most recently evicted output.
+        self._evicted_keys: OrderedDict[tuple[int, int], None] = OrderedDict()
+        # Emits a single warning once the marker window first ages out an eviction.
+        self._eviction_markers_trimmed = False
         # One instance can be called from more than one thread of its process (for
         # example, threads each waiting on an ``LLM`` result): ``_lock`` guards the
         # pending/history state and the drop count, ``_write_lock`` keeps each line whole.
@@ -187,7 +193,8 @@ class RawOutputDump:
         with self._lock:
             keys = [key for key in self._pending if key[0] == request_id]
             ended = [self._pending.pop(key) for key in keys]
-            self._evicted_keys = {key for key in self._evicted_keys if key[0] != request_id}
+            for evicted_key in [key for key in self._evicted_keys if key[0] == request_id]:
+                self._evicted_keys.pop(evicted_key, None)
         for pending in ended:
             self._write_or_drop(pending, reason)
 
@@ -200,15 +207,15 @@ class RawOutputDump:
         """
         key = (chunk.request_id, chunk.output_index)
         ended = []
-        warn_uncertain = False
+        warn_trimmed = False
         with self._lock:
             pending = self._pending.pop(key, None)
             if pending is None:
                 pending = _Pending(chunk)
                 if key in self._evicted_keys:
-                    self._evicted_keys.remove(key)
+                    del self._evicted_keys[key]
                     pending.history_reason = "evicted"
-                elif self._history_uncertain:
+                elif chunk.text != chunk.text_diff:
                     pending.history_reason = "history_unavailable"
             pending.last = chunk
             # A chunk that added no text (the final call often adds none) is not a frame.
@@ -225,19 +232,26 @@ class RawOutputDump:
                 ended.append((pending, None))
             else:
                 self._pending[key] = pending
-            while len(self._pending) > self.max_pending:
+            limit = max(0, self.max_pending)
+            while len(self._pending) > limit:
                 evicted_key, evicted = self._pending.popitem(last=False)
                 ended.append((evicted, "evicted"))
-                if len(self._evicted_keys) < self.max_pending:
-                    self._evicted_keys.add(evicted_key)
-                elif not self._history_uncertain:
-                    self._history_uncertain = True
-                    warn_uncertain = True
-        if warn_uncertain:
+                if limit > 0:
+                    self._evicted_keys.pop(evicted_key, None)
+                    while len(self._evicted_keys) >= limit:
+                        self._evicted_keys.popitem(last=False)
+                        if not self._eviction_markers_trimmed:
+                            self._eviction_markers_trimmed = True
+                            warn_trimmed = True
+                    self._evicted_keys[evicted_key] = None
+                elif not self._eviction_markers_trimmed:
+                    self._eviction_markers_trimmed = True
+                    warn_trimmed = True
+        if warn_trimmed:
             logger.warning(
-                "Raw output eviction history reached its key limit; future new captures "
-                "without a known eviction marker are marked history_unavailable until "
-                "the hook restarts. Recording continues."
+                "Raw output eviction history reached its key limit; oldest eviction markers "
+                "are being dropped. Resumed outputs with prior visible text are still marked "
+                "history_unavailable, and new outputs continue recording normally."
             )
         return ended
 
