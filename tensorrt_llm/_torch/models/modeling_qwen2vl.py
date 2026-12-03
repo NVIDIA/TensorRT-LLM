@@ -1522,16 +1522,19 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             # span, use the observed interval between delivered source frames.
             for i, record in enumerate(records):
                 indices = record["frames_indices"]
-                count = len(indices)
-                if count > 1 and all(b >= a
-                                     for a, b in zip(indices, indices[1:])):
-                    span = indices[-1] - indices[0]
-                    step = span / (count - 1)
+                # A repeated frame counts as delivered but adds no source time.
+                distinct = list(dict.fromkeys(indices))
+                if len(distinct) > 1 and all(
+                        b >= a for a, b in zip(indices, indices[1:])):
+                    span = distinct[-1] - distinct[0]
+                    step = span / (len(distinct) - 1)
                     total = record["total_num_frames"]
                     if record.get("fps") and span + 2 * step <= total:
                         patch_size = processor.video_processor.temporal_patch_size
+                        # HF's frames / duration, over the span the frames cover.
                         processed["second_per_grid_ts"][i] = (
-                            patch_size * span / ((count - 1) * record["fps"]))
+                            patch_size * (span + step) /
+                            (len(indices) * record["fps"]))
         return processed
 
     def _postprocess(self, input_ids: torch.IntTensor) -> torch.IntTensor:

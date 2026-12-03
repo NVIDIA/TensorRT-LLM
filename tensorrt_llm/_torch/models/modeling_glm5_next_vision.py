@@ -895,6 +895,8 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         count = int(min(frame_budget, max_frames, sample_duration * target_fps))
         if count < 1:
             return [0]
+        # HF spreads a target above the source frame count over the whole clip.
+        whole_clip = total_num_frames < min(int(sample_duration * target_fps), max_frames)
 
         # Find the first source frame at each target time. HF stops at the last whole
         # second, then redistributes excess candidates uniformly across the source.
@@ -913,8 +915,8 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             index = bisect_left(
                 source_frames, target_time, lo=index + 1, key=lambda i: i * frame_period
             )
-        if len(indices) != count:
-            end = total_num_frames - 1 if len(indices) > count else indices[-1]
+        if whole_clip or len(indices) != count:
+            end = total_num_frames - 1 if whole_clip or len(indices) > count else indices[-1]
             indices = list(dict.fromkeys(np.linspace(0, end, count, dtype=int).tolist()))
         if len(indices) % 2 and len(indices) < frame_budget:
             indices.append(indices[-1])

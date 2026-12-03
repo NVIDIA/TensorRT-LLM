@@ -1665,13 +1665,25 @@ def test_qwen_video_sampling_option_validation(nested: bool) -> None:
 
 
 @pytest.mark.cpu_only
-def test_qwen2_5_video_cadence_after_incomplete_decode() -> None:
+@pytest.mark.parametrize(
+    "indices,total,fps,seconds,starts",
+    [
+        (list(range(0, 16, 2)), 32, 8.0, 0.5, [0, 1, 2, 3]),
+        # Repeated frames add delivered frames, not source time.
+        ([0, 0, 10, 10, 20, 20, 30, 30], 40, 10.0, 1.0, [0, 2, 4, 6]),
+        ([0, 0, 10, 10], 40, 10.0, 1.0, [0, 2]),
+        ([0, 0, 0, 100, 100, 100], 300, 30.0, 20 / 9, [0, 4, 8]),
+    ],
+    ids=["stride-two", "complete-pairs", "truncated-pairs", "truncated-triples"],
+)
+def test_qwen2_5_video_cadence_after_incomplete_decode(
+    indices: list[int], total: int, fps: float, seconds: float, starts: list[int]
+) -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen2.5")
-    indices = list(range(0, 16, 2))
-    metadata = {"total_num_frames": 32, "fps": 8.0, "frames_indices": indices}
-    video = VideoData(np.zeros((8, 32, 32, 3), dtype=np.uint8), metadata)
+    metadata = {"total_num_frames": total, "fps": fps, "frames_indices": indices}
+    video = VideoData(np.zeros((len(indices), 32, 32, 3), dtype=np.uint8), metadata)
     image = Image.new("RGB", (32, 32))
     prompt = (
         "<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|video_pad|><|vision_end|>"
@@ -1679,8 +1691,8 @@ def test_qwen2_5_video_cadence_after_incomplete_decode() -> None:
     result = processor._preprocess(
         prompt, {"image": [image], "video": [video]}, {"fps": 2, "do_sample_frames": True}
     )
-    assert result.video_grid_thw[0, 0].item() == 4
-    assert result.second_per_grid_ts.tolist() == [0.5]
+    assert result.video_grid_thw[0, 0].item() == len(starts)
+    assert result.second_per_grid_ts.tolist() == pytest.approx([seconds])
     positions, _ = processor.get_rope_index(
         processor.config,
         result.input_ids,
@@ -1689,10 +1701,9 @@ def test_qwen2_5_video_cadence_after_incomplete_decode() -> None:
         result.attention_mask,
         result.second_per_grid_ts,
     )
-    starts = positions[0, 0, result.input_ids[0] == processor.config.video_token_id].reshape(4, -1)[
-        :, 0
-    ]
-    assert (starts - starts[0]).tolist() == [0, 1, 2, 3]
+    video_positions = positions[0, 0, result.input_ids[0] == processor.config.video_token_id]
+    groups = video_positions.reshape(len(starts), -1)[:, 0]
+    assert (groups - groups[0]).tolist() == starts
 
 
 @pytest.mark.cpu_only
