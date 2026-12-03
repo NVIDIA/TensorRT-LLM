@@ -349,8 +349,8 @@ def test_block_reuse_restores_cold_pages():
         manager.shutdown()
 
 
-@pytest.mark.parametrize("bits", [3, 4, 3.5, 2.5])
-def test_repeated_migration_keeps_the_error_of_one_round_trip(bits):
+@pytest.mark.parametrize(("bits", "max_nmse"), [(3, 0.06), (4, 0.02), (3.5, 0.03), (2.5, 0.12)])
+def test_repeated_migration_keeps_the_error_of_one_round_trip(bits, max_nmse):
     provider = _provider(bits)
     manager = _manager(provider)
     try:
@@ -361,6 +361,7 @@ def test_repeated_migration_keeps_the_error_of_one_round_trip(bits):
             _restore(manager, request)
             errors.append(_nmse(_read(manager, request), kv))
         assert all(math.isfinite(error) for error in errors), errors
+        assert errors[0] < max_nmse, errors
         if bits % 1:
             # Every offload codes a head with the split of its first one. A few codes next to a
             # decision boundary of the smaller (high-bit) group can change once; then the error

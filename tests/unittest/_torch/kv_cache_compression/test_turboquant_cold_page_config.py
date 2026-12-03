@@ -279,8 +279,14 @@ def test_fractional_bits_reject_a_token_major_kv_cache(bits) -> None:
     with pytest.raises(ValueError, match="head-major KV cache, but attn_backend='VANILLA'"):
         _create(_turboquant(turboquant_bits=bits), attn_backend="VANILLA")
     minimax = MiniMaxM3SparseAttentionConfig(implementation="triton")
-    with pytest.raises(ValueError, match="head-major KV cache, but MiniMax-M3"):
-        _create(_turboquant(turboquant_bits=bits), kv_dtype="fp8", sparse_attention_config=minimax)
+    for fp8_source in (
+        dict(kv_dtype="fp8"),
+        dict(kv_dtype="auto", active_kv_quant=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)),
+    ):
+        with pytest.raises(ValueError, match="head-major KV cache, but MiniMax-M3"):
+            _create(
+                _turboquant(turboquant_bits=bits), sparse_attention_config=minimax, **fp8_source
+            )
     # Integer bits code every row on its own, in either layout; MiniMax-M3 keeps BF16 head-major.
     assert _create(_turboquant(turboquant_bits=3), attn_backend="VANILLA")[0] is not None
     assert _create(_turboquant(turboquant_bits=bits), sparse_attention_config=minimax)[0]

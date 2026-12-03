@@ -128,31 +128,6 @@ def _store_codes(
 
 
 @triton.jit
-def _load_codes(
-    cold,
-    j,
-    rows,
-    row_mask,
-    OFF0: tl.constexpr,
-    W0: tl.constexpr,
-    OFF1: tl.constexpr,
-    W1: tl.constexpr,
-    ROWS: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    C: tl.constexpr,
-):
-    CB0: tl.constexpr = C * W0 // 8
-    offsets = j * (ROWS * CB0) + rows[:, None] * CB0 + tl.arange(0, CB0)[None, :]
-    code = _unpack(tl.load(cold + OFF0 + offsets, mask=row_mask[:, None], other=0), W0, BLOCK_M, C)
-    if W1 > 0:
-        CB1: tl.constexpr = C * W1 // 8
-        offsets = j * (ROWS * CB1) + rows[:, None] * CB1 + tl.arange(0, CB1)[None, :]
-        high = tl.load(cold + OFF1 + offsets, mask=row_mask[:, None], other=0)
-        code |= _unpack(high, W1, BLOCK_M, C) << W0
-    return code
-
-
-@triton.jit
 def _load_code_planes(
     cold,
     j,
@@ -186,6 +161,24 @@ def _unpack_planes(
     if W1 > 0:
         code |= _unpack(high, W1, BLOCK_M, C) << W0
     return code
+
+
+@triton.jit
+def _load_codes(
+    cold,
+    j,
+    rows,
+    row_mask,
+    OFF0: tl.constexpr,
+    W0: tl.constexpr,
+    OFF1: tl.constexpr,
+    W1: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    C: tl.constexpr,
+):
+    low, high = _load_code_planes(cold, j, rows, row_mask, OFF0, W0, OFF1, W1, ROWS, C)
+    return _unpack_planes(low, high, W0, W1, BLOCK_M, C)
 
 
 @triton.jit
@@ -254,21 +247,7 @@ def _energy_bits(energy):
 
 
 @triton.jit
-def _count_at_least(bits, candidates):
-    """How many of ``bits`` are at least each of ``candidates``."""
-    return tl.sum((bits[:, None] >= candidates[None, :]).to(tl.int32), axis=0)
-
-
-@triton.jit
-def _fill(chosen, tied, taken, need):
-    """Add the first ``tied`` channels (in channel order) until ``need`` more are chosen."""
-    free = (tied & (chosen == 0)).to(tl.int32)
-    chosen = chosen | ((free == 1) & (taken + tl.cumsum(free, axis=0) - free < need))
-    return chosen, taken + tl.sum(free, axis=0)
-
-
-@triton.jit
-def _select_outliers(
+def _pack_channel_pieces(
     e0,
     e1,
     e2,
@@ -277,194 +256,117 @@ def _select_outliers(
     P1: tl.constexpr,
     P2: tl.constexpr,
     P3: tl.constexpr,
+    N_PAD: tl.constexpr,
+):
+    """Combine the power-of-two channel pieces ``e0..e3`` into one ``N_PAD``-element vector."""
+    if P0 == N_PAD:
+        return e0
+    col = tl.arange(0, N_PAD)
+    out = tl.gather(e0, tl.minimum(col, P0 - 1), axis=0)
+    if P1 > 0:
+        v1 = tl.gather(e1, tl.minimum(tl.maximum(col - P0, 0), P1 - 1), axis=0)
+        out = tl.where(col < P0, out, v1)
+    if P2 > 0:
+        v2 = tl.gather(e2, tl.minimum(tl.maximum(col - (P0 + P1), 0), P2 - 1), axis=0)
+        out = tl.where(col < P0 + P1, out, v2)
+    if P3 > 0:
+        v3 = tl.gather(e3, tl.minimum(tl.maximum(col - (P0 + P1 + P2), 0), P3 - 1), axis=0)
+        out = tl.where(col < P0 + P1 + P2, out, v3)
+    return out
+
+
+@triton.jit
+def _select_outliers_mask(
+    energy,
+    N: tl.constexpr,
+    N_PAD: tl.constexpr,
     K: tl.constexpr,
+    SORT_K: tl.constexpr,
 ):
     """Choose the ``K`` channels of the high-bit group: those with the largest energy.
 
     As in the paper's KV cache experiments (TurboQuant, Sec. 4.3: of 128 channels, the 32 outlier
     channels with the largest norm take the higher bit width), ties going to the lowest-numbered
-    channels. ``e*`` hold the non-negative float energies as uint32 bit patterns, which order like
-    the floats; the K-th largest energy is found four bits at a time, without sorting.
+    channels. Returns ``N_PAD / 16`` 16-bit mask words (channel ``16 w + i`` in bit ``i`` of word
+    ``w``).
     """
-    digits = tl.arange(0, 16).to(tl.uint32)
-    kth = tl.sum(tl.zeros([16], tl.uint32), axis=0)
-    for step in tl.static_range(8):
-        # Digit `step` (bits 28 - 4 * step and up) of the K-th largest energy. The counts fall as
-        # the digit grows, and digit 0 (the value so far) always has K.
-        candidates = kth | (digits << (28 - 4 * step))
-        count = _count_at_least(e0, candidates)
-        if P1 > 0:
-            count += _count_at_least(e1, candidates)
-        if P2 > 0:
-            count += _count_at_least(e2, candidates)
-        if P3 > 0:
-            count += _count_at_least(e3, candidates)
-        kth = kth | ((tl.sum((count >= K).to(tl.uint32), axis=0) - 1) << (28 - 4 * step))
-    # Fewer than K channels lie above the K-th largest energy; ties with it fill the rest.
-    o0 = e0 > kth
-    need = K - tl.sum(o0.to(tl.int32), axis=0)
-    o1 = o0
-    o2 = o0
-    o3 = o0
-    if P1 > 0:
-        o1 = e1 > kth
-        need -= tl.sum(o1.to(tl.int32), axis=0)
-    if P2 > 0:
-        o2 = e2 > kth
-        need -= tl.sum(o2.to(tl.int32), axis=0)
-    if P3 > 0:
-        o3 = e3 > kth
-        need -= tl.sum(o3.to(tl.int32), axis=0)
-    o0, taken = _fill(o0, e0 == kth, 0, need)
-    if P1 > 0:
-        o1, taken = _fill(o1, e1 == kth, taken, need)
-    if P2 > 0:
-        o2, taken = _fill(o2, e2 == kth, taken, need)
-    if P3 > 0:
-        o3, taken = _fill(o3, e3 == kth, taken, need)
-    return o0, o1, o2, o3
+    col = tl.arange(0, N_PAD)
+    # Non-negative float bit patterns order like the floats; inverse channel index breaks ties.
+    keys = tl.where(
+        col < N,
+        (_energy_bits(energy).to(tl.uint64) << 32) | (0xFFFFFFFF - col.to(tl.uint64)),
+        tl.zeros([N_PAD], tl.uint64),
+    )
+    top = tl.topk(keys, SORT_K)
+    # ``top`` is descending and every valid channel has a distinct key, so index ``K - 1`` is the
+    # K-th largest key.
+    kth = tl.max(
+        tl.where(tl.arange(0, SORT_K) == K - 1, top, tl.zeros([SORT_K], tl.uint64)), axis=0
+    )
+    high = (col < N) & (keys >= kth)
+    grouped = tl.reshape(high.to(tl.int32), (N_PAD // 16, 16))
+    return tl.sum(grouped << tl.arange(0, 16)[None, :], axis=1).to(tl.uint16)
 
 
 @triton.jit
-def _store_mask(mask_ptr, high, START: tl.constexpr, P: tl.constexpr):
-    grouped = tl.reshape(high.to(tl.int32), (P // 8, 8))
-    shifts = tl.arange(0, 8)
-    packed = tl.sum(grouped << shifts[None, :], axis=1).to(tl.uint8)
-    tl.store(mask_ptr + START // 8 + tl.arange(0, P // 8), packed)
+def _sort_mask_channels(words, N: tl.constexpr, N_PAD: tl.constexpr):
+    """Channel indices ordered as the high-bit group (in channel order), then the other.
 
-
-@triton.jit
-def _mask_words(packed, P: tl.constexpr):
-    """``P / 8`` mask bytes as ``P / 16`` 16-bit words (uint32): channel ``16 w + i`` of the piece
-    in bit ``i`` of word ``w``."""
-    pairs = tl.reshape(packed.to(tl.uint32), (P // 16, 2))
-    return tl.sum(pairs << (8 * tl.arange(0, 2)).to(tl.uint32)[None, :], axis=1)
-
-
-@triton.jit
-def _load_mask_words(mask_ptr, START: tl.constexpr, P: tl.constexpr):
-    """The stored mask of channels ``START..START+P-1`` (see ``_mask_words``)."""
-    return _mask_words(tl.load(mask_ptr + START // 8 + tl.arange(0, P // 8)), P)
-
-
-@triton.jit
-def _keep_mask_words(split_ptr, mask_ptr, START: tl.constexpr, P: tl.constexpr):
-    """Store the split of channels ``START..START+P-1`` as the Page's mask and return it as words.
-
-    The split is read once, so the Page stores exactly the split its codes are encoded with.
+    ``words`` holds ``N_PAD / 16`` 16-bit mask words (channel ``16 w + i`` in bit ``i`` of word
+    ``w``); padding positions ``N..N_PAD-1`` sort to the end.
     """
-    offsets = START // 8 + tl.arange(0, P // 8)
-    packed = tl.load(split_ptr + offsets)
-    tl.store(mask_ptr + offsets, packed)
-    return _mask_words(packed, P)
+    bits = (words.to(tl.uint32)[:, None] >> tl.arange(0, 16)[None, :]) & 1
+    is_high = tl.reshape(bits, (N_PAD,)).to(tl.int32)
+    channel = tl.arange(0, N_PAD)
+    group = tl.where(channel < N, 1 - is_high, 2)
+    return tl.sort((group << 10) | channel) & 0x3FF
 
 
 @triton.jit
-def _popcount(x):
-    """Set bits of every uint32 of ``x``, as int32."""
-    x = x - ((x >> 1) & 0x55555555)
-    x = (x & 0x33333333) + ((x >> 2) & 0x33333333)
-    x = (x + (x >> 4)) & 0x0F0F0F0F
-    return ((x * 0x01010101) >> 24).to(tl.int32)
+def _load_sorted_channels(mask_ptr, N: tl.constexpr, N_PAD: tl.constexpr):
+    """Load the stored mask of channels ``0..N-1`` as ``uint16`` words and return its sorted
+    channels (see ``_sort_mask_channels``)."""
+    word_idx = tl.arange(0, N_PAD // 16)
+    words = tl.load(
+        mask_ptr.to(tl.pointer_type(tl.uint16)) + word_idx, mask=word_idx < N // 16, other=0
+    )
+    return _sort_mask_channels(words, N, N_PAD)
 
 
 @triton.jit
-def _locate(k, words, before, WORD0: tl.constexpr, WP: tl.constexpr, word, rank, base):
-    """Add, for the positions ``k`` whose set bit lies in these ``WP`` words, the word, the bit's
-    rank among the word's set bits, and the word's first channel; ``before`` set bits precede the
-    words. Also returns the set bits up to the end of the words."""
-    count = _popcount(words)
-    first = before + tl.cumsum(count, axis=0) - count
-    hit = (first[None, :] <= k[:, None]) & (k[:, None] < (first + count)[None, :])
-    word += tl.sum(tl.where(hit, words[None, :], 0), axis=1)
-    rank += tl.sum(tl.where(hit, k[:, None] - first[None, :], 0), axis=1)
-    base += tl.sum(tl.where(hit, 16 * (WORD0 + tl.arange(0, WP))[None, :], 0), axis=1)
-    return word, rank, base, before + tl.sum(count, axis=0)
+def _keep_sorted_channels(split_ptr, mask_ptr, N: tl.constexpr, N_PAD: tl.constexpr):
+    """Store the split of channels ``0..N-1`` as the Page's mask and return its sorted channels.
 
-
-@triton.jit
-def _select_bit(word, rank):
-    """Position in every 16-bit ``word`` of the set bit with ``rank`` set bits below it."""
-    position = tl.zeros_like(rank)
-    for step in tl.static_range(4):
-        # Halves of 8, 4, 2, and 1 bits.
-        low = _popcount(word & ((1 << (8 >> step)) - 1))
-        up = rank >= low
-        rank = tl.where(up, rank - low, rank)
-        word = tl.where(up, word >> (8 >> step), word)
-        position += tl.where(up, 8 >> step, 0)
-    return position
-
-
-@triton.jit
-def _group_channels(
-    w0,
-    w1,
-    w2,
-    w3,
-    HIGH: tl.constexpr,
-    START: tl.constexpr,
-    Q: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    P2: tl.constexpr,
-    P3: tl.constexpr,
-):
-    """Channels at positions ``START..START+Q-1`` of the high-bit group (``HIGH``) or the other.
-
-    ``w0..w3`` are the mask words of the channel pieces. A group lists its channels in channel
-    order, so position ``k`` holds the channel of the ``k``-th set bit of the group's words.
+    The split is read once as ``uint16`` words, so the Page stores exactly the split its codes are
+    encoded with.
     """
-    if not HIGH:
-        w0 = w0 ^ 0xFFFF
-        w1 = w1 ^ 0xFFFF
-        w2 = w2 ^ 0xFFFF
-        w3 = w3 ^ 0xFFFF
-    k = START + tl.arange(0, Q)
-    word = tl.zeros([Q], tl.uint32)
-    rank = tl.zeros([Q], tl.int32)
-    base = tl.zeros([Q], tl.int32)
-    word, rank, base, before = _locate(k, w0, 0, 0, P0 // 16, word, rank, base)
-    if P1 > 0:
-        word, rank, base, before = _locate(k, w1, before, P0 // 16, P1 // 16, word, rank, base)
-    if P2 > 0:
-        word, rank, base, before = _locate(
-            k, w2, before, (P0 + P1) // 16, P2 // 16, word, rank, base
-        )
-    if P3 > 0:
-        word, rank, base, before = _locate(
-            k, w3, before, (P0 + P1 + P2) // 16, P3 // 16, word, rank, base
-        )
-    return base + _select_bit(word, rank)
+    word_idx = tl.arange(0, N_PAD // 16)
+    word_mask = word_idx < N // 16
+    words = tl.load(split_ptr.to(tl.pointer_type(tl.uint16)) + word_idx, mask=word_mask, other=0)
+    tl.store(mask_ptr.to(tl.pointer_type(tl.uint16)) + word_idx, words, mask=word_mask)
+    return _sort_mask_channels(words, N, N_PAD)
 
 
 @triton.jit
-def _group_channel_pieces(
-    w0,
-    w1,
-    w2,
-    w3,
-    HIGH: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    P2: tl.constexpr,
-    P3: tl.constexpr,
+def _slice_channel_pieces(
+    sorted_channels,
+    OFFSET: tl.constexpr,
     Q0: tl.constexpr,
     Q1: tl.constexpr,
     Q2: tl.constexpr,
     Q3: tl.constexpr,
 ):
-    """The channels of a group as power-of-two pieces ``Q0..Q3`` of its positions."""
-    c0 = _group_channels(w0, w1, w2, w3, HIGH, 0, Q0, P0, P1, P2, P3)
+    """Power-of-two slices ``Q0..Q3`` of ``sorted_channels`` starting at ``OFFSET``."""
+    c0 = tl.gather(sorted_channels, OFFSET + tl.arange(0, Q0), axis=0)
     c1 = c0
     c2 = c0
     c3 = c0
     if Q1 > 0:
-        c1 = _group_channels(w0, w1, w2, w3, HIGH, Q0, Q1, P0, P1, P2, P3)
+        c1 = tl.gather(sorted_channels, OFFSET + Q0 + tl.arange(0, Q1), axis=0)
     if Q2 > 0:
-        c2 = _group_channels(w0, w1, w2, w3, HIGH, Q0 + Q1, Q2, P0, P1, P2, P3)
+        c2 = tl.gather(sorted_channels, OFFSET + Q0 + Q1 + tl.arange(0, Q2), axis=0)
     if Q3 > 0:
-        c3 = _group_channels(w0, w1, w2, w3, HIGH, Q0 + Q1 + Q2, Q3, P0, P1, P2, P3)
+        c3 = tl.gather(sorted_channels, OFFSET + Q0 + Q1 + Q2 + tl.arange(0, Q3), axis=0)
     return c0, c1, c2, c3
 
 
@@ -769,6 +671,7 @@ def _tq_split_kernel(
     chosen_ptr,
     ELEM: tl.constexpr,
     N: tl.constexpr,
+    N_PAD: tl.constexpr,
     STRIDE: tl.constexpr,
     QS: tl.constexpr,
     P0: tl.constexpr,
@@ -777,6 +680,7 @@ def _tq_split_kernel(
     P3: tl.constexpr,
     TILE_ROWS: tl.constexpr,
     K: tl.constexpr,
+    SORT_K: tl.constexpr,
 ):
     """Choose the fractional-bit channel split of one KV head of one buffer (one program each),
     once.
@@ -785,8 +689,8 @@ def _tq_split_kernel(
     first ``vote_rows`` of the head's rows in the call at most (``num_pages`` Pages: what the call
     holds of the first 1024 rows that the lifecycle encodes) sum the energy of every channel. If
     any of them holds a non-zero finite value, the ``K`` channels with the largest sums become the
-    high-bit group (``_select_outliers``): the head's mask in ``split_ptr`` (``N / 8`` bytes per
-    head), from which the encode of the same call on codes. So every Page holding values of the
+    high-bit group (``_select_outliers_mask``): the head's mask in ``split_ptr`` (``N / 8`` bytes
+    per head), from which the encode of the same call on codes. So every Page holding values of the
     head is encoded with one split, and re-encoding a decoded Page uses the split its codes came
     from. A head whose rows so far hold no non-zero finite value keeps the initial split until a
     later call brings one within the first 1024 rows, or for good: its earlier Pages hold zeros,
@@ -825,25 +729,11 @@ def _tq_split_kernel(
             )
         total = tl.sum(e0, axis=0) + tl.sum(e1, axis=0) + tl.sum(e2, axis=0) + tl.sum(e3, axis=0)
         if total > 0:
-            o0, o1, o2, o3 = _select_outliers(
-                _energy_bits(e0),
-                _energy_bits(e1),
-                _energy_bits(e2),
-                _energy_bits(e3),
-                P0,
-                P1,
-                P2,
-                P3,
-                K,
-            )
-            mask_ptr = split_ptr + state * (N // 8)
-            _store_mask(mask_ptr, o0, 0, P0)
-            if P1 > 0:
-                _store_mask(mask_ptr, o1, P0, P1)
-            if P2 > 0:
-                _store_mask(mask_ptr, o2, P0 + P1, P2)
-            if P3 > 0:
-                _store_mask(mask_ptr, o3, P0 + P1 + P2, P3)
+            energy = _pack_channel_pieces(e0, e1, e2, e3, P0, P1, P2, P3, N_PAD)
+            packed = _select_outliers_mask(energy, N, N_PAD, K, SORT_K)
+            words = tl.arange(0, N_PAD // 16)
+            mask_ptr = (split_ptr + state * (N // 8)).to(tl.pointer_type(tl.uint16))
+            tl.store(mask_ptr + words, packed, mask=words < N // 16)
             tl.store(chosen_ptr + state, 1)
 
 
@@ -938,6 +828,7 @@ def _tq_encode_fractional_kernel(
     split_ptr,
     ELEM: tl.constexpr,
     N: tl.constexpr,
+    N_PAD: tl.constexpr,
     STRIDE: tl.constexpr,
     QS: tl.constexpr,
     P0: tl.constexpr,
@@ -1005,18 +896,9 @@ def _tq_encode_fractional_kernel(
     # The head's split (grid: Pages, buffers, KV heads), stored with the Page for the decoder.
     split = split_ptr + (buffer * tl.num_programs(2) + head).to(tl.int64) * (N // 8)
     mask_ptr = cold + OFF_MASK + head * (N // 8)
-    w0 = _keep_mask_words(split, mask_ptr, 0, P0)
-    w1 = w0
-    w2 = w0
-    w3 = w0
-    if P1 > 0:
-        w1 = _keep_mask_words(split, mask_ptr, P0, P1)
-    if P2 > 0:
-        w2 = _keep_mask_words(split, mask_ptr, P0 + P1, P2)
-    if P3 > 0:
-        w3 = _keep_mask_words(split, mask_ptr, P0 + P1 + P2, P3)
-    h0, h1, h2, h3 = _group_channel_pieces(w0, w1, w2, w3, True, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
-    l0, l1, l2, l3 = _group_channel_pieces(w0, w1, w2, w3, False, P0, P1, P2, P3, R0, R1, R2, R3)
+    sorted_channels = _keep_sorted_channels(split, mask_ptr, N, N_PAD)
+    h0, h1, h2, h3 = _slice_channel_pieces(sorted_channels, 0, Q0, Q1, Q2, Q3)
+    l0, l1, l2, l3 = _slice_channel_pieces(sorted_channels, G_HI, R0, R1, R2, R3)
 
     cold_rows = cold + tl.zeros([BLOCK_M], tl.int64)
     scale_ptr = (cold + OFF_SCALE).to(tl.pointer_type(tl.bfloat16))
@@ -1676,24 +1558,19 @@ def _decode_halves(
 
 
 @triton.jit
-def _store_piece(row_ptr, row_mask, acc, START, P: tl.constexpr, ELEM: tl.constexpr):
+def _store_channels(row_ptr, row_mask, acc, channels, ELEM: tl.constexpr):
+    """Store decoded values into the given channels of the rows."""
     # A reconstruction can exceed the largest finite value next to it: saturate, never store inf.
     if ELEM == tl.float8e4nv:
         acc = tl.minimum(tl.maximum(acc, -448.0), 448.0)
     elif ELEM == tl.float16:
         acc = tl.minimum(tl.maximum(acc, -65504.0), 65504.0)
-    columns = START + tl.arange(0, P)
-    tl.store(row_ptr[:, None] + columns[None, :], acc.to(ELEM), mask=row_mask[:, None])
+    tl.store(row_ptr[:, None] + channels[None, :], acc.to(ELEM), mask=row_mask[:, None])
 
 
 @triton.jit
-def _store_channels(row_ptr, row_mask, acc, channels, ELEM: tl.constexpr):
-    """Store decoded values into the given channels of the rows (see ``_store_piece``)."""
-    if ELEM == tl.float8e4nv:
-        acc = tl.minimum(tl.maximum(acc, -448.0), 448.0)
-    elif ELEM == tl.float16:
-        acc = tl.minimum(tl.maximum(acc, -65504.0), 65504.0)
-    tl.store(row_ptr[:, None] + channels[None, :], acc.to(ELEM), mask=row_mask[:, None])
+def _store_piece(row_ptr, row_mask, acc, START, P: tl.constexpr, ELEM: tl.constexpr):
+    _store_channels(row_ptr, row_mask, acc, START + tl.arange(0, P), ELEM)
 
 
 @triton.jit
@@ -1704,11 +1581,7 @@ def _decode_group(
     rows,
     row_mask,
     row_ptr,
-    w0,
-    w1,
-    w2,
-    w3,
-    HIGH: tl.constexpr,
+    sorted_channels,
     COORD0: tl.constexpr,
     G: tl.constexpr,
     lut,
@@ -1717,10 +1590,6 @@ def _decode_group(
     OFF1: tl.constexpr,
     W1: tl.constexpr,
     N: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    P2: tl.constexpr,
-    P3: tl.constexpr,
     Q0: tl.constexpr,
     Q1: tl.constexpr,
     Q2: tl.constexpr,
@@ -1730,9 +1599,8 @@ def _decode_group(
     C: tl.constexpr,
     ELEM: tl.constexpr,
 ):
-    """Decode one group of fractional-bit rows into its channels: the high-bit group (``HIGH``)
-    or the other, of the mask words ``w0..w3``. The channels are found after the products, so
-    that their indices do not hold registers during them."""
+    """Decode one group of fractional-bit rows into its channels, sliced from ``sorted_channels``
+    starting at ``COORD0`` after the products so the slices do not hold registers during them."""
     a0 = tl.zeros([BLOCK_M, Q0], tl.float32)
     a1 = tl.zeros([BLOCK_M, Q1 if Q1 > 0 else 16], tl.float32)
     a2 = tl.zeros([BLOCK_M, Q2 if Q2 > 0 else 16], tl.float32)
@@ -1755,7 +1623,7 @@ def _decode_group(
             a2 += tl.dot(z, _decode_matrix(w_ptr, krows, COORD0 + Q0 + Q1, Q2, N))
         if Q3 > 0:
             a3 += tl.dot(z, _decode_matrix(w_ptr, krows, COORD0 + Q0 + Q1 + Q2, Q3, N))
-    c0, c1, c2, c3 = _group_channel_pieces(w0, w1, w2, w3, HIGH, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
+    c0, c1, c2, c3 = _slice_channel_pieces(sorted_channels, COORD0, Q0, Q1, Q2, Q3)
     _store_channels(row_ptr, row_mask, a0, c0, ELEM)
     if Q1 > 0:
         _store_channels(row_ptr, row_mask, a1, c1, ELEM)
@@ -1776,12 +1644,9 @@ def _tq_decode_fractional_kernel(
     lut_ptr,
     ELEM: tl.constexpr,
     N: tl.constexpr,
+    N_PAD: tl.constexpr,
     STRIDE: tl.constexpr,
     QS: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    P2: tl.constexpr,
-    P3: tl.constexpr,
     Q0: tl.constexpr,
     Q1: tl.constexpr,
     Q2: tl.constexpr,
@@ -1830,16 +1695,7 @@ def _tq_decode_fractional_kernel(
     hot = hot_ptr + tl.multiple_of(hot_offset + dst * slot_elements, ALIGN)
     cold = cold_ptr + tl.multiple_of(src * cold_page_bytes + cold_offset, 16)
     mask_ptr = cold + OFF_MASK + head * (N // 8)
-    w0 = _load_mask_words(mask_ptr, 0, P0)
-    w1 = w0
-    w2 = w0
-    w3 = w0
-    if P1 > 0:
-        w1 = _load_mask_words(mask_ptr, P0, P1)
-    if P2 > 0:
-        w2 = _load_mask_words(mask_ptr, P0 + P1, P2)
-    if P3 > 0:
-        w3 = _load_mask_words(mask_ptr, P0 + P1 + P2, P3)
+    sorted_channels = _load_sorted_channels(mask_ptr, N, N_PAD)
     cold_rows = cold + tl.zeros([BLOCK_M], tl.int64)
     scale_ptr = (cold + OFF_SCALE).to(tl.pointer_type(tl.bfloat16))
     for part in range(TILE_ROWS // SUB_ROWS):
@@ -1854,11 +1710,7 @@ def _tq_decode_fractional_kernel(
             rows,
             row_mask,
             row_ptr,
-            w0,
-            w1,
-            w2,
-            w3,
-            True,
+            sorted_channels,
             0,
             G_HI,
             lut_ptr,
@@ -1867,10 +1719,6 @@ def _tq_decode_fractional_kernel(
             OFF_A1,
             W_A1,
             N,
-            P0,
-            P1,
-            P2,
-            P3,
             Q0,
             Q1,
             Q2,
@@ -1887,11 +1735,7 @@ def _tq_decode_fractional_kernel(
             rows,
             row_mask,
             row_ptr,
-            w0,
-            w1,
-            w2,
-            w3,
-            False,
+            sorted_channels,
             G_HI,
             G_LO,
             lut_ptr + LUT_STRIDE,
@@ -1900,10 +1744,6 @@ def _tq_decode_fractional_kernel(
             OFF_B1,
             W_B1,
             N,
-            P0,
-            P1,
-            P2,
-            P3,
             R0,
             R1,
             R2,

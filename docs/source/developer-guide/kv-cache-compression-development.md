@@ -404,12 +404,13 @@ holds these regions, each padded to 16 bytes:
 
 Rows whose width is not a power of two (448 = 256 + 128 + 64) are loaded as
 power-of-two pieces and rotated by one full `N x N` matrix: one TurboQuant
-instance per vector. Rows wider than 512 (the 576-value MLA latent) hold
-several instances (256 + 256 + 64; fractional bits keep their two groups,
-144 + 432, as the instances), because decoding
+instance per vector. For integer bit widths, rows wider than 512 (the
+576-value MLA latent) hold several instances (256 + 256 + 64), because decoding
 accumulates every output value of an instance in tensor memory (512 fp32
 columns, shared with the staged operand); each instance decodes in its own
-launch over its own chunks of the code planes. A single 512-value instance
+launch over its own chunks of the code planes. Fractional bit widths instead
+keep their two channel groups — the high-bit quarter and the rest (144 + 432
+for a 576-value row) — as their two instances. A single 512-value instance
 accumulates its output columns in two halves of 256 on SM100-family GPUs, so that
 128-row tiles fit tensor memory; its codes are read once, kept in registers as
 32-bit words, and unpacked again for the second half.
@@ -426,9 +427,8 @@ largest magnitude in [1, 2), so that every row weighs about the same and the
 fp32 sums stay in range; rows holding a NaN or an Inf do not vote; the codec
 is not told how many rows of a partial Page hold tokens, so its other rows,
 whatever the slot held before, vote too). If any of
-those rows holds a non-zero value, it finds the `N / 4`-th largest channel
-energy, four bits of its float bit pattern at a time, makes the `N / 4`
-channels with the largest energy (ties going to the lowest-numbered) the
+those rows holds a non-zero value, it selects the `N / 4` channels with the
+largest energy with `tl.topk` (ties going to the lowest-numbered) as the
 high-bit group, as in the paper's KV cache experiments (32 of 128 channels),
 and marks the head's split chosen; a chosen split never changes. So every Page
 holding values of a head is encoded with one split, and a decoded Page is
