@@ -33,6 +33,8 @@ def test_the_first_start_calibrates_and_the_second_reuses_the_cache(tmp_path):
     logger.set_level("info")  # the leader worker's level; the others read TLLM_LOG_LEVEL
     cached = []
     for start_index in range(2):
+        graph = CudaGraphConfig(max_batch_size=16)
+        expected = {str(size) for size in graph.batch_sizes}
         with LLM(
             str(model),
             tensor_parallel_size=4,
@@ -40,7 +42,7 @@ def test_the_first_start_calibrates_and_the_second_reuses_the_cache(tmp_path):
             enable_attention_dp=True,
             moe_config=MoeConfig(backend="MEGAMOE_CUTEDSL", load_balancer=balancer),
             max_batch_size=16,
-            cuda_graph_config=CudaGraphConfig(max_batch_size=16),
+            cuda_graph_config=graph,
             max_seq_len=1024,
             max_num_tokens=1024,
             kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.5),
@@ -52,12 +54,15 @@ def test_the_first_start_calibrates_and_the_second_reuses_the_cache(tmp_path):
             out = llm.generate(["The capital of France is"] * 16, SamplingParams(max_tokens=32))
             stats = llm.get_stats(timeout=2)
         files = sorted(p.name for p in cache.iterdir())
+        assert len(out) == 16
         assert all(o.outputs[0].text for o in out)
         # The runtime runs (it reports its counters), on a time model of the cache.
         assert any("moeLoadBalancerStats" in s for s in stats), (start_index, files, stats[-1:])
         (path,) = (p for p in cache.glob("*.json") if not p.name.endswith(".times.json"))
         cached.append((path.stat().st_mtime_ns, path.read_text()))
+        identity = json.loads(cached[-1][1])["identity"]
+        # One token per request; every configured graph size fits this run's launch cap.
+        tiles = identity["tile_rows"]
+        assert expected and tiles.keys() == identity["launch_buckets"].keys() == expected
+        assert all(rows is not None and rows > 0 for rows in tiles.values()), tiles
     assert cached[0] == cached[1]  # the second start only read it
-    doc = json.loads(cached[0][1])
-    # Every decode bucket resolved its tactic in the warmup's first pass: none is refused unlaunched.
-    assert all(doc["identity"]["tile_rows"].values()), doc["identity"]["tile_rows"]
