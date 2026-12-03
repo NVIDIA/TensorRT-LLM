@@ -616,15 +616,8 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
-        // Temporary coverage validation for explicit stages in PR #23059.
-        def coverageValidationPr = testFilter[TEST_STAGE_LIST] &&
-            (globalVars[GITHUB_PR_API_URL]?.toString()?.toLowerCase() in [
-                "https://api.github.com/repos/nvidia/tensorrt-llm/pulls/23059",
-                "https://github.com/nvidia/tensorrt-llm/pull/23059",
-            ])
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE &&
-            ((env.JOB_NAME ==~ /.*PostMerge.*/) || coverageValidationPr)
+        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
