@@ -1253,6 +1253,19 @@ def test_generation_mrope_uses_resolved_worker_budget():
     worker.engine.model_engine.max_total_draft_tokens = 3
     with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
         worker._enqueue_request(make_request())
+    # One draft ends at the last valid position. With one-model speculative
+    # decoding, the overlap scheduler's extra step forwards one window more.
+    params.multimodal_data["mrope_config"]["mrope_position_deltas"].fill_(0)
+    worker.engine.model_engine.max_total_draft_tokens = 1
+    worker.engine.model_engine.spec_config = SimpleNamespace(
+        tokens_per_gen_step=2,
+        max_draft_len=1,
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
+    worker.engine.disable_overlap_scheduler = True
+    assert worker._enqueue_request(make_request()) == 42
+    worker.engine.disable_overlap_scheduler = False
+    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+        worker._enqueue_request(make_request())
     # Prepared local state must fit the same lower bound as a wire handoff.
     params.multimodal_data["mrope_config"]["mrope_position_deltas"].fill_(-5)
     with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
@@ -1261,7 +1274,7 @@ def test_generation_mrope_uses_resolved_worker_budget():
         "mrope_position_deltas"] = torch.tensor([[0.5]])
     with pytest.raises(RequestError, match="integer position delta"):
         worker._enqueue_request(make_request())
-    assert worker.engine.enqueue_request.call_count == 2
+    assert worker.engine.enqueue_request.call_count == 3
 
 
 @pytest.mark.cpu_only
