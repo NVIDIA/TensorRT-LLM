@@ -4322,6 +4322,8 @@ class ModelingV2KimiK31ProNvfp4Sm107Helix8(
         )
         self.spec_worker.set_draft_model(self.draft_model)
         self.spec_worker.set_target_model(self)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     @classmethod
     def get_model_defaults(cls, llm_args: Any) -> dict:

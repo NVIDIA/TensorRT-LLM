@@ -1354,6 +1354,27 @@ def _warn_prompt_token_cache_ignored(processor_name: str) -> None:
         key="prompt_token_cache_unsupported_processor")
 
 
+def resolve_input_processor_cls(config) -> Optional[Type[InputProcessor]]:
+    """Return the input processor class registered for a checkpoint config, or None.
+
+    The built-in registry is keyed by the model class of
+    ``config.architectures[0]``. An architecture served only by modeling_v2 has
+    no zoo class to key it by; its family declares the processor with
+    ``@input_processor_for``. None means the default tokenizer path.
+    """
+    from tensorrt_llm._torch.models import get_model_architecture
+
+    try:
+        model_cls, _ = get_model_architecture(config)
+    except (RuntimeError, ConfigInputError,
+            UnsupportedError):  # unregistered model
+        from tensorrt_llm._torch.modeling_v2._router_index import \
+            modeling_v2_input_processor
+        return modeling_v2_input_processor(config)
+    return INPUT_PROCESSOR_REGISTRY._input_processors_cls_by_model_type.get(
+        model_cls)
+
+
 def create_input_processor(
     model_path_or_dir: str,
     tokenizer,
@@ -1425,18 +1446,12 @@ def create_input_processor(
     if config is not None:
         try:
             model_cls, _ = get_model_architecture(config)
-            input_processor_cls = INPUT_PROCESSOR_REGISTRY._input_processors_cls_by_model_type \
-                .get(model_cls)
         except (RuntimeError, ConfigInputError,
                 UnsupportedError):  # unregistered model
-            # An architecture served only by modeling_v2 has no zoo class to
-            # key the registry by; its family declares the processor.
-            from tensorrt_llm._torch.modeling_v2._router_index import \
-                modeling_v2_input_processor
             model_cls = None
-            input_processor_cls = modeling_v2_input_processor(config)
-            if input_processor_cls is None:
-                logger.info("Unregistered model, using DefaultInputProcessor")
+        input_processor_cls = resolve_input_processor_cls(config)
+        if model_cls is None and input_processor_cls is None:
+            logger.info("Unregistered model, using DefaultInputProcessor")
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 kwargs["vision_gpu_normalize"] = kwargs[

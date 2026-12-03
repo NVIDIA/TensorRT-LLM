@@ -198,12 +198,19 @@ def test_gemma4_unified_encoder_cache_follows_configured_modalities(vision, audi
     torch.nn.Module.__init__(model)
     model.model_config = ModelConfig(
         pretrained_config=SimpleNamespace(
-            vision_config={} if vision else None, audio_config={} if audio else None
+            architectures=["Gemma4UnifiedForConditionalGeneration"],
+            vision_config={} if vision else None,
+            audio_config={} if audio else None,
         ),
         multimodal_config=MultimodalConfig(),
     )
 
-    assert model.encoder_cache_active == (vision or audio)
+    if not (vision or audio):
+        # A multimodal checkpoint without encoder configs must be served text only.
+        with pytest.raises(ValueError, match="Set disable_mm_encoder=True"):
+            model.encoder_cache_active
+        return
+    assert model.encoder_cache_active
 
 
 class _Gemma4EncoderCacheHarness(Gemma4MultimodalModelBase):

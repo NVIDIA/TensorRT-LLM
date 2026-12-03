@@ -78,6 +78,8 @@ class _TinyModel(MultimodalModelForCausalLM):
 
 def _model(cls=_TinyModel, disable=False, text_dtype=torch.float32, **tower_configs):
     config = PretrainedConfig(
+        # A registered vision-language architecture, so the worker has a local encoder.
+        architectures=["Qwen4ExpForConditionalGeneration"],
         text_config=PretrainedConfig(hidden_size=1, torch_dtype=text_dtype),
         vision_config=PretrainedConfig(),
         **tower_configs,
@@ -214,12 +216,16 @@ def test_minimax_dep_admits_images_with_a_configured_encoder(vision_config):
     model = cls.__new__(cls)
     nn.Module.__init__(model)
     model.model_config = ModelConfig(
-        modeling_v2_target=cls, pretrained_config=PretrainedConfig(vision_config=vision_config)
+        modeling_v2_target=cls,
+        pretrained_config=PretrainedConfig(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"], vision_config=vision_config
+        ),
     )
+    # A vision-language checkpoint without a vision config must be served text only.
     with (
         nullcontext()
         if vision_config is not None
-        else pytest.raises(ValueError, match="no local multimodal encoder for image")
+        else pytest.raises(ValueError, match="Set disable_mm_encoder=True")
     ):
         _validate_multimodal_input(model, {"image": {}})
 

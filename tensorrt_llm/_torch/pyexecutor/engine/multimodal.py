@@ -97,8 +97,12 @@ def validate_mm_encoder_scheduling_compatibility(
         )
 
 
-def is_multimodal(model: nn.Module, input_processor: InputProcessor) -> bool:
-    """True iff this engine drives a multimodal model.
+def is_multimodal(model_cls: type | None, processor_cls: type | None) -> bool:
+    """True iff a model class with this input processor class is multimodal.
+
+    The engine passes the classes of its model and input processor.
+    ``ModelConfig.has_local_mm_encoder`` passes the classes registered for the
+    checkpoint's architecture.
 
     Primary signal: ``MultimodalModelMixin`` is the canonical marker --
     multimodal LM classes inherit from it. Until every model has migrated
@@ -110,9 +114,9 @@ def is_multimodal(model: nn.Module, input_processor: InputProcessor) -> bool:
     ``MultimodalModelMixin``, drop the input-processor fallback so the model
     class itself is the single source of truth.
     """
-    if isinstance(model, MultimodalModelMixin):
+    if model_cls is not None and issubclass(model_cls, MultimodalModelMixin):
         return True
-    return isinstance(input_processor, BaseMultimodalInputProcessor)
+    return processor_cls is not None and issubclass(processor_cls, BaseMultimodalInputProcessor)
 
 
 def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:

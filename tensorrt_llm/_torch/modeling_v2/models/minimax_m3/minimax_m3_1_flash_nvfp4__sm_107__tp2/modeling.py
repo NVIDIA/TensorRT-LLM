@@ -9438,6 +9438,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2(
         )
 
         arm_router_half_pin()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
