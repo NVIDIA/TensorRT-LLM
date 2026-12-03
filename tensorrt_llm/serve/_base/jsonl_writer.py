@@ -33,6 +33,8 @@ from typing import Any, Optional
 
 from tensorrt_llm.logger import logger
 
+_STOP_SENTINEL = object()
+
 
 class JsonlRecordWriter:
     """Best-effort bounded JSONL writer: one file, one drain task, appends on a worker thread.
@@ -151,7 +153,7 @@ class JsonlRecordWriter:
         self._closing = True
         task = self._task
         try:
-            await asyncio.wait_for(self._queue.put(None), timeout=self._shutdown_timeout)
+            await asyncio.wait_for(self._queue.put(_STOP_SENTINEL), timeout=self._shutdown_timeout)
             await asyncio.wait_for(task, timeout=self._shutdown_timeout)
         except asyncio.TimeoutError:
             logger.warning("Timed out flushing %s JSONL; dropping remaining records", self._subject)
@@ -177,7 +179,7 @@ class JsonlRecordWriter:
         stop = False
         while not stop:
             item = await self._queue.get()
-            if item is None:
+            if item is _STOP_SENTINEL:
                 return
             records = [item]
             while len(records) < self._batch_size:
@@ -185,7 +187,7 @@ class JsonlRecordWriter:
                     item = self._queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                if item is None:
+                if item is _STOP_SENTINEL:
                     stop = True
                     break
                 records.append(item)

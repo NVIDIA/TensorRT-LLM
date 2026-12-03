@@ -79,6 +79,20 @@ async def test_records_become_one_compact_json_line_each_in_submission_order(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 4])
+async def test_submitting_none_writes_json_null_without_stopping_consumer(tmp_path, batch_size):
+    writer = make_writer(tmp_path, batch_size=batch_size)
+    await writer.start()
+    writer.submit({"n": 1})
+    writer.submit(None)
+    writer.submit({"n": 2})
+    await writer.close()
+
+    assert written_lines(tmp_path) == ['{"n":1}\n', "null\n", '{"n":2}\n']
+    assert writer.dropped_records == 0
+
+
+@pytest.mark.asyncio
 async def test_the_file_is_named_after_the_prefix_host_pid_and_start_time(tmp_path):
     writer = make_writer(tmp_path)
     await writer.start()
@@ -335,7 +349,7 @@ async def test_submit_and_start_during_close_do_not_strand_records_or_spawn_seco
     close_task = asyncio.create_task(writer.close())
     try:
         await wait_until(lambda: writer._closing and writer._queue.qsize() == 1)
-        writer.submit({"n": 2})  # must be ignored, not queued behind None
+        writer.submit({"n": 2})  # must be ignored, not queued behind the stop marker
         assert writer._queue.qsize() == 1  # only the stop marker is queued
         await writer.start()  # must not spawn a second consumer while closing
         assert writer._task is original_task
@@ -379,7 +393,7 @@ async def test_close_cancels_a_write_that_outlives_the_shutdown_timeout(
 
 @pytest.mark.asyncio
 async def test_close_cancels_a_stuck_write_when_queue_is_full(tmp_path, monkeypatch, logged):
-    """When put(None) itself times out on a full queue, close() explicitly cancels the task."""
+    """When enqueueing the stop marker times out on a full queue, close() cancels the task."""
     writer = make_writer(tmp_path, queue_size=1, batch_size=1, shutdown_timeout=0.1)
     await writer.start()
     entered = threading.Event()
@@ -392,14 +406,16 @@ async def test_close_cancels_a_stuck_write_when_queue_is_full(tmp_path, monkeypa
     monkeypatch.setattr(writer, "_write", stuck_write)
     writer.submit({"n": 1})
     await wait_until(entered.is_set)
-    writer.submit({"n": 2})  # fills the queue so close()'s put(None) times out
+    writer.submit({"n": 2})  # fills the queue so close()'s stop-marker put times out
     task = writer._task
     try:
         await writer.close()
     finally:
         release.set()
 
-    assert task.cancelled(), "close() must cancel the task when put(None) times out on a full queue"
+    assert task.cancelled(), (
+        "close() must cancel the task when enqueueing the stop marker times out on a full queue"
+    )
     assert writer._task is None
     assert any("Timed out flushing test JSONL" in message for message in warnings_in(logged))
 
@@ -455,22 +471,43 @@ async def test_cancelled_close_blocks_restart_until_old_consumer_exits(tmp_path,
     monkeypatch.setattr(writer, "_write_batch", blocked_batch)
     await writer.start()
     original_task = writer._task
-    writer.submit({"n": 1})
-    await entered.wait()
-    writer.submit({"n": 2})  # fills the queue so close() blocks in put(None)
-
-    close_task = asyncio.create_task(writer.close())
+    close_task = None
+    failed = False
     try:
+        writer.submit({"n": 1})
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        writer.submit({"n": 2})  # fills the queue so close() blocks enqueueing the stop marker
+
+        close_task = asyncio.create_task(writer.close())
         await wait_until(lambda: writer._closing)
         close_task.cancel()
-        await asyncio.gather(close_task, return_exceptions=True)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(close_task, timeout=5.0)
 
         assert not original_task.done()
         await writer.start()
         assert writer._task is original_task, "cannot start a second consumer while old one lives"
+    except BaseException:
+        failed = True
+        raise
     finally:
         release.set()
-    await asyncio.gather(original_task, return_exceptions=True)
+        if failed:
+            pending = list(
+                {
+                    t
+                    for t in (close_task, original_task, writer._task)
+                    if t is not None and not t.done()
+                }
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=5.0
+                )
+    await asyncio.wait_for(asyncio.gather(original_task, return_exceptions=True), timeout=5.0)
+    assert original_task.cancelled()
     assert writer._task is None
     assert writer._closing is False
 
