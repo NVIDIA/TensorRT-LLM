@@ -41,14 +41,8 @@ def prebuild(
     why = off or (None if self._s4_logits_on else "S4-logits off")
     if why is None:
         why = prob1.supported(mapping.tp_size, block, vocab, w1, w2_shard)
-    setter = getattr(dspark, "set_ancestral_block_override", None)
     owner = getattr(dspark, "_ANCESTRAL_BLOCK_OVERRIDE", None)
-    if (
-        why is None
-        and setter is not None
-        and owner is not None
-        and owner is not draw_ancestral_block
-    ):
+    if why is None and owner is not None and owner is not draw_ancestral_block:
         why = "another ancestral block override is installed"
     if not self._s4_ranks_agree(why is None):
         logger.info(
@@ -58,8 +52,7 @@ def prebuild(
     self._p1 = prob1.DraftProb1.create(
         mapping, _get_mnnvl_workspace_comm(mapping), w1, w2_shard, offset, vocab, block
     )
-    if setter is not None:
-        setter(draw_ancestral_block)
+    dspark.set_ancestral_block_override(draw_ancestral_block)
     logger.info(self._p1.describe())
 
 

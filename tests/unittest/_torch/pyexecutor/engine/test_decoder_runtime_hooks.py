@@ -126,6 +126,40 @@ def test_an_msa_policy_reaches_the_metadata_and_the_cache():
     assert metadata.attn_metadata.msa_policy is policy
     assert manager.skip_unchanged_block_offsets is True
     assert manager.reuse_pool_views is False
+    # The MSA skip does not arm the base class's draft block-offset guard.
+    assert manager.skip_unchanged_draft_block_offsets is False
+
+
+# -- MsaRuntimePolicy.kv_update_tail ----------------------------------------------------------
+
+
+def _tail_metadata(tail_update, *, num_tokens=3, tail_start=3, buffer_rows=8):
+    """Only what MiniMaxM3MsaSparseAttentionMetadata._kv_update_with_tail reads."""
+    import torch
+
+    return SimpleNamespace(
+        msa_policy=MsaRuntimePolicy(kv_update_tail=tail_update),
+        _msa_fields_ready=True,
+        _msa_kv_lens_dynamic=True,
+        num_tokens=num_tokens,
+        num_seqs=1,
+        _msa_tail_start=tail_start,
+        msa_out_cache_loc=torch.zeros(buffer_rows, dtype=torch.int64),
+    )
+
+
+def _tail_op(*args):
+    return True
+
+
+def test_the_tail_update_is_taken_only_with_a_tail_to_fill():
+    take = MiniMaxM3MsaSparseAttentionMetadata._kv_update_with_tail
+
+    assert take(_tail_metadata(_tail_op)) is _tail_op
+    assert take(_tail_metadata(None)) is None
+    # No tail past the live rows, or a tail start inside them.
+    assert take(_tail_metadata(_tail_op, tail_start=8)) is None
+    assert take(_tail_metadata(_tail_op, num_tokens=4, tail_start=3)) is None
 
 
 def test_a_declared_attention_backend_must_subclass_the_resolved_one():

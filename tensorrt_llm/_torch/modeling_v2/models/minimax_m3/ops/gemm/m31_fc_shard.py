@@ -69,9 +69,23 @@ class FcShard:
         tp, rank = int(mapping.tp_size), int(mapping.tp_rank)
         shard, why = cls._check(fc, tp, rank, mapping)
         if tp >= 2 and torch.cuda.is_available():
-            ok = torch.tensor([0 if why else 1], dtype=torch.int32, device="cuda")
-            if not bool(allgather(ok, mapping, dim=0).all()):
-                why = why or "the check failed on another rank"
+            # An fc the check refused may have no CUDA weight (or none at all): it still joins the agreement,
+            # on the current device, so the collective runs on every rank.
+            device = (
+                fc.weight.device
+                if why is None
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+            if torch.cuda.current_device() != device.index:
+                logger.warning(
+                    f"[M3 prebuild] FC_SHARD on rank {rank}: current CUDA device {torch.cuda.current_device()} is not "
+                    f"the fc's device {device.index}; the agreement all-gather runs on {device.index}"
+                )
+            # The group's first collective creates its NCCL communicator on the current device.
+            with torch.cuda.device(device):
+                ok = torch.tensor([0 if why else 1], dtype=torch.int32, device=device)
+                if not bool(allgather(ok, mapping, dim=0).all()):
+                    why = why or "the check failed on another rank"
         if why:
             logger.info(f"[M3 dispatch] FC_SHARD not taken on rank {rank}: {why}")
             return None

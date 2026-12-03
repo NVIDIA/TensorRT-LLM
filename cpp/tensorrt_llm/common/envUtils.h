@@ -36,6 +36,11 @@ std::optional<float> getFloatEnv(char const* name);
 
 bool getBoolEnv(char const* name);
 
+// An on/off variable, read like Python's env_switch: 1 / true / on / yes and 0 / false / off / no,
+// in any case and ignoring surrounding whitespace. nullopt when the variable is unset or empty, and
+// for any other value, which is logged as a warning naming the variable.
+std::optional<bool> getEnvSwitch(char const* name);
+
 // XQA kernels (optimized kernels for generation phase).
 bool forceXQAKernels();
 

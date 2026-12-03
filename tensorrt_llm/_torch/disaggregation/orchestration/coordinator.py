@@ -85,6 +85,21 @@ def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -
     )
 
 
+class _ReceiveReadyEvents:
+    """The readiness events of one receive destination that spans two pools (the target's and a
+    standalone drafter's): ready only once every one has completed."""
+
+    def __init__(self, events: List["torch.cuda.Event"]) -> None:
+        self._events = events
+
+    def query(self) -> bool:
+        return all(event.query() for event in self._events)
+
+    def synchronize(self) -> None:
+        for event in self._events:
+            event.synchronize()
+
+
 class DisaggTransferCoordinator:
     """Disagg transfer entry points used by every executor loop variant.
 
@@ -101,6 +116,7 @@ class DisaggTransferCoordinator:
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
+    _draft_kv_cache_manager = None
     _transfer_outcomes: Optional[list[int]] = None
 
     def __init__(
@@ -181,6 +197,9 @@ class DisaggTransferCoordinator:
         )
         # Gen-init requests whose receive was started and not yet finished, by request id.
         self._started_gen_receives: dict[int, LlmRequest] = {}
+        # Finished receives whose reuse commit try_finish_gen_receive deferred,
+        # for commit_deferred_gen_receives.
+        self._deferred_reuse_commits: List[LlmRequest] = []
 
     @property
     def transfer_outcomes(self) -> Optional[tuple[int, int, int]]:
@@ -829,6 +848,7 @@ class DisaggTransferCoordinator:
         self._effects.prepare_gen_resources(admitted)
         self._emit_admission_diagnostics(admitted)
         self._started_gen_receives.update((req.py_request_id, req) for req in admitted)
+        self._merge_draft_receive_fences(admitted, fences, defer_unready)
 
         # gen_only_no_context has no CTX worker, so mark each request as
         # transmission-complete immediately.
@@ -896,7 +916,10 @@ class DisaggTransferCoordinator:
         admitted = [req for req in deferred if req.state == LlmRequestState.DISAGG_GENERATION_INIT]
         if not wait_all and self._post_ready_gen_receives_first:
             ready = [
-                req for req in admitted if self._kv_cache_manager.disagg_receive_ready_done(req)
+                req
+                for req in admitted
+                if self._kv_cache_manager.disagg_receive_ready_done(req)
+                and self._draft_receive_ready_done(req)
             ]
             if len(ready) != len(admitted):
                 ready_ids = {id(req) for req in ready}
@@ -905,6 +928,9 @@ class DisaggTransferCoordinator:
                     return
                 admitted = ready
         self._wait_gen_receive_ready(admitted)
+        # The forward step that deferred these receives has run, so waiting on the draft pool's
+        # readiness events here does not stall the step.
+        self._merge_draft_receive_fences(admitted, {}, defer_unready=False)
         self._started_gen_receives.update((req.py_request_id, req) for req in admitted)
         self._start_gen_receives(admitted)
 
@@ -991,6 +1017,53 @@ class DisaggTransferCoordinator:
         if take is None:
             return {}
         return {req.py_request_id: take(req) for req in requests}
+
+    def _take_admission_fences(
+        self, requests: List[LlmRequest]
+    ) -> Dict[int, Optional["torch.cuda.Event"]]:
+        """Take each request's readiness events from the target and any draft pool, merged."""
+        fences = self._take_receive_fences(requests)
+        self._merge_draft_receive_fences(requests, fences, defer_unready=True)
+        return fences
+
+    def _draft_kv_receive_engaged(self) -> bool:
+        """Whether a draft pool receives the drafter context window."""
+        return getattr(self._draft_kv_cache_manager, "disagg_draft_kv_receive_engaged", False)
+
+    def _draft_receive_ready_done(self, req: LlmRequest) -> bool:
+        """Whether the draft pool's admission work on *req*'s pages is done (no wait)."""
+        return not self._draft_kv_receive_engaged() or (
+            self._draft_kv_cache_manager.disagg_receive_ready_done(req)
+        )
+
+    def _merge_draft_receive_fences(
+        self,
+        requests: List[LlmRequest],
+        fences: Dict[int, Optional["torch.cuda.Event"]],
+        defer_unready: bool,
+    ) -> None:
+        """Fold the draft pool's readiness events into the receive fences.
+
+        Only a draft pool that receives the drafter context window records one, during
+        ``prepare_gen_resources``. Deferred publication then polls both events; otherwise the
+        executor waits here, as the target pool's event is waited on in ``prepare_resources``.
+        """
+        if not self._draft_kv_receive_engaged():
+            return
+        manager = self._draft_kv_cache_manager
+        for req in requests:
+            draft_ready = manager.take_disagg_receive_ready(req)
+            if draft_ready is None:
+                continue
+            if not defer_unready:
+                draft_ready.synchronize()
+                continue
+            target_ready = fences.get(req.py_request_id)
+            fences[req.py_request_id] = (
+                draft_ready
+                if target_ready is None
+                else _ReceiveReadyEvents([target_ready, draft_ready])
+            )
 
     def _publish_ready_gen_receives(self) -> None:
         """Start the asynchronous receive of each waiting request whose
@@ -1103,12 +1176,17 @@ class DisaggTransferCoordinator:
             req for req in scheduled_batch.generation_requests if req.py_request_id in completed
         ]
 
-    def try_finish_gen_receive(self, request: LlmRequest) -> bool:
+    def try_finish_gen_receive(self, request: LlmRequest, defer_commit: bool = False) -> bool:
         """Close out a completed KV receive and hand the request to generation.
 
         Returns False, touching nothing, when the request is no longer
         transmission-complete (batch-level preparation may have failed and
         terminated it). Errors from the transfer side propagate.
+
+        With ``defer_commit``, the received blocks' reuse commit waits for
+        ``commit_deferred_gen_receives``: the request itself never reads the
+        reuse tree, so the executor runs the commit's host work after the
+        step's forward is launched.
         """
         if not request.is_disagg_generation_transmission_complete:
             return False
@@ -1118,10 +1196,28 @@ class DisaggTransferCoordinator:
         request.state = LlmRequestState.GENERATION_IN_PROGRESS
         # commit_blocks_for_reuse requires the position to be at the prompt end.
         request.context_current_position = request.prompt_len
-        self._transceiver.commit_blocks_for_reuse(request)
+        if defer_commit:
+            self._deferred_reuse_commits.append(request)
+        else:
+            self._transceiver.commit_blocks_for_reuse(request)
         request.py_kv_transfer_start_time = None
         request.py_kv_transfer_timed_out = False
         return True
+
+    def commit_deferred_gen_receives(self) -> None:
+        """Commit the blocks of the receives ``try_finish_gen_receive`` deferred.
+
+        A request no longer in generation at its prompt end (it finished or
+        was terminated since) is skipped; a skipped commit only keeps its
+        blocks out of the reuse tree.
+        """
+        pending, self._deferred_reuse_commits = self._deferred_reuse_commits, []
+        for request in pending:
+            if (
+                request.state == LlmRequestState.GENERATION_IN_PROGRESS
+                and request.context_current_position == request.prompt_len
+            ):
+                self._transceiver.commit_blocks_for_reuse(request)
 
     def send_completed_context(self, requests: List[LlmRequest]) -> None:
         """Start async KV sends for finished context-only requests."""
@@ -1529,7 +1625,7 @@ class DisaggTransferCoordinator:
                 if rid not in self._unpublished_gen_receives:
                     self._unpublished_gen_receives[rid] = (
                         request,
-                        self._take_receive_fences([request]).get(rid),
+                        self._take_admission_fences([request]).get(rid),
                     )
                 del self._deferred_gen_receives[index]
                 return
@@ -1620,7 +1716,7 @@ class DisaggTransferCoordinator:
             and request_id not in self._unpublished_gen_receives
         ):
             # A deferred admission may still have its CUDA fence in the cache manager.
-            ready = self._take_receive_fences([request]).get(request_id)
+            ready = self._take_admission_fences([request]).get(request_id)
             if ready is not None:
                 self._unpublished_gen_receives[request_id] = (request, ready)
         # A locally empty replica still owes a vote until all accessors on its
@@ -1692,6 +1788,8 @@ class DisaggTransferCoordinator:
                 if self._is_kv_manager_v2 and not self._kv_cache_manager.disagg_receive_ready_done(
                     request
                 ):
+                    return False
+                if not self._draft_receive_ready_done(request):
                     return False
                 if not self._transceiver.cancel_request(request):
                     return False
@@ -2105,8 +2203,11 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def completed_gen_receives(self, scheduled_batch: "ScheduledRequests") -> List[LlmRequest]:
         return []
 
-    def try_finish_gen_receive(self, request: LlmRequest) -> bool:
+    def try_finish_gen_receive(self, request: LlmRequest, defer_commit: bool = False) -> bool:
         return False
+
+    def commit_deferred_gen_receives(self) -> None:
+        return None
 
     def prepare_context_schedulable(self, new_requests: List[LlmRequest]) -> None:
         return None

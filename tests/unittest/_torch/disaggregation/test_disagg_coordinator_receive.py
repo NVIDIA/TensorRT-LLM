@@ -569,6 +569,33 @@ def test_without_deferral_no_fence_is_taken_and_receives_start_at_admission() ->
     assert h.transceiver.call_log[0] == "request_and_receive_async:1"
 
 
+def test_nonblocking_pass_leaves_a_request_whose_draft_pool_is_not_ready() -> None:
+    """wait_all=False posts only the requests whose target and draft pools are both ready."""
+    ready = {1: True, 2: False}
+    draft = SimpleNamespace(
+        disagg_draft_kv_receive_engaged=True,
+        disagg_receive_ready_done=lambda req: ready[req.py_request_id],
+        take_disagg_receive_ready=lambda req: None,
+    )
+    h = CoordinatorHarness(is_kv_manager_v2=True, draft_kv_cache_manager=draft)
+    h.kv_cache_manager.disagg_receive_ready_done = lambda req: True
+    h.kv_cache_manager.wait_disagg_receive_ready = Mock()
+    first, second = _gen_init(h, 1), _gen_init(h, 2)
+    h.coordinator._deferred_gen_receives = [first, second]
+
+    h.coordinator.start_deferred_gen_receives(wait_all=False)
+
+    assert "request_and_receive_async:1" in h.transceiver.call_log
+    assert "request_and_receive_async:2" not in h.transceiver.call_log
+    assert h.coordinator._deferred_gen_receives == [second]
+
+    ready[2] = True
+    h.coordinator.start_deferred_gen_receives(wait_all=True)
+
+    assert h.transceiver.call_log.count("request_and_receive_async:2") == 1
+    assert h.coordinator._deferred_gen_receives == []
+
+
 # -- receive completion -------------------------------------------------------
 
 _COMPLETE = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
@@ -588,6 +615,7 @@ class _GenRequest(TransferRequest):
             decoding_iter=0,
             py_decoding_iter=0,
             py_draft_tokens=None,
+            py_spec_sampling_params=None,
             py_beam_width=1,
             py_seq_slot=None,
             context_phase_params=SimpleNamespace(first_gen_tokens=[40 + rid], draft_tokens=None),
@@ -669,6 +697,25 @@ def test_try_finish_gen_receive_hands_a_completed_request_to_generation() -> Non
     assert req.py_kv_transfer_timed_out is False
 
 
+def test_a_deferred_reuse_commit_runs_once_and_only_at_the_prompt_end() -> None:
+    """With defer_commit the request goes to generation at once; commit_deferred_gen_receives
+    commits its blocks for reuse once, skipping requests that finished or moved past the prompt
+    end before the flush (committing those would put generated KV into the reuse tree)."""
+    h = CoordinatorHarness()
+    kept, finished, moved = (_GenRequest(rid) for rid in (1, 2, 3))
+    for req in (kept, finished, moved):
+        assert h.coordinator.try_finish_gen_receive(req, defer_commit=True) is True
+    assert kept.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert h.transceiver.call_log == []
+    finished.state = LlmRequestState.GENERATION_COMPLETE
+    moved.context_current_position = moved.prompt_len + 3
+
+    h.coordinator.commit_deferred_gen_receives()
+    h.coordinator.commit_deferred_gen_receives()
+
+    assert h.transceiver.call_log == ["commit_blocks_for_reuse:1"]
+
+
 @pytest.mark.parametrize(
     "state",
     [
@@ -725,8 +772,8 @@ def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyEx
 
     finish = coordinator.try_finish_gen_receive
 
-    def finish_and_record(req):
-        finished = finish(req)
+    def finish_and_record(req, **kwargs):
+        finished = finish(req, **kwargs)
         events.append(("finish", req.py_request_id, finished))
         return finished
 
@@ -777,6 +824,47 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     assert receiving.new_tokens == []
     assert h.transceiver.call_log == ["commit_blocks_for_reuse:1", "commit_blocks_for_reuse:2"]
     executor._handle_errors.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "rejection, ctx_drafts, expected, onehot, temperature",
+    [
+        (False, [5], [5, 0, 0], False, 1.0),  # a narrower context server: padded
+        (True, [5, 6, 7], [0, 0, 0], True, 1.0),  # rejection: dummies on the one-hot row
+        (True, [5], [5, 0, 0], True, 0.0),  # rejection, greedy request: drafts kept, padded
+    ],
+)
+def test_receive_tail_sets_the_first_draft_tokens(
+    rejection, ctx_drafts, expected, onehot, temperature
+) -> None:
+    """The first step's draft tokens of a received request, through the receive tail: the
+    context server's drafts padded to this server's width, or, for a sampled request under
+    rejection sampling, dummies verified against the one-hot placeholder row (no proposal row
+    exists on this server). A greedy request keeps the context drafts under rejection sampling
+    too, with the one-hot row still flagged."""
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection), max_total_draft_tokens=3
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
+        # Read under rejection sampling to tell a greedy request from a sampled one.
+        sampling_config=SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.py_draft_tokens == expected
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is onehot
+    assert request.new_tokens == [(41, 0)]
 
 
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])

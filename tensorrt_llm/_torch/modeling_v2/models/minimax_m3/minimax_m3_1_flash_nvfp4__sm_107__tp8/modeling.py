@@ -90,6 +90,9 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from tensorrt_llm._torch.attention.backends.prims_ts import (
+    _worktile_scope as _prims_ts_worktile_scope,
+)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
@@ -143,6 +146,7 @@ from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.speculative import interface as _spec_interface
@@ -159,8 +163,14 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .. import cute_aot, m31_capture_fork, runtime_hooks_compat
+from .. import cute_aot, m31_capture_fork
 from ..kernels import m3_spec_tail
+from ..m31_engine_features import (
+    M31_ENGINE_FEATURES,
+    M31_GEN_WORKER,
+    M31ExecutorEvents,
+    arm_at_load,
+)
 from ..msa import engine as _msa_engine
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import m3_fsel_topk as _fsel
@@ -172,6 +182,7 @@ from ..ops.attention.m31_fp8_indexer_qk_norm_rope import m3_fp8_indexer_qk_norm_
 from ..ops.attention.m31_qk_norm_rope_fp8 import m3_qk_norm_rope_fp8
 from ..ops.attention.m31_qkv_insert import m3_qkv_insert
 from ..ops.comm.m31_allreduce import m3_allreduce
+from ..ops.dspark import dflash_merge as _dflash_merge
 from ..ops.embedding.m31_embedding import m3_embedding
 from ..ops.gemm.m3_fp32_linear import m3_fp32_linear
 from ..ops.gemm.m31_bf16_linear import m3_bf16_linear
@@ -183,6 +194,7 @@ from ..ops.spec.m3_draft_input import m3_draft_input
 from ..ops.spec.m3_shard_accept import m3_shard_accept
 from ..ops.spec.m31_capture_norm import m3_capture_norm
 from ..ops.spec.m31_chunk_norm import m3_chunk_norm
+from ..ops.step_hooks import cpp_step_pack
 from . import dspark as _dspark
 from . import weights as _weights
 from .kernels import m3_draft_step as m3_draft_step_kernel
@@ -276,14 +288,11 @@ m3_moe_engine = _EngagedM3MoeEngine()
 # stock Triton silu_and_mul. TRTLLM_M31_DISABLE_SILU_VEC=1: the stock Triton op everywhere. Read at import.
 SILU_VEC = not m31_disabled("SILU_VEC")
 
-# The sampler and rejection-sampler override registries the target installs its sampling kernels through; None on a
-# runtime without them, where the stock sampling ops run.
-_SET_TOP_P_RENORM_OVERRIDE = getattr(_sampler_flashinfer, "set_top_p_renorm_override", None)
-_SET_SOFTMAX_OVERRIDE = getattr(_sampler_flashinfer, "set_softmax_override", None)
-_SET_CHAIN_SPEC_OVERRIDE = getattr(_spec_interface, "set_chain_speculative_sampling_override", None)
-_SET_CHAIN_SPEC_SLOT_OVERRIDE = getattr(
-    _spec_interface, "set_chain_speculative_sampling_slot_override", None
-)
+# The sampler and rejection-sampler override registries the target installs its sampling kernels through.
+_SET_TOP_P_RENORM_OVERRIDE = _sampler_flashinfer.set_top_p_renorm_override
+_SET_SOFTMAX_OVERRIDE = _sampler_flashinfer.set_softmax_override
+_SET_CHAIN_SPEC_OVERRIDE = _spec_interface.set_chain_speculative_sampling_override
+_SET_CHAIN_SPEC_SLOT_OVERRIDE = _spec_interface.set_chain_speculative_sampling_slot_override
 
 _SM = (10, 7)
 # PROXYPB: compile the MSA indexer proxy's fmha_sm100 variants before warmup (``_prebuild_msa_proxy``). Compile and
@@ -300,18 +309,6 @@ R6_DENSE_PREQUANT = m31_enabled("R6_DENSE_PREQUANT")
 # boundary, the routed experts' NVFP4 input), instead of the fused all-reduce + norm followed by the consumers' own
 # quantize passes. The quantized outputs equal mxfp8_quantize / fp4_quantize of the norm bit for bit; the norm itself
 # is not bitwise against the fused all-reduce's (reduction order). Kill switch: TRTLLM_M31_DISABLE_CTXNORMQ=1.
-
-# PrimTS (the full-context decode) and FA4 trace in one process: scope task scheduling's WorkTileInfo rebind to the
-# PrimTS traces where the engine has that scope (attention/backends/prims_ts/_worktile_scope.py; its kill switch is
-# TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0).
-try:
-    from tensorrt_llm._torch.attention.backends.prims_ts import (
-        _worktile_scope as _prims_ts_worktile_scope,
-    )
-except ImportError:  # an engine without the scope: nothing changes
-    _prims_ts_worktile_scope = None
-if _prims_ts_worktile_scope is not None:
-    _prims_ts_worktile_scope.arm()
 
 CTXNORMQ = not m31_disabled("CTXNORMQ")
 # GQAMIX: a mixed ctx+gen step's sparse generation rows (MsaDecodeFmha) run the Triton block-sparse decode
@@ -6488,20 +6485,9 @@ def _build_speculation(shell, model_config: ModelConfig):
 # --------------------------------------------------------------------------------------------------------------------
 
 
-# TRTLLM_M31_DISABLE_HOSTTAIL=1 turns off six host-side items together (HOST_D2H_SIDE, SMALL_H2D, BATCH_CHANGED_ONLY,
-# SKIP_ACCEPTED_UPLOAD, PHILOX_PACK, KV_LENS_ONCE below).
+# TRTLLM_M31_DISABLE_HOSTTAIL=1 turns off four host-side items together (HOST_D2H_SIDE, SMALL_H2D, PHILOX_PACK,
+# KV_LENS_ONCE below).
 _HOSTTAIL_OFF = m31_disabled("HOSTTAIL")
-# SKIP_ACCEPTED_UPLOAD (RuntimeHooks.skip_accepted_draft_upload): the step's per-request accepted-draft
-# counts are no longer uploaded and spec_metadata.num_accepted_draft_tokens is None. Nothing on this target reads that
-# tensor (modeling.py, dspark.py, dspark_markov_worker.py, drafter_mxfp8.py, kernels/, ops/; the in-tree DFlash / DSpark
-# workers and the Eagle3 path: tests/unittest/_torch/executor/test_skip_accepted_draft_upload.py scans for readers).
-# Kill switch: TRTLLM_M31_DISABLE_SKIP_ACCEPTED_UPLOAD=1 (the stock per-step upload, packed under spec_small_h2d).
-STEP_SKIP_ACCEPTED_UPLOAD = not (_HOSTTAIL_OFF or m31_disabled("SKIP_ACCEPTED_UPLOAD"))
-# BATCH_CHANGED_ONLY (RuntimeHooks.spec_batch_map_changed_only): the standalone DSpark (DFlash)
-# drafter's batch_indices and batch-to-slot map are uploaded only when they change (both constant in steady decode);
-# the buffers hold the same values as with the stock every-step copies. Kill switch:
-# TRTLLM_M31_DISABLE_BATCH_CHANGED_ONLY=1 (both copied every step).
-STEP_BATCH_CHANGED_ONLY = not (_HOSTTAIL_OFF or m31_disabled("BATCH_CHANGED_ONLY"))
 # The rest of the step loop's host-side items, each default on with its own kill switch; every one is exact (the same
 # values reach the device, only the copies' stream, size, grouping or timing change):
 # * HOST_D2H_SIDE (RuntimeHooks.sampler_d2h_side_stream): the spec sampler's store copies to the host on a side
@@ -6530,10 +6516,11 @@ STEP_PACK_PSCATTER = not m31_disabled("PACK_PSCATTER")
 STEP_PACK_IN_GRAPH = STEP_PACK_PSCATTER and not m31_disabled("PACK_IN_GRAPH")
 STEP_PACK_EARLY_COPY = STEP_PACK_IN_GRAPH and not m31_disabled("PACK_EARLY_COPY")
 STEP_H2D_CHANGED_SPAN = not m31_disabled("H2D_CHANGED_SPAN")
-# PACK_CPP_SCATTER (pack_cpp_scatter): the step-input pack never launches a Triton kernel. An eager flush (a pack that
-# does not fit the graph window or is not order-free) takes the native one-launch scatter (trtllm::step_inputs_scatter,
-# the same bytes) instead of the Triton parallel scatter; the in-graph prologue stays this target's C++ op
-# (m3_step_prologue). TRTLLM_M31_DISABLE_PACK_CPP_SCATTER=1: the Triton parallel scatter on eager flushes.
+# PACK_CPP_SCATTER (step_hooks.cpp_step_pack): the step-input pack never launches a Triton kernel. An eager flush (a
+# pack that does not fit the graph window or is not order-free) takes the native one-launch scatter
+# (trtllm::step_inputs_scatter, the same bytes) instead of the Triton parallel scatter; the in-graph prologue stays this
+# target's C++ op (m3_step_prologue). TRTLLM_M31_DISABLE_PACK_CPP_SCATTER=1: the Triton parallel scatter on eager
+# flushes.
 STEP_PACK_CPP_SCATTER = not m31_disabled("PACK_CPP_SCATTER")
 # BLOCKOFF_GUARD (RuntimeHooks.skip_unchanged_draft_block_offsets): the standalone DSpark drafter's separate KV cache
 # manager skips its per-step block-table copy (one launch between the step graphs, full max_seq_len width) when the
@@ -6548,15 +6535,16 @@ STEP_BLOCKOFF_PATCH = STEP_BLOCKOFF_GUARD and not m31_disabled("BLOCKOFF_PATCH")
 # TAILBK (the generic sites; RuntimeHooks.spec_tail_bookkeep -> spec_metadata.tail_bookkeep):
 # the one-model sampler tail's bookkeeping launches removed, bitwise the same tokens, probs and counts. Five items, all
 # on this switch:
-# * ``R1`` (dspark.M3DSparkWorker): at one decode request the accept and draft-block Philox rows come from the
-#   per-token seed / offset window with one int64 add, instead of the per-request expansion (8 launches).
-# * ``B1`` (interface.advanced_sample_draft_block): at one decode request the draft block's temperature / top-k / top-p
-#   / min-p are views of the per-token buffers instead of four repeat copies.
-# * ``Z1`` (dspark.M3DSparkWorker): no padding-row zeroing while a batch-1 decode graph is captured (it replays one real
-#   request, never a dummy, so the zeroing is a copy).
-# * ``S1`` (interface.sample_draft_tokens): a draft block with no d2t map skips the int32 -> int64 -> int32 round trip.
-# * ``A1`` (interface rejection accept): a decode-only accept returns the acceptance kernel's outputs instead of a ones
-#   fill and two copies into fresh buffers.
+# * ``one_request_rng_rows`` (dspark.M3DSparkWorker): at one decode request the accept and draft-block Philox rows come
+#   from the per-token seed / offset window with one int64 add, instead of the per-request expansion (8 launches).
+# * ``draft_param_views`` (interface.advanced_sample_draft_block): at one decode request the draft block's temperature /
+#   top-k / top-p / min-p are views of the per-token buffers instead of four repeat copies.
+# * ``skip_pad_row_zeroing`` (dspark.M3DSparkWorker): no padding-row zeroing while a batch-1 decode graph is captured
+#   (it replays one real request, never a dummy, so the zeroing is a copy).
+# * ``int32_draft_tokens`` (interface.sample_draft_tokens): a draft block with no d2t map skips the int32 -> int64 ->
+#   int32 round trip.
+# * ``accept_outputs_as_result`` (interface rejection accept): a decode-only accept returns the acceptance kernel's
+#   outputs instead of a ones fill and two copies into fresh buffers.
 # Default ON; TRTLLM_M31_DISABLE_TAIL_BOOKKEEP=1 restores every in-tree line. Read once, at import.
 TAILBK = not m31_disabled("TAIL_BOOKKEEP")
 _TAILBK_LOGGED: list = []
@@ -6564,30 +6552,20 @@ _TAILBK_LOGGED: list = []
 
 def _log_tailbk(worker) -> None:
     """The TAILBK engagement line, once per process when the model arms it: the items its worker can take (the DSpark
-    worker all five; another worker's accept only A1). Nothing when TAILBK is off or without speculation."""
+    worker all five; another worker's accept only accept_outputs_as_result). Nothing when TAILBK is off or without
+    speculation."""
     if not TAILBK or worker is None or _TAILBK_LOGGED:
         return
     _TAILBK_LOGGED.append(True)
-    items = "R1 B1 Z1 S1 A1" if isinstance(worker, _dspark.M3DSparkWorker) else "A1"
+    items = (
+        "one_request_rng_rows draft_param_views skip_pad_row_zeroing int32_draft_tokens accept_outputs_as_result"
+        if isinstance(worker, _dspark.M3DSparkWorker)
+        else "accept_outputs_as_result"
+    )
     logger.info(f"[M3 host] tail bookkeeping: {items}")
 
 
-# SLOT_IDS_CHANGED (opt-in, TRTLLM_M31_ENABLE_SLOT_IDS_CHANGED=1; RuntimeHooks spec_slot_ids_changed_only): the spec
-# metadata's per-request slot-id table (batch_slot_ids; rejection sampling) is re-uploaded only when the slot ids
-# change, not copied every step. With BLOCKOFF_GUARD it empties the eager step-boundary stream the next decode graph
-# waits on. Off by default: on this target's step loop the skip can miss a slot-id change (outputs were not token
-# identical to the every-step copy on some requests). Read at import.
-SLOT_IDS_CHANGED = m31_enabled("SLOT_IDS_CHANGED")
-# TP8_SHORT_FAMILY (opt-in, TRTLLM_M31_ENABLE_TP8_SHORT_FAMILY=1; not bitwise): decode steps whose requests' attended
-# lengths sum below TP8_LONG_FAMILY_MIN_TOKENS replay a CUDA graph family of their own
-# (MsaRuntimePolicy.long_family_min_total_tokens), captured at a warmup of half that length instead of the longest
-# warmup. The capture length changes capture-time length choices, so the outputs of a short step are not bitwise those
-# of the single family. Read at import.
-TP8_LONG_FAMILY_MIN_TOKENS = 540000 if m31_enabled("TP8_SHORT_FAMILY") else None
-_SHORT_FAMILY_LOGGED: list = []
-
-
-def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.RuntimeHooks:
+def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     """The step-loop hooks this target opts into.
 
     * ``pack_step_inputs``: a decode step's small input copies go out as one upload and one scatter at the graph
@@ -6614,8 +6592,9 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.
       inputs wait on graph N in program order rather than through two cross-stream event hops.
     * ``merge_tuned_tactics_across_ranks``: tensor-parallel peers capture the same GEMM tactics (rank-local profiling
       noise otherwise splits them, and the slowest rank sets every step).
-    * ``persist_flashinfer_mxfp8_tactics``: with TLLM_AUTOTUNER_CACHE_PATH set, the FlashInfer MXFP8 tactics tuned in
-      warmup and the decode-graph pass are saved with the cache, so a restart reuses them instead of re-profiling.
+    * ``executor_events`` (``M31ExecutorEvents``): with TLLM_AUTOTUNER_CACHE_PATH set, the FlashInfer MXFP8 tactics
+      tuned in warmup and the decode-graph pass are saved with the cache after warmup, so a restart reuses them instead
+      of re-profiling.
     * ``disagg_draft_kv``: in disaggregated serving the drafter's prompt context window travels with the target's KV,
       so a generation worker's drafter does not start from an empty window.
     * ``skip_greedy_rng_upload``: all-greedy speculative batches never read the Philox seeds.
@@ -6626,85 +6605,67 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.
     * ``iteration_timing_one_event``: the iteration log times the device step with one event per boundary on a side
       stream (the reported step times are the same).
     * ``spec_tail_bookkeep`` (``TAILBK``): the sampler tail's no-op bookkeeping launches dropped, bitwise.
-    * Kill switches (the ``STEP_*`` constants above; ``HOSTTAIL`` turns off the first six together):
+    * Kill switches (the ``STEP_*`` constants above; ``HOSTTAIL`` turns off the first four together):
       ``sampler_d2h_side_stream`` HOST_D2H_SIDE, ``spec_small_h2d`` SMALL_H2D, ``pack_spec_rng_uploads`` PHILOX_PACK,
-      ``kv_lens_update_once`` KV_LENS_ONCE, ``skip_accepted_draft_upload`` SKIP_ACCEPTED_UPLOAD,
-      ``spec_batch_map_changed_only`` BATCH_CHANGED_ONLY, ``pack_parallel_scatter`` PACK_PSCATTER, ``pack_in_graph``
+      ``kv_lens_update_once`` KV_LENS_ONCE, ``pack_parallel_scatter`` PACK_PSCATTER, ``pack_in_graph``
       PACK_IN_GRAPH (with ``pack_step_epoch``), ``pack_early_copy`` PACK_EARLY_COPY (with ``pack_prologue_op``),
-      ``pack_cpp_scatter`` PACK_CPP_SCATTER, ``h2d_changed_span`` H2D_CHANGED_SPAN.
-    * ``skip_accepted_draft_upload`` / ``spec_batch_map_changed_only`` (kill switches ``SKIP_ACCEPTED_UPLOAD`` /
-      ``BATCH_CHANGED_ONLY``, ``STEP_SKIP_ACCEPTED_UPLOAD`` / ``STEP_BATCH_CHANGED_ONLY``): no per-step upload of the
-      accepted-draft counts (no reader here), and the drafter's batch_indices / batch-to-slot map uploaded only on
-      change.
+      ``step_input_pack_factory`` (the pack without Triton launches) PACK_CPP_SCATTER, ``h2d_changed_span``
+      H2D_CHANGED_SPAN.
     * MSA: identity selections for short sequences (and short/long graph families), the one-launch KV-length update,
-      unchanged block-table copies skipped, pool views built once, block-id tables copied from the page-index views
-      (the stock builder makes a Python list of the whole padded row).
+      unchanged block-table copies skipped, pool views built once.
     """
-    logger.info(f"[M3.1] SLOT_IDS_CHANGED {'on' if SLOT_IDS_CHANGED else 'off'}")
-    if not _SHORT_FAMILY_LOGGED:
-        _SHORT_FAMILY_LOGGED.append(True)
-        logger.info(
-            "[M3 dispatch sm_107 tp8] TP8_SHORT_FAMILY "
-            + (
-                f"armed: decode graphs keyed at {TP8_LONG_FAMILY_MIN_TOKENS} summed tokens (short family captured "
-                f"at {TP8_LONG_FAMILY_MIN_TOKENS // 2})"
-                if TP8_LONG_FAMILY_MIN_TOKENS is not None
-                else "off: one decode graph family"
-            )
+    attention_backend_cls, kv_cache_manager_cls = _msa_engine.backend_classes()
+    return RuntimeHooks(
+        sparse_attention=_msa_engine.sparse_attention_classes(),
+        attention_backend_cls=attention_backend_cls,
+        kv_cache_manager_cls=kv_cache_manager_cls,
+        ctx_batch_wait_skip=True,
+        **M31_ENGINE_FEATURES,
+        **M31_GEN_WORKER,
+        first_content_emit_iters=FIRST_CONTENT_EMIT_ITERS,
+        mxfp8_pinned_tactics=True,
+        late_compile_detect=True,
+        pack_step_inputs=True,
+        pack_parallel_scatter=STEP_PACK_PSCATTER,
+        pack_in_graph=STEP_PACK_IN_GRAPH,
+        pack_early_copy=STEP_PACK_EARLY_COPY,
+        pack_step_epoch=True,
+        pack_prologue_op=m3_step_prologue,
+        step_input_pack_factory=cpp_step_pack(
+            parallel_scatter=STEP_PACK_PSCATTER,
+            in_graph=STEP_PACK_IN_GRAPH,
+            early_copy=STEP_PACK_EARLY_COPY,
+            step_epoch=True,
+            prologue_op=m3_step_prologue,
         )
-    # Built for this engine: a requested hook it does not have is classified and dropped (runtime_hooks_compat).
-    return runtime_hooks_compat.build(
-        dict(
-            sparse_attention=_msa_engine.sparse_attention_classes(),
-            fp8_saturating_casts=True,
-            ctx_batch_wait_skip=True,
-            gpu_timestamps=True,
-            msa_kv_cache_fixes=True,
-            draft_pool_fixes=True,
-            first_content_emit_iters=FIRST_CONTENT_EMIT_ITERS,
-            mxfp8_pinned_tactics=True,
-            late_compile_detect=True,
-            pack_step_inputs=True,
-            pack_parallel_scatter=STEP_PACK_PSCATTER,
-            pack_in_graph=STEP_PACK_IN_GRAPH,
-            pack_early_copy=STEP_PACK_EARLY_COPY,
-            pack_step_epoch=True,
-            pack_prologue_op=m3_step_prologue,
-            pack_cpp_scatter=STEP_PACK_CPP_SCATTER,
-            skip_unchanged_h2d=True,
-            kv_lens_update_once=STEP_KV_LENS_ONCE,
-            spec_offsets_op=m3_spec_offsets,
-            h2d_changed_span=STEP_H2D_CHANGED_SPAN,
-            loop_on_execution_stream=True,
-            merge_tuned_tactics_across_ranks=True,
-            persist_flashinfer_mxfp8_tactics=True,
-            disagg_draft_kv=True,
-            skip_greedy_rng_upload=True,
-            pack_spec_rng_uploads=STEP_PHILOX_PACK,
-            spec_small_h2d=STEP_SMALL_H2D,
-            skip_accepted_draft_upload=STEP_SKIP_ACCEPTED_UPLOAD,
-            spec_batch_map_changed_only=STEP_BATCH_CHANGED_ONLY,
-            spec_slot_ids_changed_only=SLOT_IDS_CHANGED,
-            spec_step_fold=spec_fold,
-            sampler_d2h_side_stream=STEP_HOST_D2H_SIDE,
-            skip_unchanged_draft_block_offsets=STEP_BLOCKOFF_GUARD,
-            patch_unchanged_draft_block_offsets=STEP_BLOCKOFF_PATCH,
-            spec_tail_bookkeep=TAILBK,
-            iteration_timing_one_event=True,
-        ),
-        msa=dict(
+        if STEP_PACK_CPP_SCATTER
+        else None,
+        skip_unchanged_h2d=True,
+        kv_lens_update_once=STEP_KV_LENS_ONCE,
+        spec_offsets_op=m3_spec_offsets,
+        h2d_changed_span=STEP_H2D_CHANGED_SPAN,
+        loop_on_execution_stream=True,
+        merge_tuned_tactics_across_ranks=True,
+        executor_events=M31ExecutorEvents(),
+        disagg_draft_kv=True,
+        skip_greedy_rng_upload=True,
+        pack_spec_rng_uploads=STEP_PHILOX_PACK,
+        spec_small_h2d=STEP_SMALL_H2D,
+        spec_step_fold=spec_fold,
+        sampler_d2h_side_stream=STEP_HOST_D2H_SIDE,
+        skip_unchanged_draft_block_offsets=STEP_BLOCKOFF_GUARD,
+        patch_unchanged_draft_block_offsets=STEP_BLOCKOFF_PATCH,
+        spec_tail_bookkeep=TAILBK,
+        iteration_timing_one_event=True,
+        msa=MsaRuntimePolicy(
             short_sequence_identity=True,
-            long_family_min_total_tokens=TP8_LONG_FAMILY_MIN_TOKENS,
             kv_update=_msa_kv_update_kernel.msa_kv_update,
             kv_update_tail=_msa_kv_update_kernel.msa_kv_update_tail
             if _msa_kv_update_kernel.FOLD_F4A
             else None,
             skip_unchanged_block_offsets=True,
             reuse_pool_views=True,
-            block_ids_from_views=True,
-            forward_staging=True,
         ),
-        target=__name__,
     )
 
 
@@ -6730,11 +6691,6 @@ def _install_topp_det() -> None:
         state = "off (TRTLLM_M31_DISABLE_TOPP_DET=1); stock FlashInfer top_p_renorm_probs"
     elif _topp_det.topp_det_op() is None:
         state = "not taken: the op is not built; stock FlashInfer top_p_renorm_probs"
-    elif _SET_TOP_P_RENORM_OVERRIDE is None:
-        state = (
-            "not taken: the sampler's top-p renorm override is not available on this runtime; "
-            "stock FlashInfer top_p_renorm_probs"
-        )
     else:
         _SET_TOP_P_RENORM_OVERRIDE(_topp_det.top_p_renorm_det)
         ctas = _topp_det.ctas_per_row(_topp_det.MAX_ROWS, _topp_det.sm_count(torch.device("cuda")))
@@ -6771,11 +6727,6 @@ def _install_softmax_mc() -> None:
         state = "off (TRTLLM_M31_DISABLE_SOFTMAX_MC=1); stock FlashInfer softmax"
     elif _softmax_mc.softmax_mc_op() is None:
         state = "not taken: the op is not built; stock FlashInfer softmax"
-    elif _SET_SOFTMAX_OVERRIDE is None:
-        state = (
-            "not taken: the sampler's softmax override is not available on this runtime; "
-            "stock FlashInfer softmax"
-        )
     else:
         _SET_SOFTMAX_OVERRIDE(_softmax_mc.softmax_mc)
         state = f"engaged (write_ctas={_softmax_mc.WRITE_CTAS}, rows <= {_softmax_mc.MAX_ROWS})"
@@ -6817,22 +6768,13 @@ def _install_rej_mc() -> None:
         state = "off (TRTLLM_M31_DISABLE_REJ_MC=1); stock trtllm::chain_speculative_sampling"
     elif _chain_spec_mc.chain_spec_mc_op() is None:
         state = "not taken: the op is not built; stock trtllm::chain_speculative_sampling"
-    elif _SET_CHAIN_SPEC_OVERRIDE is None:
-        state = (
-            "not taken: the rejection sampler's override is not available on this runtime; "
-            "stock trtllm::chain_speculative_sampling"
-        )
     else:
         _SET_CHAIN_SPEC_OVERRIDE(_chain_spec_mc.chain_spec_mc)
         ctas = _chain_spec_mc.ctas_per_row(
             _chain_spec_mc.MAX_BATCH, _chain_spec_mc.sm_count(torch.device("cuda"))
         )
         state = f"engaged (ctas_per_row={ctas}, batch <= {_chain_spec_mc.MAX_BATCH})"
-        slots = (
-            REJ_SLOTS
-            and _SET_CHAIN_SPEC_SLOT_OVERRIDE is not None
-            and _chain_spec_mc.chain_spec_mc_slots_op() is not None
-        )
+        slots = REJ_SLOTS and _chain_spec_mc.chain_spec_mc_slots_op() is not None
         if slots:
             _SET_CHAIN_SPEC_SLOT_OVERRIDE(_chain_spec_mc.chain_spec_mc_slots)
         state += f"; REJ_SLOTS slot-indexed draft rows {'on' if slots else 'off'}"
@@ -6866,6 +6808,13 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
+        # PrimTS (the full-context decode) and FA4 trace in one process: scope task scheduling's WorkTileInfo rebind to
+        # the PrimTS traces (attention/backends/prims_ts/_worktile_scope.py; kill switch
+        # TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0), before any kernel of this model traces.
+        # MV2-EXCEPTION(kernel): arm the PrimTS WorkTileInfo scope at load; a CUTLASS task-scheduling import rebinds
+        # WorkTileInfo process-wide, and only this scope keeps FA4 tracing in the same process (no generated-code
+        # change).
+        _prims_ts_worktile_scope.arm()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
@@ -6909,6 +6858,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             elif DSFOLD:
                 self._spec_fold = M3DSparkStepFold()
         self.runtime_hooks = _runtime_hooks(self._spec_fold)
+        # The drafter's non-causal block merge as one CUDA launch (kill: TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1).
+        _dflash_merge.install()
         _log_tailbk(self.spec_worker)
         _install_topp_det()
         _install_softmax_mc()
@@ -6975,6 +6926,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             )
         if self.spec_worker is not None:
             self.spec_worker.prebuild(self.lm_head, self.draft_model)
+        # Bundled name-keyed tactic pins (m31_pins, topology tp8; without a bundle file nothing is loaded) and the M3.1
+        # load-time features.
+        arm_at_load(self, "tp8")
 
     def post_load_weights(self) -> None:
         super().post_load_weights()

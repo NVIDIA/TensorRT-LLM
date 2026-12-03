@@ -1295,6 +1295,35 @@ def test_merge_helix_requests_without_padding():
             assert llm_request.get_tokens(0) == [5, 6, 7, 8]
 
 
+def test_merge_helix_requests_gives_child_requests_the_global_prompt_length():
+    """Child requests carry the full prompt length and their rank's slice, like the parent."""
+    input_tokens = list(range(1, 14))  # 13 tokens -> 7 blocks of 2, unequal slices over 4 ranks
+    executor_request = trtllm.Request(
+        input_token_ids=input_tokens,
+        max_tokens=5,
+        streaming=False,
+        sampling_config=trtllm.SamplingConfig(num_return_sequences=2),
+        output_config=trtllm.OutputConfig(),
+    )
+    request_item = RequestQueueItem(id=1, request=executor_request, child_req_ids=[2])
+
+    slice_lens = []
+    for rank in range(4):
+        result = merge_helix_requests(
+            [request_item],
+            cp_rank=rank,
+            cp_size=4,
+            tokens_per_block=2,
+            exclude_last_generation_logits=False,
+        )
+        assert [r.request_id for r in result] == [1, 2]
+        parent, child = result
+        assert parent.total_input_len_cp == child.total_input_len_cp == len(input_tokens)
+        assert parent.seqlen_this_rank_cp == child.seqlen_this_rank_cp == len(parent.get_tokens(0))
+        slice_lens.append(parent.seqlen_this_rank_cp)
+    assert slice_lens == [4, 4, 3, 2]
+
+
 def test_merge_helix_requests_empty_ranks():
     """When num_total_blocks < cp_size, the highest CP ranks own no blocks.
 

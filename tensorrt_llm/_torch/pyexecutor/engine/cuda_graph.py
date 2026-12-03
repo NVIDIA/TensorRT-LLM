@@ -108,6 +108,11 @@ def filter_cuda_graph_seq_lens(
     return result
 
 
+def prefill_capture_ceiling(max_num_tokens: int, max_batch_size: int, max_seq_len: int) -> int:
+    """Largest recordable prefill `num_tokens`: `max_num_tokens` capped at `max_batch_size * (max_seq_len - 1)`."""
+    return min(max_num_tokens, max(0, max_batch_size * (max_seq_len - 1)))
+
+
 def filter_prefill_capture_num_tokens(
     candidate_num_tokens: list[int],
     max_num_tokens: int,
@@ -136,7 +141,7 @@ def filter_prefill_capture_num_tokens(
     the caller's warning fires).
     """
     max_capturable_num_tokens = max(0, max_batch_size * (max_seq_len - 1))
-    piecewise_capacity_limit = min(max_num_tokens, max_capturable_num_tokens)
+    piecewise_capacity_limit = prefill_capture_ceiling(max_num_tokens, max_batch_size, max_seq_len)
     if piecewise_capacity_limit > 0:
         kept = sorted(
             {

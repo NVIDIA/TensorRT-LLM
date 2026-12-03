@@ -20,7 +20,9 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/stringUtils.h"
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <mutex>
@@ -87,6 +89,32 @@ static std::string trim(std::string const& str)
     size_t start = str.find_first_not_of(" \t\n\r");
     size_t end = str.find_last_not_of(" \t\n\r");
     return (start == std::string::npos || end == std::string::npos) ? "" : str.substr(start, end - start + 1);
+}
+
+std::optional<bool> getEnvSwitch(char const* name)
+{
+    char const* const env = std::getenv(name);
+    if (env == nullptr)
+    {
+        return std::nullopt;
+    }
+    std::string word = trim(env);
+    std::transform(
+        word.begin(), word.end(), word.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (word.empty())
+    {
+        return std::nullopt;
+    }
+    if (word == "1" || word == "true" || word == "on" || word == "yes")
+    {
+        return true;
+    }
+    if (word == "0" || word == "false" || word == "off" || word == "no")
+    {
+        return false;
+    }
+    TLLM_LOG_WARNING("%s=%s is ignored: expected 1 / true / on / yes or 0 / false / off / no", name, env);
+    return std::nullopt;
 }
 
 // Parse memory size

@@ -29,7 +29,7 @@ from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
 
 from strenum import StrEnum
 
-from tensorrt_llm._utils import mpi_rank
+from tensorrt_llm._utils import env_switch, mpi_rank
 from tensorrt_llm.llmapi.utils import enable_llm_debug, logger_debug
 
 from ..llmapi.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from ..bindings import executor as tllm
     from .logprobs import LogProbsResult
     from .postproc_worker import PostprocWorker
+    from .result import IterationResult
 
 
 class LlmLauncherEnvs(StrEnum):
@@ -362,6 +363,64 @@ def _check_collective_rpc_guard(
         raise NotImplementedError(
             "unique_reply_rank and target_ranks are not supported; "
             "this shim only reaches rank-0.")
+
+
+# A model that opts in (RuntimeHooks.async_stats_rpc) has aget_stats await the
+# stats RPC, so an asyncio caller of LLM.get_stats_async (a serving frontend
+# that polls iteration stats on the loop that also sends responses) does not
+# stall while the RPC waits up to `timeout` for a stats record. At most one
+# stats RPC is in flight, so records keep the worker's drain order. Other
+# models keep the blocking RPC; TRTLLM_DISABLE_ASYNC_STATS_RPC=1 restores it
+# for an opted-in model too.
+_ASYNC_STATS_RPC = not env_switch("TRTLLM_DISABLE_ASYNC_STATS_RPC")
+
+
+def _async_stats_rpc(executor) -> bool:
+    """Whether ``executor``'s ``aget_stats`` awaits the stats RPC.
+
+    Asks the worker once whether its model opted in; a worker that cannot
+    answer keeps the blocking RPC.
+    """
+    if not _ASYNC_STATS_RPC:
+        return False
+    opted_in = executor._async_stats_rpc_opted_in
+    if opted_in is None:
+        try:
+            opted_in = executor.rpc_client.async_stats_rpc_opted_in().remote(
+                timeout=30.0) is True
+        except Exception as e:
+            logger.debug(f"Async stats RPC opt-in query failed: {e}")
+            opted_in = False
+        executor._async_stats_rpc_opted_in = opted_in
+    return opted_in
+
+
+def _stats_rpc_timeout(timeout: Optional[float]) -> Optional[float]:
+    """The RPC deadline of a stats fetch that waits up to ``timeout`` on the worker."""
+    return None if timeout is None else timeout + 1.0
+
+
+def _queue_async_stats(executor, result: "IterationResult",
+                       timeout: Optional[float]) -> bool:
+    """Queue a stats RPC on ``result`` when ``executor`` opted into async stats.
+
+    Returns True when the call was handled (the caller returns ``result``).
+    The result awaits the RPC when it is read, so the caller's event loop keeps
+    running. At most one RPC is in flight: the worker serves concurrent RPCs
+    concurrently, so a second one could drain records out of order; records it
+    would drain stay in the worker for the next call.
+    """
+    if not _async_stats_rpc(executor):
+        return False
+    if not result.has_inflight_records():
+        try:
+            result.add_pending_records(
+                executor.rpc_client.fetch_stats_wait_async(
+                    timeout=timeout).remote_future(
+                        timeout=_stats_rpc_timeout(timeout)))
+        except Exception as e:
+            logger.debug(f"Error fetching stats via RPC: {e}")
+    return True
 
 
 @dataclass

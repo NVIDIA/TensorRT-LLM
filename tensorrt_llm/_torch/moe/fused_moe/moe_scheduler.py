@@ -1728,6 +1728,24 @@ class FusedCommMoEScheduler(MoEScheduler):
             outputs.append(out_chunk)
         return outputs
 
+    def _may_fuse_route_quant(
+        self, routing_aux: Optional[torch.Tensor], uses_replica_plan: Optional[bool] = None
+    ) -> bool:
+        """Whether the backend may be offered ``try_fused_route_quant`` for this chunk.
+
+        A fused result stands for ``routing_method.apply`` plus ``quantize_input``. It cannot take
+        an auxiliary routing input, and a replica plan remaps the routes after routing unless the
+        backend's fused launch hands the planner the expert IDs (``replica_plan_fuses_route_quant``).
+        Rewrites after the launch (a load balancer's slots, the perfect router, REPLAY calibration)
+        are covered by the backends' restaging of the rewritten ids. ``_try_fused_route_quant``
+        then applies the backend-independent conditions.
+        """
+        if uses_replica_plan is None:
+            uses_replica_plan = self.moe._load_balancer_uses_replica_plan()
+        return routing_aux is None and (
+            not uses_replica_plan or self.moe.backend.replica_plan_fuses_route_quant
+        )
+
     def _forward_chunk(
         self,
         x: Union[torch.Tensor, Fp4QuantizedTensor],
@@ -1820,8 +1838,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         # int32 matches the EPLB stats kernel contract used by the external-comm
         # path; the fused-comm backend casts to int64 internally. A replica plan
         # remaps the routes after routing, so its layers route separately unless
-        # the backend's fused launch hands the planner the expert IDs.
-        fuses_route_quant = not uses_replica_plan or moe.backend.replica_plan_fuses_route_quant
+        # the backend's fused launch hands the planner the expert IDs (see
+        # _may_fuse_route_quant).
         fused_result = (
             self._try_fused_route_quant(
                 x_chunk_real,
@@ -1829,7 +1847,7 @@ class FusedCommMoEScheduler(MoEScheduler):
                 routing_aux,
                 moe._warmup_placement_route_counters(row_offset),
             )
-            if num_tokens > 0 and fuses_route_quant
+            if num_tokens > 0 and self._may_fuse_route_quant(routing_aux, uses_replica_plan)
             else None
         )
         if (

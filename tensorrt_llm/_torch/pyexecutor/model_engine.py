@@ -43,7 +43,7 @@ from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
 from ..speculative import SpecMetadata, update_spec_config_from_loaded_model
 from ..tensor_lru_cache import TensorLRUCache
 from .cuda_graph_runner import CUDAGraphRunner
-from .engine.cuda_graph import plan_cuda_graphs
+from .engine.cuda_graph import plan_cuda_graphs, prefill_capture_ceiling
 from .engine.lora import resolve_lora_owner
 from .engine.model_setup import (
     apply_torch_compile,
@@ -76,8 +76,9 @@ from .engine.runners.interface import ModelRunner, ScheduledInputs, ScheduledMod
 from .guided_decoder import CapturableGuidedDecoder
 from .llm_request import LlmRequest
 from .model_loader import ModelLoader, release_localized_moe_weights
+from .model_overrides import reset_process_overrides
 from .resource_manager import ResourceManager, ResourceManagerType
-from .runtime_hooks import runtime_hooks_of
+from .runtime_hooks import apply_prefill_capture_hooks, runtime_hooks_of
 from .sampler import SampleStateTensors
 from .scheduler import ScheduledRequests
 
@@ -285,6 +286,10 @@ class ModelEngine:
         """Load the model, or take the given one, at the requested capacity."""
         self.moe_load_balancer: BaseMoeLoadBalancer | None = None
         if model is None:
+            # Before the model is built (models install their overrides at
+            # construction), so a model that installs none resets what an
+            # earlier model in this process left behind.
+            reset_process_overrides()
             # Keep the model_loader to support reloading the model weights later
             self.model_loader = create_model_loader(
                 self.llm_args,
@@ -312,9 +317,11 @@ class ModelEngine:
         and leave the model in its final pre-compile form."""
         from ._util import (
             compute_max_num_sequences,
+            is_disagg_enabled,
             resolved_kv_cache_manager_is_v2,
             should_enable_overlap_headroom,
         )
+        from .disagg_gen_prefetch import resolve_disagg_gen_prefetch_requests, set_model_default
 
         # In-graph sampling needs the full vocabulary: top-k / top-p over a
         # tensor-parallel shard would rank against a slice of the logits and
@@ -331,25 +338,46 @@ class ModelEngine:
             )
             self.enable_in_graph_sampling = False
         pretrained_config = self.model.model_config.pretrained_config
+        kv_cache_manager_is_v2 = resolved_kv_cache_manager_is_v2(
+            self.llm_args.kv_cache_config,
+            self.max_beam_width,
+        )
+        is_hybrid = declares_recurrent_state(pretrained_config)
+        has_mrope_delta_cache = resolve_mrope_position_deltas_cache(self.model) is not None
         self.enable_overlap_headroom = should_enable_overlap_headroom(
             self.mapping,
             self.llm_args.disable_overlap_scheduler,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
-            is_hybrid=declares_recurrent_state(pretrained_config),
-            has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
+            kv_cache_manager_is_v2=kv_cache_manager_is_v2,
+            is_hybrid=is_hybrid,
+            has_mrope_delta_cache=has_mrope_delta_cache,
+        )
+        # Seats for the generation-only requests a disaggregated worker admits
+        # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
+        # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
+        # Every pool sized later reads the same value.
+        # Set unconditionally so a model without the hook resets a value an
+        # earlier model in this process left behind.
+        set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
+        self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
+            is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
+            enable_attention_dp=self.mapping.enable_attention_dp,
+            has_pp=self.mapping.has_pp(),
+            is_hybrid=is_hybrid,
+            has_mrope_delta_cache=has_mrope_delta_cache,
+            kv_cache_manager_is_v2=kv_cache_manager_is_v2,
         )
         from .scheduler.gen_preemption import headroom_for_args
 
         self.gen_preemption_headroom = headroom_for_args(self.batch_size, self.llm_args)
-        self.max_num_seq_slots = compute_max_num_sequences(
-            self.mapping,
-            self.batch_size,
-            self.llm_args.disable_overlap_scheduler,
-            enable_overlap_headroom=self.enable_overlap_headroom,
-            gen_preemption_headroom=self.gen_preemption_headroom,
+        self.max_num_seq_slots = (
+            compute_max_num_sequences(
+                self.mapping,
+                self.batch_size,
+                self.llm_args.disable_overlap_scheduler,
+                enable_overlap_headroom=self.enable_overlap_headroom,
+                gen_preemption_headroom=self.gen_preemption_headroom,
+            )
+            + self.disagg_gen_prefetch_requests
         )
         prepare_loaded_model(self.model, self.llm_args)
         # Router Replay (R3) capturer owned by this engine (None when disabled).
@@ -440,6 +468,22 @@ class ModelEngine:
         self._cuda_graph_batch_sizes = plan.batch_sizes
         self.max_cuda_graph_batch_size = plan.max_batch_size
         self._prefill_cuda_graph_num_tokens = plan.prefill_num_tokens
+        # On the breakable backend a model may add buckets or cap the list; the one list then feeds both the
+        # piecewise backend and the runners.
+        self._prefill_cuda_graph_num_tokens, added, dropped = apply_prefill_capture_hooks(
+            self._prefill_cuda_graph_num_tokens,
+            runtime_hooks_of(self.model),
+            max_num_tokens=prefill_capture_ceiling(
+                self.max_num_tokens, self.batch_size, self.max_seq_len
+            ),
+            breakable=self.llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE,
+        )
+        if added or dropped:
+            logger.info(
+                f"Prefill CUDA graph capture num_tokens after "
+                f"{type(self.model).__name__}.runtime_hooks: "
+                f"{self._prefill_cuda_graph_num_tokens} (added {added}, dropped {dropped})"
+            )
 
     def _compile_model(self, configured_encoder_max_num_tokens: int | None) -> None:
         """Compile the model, capture the local multimodal encoders' CUDA
@@ -601,7 +645,7 @@ class ModelEngine:
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,
-            is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
+            is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
             steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
             **extra_fields,
         )

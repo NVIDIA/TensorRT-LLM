@@ -52,6 +52,7 @@ from ._scales import (
     resolve_scale,
     scale_types,
 )
+from ._worktile_scope import with_scalar_work_tile_info
 
 from .vc_attention import (
     VCAttentionConfig,
@@ -2031,6 +2032,7 @@ def _paged_context_compile_spec(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def _get_compiled_context(
     compile_spec: _ContextCompileSpec,
 ):
@@ -2425,6 +2427,7 @@ def _get_compiled_context(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def _get_compiled_paged_context(
     compile_spec: _PagedContextCompileSpec,
 ):

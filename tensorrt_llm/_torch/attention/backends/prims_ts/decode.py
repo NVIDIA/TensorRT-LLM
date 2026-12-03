@@ -33,6 +33,7 @@ from ._scales import (
     resolve_scale,
     scale_types,
 )
+from ._worktile_scope import with_scalar_work_tile_info
 
 from flashinfer.api_logging import flashinfer_api as flashinfer_experimental_api
 from flashinfer.utils import (
@@ -1633,6 +1634,7 @@ def _make_decode_compile_spec(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def _get_compiled_decode(
     compile_spec: _DecodeCompileSpec,
 ):

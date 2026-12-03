@@ -571,7 +571,7 @@ def test_packed_split_resolver_resolves_only_for_the_fp4_mla_packed_decode(monke
     monkeypatch.delenv("TRTLLM_FP4_MLA_SPLIT_KV", raising=False)
     mla_layer = Mock(spec=MLA)
     mla_layer.num_heads_tp = 128
-    model = Mock()
+    model = Mock(runtime_hooks=None)  # declares no runtime hooks
     model.modules.return_value = [torch.nn.Identity(), mla_layer, mla_layer]
     runner = decoder_graphs(decoder_config(), model=model)
     fp4_kv_cache_manager = Mock(spec=["max_blocks_per_seq", "fp4_mla_layout"])
@@ -656,7 +656,7 @@ def test_kv_regime_resolver_resolves_only_for_the_fp4_mla_4x_decode() -> None:
 
     mla_layer = Mock(spec=MLA)
     mla_layer.num_heads_tp = 128
-    model = Mock()
+    model = Mock(runtime_hooks=None)  # declares no runtime hooks
     model.modules.return_value = [torch.nn.Identity(), mla_layer, mla_layer]
     runner = decoder_graphs(decoder_config(), model=model)
     fp4_kv_cache_manager = Mock(spec=["max_blocks_per_seq", "fp4_mla_layout"])
@@ -723,7 +723,7 @@ def test_kv_regime_resolver_resolves_each_graph_shape_once() -> None:
 
     mla_layer = Mock(spec=MLA)
     mla_layer.num_heads_tp = 128
-    model = Mock()
+    model = Mock(runtime_hooks=None)  # declares no runtime hooks
     model.modules.return_value = [mla_layer]
     runner = decoder_graphs(decoder_config(), model=model)
     fp4_kv_cache_manager = Mock(spec=["max_blocks_per_seq", "fp4_mla_layout"])

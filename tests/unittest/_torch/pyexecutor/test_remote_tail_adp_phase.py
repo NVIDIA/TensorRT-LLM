@@ -580,7 +580,11 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     )
     scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
-        SimpleNamespace(get_status_dump=Mock(), reads_unique_tokens=False)
+        SimpleNamespace(
+            get_status_dump=Mock(),
+            reads_unique_tokens=False,
+            set_execution_stream=lambda stream: False,
+        )
         if has_transceiver
         else None
     )

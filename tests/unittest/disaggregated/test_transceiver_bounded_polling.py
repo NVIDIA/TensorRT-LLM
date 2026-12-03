@@ -966,7 +966,7 @@ def _construct_worker_config(
     """
     monkeypatch.delenv("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", raising=False)
     monkeypatch.delenv("TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE", raising=False)
-    worker = SimpleNamespace(page_table=None)
+    worker = SimpleNamespace(page_table=None, set_draft_kv_counters=lambda ctx, gen: None)
     worker_constructor = Mock(return_value=worker)
     monkeypatch.setattr(
         "tensorrt_llm._torch.disaggregation.transceiver.TransferWorker",

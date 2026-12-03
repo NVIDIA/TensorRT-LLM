@@ -137,8 +137,6 @@ def install_dspark_glue(
     )
     spec_worker.enable_lean_glue(draft_model, lean)
     on["S10"] = lean
-    spec_worker.enable_full_slot_arena()
-    on["ARENA"] = True
     s10c = not disabled("DRAFTER_FUSED_GLUE")
 
     def pick(item: str, fn):

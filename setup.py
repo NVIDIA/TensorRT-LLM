@@ -211,6 +211,7 @@ package_data += [
     'evaluate/lm_eval_tasks/**/*',
     'schemas/*.json',
     'usage/schemas/*.json',
+    '_torch/modeling_v2/models/minimax_m3/m31_tuning/**/*.json',
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
@@ -319,9 +320,9 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
     """Return True for package data handled separately from precompiled file globs.
 
     Precompiled wheels own native bits. Source owns configuration/telemetry schemas, the
-    OpenEngine contract and the kernel sources compiled at run time. Skip those wheel files so
-    Python-only edits layer over old wheels and tracked bindings from the current checkout
-    remain authoritative.
+    MiniMax-M3.1 tactic pins, the OpenEngine contract and the kernel sources compiled at run
+    time. Skip those wheel files so Python-only edits layer over old wheels and tracked
+    bindings from the current checkout remain authoritative.
     """
     filename = filename.replace("\\", "/")
     prefix = "tensorrt_llm/libs/"
@@ -329,7 +330,8 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
             filename[len(prefix):]):
         return True
     if filename.startswith(
-        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/")):
+        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/",
+         "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/")):
         return filename.endswith(".json")
     return filename.startswith((
         "tensorrt_llm/grpc/openengine/_generated/",
