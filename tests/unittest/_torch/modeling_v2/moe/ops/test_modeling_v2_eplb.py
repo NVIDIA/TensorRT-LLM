@@ -441,6 +441,67 @@ def test_a_forward_that_raises_still_hands_every_layer_back(no_route):
     assert log[:2] == [(0, "wait"), (0, "waited")]
 
 
+class _FailingLayer(_Layer):
+    """A balancer layer whose `fail` step raises once, after the balancer has counted it, as
+    the engine's stage calls count a step before they run it."""
+
+    def __init__(self, *args, fail: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail = fail
+
+    def _record(self, call) -> None:
+        super()._record(call)
+        if call == self.fail:
+            self.fail = None
+            raise RuntimeError(f"layer {self.name}: {call} failed")
+
+
+def _slots() -> EplbSlots:
+    return EplbSlots.without_eplb(8, 2, 0)
+
+
+@pytest.mark.cpu_only
+def test_a_wait_that_raised_is_handed_back_and_not_started_again(no_route):
+    """A wait the balancer counted but that raised is finished and handed back when the scope
+    ends, not started again -- a second start the balancer refuses with an error of its own,
+    in place of the first -- and the next forward takes the layer afresh."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(EplbLayer(_FailingLayer(True, log=log, name=0, fail="wait"), _slots()))
+    with pytest.raises(RuntimeError, match="wait failed"):
+        with layers.forward_scope():
+            layer.prepare()
+    assert log == [(0, "wait"), (0, "waited"), (0, "set"), (0, "done")]
+    log.clear()
+    with layers.forward_scope():
+        _route(layer, _ids([0, 1]), last=True)
+    assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set"), (0, "done")]
+
+
+@pytest.mark.cpu_only
+def test_a_hand_back_that_failed_refuses_every_later_forward(no_route):
+    """A hand-back that raises leaves the balancer waiting for that layer: the layers handed
+    back before it are still joined, and every later scope fails at once, naming why, rather
+    than running a forward that would wait forever or trip the balancer's stage checks."""
+    log: list = []
+    layers = EplbLayers()
+    first = layers.add(EplbLayer(_Layer(True, log=log, name=0), _slots()))
+    layers.add(EplbLayer(_FailingLayer(True, log=log, name=1, fail="set"), _slots()))
+    with pytest.raises(RuntimeError, match="set failed"):
+        with layers.forward_scope():
+            _route(first, _ids([0, 1]), last=True)
+    assert log == [
+        *[(0, s) for s in ("wait", "waited", "count", "set")],
+        *[(1, s) for s in ("wait", "waited", "set")],
+        (0, "done"),
+    ]
+    log.clear()
+    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+        with layers.forward_scope():
+            pass
+    assert log == []
+
+
 @pytest.mark.cpu_only
 def test_nested_scopes_end_the_forward_once(no_route):
     """The core's scope inside the shell's: only the outer one hands back and joins."""
@@ -458,6 +519,7 @@ def test_layers_go_with_their_registry_without_a_cycle_collection():
     """A layer refers to its registry weakly: once the model drops the registry, the layers
     and their balancer handles go at once, not at some later cycle collection that would
     tear a dead balancer's layers down in the middle of another one's work."""
+    enabled = gc.isenabled()
     gc.disable()
     try:
         layers, _ = _layers(True, True)
@@ -465,7 +527,8 @@ def test_layers_go_with_their_registry_without_a_cycle_collection():
         del layers
         assert all(ref() is None for ref in gone)
     finally:
-        gc.enable()
+        if enabled:
+            gc.enable()
 
 
 @pytest.mark.cpu_only
@@ -852,11 +915,14 @@ def test_slot_windows_sum_to_the_layer() -> None:
 @requires_host_accessible
 def test_an_online_balancer_moves_experts_into_slots() -> None:
     """Rank 0 of two under online EPLB, through `EplbLayer` alone: host copies, binding, one
-    forward whose every token picks experts 6 and 7 over two calls, whose statistic `close`
-    completes, then a forward without updates, which waits for the move.
+    forward over two calls -- the first one's tokens all pick experts 6 and 7, the second
+    one's 2 and 3 -- whose statistic `close` completes, then a forward without updates,
+    which waits for the move.
 
-    The default placement holds 6 and 7 only on rank 1. After the move rank 0 holds some of
-    their replicas, every one of its slots holds exactly the host copy of the expert the
+    The default placement holds 6 and 7 only on rank 1, and 2 and 3 only on rank 0. The
+    spare slots replicate experts of both calls -- a statistic that dropped either call, or
+    kept only the last, would replicate only one pair -- rank 0 holds some of the replicas
+    of 6 and 7, every one of its slots holds exactly the host copy of the expert the
     balancer placed there -- the bytes and the scalar -- and the route sends each id to a
     slot that holds it.
     """
@@ -883,7 +949,7 @@ def test_an_online_balancer_moves_experts_into_slots() -> None:
         balancer.register_weight_slots_after_to_cuda()
         balancer.finalize_model()
 
-        hot = torch.tensor([[6, 7]] * 64, dtype=torch.int32, device="cuda")
+        hot = torch.tensor([[6, 7]] * 40 + [[2, 3]] * 24, dtype=torch.int32, device="cuda")
         for updates in (True, False):
             balancer.set_iter_info(enable_statistic=True, enable_update_weights=updates)
             with MoeLoadBalancerIterContext(balancer):
@@ -892,7 +958,7 @@ def test_an_online_balancer_moves_experts_into_slots() -> None:
                 try:
                     if updates:
                         _route(eplb, hot[:40])
-                        routed = _route(eplb, hot[40:])
+                        _route(eplb, hot[40:])
                     else:
                         routed = _route(eplb, hot, last=True)
                 finally:
@@ -901,6 +967,9 @@ def test_an_online_balancer_moves_experts_into_slots() -> None:
 
         placement = eplb.balancer_layer.get_old_rank_expert_ids()
         mine = list(placement[0])
+        held = sum(placement, [])
+        replicated = {e for e in held if held.count(e) > 1}
+        assert replicated & {6, 7} and replicated & {2, 3}, placement
         assert {6, 7} & set(mine), placement
         for local, expert in enumerate(mine):
             assert torch.equal(weights["w"][local], expert_weight("w", expert)), (local, expert)

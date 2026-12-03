@@ -298,6 +298,9 @@ class EplbLayers:
       forward raised -- an error the engine recovers from, as a first out-of-memory,
       then leaves no layer waiting -- and joins the balancer's stream back into the
       forward's.
+    * A forward whose scope cannot hand every layer back, because a hand-back itself
+      failed, leaves the balancer waiting for that layer: every later scope then fails
+      at once, naming that cause, instead of running a forward the balancer cannot.
 
     The layers share one stream for the balancer's side of each forward, as the
     built-in MoE's layers share theirs: each layer's wait and hand-back run on it in
@@ -314,6 +317,8 @@ class EplbLayers:
         # the outermost ends the forward.
         self._next = 0
         self._depth = 0
+        # Set while a forward ends; still set after it only if handing back failed.
+        self._failed = False
 
     def register(self, slots: EplbSlots, top_k: int, repeat_count: int = 1) -> "EplbLayer":
         """Add the next MoE layer to the engine's load balancer with its initial placement
@@ -370,6 +375,12 @@ class EplbLayers:
 
     @contextlib.contextmanager
     def _scope(self) -> Iterator[None]:
+        if self._failed:
+            raise RuntimeError(
+                "an earlier forward could not hand every EPLB layer back to the load "
+                "balancer, which now waits for that layer, so no further forward can run "
+                "under online EPLB; the error that forward raised names the cause"
+            )
         self._depth += 1
         try:
             yield
@@ -390,15 +401,20 @@ class EplbLayers:
 
     def _end_forward(self) -> None:
         """Hand back every layer still open, join the balancer's stream, and forget the
-        forward, also when handing back fails."""
+        forward. When a hand-back fails, the layers already handed back are still joined
+        and the forward is forgotten, and the registry refuses every later forward."""
+        self._failed = True
         try:
             self._hand_back_before(len(self._layers))
-            for layer in self._layers:
-                layer._join()
         finally:
-            for layer in self._layers:
-                layer._reset()
-            self._next = 0
+            try:
+                for layer in self._layers:
+                    layer._join()
+            finally:
+                for layer in self._layers:
+                    layer._reset()
+                self._next = 0
+        self._failed = False
 
 
 class EplbLayer:
@@ -514,8 +530,11 @@ class EplbLayer:
         if order is not None:
             layers, index = order
             layers._hand_back_before(index)
-        self.balancer_layer.start_wait_gpu_stage()
+        # Marked before the wait is issued: the balancer counts the wait as started
+        # before it runs it, so a wait that raised is finished and handed back, not
+        # started again.
         self._prepared = True
+        self.balancer_layer.start_wait_gpu_stage()
 
     def _take(self) -> None:
         """Finish waiting, once per forward, until the balancer hands the layer to the GPU."""
@@ -607,6 +626,12 @@ class EplbLayer:
         self._join()
         if self._in_scope() is None:
             self._reset()
+
+    @property
+    def bound(self) -> bool:
+        """Whether `bind_slots` has registered the layer's slot weights with the balancer,
+        under online EPLB."""
+        return self._bound is not None
 
     def _join(self) -> None:
         """The forward's stream waits for the hand-back on the balancer's."""

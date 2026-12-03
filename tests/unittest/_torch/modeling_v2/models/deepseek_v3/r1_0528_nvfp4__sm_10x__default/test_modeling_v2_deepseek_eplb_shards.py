@@ -169,31 +169,55 @@ def _ws1_expert(oracle, cfg, layer: int, name: str, expert: int) -> torch.Tensor
     return D.MODEL_WEIGHTS.read(_Checkpoint(cfg), ckpt_key, cut, transform, oracle)
 
 
-class _Hosting:
-    """An online EPLB layer handle that keeps the host copies `load` hands it."""
+class _HostSharer:
+    """The balancer's host-tensor sharer: keeps the host copies `EplbLayer.share_experts`
+    hands it and the experts it only announces."""
 
-    online = True
+    def __init__(self):
+        self.copies: dict = {}
+        self.announced: set = set()
+        self.finalized = 0
+
+    def share_host_tensor_with_shape(self, expert, name, t):
+        self.copies[(name, expert)] = t
+
+    def pre_register_host_tensor_with_shape(self, expert, name, dtype, shape):
+        self.announced.add((name, expert))
+
+    def finalize_layer_weights(self):
+        self.finalized += 1
+
+
+class _OnlineHandle:
+    """A balancer layer handle under online EPLB whose rank keeps host copies of `experts`,
+    and whose slot memory needs no move."""
 
     def __init__(self, experts):
-        self.host_experts = tuple(experts)
-        self.copies: dict = {}
-        self.names: tuple = ()
+        self.experts = list(experts)
+        self.host_tensor_sharer = _HostSharer()
 
-    def share_experts(self, slot_weights, expert_weight):
-        self.names = tuple(slot_weights)
-        for name, slot_weight in slot_weights.items():
-            for e in self.host_experts:
-                self.copies[(name, e)] = expert_weight(name, e)
-                assert self.copies[(name, e)].shape == slot_weight.shape[1:], (name, e)
+    def is_dynamic_routing(self):
+        return True
+
+    def get_load_expert_ids(self):
+        return self.experts
+
+    def make_tensor_host_accessible(self, t):
+        pass
+
+    def register_weight_slot(self, local, name, t):
+        pass
 
 
 @pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp"])
 @pytest.mark.parametrize("layout", _EPLB_LAYOUTS, ids=_layout_id)
 def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch):
-    """`load` under online EPLB, with the ranks on one node: each rank hands each routed
-    layer's balancer handle every slot weight of its share of the experts -- each one what
-    the world-size-1 table loads for that expert -- reads each of those experts' tensors once
-    more, whether or not a slot already did, and coverage still holds both ways."""
+    """`load` under online EPLB, with the ranks on one node, through each routed layer's
+    `EplbLayer`: each rank hands the balancer every slot weight of its share of the experts
+    -- each one what the world-size-1 table loads for that expert -- and announces the
+    others, reads each of those experts' tensors once more, whether or not a slot already
+    did, and coverage still holds both ways. Once the slots are bound, so that the
+    balancer may move experts between them, `load` refuses to fill them again."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
     cfg = SimpleNamespace(**_TINY)
@@ -206,7 +230,7 @@ def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch
         d = core.dims
         assert d.eplb == "online"
         share = range(rank * experts // ranks, (rank + 1) * experts // ranks)
-        core.eplb_layers = {i: _Hosting(share) for i in assignments}
+        core.eplb_layers = {i: EplbLayer(_OnlineHandle(share), d.slots[i]) for i in assignments}
         core.w = D.MODEL_WEIGHTS.declare(d)
         lm_head = nn.Parameter(torch.empty(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16))
         params = [("lm_head.weight", lm_head)] + [(f"model.w.{k}", p) for k, p in core.w.items()]
@@ -219,9 +243,13 @@ def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch
         assert not set(ckpt.keys()), sorted(ckpt.keys())[:4]
 
         reads = Counter(k for k, _, _ in ckpt.reads)
-        for i, hosting in core.eplb_layers.items():
+        for i, eplb in core.eplb_layers.items():
             names = _slot_names(i, cfg)
-            assert hosting.names == names, i
+            sharer = eplb.balancer_layer.host_tensor_sharer
+            assert sharer.finalized == 1, i
+            assert set(sharer.copies) == {(n, e) for n in names for e in share}, i
+            others = set(range(experts)) - set(share)
+            assert sharer.announced == {(n, e) for n in names for e in others}, i
             mine = d.slots[i].slot_experts
             for e in range(experts):
                 key = f"model.layers.{i}.mlp.experts.{e}.down_proj.weight"
@@ -229,7 +257,12 @@ def test_online_eplb_load_hands_over_this_ranks_experts(layout, mtp, monkeypatch
             for e in share:
                 for name in names:
                     want = _ws1_expert(oracle, cfg, i, name, e)
-                    assert torch.equal(hosting.copies[(name, e)], want), (rank, i, e, name)
+                    assert torch.equal(sharer.copies[(name, e)], want), (rank, i, e, name)
+
+        for i, eplb in core.eplb_layers.items():
+            eplb.bind_slots(D.MODEL_WEIGHTS.slot_weights(core, i))
+        with pytest.raises(NotImplementedError, match="online EPLB"):
+            D.MODEL_WEIGHTS.load(model, _Checkpoint(cfg, keys))
 
 
 class _Recording:
