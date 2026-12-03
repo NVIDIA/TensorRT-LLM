@@ -458,7 +458,7 @@ def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     """The FC1 row gather of the trunk's routed backend. trtllm-gen: interleave then
     32-row block shuffle, composed into one gather. CuteDSL: the 64-row group
     interleave alone."""
-    if d.trunk_moe_backend == "CUTEDSL":
+    if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
         return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device)
     return _interleave_perm(rows, device)[_block32_perm(rows, device)]
 
@@ -520,7 +520,7 @@ def _expert_fc1_s(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _expert_fc2_w(t: torch.Tensor, d) -> torch.Tensor:
     """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave): the
     32-row block shuffle on trtllm-gen, checkpoint row order on CuteDSL."""
-    if d.trunk_moe_backend == "CUTEDSL":
+    if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
         return t.contiguous()
     return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
 
@@ -530,7 +530,7 @@ def _expert_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     order, then the swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    if d.trunk_moe_backend != "CUTEDSL":
+    if d.trunk_moe_backend != "CUTEDSL" and os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") != "1":
         s = torch.index_select(s, 0, _block32_perm(rows, s.device))
     return _swizzle(s).reshape(rows, cols)
 
@@ -777,11 +777,25 @@ def _mtp_window(d) -> tuple[int, int]:
 
 def _routing_space(d) -> tuple[int, int]:
     """Every expert: what the replicated per-tensor scalars cover."""
-    return 0, d.num_experts
+    return 0, getattr(d, "physical_experts", d.num_experts)
 
 
 
 _EPLB_PERM_CACHE = None
+_EPLB544_CACHE = None
+
+
+def _eplb544():
+    global _EPLB544_CACHE
+    if _EPLB544_CACHE is not None:
+        return _EPLB544_CACHE or None
+    path = os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
+    if not path:
+        _EPLB544_CACHE = False
+        return None
+    import json as _j544
+    _EPLB544_CACHE = _j544.load(open(path))
+    return _EPLB544_CACHE
 
 
 def _eplb_perm() -> list[list[int]] | None:
@@ -808,7 +822,8 @@ def _experts(prefix, *suffixes, window):
     def build(d, i):
         start, count = window(d)
         base = prefix(i)
-        perms = _eplb_perm() if (i is not None and window in (_trunk_window, _routing_space)) else None
+        e544 = _eplb544() if (i is not None and window in (_trunk_window, _routing_space)) else None
+        perms = e544["slot_to_logical"] if e544 is not None else (_eplb_perm() if (i is not None and window in (_trunk_window, _routing_space)) else None)
         perm_i = perms[i] if (perms is not None and i < len(perms)) else None
         out = []
         for local in range(count):
@@ -1226,7 +1241,7 @@ class Qwen4ExpDefaultWeights:
         *(
             W(
                 name,
-                shape=lambda d: (d.num_experts,),
+                shape=lambda d: (getattr(d, "physical_experts", d.num_experts),),
                 dtype=f32,
                 src=_experts(_trunk_mlp, suffix, window=_routing_space),
             )
@@ -1565,7 +1580,8 @@ class Qwen4ExpDefaultWeights:
         checkpoint, so a key that belongs to a real weight can never land here."""
         out = set()
         start, count = _trunk_window(d)
-        perms = _eplb_perm()
+        _e544_u = _eplb544()
+        perms = _e544_u["slot_to_logical"] if _e544_u is not None else _eplb_perm()
         for i in range(d.num_layers):
             owned = set(perms[i][start : start + count]) if (perms is not None and i < len(perms)) else None
             for e in range(d.num_experts):
@@ -1686,7 +1702,7 @@ class Qwen4ExpDefaultWeights:
             for ckpt_key, index, cut, transform in sources:
                 fill(core.w[param_key], ckpt_key, index, cut, transform)
             if param_key.startswith("l") and param_key.endswith("_router") and param_key[1:-7].isdigit():
-                _perms_r = _eplb_perm()
+                _perms_r = None if _eplb544() is not None else _eplb_perm()
                 if _perms_r is not None:
                     _li = int(param_key[1:-7])
                     if _li < len(_perms_r):
@@ -1783,7 +1799,13 @@ def rank_dims(
         mapping.moe_ep_size,
         mapping.tp_size,
     )
-    local_experts = num_experts // mapping.moe_ep_size
+    _e544_d = _eplb544()
+    if _e544_d is not None and mapping.moe_ep_size == int(_e544_d["num_ranks"]) and num_experts == int(_e544_d["logical_experts"]):
+        local_experts = int(_e544_d["slots_per_rank"])
+        physical_experts = int(_e544_d["physical_experts"])
+    else:
+        local_experts = num_experts // mapping.moe_ep_size
+        physical_experts = num_experts
     mtp_local_experts = num_experts // mapping.tp_size
     # Each expert's intermediate over the MoE TP ranks (tp4; one rank, the whole of it,
     # otherwise). A share holds whole group-16 scale vectors, so `down_proj`'s scale
@@ -1833,6 +1855,7 @@ def rank_dims(
         conv_kernel=cfg.linear_conv_kernel_dim,
         # --- MoE ---
         num_experts=num_experts,
+        physical_experts=physical_experts,
         expert_split="ep" if mapping.moe_tp_size == 1 else "tp",
         local_experts=local_experts,
         expert_offset=local_experts * mapping.moe_ep_rank,

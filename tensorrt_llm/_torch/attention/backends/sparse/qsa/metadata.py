@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Attention metadata for QSA sparse attention."""
 
+import os
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -423,7 +424,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             and self.num_contexts == 0
         )
         last = tuple(self._steady_block_table_keys)
-        fused = self._copy_changed_block_offsets(last) if replay_gap else (False, False)
+        fused = self._copy_changed_block_offsets(last, kv_lens) if replay_gap else (False, False)
         super().prepare_steady_decode_step(kv_lens, prompt_lens)
         if not self.qsa_has_local_layers:
             return
@@ -440,7 +441,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         if not replay_gap:
             self._refresh_qsa_token_mapping()
 
-    def _copy_changed_block_offsets(self, last: tuple) -> tuple[bool, bool]:
+    def _copy_changed_block_offsets(self, last: tuple, kv_lens=None) -> tuple[bool, bool]:
         """Before the parent's steady step: for each manager whose ``batch_block_table_key`` changed (and is
         not None), its block-offset copy and QSA unscale in one launch (``triton_qsa_copy_block_offsets``),
         where its copy is ``KVCacheManagerV2``'s plain one. The key is then recorded, so the parent skips its
@@ -489,6 +490,43 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             num_seqs = self.num_seqs
             copy_index = manager.index_mapper.get_copy_index(self.request_ids, 0, 1, False)
             assert copy_index.shape[0] == num_seqs
+            _lw = None
+            _cs = 0
+            _chg_t = None
+            _prev_rids = getattr(self, "_qsa_prev_req_ids", None)
+            if _prev_rids is None:
+                _prev_rids = [None, None]
+                self._qsa_prev_req_ids = _prev_rids
+            _cur_rids = tuple(self.request_ids)
+            if (
+                os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "0") == "1"
+                and last[i] is not None
+                and _prev_rids[i] == _cur_rids
+                and len(key) == len(last[i]) == num_seqs
+            ):
+                _chg = [r for r in range(num_seqs) if key[r] != last[i][r]]
+                if _chg:
+                    _min_bc = min(min(key[r][0], last[i][r][0]) for r in _chg)
+                    _max_bc = max(max(key[r][0], last[i][r][0]) for r in _chg)
+                    _cs = max(0, _min_bc - 4)
+                    _lw = _max_bc + 4
+                    if len(_chg) < num_seqs:
+                        _bufs = getattr(self, "_qsa_chg_host_bufs", None)
+                        if _bufs is None:
+                            _bufs = [torch.empty((512,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+                            self._qsa_chg_host_bufs = _bufs
+                        _b = _bufs[i]
+                        for _ci, _rv in enumerate(_chg):
+                            _b[_ci] = _rv
+                        _chg_t = _b[: len(_chg)]
+            if (
+                _lw is None
+                and os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "0") == "1"
+                and kv_lens is not None
+                and len(kv_lens) > 0
+            ):
+                _tpb = max(1, int(getattr(manager, "tokens_per_block", 32)))
+                _lw = ((int(max(kv_lens)) + 128 + _tpb - 1) // _tpb + 15) & ~15
             triton_qsa_copy_block_offsets(
                 host_block_offsets=manager.host_kv_cache_block_offsets,
                 block_offsets=block_offsets,
@@ -500,7 +538,11 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 qsa_pool=pool,
                 qsa_page_index_scale=scale,
                 qsa_role=QSA_KEY_ROLE_INDEX,
+                live_width=_lw,
+                col_start=_cs,
+                changed_seqs=_chg_t,
             )
+            _prev_rids[i] = _cur_rids
             keys[i] = key
             taken[i] = True
         self._steady_block_table_keys = tuple(keys)

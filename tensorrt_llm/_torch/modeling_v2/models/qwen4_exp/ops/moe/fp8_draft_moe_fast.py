@@ -330,19 +330,19 @@ def fp8_draft_moe_fast(
         m, int(local_expert_offset), st,
     )
     # Tight upper bound on live M-tiles for grid launch (at M=1536, ~41 live tiles; 160 handles up to 4x skew!)
-    grid_mt = min(max_mt, 256)
+    grid_mt = min(max_mt, 96)
     _fp8_draft_fc1_flat_k[(grid_mt, i_dim // 128)](
         xq, xsf, w1, s1, ws["tok_ids"], ws["tile_exp"], ws["tile_m0"], ws["tile_mcnt"], ws["num_mtiles"],
         ws["mid_q"], ws["mid_s"], m, H=h, I=i_dim, BM=bm, BN=128, BK=128,
-        EXACT_REQUANT_Y1=exact_requant_y1, num_warps=4, num_stages=3,
+        EXACT_REQUANT_Y1=exact_requant_y1, num_warps=4, num_stages=3, launch_pdl=True,
     )
     _fp8_draft_fc2_flat_k[(grid_mt, h // 128)](
         ws["mid_q"], ws["mid_s"], w2, s2, ws["tok_wts"], ws["tile_exp"], ws["tile_m0"], ws["tile_mcnt"], ws["num_mtiles"],
-        ws["fc2_out"], H=h, I=i_dim, BM=bm, BN=128, BK=128, num_warps=4, num_stages=3,
+        ws["fc2_out"], H=h, I=i_dim, BM=bm, BN=128, BK=128, num_warps=4, num_stages=3, launch_pdl=True,
     )
     out = torch.empty((m, h), dtype=torch.bfloat16, device=dev)
     _draft_finalize_bf16_k[(m, h // 512)](
         ws["fc2_out"], ws["tok_map"], ws["tok_cnt"], out,
-        m, H=h, MAX_K=top_k, BLOCK_H=512, num_warps=4,
+        m, H=h, MAX_K=top_k, BLOCK_H=512, num_warps=4, launch_pdl=True,
     )
     return out

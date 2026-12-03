@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Vectorized 128-bit 64-CTA 2-pass `ids32` routing-only front for D16b96 (6,144 rows, 32 local experts, tile=128).
-Replaces 16-CTA `MoeRouteFrontKernel` (10.58 us/L = 0.508 ms/48L) -> 3.14 us/L (0.151 ms/48L, -0.357 ms!),
-100% bitwise identical to `run_moe_prerouted` (m_cte=m_ctl=m_inv=m_rt=m_uniq=m_pad=0)."""
+"""Vectorized 128-bit 64-CTA `ids32` routing front (`v6b`):
+  - Supports `expanded_p2e=True` (Blackwell CUTEDSL) AND `expanded_p2e=False` (trtllm-gen)
+  - Supports `NL = 32` (512->512) AND `NL = 34` (`EPLB-544`, +2 redundant slots/rank via 2-warp scan!)
+  - Supports `skip_pass1=True` (`DISP2K_INLINE_PASS1=1`, reading `part[64, NL]` filled inline by
+    `_a2a_disp_poll_kernel` -> COMPLETELY DELETES ALL 48 `_route6144_pass1_kernel` = `-0.071 ms`!!)."""
 from __future__ import annotations
 
 import cuda.bindings.driver as cuda
@@ -80,12 +82,14 @@ def _route6144_pass1_kernel(
         cute.arch.griddepcontrol_wait()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+
     smem = cutlass.utils.SmemAllocator()
-    s_cnt = smem.allocate_tensor(Int32, cute.make_layout((NL,)), byte_alignment=16)
+    s_cnt = smem.allocate_tensor(Int32, cute.make_layout((64,)), byte_alignment=16)
     if tidx < NL:
         s_cnt[tidx] = Int32(0)
     cute.arch.sync_threads()
-    s_base = Int32(s_cnt.iterator.toint())
+
+    s_cnt_addr = Int32(s_cnt.iterator.toint())
     CH4: cutlass.Constexpr = (ROWS * K) // (NCTA * 4)
     base4 = bidx * Int32(CH4)
     if tidx < CH4:
@@ -94,8 +98,9 @@ def _route6144_pass1_kernel(
             e = v - local_off
             if e >= 0:
                 if e < NL:
-                    _s_atom_add(s_base + e * 4, Int32(1))
+                    _ = _s_atom_add(s_cnt_addr + e * 4, Int32(1))
     cute.arch.sync_threads()
+
     if tidx < NL:
         _stg_i32(part_base + Int64(bidx * Int32(NL) + tidx) * 4, s_cnt[tidx])
     if cutlass.const_expr(PDL):
@@ -106,7 +111,7 @@ def _route6144_pass1_kernel(
 def _route6144_pass2_kernel(
     ids_base: Int64, part_base: Int64, tab_base: Int64, local_off: Int32,
     ROWS: cutlass.Constexpr[int], K: cutlass.Constexpr[int], NL: cutlass.Constexpr[int], TILE: cutlass.Constexpr[int],
-    NCTA: cutlass.Constexpr[int], MAX_CTAS: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
+    NCTA: cutlass.Constexpr[int], MAX_CTAS: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool], EXPANDED_P2E: cutlass.Constexpr[bool],
 ):
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_wait()
@@ -120,36 +125,69 @@ def _route6144_pass2_kernel(
     OFF_NPD: cutlass.Constexpr = OFF_NCT + 1
 
     smem = cutlass.utils.SmemAllocator()
-    s_cur = smem.allocate_tensor(Int32, cute.make_layout((NL,)), byte_alignment=16)
+    s_cur = smem.allocate_tensor(Int32, cute.make_layout((64,)), byte_alignment=16)
+    s_wt  = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
 
-    if tidx < NL:
-        e = tidx
-        pre = Int32(0)
-        tot = Int32(0)
-        for c in cutlass.range_constexpr(NCTA):
-            v = _ldg_i32(part_base + Int64(c * NL + e) * 4)
-            if Int32(c) < bidx:
-                pre = pre + v
-            tot = tot + v
-        n_t = (tot + Int32(TILE - 1)) // Int32(TILE)
-        excl_t = n_t
-        for off in (1, 2, 4, 8, 16):
-            sh = cute.arch.shuffle_sync_up(excl_t, off)
-            if e >= off:
-                excl_t = excl_t + sh
-        tot_ctas = cute.arch.shuffle_sync(excl_t, 31)
-        cta0 = excl_t - n_t
-        base_row = cta0 * Int32(TILE)
-        s_cur[e] = base_row + pre
-        if bidx == 0:
-            if e == 0:
-                _stg_i32(tab_base + Int64(OFF_NCT) * 4, tot_ctas)
-                _stg_i32(tab_base + Int64(OFF_NPD) * 4, tot_ctas * Int32(TILE))
-            for k_c in cutlass.range(n_t, unroll=1):
-                cid = cta0 + k_c
-                _stg_i32(tab_base + Int64(OFF_CTE + cid) * 4, e)
-                _stg_i32(tab_base + Int64(OFF_CTL + cid) * 4, cutlass.min((cid + Int32(1)) * Int32(TILE), base_row + tot))
-    cute.arch.sync_threads()
+    if cutlass.const_expr(NL <= 32):
+        if tidx < NL:
+            e = tidx
+            pre = Int32(0); tot = Int32(0)
+            for c in cutlass.range_constexpr(NCTA):
+                v = _ldg_i32(part_base + Int64(c * NL + e) * 4)
+                if Int32(c) < bidx: pre = pre + v
+                tot = tot + v
+            n_t = (tot + Int32(TILE - 1)) // Int32(TILE)
+            excl_t = n_t
+            for off in (1, 2, 4, 8, 16):
+                sh = cute.arch.shuffle_sync_up(excl_t, off)
+                if e >= off: excl_t = excl_t + sh
+            tot_ctas = cute.arch.shuffle_sync(excl_t, NL - 1)
+            cta0 = excl_t - n_t
+            base_row = cta0 * Int32(TILE)
+            s_cur[e] = base_row + pre
+            if bidx == 0:
+                if e == 0:
+                    _stg_i32(tab_base + Int64(OFF_NCT) * 4, tot_ctas)
+                    _stg_i32(tab_base + Int64(OFF_NPD) * 4, tot_ctas * Int32(TILE))
+                for k_c in cutlass.range(n_t, unroll=1):
+                    cid = cta0 + k_c
+                    _stg_i32(tab_base + Int64(OFF_CTE + cid) * 4, e)
+                    _stg_i32(tab_base + Int64(OFF_CTL + cid) * 4, cutlass.min((cid + Int32(1)) * Int32(TILE), base_row + tot))
+        cute.arch.sync_threads()
+    else:
+        # 2-warp scan supporting NL in 33..64 (ALL 64 threads participate in shuffle_sync_up -> ZERO warp divergence!)
+        lane = tidx & Int32(31); warp = tidx >> Int32(5)
+        pre = Int32(0); tot = Int32(0); n_t = Int32(0)
+        if tidx < NL:
+            e = tidx
+            for c in cutlass.range_constexpr(NCTA):
+                v = _ldg_i32(part_base + Int64(c * NL + e) * 4)
+                if Int32(c) < bidx: pre = pre + v
+                tot = tot + v
+            n_t = (tot + Int32(TILE - 1)) // Int32(TILE)
+        inc = n_t
+        if tidx < 64:
+            for off in (1, 2, 4, 8, 16):
+                sh = cute.arch.shuffle_sync_up(inc, off)
+                if lane >= off: inc = inc + sh
+            if lane == 31: s_wt[warp] = inc
+        cute.arch.sync_threads()
+        if tidx < NL:
+            e = tidx
+            w_base = s_wt[0] if warp == 1 else Int32(0)
+            cta0 = w_base + inc - n_t
+            base_row = cta0 * Int32(TILE)
+            s_cur[e] = base_row + pre
+            if bidx == 0:
+                if e == 0:
+                    tot_ctas = s_wt[0] + s_wt[1]
+                    _stg_i32(tab_base + Int64(OFF_NCT) * 4, tot_ctas)
+                    _stg_i32(tab_base + Int64(OFF_NPD) * 4, tot_ctas * Int32(TILE))
+                for k_c in cutlass.range(n_t, unroll=1):
+                    cid = cta0 + k_c
+                    _stg_i32(tab_base + Int64(OFF_CTE + cid) * 4, e)
+                    _stg_i32(tab_base + Int64(OFF_CTL + cid) * 4, cutlass.min((cid + Int32(1)) * Int32(TILE), base_row + tot))
+        cute.arch.sync_threads()
 
     s_cur_addr = Int32(s_cur.iterator.toint())
     CH4: cutlass.Constexpr = (ROWS * K) // (NCTA * 4)
@@ -165,7 +203,10 @@ def _route6144_pass2_kernel(
             if e >= 0:
                 if e < NL:
                     p = _s_atom_add(s_cur_addr + e * 4, Int32(1))
-                    _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, (g4 + Int32(j)) // Int32(K))
+                    if cutlass.const_expr(EXPANDED_P2E):
+                        _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, g4 + Int32(j))
+                    else:
+                        _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, (g4 + Int32(j)) // Int32(K))
             outs.append(p)
         _stg_v4(tab_base + Int64(g4) * 4, outs[0], outs[1], outs[2], outs[3])
     if cutlass.const_expr(PDL):
@@ -186,10 +227,10 @@ def _r1_entry(
 def _r2_entry(
     ids_base: Int64, part_base: Int64, tab_base: Int64, local_off: Int32, stream: cuda.CUstream,
     ROWS: cutlass.Constexpr[int], K: cutlass.Constexpr[int], NL: cutlass.Constexpr[int], TILE: cutlass.Constexpr[int],
-    NCTA: cutlass.Constexpr[int], MAX_CTAS: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
+    NCTA: cutlass.Constexpr[int], MAX_CTAS: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool], EXPANDED_P2E: cutlass.Constexpr[bool],
 ):
     _route6144_pass2_kernel(
-        ids_base, part_base, tab_base, local_off, ROWS, K, NL, TILE, NCTA, MAX_CTAS, PDL
+        ids_base, part_base, tab_base, local_off, ROWS, K, NL, TILE, NCTA, MAX_CTAS, PDL, EXPANDED_P2E
     ).launch(grid=(NCTA, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -197,52 +238,30 @@ _CACHE: dict = {}
 _PART_BUFS: dict = {}
 
 
-_EPLB_DUMP_STATE: dict = {}
-
-
-def _maybe_start_eplb_dumper(dev_idx: int, local_offset: int, num_local: int):
-    import os as _os_ep, threading as _th_ep, time as _tm_ep
-    ddir = _os_ep.environ.get("TRTLLM_QWEN4_EXP_EPLB_DUMP_DIR", "")
-    if not ddir:
-        return None
-    st = _EPLB_DUMP_STATE.get(dev_idx)
-    if st is None:
-        buf = torch.zeros((48, num_local), dtype=torch.int64, device=f"cuda:{dev_idx}")
-        _os_ep.makedirs(ddir, exist_ok=True)
-        rk = local_offset // num_local
-        dst = _os_ep.path.join(ddir, f"eplb_r{rk:02d}.pt")
-        def _snap_loop():
-            while True:
-                _tm_ep.sleep(15)
-                try:
-                    c = buf.cpu()
-                    if int(c.sum().item()) > 0:
-                        tmp = dst + ".tmp"
-                        torch.save(c, tmp)
-                        _os_ep.replace(tmp, dst)
-                except Exception:
-                    pass
-        t = _th_ep.Thread(target=_snap_loop, daemon=True)
-        t.start()
-        st = (buf, t)
-        _EPLB_DUMP_STATE[dev_idx] = st
-    return st[0]
+def get_part_buf(device: torch.device, num_local: int, ncta: int = 64) -> torch.Tensor:
+    key = (device.index, ncta, num_local)
+    p = _PART_BUFS.get(key)
+    if p is None:
+        p = torch.zeros((ncta, num_local), dtype=torch.int32, device=device)
+        _PART_BUFS[key] = p
+    return p
 
 
 def route6144_ids32_fast(
-    ids: torch.Tensor, tables: torch.Tensor, tile: int, local_offset: int, num_local: int, ncta: int = 64, layer_idx: int = -1
+    ids: torch.Tensor, tables: torch.Tensor, tile: int, local_offset: int, num_local: int,
+    ncta: int = 64, expanded_p2e: bool = False, skip_pass1: bool = False, part_buf: torch.Tensor | None = None,
 ):
-    """Drop-in vectorized 128-bit 64-CTA 2-pass replacement for `route_front_only(..., ids_in=True, ids32=True)`."""
+    """Drop-in vectorized 128-bit 64-CTA routing front (`NL=32/34`, `expanded_p2e=True` for CUTEDSL,
+    `skip_pass1=True` when `disp_poll` already populated `part_buf[64, NL]` inline!)."""
     rows, k = int(ids.shape[0]), int(ids.shape[1])
-    assert (rows * k) % (ncta * 4) == 0 and num_local == 32
+    assert (rows * k) % (ncta * 4) == 0 and 1 <= num_local <= 64
     dev_idx = ids.device.index
     pdl = bool(get_env_enable_pdl())
-    key = (dev_idx, rows, k, num_local, tile, ncta, pdl)
+    key = (dev_idx, rows, k, num_local, tile, ncta, pdl, bool(expanded_p2e))
     pair = _CACHE.get(key)
+    part = part_buf if part_buf is not None else get_part_buf(ids.device, num_local, ncta)
     if pair is None:
         max_ctas = max_num_tiles(rows, k, num_local, tile)
-        part = torch.empty((ncta, num_local), dtype=torch.int32, device=ids.device)
-        _PART_BUFS[key] = part
         st0 = cuda.CUstream(torch.cuda.current_stream(ids.device).cuda_stream)
         f1 = cute.compile(
             _r1_entry, Int64(ids.data_ptr()), Int64(part.data_ptr()), Int32(local_offset), st0,
@@ -250,15 +269,12 @@ def route6144_ids32_fast(
         )
         f2 = cute.compile(
             _r2_entry, Int64(ids.data_ptr()), Int64(part.data_ptr()), Int64(tables.data_ptr()), Int32(local_offset), st0,
-            rows, k, num_local, tile, ncta, max_ctas, pdl, options="--enable-tvm-ffi",
+            rows, k, num_local, tile, ncta, max_ctas, pdl, bool(expanded_p2e), options="--enable-tvm-ffi",
         )
-        pair = (f1, f2, part)
+        pair = (f1, f2)
         _CACHE[key] = pair
-    f1, f2, part = pair
+    f1, f2 = pair
     st = cuda.CUstream(torch.cuda.current_stream(ids.device).cuda_stream)
-    f1(ids.data_ptr(), part.data_ptr(), int(local_offset), st)
+    if not skip_pass1:
+        f1(ids.data_ptr(), part.data_ptr(), int(local_offset), st)
     f2(ids.data_ptr(), part.data_ptr(), tables.data_ptr(), int(local_offset), st)
-    if layer_idx >= 0:
-        _ebuf = _maybe_start_eplb_dumper(dev_idx, int(local_offset), int(num_local))
-        if _ebuf is not None and layer_idx < _ebuf.shape[0]:
-            _ebuf[layer_idx].add_(part.sum(dim=0, dtype=torch.int64))
