@@ -61,6 +61,7 @@ l0_a10:
   - unittest/others/test_import_cuda_context.py
   - unittest/others/test_lora_manager.py
   - unittest/others/test_tracing.py
+  - unittest/others/test_transformers_serialization.py
   - unittest/grpc/test_grpc_optional.py
   - unittest/grpc/smg/test_smg.py
   # OpenEngine capability conformance needs real loaded models: a stub would

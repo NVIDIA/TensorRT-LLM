@@ -327,6 +327,40 @@ def test_encoder_replay_with_context_logits(has_workspace: bool, has_processor: 
 
 
 @pytest.mark.cpu_only
+def test_full_context_logits_mixed_with_decode() -> None:
+    """Only B requests prompt scores. A and B both occupy their full token spans."""
+    engine, _, resources, _, _ = _make_decoder_runner(None)
+    engine._model.returns_full_context_logits = True
+    a, b, c = _make_request_stub(1, 3), _make_request_stub(2, 2), _make_request_stub(3)
+    for request in (a, b):
+        request.context_current_position = 0
+        request.context_remaining_length = request.context_chunk_size = request.py_prompt_len
+        request.py_result = Mock()
+    b.py_return_context_logits = b.py_context_logits_explicit = True
+    b.prepopulated_prompt_len = 0
+    b.py_prompt_logprobs = None
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [a, b]
+    batch.generation_requests = [c]
+
+    raw = torch.tensor(
+        [[8, 0, 0], [0, 7, 1], [1, 6, 0], [9, 1, 0], [0, 8, 2], [1, 0, 10]], dtype=torch.float32
+    )
+    engine._forward_step.return_value = {"logits": raw}
+    with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
+        outputs = engine.forward(
+            ScheduledInputs(batch=batch, gather_context_logits=True), resource_manager=resources
+        )
+
+    a.py_result.append_context_logits.assert_not_called()
+    b.py_result.append_context_logits.assert_called_once()
+    torch.testing.assert_close(b.py_result.append_context_logits.call_args.args[0], raw[3:5])
+    assert outputs["context_logits_handled"]
+    torch.testing.assert_close(outputs["logits"], raw[[2, 4, 5]])
+    assert outputs["logits"][-1].argmax().item() == 2
+
+
+@pytest.mark.cpu_only
 class DecoderGraphForwardTestCase(unittest.TestCase):
     def test_ced_final_context_cannot_promote_to_decode_graph(self) -> None:
         key = KeyType(batch_size=1, draft_len=0)

@@ -1029,6 +1029,68 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ({"mode": "per_layer_dynamic", "num_slots": 320, "layer_updates_per_iter": 1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 9}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "private"}, False),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 1,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            False,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 16,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 17,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            False,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "planner": "halo_q",
+                "auxiliary_sms": 9,
+            },
+            False,
+        ),
+        # HALO-R keeps per-layer helper slots resident too, which is the default.
+        ({"mode": "per_layer_dynamic", "num_slots": 320, "planner": "halo_r"}, True),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "helper_slot_mode": "per_layer_resident",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        ({"mode": "per_layer_dynamic", "num_slots": 320, "planner": "halo_m"}, False),
+        # The planner is a per-layer dynamic field; standard EPLB rejects it.
+        ({"num_slots": 320, "planner": "halo_r"}, False),
         ({"mode": "dynamic", "num_slots": 320}, False),
         ({"num_slots": 288, "warmup_placement": _WARMUP_PLACEMENT}, True),
         (
@@ -1078,6 +1140,23 @@ def test_load_balancer_schema_matches_runtime(
     else:
         with pytest.raises(ValueError):
             MoeConfig(load_balancer=load_balancer)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize("planner", ["halo_q", "halo_r"])
+def test_load_balancer_schema_defaults_match_runtime(
+    schemas: dict[str, dict], filename: str, planner: str
+) -> None:
+    """An editor completes the defaults that the runtime resolves for each planner."""
+    from tensorrt_llm.llmapi.llm_args import MoePerLayerDynamicLoadBalancerConfig
+
+    definition = schemas[filename]["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__]
+    runtime = MoePerLayerDynamicLoadBalancerConfig(num_slots=320, planner=planner)
+    for field in ("auxiliary_sms", "helper_slot_mode"):
+        default = definition["properties"][field]["default"]
+        if planner == "halo_r":
+            default = definition["then"]["properties"][field]["default"]
+        assert default == getattr(runtime, field), field
 
 
 @pytest.mark.parametrize(
@@ -1754,6 +1833,24 @@ def test_per_layer_dynamic_eplb_prefill_schema(
         **options,
     }
     config = {name: value for name, value in config.items() if value is not None}
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(("planner", "valid"), [("halo_r", True), ("halo_q", False), (None, False)])
+def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planners(
+    schemas: dict[str, dict], planner: str | None, valid: bool
+) -> None:
+    """Only a planner that joins the parent MoE graph needs the 8192 bucket and attention DP."""
+    load_balancer = {"mode": "per_layer_dynamic", "num_slots": 320}
+    if planner is not None:
+        load_balancer["planner"] = planner
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [4096],
+        "enable_attention_dp": False,
+    }
     errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
 

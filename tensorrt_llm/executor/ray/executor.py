@@ -42,11 +42,10 @@ from tensorrt_llm.logger import logger
 from ...llmapi._load_balance_env import uses_collective_shutdown
 from ...llmapi.utils import logger_debug
 from ..executor import GenerationExecutor
-from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
 from ..result import GenerationResult
 from ..rpc_proxy_mixin import RpcExecutorMixin
-from ..utils import EngineDeadError, RequestError
+from ..utils import EngineDeadError, PostprocWorkerConfig, RequestError
 from .gpu_worker import RayGPUWorker, RayWorkerWrapper
 
 __all__ = [

@@ -3471,14 +3471,27 @@ def test_megamoe_cutedsl_init_raises_bootstrap_failure(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
         PerLayerDynamicMoeLoadBalancer,
-        planner,
     )
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import arena as arena_module
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+        PER_LAYER_DYNAMIC_PLANNERS,
+    )
 
+    # The manager reads HALO-Q's group builder from the registry when it is built.
+    builder = MagicMock(
+        return_value=SimpleNamespace(
+            home_experts=4, helper_slots=2, forget_helper_residency=MagicMock()
+        )
+    )
+    monkeypatch.setitem(
+        PER_LAYER_DYNAMIC_PLANNERS,
+        "halo_q",
+        dataclasses.replace(PER_LAYER_DYNAMIC_PLANNERS["halo_q"], build_group=builder),
+    )
     config = SimpleNamespace(
         num_slots=24,
         auxiliary_sms=8,
@@ -3543,12 +3556,6 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
         "assert_live_weight_aliases",
         (assert_aliases),
     )
-    builder = MagicMock(return_value=SimpleNamespace(home_experts=4, helper_slots=2))
-    monkeypatch.setattr(
-        planner,
-        "build_rebalance_slot_scheduler_group",
-        (builder),
-    )
 
     moe.cache_derived_state()
     moe.cache_derived_state()
@@ -3567,6 +3574,8 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
         max_tokens_per_rank=128,
         layer_idx=5,
     )
+    # The second call rebinds the built producer, which resets its helper residency.
+    builder.return_value.forget_helper_residency.assert_called_once_with()
 
 
 @pytest.mark.cpu_only
@@ -7921,8 +7930,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 
 
 # =====================================================================
-# TRTLLM-Gen shared-expert fusion (migrated from deprecated
-# tests/unittest/_torch/moe/kernels/serial/test_moe.py::TestMoeFP8 fusion coverage)
+# TRTLLM-Gen shared-expert fusion
 # =====================================================================
 # TRTLLMGenFusedMoE can fold n_shared_experts into the routed grouped GEMM as
 # always-selected experts (opt-in via TLLM_MOE_ENABLE_SHARED_EXPERT_FUSION=1;
@@ -7930,8 +7938,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 # experts occupy trailing weight slots [num_experts, num_experts+n_fused) and
 # receive routing weight 1.0, applied after routed_scaling_factor.
 
-# (num_experts, n_group, topk_group, top_k, n_fused) — shapes taken from the
-# deprecated thop test's expert_info parametrization (n_fused > 0 variants).
+# (num_experts, n_group, topk_group, top_k, n_fused)
 FUSED_SHARED_EXPERT_INFOS = [
     (32, 8, 4, 8, 1),
     (256, 8, 4, 8, 2),
