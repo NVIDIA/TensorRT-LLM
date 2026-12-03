@@ -558,11 +558,21 @@ class FaultTolerantMoeLoadBalancer(MoeLoadBalancer):
             )
 
     def shutdown(self, local_safe: bool = True) -> bool:
-        """Release only this rank's resources. Other ranks on its node may have failed."""
+        """Release only this rank's resources. Other ranks on its node may have failed.
+
+        Args:
+            local_safe: Whether every kernel this rank launched can finish. If not, release nothing
+                and return False.
+        """
         if self.is_shutdown:
             return True
         if not local_safe or self.in_iter:
             return False
+        # A forward that ended before handing a layer back to the CPU leaves the EPLB worker waiting
+        # for that layer, and the C++ shutdown joins the worker. Without an iteration there is
+        # nothing to abandon, and the model may not be finalized, which abandon_iterations needs.
+        if self.iter_id > 0:
+            self.abandon_iterations()
         # The C++ shutdown waits for the weight updates in flight. Those read the host weights.
         self.load_balancer_impl.shutdown()
         for layer in self.single_layer_load_balancers:

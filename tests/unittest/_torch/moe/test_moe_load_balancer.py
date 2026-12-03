@@ -4,6 +4,7 @@
 import functools
 import gc
 import os
+import threading
 import unittest
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -947,6 +948,45 @@ def test_release_skips_empty_active_slot(monkeypatch):
         assert spare_slot_bytes_to_back(layer, [3]) > 0
     finally:
         balancer.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_shutdown_after_interrupted_forward(monkeypatch):
+    """Shut down after a forward that never handed its MoE layer back to the CPU."""
+    monkeypatch.setenv("TLLM_HOST_ACCESSIBLE_ALLOW_MANAGED_FALLBACK", "1")
+    # One rank, so no failure is recoverable and the layer gets no spare slots.
+    monkeypatch.setattr(EplbExpertRestore, "_rank_nodes", lambda self: [0])
+    torch.cuda.set_device(0)
+
+    def online_balancer(name):
+        return FaultTolerantMoeLoadBalancer(
+            0,
+            1,
+            1,
+            shared_memory_base_name=f"test_{name}_{os.getpid()}",
+            mapping=None)
+
+    # Before finalize_model no iteration ran, and shutdown abandons none:
+    # abandon_iterations rejects a model that is not finalized.
+    assert online_balancer("unfinalized").shutdown()
+
+    balancer = online_balancer("interrupted")
+    balancer.set_use_gpu_memcpy(True)
+    layer = balancer.add_layer(2, 1, 2)
+    layer.set_initial_weight_assignments([0, 1])
+    balancer.finalize_model()
+    # A rank failure stopped the forward before its MoE layer, so the EPLB
+    # worker still waits for the layer.
+    with MoeLoadBalancerIterContext(balancer, True, True):
+        pass
+    # In a daemon thread, so that a shutdown that never returns fails the test
+    # instead of hanging it.
+    shut_down = []
+    thread = threading.Thread(
+        target=lambda: shut_down.append(balancer.shutdown()), daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    assert shut_down == [True], "shutdown waits for the layer"
 
 
 _EXPERTS, _HIDDEN, _INTERMEDIATE = 4, 2048, 2048
