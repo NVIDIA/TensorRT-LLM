@@ -453,7 +453,7 @@ def test_release_keeps_filled_spare_slots_during_update(monkeypatch):
 
 
 def test_restore_reads_no_placement_while_an_update_may_swap_it(monkeypatch):
-    """Refuse even a restore that changes nothing before reading the placement an update swaps."""
+    """Refuse to read the placement an update swaps, even in a restore that changes nothing."""
     load_balancer, layer = _online_balancer(monkeypatch, _ONLINE)
     restore = load_balancer.expert_restore
     # Every rank is active and keeps its experts, so the plan loads no slot.
@@ -464,6 +464,8 @@ def test_restore_reads_no_placement_while_an_update_may_swap_it(monkeypatch):
     )
     old_rank_expert_ids = layer.single_layer_load_balancer_impl.get_old_rank_expert_ids
     old_rank_expert_ids.reset_mock()
+    with pytest.raises(RuntimeError, match="abandonIterations"):
+        restore.current_placement()
     with pytest.raises(RuntimeError, match="abandonIterations"):
         restore.restore_lost_experts(plan)
     old_rank_expert_ids.assert_not_called()

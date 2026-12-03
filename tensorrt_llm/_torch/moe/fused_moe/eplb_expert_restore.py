@@ -298,7 +298,14 @@ class EplbExpertRestore:
         return list(node_ranks.values()) + [[rank] for rank in rank_0_node[1:]]
 
     def current_placement(self) -> list[tuple[int, list[list[int]]]]:
-        """Return each layer's expert count and placement as this rank sees it."""
+        """Return each layer's expert count and placement as this rank sees it.
+
+        Raises:
+            RuntimeError: An iteration is active, or the online EPLB worker may still swap the
+                placement.
+        """
+        # No EPLB weight update may swap the placement while it is read.
+        self.balancer.load_balancer_impl.check_slots_writable()
         return [
             (layer.expert_count, self._placement_view(i, layer).tolist())
             for i, layer in enumerate(self.balancer.single_layer_load_balancers)

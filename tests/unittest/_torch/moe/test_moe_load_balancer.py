@@ -757,9 +757,13 @@ def test_lost_expert_restored_into_spare_slot(monkeypatch,
 
         if layer_updates_per_iter:
             # A rank failure stopped the forward before its MoE layer, so the
-            # EPLB worker still waits for the layer. A restore writes no slot.
+            # EPLB worker still waits for the layer. The placement it may swap
+            # cannot be read, and a restore writes no slot.
             with MoeLoadBalancerIterContext(balancer, True, True):
                 pass
+            with pytest.raises(RuntimeError,
+                               match="abandonIterations|iterations are queued"):
+                balancer.expert_restore.current_placement()
             early = balancer.expert_restore.plan_expert_restore(
                 [True, False], [layer.get_old_rank_expert_ids()])
             spare = {name: weights[name][3].clone() for name in slot_elements}
