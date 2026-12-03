@@ -18,7 +18,10 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import tempfile
 from collections.abc import Iterable, Mapping, Set
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Optional
 
@@ -560,3 +563,41 @@ def merge_databases(
         connection.close()
         output.unlink(missing_ok=True)
         raise
+
+
+def _merge_shard(inputs: list[Path], output: Path) -> None:
+    merge_databases(inputs, output, query_indexes=False).close()
+
+
+def merge_databases_parallel(
+    inputs: Iterable[str | os.PathLike[str]],
+    output_path: str | os.PathLike[str],
+    *,
+    workers: int = 1,
+    query_indexes: bool = True,
+) -> sqlite3.Connection:
+    """Optionally reduce independent shards before merging their compact results."""
+    if workers < 1:
+        raise ValueError("merge workers must be positive")
+    paths = [Path(path).resolve() for path in inputs]
+    output = Path(output_path).resolve()
+    if output in paths:
+        raise ValueError(f"output database is also an input: {output}")
+    workers = min(workers, len(paths))
+    if workers <= 1:
+        return merge_databases(paths, output, query_indexes=query_indexes)
+
+    # Large coordinator snapshots contain more work than small worker snapshots.
+    shards: list[list[Path]] = [[] for _ in range(workers)]
+    sizes = [0] * workers
+    for path in sorted(paths, key=lambda path: path.stat().st_size, reverse=True):
+        index = min(range(workers), key=lambda index: sizes[index])
+        shards[index].append(path)
+        sizes[index] += path.stat().st_size
+
+    with tempfile.TemporaryDirectory(prefix="cbts_merge_", dir=output.parent) as temporary:
+        partials = [Path(temporary) / f"shard-{index}.sqlite" for index in range(workers)]
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+            # Consume every result so a failed shard cannot produce a partial artifact.
+            list(pool.map(_merge_shard, shards, partials))
+        return merge_databases(partials, output, query_indexes=query_indexes)

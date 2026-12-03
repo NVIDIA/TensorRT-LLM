@@ -14,6 +14,41 @@ number of distinct functions entered rather than with lines executed.
 `COLLECTION.md` describes the data model and its blind spots; `../selection/SELECTION.md`
 covers how the consumer uses the result.
 
+## Post-merge artifact stages
+
+After collecting test results, the pipeline runs the rerun report and coverage tasks in parallel.
+AI failure analysis runs after those tasks, keeping its synchronous shared-library request outside
+their timeout windows.
+
+Coverage first merges **all** collected inputs, computes the source coverage rate, and uploads
+`cbts-coverage/cbts_touchmap.tar.gz` containing `cbts_touchmap.sqlite`. The subsequent report stage
+opens that DB read-only and uploads the existing `cbts_pystart_report.tar.gz` bundle containing the
+same DB and `cbts_report/`. Each coverage stage has its own ten-minute timeout. A report failure
+does not remove or rewrite the already published DB. The x86/SBSA early artifacts and selector
+lookup remain unchanged. Coverage archives stream through `gzip -1`.
+
+Both Python and Groovy log `CBTS coverage timing: phase=... seconds=...`, separating merge,
+indexes, source definitions, HTML, packing, and uploads. Compare the same retained inputs, source
+revision, CPU allocation, and compression level when evaluating a change.
+
+To render a DB without repeating the merge:
+
+```bash
+export PYTHONPATH=jenkins/scripts/cbts
+python3 -m cbts.command coverage collection pystart-report \
+  --input-sqlite=cbts_touchmap.sqlite --out-dir=cbts_report
+```
+
+For a hierarchical-merge experiment, pass `--merge-workers=2` when creating a DB, or set
+`CBTS_COVERAGE_MERGE_WORKERS=2` in the Jenkins build environment. The default is `1` (serial).
+The collection pod has two CPUs; compare one and two workers before enabling parallel reduction.
+Workers reduce balanced input shards without query indexes, then the parent unions the intermediate
+compact DBs and creates indexes once. Temporary intermediates are deleted on success or failure;
+any failed shard prevents publication. Compare logical touches, process identities, outcomes,
+taints, and diagnostics, since integer IDs and SQLite bytes can differ between merge orders.
+Use every original input, including later-stage data: the early architecture pair alone does not
+replace the final input set.
+
 ## Files
 
 This package (`cbts.coverage.collection`) holds the library code; the two files Python's `site`
