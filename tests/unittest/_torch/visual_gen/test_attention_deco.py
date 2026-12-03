@@ -418,14 +418,19 @@ def test_deco_mask_holes_follow_the_valid_prefix(require_deco_kernels, kernel_in
     attn = _backend(heads, DeCoQuantAttentionConfig())
     lengths = torch.tensor([1200, 350], device=device)
     prefix = torch.arange(seq_len, device=device) < lengths[:, None]
-    for x in (q, k, v):
-        x.masked_fill_(~prefix[:, :, None, None], float("nan"))
     holes = prefix.clone()
     holes[:, 8:24] = False
     holes[:, -16:] = True
     tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     tags[:64] = 1
     tags[-16:] = 2
+    if tagged:
+        # The standalone Gram reads the actual mask bits, including the disjoint audio rows.
+        raw_grams = deco_attention.modality_grams(q, k, tags, holes, q_rows=seq_len, k_rows=seq_len)
+        reference = _all_rows_modality_grams(q, k, tags, holes)
+        torch.testing.assert_close(raw_grams.double(), reference, rtol=2e-5, atol=2e-6)
+    for x in (q, k, v):
+        x.masked_fill_(~prefix[:, :, None, None], float("nan"))
     kwargs = {"token_tags": tags} if tagged else {}
     expected = attn.forward(q, k, v, key_padding_mask=prefix, **kwargs)
     expected_rows, _, expected_grams = kernel_inputs[-1]
@@ -1442,6 +1447,38 @@ def _all_rows_modality_grams(
     return torch.stack(grams)
 
 
+def test_deco_h3_visual_sampling_boundary(require_deco_kernels) -> None:
+    """Each H3 sample takes its visual budget after masking, and includes all text/audio rows."""
+    device = require_deco_kernels()
+    seq_len, text, audio = 73512, 126, 810
+    budget = seq_len // 64
+    tags = torch.zeros(seq_len, device=device, dtype=torch.int32)
+    tags[:text] = 1
+    tags[text : text + audio] = 2
+    # Zero-based rows of the 1,148th through 1,150th visual picks in the H3 L10/S4 hash order.
+    last_q, last_k, next_visual = 49001, 40059, 45799
+    q = torch.zeros((2, seq_len, 3, HEAD_DIM), device=device, dtype=torch.bfloat16)[:, :, :2]
+    q[:, last_q, 0, 0] = 16
+    q[:, last_k, 0, 0] = 32
+    q[:, next_visual, 0, 0] = 64
+    q[:, text - 1, 0, 1] = 16
+    q[:, text + audio - 1, 0, 1] = 32
+    q[:, :, 1] = 2 * q[:, :, 0]
+    # Q is a projection slice; K is stored head-major and takes one additional visual token.
+    k = q.transpose(1, 2).contiguous().transpose(1, 2)
+    mask = torch.ones((2, seq_len), device=device, dtype=torch.bool)
+    mask[1, last_q] = False
+    grams = deco_attention.modality_grams(q, k, tags, mask, q_rows=budget, k_rows=budget + 1)
+    # In sample 1 the hole moves Q's last pick to last_k, and K's to next_visual.
+    expected = torch.zeros((2, 2, HEAD_DIM, HEAD_DIM), device=device)
+    expected[0, 0, 0, 0] = 0.7 * 16**2 / budget
+    expected[0, 1, 0, 0] = 0.7 * 32**2 / budget
+    expected[1, 0, 0, 0] = 0.7 * (16**2 + 32**2) / (budget + 1)
+    expected[1, 1, 0, 0] = 0.7 * (32**2 + 64**2) / (budget + 1)
+    expected[:, :, 1, 1] = 0.3 * (16**2 + 32**2) / (text + audio)
+    torch.testing.assert_close(grams, torch.stack((expected, 4 * expected), dim=2))
+
+
 @pytest.mark.parametrize("bases", ["separate", "shared"])
 def test_deco_tagged_bases_against_fp64_grams(require_deco_kernels, kernel_inputs, bases) -> None:
     """Packed text and audio contribute a fixed 30% of each Gram. Prefixes with one modality
@@ -1542,6 +1579,7 @@ def test_deco_cuda_graph_with_a_key_padding_mask(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         graph_out = attn.forward(q, k, v, token_tags=token_tags, key_padding_mask=key_padding_mask)
+    captured_grams = kernel_inputs[-1][2]
 
     new_q, new_k, new_v = _random_qkv(batch_size, seq_len, num_heads, device, seed=1)
     audio_first = torch.zeros_like(token_tags)
@@ -1563,6 +1601,7 @@ def test_deco_cuda_graph_with_a_key_padding_mask(
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(graph_out, expected)
+        assert torch.equal(captured_grams, kernel_inputs[-1][2])
 
 
 @pytest.mark.parametrize("v_dtype", [None, *V_DTYPES], ids=["native", *V_DTYPES])
