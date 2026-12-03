@@ -1637,12 +1637,12 @@ class DecoderInputPreparer:
         Every attention-CP rank packs the whole group batch, so per-token Python
         lists dominate its input preparation. Only a text-only pass of context
         requests takes the arrays: the other stages extend the lists and index
-        into them.
+        into them. A DSpark context worker's drafter adds no draft tokens to it.
         """
         context_requests = scheduled_requests.context_requests
         return (
             self._config.enable_attention_cp
-            and not self._config.is_spec_decode
+            and (not self._config.is_spec_decode or self._dspark_context_worker)
             and not host.use_mrope
             and host.context_prompt_lookahead is None
             and bool(context_requests)

@@ -1079,6 +1079,39 @@ def test_attention_cp_rejects_unsupported_features(kwargs, match):
 
 
 @pytest.mark.cpu_only
+def test_attention_cp_accepts_dspark_only_on_context_workers(
+        tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "text_config": {
+            "dspark_target_layer_ids": [37, 38, 39],
+            "dspark_noise_token_id": 0,
+            "dspark_markov_rank": 256,
+        }
+    }),
+                                          encoding="utf-8")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {
+            "mtp.0.attn.wkv.weight": "model.safetensors"
+        }}),
+                                                           encoding="utf-8")
+
+    def make_args():
+        return TorchLlmArgs(model="/tmp/dummy_model",
+                            skip_tokenizer_init=True,
+                            tensor_parallel_size=2,
+                            enable_attention_cp=True,
+                            cuda_graph_config=None,
+                            speculative_config=DSparkDecodingConfig(
+                                max_draft_len=5, speculative_model=tmp_path))
+
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    with pytest.raises(ValueError, match="speculative_config"):
+        make_args()
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert make_args().speculative_config.draft_is_embedded_in_target
+
+
+@pytest.mark.cpu_only
 def test_attention_cp_config_requires_enable_attention_cp():
     with pytest.raises(ValueError, match="requires enable_attention_cp"):
         TorchLlmArgs(model=llama_model_path,

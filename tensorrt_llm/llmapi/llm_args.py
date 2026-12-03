@@ -10761,7 +10761,14 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_attention_cp(self) -> 'TorchLlmArgs':
-        """Reject features that attention context parallelism does not support yet."""
+        """Reject features that attention context parallelism does not support yet.
+
+        A disaggregated context worker may keep an embedded DSpark drafter, which
+        only seeds the prompt's draft KV there.
+        """
+        from tensorrt_llm._torch.configs.deepseek_v41 import \
+            disagg_context_draft_kv_only_enabled
+
         if not self.enable_attention_cp:
             if self.attention_cp_config is not None:
                 raise ValueError(
@@ -10771,7 +10778,8 @@ class TorchLlmArgs(BaseLlmArgs):
             "enable_attention_dp":
             self.enable_attention_dp,
             "speculative_config":
-            self.speculative_config is not None,
+            self.speculative_config is not None and
+            not disagg_context_draft_kv_only_enabled(self.speculative_config),
             "cuda_graph_config":
             self.cuda_graph_config is not None,
             "torch_compile_config":

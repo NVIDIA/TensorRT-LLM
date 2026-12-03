@@ -2291,6 +2291,14 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         """The target logits the worker verifies, and whether they are this rank's vocabulary
         columns, which the worker samples without the head's gather."""
         gather_ids = spec_metadata.gather_ids
+        plan = getattr(attn_metadata, "attention_cp_plan", None)
+        if plan is not None:
+            if gather_ids.shape[0] != plan.num_requests:
+                raise ValueError(
+                    "Attention context parallelism verifies one row per request"
+                )
+            return self.logits_processor.forward(hidden_states, self.lm_head,
+                                                 attn_metadata, False), False
         if (spec_metadata.skip_verify_row_gather
                 and attn_metadata.num_contexts == 0
                 and gather_ids.shape[0] == hidden_states.shape[0]):

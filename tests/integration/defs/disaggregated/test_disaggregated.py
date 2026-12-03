@@ -3334,7 +3334,7 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
 def test_disaggregated_deepseek_v41_gsm8k_ctxcep2_gendp4(
         llm_venv, model_path, tmp_path) -> None:
-    """Check GSM8K accuracy and NIXL handoff from an attention-CP2 context worker without DSpark."""
+    """Check GSM8K accuracy, DSpark AL, and NIXL handoff from an attention-CP2 context worker."""
     _run_deepseek_v41_gsm8k(llm_venv,
                             model_path,
                             tmp_path,
@@ -3392,8 +3392,6 @@ def _run_deepseek_v41_gsm8k(llm_venv,
             enable_attention_dp=False,
             enable_attention_cp=True,
             attention_cp_config={"min_split_tokens": 256})
-        for role in ("context_servers", "generation_servers"):
-            config[role]["speculative_config"] = None
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
@@ -3421,8 +3419,7 @@ def _run_deepseek_v41_gsm8k(llm_venv,
                                   tmp_path,
                                   metrics_dir=metrics_dir,
                                   transfer_dir=transfer_dir,
-                                  attention_dp=attention_dp,
-                                  dspark=not ctx_attention_cp_size)
+                                  attention_dp=attention_dp)
         assert not build_worker_diag(ctx_workers + gen_workers, server)
         for worker in ctx_workers + gen_workers:
             with open(worker.log_path) as log:
@@ -3438,15 +3435,9 @@ def _run_deepseek_v41_gsm8k(llm_venv,
         terminate(*ctx_workers, *gen_workers, server)
 
 
-def _check_deepseek_v41_gsm8k(server_url: str,
-                              model_dir: str,
-                              tokenizer,
-                              tmp_path,
-                              *,
-                              metrics_dir: str,
-                              transfer_dir: str,
-                              attention_dp: bool,
-                              dspark: bool = True) -> set[str]:
+def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
+                              tmp_path, *, metrics_dir: str, transfer_dir: str,
+                              attention_dp: bool) -> set[str]:
     """Apply the same accuracy and handoff gates to local or multinode workers."""
     from defs.deepseek_v41_gsm8k import evaluate_gsm8k_server
     from defs.deepseek_v41_serving import MAX_NUM_TOKENS, build_smoke_cases
@@ -3477,11 +3468,7 @@ def _check_deepseek_v41_gsm8k(server_url: str,
                     assert usage["prompt_tokens"] > 4096 > MAX_NUM_TOKENS, usage
                 outputs.append(text)
             assert outputs[0] == outputs[1], (case.name, outputs)
-    evaluate_gsm8k_server(server_url,
-                          model_dir,
-                          tokenizer,
-                          tmp_path / "gsm8k",
-                          dspark=dspark)
+    evaluate_gsm8k_server(server_url, model_dir, tokenizer, tmp_path / "gsm8k")
     return seen_ids
 
 
@@ -3511,6 +3498,10 @@ def test_disaggregated_deepseek_v41_long_context_ctxcep2_gendp4(
         config[role] = model_kwargs(tp_size, attention_dp=True) | {
             "num_instances": 1,
             "max_seq_len": LONG_CONTEXT_MAX_SEQ_LEN,
+            "speculative_config": {
+                "decoding_type": "DSpark",
+                "max_draft_len": 5,
+            },
             "cache_transceiver_config": {
                 "backend": "NIXL",
                 "transceiver_runtime": "PYTHON",
@@ -3524,7 +3515,6 @@ def test_disaggregated_deepseek_v41_long_context_ctxcep2_gendp4(
     ctx = config["context_servers"]
     ctx.update(cuda_graph_config=None,
                disable_overlap_scheduler=True,
-               speculative_config=None,
                max_num_tokens=16384)
     # Repeated prompts and later turns must hit the context worker's prefix cache.
     ctx["kv_cache_config"]["enable_block_reuse"] = True
